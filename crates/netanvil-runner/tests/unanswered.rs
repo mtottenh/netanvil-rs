@@ -278,7 +278,7 @@ fn closed_port() -> (OwnedFd, SocketAddr) {
             sin_zero: [0; 8],
         };
         let len = std::mem::size_of_val(&addr) as libc::socklen_t;
-        assert_eq!(libc::bind(fd, std::ptr::from_ref(&addr).cast(), len), 0);
+        assert_eq!(libc::bind(fd, std::ptr::addr_of!(addr).cast(), len), 0);
         let addr = socket.local_addr().unwrap();
         (socket.into(), addr)
     }

@@ -133,6 +133,9 @@ pub fn full(body: impl Into<Bytes>) -> Body {
     http_body_util::Full::new(body.into()).boxed()
 }
 
+/// (server name, ALPN protocol, session was resumed)
+pub type Handshake = (Option<String>, Option<String>, bool);
+
 /// What a [`hyper_server`] has seen of its connections.
 #[derive(Default)]
 pub struct Seen {
@@ -140,8 +143,7 @@ pub struct Seen {
     pub accepted: AtomicUsize,
     /// Accepted and not closed yet.
     pub open: AtomicUsize,
-    /// (server name, ALPN protocol, session was resumed) per TLS handshake.
-    pub handshakes: Mutex<Vec<(Option<String>, Option<String>, bool)>>,
+    pub handshakes: Mutex<Vec<Handshake>>,
 }
 
 pub struct HyperServer {

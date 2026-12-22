@@ -197,7 +197,7 @@ impl HttpExecutor {
         let body = spec
             .body
             .as_deref()
-            .map_or_else(Bytes::new, |body| Bytes::copy_from_slice(body));
+            .map_or_else(Bytes::new, Bytes::copy_from_slice);
         let mut request = Request::new(Full::new(body));
         *request.method_mut() = spec.method.clone();
         *request.headers_mut() = headers;
@@ -344,9 +344,9 @@ fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, ExecutionErr
 /// Whether the request is to be the last on its connection.
 fn asks_to_close(headers: &HeaderMap) -> bool {
     headers.get_all(CONNECTION).iter().any(|value| {
-        let options = value.as_bytes().split(|b| *b == b',');
-        let mut options = options.map(|option| option.trim_ascii());
-        options.any(|option| option.eq_ignore_ascii_case(b"close"))
+        String::from_utf8_lossy(value.as_bytes())
+            .split(',')
+            .any(|option| option.trim().eq_ignore_ascii_case("close"))
     })
 }
 

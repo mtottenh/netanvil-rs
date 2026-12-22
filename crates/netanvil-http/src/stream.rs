@@ -57,6 +57,9 @@ impl SocketReader {
     }
 }
 
+/// The reader comes back with the result of its operation.
+type FinishedRead = (SocketReader, BufResult<usize, Vec<u8>>);
+
 /// A TCP socket as a poll-based stream.
 ///
 /// Every operation owns what it needs, so nothing here refers to itself, and
@@ -65,7 +68,7 @@ pub(crate) struct SocketIo {
     reader: Option<SocketReader>,
     read_buf: Vec<u8>,
     read_pos: usize,
-    read_op: Option<Op<(SocketReader, BufResult<usize, Vec<u8>>)>>,
+    read_op: Option<Op<FinishedRead>>,
     eof: bool,
 
     writer: TcpStream,

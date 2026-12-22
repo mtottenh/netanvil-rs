@@ -123,7 +123,13 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
         }
         Some(ProtocolConfig::Redis(redis)) => {
             let options = redis.clone();
-            let (password, db) = (redis.password.clone(), redis.db);
+            let executor_config = netanvil_redis::RedisConfig {
+                request_timeout: timeout,
+                password: redis.password.clone(),
+                db: redis.db,
+                max_connections: config.connections.max_connections_per_core,
+                ..Default::default()
+            };
             prepare_socket(
                 config,
                 options,
@@ -135,7 +141,7 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                     )
                 },
                 || netanvil_redis::RedisNoopTransformer,
-                move || netanvil_redis::RedisExecutor::with_auth(timeout, password.clone(), db),
+                move || netanvil_redis::RedisExecutor::with_config(executor_config.clone()),
                 failure,
             )
         }

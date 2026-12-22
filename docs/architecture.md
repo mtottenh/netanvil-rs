@@ -165,7 +165,7 @@ Each I/O worker runs the same pipeline per request:
 
 1. **Generate** — `RequestGenerator::generate()` produces a protocol-specific
    request spec (HTTP, TCP, UDP, DNS, or Redis). Generators may be native Rust
-   or a plugin runtime (Lua, WASM, V8, Rhai). When a generator returns an error,
+   or a plugin runtime (Lua, WASM, V8). When a generator returns an error,
    the worker counts it with `MetricsCollector::record_generator_error()` and
    sends nothing; the remaining steps are skipped.
 
@@ -292,9 +292,7 @@ runtime supports all protocols at once.
 |---------|-------|-------|
 | Hybrid Lua | `netanvil-plugin` | Lua `configure()` runs once, native Rust hot path |
 | LuaJIT | `netanvil-plugin-luajit` | Per-request scripting via `generate(ctx)` |
-| Lua 5.4 | `netanvil-plugin-lua54` | Same API, excluded from default build (link conflict with LuaJIT) |
 | WASM | `netanvil-plugin` | Compiled module via wasmtime |
-| Rhai | `netanvil-plugin` | Embedded Rust-native scripting |
 | V8 JavaScript | `netanvil-plugin-v8` | Feature-gated (`--features v8`) due to binary size |
 
 See [plugins.md](plugins.md) for the user-facing plugin guide.
@@ -396,9 +394,8 @@ netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
-netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).
+netanvil-plugin         Plugin system core (WASM, hybrid generator, limits).
 netanvil-plugin-luajit  LuaJIT per-request generator.
-netanvil-plugin-lua54   Lua 5.4 per-request generator (excluded from default build).
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
 netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
 netanvil-runner         Turns a TestConfig into a running test.
@@ -466,7 +463,3 @@ layer:
    merges in the coordinator could become a bottleneck. Pre-aggregated counters
    for the rate controller (full histogram merge only for final reporting) may
    be needed.
-
-4. **LuaJIT/Lua 5.4 link conflict.** The two Lua runtimes cannot coexist in
-   the same binary due to symbol conflicts. Handled via workspace
-   `default-members` exclusion.

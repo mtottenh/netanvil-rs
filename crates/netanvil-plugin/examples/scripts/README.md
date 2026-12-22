@@ -1,6 +1,6 @@
 # Plugin Examples
 
-Example Lua, Rhai, and WASM request generators for netanvil-rs.
+Example Lua, JavaScript and WASM request generators for netanvil-rs.
 
 ## Plugin Modes
 
@@ -10,7 +10,6 @@ netanvil-rs supports three plugin execution modes:
 |------|----------|---------------------|----------|
 | **Hybrid** | Lua (config only) | 0 ns | Static URL patterns, weighted routing |
 | **Lua** | LuaJIT | ~2 us | Dynamic logic, conditional paths, state |
-| **Rhai** | Rhai | ~5 us | Sandboxed scripting, no C dependencies |
 | **WASM** | Rust/C/etc | ~1 us | Maximum performance with full flexibility |
 
 ## Protocol Support
@@ -25,14 +24,13 @@ table varies by protocol:
 | **TCP**  | `payload` (string or bytes) |
 | **UDP**  | `payload` (string or bytes) |
 
-Hybrid mode is HTTP-only. Lua, Rhai, and WASM plugins work with all protocols.
+Hybrid mode is HTTP-only. Lua, JavaScript and WASM plugins work with all protocols.
 
 ## Examples
 
 ### Getting Started
 
 - **[generator.lua](generator.lua)** — Minimal Lua generator: round-robin URLs with JSON body. Start here to understand the plugin API contract.
-- **[generator.rhai](generator.rhai)** — Same generator in Rhai syntax.
 - **[hybrid_config.lua](hybrid_config.lua)** — Zero-overhead hybrid mode: URL patterns with weighted selection, evaluated entirely in native Rust.
 
 ### HTTP Workloads
@@ -52,7 +50,7 @@ See [`../guest-wasm/`](../guest-wasm/) for a Rust-based WASM guest module implem
 
 ## Plugin API
 
-Every Lua/Rhai plugin must define a `generate(ctx)` function. The context
+Every Lua or JavaScript plugin must define a `generate(ctx)` function. The context
 is the same across all protocols:
 
 ```lua

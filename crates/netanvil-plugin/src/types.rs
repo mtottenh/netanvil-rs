@@ -111,7 +111,7 @@ impl RawContext {
 /// Plugin response configuration — what data the plugin needs in `on_response`.
 ///
 /// Detected by probing for a `response_config()` function in the plugin
-/// (Lua table, WASM export, Rhai function). When absent but `on_response`
+/// (script function or WASM export). When absent but `on_response`
 /// exists, defaults to `headers: true, body: false`.
 ///
 /// This controls both what the executor captures AND what gets serialized

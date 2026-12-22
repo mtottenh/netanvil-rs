@@ -136,9 +136,6 @@ impl RequestGenerator for HybridGenerator {
     }
 }
 
-// `config_from_lua()` is provided by `netanvil-plugin-luajit` and `netanvil-plugin-lua54`
-// crates, which can parse hybrid configuration scripts using their respective Lua runtimes.
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@ use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 
 /// Generates identical Redis commands, cycling through targets round-robin.
 ///
-/// For dynamic command generation, use a plugin-backed generator (Lua, WASM, Rhai).
+/// For dynamic command generation, use a plugin-backed generator (Lua, WASM, JavaScript).
 pub struct SimpleRedisGenerator {
     targets: Vec<SocketAddr>,
     command: String,

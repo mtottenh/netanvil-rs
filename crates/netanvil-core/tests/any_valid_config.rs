@@ -154,6 +154,30 @@ impl Dice {
         json!({ "Adaptive": body })
     }
 
+    /// An update that may be sent to a running test, valid or not.
+    fn update(&self) -> (String, Value) {
+        let id = self.pick(&["c0", "c0", "c1", "c2"]);
+        let (action, params) = match self.pick(&[0, 1, 2, 3, 4]) {
+            0 => ("set_max_rps", json!({ "max_rps": self.value() })),
+            1 => ("set_min_rps", json!({ "min_rps": self.value() })),
+            2 => ("set_target", json!({ "target": self.value() })),
+            3 => ("set_threshold", json!({ "threshold": self.value() })),
+            _ => (
+                "set_gains",
+                json!({
+                    "kp": self.positive(),
+                    "ki": self.pick(&[self.positive(), self.value()]),
+                    "kd": self.pick(&[0.0, self.positive(), self.value()]),
+                }),
+            ),
+        };
+        if action.ends_with("_rps") {
+            (action.into(), params)
+        } else {
+            (format!("constraint.{id}.{action}"), params)
+        }
+    }
+
     fn value(&self) -> f64 {
         let any = self.positive();
         self.pick(&[
@@ -202,6 +226,7 @@ impl Dice {
 fn any_valid_configuration_survives_any_metrics() {
     let dice = Dice(RefCell::new(Noise(2024)));
     let mut accepted = 0;
+    let mut updated = std::collections::BTreeMap::new();
     for _ in 0..5000 {
         let json = dice.config();
         let config: RateConfig =
@@ -213,7 +238,7 @@ fn any_valid_configuration_survives_any_metrics() {
         let RateConfig::Adaptive { bounds, .. } = &config else {
             unreachable!()
         };
-        let allowed = bounds.lowest_rate()..=bounds.max_rps;
+        let (mut min, mut max) = (bounds.lowest_rate(), bounds.max_rps);
         let clock = Arc::new(TestClock::new());
         let year = Duration::from_secs(365 * 24 * 3600);
         let secs = Duration::from_secs;
@@ -242,9 +267,18 @@ fn any_valid_configuration_survives_any_metrics() {
                 Some(summary) => summary.clone(),
                 None => dice.summary(interval),
             };
+            if dice.chance(0.03) {
+                let (action, params) = dice.update();
+                if let Ok(answer) = controller.apply_update(&action, &params) {
+                    max = answer["new_max_rps"].as_f64().unwrap_or(max);
+                    min = answer["new_min_rps"].as_f64().unwrap_or(min);
+                    let kind = action.rsplit('.').next().unwrap().to_string();
+                    *updated.entry(kind).or_insert(0) += 1;
+                }
+            }
             let rate = controller.update(&summary).target_rps;
             assert!(
-                rate.is_finite() && allowed.contains(&rate),
+                rate.is_finite() && (min..=max).contains(&rate),
                 "rate {rate} after {i} updates: {json}"
             );
             if dice.chance(0.01) {
@@ -255,4 +289,8 @@ fn any_valid_configuration_survives_any_metrics() {
         }
     }
     assert!(accepted > 500, "only {accepted} configurations were valid");
+    assert!(
+        updated.len() == 5 && updated.values().all(|n| *n > 50),
+        "{updated:?}"
+    );
 }

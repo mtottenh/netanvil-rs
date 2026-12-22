@@ -14,9 +14,11 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    ControllerView, HoldCommand, HoldState, MetricsFetcher, MetricsSummary, NodeCommander,
-    NodeDiscovery, NodeId, NodeInfo, RateController, RateDecision, RemoteMetrics, TestConfig,
+    ControllerView, HoldCommand, HoldState, MetricsFetcher, NodeCommander, NodeDiscovery, NodeId,
+    NodeInfo, RateController, RateDecision, RemoteMetrics, TestConfig,
 };
+
+use crate::node_window::NodeWindows;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
@@ -59,7 +61,11 @@ where
     commander: C,
     config: TestConfig,
     rate_controller: Box<dyn RateController>,
+    /// Latest report of every node, including failed ones. For totals.
     node_metrics: HashMap<NodeId, RemoteMetrics>,
+    /// What the rate controller sees.
+    windows: NodeWindows,
+    last_window: Option<Instant>,
     node_weights: HashMap<NodeId, f64>,
     signal_source: Option<AsyncSignalSource>,
     on_progress: Option<Box<dyn FnMut(&DistributedProgressUpdate)>>,
@@ -99,6 +105,8 @@ where
             config,
             rate_controller,
             node_metrics: HashMap::new(),
+            windows: NodeWindows::default(),
+            last_window: None,
             node_weights: HashMap::new(),
             signal_source: None,
             on_progress: None,
@@ -291,10 +299,13 @@ where
             .collect();
         let metrics_results = futures::future::join_all(metrics_futures).await;
 
+        let mut reports = Vec::with_capacity(nodes.len());
         for (node, metrics) in nodes.iter().zip(metrics_results) {
             match metrics {
                 Some(m) => {
-                    self.node_metrics.insert(node.id.clone(), m);
+                    // Kept for the totals of the test, also if the node fails.
+                    self.node_metrics.insert(node.id.clone(), m.clone());
+                    reports.push(m);
                 }
                 None => {
                     tracing::warn!(node = %node.id, "metrics fetch failed");
@@ -303,7 +314,12 @@ where
             }
         }
 
-        let mut summary = self.aggregate_metrics();
+        let now = Instant::now();
+        let elapsed = match self.last_window.replace(now) {
+            Some(last) => now.duration_since(last),
+            None => self.config.control_interval,
+        };
+        let mut summary = self.windows.advance(&reports, elapsed);
 
         // Inject external signals from polling source.
         if let Some(ref mut source) = self.signal_source {
@@ -433,57 +449,6 @@ where
                 );
                 self.hold_state = HoldState::Held { rps };
             }
-        }
-    }
-
-    fn aggregate_metrics(&self) -> MetricsSummary {
-        let total_requests: u64 = self.node_metrics.values().map(|m| m.total_requests).sum();
-        let total_errors: u64 = self.node_metrics.values().map(|m| m.total_errors).sum();
-
-        let p50 = self
-            .node_metrics
-            .values()
-            .map(|m| m.latency_p50_ms)
-            .fold(0.0f64, f64::max);
-        let p90 = self
-            .node_metrics
-            .values()
-            .map(|m| m.latency_p90_ms)
-            .fold(0.0f64, f64::max);
-        let p99 = self
-            .node_metrics
-            .values()
-            .map(|m| m.latency_p99_ms)
-            .fold(0.0f64, f64::max);
-
-        let request_rate: f64 = self.node_metrics.values().map(|m| m.current_rps).sum();
-        let error_rate = if total_requests > 0 {
-            total_errors as f64 / total_requests as f64
-        } else {
-            0.0
-        };
-
-        // Agents report 0 when no latency was recorded.
-        let measured_ns = |ms: f64| (ms > 0.0).then_some((ms * 1_000_000.0) as u64);
-
-        MetricsSummary {
-            total_requests,
-            total_errors,
-            request_rate,
-            error_rate,
-            latency_p50_ns: measured_ns(p50),
-            latency_p90_ns: measured_ns(p90),
-            latency_p99_ns: measured_ns(p99),
-            window_duration: self.config.control_interval,
-            bytes_sent: 0,
-            bytes_received: 0,
-            // Agents do not report these.
-            throughput_send_bps: None,
-            throughput_recv_bps: None,
-            in_flight: None,
-            external_signals: Vec::new(),
-            timeout_count: self.node_metrics.values().map(|m| m.timeout_count).sum(),
-            in_flight_drops: self.node_metrics.values().map(|m| m.in_flight_drops).sum(),
         }
     }
 

@@ -515,9 +515,16 @@ impl TestQueue {
     ) -> Result<DistributedTestResult, String> {
         let rate_controller = netanvil_core::build_rate_controller(
             &test_config.rate,
-            test_config.control_interval,
+            &netanvil_core::ControlTiming {
+                control_interval: test_config.control_interval,
+                // Agents measure in windows of their own. When the leader asks,
+                // the latest is up to one interval old, and the one in which the
+                // rate changed shows the old rate in part.
+                metrics_delay: test_config.control_interval * 2,
+                request_timeout: test_config.connections.request_timeout,
+                test_duration: test_config.duration,
+            },
             std::time::Instant::now(),
-            test_config.duration,
             netanvil_core::clock::system_clock(),
             test_config.control_trace.as_deref(),
         )

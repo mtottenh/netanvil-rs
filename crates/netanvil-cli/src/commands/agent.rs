@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 
 use netanvil_api::AgentServer;
+use netanvil_core::isolation::{self, CoreLayout};
 
 /// Parse a listen address string into a bind address.
 /// Accepts either a bare port ("9090") or addr:port ("10.0.0.2:9090").
@@ -28,16 +29,14 @@ pub fn run(
     // Reset affinity before auto-detecting cores. A previous --isolate-cpus
     // run may have migrated PID 1 to a single housekeeping core, and child
     // processes inherit that restricted mask.
-    netanvil_core::isolation::reset_affinity();
+    isolation::reset_affinity();
 
     let cores = if cores == 0 {
         // Auto-detect: use the I/O worker count (available - 2 reserved for
         // timer + housekeeping), matching what the engine actually uses.
         // This is what gets reported via /info and used by the leader for
         // weight computation and semaphore sizing.
-        std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(2).max(1))
-            .unwrap_or(1)
+        isolation::default_worker_count()
     } else {
         cores
     };
@@ -66,22 +65,11 @@ pub fn run(
     }
 
     if isolate_cpus {
-        let available = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let num_io = cores;
-        let timer_core = 0usize;
-        let io_core_start = 1usize;
-        let misc_core = if available > num_io + 1 {
-            num_io + 1
-        } else {
-            0
-        };
-        if misc_core != timer_core {
-            let hot_cores: Vec<usize> = std::iter::once(timer_core)
-                .chain(io_core_start..io_core_start + num_io)
-                .collect();
-            let shield = netanvil_core::isolation::shield_hot_cores(&hot_cores, misc_core);
+        // The engine uses the same layout for its threads.
+        let layout = CoreLayout::new(&isolation::allowed_cpus(), cores);
+        if let Some(misc_core) = layout.coordinator {
+            let hot_cores = layout.hot_cpus();
+            let shield = isolation::shield_hot_cores(&hot_cores, misc_core);
             tracing::info!(
                 migrated = shield.migrated,
                 skipped = shield.skipped,
@@ -91,10 +79,7 @@ pub fn run(
                 "shielded hot cores from system threads"
             );
         } else {
-            tracing::debug!(
-                available,
-                "skipping CPU isolation (not enough cores for dedicated housekeeping)"
-            );
+            tracing::debug!("skipping CPU isolation (not enough cores for dedicated housekeeping)");
         }
     }
 

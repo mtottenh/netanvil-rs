@@ -6,6 +6,163 @@
 //!
 //! Similar in spirit to `cset shield` or `tuna --isolate`, but done
 //! in-process so no external tooling is required.
+//!
+//! Also decides which CPU each engine thread runs on, see [`CoreLayout`].
+
+use std::sync::Mutex;
+
+/// CPUs this process claimed with [`shield_hot_cores`]. Shielding moves the
+/// process's own threads away as well, so their affinity no longer tells that
+/// these CPUs are available to the engine.
+static SHIELDED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The CPUs the engine may use, in ascending order: the affinity mask of the
+/// calling thread (which reflects `taskset` and container cpusets), plus CPUs
+/// claimed by [`shield_hot_cores`].
+pub fn allowed_cpus() -> Vec<usize> {
+    let mut cpus = Affinity::current().map_or_else(
+        || {
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+            (0..n).collect()
+        },
+        |affinity| affinity.cpus(),
+    );
+    cpus.extend(SHIELDED.lock().unwrap().iter());
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+/// How many I/O workers to run by default: one per available CPU, minus one
+/// each for the timer thread and the coordinator.
+pub fn default_worker_count() -> usize {
+    let shielded = !SHIELDED.lock().unwrap().is_empty();
+    let mut cpus = allowed_cpus().len();
+    if !shielded {
+        // Also honours cgroup CPU quotas, but only sees the caller's affinity.
+        cpus = cpus.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    }
+    cpus.saturating_sub(2).max(1)
+}
+
+/// Assignment of engine threads to CPUs. `None` leaves a thread unpinned,
+/// because there are not enough CPUs for it to have its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreLayout {
+    pub timer: Option<usize>,
+    pub workers: Vec<Option<usize>>,
+    /// Coordinator, control API and other housekeeping.
+    pub coordinator: Option<usize>,
+}
+
+impl CoreLayout {
+    /// Hand out `cpus` in order: timer, then workers, then coordinator.
+    pub fn new(cpus: &[usize], num_workers: usize) -> Self {
+        let mut cpus = cpus.iter().copied();
+        Self {
+            timer: cpus.next(),
+            workers: (0..num_workers).map(|_| cpus.next()).collect(),
+            coordinator: cpus.next(),
+        }
+    }
+
+    /// CPUs of the threads that must not be disturbed.
+    pub fn hot_cpus(&self) -> Vec<usize> {
+        self.timer
+            .into_iter()
+            .chain(self.workers.iter().copied().flatten())
+            .collect()
+    }
+}
+
+/// A thread's CPU affinity mask.
+#[derive(Clone)]
+struct Affinity {
+    #[cfg(target_os = "linux")]
+    set: libc::cpu_set_t,
+}
+
+#[cfg(target_os = "linux")]
+impl Affinity {
+    /// Affinity of the calling thread.
+    fn current() -> Option<Self> {
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) };
+        (rc == 0).then_some(Self { set })
+    }
+
+    fn single(cpu: usize) -> Option<Self> {
+        if cpu >= libc::CPU_SETSIZE as usize {
+            return None;
+        }
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+        Some(Self { set })
+    }
+
+    fn cpus(&self) -> Vec<usize> {
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &self.set) })
+            .collect()
+    }
+
+    /// Apply to the calling thread.
+    fn apply(&self) -> bool {
+        unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&self.set), &self.set) == 0 }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Affinity {
+    fn current() -> Option<Self> {
+        None
+    }
+
+    fn cpus(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn apply(&self) -> bool {
+        false
+    }
+}
+
+/// Pin the calling thread to one CPU. Returns whether that worked.
+pub fn pin_current_thread(cpu: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    return Affinity::single(cpu).is_some_and(|affinity| affinity.apply());
+    #[cfg(not(target_os = "linux"))]
+    core_affinity::set_for_current(core_affinity::CoreId { id: cpu })
+}
+
+/// Restores the calling thread's CPU affinity when dropped.
+///
+/// The engine runs its coordinator on the thread that called it, which must
+/// not stay confined to one CPU afterwards.
+pub struct AffinityGuard {
+    original: Option<Affinity>,
+    /// Affinity belongs to a thread, so the guard must stay on it.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl AffinityGuard {
+    pub fn save() -> Self {
+        Self {
+            original: Affinity::current(),
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for AffinityGuard {
+    fn drop(&mut self) {
+        if let Some(original) = &self.original {
+            if !original.apply() {
+                tracing::warn!("could not restore the CPU affinity of the calling thread");
+            }
+        }
+    }
+}
 
 /// Attempt to migrate all system threads off `hot_cores` onto `housekeeping_core`.
 ///
@@ -28,6 +185,7 @@ pub fn shield_hot_cores(hot_cores: &[usize], housekeeping_core: usize) -> Shield
     use std::fs;
 
     let hot_set: HashSet<usize> = hot_cores.iter().copied().collect();
+    *SHIELDED.lock().unwrap() = hot_cores.to_vec();
 
     // Build the target CPU set (just the housekeeping core).
     let mut housekeeping_cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -236,6 +394,40 @@ fn should_skip(comm: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_uses_only_allowed_cpus_in_order() {
+        let layout = CoreLayout::new(&[2, 3, 6, 7], 2);
+        assert_eq!(layout.timer, Some(2));
+        assert_eq!(layout.workers, [Some(3), Some(6)]);
+        assert_eq!(layout.coordinator, Some(7));
+        assert_eq!(layout.hot_cpus(), [2, 3, 6]);
+    }
+
+    #[test]
+    fn layout_leaves_threads_unpinned_when_cpus_run_out() {
+        let layout = CoreLayout::new(&[4, 5], 3);
+        assert_eq!(layout.timer, Some(4));
+        assert_eq!(layout.workers, [Some(5), None, None]);
+        assert_eq!(layout.coordinator, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn affinity_guard_restores_the_mask() {
+        // Affinity is per thread; do not disturb the test runner's.
+        std::thread::spawn(|| {
+            let before = allowed_cpus();
+            {
+                let _guard = AffinityGuard::save();
+                assert!(pin_current_thread(before[0]));
+                assert_eq!(allowed_cpus(), [before[0]]);
+            }
+            assert_eq!(allowed_cpus(), before);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn skip_softirqd() {

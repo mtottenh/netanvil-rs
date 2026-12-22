@@ -22,7 +22,7 @@ use rand::{Rng, SeedableRng};
 use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::protocol;
-use crate::ServerConfig;
+use crate::{finish_unless, ServerConfig};
 
 // ---------------------------------------------------------------------------
 // ObservedStream: transparent TCP_INFO sampling on reads
@@ -274,14 +274,13 @@ pub(crate) async fn tcp_accept_loop(
             break;
         }
 
-        let accept_result = compio::time::timeout(
-            Duration::from_millis(100),
-            listener.accept_with_options(&stream_opts),
-        )
+        let accept_result = finish_unless(listener.accept_with_options(&stream_opts), || {
+            shutdown.load(Ordering::Relaxed)
+        })
         .await;
 
         match accept_result {
-            Ok(Ok((stream, _peer))) => {
+            Some(Ok((stream, _peer))) => {
                 if max_connections > 0 && active_connections.get() as usize >= max_connections {
                     if !limit_logged.get() {
                         tracing::warn!(
@@ -306,13 +305,11 @@ pub(crate) async fn tcp_accept_loop(
                 })
                 .detach();
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 tracing::warn!("TCP accept error: {}", e);
                 metrics.inc_errors();
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }

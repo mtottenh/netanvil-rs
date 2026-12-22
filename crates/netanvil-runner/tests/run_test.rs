@@ -298,7 +298,7 @@ fn plugin_requests_alternate_between_targets() {
 #[test]
 fn plugin_target_wins_over_the_configured_one() {
     let configured = recording::tcp_echo();
-    let own = recording::tcp_echo_on_localhost();
+    let own = recording::tcp_echo();
     run_clean(TestConfig {
         plugin: lua(&format!(
             "{{ payload = 'x', target = 'localhost:{}' }}",
@@ -315,7 +315,7 @@ fn plugin_target_wins_over_the_configured_one() {
 
 #[test]
 fn host_name_targets_resolve() {
-    let server = recording::tcp_echo_on_localhost();
+    let server = recording::tcp_echo();
     let options = TcpProtocolConfig {
         payload: b"x".to_vec(),
         ..Default::default()

@@ -124,6 +124,13 @@ send a request elsewhere by also returning `target = "HOST:PORT"`. A host name i
 looked up the first time it is used, which blocks that core for the duration of
 the lookup, so prefer IP addresses.
 
+A target is always one address. If a name has several, the first IPv4 address is
+used, or the first one if there is no IPv4 address. To spread load over all of
+them, list the addresses as separate targets.
+
+`init` and `update_targets` both receive the targets exactly as they were
+configured, for example `udp://localhost:9000`.
+
 HTTP plugins always return the full `url`.
 
 ### Errors

@@ -274,9 +274,10 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
         self.fn_on_response.is_some()
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        self.specs.update_targets(&targets);
-        if let Ok(bytes) = postcard::to_allocvec(&targets) {
+    fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
+        self.specs.update_targets(targets.addrs());
+        let targets = targets.names();
+        if let Ok(bytes) = postcard::to_allocvec(targets) {
             if self.write_to_guest(&bytes).is_ok() {
                 let _ = self
                     .fn_update_targets

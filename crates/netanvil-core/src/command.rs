@@ -1,6 +1,7 @@
 //! Messages exchanged between the control API, the coordinator, the timer
 //! thread and the I/O workers.
 
+use netanvil_types::target::Targets;
 use netanvil_types::{ControllerView, HoldCommand};
 
 /// Commands sent from the control API to the coordinator via channel.
@@ -9,7 +10,7 @@ pub enum WorkerCommand {
     /// Update this worker's target request rate.
     UpdateRate(f64),
     /// Replace the target URL list mid-test.
-    UpdateTargets(Vec<String>),
+    UpdateTargets(Targets),
     /// Replace the header list mid-test.
     UpdateMetadata(Vec<(String, String)>),
     /// Gracefully stop the worker.
@@ -38,7 +39,7 @@ pub enum TimerCommand {
     /// Update the aggregate target rate. Timer thread distributes to its schedulers.
     UpdateRate(f64),
     /// Forward target URL updates to I/O workers.
-    UpdateTargets(Vec<String>),
+    UpdateTargets(Targets),
     /// Forward header updates to I/O workers.
     UpdateMetadata(Vec<(String, String)>),
     /// Gracefully stop all I/O workers and the timer thread.
@@ -57,7 +58,7 @@ pub enum ScheduledRequest {
         sent_time: std::time::Instant,
     },
     /// Replace the target URL list.
-    UpdateTargets(Vec<String>),
+    UpdateTargets(Targets),
     /// Replace the header list.
     UpdateMetadata(Vec<(String, String)>),
     /// Gracefully stop this worker.

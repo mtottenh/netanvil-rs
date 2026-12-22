@@ -100,8 +100,8 @@ impl RequestGenerator for ApiWorkloadGenerator {
         })
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        if let Some(url) = targets.into_iter().next() {
+    fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
+        if let Some(url) = targets.into_names().into_iter().next() {
             self.base_url = url;
         }
     }

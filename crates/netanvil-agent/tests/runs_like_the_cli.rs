@@ -229,6 +229,34 @@ fn control_requests_reach_the_running_test() {
 }
 
 #[test]
+fn a_plugin_sees_new_targets_the_way_the_user_wrote_them() {
+    let agent = Agent::start();
+    let first = recording::udp_echo();
+    let second = recording::udp_echo();
+    let script = "local seen
+        function init(targets) seen = targets[1] end
+        function update_targets(targets) seen = targets[1] end
+        function generate(ctx) return { payload = seen } end";
+    let named = |server: &Recording| format!("udp://localhost:{}", server.addr.port());
+    let test = TestConfig {
+        targets: vec![named(&first)],
+        duration: Duration::from_secs(300),
+        plugin: lua(script),
+        ..config("udp", &first, Some(ProtocolConfig::Udp(Default::default())))
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    wait_until("the first target is used", || !first.requests().is_empty());
+    let update = json!({ "targets": [named(&second)] });
+    assert_eq!(agent.send("PUT", "/targets", &update).0, 200);
+    wait_until("the new target is used", || !second.requests().is_empty());
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    agent.finish();
+
+    assert_eq!(first.distinct(), [named(&first)]);
+    assert_eq!(second.distinct(), [named(&second)]);
+}
+
+#[test]
 fn pushed_signals_reach_the_rate_controller() {
     let agent = Agent::start();
     let server = recording::http();

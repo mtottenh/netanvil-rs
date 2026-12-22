@@ -1,4 +1,4 @@
-use netanvil_types::target::{check_target, resolve_targets};
+use netanvil_types::target::Targets;
 use netanvil_types::Protocol;
 
 use crate::state::SharedState;
@@ -7,24 +7,14 @@ use crate::state::SharedState;
 ///
 /// Host names of the socket protocols are resolved here, off the request
 /// path, because a lookup would stall an I/O worker.
-pub async fn accept_targets(
-    protocol: Protocol,
-    targets: Vec<String>,
-) -> Result<Vec<String>, String> {
+pub async fn accept_targets(protocol: Protocol, targets: Vec<String>) -> Result<Targets, String> {
     if targets.is_empty() {
         return Err("targets must not be empty".into());
     }
-    if protocol == Protocol::Http {
-        for target in &targets {
-            check_target(target, protocol).map_err(|e| e.to_string())?;
-        }
-        return Ok(targets);
-    }
-    let resolved = tokio::task::spawn_blocking(move || resolve_targets(&targets, protocol))
+    tokio::task::spawn_blocking(move || Targets::resolve(targets, protocol))
         .await
         .map_err(|e| format!("target lookup failed: {e}"))?
-        .map_err(|e| e.to_string())?;
-    Ok(resolved.iter().map(|addr| addr.to_string()).collect())
+        .map_err(|e| e.to_string())
 }
 
 /// Build Prometheus text exposition body from shared state.
@@ -318,16 +308,11 @@ mod tests {
     async fn targets_are_checked_for_the_running_protocol() {
         let accept = |protocol, target: &str| accept_targets(protocol, vec![target.into()]);
 
-        assert_eq!(
-            accept(Protocol::Http, "http://example.com/a").await,
-            Ok(vec!["http://example.com/a".into()])
-        );
-        assert_eq!(
-            accept(Protocol::Tcp, "tcp://127.0.0.1:80").await,
-            Ok(vec!["127.0.0.1:80".into()])
-        );
-        let resolved = accept(Protocol::Udp, "localhost:80").await.unwrap();
-        assert!(resolved[0].parse::<std::net::SocketAddr>().is_ok());
+        let http = accept(Protocol::Http, "http://example.com/a").await;
+        assert_eq!(http.unwrap().names(), ["http://example.com/a"]);
+        let udp = accept(Protocol::Udp, "udp://localhost:80").await.unwrap();
+        assert_eq!(udp.names(), ["udp://localhost:80"]);
+        assert!(udp.addrs()[0].ip().is_loopback());
 
         assert!(accept(Protocol::Http, "tcp://127.0.0.1:80").await.is_err());
         assert!(accept(Protocol::Tcp, "127.0.0.1").await.is_err());

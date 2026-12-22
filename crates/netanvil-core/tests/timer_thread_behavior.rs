@@ -175,7 +175,9 @@ fn timer_target_update_forwarded_to_all_workers() {
     // Send target update, then stop
     std::thread::sleep(Duration::from_millis(100));
     cmd_tx
-        .send(TimerCommand::UpdateTargets(vec!["http://new.test/".into()]))
+        .send(TimerCommand::UpdateTargets(
+            vec!["http://new.test/".to_string()].into(),
+        ))
         .unwrap();
     std::thread::sleep(Duration::from_millis(100));
     cmd_tx.send(TimerCommand::Stop).unwrap();

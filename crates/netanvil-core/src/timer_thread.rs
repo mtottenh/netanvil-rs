@@ -102,7 +102,10 @@ pub fn timer_loop(
                     }
                 }
                 TimerCommand::UpdateTargets(targets) => {
-                    tracing::debug!(count = targets.len(), "forwarding target update to workers");
+                    tracing::debug!(
+                        count = targets.names().len(),
+                        "forwarding target update to workers"
+                    );
                     for ch in &fire_txs {
                         // Use blocking send for control messages — these are rare
                         // and must not be dropped. If the channel is full, this blocks

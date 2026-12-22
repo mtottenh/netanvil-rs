@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 
 use netanvil_types::dns_spec::{DnsQueryType, DnsRequestSpec};
+use netanvil_types::target::Targets;
 use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 
 /// Generates DNS queries cycling through servers and domains round-robin.
@@ -49,10 +50,9 @@ impl RequestGenerator for SimpleDnsGenerator {
         })
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        let parsed: Vec<SocketAddr> = targets.iter().filter_map(|s| s.parse().ok()).collect();
-        if !parsed.is_empty() {
-            self.servers = parsed;
+    fn update_targets(&mut self, targets: Targets) {
+        if !targets.addrs().is_empty() {
+            self.servers = targets.addrs().to_vec();
             self.index = 0;
         }
     }

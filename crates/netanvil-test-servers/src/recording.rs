@@ -4,7 +4,7 @@
 //! plain threads that live until the process exits.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 /// A running server and the requests it has seen, in order of arrival.
@@ -43,15 +43,6 @@ impl Recording {
     }
 }
 
-/// Bind to the address a client gets for `localhost`, which may be IPv6.
-fn localhost() -> SocketAddr {
-    ("localhost", 0)
-        .to_socket_addrs()
-        .expect("resolve localhost")
-        .next()
-        .expect("localhost has an address")
-}
-
 fn serve_tcp(
     bind: SocketAddr,
     handle: impl Fn(&Recording, TcpStream) -> std::io::Result<()> + Clone + Send + 'static,
@@ -88,11 +79,6 @@ fn echo(recording: &Recording, mut stream: TcpStream) -> std::io::Result<()> {
 /// Echoes whatever arrives and records each read.
 pub fn tcp_echo() -> Recording {
     serve_tcp(loopback(), echo)
-}
-
-/// Like [`tcp_echo`], listening on the address of `localhost`.
-pub fn tcp_echo_on_localhost() -> Recording {
-    serve_tcp(localhost(), echo)
 }
 
 /// Answers every request with an empty 200 and records

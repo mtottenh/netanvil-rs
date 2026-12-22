@@ -6,7 +6,7 @@ use netanvil_core::{
 };
 use netanvil_http::{HttpExecutor, Observe, ObserveConfig, SendObserveConfig};
 use netanvil_plugin::PluginSpec;
-use netanvil_types::target::resolve_targets;
+use netanvil_types::target::Targets;
 use netanvil_types::{
     EventLogOutput, NetAnvilError, Protocol, ProtocolConfig, RequestExecutor, RequestGenerator,
     RequestTransformer, Result, TestConfig,
@@ -141,8 +141,8 @@ where
     let generators: GenericGeneratorFactory<S> = match &config.plugin {
         Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?,
         None => {
-            let targets = resolve_targets(&config.targets, S::PROTOCOL)?;
-            Box::new(move |_| Box::new(native(targets.clone())))
+            let targets = Targets::resolve(config.targets.clone(), S::PROTOCOL)?;
+            Box::new(move |_| Box::new(native(targets.addrs().to_vec())))
         }
     };
     assemble(

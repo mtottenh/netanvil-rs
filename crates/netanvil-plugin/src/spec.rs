@@ -14,7 +14,7 @@ use std::str::FromStr;
 
 use netanvil_sampling::Sampler;
 use netanvil_types::{
-    target::{resolve_target, resolve_targets},
+    target::{resolve_target, Targets},
     DnsProtocolConfig, DnsQueryType, DnsRequestSpec, HttpRequestSpec, Protocol, ProtocolSpec,
     RedisProtocolConfig, RedisRequestSpec, TcpProtocolConfig, TcpRequestSpec, UdpProtocolConfig,
     UdpRequestSpec, ValueDistribution,
@@ -90,8 +90,7 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
 /// Everything a plugin generator needs besides its code. Cheap to clone, one
 /// clone per core.
 pub struct PluginSetup<S: PluginSpec> {
-    targets: Vec<String>,
-    resolved: Vec<SocketAddr>,
+    targets: Targets,
     config: S::Config,
 }
 
@@ -99,7 +98,6 @@ impl<S: PluginSpec> Clone for PluginSetup<S> {
     fn clone(&self) -> Self {
         Self {
             targets: self.targets.clone(),
-            resolved: self.resolved.clone(),
             config: self.config.clone(),
         }
     }
@@ -109,25 +107,15 @@ impl<S: PluginSpec> PluginSetup<S> {
     /// Resolves the targets, so this may block on DNS.
     pub fn new(targets: &[String], config: S::Config) -> Result<Self> {
         Ok(Self {
-            targets: targets.to_vec(),
-            resolved: resolve_for::<S>(targets)?,
+            targets: Targets::resolve(targets.to_vec(), S::PROTOCOL)
+                .map_err(|e| PluginError::Init(e.to_string()))?,
             config,
         })
     }
 
     /// The configured targets as the user wrote them, for `init()`.
     pub fn targets(&self) -> &[String] {
-        &self.targets
-    }
-}
-
-/// HTTP plugins build whole URLs, so there is nothing to resolve.
-fn resolve_for<S: PluginSpec>(targets: &[String]) -> Result<Vec<SocketAddr>> {
-    match S::PROTOCOL {
-        Protocol::Http => Ok(Vec::new()),
-        protocol => {
-            resolve_targets(targets, protocol).map_err(|e| PluginError::Init(e.to_string()))
-        }
+        self.targets.names()
     }
 }
 
@@ -139,7 +127,7 @@ pub struct SpecBuilder<S: PluginSpec> {
 impl<S: PluginSpec> SpecBuilder<S> {
     pub fn new(setup: PluginSetup<S>) -> Self {
         Self {
-            defaults: S::defaults(setup.config, setup.resolved),
+            defaults: S::defaults(setup.config, setup.targets.addrs().to_vec()),
         }
     }
 
@@ -151,11 +139,10 @@ impl<S: PluginSpec> SpecBuilder<S> {
         S::build(S::decode(bytes)?, &mut self.defaults)
     }
 
-    /// Switch to new targets. The old ones stay in use when any is invalid.
-    pub fn update_targets(&mut self, targets: &[String]) {
-        match resolve_for::<S>(targets) {
-            Ok(resolved) => S::replace_targets(&mut self.defaults, resolved),
-            Err(error) => tracing::error!(%error, "ignoring target update"),
+    /// Switch to new targets. An empty list changes nothing.
+    pub fn update_targets(&mut self, targets: &[SocketAddr]) {
+        if !targets.is_empty() {
+            S::replace_targets(&mut self.defaults, targets.to_vec());
         }
     }
 }
@@ -594,12 +581,12 @@ mod tests {
     }
 
     #[test]
-    fn target_updates_apply_only_when_valid() {
+    fn target_updates_take_effect() {
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
         let bytes = encode(&udp(b"x", None));
-        b.update_targets(&["127.0.0.2:2".into(), "garbage".into()]);
+        b.update_targets(&[]);
         assert_eq!(b.from_postcard(&bytes).unwrap().target.port(), 1);
-        b.update_targets(&["udp://localhost:3".into()]);
+        b.update_targets(&["127.0.0.2:3".parse().unwrap()]);
         assert_eq!(b.from_postcard(&bytes).unwrap().target.port(), 3);
     }
 

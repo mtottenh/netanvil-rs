@@ -235,8 +235,9 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for Lua54Generator<S> {
         self.has_on_response
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        self.specs.update_targets(&targets);
+    fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
+        self.specs.update_targets(targets.addrs());
+        let targets = targets.names();
         if let Ok(update_fn) = self.lua.globals().get::<LuaFunction>("update_targets") {
             if let Ok(table) = self
                 .lua

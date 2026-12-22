@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use netanvil_sampling::Sampler;
 use netanvil_types::distribution::ValueDistribution;
+use netanvil_types::target::Targets;
 use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -106,10 +107,9 @@ impl RequestGenerator for SimpleUdpGenerator {
         })
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        let parsed: Vec<SocketAddr> = targets.iter().filter_map(|s| s.parse().ok()).collect();
-        if !parsed.is_empty() {
-            self.targets = parsed;
+    fn update_targets(&mut self, targets: Targets) {
+        if !targets.addrs().is_empty() {
+            self.targets = targets.addrs().to_vec();
             self.index = 0;
         }
     }

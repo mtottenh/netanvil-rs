@@ -4,6 +4,7 @@ use std::time::Instant;
 use crate::controller::{ControllerInfo, ControllerType};
 use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
+use crate::target::Targets;
 
 // ---------------------------------------------------------------------------
 // Hot-path traits: per-core, !Send, called at high frequency.
@@ -58,8 +59,8 @@ pub trait RequestGenerator {
         false
     }
 
-    /// Replace the target URLs mid-test. Default: no-op.
-    fn update_targets(&mut self, _targets: Vec<String>) {}
+    /// Replace the targets mid-test. Default: no-op.
+    fn update_targets(&mut self, _targets: Targets) {}
 }
 
 /// Modifies requests before execution.
@@ -161,7 +162,7 @@ impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     fn wants_responses(&self) -> bool {
         (**self).wants_responses()
     }
-    fn update_targets(&mut self, targets: Vec<String>) {
+    fn update_targets(&mut self, targets: Targets) {
         (**self).update_targets(targets)
     }
 }

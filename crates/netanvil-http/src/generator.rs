@@ -1,5 +1,6 @@
 //! Built-in HTTP request generator.
 
+use netanvil_types::target::Targets;
 use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGenerator};
 
 /// Simple request generator that round-robins through configured URLs.
@@ -38,9 +39,9 @@ impl RequestGenerator for SimpleGenerator {
         })
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        if !targets.is_empty() {
-            self.targets = targets;
+    fn update_targets(&mut self, targets: Targets) {
+        if !targets.names().is_empty() {
+            self.targets = targets.into_names();
             self.index = 0;
         }
     }

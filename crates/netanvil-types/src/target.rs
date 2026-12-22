@@ -13,23 +13,85 @@ pub fn check_target(target: &str, protocol: Protocol) -> Result<()> {
     }
 }
 
+/// The targets of a test: what the user wrote, and where it leads.
+///
+/// Generators that send to socket addresses use [`addrs`](Self::addrs).
+/// Plugins get the [`names`](Self::names), the same way at the start and on
+/// every update.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Targets {
+    names: Vec<String>,
+    addrs: Vec<SocketAddr>,
+}
+
+impl Targets {
+    /// Check every target and, for the socket protocols, resolve it. Blocks
+    /// on DNS. Fails on the first bad target.
+    pub fn resolve(names: Vec<String>, protocol: Protocol) -> Result<Self> {
+        let addrs = match protocol {
+            Protocol::Http => {
+                for name in &names {
+                    check_target(name, protocol)?;
+                }
+                Vec::new()
+            }
+            _ => names
+                .iter()
+                .map(|t| resolve_target(t, protocol))
+                .collect::<Result<_>>()?,
+        };
+        Ok(Self { names, addrs })
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn into_names(self) -> Vec<String> {
+        self.names
+    }
+
+    /// One address per name. Empty for HTTP, where the client looks up hosts.
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+}
+
+/// HTTP targets, which need no resolution. They are not checked.
+impl From<Vec<String>> for Targets {
+    fn from(names: Vec<String>) -> Self {
+        Self {
+            names,
+            addrs: Vec::new(),
+        }
+    }
+}
+
 /// Resolve a `scheme://host:port` or `host:port` target. Blocks on DNS when
 /// the host is a name, so this must not be called from an I/O worker's
 /// request path.
+///
+/// A target is one address. When a name has several, the first IPv4 address
+/// is used, or the first of all if there is none: the order is the system
+/// resolver's, and the UDP and DNS executors send from IPv4 sockets. To spread
+/// load over all addresses of a name, list them as separate targets.
 pub fn resolve_target(target: &str, protocol: Protocol) -> Result<SocketAddr> {
     let addr = host_port(target, protocol)?;
-    addr.to_socket_addrs()
-        .map_err(|e| invalid(target, protocol, format!("cannot resolve: {e}")))?
-        .next()
-        .ok_or_else(|| invalid(target, protocol, "host name has no addresses"))
+    let found = addr
+        .to_socket_addrs()
+        .map_err(|e| invalid(target, protocol, format!("cannot resolve: {e}")))?;
+    choose_address(found).ok_or_else(|| invalid(target, protocol, "host name has no addresses"))
 }
 
-/// Resolve every target, failing on the first bad one.
-pub fn resolve_targets(targets: &[String], protocol: Protocol) -> Result<Vec<SocketAddr>> {
-    targets
-        .iter()
-        .map(|t| resolve_target(t, protocol))
-        .collect()
+fn choose_address(found: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    let mut first = None;
+    for addr in found {
+        if addr.is_ipv4() {
+            return Some(addr);
+        }
+        first.get_or_insert(addr);
+    }
+    first
 }
 
 fn invalid(target: &str, protocol: Protocol, why: impl std::fmt::Display) -> NetAnvilError {
@@ -109,6 +171,28 @@ mod tests {
         }
         let addr = resolve_target("udp://localhost:9", Protocol::Udp).unwrap();
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn one_address_is_chosen_and_ipv4_preferred() {
+        let choose = |addrs: &[&str]| {
+            choose_address(addrs.iter().map(|a| a.parse().unwrap())).map(|a| a.to_string())
+        };
+        let mixed = ["[2001:db8::1]:80", "192.0.2.1:80", "192.0.2.2:80"];
+        assert_eq!(choose(&mixed).unwrap(), "192.0.2.1:80");
+        let v6 = ["[2001:db8::1]:80", "[2001:db8::2]:80"];
+        assert_eq!(choose(&v6).unwrap(), "[2001:db8::1]:80");
+        assert_eq!(choose(&[]), None);
+    }
+
+    #[test]
+    fn targets_keep_the_names_next_to_the_addresses() {
+        let names = vec!["udp://localhost:9".to_string(), "127.0.0.1:7".into()];
+        let targets = Targets::resolve(names.clone(), Protocol::Udp).unwrap();
+        assert_eq!(targets.names(), names);
+        assert_eq!(targets.addrs().len(), 2);
+        assert_eq!(targets.addrs()[1].to_string(), "127.0.0.1:7");
+        assert!(Targets::resolve(names, Protocol::Http).is_err());
     }
 
     #[test]

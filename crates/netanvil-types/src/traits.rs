@@ -119,10 +119,15 @@ pub trait PacketCounterSource: Default {
 
     /// Declare every message still waiting for a reply lost.
     ///
-    /// Call once, before the last `take_packet_deltas` of a test: no reply
-    /// that arrives later can be observed, so leaving those messages
-    /// unaccounted would hide a target that stopped answering.
+    /// Called before the last `take_packet_deltas` of a test: no reply that
+    /// arrives later can be observed, so leaving those messages unaccounted
+    /// would hide a target that stopped answering. Must not count a message
+    /// again when its request ends afterwards.
     fn flush_outstanding(&self) {}
+
+    /// Stop tracking the messages sent so far, so that what becomes of them is
+    /// not counted. Called when the warmup ends.
+    fn forget_outstanding(&self) {}
 }
 
 /// No-op packet counter source for protocols that don't track packet loss.
@@ -176,6 +181,12 @@ pub trait MetricsCollector {
     /// Return everything recorded since the previous snapshot and start a new
     /// window.
     fn snapshot(&self) -> MetricsSnapshot;
+    /// Count messages still waiting for a reply as lost, see
+    /// [`PacketCounterSource::flush_outstanding`]. Default: there are none.
+    fn flush_outstanding(&self) {}
+    /// Do not count what becomes of the messages sent so far, see
+    /// [`PacketCounterSource::forget_outstanding`]. Default: there are none.
+    fn forget_outstanding(&self) {}
     /// Take back a snapshot whose contents have been consumed, so that its
     /// buffers can be reused. Its histograms must already be empty, see
     /// [`MetricsSnapshot::clear_histograms`]. Default: drop it.

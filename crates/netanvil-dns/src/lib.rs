@@ -6,11 +6,13 @@
 //! The [`DnsRequestSpec`] type lives in `netanvil-types` so that plugin
 //! crates can implement conversion traits without depending on compio.
 
+mod counter;
 pub mod executor;
 pub mod generator;
 pub mod transformer;
 pub mod wire;
 
+pub use counter::DnsPacketSource;
 pub use executor::{DnsConfig, DnsExecutor};
 pub use generator::SimpleDnsGenerator;
 pub use netanvil_types::dns_spec::{DnsQueryType, DnsRequestSpec};

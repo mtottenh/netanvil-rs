@@ -119,6 +119,16 @@ impl LossTracker {
         self.trim();
     }
 
+    /// Ignore what becomes of the datagrams sent so far.
+    pub fn forget(&mut self) {
+        for state in &mut self.window {
+            if matches!(state, State::Waiting | State::Optional) {
+                *state = State::Resolved;
+            }
+        }
+        self.trim();
+    }
+
     /// Counters since the last call.
     pub fn take_deltas(&mut self) -> PacketCounterDeltas {
         std::mem::take(&mut self.deltas)
@@ -156,6 +166,10 @@ impl PacketCounterSource for UdpPacketSource {
 
     fn flush_outstanding(&self) {
         self.0.borrow_mut().flush();
+    }
+
+    fn forget_outstanding(&self) {
+        self.0.borrow_mut().forget();
     }
 }
 
@@ -200,6 +214,29 @@ mod tests {
         assert_eq!(counts(&mut t), (0, 0, 4_000));
         t.flush();
         assert_eq!(counts(&mut t), (0, 0, 0));
+    }
+
+    #[test]
+    fn forgotten_datagrams_do_not_count_whatever_becomes_of_them() {
+        let mut t = LossTracker::new();
+        for _ in 0..3 {
+            send(&mut t);
+        }
+        let optional = t.reserve();
+        t.on_sent(optional, false);
+        let unsent = t.reserve();
+        t.take_deltas();
+
+        t.forget();
+        t.give_up(0);
+        assert_eq!(t.on_receive(1), Receipt::Stale);
+        assert_eq!(t.on_receive(optional), Receipt::Stale);
+        t.flush();
+        assert_eq!(counts(&mut t), (0, 0, 0));
+
+        t.on_sent(unsent, true);
+        t.flush();
+        assert_eq!(counts(&mut t), (1, 0, 1));
     }
 
     #[test]

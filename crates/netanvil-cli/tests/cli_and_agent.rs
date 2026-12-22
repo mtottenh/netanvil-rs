@@ -96,6 +96,32 @@ fn the_scheduler_argument_reaches_the_test() {
     }
 }
 
+#[test]
+fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
+    let _alone = alone();
+    let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let url = format!("udp://{}", server.local_addr().unwrap());
+    let args = "--payload ping --rps 100 --duration 500ms --drain-timeout 300ms --cores 1";
+    let run = |output| {
+        let mut all = vec!["test", "--url", &url, "--output", output];
+        all.extend(args.split(' '));
+        let output = cli(&all);
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let summary = String::from_utf8(run("text").stderr).unwrap();
+    for expected in [
+        "Abandoned:             50",
+        "Packet loss:         100.00% (50 of 50 datagrams got no reply)",
+    ] {
+        assert!(summary.contains(expected), "no {expected:?} in {summary}");
+    }
+    let json: serde_json::Value = serde_json::from_slice(&run("json").stdout).unwrap();
+    assert_eq!(json["packets_lost"], 50);
+    assert_eq!(json["packets_received"], 0);
+    assert_eq!(json["abandoned_requests"], 50);
+}
+
 /// Every case gives the arguments, the same thing as a configuration, and the
 /// difference it must make.
 #[test]

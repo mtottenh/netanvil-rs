@@ -28,6 +28,7 @@ v8 = ["dep:netanvil-plugin-v8"]
 [dev-dependencies]
 arrow-array = "58"
 arrow-ipc = "58"
+libc = { workspace = true }
 netanvil-test-servers = { workspace = true }
 postcard = { version = "1", features = ["use-std"] }
 serde_json = { workspace = true }

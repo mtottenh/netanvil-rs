@@ -19,7 +19,8 @@ pub struct TestResult {
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
     /// Response time percentiles: from the intended send time to completion,
-    /// including any delay inside the client. Timeouts are not included.
+    /// including any delay inside the client. Timeouts and requests that failed
+    /// before they were sent are not included.
     #[serde(serialize_with = "ser_duration_secs")]
     pub latency_p50: Duration,
     #[serde(serialize_with = "ser_duration_secs")]
@@ -44,6 +45,16 @@ pub struct TestResult {
     /// Requests that were sent or queued, but had no outcome when the drain
     /// timeout expired. Not part of `total_requests`.
     pub abandoned_requests: u64,
+    /// Datagrams sent in UDP and DNS tests. 0 for other protocols.
+    pub packets_sent: u64,
+    /// Datagrams that were answered.
+    pub packets_received: u64,
+    /// Datagrams whose reply did not arrive within the request timeout, or
+    /// until the drain timeout expired. The latter also count as abandoned
+    /// requests, but not as errors. Unlike `packets_sent`, this does not
+    /// include datagrams nobody expected a reply to, or that a test without a
+    /// drain left unanswered.
+    pub packets_lost: u64,
     pub request_rate: f64,
     pub error_rate: f64,
     /// Total bytes sent across all cores.
@@ -56,6 +67,15 @@ pub struct TestResult {
     pub throughput_recv_mbps: f64,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,
+}
+
+impl TestResult {
+    /// The fraction of datagrams that got no reply, among those with a known
+    /// outcome. `None` if there are none, as in tests of other protocols.
+    pub fn packet_loss(&self) -> Option<f64> {
+        let settled = self.packets_received + self.packets_lost;
+        (settled > 0).then(|| self.packets_lost as f64 / settled as f64)
+    }
 }
 
 fn ser_duration_secs<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {

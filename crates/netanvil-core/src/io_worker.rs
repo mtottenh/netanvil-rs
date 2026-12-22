@@ -285,6 +285,7 @@ where
         let mut next_report = Instant::now() + config.metrics_interval;
         // Set once dispatch has stopped.
         let mut drain_deadline: Option<Instant> = None;
+        let mut aborted = false;
 
         loop {
             if let Some(payload) = self.tasks.take_failure() {
@@ -313,7 +314,10 @@ where
                         inbox.requests_open = false;
                         drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
                     }
-                    WorkerControl::Abort => drain_deadline = Some(Instant::now()),
+                    WorkerControl::Abort => {
+                        drain_deadline = Some(Instant::now());
+                        aborted = true;
+                    }
                 }
             }
 
@@ -326,6 +330,8 @@ where
                 self.report(&config.metrics_tx, [0, 0]);
                 self.event_recorder.flush();
                 if warmup_ends {
+                    // Shared by both collectors.
+                    self.measured.metrics.forget_outstanding();
                     self.warming_up = false;
                 }
             }
@@ -396,6 +402,11 @@ where
             request_seq = self.request_seq,
             "io worker finished"
         );
+        // A message is lost if its reply did not come for the whole drain
+        // timeout. Without a drain, it may just have been sent.
+        if !aborted && !config.drain_timeout.is_zero() {
+            self.measured.metrics.flush_outstanding();
+        }
         // The last snapshot: whatever is still outstanding is final now.
         self.report(&config.metrics_tx, abandoned);
     }

@@ -135,7 +135,8 @@ UDP targets (_udp://HOST:PORT_) accept the same payload flags as TCP.
 
 Datagrams contain exactly the configured payload. A request that expects a reply
 has a socket to itself until the reply arrives. A datagram without a reply within
-*--timeout* is counted as lost.
+*--timeout* is counted as lost. At the end of the test, so is one without a reply
+when *--drain-timeout* expires. The summary shows the resulting packet loss.
 
 The number of sockets per core is bounded by its share of half the file
 descriptor limit (*ulimit -n*), and by 4096. When all are taken, a request that
@@ -146,6 +147,7 @@ seconds fails with a client-side error.
 # DNS OPTIONS
 
 DNS targets (_dns://HOST:PORT_) issue DNS queries and measure response time.
+Queries without a response are counted as lost, as described for UDP above.
 
 *--dns-domains* _LIST_
 	Comma-separated list of domain names to query. Queries are issued

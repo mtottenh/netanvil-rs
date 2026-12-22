@@ -130,6 +130,7 @@ gets its original affinity back when the test ends.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
    requests are cancelled and reported as abandoned, and connections are closed.
+   UDP and DNS datagrams without a reply by then count as lost.
 
 Every dispatched request ends up in exactly one of three counters: completed,
 dropped at the in-flight limit, or abandoned. A panic while executing a request
@@ -200,8 +201,10 @@ The histograms answer different questions:
 Rate controllers use the response time. If the client cannot keep up, a further
 increase would not reach the target, so backing off is the safe reaction; the
 service time would look healthy and invite an increase. Values above one hour
-are recorded as one hour and counted. Timeouts are counted, but are in neither
-histogram.
+are recorded as one hour and counted. Timeouts and requests that failed before
+they were sent, for example because the target refused the connection, are
+counted, but are in neither histogram: their duration says nothing about how fast
+the target answers.
 
 All four traits are defined in `netanvil-types`. They are `!Send` (except
 `RequestScheduler`, which must be `Send` because schedulers are created on the

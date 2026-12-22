@@ -893,6 +893,7 @@ impl Coordinator {
         let bytes_received = self.total_aggregate.bytes_received();
         let secs = measured_time.as_secs_f64().max(0.001);
         let service = self.total_aggregate.service_time_histogram();
+        let (packets_sent, packets_received, packets_lost) = self.total_aggregate.packet_counters();
 
         TestResult {
             total_requests,
@@ -909,6 +910,9 @@ impl Coordinator {
             service_time_p99: Duration::from_nanos(service.value_at_quantile(0.99)),
             service_time_max: Duration::from_nanos(service.max()),
             abandoned_requests: self.total_aggregate.abandoned_requests(),
+            packets_sent,
+            packets_received,
+            packets_lost,
             request_rate: total_requests as f64 / secs,
             error_rate: if total_requests > 0 {
                 self.total_aggregate.total_errors() as f64 / total_requests as f64

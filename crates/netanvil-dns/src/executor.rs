@@ -1,6 +1,7 @@
 //! DNS request executor implementing [`RequestExecutor`].
 
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
@@ -12,6 +13,7 @@ use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::RequestExecutor;
 
+use crate::counter::{DnsPacketSource, QueryCounter};
 use crate::wire::{self, Response, NXDOMAIN};
 
 /// Largest datagram UDP can carry. Servers are only asked for up to 4096
@@ -59,12 +61,12 @@ impl Default for DnsConfig {
 /// it does not, the error says why the datagram was not accepted. Over TCP,
 /// where only the server can send, it is an error at once.
 ///
-/// The status of the result is the RCODE. Only
-/// NOERROR and, unless configured otherwise, NXDOMAIN are successes; SERVFAIL,
+/// The status of the result is the RCODE. Only NOERROR and, unless configured otherwise, NXDOMAIN are successes; SERVFAIL,
 /// REFUSED and every other code mean that the server did not answer.
 pub struct DnsExecutor {
     config: DnsConfig,
     connect: ConnectOptions,
+    counter: Rc<QueryCounter>,
     receive_buffers: BufferCache,
 }
 
@@ -86,6 +88,7 @@ impl DnsExecutor {
                 source_addr: config.source_addr,
                 ..Default::default()
             },
+            counter: Rc::default(),
             receive_buffers: BufferCache::new(MAX_DATAGRAM),
             config,
         }
@@ -100,7 +103,11 @@ impl Default for DnsExecutor {
 
 impl RequestExecutor for DnsExecutor {
     type Spec = DnsRequestSpec;
-    type PacketSource = netanvil_types::NoopPacketSource;
+    type PacketSource = DnsPacketSource;
+
+    fn packet_counter_source(&self) -> Option<DnsPacketSource> {
+        Some(DnsPacketSource(self.counter.clone()))
+    }
 
     async fn execute(&self, spec: &DnsRequestSpec, context: &RequestContext) -> ExecutionResult {
         let attempt = Attempt::start();
@@ -150,6 +157,7 @@ impl DnsExecutor {
             .map_err(classify_connect)?;
         let BufResult(result, query) = socket.send(query).await;
         attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
+        let sent = self.counter.sent();
 
         let mut buf = self.receive_buffers.take();
         loop {
@@ -158,6 +166,7 @@ impl DnsExecutor {
             let len = result.map_err(|e| classify_io("receive", e))?;
             match wire::check_response(&query, &buf[..len]) {
                 Ok(response) => {
+                    sent.answered();
                     attempt.first_byte();
                     attempt.received(len as u64);
                     self.receive_buffers.give(buf);

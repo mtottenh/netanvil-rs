@@ -245,9 +245,11 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
 /// Errors that are counted, but whose duration says nothing about the target.
 ///
 /// The "latency" of a timeout is the configured limit. Recording it would
-/// corrupt p99 with 30-second sentinel values.
+/// corrupt p99 with 30-second sentinel values. A request that failed before it
+/// was sent tends to fail within microseconds, which would make a target that
+/// refuses connections look fast.
 fn has_no_latency(error: &ExecutionError) -> bool {
-    matches!(error, ExecutionError::Timeout)
+    matches!(error, ExecutionError::Timeout) || error.failed_before_send()
 }
 
 impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
@@ -255,13 +257,18 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         self.total_requests.set(self.total_requests.get() + 1);
         let total_delay_ns = self.record_scheduling_delay(result);
 
+        // Traffic counts whatever came of the request, e.g. the part of a
+        // response that arrived before a timeout.
+        self.bytes_sent
+            .set(self.bytes_sent.get() + result.bytes_sent);
+        self.bytes_received
+            .set(self.bytes_received.get() + result.response_size);
+
         if matches!(result.error, Some(ExecutionError::Timeout)) {
             self.timeout_count.set(self.timeout_count.get() + 1);
         }
         if result.error.as_ref().is_some_and(has_no_latency) {
             self.total_errors.set(self.total_errors.get() + 1);
-            self.bytes_sent
-                .set(self.bytes_sent.get() + result.bytes_sent);
             // Skip the histograms.
             return;
         }
@@ -276,11 +283,6 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         if is_error {
             self.total_errors.set(self.total_errors.get() + 1);
         }
-
-        self.bytes_sent
-            .set(self.bytes_sent.get() + result.bytes_sent);
-        self.bytes_received
-            .set(self.bytes_received.get() + result.response_size);
 
         // One sample per request in each histogram. The response time starts at
         // the intended send time, so a request that had to wait in the client
@@ -376,6 +378,14 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         if total.is_power_of_two() {
             tracing::error!(%error, total, "generate() failed; no request was sent");
         }
+    }
+
+    fn flush_outstanding(&self) {
+        self.packet_source.flush_outstanding();
+    }
+
+    fn forget_outstanding(&self) {
+        self.packet_source.forget_outstanding();
     }
 
     fn snapshot(&self) -> MetricsSnapshot {
@@ -533,6 +543,33 @@ mod tests {
         // After snapshot, counters are reset
         let snapshot2 = collector.snapshot();
         assert_eq!(snapshot2.total_requests, 0);
+    }
+
+    #[test]
+    fn requests_that_were_not_sent_are_errors_without_a_latency() {
+        use netanvil_types::ClientError;
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        let exhausted = ClientError::PoolExhausted { limit: 1 };
+        for error in [
+            ExecutionError::Connect("refused".into()),
+            ExecutionError::Tls("bad certificate".into()),
+            exhausted.into(),
+            ExecutionError::Timeout,
+        ] {
+            collector.record(&make_result(Duration::from_micros(10), Some(error)));
+        }
+        let snapshot = collector.snapshot();
+        assert_eq!((snapshot.total_requests, snapshot.total_errors), (4, 4));
+        assert_eq!(snapshot.timeout_count, 1);
+        assert!(snapshot.latency_histogram.is_empty());
+        assert!(snapshot.service_time_histogram.is_empty());
+        // Bytes that did arrive are traffic all the same.
+        assert_eq!(snapshot.bytes_received, 4 * 1024);
+
+        // It was sent, and the time to the broken response is real.
+        let broken = ExecutionError::Protocol("not a response".into());
+        collector.record(&make_result(Duration::from_millis(10), Some(broken)));
+        assert_eq!(collector.snapshot().latency_histogram.len(), 1);
     }
 
     #[test]

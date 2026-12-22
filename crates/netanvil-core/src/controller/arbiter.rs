@@ -11,11 +11,13 @@ use netanvil_types::{
 };
 use serde_json::json;
 
+use super::builder::ControlTiming;
 use super::ceiling::ProgressiveCeiling;
 use super::clock::Clock;
 use super::constraint::{Constraint, ConstraintClass, EvalContext, Evaluation, RateRequest};
 use super::floor::KnownGoodRate;
-use super::growth::Growth;
+use super::growth::{growth_ticks, Growth};
+use super::history::RateHistory;
 use super::policy_ticks;
 use super::threshold::EXTREME_SEVERITY;
 use super::trace::{ArbiterRecord, EvaluationRecord, Participation, TickRecord, TraceRecorder};
@@ -50,8 +52,7 @@ pub struct ArbiterConfig {
     pub cooldown: CooldownPolicyConfig,
     pub known_good: KnownGoodRate,
     pub limits: RateChangeLimitsConfig,
-    pub control_interval: Duration,
-    pub test_duration: Duration,
+    pub timing: ControlTiming,
     pub clock: Arc<dyn Clock>,
     pub trace: TraceRecorder,
 }
@@ -59,9 +60,15 @@ pub struct ArbiterConfig {
 /// The last backoff. Its effect shows up in the metrics only after the feedback
 /// delay; until then, cutting again would be a reaction to old news.
 struct Backoff {
-    /// When the rate reached the intended value, or when the violation was last
-    /// found to be shrinking.
-    settled_at: Instant,
+    /// When each constraint started to wait for the effect: when the rate
+    /// reached the intended value, or when its violation was last found to be
+    /// shrinking. The last entry is for missing completions.
+    waiting_since: Vec<Instant>,
+    /// Highest momentary severity of each constraint while it waited.
+    peak: Vec<f64>,
+    /// This cut did not wait for the effect of the one before. The same news
+    /// must not lead to a third.
+    escalated: bool,
     /// The known-good floor reduced this cut.
     floored: bool,
 }
@@ -84,10 +91,11 @@ pub struct Arbiter {
     cooldown: CooldownPolicyConfig,
     known_good: KnownGoodRate,
     limits: RateChangeLimitsConfig,
-    control_interval: Duration,
+    timing: ControlTiming,
 
     last_tick: Instant,
     last_increase: Option<Instant>,
+    history: RateHistory,
     /// Latest measured p99, as an estimate of how long requests take.
     latency: Duration,
     cooldown_until: Instant,
@@ -101,6 +109,10 @@ pub struct Arbiter {
     /// Average time from the first cut to the end of an episode, in seconds.
     recovery: Option<f64>,
     stalled_since: Option<Instant>,
+    /// At least one request has completed.
+    answered: bool,
+    /// The rate that caused the violation that is going on.
+    culprit: Option<f64>,
 
     binding: Option<usize>,
     backoff_count: u32,
@@ -124,7 +136,7 @@ impl Arbiter {
         let mut ceiling = ProgressiveCeiling::new(
             config.initial_rps.max(rate),
             bounds.max_rps,
-            config.test_duration / 2,
+            config.timing.test_duration / 2,
             config.clock.clone(),
         );
         if warmup_rps.is_none() {
@@ -141,9 +153,10 @@ impl Arbiter {
             cooldown: config.cooldown,
             known_good: config.known_good,
             limits: config.limits,
-            control_interval: config.control_interval,
+            timing: config.timing,
             last_tick: now,
             last_increase: None,
+            history: RateHistory::default(),
             latency: Duration::ZERO,
             cooldown_until: now,
             backoff: None,
@@ -151,6 +164,8 @@ impl Arbiter {
             episode: None,
             recovery: None,
             stalled_since: None,
+            answered: false,
+            culprit: None,
             binding: None,
             backoff_count: 0,
             ticks: 0,
@@ -172,9 +187,11 @@ impl Arbiter {
 
     /// Time until metrics show the effect of a rate change, without smoothing.
     fn delay(&self) -> Duration {
-        self.cooldown
-            .feedback_delay
-            .unwrap_or(self.control_interval + self.latency.min(MAX_LATENCY_DELAY))
+        self.cooldown.feedback_delay.unwrap_or(
+            self.timing.control_interval
+                + self.timing.metrics_delay
+                + self.latency.min(MAX_LATENCY_DELAY),
+        )
     }
 
     /// Same, for what the constraint in `slot` sees after its smoothing.
@@ -197,20 +214,39 @@ impl Arbiter {
             }
     }
 
+    /// How long requests may go unanswered before the target counts as stalled.
+    fn stall_patience(&self) -> Duration {
+        let patience = STALL_PATIENCE.max(self.delay() * 2);
+        if self.answered {
+            return patience;
+        }
+        // Nothing is known about the latency yet. A slow but healthy target
+        // answers at the latest when the requests would time out.
+        let timing = &self.timing;
+        patience.max(timing.request_timeout + timing.control_interval + timing.metrics_delay)
+    }
+
     /// Whether a cut requested by `slot` should happen now.
-    fn may_cut(&mut self, slot: usize, severity: f64, now: Instant) -> bool {
+    fn may_cut(&mut self, slot: usize, severity: f64, momentary: f64, now: Instant) -> bool {
         let delay = self.delay_for(slot);
         let at_last_cut = self.cut_severity[slot];
         let Some(backoff) = &mut self.backoff else {
             return true;
         };
-        if now.duration_since(backoff.settled_at) < delay {
-            return severity >= EXTREME_SEVERITY && severity >= ESCALATING * at_last_cut;
+        if now.duration_since(backoff.waiting_since[slot]) < delay {
+            // Old news: it may still get worse before the cut shows.
+            backoff.peak[slot] = backoff.peak[slot].max(momentary);
+            return !backoff.escalated
+                && severity >= EXTREME_SEVERITY
+                && severity >= ESCALATING * at_last_cut;
         }
-        if severity <= RECOVERING * at_last_cut {
+        let shrinking = severity <= RECOVERING * at_last_cut
+            || (severity >= EXTREME_SEVERITY && momentary < RECOVERING * backoff.peak[slot]);
+        if shrinking && momentary.is_finite() {
             // The cut works. Give it another delay, and judge the next step
             // from here.
-            backoff.settled_at = now;
+            backoff.waiting_since[slot] = now;
+            backoff.peak[slot] = momentary;
             self.cut_severity[slot] = severity;
             return false;
         }
@@ -243,16 +279,31 @@ impl Arbiter {
     }
 
     /// Bookkeeping for a new backoff.
-    fn start_backoff(&mut self, slot: usize, floored: bool, severities: &[f64], now: Instant) {
+    fn start_backoff(
+        &mut self,
+        slot: usize,
+        floored: bool,
+        severities: &[f64],
+        momentary: &[f64],
+        now: Instant,
+    ) {
         self.cut_severity.copy_from_slice(severities);
+        let delay = self.delay_for(slot);
+        let escalated = self
+            .backoff
+            .as_ref()
+            .is_some_and(|b| now.duration_since(b.waiting_since[slot]) < delay);
         self.backoff = Some(Backoff {
-            settled_at: now,
+            waiting_since: vec![now; severities.len()],
+            peak: momentary.to_vec(),
+            escalated,
             floored,
         });
         self.backoff_count += 1;
         if self.episode.is_none() {
             self.episode = Some(now);
-            self.growth.record_failure(self.rate);
+            self.growth
+                .record_failure(self.culprit.unwrap_or(self.rate));
         }
 
         let learned = self.recovery.map_or(Duration::ZERO, |secs| {
@@ -285,7 +336,7 @@ impl Arbiter {
         // A coordinator that was stalled must not cause a jump.
         let dt = now
             .duration_since(self.last_tick)
-            .min(self.control_interval * 2)
+            .min(self.timing.control_interval * 2)
             .as_secs_f64();
         self.last_tick = now;
         self.ticks += 1;
@@ -296,12 +347,16 @@ impl Arbiter {
             self.latency = Duration::from_nanos(ns);
         }
 
+        self.history.record(now, self.rate);
+        self.answered |= summary.total_requests > 0;
+
         // ── Evaluate ──
         let ctx = EvalContext {
             summary,
             now,
             dt,
             rate: self.rate,
+            history: &self.history,
             delay: self.delay(),
             last_increase: self.last_increase,
         };
@@ -329,8 +384,21 @@ impl Arbiter {
             .map(|e| e.map_or(0.0, |e| e.severity))
             .collect();
         severities.push(if stalled { EXTREME_SEVERITY } else { 0.0 });
+        let mut momentary: Vec<f64> = evaluations
+            .iter()
+            .map(|e| e.map_or(0.0, |e| e.momentary))
+            .collect();
+        momentary.push(severities[stall_slot]);
 
         let violated = stalled || evaluations.iter().flatten().any(|e| e.violated);
+        if !violated {
+            self.culprit = None;
+        } else if self.culprit.is_none() {
+            let worst = (0..severities.len())
+                .max_by(|a, b| severities[*a].total_cmp(&severities[*b]))
+                .unwrap_or(stall_slot);
+            self.culprit = self.history.rate_before(now, self.delay_for(worst));
+        }
         let healthy = !stalled
             && summary.total_requests > 0
             && evaluations.iter().any(Option::is_some)
@@ -365,7 +433,7 @@ impl Arbiter {
             tracing::info!(progress_pct = milestone, ceiling, "rate ceiling milestone");
         }
         let grown = if summary.total_requests > 0 && informed && now >= self.cooldown_until {
-            let limit = self.rate * (1.0 + self.limits.max_increase_pct).powf(policy_ticks(dt));
+            let limit = self.rate * (1.0 + self.limits.max_increase_pct).powf(growth_ticks(dt));
             self.growth
                 .grow(self.rate, dt)
                 .min(limit)
@@ -382,7 +450,7 @@ impl Arbiter {
         let mut desired = vec![None; self.constraints.len()];
         let mut cut: Option<(f64, usize, bool)> = None;
         let mut consider_cut = |this: &mut Self, slot: usize, factor: f64| {
-            if this.may_cut(slot, severities[slot], now) {
+            if this.may_cut(slot, severities[slot], momentary[slot], now) {
                 let (target, floored) = this.cut_target(slot, factor, severities[slot]);
                 if cut.map_or(true, |(lowest, ..)| target < lowest) {
                     cut = Some((target, slot, floored));
@@ -414,7 +482,7 @@ impl Arbiter {
         }
         if stalled {
             let since = *self.stalled_since.get_or_insert(now);
-            if now.duration_since(since) >= STALL_PATIENCE.max(self.delay() * 2) {
+            if now.duration_since(since) >= self.stall_patience() {
                 rate = rate.min(consider_cut(self, stall_slot, STALL_CUT));
             }
             binding = Some(stall_slot);
@@ -423,7 +491,7 @@ impl Arbiter {
         // ── Backoff ──
         let engaged = cut.is_some();
         if let Some((target, slot, floored)) = cut {
-            self.start_backoff(slot, floored, &severities, now);
+            self.start_backoff(slot, floored, &severities, &momentary, now);
             self.descent = Some(Descent {
                 target,
                 binding: slot,
@@ -444,14 +512,14 @@ impl Arbiter {
             .clamp(self.bounds.min_rps, self.bounds.max_rps);
         if let Some(descent) = &self.descent {
             if let Some(backoff) = &mut self.backoff {
-                backoff.settled_at = now;
+                backoff.waiting_since.fill(now);
             }
             if rate <= descent.target.max(self.bounds.min_rps) * 1.001 {
                 self.descent = None;
             }
         }
         for c in &mut self.constraints {
-            c.settle(rate);
+            c.settle(self.rate, rate);
         }
 
         tracing::debug!(
@@ -560,6 +628,8 @@ impl RateController for Arbiter {
         self.descent = None;
         self.episode = None;
         self.stalled_since = None;
+        self.culprit = None;
+        self.history.clear();
         self.cooldown_until = now;
         self.cut_severity.fill(0.0);
         self.known_good.restart_streak();

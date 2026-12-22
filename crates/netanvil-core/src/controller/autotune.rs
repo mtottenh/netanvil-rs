@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_types::POLICY_TICK;
 
+use super::smoothing::median;
+
 /// Step in ln(rate): at least 14% down, up to 33% if the metric is noisy.
 const MIN_STEP: f64 = 0.15;
 const MAX_STEP: f64 = 0.40;
@@ -18,6 +20,10 @@ const MAX_STEP: f64 = 0.40;
 /// change for steady.
 const BASELINE_SAMPLES: usize = 5;
 const BASELINE_SPAN: Duration = POLICY_TICK.saturating_mul(4);
+/// A noisy metric is averaged for longer, until the starting point is known this
+/// well relative to its value, or the samples run out.
+const BASELINE_ACCURACY: f64 = 0.03;
+const MAX_BASELINE_SAMPLES: usize = 60;
 /// The response is observed for at least this long, so that a few noisy windows
 /// do not pass for a complete one.
 const MIN_RESPONSE: Duration = POLICY_TICK.saturating_mul(4);
@@ -25,6 +31,17 @@ const MIN_RESPONSE: Duration = POLICY_TICK.saturating_mul(4);
 /// The test ends earlier if the response is complete.
 const MIN_INTERVALS: u32 = 12;
 const MIN_LIMIT: Duration = POLICY_TICK.saturating_mul(MIN_INTERVALS);
+/// ... and at least this many feedback delays, because it has to be seen to have
+/// ended.
+const MIN_DELAYS: u32 = 3;
+/// A response that has begun is followed for up to this many times the limit. An
+/// incomplete one hides both how strong and how slow the target reacts, and
+/// gains derived from it can be unstable.
+const MAX_EXTENSION: u32 = 4;
+/// Uncertainty of the response, relative to its size, that is good enough.
+const ACCURACY: f64 = 0.15;
+/// Limit of the change in ln(rate) that is derived from the fitted model alone.
+const MAX_CORRECTION: f64 = 0.2;
 /// Metric relative to target outside of which a test would not tell anything
 /// about the behaviour near the target, or would be unsafe to continue.
 const USEFUL_RANGE: std::ops::Range<f64> = 0.4..2.0;
@@ -120,9 +137,10 @@ pub struct StepTest {
     sign: f64,
     interval: Duration,
     limit: Duration,
-    started: Instant,
     base: f64,
     noise: f64,
+    /// Standard error of `base`.
+    base_error: f64,
     stage: Stage,
 }
 
@@ -140,10 +158,13 @@ impl StepTest {
             step: 0.0,
             sign: if rises_with_rate { 1.0 } else { -1.0 },
             interval,
-            limit: limit.max(interval * MIN_INTERVALS).max(MIN_LIMIT),
-            started: now,
+            limit: limit
+                .max(interval * MIN_INTERVALS)
+                .max(delay * MIN_DELAYS)
+                .max(MIN_LIMIT),
             base: 0.0,
             noise: 0.0,
+            base_error: 0.0,
             stage: Stage::Baseline {
                 valid_from: now + delay,
                 values: Vec::new(),
@@ -151,9 +172,24 @@ impl StepTest {
         }
     }
 
-    /// Longest time that the response is waited for.
-    pub fn limit(&self) -> Duration {
-        self.limit
+    /// How long the response has been waited for.
+    pub fn waited(&self, now: Instant) -> Duration {
+        match self.stage {
+            Stage::Response { since, .. } => now.duration_since(since),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// The rate at which the test started, near the setpoint.
+    pub fn base_rate(&self) -> f64 {
+        self.base_rate
+    }
+
+    /// The rate that meets the target according to `model`. The metric was close
+    /// to the target at the start, so this is a small correction.
+    pub fn target_rate(&self, model: &ProcessModel) -> f64 {
+        let correction = self.sign * (1.0 - self.base) / model.gain;
+        self.base_rate * correction.clamp(-MAX_CORRECTION, MAX_CORRECTION).exp()
     }
 
     fn test_rate(&self) -> f64 {
@@ -192,33 +228,44 @@ impl StepTest {
                 if !at(self.base_rate) {
                     return Progress::Interrupted("the rate was changed during the test");
                 }
-                if value.is_some_and(|v| v < USEFUL_RANGE.start) {
-                    return Progress::Interrupted("the metric fell far below the target");
-                }
                 if now > *valid_from {
                     values.extend(value);
                 }
+                // Not a single noisy window, but several.
+                let latest = &values[values.len().saturating_sub(3)..];
+                if latest.len() == 3 && median(latest.iter().copied()) < USEFUL_RANGE.start {
+                    return Progress::Interrupted("the metric fell far below the target");
+                }
                 let span = BASELINE_SPAN.as_secs_f64() / self.interval.as_secs_f64();
                 let wanted = BASELINE_SAMPLES.max(span.ceil() as usize);
-                if values.len() > wanted {
-                    values.remove(0);
-                }
-                let steady = values.len() == wanted && {
+                let steady = values.len() >= wanted && {
                     let (mean, dev) = mean_and_dev(values);
-                    let part = wanted / 3 + 1;
-                    let drift =
-                        mean_and_dev(&values[wanted - part..]).0 - mean_and_dev(&values[..part]).0;
+                    let part = values.len() / 3 + 1;
+                    let drift = mean_and_dev(&values[values.len() - part..]).0
+                        - mean_and_dev(&values[..part]).0;
                     self.base = mean;
                     self.noise = dev;
-                    mean > 0.0 && drift.abs() <= (0.02 * mean).max(dev)
+                    self.base_error = dev / (values.len() as f64).sqrt();
+                    // The noise that is left in the difference of two averages.
+                    let expected = dev * (2.0 * (2.0 / part as f64).sqrt()).min(1.0);
+                    mean > 0.0 && drift.abs() <= (0.02 * mean).max(expected)
                 };
-                if steady {
+                let accurate = self.base_error <= BASELINE_ACCURACY * self.base
+                    || values.len() >= wanted.max(MAX_BASELINE_SAMPLES);
+                if values.len() >= wanted && !steady {
+                    // The oldest value is the first to describe the past.
+                    values.remove(0);
+                }
+                if steady && accurate {
                     self.step = (8.0 * self.noise / self.base).clamp(MIN_STEP, MAX_STEP);
                     self.stage = Stage::Stepping { since: now };
                     let rate = self.test_rate();
                     return Progress::Running { rate };
                 }
-                if now.duration_since(self.started) > self.limit + (*valid_from - self.started) {
+                let patience = self
+                    .limit
+                    .max(self.interval * 2 * MAX_BASELINE_SAMPLES as u32);
+                if now.saturating_duration_since(*valid_from) > patience {
                     return Progress::Failed("the metric does not settle at a constant rate");
                 }
                 Progress::Running {
@@ -233,14 +280,15 @@ impl StepTest {
                 if let Some(v) = value {
                     points.push((elapsed.as_secs_f64(), self.sign * (self.base - v)));
                 }
-                self.judge(elapsed >= self.limit)
+                self.judge(elapsed)
                     .unwrap_or(Progress::Running { rate: test_rate })
             }
         }
     }
 
     /// Decide whether the response is complete.
-    fn judge(&self, out_of_time: bool) -> Option<Progress> {
+    fn judge(&self, elapsed: Duration) -> Option<Progress> {
+        let out_of_time = elapsed >= self.limit;
         let Stage::Response { points, .. } = &self.stage else {
             return None;
         };
@@ -256,23 +304,22 @@ impl StepTest {
         let end = mean(&points[n - part..]);
         let change = end - mean(&points[n - 2 * part..n - part]);
         // Both thirds and the baseline are averages; this is the noise in them.
-        let uncertainty = self.noise / (part as f64).sqrt();
+        let uncertainty = (self.noise.powi(2) / part as f64 + self.base_error.powi(2)).sqrt();
         // Until the response stands out from the noise, a flat signal only means
         // that the dead time has not passed yet.
         let visible = (2.0 * uncertainty).max(0.02 * self.base);
         let settled = points[n - 1].0 >= MIN_RESPONSE.as_secs_f64()
             && change.abs() <= (0.07 * end.abs()).max(1.5 * uncertainty);
 
-        if end > visible && (settled || out_of_time) {
-            // An unfinished response underestimates gain and time constant by
-            // about the same factor. The gains depend on their ratio, so it is
-            // usable.
-            return Some(Progress::Done(self.fit(points, end, uncertainty)));
+        if end > visible {
+            if settled && uncertainty <= ACCURACY * end {
+                return Some(Progress::Done(self.fit(points, end, uncertainty)));
+            }
+            return (elapsed >= self.limit * MAX_EXTENSION).then_some(Progress::Failed(
+                "the response of the metric is too slow or too noisy",
+            ));
         }
-        if !out_of_time {
-            return None;
-        }
-        Some(Progress::Failed(if end < -visible {
+        out_of_time.then_some(Progress::Failed(if end < -visible {
             "the metric moves against the expected direction"
         } else {
             "the metric does not respond to the rate"
@@ -301,6 +348,11 @@ impl StepTest {
         // Dead time plus time constant.
         let residence = (total - area(total) / end).clamp(0.0, total);
         let time_constant = (std::f64::consts::E * area(residence) / end).clamp(0.0, residence);
+        // The residence time is the difference of two long times, which noise in
+        // the averages behind them shifts by this much. A dead time that is
+        // taken for too short makes the loop unstable, so count it as such.
+        let n = points.len() as f64;
+        let timing_error = total * self.noise / end * (1.0 / n + 3.0 / n).sqrt();
 
         // Latency curves bend upwards, so the slope between the two test rates
         // is lower than the slope at the target. Extrapolating in log-log space
@@ -317,7 +369,7 @@ impl StepTest {
         ProcessModel {
             gain: slope.max(elasticity).max(0.5),
             time_constant,
-            dead_time: residence - time_constant,
+            dead_time: residence - time_constant + timing_error,
         }
     }
 }

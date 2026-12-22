@@ -666,10 +666,7 @@ fn autotuned_loop_settles_over_gains_lags_and_delays() {
                 let case = format!("dt {dt}, gain {process_gain}, lag {lag_s}, dead {dead_s}");
                 assert!(peak(&run) < 1700.0, "{case}: peak {:.0}", peak(&run));
                 let settled = settled_at(&run, 1000.0, 0.05);
-                // A dead time this much longer than the interval is a surprise
-                // on the way up: the rate overshoots before control starts.
-                let allowed = if dead_s > 10.0 { 800.0 } else { 300.0 };
-                assert!(settled < allowed, "{case}: settled at {settled}");
+                assert!(settled < 300.0, "{case}: settled at {settled}");
                 // Steps of the target, in both directions.
                 for ms in [150.0, 80.0] {
                     let ideal = 1000.0 * (ms / 100.0f64).powf(1.0 / process_gain);

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::{build_rate_controller, Clock, TestClock};
+use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
 use netanvil_types::{MetricsSummary, RateConfig};
 use serde_json::{json, Value};
 
@@ -19,10 +19,14 @@ fn replay(config: &Value, p99_ms: &[f64]) -> Vec<f64> {
     let clock = Arc::new(TestClock::new());
     let mut controller = build_rate_controller(
         &config,
-        interval,
+        // A test this short opens the progressive ceiling at once.
+        &ControlTiming {
+            control_interval: interval,
+            metrics_delay: Duration::ZERO,
+            request_timeout: Duration::from_secs(30),
+            test_duration: Duration::from_millis(2),
+        },
         clock.now(),
-        // Opens the progressive ceiling at once.
-        Duration::from_millis(2),
         clock.clone(),
         None,
     )

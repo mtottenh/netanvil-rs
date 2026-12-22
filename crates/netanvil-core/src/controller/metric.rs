@@ -3,10 +3,11 @@
 use std::time::Instant;
 
 use netanvil_types::{
-    InternalMetric, MetricRef, MetricsSummary, MissingSignalBehavior, SignalDirection, POLICY_TICK,
+    InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection, POLICY_TICK,
 };
 
 use super::constraint::EvalContext;
+use super::evidence::Evidence;
 
 /// Bytes per second in one Mbps.
 const BYTES_PER_MBIT: f64 = 125_000.0;
@@ -24,6 +25,8 @@ pub enum Reading {
 pub struct MetricSource {
     metric: MetricRef,
     last_seen: Instant,
+    /// Failure counts, for metrics that depend on them.
+    evidence: Evidence,
 }
 
 impl MetricSource {
@@ -31,6 +34,7 @@ impl MetricSource {
         Self {
             metric,
             last_seen: now,
+            evidence: Evidence::default(),
         }
     }
 
@@ -41,13 +45,22 @@ impl MetricSource {
         }
     }
 
-    pub fn reset_age(&mut self, now: Instant) {
+    /// Control was handed back after a break.
+    pub fn restart(&mut self, now: Instant) {
         self.last_seen = now;
+        self.evidence.clear();
     }
 
-    pub fn read(&mut self, ctx: &EvalContext) -> Reading {
+    /// The rate was reduced: failures counted so far belong to the old rate.
+    pub fn rate_was_cut(&mut self) {
+        self.evidence.clear();
+    }
+
+    /// Read the metric. If it is going to be compared with a `limit`, failure
+    /// fractions take into account how many requests they are based on.
+    pub fn read(&mut self, ctx: &EvalContext, limit: Option<f64>) -> Reading {
         let value = match &self.metric {
-            MetricRef::Internal(metric) => internal(metric, ctx.summary, ctx.rate),
+            MetricRef::Internal(metric) => internal(metric, ctx, limit, &mut self.evidence),
             MetricRef::External(ext) => ctx
                 .summary
                 .external_signals
@@ -74,18 +87,34 @@ impl MetricSource {
     }
 }
 
-fn internal(metric: &InternalMetric, s: &MetricsSummary, rate: f64) -> Option<f64> {
-    match metric {
-        InternalMetric::LatencyP50 => latency_ms(s, s.latency_p50_ns, 0.50),
-        InternalMetric::LatencyP90 => latency_ms(s, s.latency_p90_ns, 0.90),
-        InternalMetric::LatencyP99 => latency_ms(s, s.latency_p99_ns, 0.99),
-        InternalMetric::ErrorRate => (s.total_requests > 0).then_some(s.error_rate * 100.0),
-        InternalMetric::TimeoutFraction => {
-            (s.total_requests > 0).then(|| s.timeout_count as f64 / s.total_requests as f64)
+fn internal(
+    metric: &InternalMetric,
+    ctx: &EvalContext,
+    limit: Option<f64>,
+    evidence: &mut Evidence,
+) -> Option<f64> {
+    let s = ctx.summary;
+    let total = s.total_requests as f64;
+    // `unit` is what a fraction of 1 is called in the unit of the metric.
+    let mut fraction = |failed: f64, total: f64, unit: f64| {
+        if total <= 0.0 {
+            return None;
         }
+        let value = match limit {
+            Some(limit) => evidence.judge(ctx.now, failed, total, limit / unit),
+            None => failed / total,
+        };
+        Some(value * unit)
+    };
+    match metric {
+        InternalMetric::LatencyP50 => latency_ms(ctx, s.latency_p50_ns, 0.50, evidence),
+        InternalMetric::LatencyP90 => latency_ms(ctx, s.latency_p90_ns, 0.90, evidence),
+        InternalMetric::LatencyP99 => latency_ms(ctx, s.latency_p99_ns, 0.99, evidence),
+        InternalMetric::ErrorRate => fraction(s.error_rate * total, total, 100.0),
+        InternalMetric::TimeoutFraction => fraction(s.timeout_count as f64, total, 1.0),
         InternalMetric::InFlightDropFraction => {
-            let attempted = rate * s.window_duration.as_secs_f64();
-            (attempted > 0.0).then(|| s.in_flight_drops as f64 / attempted)
+            let attempted = ctx.rate * s.window_duration.as_secs_f64();
+            fraction(s.in_flight_drops as f64, attempted, 1.0)
         }
         InternalMetric::ThroughputSend => s.throughput_send_bps.map(|v| v / BYTES_PER_MBIT),
         InternalMetric::ThroughputRecv => s.throughput_recv_bps.map(|v| v / BYTES_PER_MBIT),
@@ -95,9 +124,19 @@ fn internal(metric: &InternalMetric, s: &MetricsSummary, rate: f64) -> Option<f6
 /// Requests that time out have no recorded latency. When they are more than the
 /// part of the distribution above the percentile, the percentile itself lies
 /// among them: it is longer than the timeout, not what the survivors show.
-fn latency_ms(s: &MetricsSummary, recorded_ns: Option<u64>, quantile: f64) -> Option<f64> {
-    if s.timeout_count as f64 > s.total_requests as f64 * (1.0 - quantile) {
-        return Some(f64::INFINITY);
+fn latency_ms(
+    ctx: &EvalContext,
+    recorded_ns: Option<u64>,
+    quantile: f64,
+    evidence: &mut Evidence,
+) -> Option<f64> {
+    let s = ctx.summary;
+    if s.total_requests > 0 {
+        let tail = 1.0 - quantile;
+        let (timeouts, total) = (s.timeout_count as f64, s.total_requests as f64);
+        if evidence.judge(ctx.now, timeouts, total, tail) > tail {
+            return Some(f64::INFINITY);
+        }
     }
     recorded_ns.map(|ns| ns as f64 / 1e6)
 }

@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_core::clock::{Clock, TestClock};
-use netanvil_core::{build_rate_controller, StaticRateController, StepRateController};
+use netanvil_core::{
+    build_rate_controller, ControlTiming, StaticRateController, StepRateController,
+};
 use netanvil_types::{MetricsSummary, RateConfig, RateController};
 use serde_json::{json, Value};
 
@@ -261,9 +263,13 @@ impl Adaptive {
         let test_duration = Duration::from_millis(2);
         let controller = build_rate_controller(
             &config,
-            INTERVAL,
+            &ControlTiming {
+                control_interval: INTERVAL,
+                metrics_delay: Duration::ZERO,
+                request_timeout: Duration::from_secs(30),
+                test_duration: test_duration,
+            },
             clock.now(),
-            test_duration,
             clock.clone(),
             None,
         )
@@ -439,9 +445,13 @@ fn invalid_configuration_is_an_error() {
         let parsed: RateConfig = serde_json::from_value(config.clone()).unwrap();
         let built = build_rate_controller(
             &parsed,
-            INTERVAL,
+            &ControlTiming {
+                control_interval: INTERVAL,
+                metrics_delay: Duration::ZERO,
+                request_timeout: Duration::from_secs(30),
+                test_duration: Duration::from_secs(60),
+            },
             clock.now(),
-            Duration::from_secs(60),
             clock.clone(),
             None,
         );

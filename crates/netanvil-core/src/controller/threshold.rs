@@ -22,6 +22,9 @@ pub const EXTREME_SEVERITY: f64 = 3.0;
 /// Severities are capped here so that one absurd sample cannot occupy a
 /// smoother for minutes.
 const MAX_SEVERITY: f64 = 10.0;
+/// Where a signal that should be high is capped, relative to its limit, for the
+/// same reason. Anything above `1 / SLOW_FROM` is equally fine.
+const PLENTY: f64 = 2.0;
 /// Extra time a mild violation must last if we did not cause it.
 const FOREIGN_PATIENCE: Duration = POLICY_TICK.saturating_mul(3);
 /// Warmup windows needed to derive a limit from the baseline.
@@ -32,6 +35,10 @@ enum Limit {
     /// To be derived from latencies seen at the warmup rate.
     Pending {
         rule: BaselineMultiplier,
+        /// The warmup rate. Latency at a higher rate is not a baseline.
+        rate: f64,
+        /// Windows ending before this may show an earlier, higher rate.
+        valid_from: Option<Instant>,
         samples: Vec<f64>,
     },
 }
@@ -51,11 +58,13 @@ pub struct ThresholdConstraint {
 }
 
 impl ThresholdConstraint {
-    /// `config` must have passed `RateConfig::validate`.
+    /// `config` must have passed `RateConfig::validate`. `warmup_rate` is where
+    /// a limit relative to the baseline is learned.
     pub fn new(
         config: &ThresholdConstraintConfig,
         class: ConstraintClass,
         smoother: Smoother,
+        warmup_rate: f64,
         now: Instant,
     ) -> Self {
         Self {
@@ -69,6 +78,8 @@ impl ThresholdConstraint {
                     threshold_from_baseline,
                 } => Limit::Pending {
                     rule: threshold_from_baseline.clone(),
+                    rate: warmup_rate,
+                    valid_from: None,
                     samples: Vec::new(),
                 },
             },
@@ -81,20 +92,41 @@ impl ThresholdConstraint {
     }
 
     fn severity(&self, value: f64, limit: f64) -> f64 {
-        let severity = match self.source.direction() {
-            SignalDirection::HigherIsWorse => value / limit,
+        match self.source.direction() {
+            SignalDirection::HigherIsWorse => value.max(0.0) / limit,
             SignalDirection::LowerIsWorse if value > 0.0 => limit / value,
-            SignalDirection::LowerIsWorse => MAX_SEVERITY,
-        };
-        severity.clamp(0.0, MAX_SEVERITY)
+            SignalDirection::LowerIsWorse => f64::INFINITY,
+        }
+    }
+
+    /// Bound a value to the range in which severities differ, so that a single
+    /// bad sample is forgotten after a few good ones, whichever way it is off.
+    fn plausible(&self, value: f64, limit: f64) -> f64 {
+        match self.source.direction() {
+            SignalDirection::HigherIsWorse => value.clamp(0.0, limit * MAX_SEVERITY),
+            SignalDirection::LowerIsWorse => value.clamp(limit / MAX_SEVERITY, limit * PLENTY),
+        }
     }
 
     /// Collect a baseline sample.
     fn learn_limit(&mut self, ctx: &EvalContext) {
-        let Limit::Pending { samples, .. } = &mut self.limit else {
+        let Limit::Pending {
+            rate,
+            valid_from,
+            samples,
+            ..
+        } = &mut self.limit
+        else {
             return;
         };
-        if let Reading::Value(ms) = self.source.read(ctx) {
+        if ctx.rate > *rate * 1.01 {
+            *valid_from = Some(ctx.now + ctx.delay);
+            return;
+        }
+        if valid_from.is_some_and(|t| ctx.now < t) {
+            return;
+        }
+        if let Reading::Value(ms) = self.source.read(ctx, None) {
             if ms.is_finite() {
                 samples.push(ms);
             }
@@ -103,7 +135,7 @@ impl ThresholdConstraint {
 
     /// Set the limit once there are enough baseline samples.
     fn finish_baseline(&mut self) {
-        let Limit::Pending { rule, samples } = &self.limit else {
+        let Limit::Pending { rule, samples, .. } = &self.limit else {
             return;
         };
         if samples.len() < BASELINE_SAMPLES {
@@ -165,20 +197,22 @@ impl Constraint for ThresholdConstraint {
         self.finish_baseline();
         let limit = match self.limit {
             Limit::Known(limit) => limit,
-            Limit::Pending { .. } => {
+            Limit::Pending { rate, .. } => {
                 // Growing without knowing the limit would be a guess, so stay
-                // at the warmup rate until the baseline is known.
+                // at the warmup rate until the baseline is known, or go back to
+                // it if control was handed over at a higher one.
                 self.learn_limit(ctx);
-                return Evaluation::hold_without_data(0.0);
+                return Evaluation {
+                    request: RateRequest::Track(rate.min(ctx.rate)),
+                    ..Evaluation::hold_without_data(0.0)
+                };
             }
         };
 
-        let severity = match self.source.read(ctx) {
+        let (severity, momentary) = match self.source.read(ctx, Some(limit)) {
             Reading::Value(value) => {
-                // Keep the raw value finite and bounded for the smoother.
-                let value = value.min(limit * MAX_SEVERITY);
-                let smoothed = self.smoother.smooth(value);
-                self.severity(smoothed, limit)
+                let smoothed = self.smoother.smooth(self.plausible(value, limit));
+                (self.severity(smoothed, limit), self.severity(value, limit))
             }
             Reading::Gap => return Evaluation::hold_without_data(self.last_severity),
             Reading::Lost(behavior) => {
@@ -209,6 +243,7 @@ impl Constraint for ThresholdConstraint {
         Evaluation {
             request,
             severity,
+            momentary,
             violated: severity >= 1.0,
             healthy: severity < 1.0,
         }
@@ -218,8 +253,14 @@ impl Constraint for ThresholdConstraint {
         self.learn_limit(ctx);
     }
 
+    fn settle(&mut self, before: f64, applied: f64) {
+        if applied < 0.95 * before {
+            self.source.rate_was_cut();
+        }
+    }
+
     fn on_resume(&mut self, now: Instant) {
-        self.source.reset_age(now);
+        self.source.restart(now);
         self.smoother.reset();
         self.violated_since = None;
     }

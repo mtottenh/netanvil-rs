@@ -536,9 +536,13 @@ where
     // nothing to clean up.
     let rate_controller = crate::build_rate_controller(
         &config.rate,
-        control_interval,
+        &crate::ControlTiming {
+            control_interval,
+            metrics_delay: Duration::ZERO,
+            request_timeout: config.connections.request_timeout,
+            test_duration: config.duration,
+        },
         start_time,
-        config.duration,
         crate::clock::system_clock(),
         config.control_trace.as_deref(),
     )?;

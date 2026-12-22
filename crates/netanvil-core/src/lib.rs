@@ -41,7 +41,7 @@ pub type GeneratorFactory = GenericGeneratorFactory<netanvil_types::HttpRequestS
 /// HTTP-specific transformer factory (backward compatible alias).
 pub type TransformerFactory = GenericTransformerFactory<netanvil_types::HttpRequestSpec>;
 
-pub use controller::builder::build_rate_controller;
+pub use controller::builder::{build_rate_controller, ControlTiming};
 pub use controller::clock::{self, Clock, SystemClock, TestClock};
 pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
 pub use controller::{Arbiter, StaticRateController, StepRateController};

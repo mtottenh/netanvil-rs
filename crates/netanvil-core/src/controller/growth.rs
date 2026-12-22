@@ -4,6 +4,13 @@ use netanvil_types::{CongestionAvoidanceConfig, IncreasePolicyConfig};
 
 use super::policy_ticks;
 
+/// Policy ticks of growth that one update after `dt` seconds may add. The first
+/// sign that the rate is too high comes with the next update, so the size of a
+/// step is limited however long the interval is.
+pub fn growth_ticks(dt: f64) -> f64 {
+    policy_ticks(dt).min(1.0)
+}
+
 /// Applies the increase policy and remembers the rate at which the target
 /// tends to fail, so that growth slows down before reaching it again.
 pub struct Growth {
@@ -21,7 +28,7 @@ impl Growth {
 
     /// The rate that `rate` grows to in `dt` seconds.
     pub fn grow(&self, rate: f64, dt: f64) -> f64 {
-        let ticks = policy_ticks(dt);
+        let ticks = growth_ticks(dt);
         match &self.policy {
             IncreasePolicyConfig::Additive { increment } => rate + increment * ticks,
             IncreasePolicyConfig::Multiplicative {

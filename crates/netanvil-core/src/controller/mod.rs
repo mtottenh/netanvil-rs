@@ -25,8 +25,10 @@ pub mod builder;
 mod ceiling;
 pub mod clock;
 pub mod constraint;
+mod evidence;
 mod floor;
 mod growth;
+mod history;
 mod metric;
 pub mod setpoint;
 pub mod smoothing;
@@ -85,6 +87,7 @@ fn lost_signal(
     constraint::Evaluation {
         request,
         severity,
+        momentary: severity,
         violated: behavior == MissingSignalBehavior::Backoff,
         healthy: false,
     }

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::{build_rate_controller, Clock, TestClock};
+use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
 use netanvil_types::{MetricsSummary, RateConfig, RateController};
 use serde_json::{json, Value};
 
@@ -146,13 +146,21 @@ pub type Run = Vec<(f64, f64)>;
 
 impl Loop {
     pub fn new(config: Value, dt: f64, test_secs: f64) -> Self {
+        Self::with_metrics_delay(config, dt, test_secs, 0.0)
+    }
+
+    pub fn with_metrics_delay(config: Value, dt: f64, test_secs: f64, delay: f64) -> Self {
         let config: RateConfig = serde_json::from_value(config).expect("config");
         let clock = Arc::new(TestClock::new());
         let controller = build_rate_controller(
             &config,
-            Duration::from_secs_f64(dt),
+            &ControlTiming {
+                control_interval: Duration::from_secs_f64(dt),
+                metrics_delay: Duration::from_secs_f64(delay),
+                request_timeout: Duration::from_secs(30),
+                test_duration: Duration::from_secs_f64(test_secs),
+            },
             clock.now(),
-            Duration::from_secs_f64(test_secs),
             clock.clone(),
             None,
         )

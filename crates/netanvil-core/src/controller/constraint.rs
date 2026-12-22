@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use netanvil_types::MetricsSummary;
 use serde::{Deserialize, Serialize};
 
+use super::history::RateHistory;
+
 /// What a constraint sees when it is evaluated.
 pub struct EvalContext<'a> {
     pub summary: &'a MetricsSummary,
@@ -13,6 +15,8 @@ pub struct EvalContext<'a> {
     pub dt: f64,
     /// The rate that was applied while `summary` was measured.
     pub rate: f64,
+    /// Rates of earlier windows, up to and including this one.
+    pub history: &'a RateHistory,
     /// Time from a rate change until unsmoothed metrics show its effect.
     pub delay: Duration,
     /// When the rate last went up.
@@ -54,6 +58,9 @@ pub struct Evaluation {
     /// Metric relative to its limit or target: 1.0 is at the limit, above is
     /// worse.
     pub severity: f64,
+    /// Same for this window alone, without smoothing and upper bound. Shows
+    /// whether a violation that is off the scale shrinks.
+    pub momentary: f64,
     /// The limit is exceeded. Not set by a setpoint that tracks its target,
     /// because it is expected to move around it.
     pub violated: bool,
@@ -67,6 +74,7 @@ impl Evaluation {
         Self {
             request: RateRequest::Hold,
             severity: last_severity,
+            momentary: last_severity,
             violated: false,
             healthy: false,
         }
@@ -87,8 +95,9 @@ pub trait Constraint {
 
     fn evaluate(&mut self, ctx: &EvalContext) -> Evaluation;
 
-    /// Learn what rate was applied, whoever decided it.
-    fn settle(&mut self, _applied: f64) {}
+    /// Learn what rate will be applied next, whoever decided it, and which one
+    /// it replaces.
+    fn settle(&mut self, before: f64, applied: f64);
 
     /// Called instead of `evaluate` during warmup, unless the constraint is
     /// catastrophic.

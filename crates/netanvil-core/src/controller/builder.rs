@@ -21,13 +21,51 @@ use super::step_rate::StepRateController;
 use super::threshold::ThresholdConstraint;
 use super::trace::TraceRecorder;
 
+/// The timing of the loop that a controller works in.
+#[derive(Debug, Clone)]
+pub struct ControlTiming {
+    /// How often `update` will be called. It sets how smoothers sample and how
+    /// much delay the feedback loop has.
+    pub control_interval: Duration,
+    /// Time from the end of a measurement window until the controller sees its
+    /// metrics, and from its decision until the rate changes. Zero in a local
+    /// test.
+    pub metrics_delay: Duration,
+    /// When a request without an answer is given up. Until the target has
+    /// answered for the first time, it is given this long.
+    pub request_timeout: Duration,
+    /// The adaptive controller raises its ceiling over half of the test.
+    pub test_duration: Duration,
+}
+
+impl ControlTiming {
+    fn check(&self) -> netanvil_types::Result<()> {
+        // Sums of these are added to an `Instant`.
+        const MAX: Duration = Duration::from_secs(365 * 24 * 3600);
+        for (name, duration) in [
+            ("control interval", self.control_interval),
+            ("metrics delay", self.metrics_delay),
+            ("request timeout", self.request_timeout),
+        ] {
+            if duration > MAX {
+                return Err(NetAnvilError::Config(format!(
+                    "{name} must not be longer than 365 days, got {duration:?}"
+                )));
+            }
+        }
+        if self.control_interval.is_zero() {
+            return Err(NetAnvilError::Config(
+                "control interval must be longer than zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Build a `Box<dyn RateController>` from a [`RateConfig`].
 ///
 /// This is the single source of truth for `RateConfig` -> `RateController`
 /// mapping, used by both the local engine and the distributed leader.
-///
-/// `control_interval` is how often `update` will be called. It sets how
-/// smoothers sample and how much delay the feedback loop has.
 ///
 /// # Errors
 ///
@@ -35,18 +73,13 @@ use super::trace::TraceRecorder;
 /// control trace file cannot be created.
 pub fn build_rate_controller(
     rate: &RateConfig,
-    control_interval: Duration,
+    timing: &ControlTiming,
     start_time: Instant,
-    test_duration: Duration,
     clock: Arc<dyn Clock>,
     trace_path: Option<&str>,
 ) -> netanvil_types::Result<Box<dyn RateController>> {
     rate.validate()?;
-    if control_interval.is_zero() {
-        return Err(NetAnvilError::Config(
-            "control interval must be longer than zero".into(),
-        ));
-    }
+    timing.check()?;
 
     let RateConfig::Adaptive {
         bounds,
@@ -89,7 +122,7 @@ pub fn build_rate_controller(
     Ok(Box::new(Arbiter::new(ArbiterConfig {
         constraints: constraints
             .iter()
-            .map(|c| build_constraint(c, control_interval, now))
+            .map(|c| build_constraint(c, rate.initial_rps(), timing.control_interval, now))
             .collect(),
         initial_rps: initial_rps.unwrap_or_else(|| rate.initial_rps()),
         bounds: bounds.clone(),
@@ -98,8 +131,7 @@ pub fn build_rate_controller(
         cooldown: cooldown.clone().unwrap_or_default(),
         known_good: KnownGoodRate::new(floor.clone().unwrap_or_default(), now),
         limits: rate_change_limits.clone().unwrap_or_default(),
-        control_interval,
-        test_duration,
+        timing: timing.clone(),
         clock,
         trace,
     })))
@@ -119,6 +151,7 @@ fn default_increase() -> IncreasePolicyConfig {
 
 fn build_constraint(
     config: &ConstraintConfig,
+    start_rate: f64,
     interval: Duration,
     now: Instant,
 ) -> Box<dyn Constraint> {
@@ -132,6 +165,7 @@ fn build_constraint(
                 c,
                 constraint_class(c),
                 Smoother::new(&smoother, interval),
+                start_rate,
                 now,
             ))
         }

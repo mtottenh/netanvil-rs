@@ -65,6 +65,9 @@ impl TcpExecutor {
         }
     }
 
+    /// # Panics
+    /// If the policy's `connection_lifetime` has invalid parameters;
+    /// `TestConfig::validate` rejects those.
     pub fn with_pool(timeout: Duration, max_connections: usize, policy: ConnectionPolicy) -> Self {
         let lifecycle = match &policy {
             ConnectionPolicy::Mixed {

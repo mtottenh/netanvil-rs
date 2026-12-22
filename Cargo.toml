@@ -53,7 +53,7 @@ version = "0.1.36"
 edition = "2021"
 authors = ["NetAnvil-RS Contributors"]
 license = "MIT"
-rust-version = "1.75"
+rust-version = "1.89"
 
 [workspace.dependencies]
 # Async runtime (thread-per-core, io_uring) — using local fork for linked SQE support

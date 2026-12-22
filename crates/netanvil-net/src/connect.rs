@@ -11,12 +11,30 @@ use compio::net::{SocketOpts, TcpStream, UdpSocket};
 /// hiccup in the client would show up as packet loss on the network.
 const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
+/// How many sockets each core may reasonably hold open: half of the file
+/// descriptors this process may use, spread over the cores. The other half is
+/// left to connections of other kinds, files, and the control plane.
+pub fn socket_budget() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer is to a valid, writable struct.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    let descriptors = if rc == 0 { limit.rlim_cur } else { 1024 };
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    // The upper bound is about local ports, of which there are 28k by default.
+    (usize::try_from(descriptors).unwrap_or(usize::MAX) / 2 / cores).clamp(64, 4096)
+}
+
 /// How client sockets are created.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// Set `TCP_NODELAY`. On by default: Nagle's algorithm combined with
-    /// delayed ACKs adds up to 40 ms that the server did not cause.
-    pub nodelay: bool,
+    /// `TCP_NODELAY`. `None` chooses by the kind of traffic: on where requests
+    /// wait for replies, since Nagle's algorithm combined with delayed ACKs
+    /// adds up to 40 ms that the server did not cause; off for one-way
+    /// streams, where a packet per write would only cost throughput.
+    pub nodelay: Option<bool>,
     /// `SO_LINGER` for TCP. `Some(Duration::ZERO)` resets connections on
     /// close, which avoids `TIME_WAIT` and so stretches the local port range
     /// in connect-per-request tests. `None` leaves the kernel default.
@@ -29,7 +47,7 @@ pub struct ConnectOptions {
 impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
-            nodelay: true,
+            nodelay: None,
             linger: None,
             source_addr: None,
         }
@@ -37,9 +55,25 @@ impl Default for ConnectOptions {
 }
 
 impl ConnectOptions {
-    /// Open a TCP connection to `target`.
+    /// Open a TCP connection to `target` for requests and replies.
     pub async fn connect_tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        let mut opts = SocketOpts::new().nodelay(self.nodelay);
+        self.connect_with_nodelay(target, self.nodelay.unwrap_or(true))
+            .await
+    }
+
+    /// Open a TCP connection to `target` for a stream of data that nothing on
+    /// this side waits for the effect of.
+    pub async fn connect_tcp_stream(&self, target: SocketAddr) -> io::Result<TcpStream> {
+        self.connect_with_nodelay(target, self.nodelay.unwrap_or(false))
+            .await
+    }
+
+    async fn connect_with_nodelay(
+        &self,
+        target: SocketAddr,
+        nodelay: bool,
+    ) -> io::Result<TcpStream> {
+        let mut opts = SocketOpts::new().nodelay(nodelay);
         if let Some(linger) = self.linger {
             opts = opts.linger(linger);
         }
@@ -124,9 +158,12 @@ mod tests {
 
         let stream = ConnectOptions::default().connect_tcp(target).await.unwrap();
         assert!(stream.nodelay().unwrap());
+        let opts = ConnectOptions::default();
+        let stream = opts.connect_tcp_stream(target).await.unwrap();
+        assert!(!stream.nodelay().unwrap());
 
         let opts = ConnectOptions {
-            nodelay: false,
+            nodelay: Some(false),
             linger: Some(Duration::ZERO),
             source_addr: Some("127.0.0.2".parse().unwrap()),
         };

@@ -350,7 +350,9 @@ pub enum TargetMetric {
 /// Connection pool and timeout settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
-    /// Maximum concurrent connections per core
+    /// Maximum concurrent connections per core. TCP and Redis apply it to each
+    /// target separately, so that a stalled target does not take connections
+    /// away from the others.
     pub max_connections_per_core: usize,
     /// TCP connect timeout
     pub connect_timeout: Duration,

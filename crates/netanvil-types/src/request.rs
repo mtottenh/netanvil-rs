@@ -108,7 +108,8 @@ pub enum ExecutionError {
 }
 
 impl ExecutionError {
-    /// Whether the request failed before any of it reached the target.
+    /// Whether the request failed before any of it reached the target, or, for
+    /// `PoolExhausted`, spent most of its time not getting there.
     ///
     /// Such a request has no response latency. `timing.total` only says how
     /// long the failure took to detect, so recording it in a latency histogram
@@ -124,9 +125,9 @@ impl ExecutionError {
 /// Reasons the load generator could not issue a request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
-    /// Every connection the pool may open stayed busy for the whole request
-    /// timeout.
-    #[error("connection pool exhausted (limit of {limit} per core)")]
+    /// The request timed out while every connection the pool may open was busy,
+    /// or shortly after it finally got one.
+    #[error("connection pool exhausted (all {limit} in use)")]
     PoolExhausted { limit: usize },
 
     /// No free local port (or local address) for a new connection.

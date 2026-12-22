@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Once;
 
 use compio::buf::BufResult;
 use compio::io::AsyncRead;
@@ -70,12 +71,29 @@ impl Reusable for TcpConn {
             // Data that no request is waiting for would be mistaken for the
             // next reply.
             Inbound::Replies(reader) => {
-                reader.buffered().is_empty() && probe(&self.stream) == SocketState::Quiet
+                let state = probe(&self.stream);
+                if state == SocketState::Readable {
+                    warn_unrequested();
+                }
+                reader.buffered().is_empty() && state == SocketState::Quiet
             }
             Inbound::Stream(_) => probe(&self.stream) != SocketState::Dead,
             Inbound::Drained(drain) => !drain.is_closed(),
         }
     }
+}
+
+/// A server that sends more than it was asked for costs a connection per
+/// request, which must not go unnoticed. Too late to fail the request the data
+/// belongs to.
+fn warn_unrequested() {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "the server sent data after a complete reply; such connections are replaced. \
+             Check that --framing matches its protocol"
+        );
+    });
 }
 
 /// Reads and counts everything the server sends.

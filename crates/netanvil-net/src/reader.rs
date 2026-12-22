@@ -66,12 +66,21 @@ impl StreamReader {
     }
 
     /// Consume exactly `n` bytes, reading as needed and discarding them.
-    pub async fn skip<S: AsyncRead>(&mut self, stream: &mut S, n: usize) -> io::Result<()> {
+    /// `progress` is told about bytes as they are consumed.
+    pub async fn skip<S: AsyncRead>(
+        &mut self,
+        stream: &mut S,
+        n: usize,
+        mut progress: impl FnMut(usize),
+    ) -> io::Result<()> {
         let mut left = n;
         loop {
             let take = left.min(self.buffered().len());
-            self.consume(take);
-            left -= take;
+            if take > 0 {
+                self.consume(take);
+                left -= take;
+                progress(take);
+            }
             if left == 0 {
                 return Ok(());
             }
@@ -90,17 +99,33 @@ impl StreamReader {
         Ok(out)
     }
 
-    /// Consume everything up to and including `delimiter`, and return the
-    /// number of bytes before it. Fails if that is more than `max`.
+    /// Consume everything up to and including `delimiter`. Fails if there are
+    /// more than `max` bytes before it. `progress` is told about those bytes
+    /// as they are consumed.
     pub async fn skip_until<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         delimiter: &[u8],
         max: usize,
-    ) -> io::Result<usize> {
-        let len = self.fill_until(stream, delimiter, max).await?;
-        self.consume(len + delimiter.len());
-        Ok(len)
+        mut progress: impl FnMut(usize),
+    ) -> io::Result<()> {
+        let mut left = max;
+        loop {
+            let found = find(self.buffered(), delimiter);
+            // The delimiter may straddle this read and the next.
+            let before =
+                found.unwrap_or((self.buffered().len() + 1).saturating_sub(delimiter.len()));
+            left = left.checked_sub(before).ok_or_else(|| too_long(max))?;
+            if before > 0 {
+                self.consume(before);
+                progress(before);
+            }
+            if found.is_some() {
+                self.consume(delimiter.len());
+                return Ok(());
+            }
+            self.fill(stream, 0).await?;
+        }
     }
 
     /// Read until `delimiter` is buffered, without consuming anything, and
@@ -172,8 +197,12 @@ mod tests {
     async fn delimiter_split_across_reads() {
         let mut s = Chunks::new(&[b"ab", b"c\r", b"\nde\r\nf"]);
         let mut r = StreamReader::new();
-        assert_eq!(r.skip_until(&mut s, b"\r\n", 100).await.unwrap(), 3);
-        assert_eq!(r.skip_until(&mut s, b"\r\n", 100).await.unwrap(), 2);
+        for expected in [3, 2] {
+            let mut len = 0;
+            let skip = r.skip_until(&mut s, b"\r\n", 100, |n| len += n);
+            skip.await.unwrap();
+            assert_eq!(len, expected);
+        }
         assert_eq!(r.buffered(), b"f");
     }
 
@@ -181,7 +210,7 @@ mod tests {
     async fn delimiter_limit_is_enforced() {
         let mut s = Chunks::new(&[b"abcdef", b"ghi\n"]);
         let mut r = StreamReader::new();
-        let e = r.skip_until(&mut s, b"\n", 4).await.unwrap_err();
+        let e = r.skip_until(&mut s, b"\n", 4, |_| ()).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -190,7 +219,7 @@ mod tests {
         let mut s = Chunks::new(&[b"abc", b"defgh"]);
         let mut r = StreamReader::new();
         assert_eq!(r.take(&mut s, 5).await.unwrap(), b"abcde");
-        r.skip(&mut s, 2).await.unwrap();
+        r.skip(&mut s, 2, |_| ()).await.unwrap();
         assert_eq!(r.buffered(), b"h");
     }
 
@@ -198,7 +227,9 @@ mod tests {
     async fn eof_is_an_error() {
         let mut s = Chunks::new(&[b"abc"]);
         let mut r = StreamReader::new();
-        let e = r.skip(&mut s, 4).await.unwrap_err();
+        let mut received = 0;
+        let e = r.skip(&mut s, 4, |n| received += n).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(received, 3);
     }
 }

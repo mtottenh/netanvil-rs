@@ -83,7 +83,8 @@ fn unsupported_width(width: u8) -> ExecutionError {
     ))
 }
 
-/// Read one framed response and return its payload length.
+/// Read one framed response, reporting its payload bytes to `progress` as they
+/// arrive.
 ///
 /// `sent` is the number of bytes written, which is what a raw echo returns.
 /// `max_bytes` limits responses whose size the server decides. Bytes beyond
@@ -94,13 +95,14 @@ pub async fn read_framed<S: AsyncRead>(
     framing: &TcpFraming,
     sent: usize,
     max_bytes: usize,
-) -> io::Result<usize> {
+    progress: impl FnMut(usize),
+) -> io::Result<()> {
     match framing {
-        TcpFraming::Raw => {
-            reader.skip(stream, sent).await?;
-            Ok(sent)
+        TcpFraming::Raw => reader.skip(stream, sent, progress).await,
+        TcpFraming::Delimiter(delimiter) => {
+            let skip = reader.skip_until(stream, delimiter, max_bytes, progress);
+            skip.await
         }
-        TcpFraming::Delimiter(delimiter) => reader.skip_until(stream, delimiter, max_bytes).await,
         TcpFraming::LengthPrefixed { width } => {
             let header = reader.take(stream, *width as usize).await?;
             let len = header
@@ -112,13 +114,24 @@ pub async fn read_framed<S: AsyncRead>(
                     format!("response of {len} bytes exceeds the limit of {max_bytes}"),
                 ));
             }
-            reader.skip(stream, len).await?;
-            Ok(len)
+            reader.skip(stream, len, progress).await
         }
-        TcpFraming::FixedSize(size) => {
-            reader.skip(stream, *size).await?;
-            Ok(*size)
+        TcpFraming::FixedSize(size) => reader.skip(stream, *size, progress).await,
+    }
+}
+
+/// What to tell the user when replies do not end where `framing` expects.
+pub fn mismatch_hint(framing: &TcpFraming) -> &'static str {
+    match framing {
+        TcpFraming::Raw => {
+            "raw framing expects the server to echo the request; \
+             use --framing for servers with replies of their own"
         }
+        TcpFraming::Delimiter(_) => "no delimiter arrived; check --framing and --delimiter",
+        TcpFraming::LengthPrefixed { .. } => {
+            "the reply does not match its length prefix; check --framing"
+        }
+        TcpFraming::FixedSize(_) => "the reply is not of the fixed size; check --framing",
     }
 }
 
@@ -202,8 +215,10 @@ mod tests {
         let mut stream = &b"\0\x05helloNEXT"[..];
         let mut reader = StreamReader::new();
         let framing = TcpFraming::LengthPrefixed { width: 2 };
-        let len = read_framed(&mut stream, &mut reader, &framing, 0, 100).await;
-        assert_eq!(len.unwrap(), 5);
+        let mut len = 0;
+        let read = read_framed(&mut stream, &mut reader, &framing, 0, 100, |n| len += n);
+        read.await.unwrap();
+        assert_eq!(len, 5);
         assert_eq!(reader.buffered(), b"NEXT");
     }
 
@@ -212,7 +227,7 @@ mod tests {
         let mut stream = &b"\xff\xff\xff\xff"[..];
         let framing = TcpFraming::LengthPrefixed { width: 4 };
         let mut reader = StreamReader::new();
-        let e = read_framed(&mut stream, &mut reader, &framing, 0, 100).await;
+        let e = read_framed(&mut stream, &mut reader, &framing, 0, 100, |_| ()).await;
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

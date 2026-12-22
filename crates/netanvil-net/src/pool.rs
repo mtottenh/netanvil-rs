@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::attempt::Attempt;
 use crate::oneshot::{oneshot, Receiver, Sender};
 
 /// A connection that can sit idle in a [`Pool`].
@@ -180,6 +181,17 @@ impl<K: Key, C: Reusable> Pool<K, C> {
     /// Like [`acquire`](Self::acquire), but `None` instead of waiting.
     pub fn try_acquire(&self, key: &K) -> Option<Checkout<K, C>> {
         self.take_or_open(&self.scope(key), key)
+    }
+
+    /// Like [`acquire`](Self::acquire), reporting a wait to `attempt`.
+    pub async fn acquire_for(&self, key: &K, attempt: &Attempt) -> Checkout<K, C> {
+        if let Some(checkout) = self.try_acquire(key) {
+            return checkout;
+        }
+        attempt.queued(self.limit());
+        let checkout = self.acquire(key).await;
+        attempt.dequeued();
+        checkout
     }
 
     fn scope(&self, key: &K) -> Rc<Scope<K, C>> {

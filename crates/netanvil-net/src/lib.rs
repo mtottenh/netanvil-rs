@@ -21,9 +21,9 @@ mod oneshot;
 mod pool;
 mod reader;
 
-pub use attempt::Attempt;
+pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
-pub use connect::ConnectOptions;
+pub use connect::{socket_budget, ConnectOptions};
 pub use error::{classify_connect, classify_io, invalid_request};
 pub use health::{probe, SocketState};
 pub use oneshot::{oneshot, Receiver, Sender};

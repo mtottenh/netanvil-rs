@@ -1,6 +1,6 @@
 //! Bookkeeping for one request, from dispatch to `ExecutionResult`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,14 @@ pub struct Attempt {
     start: Instant,
     queue: Cell<Option<Queue>>,
     tcp_connect: Cell<Duration>,
+    write_started_at: Cell<Option<Instant>>,
     sent_at: Cell<Option<Instant>>,
     first_byte_at: Cell<Option<Instant>>,
     bytes_sent: Cell<u64>,
     bytes_received: Cell<u64>,
+    last_byte_at: Cell<Option<Instant>>,
+    framed_reply: Cell<Option<FramedReply>>,
+    ignored: RefCell<Option<String>>,
     status: Cell<Option<u16>>,
 }
 
@@ -34,6 +38,17 @@ struct Queue {
     left: Option<Instant>,
 }
 
+/// A reply whose end is found by a rule the user chose, and may have chosen
+/// wrongly.
+#[derive(Clone, Copy)]
+struct FramedReply {
+    expected: Option<u64>,
+    hint: &'static str,
+}
+
+/// A reply that made no progress for this long did not merely arrive slowly.
+pub const REPLY_STALLED: Duration = Duration::from_secs(1);
+
 impl Attempt {
     /// Start the latency clock.
     pub fn start() -> Self {
@@ -41,10 +56,14 @@ impl Attempt {
             start: Instant::now(),
             queue: Cell::new(None),
             tcp_connect: Cell::new(Duration::ZERO),
+            write_started_at: Cell::new(None),
             sent_at: Cell::new(None),
             first_byte_at: Cell::new(None),
             bytes_sent: Cell::new(0),
             bytes_received: Cell::new(0),
+            last_byte_at: Cell::new(None),
+            framed_reply: Cell::new(None),
+            ignored: RefCell::default(),
             status: Cell::new(None),
         }
     }
@@ -73,6 +92,13 @@ impl Attempt {
         self.tcp_connect.set(self.tcp_connect.get() + elapsed);
     }
 
+    /// The request is written while the reply may already be arriving. If it
+    /// does, there is no moment at which the request was sent and the reply had
+    /// not begun, so the time to first byte is measured from here.
+    pub fn write_started(&self) {
+        self.write_started_at.set(Some(Instant::now()));
+    }
+
     /// `bytes` of request were handed to the kernel.
     pub fn sent(&self, bytes: u64) {
         self.bytes_sent.set(self.bytes_sent.get() + bytes);
@@ -88,9 +114,36 @@ impl Attempt {
         }
     }
 
-    /// `bytes` of response were received.
+    /// `bytes` of response were received. Called as they arrive, so that a
+    /// request that fails halfway reports what it got.
     pub fn received(&self, bytes: u64) {
         self.bytes_received.set(self.bytes_received.get() + bytes);
+        self.last_byte_at.set(Some(Instant::now()));
+    }
+
+    /// Bytes of response received so far.
+    pub fn bytes_received(&self) -> u64 {
+        self.bytes_received.get()
+    }
+
+    /// The end of the reply is about to be looked for. If the reply starts but
+    /// never ends, the timeout is reported with what arrived and with `hint`,
+    /// because the cause is probably not a slow server.
+    pub fn framed_reply(&self, expected: Option<u64>, hint: &'static str) {
+        self.framed_reply.set(Some(FramedReply { expected, hint }));
+    }
+
+    /// Something arrived that is not the response. The request goes on waiting,
+    /// but if it times out, the error says `why` this was not accepted.
+    pub fn ignored(&self, why: String) {
+        self.ignored.replace(Some(why));
+    }
+
+    /// Whether part of the reply arrived, but nothing in the last `duration`.
+    pub fn stalled_for(&self, duration: Duration) -> bool {
+        self.last_byte_at
+            .get()
+            .is_some_and(|at| at.elapsed() >= duration)
     }
 
     /// Protocol-level status of the response.
@@ -112,18 +165,29 @@ impl Attempt {
         self.finish(context, error)
     }
 
-    /// Tell a slow target from a client that had no connection to spare. A
-    /// request that got one too late to send anything counts as the latter if
-    /// it spent most of its time waiting.
+    /// Tell a slow target from a client that had no connection to spare. If
+    /// the request spent most of its time waiting for a connection, the wait is
+    /// to blame, whatever it still managed to do with the rest.
     fn timed_out(&self, timeout: Duration) -> ExecutionError {
-        match self.queue.get() {
-            Some(queue)
-                if self.sent_at.get().is_none()
-                    && !queue
-                        .left
-                        .is_some_and(|left| left - queue.since <= timeout / 2) =>
+        if let Some(queue) = self.queue.get() {
+            if queue
+                .left
+                .map_or(true, |left| left - queue.since > timeout / 2)
             {
-                ClientError::PoolExhausted { limit: queue.limit }.into()
+                return ClientError::PoolExhausted { limit: queue.limit }.into();
+            }
+        }
+        if let Some(why) = self.ignored.take() {
+            return ExecutionError::Protocol(format!("timed out; not accepted: {why}"));
+        }
+        match self.framed_reply.get() {
+            Some(reply) if self.stalled_for(REPLY_STALLED.min(timeout / 2)) => {
+                let received = self.bytes_received.get();
+                let of = reply.expected.map_or(String::new(), |n| format!(" of {n}"));
+                ExecutionError::Protocol(format!(
+                    "timed out with an incomplete reply, {received}{of} bytes: {}",
+                    reply.hint
+                ))
             }
             _ => ExecutionError::Timeout,
         }
@@ -132,6 +196,10 @@ impl Attempt {
     fn finish(&self, context: &RequestContext, error: Option<ExecutionError>) -> ExecutionResult {
         let end = Instant::now();
         let first_byte = self.first_byte_at.get();
+        let ttfb = first_byte.map_or(Duration::ZERO, |at| {
+            let sent = self.sent_at.get().filter(|sent| *sent <= at);
+            at - sent.or(self.write_started_at.get()).unwrap_or(self.start)
+        });
         ExecutionResult {
             request_id: context.request_id,
             intended_time: context.intended_time,
@@ -140,9 +208,7 @@ impl Attempt {
             dispatch_time: context.dispatch_time,
             timing: TimingBreakdown {
                 tcp_connect: self.tcp_connect.get(),
-                time_to_first_byte: first_byte.map_or(Duration::ZERO, |at| {
-                    at.saturating_duration_since(self.sent_at.get().unwrap_or(self.start))
-                }),
+                time_to_first_byte: ttfb,
                 content_transfer: first_byte
                     .map_or(Duration::ZERO, |at| end.saturating_duration_since(at)),
                 total: end - self.start,
@@ -218,5 +284,70 @@ mod tests {
                 limit: 3
             }))
         ));
+    }
+
+    #[compio::test]
+    async fn timeout_after_a_long_wait_is_pool_exhaustion_even_if_sent() {
+        let a = Attempt::start();
+        let r = a
+            .run(&context(), Duration::from_millis(50), async {
+                a.queued(3);
+                compio::time::sleep(Duration::from_millis(30)).await;
+                a.dequeued();
+                a.sent(10);
+                std::future::pending().await
+            })
+            .await;
+        assert!(matches!(
+            r.error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
+        ));
+    }
+
+    #[compio::test]
+    async fn reply_that_never_ends_is_reported_with_what_arrived() {
+        for (progresses, stalled) in [(false, true), (true, false)] {
+            let a = Attempt::start();
+            let r = a
+                .run(&context(), Duration::from_millis(200), async {
+                    a.framed_reply(Some(64), "check the framing");
+                    a.received(3);
+                    // A reply that still makes progress is just slow.
+                    while progresses {
+                        compio::time::sleep(Duration::from_millis(1)).await;
+                        a.received(1);
+                    }
+                    std::future::pending().await
+                })
+                .await;
+            match r.error {
+                Some(ExecutionError::Protocol(m)) if stalled => {
+                    assert!(m.ends_with("3 of 64 bytes: check the framing"), "{m}")
+                }
+                Some(ExecutionError::Timeout) if !stalled => {}
+                other => panic!("{other:?}"),
+            }
+            assert!(r.response_size >= 3);
+        }
+    }
+
+    #[compio::test]
+    async fn first_byte_during_the_write_is_measured_from_its_start() {
+        let a = Attempt::start();
+        let pause = Duration::from_millis(5);
+        let r = a
+            .run(&context(), Duration::from_secs(5), async {
+                compio::time::sleep(pause).await; // e.g. connecting
+                a.write_started();
+                compio::time::sleep(pause).await;
+                a.first_byte();
+                compio::time::sleep(pause).await;
+                a.sent(10);
+                Ok(())
+            })
+            .await;
+        let t = r.timing;
+        assert!(t.time_to_first_byte >= pause);
+        assert!(t.time_to_first_byte + t.content_transfer + pause <= t.total);
     }
 }

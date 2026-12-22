@@ -3,10 +3,12 @@
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::future::{select, Either};
 use netanvil_tcp::{
     ConnectOptions, SimpleTcpGenerator, TcpConfig, TcpExecutor, TcpFraming, TcpRequestSpec,
     TcpTestMode,
@@ -68,6 +70,27 @@ fn echo(mut stream: TcpStream, reply: impl Fn(&mut TcpStream, &[u8]) -> std::io:
 
 fn echo_server() -> Server {
     serve(|s, _| echo(s, |s, data| s.write_all(data)))
+}
+
+fn silent_server() -> Server {
+    serve(|mut s, _| while let Ok(1..) = s.read(&mut [0; 65536]) {})
+}
+
+fn test_server() -> netanvil_test_servers::TestServer {
+    netanvil_test_servers::TestServer::builder()
+        .tcp(0)
+        .workers(1)
+        .pin_cores(false)
+        .build()
+}
+
+fn assert_protocol_error(result: &ExecutionResult, parts: &[&str]) {
+    let Some(ExecutionError::Protocol(message)) = &result.error else {
+        panic!("{:?}", result.error);
+    };
+    for part in parts {
+        assert!(message.contains(part), "{part:?} not in {message:?}");
+    }
 }
 
 fn context() -> RequestContext {
@@ -170,18 +193,58 @@ async fn each_target_gets_its_own_requests() {
     let targets = servers.iter().map(|s| s.addr).collect();
     let mut generator = SimpleTcpGenerator::new(targets, b"ping".to_vec(), TcpFraming::Raw, true);
 
-    // With room for both, and with a limit that forces them to share a slot.
-    for (limit, expected_connections) in [(10, 1), (1, 5)] {
-        let before: Vec<_> = servers.iter().map(|s| s.accepted.load(SeqCst)).collect();
+    let executor = pool_of(1, TIMEOUT);
+    for _ in 0..10 {
+        run_ok(&executor, &generator.generate(&context())).await;
+    }
+    for server in &servers {
+        assert_eq!(server.accepted.load(SeqCst), 1);
+    }
+}
+
+#[compio::test]
+async fn saturated_pool_keeps_its_connections_with_any_number_of_targets() {
+    let (limit, concurrency) = (4, 64);
+    for targets in [1, 2, 4] {
+        let servers: Vec<_> = (0..targets).map(|_| echo_server()).collect();
         let executor = pool_of(limit, TIMEOUT);
-        for _ in 0..10 {
-            run_ok(&executor, &generator.generate(&context())).await;
-        }
-        for (server, before) in servers.iter().zip(before) {
-            let new = server.accepted.load(SeqCst) - before;
-            assert_eq!(new, expected_connections, "limit {limit}");
+        join_all((0..concurrency).map(|task| {
+            let (executor, servers) = (&executor, &servers);
+            async move {
+                for i in 0..20 {
+                    let target = servers[(task + i) % targets].addr;
+                    run_ok(executor, &echo_spec(target, b"ping")).await;
+                }
+            }
+        }))
+        .await;
+        for server in &servers {
+            let accepted = server.accepted.load(SeqCst);
+            assert!(
+                accepted <= limit,
+                "{accepted} connections, {targets} targets"
+            );
         }
     }
+}
+
+#[compio::test]
+async fn stalled_target_does_not_delay_others() {
+    let silent = silent_server();
+    let healthy = echo_server();
+    let executor = pool_of(1, TIMEOUT);
+    let (stalled, spec) = (
+        echo_spec(silent.addr, b"ping"),
+        echo_spec(healthy.addr, b"ping"),
+    );
+    let stalled = join_all((0..3).map(|_| run(&executor, &stalled)));
+    let healthy = async {
+        for _ in 0..20 {
+            run_ok(&executor, &spec).await;
+        }
+    };
+    let (healthy, stalled) = (pin!(healthy), pin!(stalled));
+    assert!(matches!(select(healthy, stalled).await, Either::Left(_)));
 }
 
 #[compio::test]
@@ -213,15 +276,21 @@ async fn slots_are_released_after_a_stall() {
 
 #[compio::test]
 async fn cancelled_request_releases_its_slot() {
-    let server = echo_server();
-    let silent = serve(|mut s, _| while let Ok(1..) = s.read(&mut [0; 64]) {});
+    // Answers on all but the first connection.
+    let server = serve(|mut s, index| {
+        if index == 0 {
+            while let Ok(1..) = s.read(&mut [0; 64]) {}
+        } else {
+            echo(s, |s, data| s.write_all(data));
+        }
+    });
     let executor = pool_of(1, TIMEOUT);
-    let spec = echo_spec(silent.addr, b"ping");
+    let spec = echo_spec(server.addr, b"ping");
     let short = Duration::from_millis(20);
     assert!(compio::time::timeout(short, run(&executor, &spec))
         .await
         .is_err());
-    run_ok(&executor, &echo_spec(server.addr, b"ping")).await;
+    run_ok(&executor, &spec).await;
 }
 
 #[compio::test]
@@ -249,12 +318,13 @@ async fn waiting_for_a_connection_counts_as_latency() {
 
 #[compio::test]
 async fn never_getting_a_connection_is_a_client_error() {
-    let silent = serve(|mut s, _| while let Ok(1..) = s.read(&mut [0; 64]) {});
+    let silent = silent_server();
     let executor = pool_of(1, Duration::from_millis(50));
     let spec = echo_spec(silent.addr, b"ping");
     let results = join_all((0..2).map(|_| run(&executor, &spec))).await;
 
     assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
+    // It may get the connection of the first one just before its own timeout.
     let exhausted = &results[1];
     let error = exhausted.error.as_ref().unwrap();
     assert!(
@@ -265,25 +335,85 @@ async fn never_getting_a_connection_is_a_client_error() {
         "{error:?}"
     );
     assert!(error.failed_before_send());
-    assert_eq!(exhausted.bytes_sent, 0);
+    assert_eq!(exhausted.response_size, 0);
     assert!(exhausted.timing.total >= Duration::from_millis(50));
 }
 
 #[compio::test]
-async fn connection_with_surplus_data_is_not_reused() {
+async fn reply_shorter_than_the_request_says_so() {
+    // Not an echo server.
+    let server = serve(|s, _| echo(s, |s, _| s.write_all(b"ok\n")));
+    let executor = pool_of(1, Duration::from_millis(200));
+    let r = run(&executor, &echo_spec(server.addr, b"12345678")).await;
+    assert_protocol_error(&r, &["3 of 8 bytes", "--framing"]);
+    assert_eq!((r.bytes_sent, r.response_size), (8, 3));
+}
+
+#[compio::test]
+async fn reply_cut_short_by_a_close_says_so() {
+    let server = serve(|mut s, _| {
+        let _ = s.read(&mut [0; 64]);
+        let _ = s.write_all(b"ok\n");
+    });
+    let r = run(&pool_of(1, TIMEOUT), &echo_spec(server.addr, b"12345678")).await;
+    assert_protocol_error(&r, &["closed by peer after 3 bytes", "--framing"]);
+    assert_eq!(r.response_size, 3);
+}
+
+#[compio::test]
+async fn unterminated_reply_says_so() {
+    let server = serve(|s, _| echo(s, |s, _| s.write_all(b"no newline")));
+    let spec = TcpRequestSpec {
+        framing: TcpFraming::Delimiter(b"\n".to_vec()),
+        ..echo_spec(server.addr, b"12345678")
+    };
+    let r = run(&pool_of(1, Duration::from_millis(200)), &spec).await;
+    assert_protocol_error(&r, &["10 bytes", "--delimiter"]);
+}
+
+#[compio::test]
+async fn reply_longer_than_the_request_is_an_error() {
+    let server = serve(|s, _| echo(s, |s, _| s.write_all(b"+PONG\r\n")));
+    let executor = pool_of(1, TIMEOUT);
+    for _ in 0..3 {
+        let r = run(&executor, &echo_spec(server.addr, b"PING")).await;
+        assert_protocol_error(&r, &["3 bytes received after", "4 bytes", "--framing"]);
+    }
+}
+
+#[compio::test]
+async fn surplus_that_arrives_late_is_not_the_next_reply() {
     let server = serve(|s, _| {
         echo(s, |s, data| {
             s.write_all(data)?;
+            std::thread::sleep(Duration::from_millis(5));
             s.write_all(b"surplus")
         })
     });
     let executor = pool_of(1, TIMEOUT);
     for i in 1..=3 {
         run_ok(&executor, &echo_spec(server.addr, b"ping")).await;
-        // The surplus may arrive with the reply or after it.
-        compio::time::sleep(Duration::from_millis(20)).await;
+        compio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(server.accepted.load(SeqCst), i);
     }
+}
+
+#[compio::test]
+async fn first_byte_of_an_echo_that_overlaps_the_write_is_timed() {
+    let pause = Duration::from_millis(20);
+    let server = serve(move |mut s, _| {
+        // Reply to the first byte long before taking the rest.
+        let mut buf = vec![0; 65536];
+        s.read_exact(&mut buf[..1]).unwrap();
+        std::thread::sleep(pause);
+        s.write_all(&buf[..1]).unwrap();
+        std::thread::sleep(pause);
+        echo(s, |s, data| s.write_all(data))
+    });
+    let payload = vec![0; 16 * 1024 * 1024];
+    let r = run_ok(&pool_of(1, TIMEOUT), &echo_spec(server.addr, &payload)).await;
+    assert!(r.timing.time_to_first_byte >= pause, "{:?}", r.timing);
+    assert!(r.timing.content_transfer >= pause, "{:?}", r.timing);
 }
 
 #[compio::test]
@@ -366,11 +496,7 @@ async fn ignored_replies_do_not_stall_the_connection() {
 
 #[compio::test]
 async fn bidir_counts_received_bytes_and_closes_its_socket() {
-    let server = netanvil_test_servers::TestServer::builder()
-        .tcp(0)
-        .workers(1)
-        .pin_cores(false)
-        .build();
+    let server = test_server();
     let spec = TcpRequestSpec {
         mode: TcpTestMode::Bidir,
         request_size: 100,
@@ -397,11 +523,7 @@ async fn bidir_counts_received_bytes_and_closes_its_socket() {
 
 #[compio::test]
 async fn rr_sizes_match_on_client_and_server() {
-    let server = netanvil_test_servers::TestServer::builder()
-        .tcp(0)
-        .workers(1)
-        .pin_cores(false)
-        .build();
+    let server = test_server();
     let mut generator = SimpleTcpGenerator::new(
         vec![server.tcp_addr().unwrap()],
         b"payload".to_vec(),
@@ -462,6 +584,114 @@ async fn fixed_rr_sizes_add_nothing_to_the_wire() {
         assert_eq!(run_ok(&executor, &spec).await.response_size, 3);
     }
     assert_eq!(server.accepted.load(SeqCst), 1);
+}
+
+/// Speaks the test protocol without per-request sizes: answers every
+/// `request_size` bytes with `response_size` bytes of filler.
+#[compio::test]
+async fn server_without_per_request_sizes_is_recognised() {
+    let server = serve(|mut s, _| {
+        let mut header = [0; 10];
+        s.read_exact(&mut header).unwrap();
+        let mut request = vec![0; u16::from_be_bytes([header[4], header[5]]).into()];
+        let response = vec![0xAA; u32::from_be_bytes(header[6..].try_into().unwrap()) as usize];
+        while s.read_exact(&mut request).is_ok() && s.write_all(&response).is_ok() {}
+    });
+    let executor = pool_of(4, TIMEOUT);
+    let rr = |request_size, response_size| TcpRequestSpec {
+        mode: TcpTestMode::RR,
+        request_size,
+        response_size,
+        ..echo_spec(server.addr, b"")
+    };
+    run_ok(&executor, &rr(100, 10)).await;
+    run_ok(&executor, &rr(100, 10)).await;
+    for sizes in [(100, 20), (200, 0), (0, 5), (100, 10)] {
+        let r = run(&executor, &rr(sizes.0, sizes.1)).await;
+        assert_protocol_error(&r, &["update netanvil-test-server"]);
+    }
+}
+
+#[compio::test]
+async fn rr_requests_of_zero_bytes_are_answered() {
+    let server = test_server();
+    let executor = pool_of(1, TIMEOUT);
+    let spec = TcpRequestSpec {
+        mode: TcpTestMode::RR,
+        request_size: 0,
+        response_size: 7,
+        ..echo_spec(server.tcp_addr().unwrap(), b"")
+    };
+    for _ in 0..3 {
+        let r = run_ok(&executor, &spec).await;
+        assert_eq!((r.bytes_sent, r.response_size), (0, 7));
+    }
+    eventually("server counted every transaction", || {
+        server.metrics_snapshot().requests_completed == 3
+    })
+    .await;
+    assert_eq!(server.metrics_snapshot().connections_accepted, 1);
+}
+
+#[compio::test]
+async fn crr_opens_a_connection_per_request() {
+    // Would answer further requests, so only the client can end this.
+    let server = serve(|mut s, _| {
+        s.read_exact(&mut [0; 10]).unwrap();
+        while s.read_exact(&mut [0; 5]).is_ok() {
+            s.write_all(b"xyz").unwrap();
+        }
+    });
+    let executor = pool_of(1, TIMEOUT);
+    let spec = TcpRequestSpec {
+        mode: TcpTestMode::CRR,
+        request_size: 5,
+        response_size: 3,
+        ..echo_spec(server.addr, b"")
+    };
+    for i in 1..=3 {
+        run_ok(&executor, &spec).await;
+        assert_eq!(server.accepted.load(SeqCst), i);
+    }
+}
+
+/// Latency and error rate are in the connection header, so requests that
+/// differ in them cannot share a connection.
+#[compio::test]
+async fn injected_faults_apply_to_the_requests_that_ask_for_them() {
+    let server = test_server();
+    let executor = pool_of(0, TIMEOUT);
+    let spec = |latency_us, error_rate| TcpRequestSpec {
+        mode: TcpTestMode::RR,
+        request_size: 5,
+        response_size: 3,
+        latency_us,
+        error_rate,
+        ..echo_spec(server.tcp_addr().unwrap(), b"")
+    };
+    let delay = Duration::from_millis(30);
+    for _ in 0..2 {
+        run_ok(&executor, &spec(None, None)).await;
+        let slow = spec(Some(delay.as_micros() as u32), None);
+        assert!(run_ok(&executor, &slow).await.timing.total >= delay);
+        let failing = spec(None, Some(10_000));
+        assert!(run(&executor, &failing).await.error.is_some());
+    }
+}
+
+#[compio::test]
+async fn idle_timeout_reaches_the_pool() {
+    for (idle_timeout, connections) in [(Duration::ZERO, 3), (TIMEOUT, 1)] {
+        let server = echo_server();
+        let executor = TcpExecutor::with_config(TcpConfig {
+            idle_timeout: Some(idle_timeout),
+            ..Default::default()
+        });
+        for _ in 0..3 {
+            run_ok(&executor, &echo_spec(server.addr, b"ping")).await;
+        }
+        assert_eq!(server.accepted.load(SeqCst), connections);
+    }
 }
 
 #[compio::test]

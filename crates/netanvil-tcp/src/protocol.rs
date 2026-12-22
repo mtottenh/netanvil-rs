@@ -15,8 +15,13 @@
 //! 14..18  u32 BE  error_rate      (optional, if flag bit 2, per 10000)
 //! ```
 //!
-//! The header is sent once per connection. With flag bit 3 (RR only), the
-//! sizes in it are ignored and every request payload is preceded by its own:
+//! The header is sent once per connection. With flag bit 3 (RR only), it is
+//! followed by an opening exchange of the sizes it states: the client sends the
+//! 6-byte size prefix of its first request and the server answers
+//! [`REQUEST_SIZES_ACK`]. A server that does not know the flag answers with
+//! filler of the same length instead, which gives it away. The server sends the
+//! acknowledgement without waiting. Every request payload is preceded by its
+//! own sizes:
 //!
 //! ```text
 //! 0..2    u16 BE  request_size    Payload bytes that follow
@@ -45,6 +50,12 @@ const FLAG_LATENCY: u8 = 0x02;
 const FLAG_ERROR: u8 = 0x04;
 /// Flag: every request carries its own sizes (bit 3).
 pub const FLAG_PER_REQUEST_SIZES: u8 = 0x08;
+
+/// First bytes from a server that understood [`FLAG_PER_REQUEST_SIZES`].
+pub const REQUEST_SIZES_ACK: [u8; 4] = *b"SIZE";
+
+/// Length of the prefix that carries one request's sizes.
+const REQUEST_SIZES_LEN: u16 = 6;
 
 /// Minimum header size: version(1) + len(1) + mode(1) + flags(1) + req_size(2) + resp_size(4) = 10.
 const HEADER_MIN: usize = 10;
@@ -95,8 +106,13 @@ pub fn encode_header(spec: &TcpRequestSpec, per_request_sizes: bool) -> Vec<u8> 
     header.push(header_len as u8);
     header.push(mode_byte);
     header.push(flags);
-    header.extend_from_slice(&spec.request_size.to_be_bytes());
-    header.extend_from_slice(&spec.response_size.to_be_bytes());
+    let (request_size, response_size) = if per_request_sizes {
+        (REQUEST_SIZES_LEN, REQUEST_SIZES_ACK.len() as u32)
+    } else {
+        (spec.request_size, spec.response_size)
+    };
+    header.extend_from_slice(&request_size.to_be_bytes());
+    header.extend_from_slice(&response_size.to_be_bytes());
 
     if let Some(us) = spec.latency_us {
         header.extend_from_slice(&us.to_be_bytes());

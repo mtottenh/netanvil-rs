@@ -11,8 +11,9 @@
 //!   [10..14] latency_us:   u32 BE (if flag bit 1)
 //!   [14..18] error_rate:   u32 BE (if flag bit 2, errors per 10000)
 //!
-//! With flag bit 3 (TCP RR only), the sizes in the header are ignored and every
-//! request is preceded by a 6-byte prefix: request_size (u16 BE), response_size (u32 BE).
+//! With flag bit 3 (TCP RR only), the server sends [`REQUEST_SIZES_ACK`] once, the sizes
+//! in the header are ignored, and every request is preceded by a 6-byte prefix:
+//! request_size (u16 BE), response_size (u32 BE).
 //!
 //! If the first byte is not the v2 sentinel, the server falls back to echo mode.
 
@@ -42,6 +43,10 @@ pub const FLAG_ERROR: u8 = 0x04;
 
 /// Flag: every request carries its own sizes (bit 3).
 pub const FLAG_PER_REQUEST_SIZES: u8 = 0x08;
+
+/// Sent once by a server that understood [`FLAG_PER_REQUEST_SIZES`], so that the
+/// client can tell it from one that does not.
+pub const REQUEST_SIZES_ACK: [u8; 4] = *b"SIZE";
 
 /// Length of the prefix that carries one request's sizes.
 pub const REQUEST_SIZES_LEN: usize = 6;

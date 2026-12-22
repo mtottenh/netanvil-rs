@@ -488,6 +488,13 @@ async fn handle_rr(
         // yielding and hang every connection of the worker.
         return;
     }
+    if header.per_request_sizes {
+        use compio::io::AsyncWriteExt;
+        let BufResult(result, _) = stream.write_all(protocol::REQUEST_SIZES_ACK).await;
+        if result.is_err() {
+            return;
+        }
+    }
     let mut transactions = Transactions::new(header, leftover, pool, metrics);
     while transactions.next(stream).await {}
     transactions.finish();

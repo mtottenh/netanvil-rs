@@ -1,13 +1,17 @@
 //! TCP request executor implementing [`RequestExecutor`].
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::io;
+use std::pin::pin;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
 use netanvil_net::{
     classify_connect, classify_io, invalid_request, Attempt, BufferCache, Checkout, ConnectOptions,
-    Lease, Pool, PoolConfig, StreamReader,
+    Lease, Pool, PoolConfig, StreamReader, REPLY_STALLED,
 };
 use netanvil_sampling::Sampler;
 use netanvil_types::{
@@ -17,9 +21,9 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::conn::{Agreement, Drain, Inbound, RrSizes, TcpConn};
-use crate::framing;
+use crate::framing::{self, mismatch_hint};
 use crate::protocol;
-use crate::spec::{TcpRequestSpec, TcpTestMode};
+use crate::spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 
 /// Echo payloads up to this size are written completely before reading the
 /// reply. An echo server may block on sending the first part of a larger one
@@ -35,7 +39,7 @@ const WRITE_BUFFER: usize = 4 * 1024;
 pub struct TcpConfig {
     /// Limit for a whole request, including the wait for a free connection.
     pub request_timeout: Duration,
-    /// Connections open at once per core, over all targets. 0 = unlimited.
+    /// Connections open at once per core and target. 0 = unlimited.
     pub max_connections: usize,
     /// Close connections that were idle for longer than this.
     pub idle_timeout: Option<Duration>,
@@ -62,7 +66,9 @@ impl Default for TcpConfig {
 ///
 /// # Requests beyond the connection limit
 ///
-/// A request that finds every connection busy waits for one, and the wait is
+/// The limit applies to each target separately, so that one that stalls does not
+/// take connections away from the others. A request that finds every connection
+/// to its target busy waits for one, and the wait is
 /// part of its latency: in an open-loop test it is delay a real client with
 /// this many connections would see. The request timeout bounds the wait; a
 /// request that never got a connection fails with
@@ -72,7 +78,12 @@ impl Default for TcpConfig {
 /// # Reused connections
 ///
 /// A connection is reused only after its reply was consumed exactly, and only
-/// if the server neither closed it nor sent anything since. A request whose
+/// if the server neither closed it nor sent anything since. This is checked
+/// right before the next request is written; surplus data that arrives between
+/// that check and the reply cannot be told from the reply. It makes one request
+/// look too fast, and the bytes left over then fail that request or the next.
+///
+/// A request whose
 /// connection is closed before the reply arrives fails; it is not retried,
 /// because the server may have acted on it.
 pub struct TcpExecutor {
@@ -166,10 +177,11 @@ impl TcpExecutor {
 
         let mut lease = self.checkout(&agreement, attempt).await?;
         let conn = lease.conn();
-        if conn.completed == 0 && spec.mode != TcpTestMode::Echo {
+        let first = conn.completed == 0;
+        let per_request_sizes = agreement.rr_sizes == RrSizes::PerRequest;
+        if first && spec.mode != TcpTestMode::Echo {
             // In one write with the payload: with TCP_NODELAY, separate writes
             // would be separate packets.
-            let per_request_sizes = agreement.rr_sizes == RrSizes::PerRequest;
             buf.splice(0..0, protocol::encode_header(spec, per_request_sizes));
         }
 
@@ -189,8 +201,14 @@ impl TcpExecutor {
             attempt.sent(payload_len as u64);
             Ok(buf)
         };
-        let read = receive(stream, inbound, spec, to_write, attempt);
+        let read = async {
+            if first && per_request_sizes {
+                expect_sizes_ack(stream, inbound).await?;
+            }
+            receive(stream, inbound, spec, to_write, attempt).await
+        };
         let (buf, ()) = if concurrent {
+            attempt.write_started();
             futures::try_join!(write, read)?
         } else {
             (write.await?, read.await?)
@@ -210,20 +228,18 @@ impl TcpExecutor {
         agreement: &Agreement,
         attempt: &Attempt,
     ) -> Result<Lease<Agreement, TcpConn>, ExecutionError> {
-        attempt.queued(self.pool.limit());
-        let checkout = self.pool.acquire(agreement).await;
-        attempt.dequeued();
-
-        let vacancy = match checkout {
+        let vacancy = match self.pool.acquire_for(agreement, attempt).await {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
         let connecting = Instant::now();
-        let stream = self
-            .connect
-            .connect_tcp(agreement.target)
-            .await
-            .map_err(classify_connect)?;
+        let stream = match agreement.mode {
+            TcpTestMode::Sink | TcpTestMode::Bidir => {
+                self.connect.connect_tcp_stream(agreement.target).await
+            }
+            _ => self.connect.connect_tcp(agreement.target).await,
+        }
+        .map_err(classify_connect)?;
         attempt.connected(connecting.elapsed());
 
         let inbound = if agreement.drained {
@@ -302,7 +318,7 @@ fn check(spec: &TcpRequestSpec) -> Result<(), ExecutionError> {
         TcpTestMode::Echo
             if spec.payload.is_empty()
                 && spec.expect_response
-                && matches!(spec.framing, crate::spec::TcpFraming::Raw) =>
+                && matches!(spec.framing, TcpFraming::Raw) =>
         {
             "raw echo needs a payload: there is no reply to an empty one"
         }
@@ -374,20 +390,99 @@ async fn receive(
         return Ok(());
     }
 
+    let progress = |n| attempt.received(n as u64);
     let read = async {
         if reader.buffered().is_empty() {
             reader.fill(&mut stream, expected).await?;
         }
         attempt.first_byte();
-        match spec.mode {
-            TcpTestMode::Echo => {
-                let max = spec.response_max_bytes;
-                framing::read_framed(&mut stream, reader, &spec.framing, written, max).await
-            }
-            _ => reader.skip(&mut stream, expected).await.map(|()| expected),
+        if spec.mode != TcpTestMode::Echo {
+            return reader.skip(&mut stream, expected, progress).await;
+        }
+        let max = spec.response_max_bytes;
+        let raw = matches!(spec.framing, TcpFraming::Raw);
+        attempt.framed_reply(raw.then_some(expected as u64), mismatch_hint(&spec.framing));
+        let incomplete = raw && reader.buffered().len() < expected;
+        let read = framing::read_framed(&mut stream, reader, &spec.framing, written, max, progress);
+        if incomplete {
+            warn_if_stalled(read, expected, attempt).await
+        } else {
+            read.await
         }
     };
-    let len = read.await.map_err(|e| classify_io("read", e))?;
-    attempt.received(len as u64);
+    read.await.map_err(|e| {
+        let partial = attempt.bytes_received();
+        match e.kind() {
+            io::ErrorKind::UnexpectedEof if partial > 0 && spec.mode == TcpTestMode::Echo => {
+                ExecutionError::Protocol(format!(
+                    "read: {e} after {partial} bytes of an incomplete reply: {}",
+                    mismatch_hint(&spec.framing)
+                ))
+            }
+            _ => classify_io("read", e),
+        }
+    })?;
+
+    // In a stream, more is always on its way.
+    if spec.mode != TcpTestMode::Source && !reader.buffered().is_empty() {
+        let hint = match spec.mode {
+            TcpTestMode::Echo => mismatch_hint(&spec.framing),
+            _ => "the server does not follow the test protocol",
+        };
+        return Err(ExecutionError::Protocol(format!(
+            "{} bytes received after a complete reply of {} bytes: {hint}",
+            reader.buffered().len(),
+            attempt.bytes_received(),
+        )));
+    }
+    Ok(())
+}
+
+/// Drive `read`, and tell the user once if the rest of a reply does not come.
+///
+/// The request fails with the same explanation, but only at its timeout, which
+/// may be later than the end of the test.
+async fn warn_if_stalled(
+    read: impl Future<Output = io::Result<()>>,
+    expected: usize,
+    attempt: &Attempt,
+) -> io::Result<()> {
+    static WARNED: Once = Once::new();
+    let mut read = pin!(read);
+    while !WARNED.is_completed() {
+        if let Ok(result) = compio::time::timeout(REPLY_STALLED, read.as_mut()).await {
+            return result;
+        }
+        if attempt.stalled_for(REPLY_STALLED / 2) {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "a reply stopped after {} of {expected} bytes: {}",
+                    attempt.bytes_received(),
+                    mismatch_hint(&TcpFraming::Raw)
+                );
+            });
+        }
+    }
+    read.await
+}
+
+/// Check that the server understood that sizes come with each request. One
+/// that did not would answer with the wrong sizes, which looks like a stall.
+async fn expect_sizes_ack(
+    mut stream: &compio::net::TcpStream,
+    inbound: &mut Inbound,
+) -> Result<(), ExecutionError> {
+    let Inbound::Replies(reader) = inbound else {
+        unreachable!("RR connections carry replies");
+    };
+    let expected = protocol::REQUEST_SIZES_ACK;
+    let ack = reader.take(&mut stream, expected.len()).await;
+    if ack.map_err(|e| classify_io("read", e))? != expected {
+        return Err(ExecutionError::Protocol(
+            "the server does not support RR requests of varying or zero size; \
+             update netanvil-test-server or use fixed sizes"
+                .into(),
+        ));
+    }
     Ok(())
 }

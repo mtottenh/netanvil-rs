@@ -30,7 +30,7 @@ pub struct RedisConfig {
     pub password: Option<String>,
     /// Database to SELECT on new connections.
     pub db: Option<u16>,
-    /// Connections open at once per core, over all targets. 0 = unlimited.
+    /// Connections open at once per core and target. 0 = unlimited.
     pub max_connections: usize,
     /// Close connections that were idle for longer than this.
     pub idle_timeout: Option<Duration>,
@@ -152,10 +152,7 @@ impl RedisExecutor {
         target: SocketAddr,
         attempt: &Attempt,
     ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
-        attempt.queued(self.pool.limit());
-        let checkout = self.pool.acquire(&target).await;
-        attempt.dequeued();
-        let vacancy = match checkout {
+        let vacancy = match self.pool.acquire_for(&target, attempt).await {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };

@@ -591,21 +591,27 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     }
     if let Some(h) = s.strip_suffix('h') {
         let n: f64 = h.parse().map_err(|_| format!("invalid hours: {h}"))?;
-        return Ok(Duration::from_secs_f64(n * 3600.0));
+        return from_secs(n * 3600.0, s);
     }
     if let Some(m) = s.strip_suffix('m') {
         let n: f64 = m.parse().map_err(|_| format!("invalid minutes: {m}"))?;
-        return Ok(Duration::from_secs_f64(n * 60.0));
+        return from_secs(n * 60.0, s);
     }
     if let Some(secs) = s.strip_suffix('s') {
         let n: f64 = secs
             .parse()
             .map_err(|_| format!("invalid seconds: {secs}"))?;
-        return Ok(Duration::from_secs_f64(n));
+        return from_secs(n, s);
     }
     // Bare number = seconds.
     let n: f64 = s.parse().map_err(|_| format!("invalid duration: {s}"))?;
-    Ok(Duration::from_secs_f64(n))
+    from_secs(n, s)
+}
+
+/// Fails for what a [`Duration`] cannot represent: negative values, NaN and
+/// values that are too large.
+fn from_secs(secs: f64, text: &str) -> Result<Duration, String> {
+    Duration::try_from_secs_f64(secs).map_err(|e| format!("invalid duration '{text}': {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -893,5 +899,23 @@ mod tests {
         // 2024-02-29T12:30:45Z (leap year) = 1709209845
         let (y, m, d, h, mi, s) = secs_to_utc(1709209845);
         assert_eq!((y, m, d, h, mi, s), (2024, 2, 29, 12, 30, 45));
+    }
+
+    #[test]
+    fn impossible_durations_are_errors() {
+        for number in ["-1", "NaN", "inf", "-inf", "1e300"] {
+            for unit in ["ms", "s", "m", "h", ""] {
+                let text = format!("{number}{unit}");
+                assert!(parse_duration(&text).is_err(), "{text}");
+            }
+        }
+        assert_eq!(parse_duration("1.5m"), Ok(Duration::from_secs(90)));
+        // They reach the user as an error of the test specification.
+        let spec: TestSpec = serde_json::from_value(serde_json::json!({
+            "targets": ["http://localhost"], "duration": "-1s",
+            "rate": { "type": "Static", "rps": 1.0 },
+        }))
+        .unwrap();
+        assert!(spec.into_config().is_err());
     }
 }

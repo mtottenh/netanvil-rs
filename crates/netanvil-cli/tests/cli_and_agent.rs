@@ -203,7 +203,7 @@ fn a_distributed_test_can_begin_with_a_pause() {
     let workers = format!("{},{}", start_agent(), start_agent());
     let mut args = vec!["leader", "--workers", &workers, "--url", &url];
     args.extend(["--rate-mode", "step", "--steps", "0s:0,2s:40"]);
-    args.extend(["--duration", "7s", "--cores", "1", "--output", "json"]);
+    args.extend(["--duration", "12s", "--cores", "1", "--output", "json"]);
     let output = cli(&args);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");

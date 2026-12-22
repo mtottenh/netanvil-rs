@@ -528,12 +528,12 @@ impl TestQueue {
     ) -> Result<DistributedTestResult, String> {
         let rate_controller = netanvil_core::build_rate_controller(
             &test_config.rate,
-            test_config.control_interval,
+            &control_timing(test_config),
             std::time::Instant::now(),
-            test_config.duration,
             netanvil_core::clock::system_clock(),
             test_config.control_trace.as_deref(),
-        );
+        )
+        .map_err(|e| e.to_string())?;
 
         let result = if let Some(ref tls) = config.tls {
             let discovery = crate::MtlsStaticDiscovery::new(config.workers.clone(), tls)
@@ -658,4 +658,39 @@ pub enum CancelResult {
     AlreadyDone,
     /// No test with this ID.
     NotFound,
+}
+
+/// What the leader's rate controller has to expect.
+fn control_timing(test: &TestConfig) -> netanvil_core::ControlTiming {
+    netanvil_core::ControlTiming {
+        control_interval: test.control_interval,
+        // Agents measure in windows of their own. When the leader asks, the
+        // latest is up to one interval old, and the one in which the rate
+        // changed shows the old rate in part.
+        metrics_delay: test.control_interval.saturating_mul(2),
+        request_timeout: test.connections.request_timeout,
+        test_duration: test.duration,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn the_controller_is_told_how_late_metrics_of_agents_are() {
+        let mut test = TestConfig {
+            control_interval: Duration::from_secs(5),
+            duration: Duration::from_secs(600),
+            ..Default::default()
+        };
+        test.connections.request_timeout = Duration::from_secs(7);
+        let timing = control_timing(&test);
+        assert_eq!(timing.control_interval, Duration::from_secs(5));
+        assert_eq!(timing.metrics_delay, Duration::from_secs(10));
+        assert_eq!(timing.request_timeout, Duration::from_secs(7));
+        assert_eq!(timing.test_duration, Duration::from_secs(600));
+    }
 }

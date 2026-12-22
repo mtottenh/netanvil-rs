@@ -33,7 +33,7 @@ fn timer_stats_are_shared_via_atomics() {
 
 #[test]
 fn timer_backpressure_increments_dropped_counter() {
-    use netanvil_core::timer_thread::{self, TimerStats};
+    use netanvil_core::timer_thread::{self, TimerStats, WorkerLink};
     use netanvil_core::ConstantRateScheduler;
 
     // Create a tiny bounded channel that will fill up
@@ -46,7 +46,11 @@ fn timer_backpressure_increments_dropped_counter() {
     let stats_read = stats.clone();
 
     let thread = std::thread::spawn(move || {
-        timer_thread::timer_loop(vec![Box::new(scheduler)], vec![fire_tx], cmd_rx, stats);
+        let link = WorkerLink {
+            fire_tx,
+            control_tx: flume::unbounded().0,
+        };
+        timer_thread::timer_loop(vec![Box::new(scheduler)], vec![link], cmd_rx, stats);
     });
 
     // Don't drain the channel — let it fill up
@@ -221,6 +225,8 @@ fn aggregate_merges_scheduling_delay_fields() {
 
     let snap_a = MetricsSnapshot {
         latency_histogram: empty_hist(),
+        service_time_histogram: netanvil_metrics::histogram::new_latency_histogram(),
+        latency_overflow_count: 0,
         total_requests: 100,
         total_errors: 0,
         bytes_sent: 0,
@@ -256,10 +262,14 @@ fn aggregate_merges_scheduling_delay_fields() {
         in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
+        abandoned_requests: 0,
+        warmup: false,
     };
 
     let snap_b = MetricsSnapshot {
         latency_histogram: empty_hist(),
+        service_time_histogram: netanvil_metrics::histogram::new_latency_histogram(),
+        latency_overflow_count: 0,
         total_requests: 50,
         total_errors: 0,
         bytes_sent: 0,
@@ -295,6 +305,8 @@ fn aggregate_merges_scheduling_delay_fields() {
         in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
+        abandoned_requests: 0,
+        warmup: false,
     };
 
     let mut agg = AggregateMetrics::new();
@@ -334,6 +346,7 @@ fn saturation_healthy_when_no_signals() {
         in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
+        server_signals: vec![],
     };
     assert_eq!(info.assessment, SaturationAssessment::Healthy);
 }
@@ -362,6 +375,7 @@ fn saturation_client_when_backpressure() {
         in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
+        server_signals: vec![],
     };
     assert_eq!(info.assessment, SaturationAssessment::ClientSaturated);
 }
@@ -389,6 +403,7 @@ fn saturation_info_serializes_to_json() {
         in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
+        server_signals: vec![],
     };
 
     let json = serde_json::to_string(&info).unwrap();

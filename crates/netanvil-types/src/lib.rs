@@ -12,25 +12,26 @@ pub mod error;
 pub mod metrics;
 pub mod node;
 pub mod parse;
-mod rate_validation;
 pub mod redis_spec;
 pub mod request;
+pub mod signal;
 pub mod target;
 pub mod tcp_spec;
 pub mod traits;
 pub mod udp_spec;
+mod validate;
 mod validation;
 
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
-    DnsProtocolConfig, EventLogOutput, ExternalConstraintConfig, ExternalMetricRef,
-    FloorPolicyConfig, GainsConfig, HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef,
+    DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
+    HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
     MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
     RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
     SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
-    TlsConfig, UdpProtocolConfig, WarmupConfig,
+    TlsConfig, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use distributed::{MetricsFetcher, NodeCommander, NodeDiscovery, RemoteMetrics};
@@ -39,7 +40,7 @@ pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
     MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment,
-    SaturationInfo, TcpHealthSnapshot,
+    SaturationInfo, ServerSignal, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
@@ -47,9 +48,10 @@ pub use redis_spec::RedisRequestSpec;
 pub use request::{
     ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,
 };
+pub use signal::{SignalStore, SIGNAL_LIFETIME};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
-    EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector,
+    EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,
     NoopEventRecorder, NoopPacketSource, PacketCounterSource, RateController, RequestExecutor,
     RequestGenerator, RequestScheduler, RequestTransformer,
 };

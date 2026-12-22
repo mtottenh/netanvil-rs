@@ -702,7 +702,7 @@ fn spawn_test(
             let hooks = Hooks::new()
                 .on_progress(move |update| progress.update_from_progress(update))
                 .commands(command_rx)
-                .pushed_signals(move || signals.drain_pushed_signals())
+                .pushed_signals(move || signals.pushed_signals())
                 .ready(ready_tx);
             let begin_run = || inner_clone.lock().unwrap().begin_run(id);
             let Some(result) = run_unless_abandoned(config, hooks, begin_run) else {

@@ -102,7 +102,8 @@ enum Commands {
         #[arg(long = "pid-constraint", num_args = 1)]
         pid_constraints: Vec<String>,
 
-        /// Autotuning exploration duration (e.g. "3s", "5s").
+        /// How long autotuning may wait for the target to respond (e.g. "60s").
+        /// Raised to 12 control intervals and to 36s if shorter.
         /// Only used when PID gains are not manually specified.
         #[arg(long, default_value = "3s")]
         pid_autotune_duration: String,
@@ -118,6 +119,17 @@ enum Commands {
         /// Per-request timeout (e.g. "30s", "5s")
         #[arg(long, default_value = "30s")]
         timeout: String,
+
+        /// How long to wait for in-flight requests at the end of the test.
+        /// Default: slightly more than --timeout, at most 10s.
+        #[arg(long)]
+        drain_timeout: Option<String>,
+
+        /// Maximum concurrent requests per core: "auto", "unlimited" or a
+        /// number. Requests beyond the limit are dropped and counted. Auto
+        /// allows for the rate and timeout, between 1024 and 4096.
+        #[arg(long, default_value = "auto")]
+        max_in_flight: netanvil_types::InFlightCap,
 
         /// Add a header to every request (format: "Name: Value"). Repeatable.
         #[arg(long = "header", short = 'H', num_args = 1)]
@@ -425,7 +437,8 @@ enum Commands {
         #[arg(long = "pid-constraint", num_args = 1)]
         pid_constraints: Vec<String>,
 
-        /// Autotuning exploration duration
+        /// How long autotuning may wait for the target to respond.
+        /// Raised to 12 control intervals and to 36s if shorter.
         #[arg(long, default_value = "3s")]
         pid_autotune_duration: String,
 
@@ -674,6 +687,8 @@ fn main() -> Result<()> {
             scheduler,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             pid_constraints,
@@ -732,6 +747,8 @@ fn main() -> Result<()> {
             scheduler,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             pid_constraints,

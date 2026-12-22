@@ -2614,6 +2614,7 @@ dependencies = [
  "rand_distr",
  "serde",
  "serde_json",
+ "slab",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -5,46 +5,49 @@
 
 use std::time::{Duration, Instant};
 
-use netanvil_core::timer_thread::{self, FIRE_CHANNEL_CAPACITY};
+use netanvil_core::timer_thread::{self, TimerStats, WorkerLink, FIRE_CHANNEL_CAPACITY};
 use netanvil_core::ConstantRateScheduler;
 use netanvil_core::PoissonScheduler;
-use netanvil_core::{ScheduledRequest, TimerCommand};
+use netanvil_core::{ScheduledRequest, TimerCommand, WorkerControl};
 use netanvil_types::RequestScheduler;
 
-/// Helper: run the timer loop in a background thread, return the handle
-/// and a vec of fire receivers.
-fn spawn_timer(
-    schedulers: Vec<Box<dyn RequestScheduler>>,
-    num_workers: usize,
-    channel_capacity: usize,
-) -> (
-    flume::Sender<TimerCommand>,
-    Vec<flume::Receiver<ScheduledRequest>>,
-    std::thread::JoinHandle<()>,
-) {
-    let mut fire_txs = Vec::with_capacity(num_workers);
-    let mut fire_rxs = Vec::with_capacity(num_workers);
-    for _ in 0..num_workers {
-        let (tx, rx) = flume::bounded(channel_capacity);
-        fire_txs.push(tx);
-        fire_rxs.push(rx);
+struct TestTimer {
+    cmd_tx: flume::Sender<TimerCommand>,
+    fire_rxs: Vec<flume::Receiver<ScheduledRequest>>,
+    control_rxs: Vec<flume::Receiver<WorkerControl>>,
+    stats: TimerStats,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// Run the timer loop in a background thread, with one worker per scheduler.
+fn spawn_timer(schedulers: Vec<Box<dyn RequestScheduler>>, channel_capacity: usize) -> TestTimer {
+    let mut links = Vec::new();
+    let mut fire_rxs = Vec::new();
+    let mut control_rxs = Vec::new();
+    for _ in &schedulers {
+        let (fire_tx, fire_rx) = flume::bounded(channel_capacity);
+        let (control_tx, control_rx) = flume::unbounded();
+        links.push(WorkerLink {
+            fire_tx,
+            control_tx,
+        });
+        fire_rxs.push(fire_rx);
+        control_rxs.push(control_rx);
     }
-
     let (cmd_tx, cmd_rx) = flume::unbounded();
-
+    let stats = TimerStats::new();
+    let thread_stats = stats.clone();
     let thread = std::thread::Builder::new()
         .name("test-timer".into())
-        .spawn(move || {
-            timer_thread::timer_loop(
-                schedulers,
-                fire_txs,
-                cmd_rx,
-                timer_thread::TimerStats::new(),
-            );
-        })
+        .spawn(move || timer_thread::timer_loop(schedulers, links, cmd_rx, thread_stats))
         .unwrap();
-
-    (cmd_tx, fire_rxs, thread)
+    TestTimer {
+        cmd_tx,
+        fire_rxs,
+        control_rxs,
+        stats,
+        thread,
+    }
 }
 
 #[test]
@@ -57,15 +60,18 @@ fn timer_dispatches_at_correct_rate() {
         Some(Duration::from_secs(1)),
     ))];
 
-    let (_cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 1, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx: _cmd_tx,
+        fire_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     thread.join().unwrap();
 
     let mut count = 0u64;
-    while let Ok(msg) = fire_rxs[0].try_recv() {
-        if matches!(msg, ScheduledRequest::Fire { .. }) {
-            count += 1;
-        }
+    while fire_rxs[0].try_recv().is_ok() {
+        count += 1;
     }
 
     // Allow 10% tolerance
@@ -89,19 +95,19 @@ fn timer_dispatches_at_high_rate() {
         Some(Duration::from_millis(500)),
     ))];
 
-    let (_cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 1, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx: _cmd_tx,
+        fire_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     // Drain the channel in a background thread to prevent backpressure stalls
     let rx = fire_rxs.into_iter().next().unwrap();
     let drain_handle = std::thread::spawn(move || {
         let mut count = 0u64;
-        loop {
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(ScheduledRequest::Fire { .. }) => count += 1,
-                Ok(ScheduledRequest::Stop) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
+        while rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            count += 1;
         }
         count
     });
@@ -129,7 +135,12 @@ fn timer_rate_update_propagates_to_schedulers() {
         Some(Duration::from_secs(1)),
     ))];
 
-    let (cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 1, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx,
+        fire_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     // Send rate update after 500ms
     std::thread::spawn(move || {
@@ -140,10 +151,8 @@ fn timer_rate_update_propagates_to_schedulers() {
     thread.join().unwrap();
 
     let mut count = 0u64;
-    while let Ok(msg) = fire_rxs[0].try_recv() {
-        if matches!(msg, ScheduledRequest::Fire { .. }) {
-            count += 1;
-        }
+    while fire_rxs[0].try_recv().is_ok() {
+        count += 1;
     }
 
     // ~50 + ~200 = ~250, allow generous tolerance
@@ -170,7 +179,13 @@ fn timer_target_update_forwarded_to_all_workers() {
         )));
     }
 
-    let (cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 4, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx,
+        fire_rxs: _fire_rxs,
+        control_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     // Send target update, then stop
     std::thread::sleep(Duration::from_millis(100));
@@ -185,10 +200,10 @@ fn timer_target_update_forwarded_to_all_workers() {
     thread.join().unwrap();
 
     // Each worker should have received the UpdateTargets message
-    for (i, rx) in fire_rxs.iter().enumerate() {
+    for (i, rx) in control_rxs.iter().enumerate() {
         let mut found_update = false;
         while let Ok(msg) = rx.try_recv() {
-            if matches!(msg, ScheduledRequest::UpdateTargets(_)) {
+            if matches!(msg, WorkerControl::UpdateTargets(_)) {
                 found_update = true;
             }
         }
@@ -216,7 +231,13 @@ fn timer_header_update_forwarded_to_all_workers() {
         )),
     ];
 
-    let (cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 2, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx,
+        fire_rxs: _fire_rxs,
+        control_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     std::thread::sleep(Duration::from_millis(100));
     cmd_tx
@@ -230,10 +251,10 @@ fn timer_header_update_forwarded_to_all_workers() {
 
     thread.join().unwrap();
 
-    for (i, rx) in fire_rxs.iter().enumerate() {
+    for (i, rx) in control_rxs.iter().enumerate() {
         let mut found_update = false;
         while let Ok(msg) = rx.try_recv() {
-            if matches!(msg, ScheduledRequest::UpdateMetadata(_)) {
+            if matches!(msg, WorkerControl::UpdateMetadata(_)) {
                 found_update = true;
             }
         }
@@ -261,7 +282,13 @@ fn timer_stop_terminates_thread_and_notifies_workers() {
         )),
     ];
 
-    let (cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 2, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx,
+        fire_rxs: _fire_rxs,
+        control_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     std::thread::sleep(Duration::from_millis(200));
     cmd_tx.send(TimerCommand::Stop).unwrap();
@@ -277,10 +304,10 @@ fn timer_stop_terminates_thread_and_notifies_workers() {
     );
 
     // Both workers should have received Stop
-    for (i, rx) in fire_rxs.iter().enumerate() {
+    for (i, rx) in control_rxs.iter().enumerate() {
         let mut found_stop = false;
         while let Ok(msg) = rx.try_recv() {
-            if matches!(msg, ScheduledRequest::Stop) {
+            if matches!(msg, WorkerControl::Stop) {
                 found_stop = true;
             }
         }
@@ -303,7 +330,12 @@ fn timer_backpressure_detection() {
     ))];
 
     // Channel capacity of 2: guaranteed to overflow at 500 RPS
-    let (cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 1, 2);
+    let TestTimer {
+        cmd_tx,
+        fire_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, 2);
 
     // Don't drain the receiver — let it fill up
     thread.join().unwrap();
@@ -312,14 +344,12 @@ fn timer_backpressure_detection() {
     // Count received messages — should be far fewer than expected 100
     // because the channel was full most of the time.
     let mut count = 0u64;
-    while let Ok(msg) = fire_rxs[0].try_recv() {
-        if matches!(msg, ScheduledRequest::Fire { .. } | ScheduledRequest::Stop) {
-            count += 1;
-        }
+    while fire_rxs[0].try_recv().is_ok() {
+        count += 1;
     }
 
     // With capacity 2, we should have received very few messages
-    // (only what fit + the stop). The key assertion is that the timer
+    // (only what fit). The key assertion is that the timer
     // thread completed — it didn't deadlock.
     assert!(
         count < 50,
@@ -342,16 +372,19 @@ fn timer_round_robin_distribution() {
         )));
     }
 
-    let (_cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 4, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx: _cmd_tx,
+        fire_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     thread.join().unwrap();
 
     let mut counts = [0u64; 4];
     for (i, rx) in fire_rxs.iter().enumerate() {
-        while let Ok(msg) = rx.try_recv() {
-            if matches!(msg, ScheduledRequest::Fire { .. }) {
-                counts[i] += 1;
-            }
+        while rx.try_recv().is_ok() {
+            counts[i] += 1;
         }
     }
 
@@ -384,18 +417,18 @@ fn timer_precision_intended_times_are_accurate() {
         Some(Duration::from_millis(500)),
     ))];
 
-    let (_cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 1, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx: _cmd_tx,
+        fire_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     thread.join().unwrap();
 
     let mut times = Vec::new();
-    while let Ok(msg) = fire_rxs[0].try_recv() {
-        if let ScheduledRequest::Fire {
-            intended_time: t, ..
-        } = msg
-        {
-            times.push(t);
-        }
+    while let Ok(request) = fire_rxs[0].try_recv() {
+        times.push(request.intended_time);
     }
 
     assert!(
@@ -437,15 +470,18 @@ fn timer_with_poisson_scheduler_produces_correct_count() {
         42,
     ))];
 
-    let (_cmd_tx, fire_rxs, thread) = spawn_timer(schedulers, 1, FIRE_CHANNEL_CAPACITY);
+    let TestTimer {
+        cmd_tx: _cmd_tx,
+        fire_rxs,
+        thread,
+        ..
+    } = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
 
     thread.join().unwrap();
 
     let mut count = 0u64;
-    while let Ok(msg) = fire_rxs[0].try_recv() {
-        if matches!(msg, ScheduledRequest::Fire { .. }) {
-            count += 1;
-        }
+    while fire_rxs[0].try_recv().is_ok() {
+        count += 1;
     }
 
     // Poisson with mean 500 for 1 second → ~500 events, allow 20% tolerance
@@ -456,4 +492,200 @@ fn timer_with_poisson_scheduler_produces_correct_count() {
         count >= lower && count <= upper,
         "expected ~{expected} Poisson events, got {count} (bounds: {lower}..{upper})"
     );
+}
+
+#[test]
+fn timer_reacts_to_commands_between_distant_requests() {
+    // One request per 1000 seconds: the timer spends all its time waiting.
+    let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(
+        ConstantRateScheduler::with_phase(0.001, Instant::now(), None, 0.5),
+    )];
+    let timer = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
+    let timeout = Duration::from_secs(5);
+
+    let targets = vec!["http://new.test/".to_string()];
+    timer
+        .cmd_tx
+        .send(TimerCommand::UpdateTargets(targets.into()))
+        .unwrap();
+    let message = timer.control_rxs[0].recv_timeout(timeout);
+    assert!(matches!(message, Ok(WorkerControl::UpdateTargets(_))));
+
+    // The pending request must not wait for the old schedule either.
+    timer.cmd_tx.send(TimerCommand::UpdateRate(1000.0)).unwrap();
+    assert!(timer.fire_rxs[0].recv_timeout(timeout).is_ok());
+
+    timer.cmd_tx.send(TimerCommand::Stop).unwrap();
+    let message = timer.control_rxs[0].recv_timeout(timeout);
+    assert!(matches!(message, Ok(WorkerControl::Stop)));
+    timer.thread.join().unwrap();
+}
+
+#[test]
+fn paused_timer_dispatches_nothing_until_resumed() {
+    let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(ConstantRateScheduler::new(
+        0.0,
+        Instant::now(),
+        None,
+    ))];
+    let timer = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
+    let paused = timer.fire_rxs[0].recv_timeout(Duration::from_millis(100));
+    assert!(paused.is_err());
+
+    timer.cmd_tx.send(TimerCommand::UpdateRate(100.0)).unwrap();
+    let resumed = timer.fire_rxs[0].recv_timeout(Duration::from_secs(5));
+    assert!(resumed.is_ok());
+
+    timer.cmd_tx.send(TimerCommand::Stop).unwrap();
+    timer.thread.join().unwrap();
+}
+
+#[test]
+fn updates_do_not_block_on_a_worker_with_a_full_channel() {
+    // The first worker never reads anything. The second must still be served.
+    let schedulers: Vec<Box<dyn RequestScheduler>> = (0..2)
+        .map(|_| Box::new(ConstantRateScheduler::new(1000.0, Instant::now(), None)) as Box<_>)
+        .collect();
+    let timer = spawn_timer(schedulers, 1);
+    while timer
+        .stats
+        .dropped
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == 0
+    {
+        std::thread::yield_now();
+    }
+
+    for _ in 0..100 {
+        timer
+            .cmd_tx
+            .send(TimerCommand::UpdateTargets(vec![].into()))
+            .unwrap();
+    }
+    timer.cmd_tx.send(TimerCommand::Stop).unwrap();
+    for rx in &timer.control_rxs {
+        for _ in 0..100 {
+            let message = rx.recv_timeout(Duration::from_secs(5));
+            assert!(matches!(message, Ok(WorkerControl::UpdateTargets(_))));
+        }
+    }
+    timer.thread.join().unwrap();
+}
+
+#[test]
+fn a_disconnected_worker_does_not_stop_the_others() {
+    let start = Instant::now();
+    let schedulers: Vec<Box<dyn RequestScheduler>> = (0..2)
+        .map(|_| {
+            let duration = Some(Duration::from_millis(200));
+            Box::new(ConstantRateScheduler::new(100.0, start, duration)) as Box<_>
+        })
+        .collect();
+    let mut timer = spawn_timer(schedulers, FIRE_CHANNEL_CAPACITY);
+    timer.fire_rxs.remove(0);
+    timer.thread.join().unwrap();
+    assert_eq!(timer.fire_rxs[0].drain().count(), 20);
+}
+
+/// Run the timer for one worker on this thread, with all commands already
+/// waiting. Returns the dispatched requests and the number of drops.
+fn run_overdue(
+    rps: f64,
+    overdue: Duration,
+    commands: Vec<TimerCommand>,
+    capacity: usize,
+) -> (usize, u64) {
+    let scheduler = ConstantRateScheduler::new(rps, Instant::now() - overdue, Some(overdue));
+    run_scheduler(scheduler, commands, capacity)
+}
+
+fn run_scheduler(
+    scheduler: ConstantRateScheduler,
+    commands: Vec<TimerCommand>,
+    capacity: usize,
+) -> (usize, u64) {
+    let (fire_tx, fire_rx) = flume::bounded(capacity);
+    let (control_tx, _control_rx) = flume::unbounded();
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    for command in commands {
+        cmd_tx.send(command).unwrap();
+    }
+    let stats = TimerStats::new();
+    let link = WorkerLink {
+        fire_tx,
+        control_tx,
+    };
+    timer_thread::timer_loop(vec![Box::new(scheduler)], vec![link], cmd_rx, stats.clone());
+    let dropped = stats.dropped.load(std::sync::atomic::Ordering::Relaxed);
+    (fire_rx.drain().count(), dropped)
+}
+
+#[test]
+fn requests_overdue_at_the_stop_are_dispatched_or_counted() {
+    let second = Duration::from_secs(1);
+    let stop = || vec![TimerCommand::Stop];
+    assert_eq!(run_overdue(100.0, second, stop(), 1000), (100, 0));
+    assert_eq!(run_overdue(100.0, second, stop(), 30), (30, 70));
+}
+
+#[test]
+fn pausing_does_not_forget_overdue_requests() {
+    let commands = vec![TimerCommand::UpdateRate(0.0), TimerCommand::Stop];
+    let outcome = run_overdue(100.0, Duration::from_secs(1), commands, 1000);
+    assert_eq!(outcome, (100, 0));
+}
+
+#[test]
+fn stopping_does_not_dispatch_what_is_not_due() {
+    let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(
+        ConstantRateScheduler::with_phase(0.001, Instant::now(), None, 0.5),
+    )];
+    let timer = spawn_timer(schedulers, 10);
+    timer.cmd_tx.send(TimerCommand::Stop).unwrap();
+    timer.thread.join().unwrap();
+    assert!(timer.fire_rxs[0].is_empty());
+}
+
+#[test]
+fn an_impossible_backlog_is_counted_without_dispatching_it() {
+    let start = Instant::now();
+    let commands = vec![TimerCommand::UpdateRate(1e9), TimerCommand::Stop];
+    let (dispatched, dropped) = run_overdue(1e9, Duration::from_secs(100), commands, 10);
+    assert_eq!(dispatched, 10);
+    let error = (dropped as f64 - 1e11).abs() / 1e11;
+    assert!(error < 0.01, "{dropped}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_rate_change_neither_forgets_nor_multiplies_overdue_requests() {
+    let commands = vec![
+        TimerCommand::UpdateRate(1.0),
+        TimerCommand::UpdateRate(100_000.0),
+        TimerCommand::Stop,
+    ];
+    let (dispatched, dropped) = run_overdue(1000.0, Duration::from_secs(1), commands, 1000);
+    // Drops only if the machine is very busy.
+    assert_eq!(dispatched as u64 + dropped, 1000);
+}
+
+#[test]
+fn rate_changes_do_not_keep_an_overloaded_timer_from_other_commands() {
+    let start = Instant::now();
+    let mut commands: Vec<_> = (1..=50)
+        .map(|i| TimerCommand::UpdateRate(1e9 - i as f64))
+        .collect();
+    commands.push(TimerCommand::Abort);
+    let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
+    run_scheduler(scheduler, commands, 10);
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn requests_after_the_end_of_the_schedule_are_not_counted_as_dropped() {
+    let second = Duration::from_secs(1);
+    let start = Instant::now() - 100 * second;
+    let scheduler = ConstantRateScheduler::new(1e9, start, Some(second));
+    let (_, dropped) = run_scheduler(scheduler, vec![TimerCommand::Stop], 10);
+    assert!((0.99e9..1.01e9).contains(&(dropped as f64)), "{dropped}");
 }

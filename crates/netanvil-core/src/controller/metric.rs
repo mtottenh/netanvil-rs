@@ -1,0 +1,215 @@
+//! Reading one metric out of a `MetricsSummary`, including its absence.
+
+use std::time::Instant;
+
+use netanvil_types::{
+    InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection, POLICY_TICK,
+};
+
+use super::constraint::EvalContext;
+use super::evidence::Evidence;
+
+/// Bytes per second in one Mbps.
+const BYTES_PER_MBIT: f64 = 125_000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reading {
+    /// Measured. `INFINITY` means "beyond anything that was recorded".
+    Value(f64),
+    /// Not in this window, but recent enough to wait for.
+    Gap,
+    /// Gone for longer than the configured patience.
+    Lost(MissingSignalBehavior),
+}
+
+pub struct MetricSource {
+    metric: MetricRef,
+    last_seen: Instant,
+    /// Failure counts, for metrics that depend on them.
+    evidence: Evidence,
+}
+
+impl MetricSource {
+    pub fn new(metric: MetricRef, now: Instant) -> Self {
+        Self {
+            metric,
+            last_seen: now,
+            evidence: Evidence::default(),
+        }
+    }
+
+    pub fn direction(&self) -> SignalDirection {
+        match &self.metric {
+            MetricRef::External(ext) => ext.direction,
+            MetricRef::Internal(_) => SignalDirection::HigherIsWorse,
+        }
+    }
+
+    /// Control was handed back after a break.
+    pub fn restart(&mut self, now: Instant) {
+        self.last_seen = now;
+        self.evidence.clear();
+    }
+
+    /// The rate was reduced: failures counted so far belong to the old rate.
+    pub fn rate_was_cut(&mut self) {
+        self.evidence.clear();
+    }
+
+    /// Read the metric. If it is going to be compared with a `limit`, failure
+    /// fractions take into account how many requests they are based on.
+    pub fn read(&mut self, ctx: &EvalContext, limit: Option<f64>) -> Reading {
+        let value = match &self.metric {
+            MetricRef::Internal(metric) => internal(metric, ctx, limit, &mut self.evidence),
+            MetricRef::External(ext) => ctx
+                .summary
+                .external_signals
+                .iter()
+                .find(|(name, _)| *name == ext.name)
+                .map(|(_, value)| *value),
+        };
+        if let Some(value) = value.filter(|v| !v.is_nan()) {
+            self.last_seen = ctx.now;
+            return Reading::Value(value);
+        }
+        match &self.metric {
+            // The arbiter deals with a target that stops completing requests.
+            MetricRef::Internal(_) => Reading::Gap,
+            MetricRef::External(ext) => {
+                let patience = POLICY_TICK * ext.stale_after_ticks;
+                if ctx.now.duration_since(self.last_seen) > patience {
+                    Reading::Lost(ext.on_missing)
+                } else {
+                    Reading::Gap
+                }
+            }
+        }
+    }
+}
+
+fn internal(
+    metric: &InternalMetric,
+    ctx: &EvalContext,
+    limit: Option<f64>,
+    evidence: &mut Evidence,
+) -> Option<f64> {
+    let s = ctx.summary;
+    let total = s.total_requests as f64;
+    // `unit` is what a fraction of 1 is called in the unit of the metric.
+    let mut fraction = |failed: f64, total: f64, unit: f64| {
+        if total <= 0.0 {
+            return None;
+        }
+        let value = match limit {
+            Some(limit) => evidence.judge(ctx.now, failed, total, limit / unit),
+            None => failed / total,
+        };
+        Some(value * unit)
+    };
+    match metric {
+        InternalMetric::LatencyP50 => latency_ms(ctx, s.latency_p50_ns, 0.50, evidence),
+        InternalMetric::LatencyP90 => latency_ms(ctx, s.latency_p90_ns, 0.90, evidence),
+        InternalMetric::LatencyP99 => latency_ms(ctx, s.latency_p99_ns, 0.99, evidence),
+        InternalMetric::ErrorRate => fraction(s.error_rate * total, total, 100.0),
+        InternalMetric::TimeoutFraction => fraction(s.timeout_count as f64, total, 1.0),
+        InternalMetric::InFlightDropFraction => {
+            let attempted = ctx.rate * s.window_duration.as_secs_f64();
+            fraction(s.in_flight_drops as f64, attempted, 1.0)
+        }
+        InternalMetric::ThroughputSend => s.throughput_send_bps.map(|v| v / BYTES_PER_MBIT),
+        InternalMetric::ThroughputRecv => s.throughput_recv_bps.map(|v| v / BYTES_PER_MBIT),
+    }
+}
+
+/// Requests that time out have no recorded latency. When they are more than the
+/// part of the distribution above the percentile, the percentile itself lies
+/// among them: it is longer than the timeout, not what the survivors show.
+fn latency_ms(
+    ctx: &EvalContext,
+    recorded_ns: Option<u64>,
+    quantile: f64,
+    evidence: &mut Evidence,
+) -> Option<f64> {
+    let s = ctx.summary;
+    if s.total_requests > 0 {
+        let tail = 1.0 - quantile;
+        let (timeouts, total) = (s.timeout_count as f64, s.total_requests as f64);
+        if evidence.judge(ctx.now, timeouts, total, tail) > tail {
+            return Some(f64::INFINITY);
+        }
+    }
+    recorded_ns.map(|ns| ns as f64 / 1e6)
+}
+
+#[cfg(test)]
+mod tests {
+    use netanvil_types::{ExternalMetricRef, MetricsSummary};
+
+    use super::super::history::RateHistory;
+    use super::*;
+
+    fn read(metric: MetricRef, summary: MetricsSummary, limit: Option<f64>) -> Reading {
+        let now = Instant::now();
+        MetricSource::new(metric, now).read(
+            &EvalContext {
+                summary: &summary,
+                now,
+                dt: 1.0,
+                rate: 100.0,
+                history: &RateHistory::default(),
+                delay: POLICY_TICK,
+                last_increase: None,
+            },
+            limit,
+        )
+    }
+
+    #[test]
+    fn what_was_not_measured_is_a_gap_and_not_zero() {
+        use InternalMetric::*;
+        for metric in [
+            LatencyP50,
+            LatencyP90,
+            LatencyP99,
+            ErrorRate,
+            TimeoutFraction,
+            InFlightDropFraction,
+            ThroughputSend,
+            ThroughputRecv,
+        ] {
+            for limit in [None, Some(0.5)] {
+                let empty = MetricsSummary {
+                    throughput_send_bps: None,
+                    throughput_recv_bps: None,
+                    ..Default::default()
+                };
+                let reading = read(MetricRef::Internal(metric.clone()), empty, limit);
+                assert_eq!(reading, Reading::Gap, "{metric:?}, {limit:?}");
+            }
+        }
+        // Requests completed, but none has a latency.
+        let no_latency = MetricsSummary {
+            total_requests: 100,
+            ..Default::default()
+        };
+        let reading = read(MetricRef::Internal(LatencyP99), no_latency, None);
+        assert_eq!(reading, Reading::Gap);
+    }
+
+    #[test]
+    fn a_signal_that_is_not_a_number_is_a_gap() {
+        let metric = MetricRef::External(ExternalMetricRef {
+            name: "load".into(),
+            direction: SignalDirection::default(),
+            stale_after_ticks: 3,
+            on_missing: MissingSignalBehavior::default(),
+        });
+        for (value, expected) in [(f64::NAN, Reading::Gap), (5.0, Reading::Value(5.0))] {
+            let summary = MetricsSummary {
+                external_signals: vec![("other".into(), 1.0), ("load".into(), value)],
+                ..Default::default()
+            };
+            assert_eq!(read(metric.clone(), summary, None), expected);
+        }
+    }
+}

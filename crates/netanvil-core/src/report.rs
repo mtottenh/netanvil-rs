@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::coordinator::ProgressUpdate;
 use crate::result::TestResult;
+use netanvil_types::{SaturationAssessment, SaturationInfo, ServerSignal};
 
 /// A formatted report of test results.
 ///
@@ -43,6 +44,38 @@ impl fmt::Display for Report<'_> {
         writeln!(f, "    p90:           {:>10.2?}", r.latency_p90)?;
         writeln!(f, "    p99:           {:>10.2?}", r.latency_p99)?;
         writeln!(f, "    max:           {:>10.2?}", r.latency_max)?;
+        if r.latency_overflow_count > 0 {
+            writeln!(
+                f,
+                "    off scale:     {:>10} (longer than max)",
+                r.latency_overflow_count
+            )?;
+        }
+        writeln!(f)?;
+        writeln!(f, "  Service time (without client-side delay):")?;
+        writeln!(f, "    p50:           {:>10.2?}", r.service_time_p50)?;
+        writeln!(f, "    p90:           {:>10.2?}", r.service_time_p90)?;
+        writeln!(f, "    p99:           {:>10.2?}", r.service_time_p99)?;
+        writeln!(f, "    max:           {:>10.2?}", r.service_time_max)?;
+
+        let in_flight_drops = r.saturation.in_flight_drops;
+        if in_flight_drops > 0 || r.abandoned_requests > 0 {
+            writeln!(f)?;
+            writeln!(f, "  Requests without a result:")?;
+            if in_flight_drops > 0 {
+                writeln!(
+                    f,
+                    "    Not sent:      {in_flight_drops:>10} (in-flight limit reached)"
+                )?;
+            }
+            if r.abandoned_requests > 0 {
+                writeln!(
+                    f,
+                    "    Abandoned:     {:>10} (unfinished at end of test)",
+                    r.abandoned_requests
+                )?;
+            }
+        }
 
         // Show throughput if any bytes were transferred
         if r.total_bytes_sent > 0 || r.total_bytes_received > 0 {
@@ -111,19 +144,11 @@ impl fmt::Display for Report<'_> {
                 "    Delayed (>1ms):{:>10.1}% of requests",
                 s.delayed_request_ratio * 100.0
             )?;
-            use netanvil_types::SaturationAssessment;
-            match s.assessment {
-                SaturationAssessment::ClientSaturated => {
-                    writeln!(
-                        f,
-                        "    Assessment:    CLIENT SATURATED — add more cores or nodes"
-                    )?;
-                }
-                SaturationAssessment::BothSaturated => {
-                    writeln!(f, "    Assessment:    CLIENT+SERVER SATURATED")?;
-                }
-                _ => {}
-            }
+        }
+
+        if let Some(assessment) = describe_assessment(s) {
+            writeln!(f)?;
+            writeln!(f, "  Assessment:      {assessment}")?;
         }
 
         write!(f, "\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}")
@@ -162,7 +187,7 @@ impl fmt::Display for ProgressLine<'_> {
                 errors = u.total_errors,
             )?;
         } else {
-            let p99_ms = u.window.latency_p99_ns as f64 / 1_000_000.0;
+            let p99_ms = u.window.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0;
             write!(
                 f,
                 "[{remaining:>6} remaining]  {rps:>8.1} req/s  |  p99 {p99:>7.1}ms  |  total {total:>8}  errors {errors}",
@@ -174,14 +199,46 @@ impl fmt::Display for ProgressLine<'_> {
         }
 
         // Show saturation warning inline when detected
-        use netanvil_types::SaturationAssessment;
         match u.saturation.assessment {
             SaturationAssessment::ClientSaturated => write!(f, "  [CLIENT SATURATED]")?,
+            SaturationAssessment::ServerSaturated if u.saturation.only_in_flight_limit() => {
+                write!(f, "  [IN-FLIGHT LIMIT]")?
+            }
             SaturationAssessment::ServerSaturated => write!(f, "  [SERVER SATURATED]")?,
             SaturationAssessment::BothSaturated => write!(f, "  [CLIENT+SERVER SATURATED]")?,
             SaturationAssessment::Healthy => {}
         }
         Ok(())
+    }
+}
+
+/// `None` if there is nothing to complain about.
+fn describe_assessment(s: &SaturationInfo) -> Option<String> {
+    const CLIENT: &str = "CLIENT SATURATED — add more cores or nodes";
+    let server = if s.only_in_flight_limit() {
+        "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
+         were unanswered; if the server is just slow, raise --max-in-flight"
+            .to_string()
+    } else {
+        let signals: Vec<_> = s.server_signals.iter().map(describe_signal).collect();
+        format!("SERVER SATURATED — {}", signals.join(", "))
+    };
+    match s.assessment {
+        SaturationAssessment::Healthy => None,
+        SaturationAssessment::ClientSaturated => Some(CLIENT.to_string()),
+        SaturationAssessment::ServerSaturated => Some(server),
+        SaturationAssessment::BothSaturated => Some(format!("{CLIENT}\n{:19}{server}", "")),
+    }
+}
+
+fn describe_signal(signal: &ServerSignal) -> &'static str {
+    match signal {
+        ServerSignal::Errors => "it fails requests",
+        ServerSignal::SlowResponses => "it answers slowly",
+        ServerSignal::InFlightLimit => "the in-flight limit was reached",
+        ServerSignal::NoResponses => "it stopped answering",
+        // Slow requests and a short drain timeout have the same effect.
+        ServerSignal::Unfinished => "many requests were unfinished at the end of the test",
     }
 }
 

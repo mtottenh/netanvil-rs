@@ -1,0 +1,62 @@
+//! Which rate was applied when.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// How far back anyone asks. Longer than any delay worth waiting for.
+const SPAN: Duration = Duration::from_secs(600);
+
+/// The rates of the latest control intervals.
+///
+/// What the metrics show was caused by the rate of one feedback delay ago. While
+/// the rate grows, that is a different one than the present rate.
+#[derive(Default)]
+pub struct RateHistory {
+    /// End of the interval and rate applied during it.
+    windows: VecDeque<(Instant, f64)>,
+}
+
+impl RateHistory {
+    pub fn record(&mut self, end: Instant, rate: f64) {
+        self.windows.push_back((end, rate));
+        while self.windows.len() > 1 && end.duration_since(self.windows[0].0) > SPAN {
+            self.windows.pop_front();
+        }
+    }
+
+    /// The rate applied right after `delay` before `now`, or the oldest known.
+    pub fn rate_before(&self, now: Instant, delay: Duration) -> Option<f64> {
+        self.windows
+            .iter()
+            .find(|(end, _)| now.saturating_duration_since(*end) < delay)
+            .or(self.windows.back())
+            .map(|(_, rate)| *rate)
+    }
+
+    pub fn clear(&mut self) {
+        self.windows.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_rate_that_the_metrics_reflect() {
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let mut history = RateHistory::default();
+        assert_eq!(history.rate_before(start, secs(3)), None);
+        for i in 1..=5 {
+            history.record(start + secs(3 * i), i as f64);
+        }
+        let now = start + secs(15);
+        // Metrics without delay describe the window that just ended.
+        assert_eq!(history.rate_before(now, secs(3)), Some(5.0));
+        assert_eq!(history.rate_before(now, secs(0)), Some(5.0));
+        assert_eq!(history.rate_before(now, secs(9)), Some(3.0));
+        assert_eq!(history.rate_before(now, secs(10)), Some(2.0));
+        assert_eq!(history.rate_before(now, secs(100)), Some(1.0));
+    }
+}

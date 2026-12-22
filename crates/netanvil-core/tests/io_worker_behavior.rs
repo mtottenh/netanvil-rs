@@ -4,17 +4,21 @@
 //! the fire channel (no timer thread). They are the timer-thread-architecture
 //! equivalents of the old worker_behavior.rs tests.
 
-use std::cell::{Cell, RefCell};
+mod common;
+
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
-use netanvil_core::ScheduledRequest;
+use netanvil_core::in_flight::InFlightLimit;
+use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig, WorkerMetrics};
+use netanvil_core::{ScheduledRequest, WorkerControl};
 use netanvil_http::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
-    EventRecorder, ExecutionResult, HttpRequestSpec, NoopEventRecorder, RequestContext,
-    RequestExecutor, TimingBreakdown,
+    EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec, MetricsCollector,
+    MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestTransformer,
+    TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,31 +64,22 @@ impl RequestExecutor for MockExecutor {
 }
 
 // ---------------------------------------------------------------------------
-// Capturing executor: records the HttpRequestSpec of each call
+// Scripted executor: runs a closure, then succeeds
 // ---------------------------------------------------------------------------
 
-struct CapturingExecutor {
-    captured: Rc<RefCell<Vec<HttpRequestSpec>>>,
-}
+struct FnExecutor<F>(F);
 
-impl CapturingExecutor {
-    fn new() -> (Self, Rc<RefCell<Vec<HttpRequestSpec>>>) {
-        let captured = Rc::new(RefCell::new(Vec::new()));
-        (
-            Self {
-                captured: captured.clone(),
-            },
-            captured,
-        )
-    }
-}
-
-impl RequestExecutor for CapturingExecutor {
+impl<F, Fut> RequestExecutor for FnExecutor<F>
+where
+    F: Fn(HttpRequestSpec, u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     type Spec = HttpRequestSpec;
     type PacketSource = netanvil_types::NoopPacketSource;
 
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
-        self.captured.borrow_mut().push(spec.clone());
+        let start = Instant::now();
+        (self.0)(spec.clone(), context.request_id).await;
         ExecutionResult {
             request_id: context.request_id,
             intended_time: context.intended_time,
@@ -92,7 +87,7 @@ impl RequestExecutor for CapturingExecutor {
             actual_time: context.actual_time,
             dispatch_time: context.dispatch_time,
             timing: TimingBreakdown {
-                total: Duration::from_micros(50),
+                total: start.elapsed(),
                 ..Default::default()
             },
             status: Some(200),
@@ -103,6 +98,65 @@ impl RequestExecutor for CapturingExecutor {
             response_body: None,
         }
     }
+}
+
+/// Run a worker on this thread until it exits. Returns all its snapshots.
+fn run_worker<F, Fut>(
+    adjust: impl FnOnce(&mut IoWorkerConfig),
+    fire_rx: flume::Receiver<ScheduledRequest>,
+    limit: Option<usize>,
+    execute: F,
+) -> Vec<MetricsSnapshot>
+where
+    F: Fn(HttpRequestSpec, u64) -> Fut + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
+    adjust(&mut config);
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://original.test/".into()]),
+        Rc::new(HeaderTransformer::new(vec![(
+            "X-Original".into(),
+            "yes".into(),
+        )])),
+        Rc::new(FnExecutor(execute)),
+        WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(limit)),
+    ));
+    metrics_rx.drain().collect()
+}
+
+fn due_now() -> ScheduledRequest {
+    let now = Instant::now();
+    ScheduledRequest {
+        intended_time: now,
+        sent_time: now,
+    }
+}
+
+/// A closed fire channel that still holds `n` requests.
+fn queued(n: usize) -> flume::Receiver<ScheduledRequest> {
+    let (tx, rx) = flume::unbounded();
+    for _ in 0..n {
+        tx.send(due_now()).unwrap();
+    }
+    rx
+}
+
+/// Totals of (completed, errors, in-flight drops, abandoned).
+fn outcomes(snapshots: &[MetricsSnapshot]) -> (u64, u64, u64, u64) {
+    snapshots.iter().fold((0, 0, 0, 0), |t, s| {
+        (
+            t.0 + s.total_requests,
+            t.1 + s.total_errors,
+            t.2 + s.in_flight_drops,
+            t.3 + s.abandoned_requests,
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +177,7 @@ fn io_worker_fires_requests_from_channel() {
         let now = Instant::now();
         for i in 0..n {
             fire_tx
-                .send(ScheduledRequest::Fire {
+                .send(ScheduledRequest {
                     intended_time: now + Duration::from_millis(i),
                     sent_time: now + Duration::from_millis(i),
                 })
@@ -135,7 +189,7 @@ fn io_worker_fires_requests_from_channel() {
         }
         // Give the worker time to process the last batch before stopping
         std::thread::sleep(Duration::from_millis(100));
-        fire_tx.send(ScheduledRequest::Stop).unwrap();
+        drop(fire_tx);
     });
 
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
@@ -145,19 +199,13 @@ fn io_worker_fires_requests_from_channel() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
 
         io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_millis(50),
-                graceful_shutdown: true,
-            },
+            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(50)),
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+            Rc::new(InFlightLimit::new(None)),
         )
         .await;
     });
@@ -168,11 +216,7 @@ fn io_worker_fires_requests_from_channel() {
         total += snap.total_requests;
     }
 
-    let lower = (n as f64 * 0.90) as u64;
-    assert!(
-        total >= lower && total <= n,
-        "expected ~{n} requests fired, got {total}"
-    );
+    assert_eq!(total, n, "every request must be executed");
 }
 
 #[test]
@@ -185,13 +229,13 @@ fn io_worker_stops_on_stop_message() {
     let now = Instant::now();
     for _ in 0..5 {
         fire_tx
-            .send(ScheduledRequest::Fire {
+            .send(ScheduledRequest {
                 intended_time: now,
                 sent_time: now,
             })
             .unwrap();
     }
-    fire_tx.send(ScheduledRequest::Stop).unwrap();
+    drop(fire_tx);
 
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
     let before = Instant::now();
@@ -201,19 +245,13 @@ fn io_worker_stops_on_stop_message() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
 
         io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_millis(100),
-                graceful_shutdown: true,
-            },
+            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(100)),
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+            Rc::new(InFlightLimit::new(None)),
         )
         .await;
     });
@@ -236,7 +274,7 @@ fn io_worker_exits_on_channel_disconnect() {
     let now = Instant::now();
     for _ in 0..3 {
         fire_tx
-            .send(ScheduledRequest::Fire {
+            .send(ScheduledRequest {
                 intended_time: now,
                 sent_time: now,
             })
@@ -252,19 +290,13 @@ fn io_worker_exits_on_channel_disconnect() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
 
         io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_millis(100),
-                graceful_shutdown: true,
-            },
+            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(100)),
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+            Rc::new(InFlightLimit::new(None)),
         )
         .await;
     });
@@ -277,202 +309,72 @@ fn io_worker_exits_on_channel_disconnect() {
     );
 }
 
+/// Execute 20 requests, send `update`, execute 20 more. Returns the specs of
+/// both groups.
+fn specs_around_update(update: WorkerControl) -> (Vec<HttpRequestSpec>, Vec<HttpRequestSpec>) {
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (control_tx, control_rx) = flume::unbounded();
+    let (spec_tx, spec_rx) = flume::unbounded::<HttpRequestSpec>();
+
+    let driver = std::thread::spawn(move || {
+        let batch = || -> Vec<_> {
+            for _ in 0..20 {
+                fire_tx.send(due_now()).unwrap();
+            }
+            spec_rx.iter().take(20).collect()
+        };
+        let before = batch();
+        control_tx.send(update).unwrap();
+        // The worker empties the control channel before it takes requests.
+        let after = batch();
+        (before, after)
+    });
+    run_worker(
+        |config| config.control_rx = control_rx,
+        fire_rx,
+        None,
+        move |spec, _| {
+            spec_tx.send(spec).unwrap();
+            std::future::ready(())
+        },
+    );
+    driver.join().unwrap()
+}
+
 #[test]
 fn io_worker_handles_target_update() {
     // Verify UpdateTargets propagates to the generator, changing which URLs are hit.
-    let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(256);
-    let (metrics_tx, _metrics_rx) = flume::unbounded();
-
-    let now = Instant::now();
-
-    // Fire some requests to the original target
-    for _ in 0..20 {
-        fire_tx
-            .send(ScheduledRequest::Fire {
-                intended_time: now,
-                sent_time: now,
-            })
-            .unwrap();
-    }
-
-    // Update targets
-    fire_tx
-        .send(ScheduledRequest::UpdateTargets(
-            vec![
-                "http://new-target.test/a".to_string(),
-                "http://new-target.test/b".to_string(),
-            ]
-            .into(),
-        ))
-        .unwrap();
-
-    // Fire more requests to the new targets
-    for _ in 0..20 {
-        fire_tx
-            .send(ScheduledRequest::Fire {
-                intended_time: now,
-                sent_time: now,
-            })
-            .unwrap();
-    }
-
-    fire_tx.send(ScheduledRequest::Stop).unwrap();
-
-    let (executor, captured) = CapturingExecutor::new();
-
-    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-    rt.block_on(async {
-        let generator = SimpleGenerator::get(vec!["http://original.test/".into()]);
-        let collector = HdrMetricsCollector::new(0, vec![], false);
-
-        io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_secs(10),
-                graceful_shutdown: true,
-            },
-            generator,
-            Rc::new(NoopTransformer),
-            Rc::new(executor),
-            Rc::new(collector),
-            Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
-        )
-        .await;
-    });
-
-    let specs = captured.borrow();
-    assert!(
-        specs.len() >= 40,
-        "should have generated ~40 requests, got {}",
-        specs.len()
+    let (before, after) = specs_around_update(WorkerControl::UpdateTargets(
+        vec![
+            "http://new-target.test/a".to_string(),
+            "http://new-target.test/b".to_string(),
+        ]
+        .into(),
+    ));
+    assert!(before.iter().all(|s| s.url.contains("original.test")));
+    let count = |suffix: &str| after.iter().filter(|s| s.url.ends_with(suffix)).count();
+    assert_eq!(
+        (count("new-target.test/a"), count("new-target.test/b")),
+        (10, 10),
+        "should round-robin across both new targets"
     );
-
-    // Early requests should go to original target
-    assert!(
-        specs[0].url.contains("original.test"),
-        "first request should hit original target, got {}",
-        specs[0].url
-    );
-
-    // Later requests should go to new targets
-    let last_url = &specs[specs.len() - 1].url;
-    assert!(
-        last_url.contains("new-target.test"),
-        "last request should hit new target, got {last_url}"
-    );
-
-    // Verify new targets round-robin
-    let new_specs: Vec<&HttpRequestSpec> = specs
-        .iter()
-        .filter(|s| s.url.contains("new-target.test"))
-        .collect();
-    assert!(
-        new_specs.len() >= 15,
-        "should have many requests to new targets, got {}",
-        new_specs.len()
-    );
-    let has_a = new_specs.iter().any(|s| s.url.contains("/a"));
-    let has_b = new_specs.iter().any(|s| s.url.contains("/b"));
-    assert!(has_a && has_b, "should round-robin across both new targets");
 }
 
 #[test]
 fn io_worker_handles_header_update() {
     // Verify UpdateMetadata propagates to the transformer.
-    let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(256);
-    let (metrics_tx, _metrics_rx) = flume::unbounded();
-
-    let now = Instant::now();
-
-    // Fire some requests with original headers
-    for _ in 0..20 {
-        fire_tx
-            .send(ScheduledRequest::Fire {
-                intended_time: now,
-                sent_time: now,
-            })
-            .unwrap();
-    }
-
-    // Update headers
-    fire_tx
-        .send(ScheduledRequest::UpdateMetadata(vec![
-            ("X-New-Header".into(), "new-value".into()),
-            ("Authorization".into(), "Bearer token123".into()),
-        ]))
-        .unwrap();
-
-    // Fire more requests with new headers
-    for _ in 0..20 {
-        fire_tx
-            .send(ScheduledRequest::Fire {
-                intended_time: now,
-                sent_time: now,
-            })
-            .unwrap();
-    }
-
-    fire_tx.send(ScheduledRequest::Stop).unwrap();
-
-    let (executor, captured) = CapturingExecutor::new();
-
-    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-    rt.block_on(async {
-        let generator = SimpleGenerator::get(vec!["http://test.local/".into()]);
-        let transformer = HeaderTransformer::new(vec![("X-Original".into(), "yes".into())]);
-        let collector = HdrMetricsCollector::new(0, vec![], false);
-
-        io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_secs(10),
-                graceful_shutdown: true,
-            },
-            generator,
-            Rc::new(transformer),
-            Rc::new(executor),
-            Rc::new(collector),
-            Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
-        )
-        .await;
-    });
-
-    let specs = captured.borrow();
-    assert!(specs.len() >= 40, "should have generated ~40 requests");
-
-    // Early requests should have original header
-    let first_headers: Vec<&str> = specs[0].headers.iter().map(|(k, _)| k.as_str()).collect();
-    assert!(
-        first_headers.contains(&"X-Original"),
-        "first request should have original header, got {:?}",
-        specs[0].headers
-    );
-
-    // Later requests should have new headers (not the original)
-    let last = &specs[specs.len() - 1];
-    let last_header_names: Vec<&str> = last.headers.iter().map(|(k, _)| k.as_str()).collect();
-    assert!(
-        last_header_names.contains(&"X-New-Header"),
-        "last request should have new header, got {:?}",
-        last.headers
-    );
-    assert!(
-        last_header_names.contains(&"Authorization"),
-        "last request should have Authorization header, got {:?}",
-        last.headers
-    );
-    // Original header should be gone (replaced, not appended)
-    assert!(
-        !last_header_names.contains(&"X-Original"),
-        "original header should be replaced, got {:?}",
-        last.headers
-    );
+    let (before, after) = specs_around_update(WorkerControl::UpdateMetadata(vec![
+        ("X-New-Header".into(), "new-value".into()),
+        ("Authorization".into(), "Bearer token123".into()),
+    ]));
+    let names = |spec: &HttpRequestSpec| -> Vec<String> {
+        spec.headers.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert!(before.iter().all(|s| names(s) == ["X-Original"]));
+    // The original header is replaced, not appended to.
+    assert!(after
+        .iter()
+        .all(|s| names(s) == ["X-New-Header", "Authorization"]));
 }
 
 #[test]
@@ -490,7 +392,7 @@ fn io_worker_sends_periodic_metrics_snapshots() {
         let mut next = start;
         while start.elapsed() < duration {
             if Instant::now() >= next {
-                let _ = fire_tx.send(ScheduledRequest::Fire {
+                let _ = fire_tx.send(ScheduledRequest {
                     intended_time: next,
                     sent_time: next,
                 });
@@ -498,7 +400,7 @@ fn io_worker_sends_periodic_metrics_snapshots() {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        let _ = fire_tx.send(ScheduledRequest::Stop);
+        drop(fire_tx);
     });
 
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
@@ -508,19 +410,13 @@ fn io_worker_sends_periodic_metrics_snapshots() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
 
         io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_millis(200), // report every 200ms
-                graceful_shutdown: true,
-            },
+            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(200)),
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+            Rc::new(InFlightLimit::new(None)),
         )
         .await;
     });
@@ -541,4 +437,339 @@ fn io_worker_sends_periodic_metrics_snapshots() {
         total_requests > 200,
         "total requests across snapshots should be ~400, got {total_requests}"
     );
+}
+
+#[test]
+fn requests_in_flight_at_the_end_are_completed() {
+    let snapshots = run_worker(
+        |_| {},
+        queued(100),
+        None,
+        |_, _| compio::time::sleep(Duration::from_millis(200)),
+    );
+    assert_eq!(outcomes(&snapshots), (100, 0, 0, 0));
+}
+
+#[test]
+fn requests_that_outlast_the_drain_timeout_are_reported_as_abandoned() {
+    // Odd requests never finish. The limit forces some drops as well.
+    let snapshots = run_worker(
+        |config| config.drain_timeout = Duration::from_millis(100),
+        queued(100),
+        Some(10),
+        |_, id| async move {
+            if id % 2 == 1 {
+                std::future::pending::<()>().await;
+            }
+        },
+    );
+    let (completed, errors, drops, abandoned) = outcomes(&snapshots);
+    assert_eq!(errors, 0);
+    assert!(abandoned > 0);
+    assert!(drops > 0);
+    assert_eq!(completed + drops + abandoned, 100);
+}
+
+#[test]
+fn abort_does_not_wait_for_anything() {
+    let (control_tx, control_rx) = flume::unbounded();
+    let snapshots = run_worker(
+        |config| {
+            config.control_rx = control_rx;
+            config.drain_timeout = Duration::from_secs(3600);
+        },
+        queued(3),
+        None,
+        move |_, id| {
+            if id == 2 {
+                control_tx.send(WorkerControl::Abort).unwrap();
+            }
+            std::future::pending()
+        },
+    );
+    assert_eq!(outcomes(&snapshots), (0, 0, 0, 3));
+}
+
+#[test]
+fn a_panicking_request_is_an_error_and_does_not_affect_others() {
+    let snapshots = run_worker(
+        |_| {},
+        queued(10),
+        Some(1000),
+        |_, id| async move {
+            assert_ne!(id % 5, 0, "deliberate panic");
+        },
+    );
+    assert_eq!(outcomes(&snapshots), (10, 2, 0, 0));
+    assert_eq!(snapshots.last().unwrap().in_flight_count, 0);
+}
+
+#[test]
+fn reports_are_sent_without_any_requests() {
+    let (fire_tx, fire_rx) = flume::bounded(1);
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let driver = std::thread::spawn(move || {
+        let reports = (0..3)
+            .filter(|_| metrics_rx.recv_timeout(Duration::from_secs(5)).is_ok())
+            .count();
+        drop(fire_tx);
+        reports
+    });
+    run_worker(
+        |config| {
+            config.metrics_tx = metrics_tx;
+            config.metrics_interval = Duration::from_millis(20);
+        },
+        fire_rx,
+        None,
+        |_, _| std::future::ready(()),
+    );
+    assert_eq!(driver.join().unwrap(), 3);
+}
+
+#[test]
+fn an_overloaded_worker_still_completes_requests_and_reports() {
+    // The fire channel is never empty while the test runs, and every request
+    // occupies the core for a while.
+    let (fire_tx, fire_rx) = flume::bounded(1024);
+    let (metrics_tx, metrics_rx) = flume::unbounded::<MetricsSnapshot>();
+    let feeder = std::thread::spawn(move || while fire_tx.send(due_now()).is_ok() {});
+    let (control_tx, control_rx) = flume::unbounded();
+    let driver = std::thread::spawn(move || {
+        let reports: Vec<_> = (0..5)
+            .map(|_| metrics_rx.recv_timeout(Duration::from_secs(10)))
+            .collect();
+        control_tx.send(WorkerControl::Abort).unwrap();
+        reports
+    });
+    run_worker(
+        |config| {
+            config.metrics_tx = metrics_tx;
+            config.control_rx = control_rx;
+            config.metrics_interval = Duration::from_millis(50);
+        },
+        fire_rx,
+        None,
+        |_, _| async {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(100) {
+                std::hint::spin_loop();
+            }
+        },
+    );
+    for report in driver.join().unwrap() {
+        let report = report.expect("report while overloaded");
+        assert!(report.total_requests > 0, "requests must keep completing");
+        // Work that cannot be done stays in the channel.
+        assert!(report.in_flight_count < 100, "{}", report.in_flight_count);
+    }
+    feeder.join().unwrap();
+}
+
+#[test]
+fn waiting_for_the_core_counts_as_client_delay() {
+    // Both requests are due at once, but the first blocks the core for 50ms.
+    let block = Duration::from_millis(50);
+    let snapshots = run_worker(
+        |_| {},
+        queued(2),
+        None,
+        move |_, _| async move { std::thread::sleep(block) },
+    );
+    let snapshot = snapshots.last().unwrap();
+    assert_eq!(snapshot.latency_histogram.len(), 2);
+    assert_eq!(snapshot.service_time_histogram.len(), 2);
+    let block_ns = block.as_nanos() as u64;
+    // The second request waited 50ms and then took 50ms itself.
+    assert!(snapshot.latency_histogram.max() >= 2 * block_ns);
+    assert!(snapshot.service_time_histogram.min() >= block_ns * 99 / 100);
+    assert!(snapshot.total_delay_max_ns >= block_ns);
+}
+
+#[test]
+fn an_abort_counts_requests_still_in_the_channel() {
+    let (control_tx, control_rx) = flume::unbounded();
+    control_tx.send(WorkerControl::Abort).unwrap();
+    let snapshots = run_worker(
+        |config| config.control_rx = control_rx,
+        queued(100),
+        None,
+        |_, _| std::future::ready(()),
+    );
+    assert_eq!(outcomes(&snapshots), (0, 0, 0, 100));
+}
+
+/// Yields to the runtime `n` times, like a request with many I/O steps.
+async fn many_steps(n: u32) {
+    for _ in 0..n {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut yielded, true) {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// Counts the requests taken from the channel.
+struct CountingTransformer(Rc<Cell<u64>>);
+
+impl RequestTransformer for CountingTransformer {
+    type Spec = HttpRequestSpec;
+
+    fn transform(&self, spec: HttpRequestSpec, _context: &RequestContext) -> HttpRequestSpec {
+        self.0.set(self.0.get() + 1);
+        spec
+    }
+}
+
+#[test]
+fn requests_do_not_pile_up_waiting_for_their_first_turn() {
+    // Each request needs many turns on the core, so running requests compete
+    // with new ones. The worker must not take more from the channel until the
+    // ones it took have started, or the backlog grows without bound.
+    let (fire_tx, fire_rx) = flume::bounded(1024);
+    let feeder = std::thread::spawn(move || while fire_tx.send(due_now()).is_ok() {});
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, _metrics_rx) = flume::unbounded();
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
+    config.control_rx = control_rx;
+    config.drain_timeout = Duration::ZERO;
+
+    let taken = Rc::new(Cell::new(0));
+    let max_backlog = Rc::new(Cell::new(0));
+    let executor = {
+        let (taken, max_backlog) = (taken.clone(), max_backlog.clone());
+        let started = Cell::new(0);
+        FnExecutor(move |_, _| {
+            max_backlog.set(max_backlog.get().max(taken.get() - started.get()));
+            started.set(started.get() + 1);
+            if started.get() == 5_000 {
+                control_tx.send(WorkerControl::Abort).unwrap();
+            }
+            many_steps(200)
+        })
+    };
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://original.test/".into()]),
+        Rc::new(CountingTransformer(taken)),
+        Rc::new(executor),
+        WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    feeder.join().unwrap();
+    // One batch, which is limited to 50us.
+    assert!(max_backlog.get() < 500, "{}", max_backlog.get());
+}
+
+/// Counts recycled snapshots, and optionally panics when recording.
+struct SpyCollector {
+    inner: HdrMetricsCollector,
+    recycled: Rc<Cell<u32>>,
+    panics: bool,
+}
+
+impl MetricsCollector for SpyCollector {
+    fn record(&self, result: &ExecutionResult) {
+        assert!(!self.panics, "deliberate panic");
+        self.inner.record(result);
+    }
+    fn record_generator_error(&self, error: &GenerateError) {
+        self.inner.record_generator_error(error);
+    }
+    fn snapshot(&self) -> MetricsSnapshot {
+        self.inner.snapshot()
+    }
+    fn recycle(&self, spent: MetricsSnapshot) {
+        self.recycled.set(self.recycled.get() + 1);
+        self.inner.recycle(spent);
+    }
+}
+
+fn run_with_spy(config: IoWorkerConfig, panics: bool) -> u32 {
+    let recycled = Rc::new(Cell::new(0));
+    let spy = SpyCollector {
+        inner: HdrMetricsCollector::new(0, vec![], false),
+        recycled: recycled.clone(),
+        panics,
+    };
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://original.test/".into()]),
+        Rc::new(NoopTransformer),
+        Rc::new(MockExecutor::new()),
+        WorkerMetrics::without_warmup(spy),
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    recycled.get()
+}
+
+#[test]
+fn a_panicking_metrics_collector_ends_the_worker() {
+    // Neither the channel nor the clock would end it.
+    let (fire_tx, fire_rx) = flume::unbounded();
+    fire_tx.send(due_now()).unwrap();
+    let (metrics_tx, _metrics_rx) = flume::unbounded();
+    let config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(3600));
+    let run = std::panic::AssertUnwindSafe(|| run_with_spy(config, true));
+    let payload = std::panic::catch_unwind(run).unwrap_err();
+    let message = payload.downcast_ref::<&str>().copied();
+    assert_eq!(message, Some("deliberate panic"));
+}
+
+#[test]
+fn returned_snapshots_reach_the_collector() {
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded::<MetricsSnapshot>();
+    let (recycle_tx, recycle_rx) = flume::unbounded();
+    let driver = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let mut spent = metrics_rx.recv().unwrap();
+            spent.clear_histograms();
+            recycle_tx.send(spent).unwrap();
+        }
+        // One more report, so that the last one is picked up.
+        metrics_rx.recv().unwrap();
+        metrics_rx.recv().unwrap();
+        drop(fire_tx);
+    });
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(10));
+    config.recycle_rx = recycle_rx;
+    assert_eq!(run_with_spy(config, false), 3);
+    driver.join().unwrap();
+}
+
+#[test]
+fn the_first_window_does_not_include_the_setup_time() {
+    let (control_tx, control_rx) = flume::unbounded();
+    let (fire_tx, fire_rx) = flume::bounded(1);
+    let driver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        control_tx
+            .send(WorkerControl::Start {
+                at: start,
+                measure_from: start,
+            })
+            .unwrap();
+        fire_tx.send(due_now()).unwrap();
+        start
+    });
+    let snapshots = run_worker(
+        |config| config.control_rx = control_rx,
+        fire_rx,
+        None,
+        |_, _| std::future::ready(()),
+    );
+    let start = driver.join().unwrap();
+    assert_eq!(outcomes(&snapshots).0, 1);
+    assert!(snapshots[0].window_start >= start);
 }

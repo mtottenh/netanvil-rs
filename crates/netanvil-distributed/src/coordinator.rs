@@ -14,10 +14,12 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    ControllerView, HoldCommand, HoldState, MetricsFetcher, MetricsSummary, NetAnvilError,
-    NodeCommander, NodeDiscovery, NodeId, NodeInfo, RateConfig, RateController, RateDecision,
-    RemoteMetrics, Result, TestConfig, MIN_RPS,
+    ControllerView, HoldCommand, HoldState, MetricsFetcher, NetAnvilError, NodeCommander,
+    NodeDiscovery, NodeId, NodeInfo, RateConfig, RateController, RateDecision, RemoteMetrics,
+    Result, TestConfig, MIN_RPS,
 };
+
+use crate::node_window::NodeWindows;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
@@ -60,7 +62,11 @@ where
     commander: C,
     config: TestConfig,
     rate_controller: Box<dyn RateController>,
+    /// Latest report of every node, including failed ones. For totals.
     node_metrics: HashMap<NodeId, RemoteMetrics>,
+    /// What the rate controller sees.
+    windows: NodeWindows,
+    last_window: Option<Instant>,
     node_weights: HashMap<NodeId, f64>,
     signal_source: Option<AsyncSignalSource>,
     on_progress: Option<Box<dyn FnMut(&DistributedProgressUpdate)>>,
@@ -69,6 +75,7 @@ where
     rate_override_rx: Option<flume::Receiver<f64>>,
     /// External signal push channel (from leader API PUT /tests/{id}/signal).
     signal_push_rx: Option<flume::Receiver<(String, f64)>>,
+    pushed_signals: netanvil_types::SignalStore,
     /// Hold state: when Held, controller.update() is skipped.
     hold_state: HoldState,
     /// Channel for hold/release commands.
@@ -99,12 +106,15 @@ where
             config,
             rate_controller,
             node_metrics: HashMap::new(),
+            windows: NodeWindows::default(),
+            last_window: None,
             node_weights: HashMap::new(),
             signal_source: None,
             on_progress: None,
             cancel_rx: None,
             rate_override_rx: None,
             signal_push_rx: None,
+            pushed_signals: Default::default(),
             hold_state: HoldState::Released,
             hold_command_rx: None,
             controller_update_rx: None,
@@ -316,10 +326,13 @@ where
             .collect();
         let metrics_results = futures::future::join_all(metrics_futures).await;
 
+        let mut reports = Vec::with_capacity(nodes.len());
         for (node, metrics) in nodes.iter().zip(metrics_results) {
             match metrics {
                 Some(m) => {
-                    self.node_metrics.insert(node.id.clone(), m);
+                    // Kept for the totals of the test, also if the node fails.
+                    self.node_metrics.insert(node.id.clone(), m.clone());
+                    reports.push(m);
                 }
                 None => {
                     tracing::warn!(node = %node.id, "metrics fetch failed");
@@ -328,7 +341,12 @@ where
             }
         }
 
-        let mut summary = self.aggregate_metrics();
+        let now = Instant::now();
+        let elapsed = match self.last_window.replace(now) {
+            Some(last) => now.duration_since(last),
+            None => self.config.control_interval,
+        };
+        let mut summary = self.windows.advance(&reports, elapsed);
 
         // Inject external signals from polling source.
         if let Some(ref mut source) = self.signal_source {
@@ -340,16 +358,13 @@ where
 
         // Inject externally pushed signals (from leader API PUT /signal).
         if let Some(ref rx) = self.signal_push_rx {
+            let now = Instant::now();
             while let Ok((name, value)) = rx.try_recv() {
-                if let Some(existing) = summary
-                    .external_signals
-                    .iter_mut()
-                    .find(|(k, _)| *k == name)
-                {
-                    existing.1 = value;
-                } else {
-                    summary.external_signals.push((name, value));
-                }
+                self.pushed_signals.push(name, value, now);
+            }
+            for (name, value) in self.pushed_signals.current(now) {
+                summary.external_signals.retain(|(k, _)| *k != name);
+                summary.external_signals.push((name, value));
             }
         }
 
@@ -366,7 +381,10 @@ where
                 new_rps = decision.target_rps,
                 active_nodes = nodes.len(),
                 error_rate = format!("{:.4}", summary.error_rate),
-                latency_p99_ms = format!("{:.1}", summary.latency_p99_ns as f64 / 1_000_000.0),
+                latency_p99_ms = format!(
+                    "{:.1}",
+                    summary.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0
+                ),
                 "leader rate adjustment"
             );
         }
@@ -411,10 +429,10 @@ where
                         self.hold_state = HoldState::Held { rps };
                     }
                     HoldCommand::Release => {
-                        tracing::info!(
-                            controller_rps = self.rate_controller.current_rate(),
-                            "rate hold released, resuming controller"
-                        );
+                        if let HoldState::Held { rps } = self.hold_state {
+                            tracing::info!(rps, "rate hold released, resuming controller");
+                            self.rate_controller.resume_from(rps);
+                        }
                         self.hold_state = HoldState::Released;
                     }
                 }
@@ -458,52 +476,6 @@ where
                 );
                 self.hold_state = HoldState::Held { rps };
             }
-        }
-    }
-
-    fn aggregate_metrics(&self) -> MetricsSummary {
-        let total_requests: u64 = self.node_metrics.values().map(|m| m.total_requests).sum();
-        let total_errors: u64 = self.node_metrics.values().map(|m| m.total_errors).sum();
-
-        let p50 = self
-            .node_metrics
-            .values()
-            .map(|m| m.latency_p50_ms)
-            .fold(0.0f64, f64::max);
-        let p90 = self
-            .node_metrics
-            .values()
-            .map(|m| m.latency_p90_ms)
-            .fold(0.0f64, f64::max);
-        let p99 = self
-            .node_metrics
-            .values()
-            .map(|m| m.latency_p99_ms)
-            .fold(0.0f64, f64::max);
-
-        let request_rate: f64 = self.node_metrics.values().map(|m| m.current_rps).sum();
-        let error_rate = if total_requests > 0 {
-            total_errors as f64 / total_requests as f64
-        } else {
-            0.0
-        };
-
-        MetricsSummary {
-            total_requests,
-            total_errors,
-            request_rate,
-            error_rate,
-            latency_p50_ns: (p50 * 1_000_000.0) as u64,
-            latency_p90_ns: (p90 * 1_000_000.0) as u64,
-            latency_p99_ns: (p99 * 1_000_000.0) as u64,
-            window_duration: self.config.control_interval,
-            bytes_sent: 0,
-            bytes_received: 0,
-            throughput_send_bps: 0.0,
-            throughput_recv_bps: 0.0,
-            external_signals: Vec::new(),
-            timeout_count: self.node_metrics.values().map(|m| m.timeout_count).sum(),
-            in_flight_drops: self.node_metrics.values().map(|m| m.in_flight_drops).sum(),
         }
     }
 

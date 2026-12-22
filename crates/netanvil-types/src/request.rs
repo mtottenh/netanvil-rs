@@ -21,11 +21,13 @@ pub struct RequestContext {
     pub request_id: u64,
     /// When this request SHOULD have been sent (for coordinated omission tracking)
     pub intended_time: Instant,
-    /// When the timer thread sent the Fire event (after precision_sleep_sync).
+    /// When the timer thread dispatched the request to the I/O worker.
     pub sent_time: Instant,
-    /// When the I/O worker dequeued the fire event from the channel.
+    /// When the I/O worker took the request from its channel.
     pub actual_time: Instant,
-    /// When generate+transform completed, just before the async task was spawned.
+    /// When the request task started executing. Everything before this point is
+    /// client-side delay. During `generate` and `transform`, which run earlier,
+    /// this equals `actual_time`.
     pub dispatch_time: Instant,
     /// Which core is executing this request
     pub core_id: usize,
@@ -77,6 +79,7 @@ pub struct TimingBreakdown {
     pub tls_handshake: Duration,
     pub time_to_first_byte: Duration,
     pub content_transfer: Duration,
+    /// Service time: from the start of execution to completion.
     pub total: Duration,
 }
 

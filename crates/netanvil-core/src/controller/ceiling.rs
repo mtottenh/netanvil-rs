@@ -1,15 +1,13 @@
 //! Progressive ceiling: linearly ramps from `start_value` to `end_value`
 //! over `ramp_duration`.
 //!
-//! Supports deferred start for controllers with a warmup phase — before
-//! `start_now()` is called, `ceiling()` returns `start_value`.
-//!
-//! Used by the Arbiter (deferred start after warmup completes).
+//! The ramp is started separately from construction, because it must not begin
+//! before a warmup phase has ended.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::clock::{Clock, SystemClock};
+use super::clock::Clock;
 
 /// Linear ceiling ramp from `start_value` to `end_value` over `ramp_duration`.
 pub struct ProgressiveCeiling {
@@ -22,14 +20,8 @@ pub struct ProgressiveCeiling {
 }
 
 impl ProgressiveCeiling {
-    /// Create a new ceiling ramp without starting the clock.
-    /// Call `start_now()` to begin the ramp. Uses system clock.
-    pub fn new(start_value: f64, end_value: f64, ramp_duration: Duration) -> Self {
-        Self::new_with_clock(start_value, end_value, ramp_duration, Arc::new(SystemClock))
-    }
-
-    /// Create a new ceiling ramp with a custom clock.
-    pub fn new_with_clock(
+    /// Create a ceiling that stays at `start_value` until `start_now`.
+    pub fn new(
         start_value: f64,
         end_value: f64,
         ramp_duration: Duration,
@@ -40,29 +32,6 @@ impl ProgressiveCeiling {
             end_value,
             ramp_duration,
             start_time: None,
-            last_milestone: 0,
-            clock,
-        }
-    }
-
-    /// Create and immediately start the ceiling ramp. Uses system clock.
-    pub fn started(start_value: f64, end_value: f64, ramp_duration: Duration) -> Self {
-        Self::started_with_clock(start_value, end_value, ramp_duration, Arc::new(SystemClock))
-    }
-
-    /// Create and immediately start the ceiling ramp with a custom clock.
-    pub fn started_with_clock(
-        start_value: f64,
-        end_value: f64,
-        ramp_duration: Duration,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        let start_time = Some(clock.now());
-        Self {
-            start_value,
-            end_value,
-            ramp_duration,
-            start_time,
             last_milestone: 0,
             clock,
         }
@@ -121,10 +90,21 @@ mod tests {
     use super::*;
     use crate::clock::TestClock;
 
+    fn started(
+        start: f64,
+        end: f64,
+        duration: Duration,
+        clock: Arc<TestClock>,
+    ) -> ProgressiveCeiling {
+        let mut c = ProgressiveCeiling::new(start, end, duration, clock);
+        c.start_now();
+        c
+    }
+
     #[test]
     fn returns_start_before_started() {
         let clock = Arc::new(TestClock::new());
-        let c = ProgressiveCeiling::new_with_clock(100.0, 10000.0, Duration::from_secs(60), clock);
+        let c = ProgressiveCeiling::new(100.0, 10000.0, Duration::from_secs(60), clock);
         assert_eq!(c.ceiling(), 100.0);
         assert_eq!(c.progress(), 0.0);
     }
@@ -132,12 +112,7 @@ mod tests {
     #[test]
     fn ramps_after_start() {
         let clock = Arc::new(TestClock::new());
-        let c = ProgressiveCeiling::started_with_clock(
-            100.0,
-            10000.0,
-            Duration::from_millis(100),
-            clock.clone(),
-        );
+        let c = started(100.0, 10000.0, Duration::from_millis(100), clock.clone());
         // Immediately after start, ceiling is at start_value
         assert_eq!(c.ceiling(), 100.0);
         assert_eq!(c.progress(), 0.0);
@@ -151,12 +126,8 @@ mod tests {
     #[test]
     fn deferred_start() {
         let clock = Arc::new(TestClock::new());
-        let mut c = ProgressiveCeiling::new_with_clock(
-            100.0,
-            10000.0,
-            Duration::from_millis(100),
-            clock.clone(),
-        );
+        let mut c =
+            ProgressiveCeiling::new(100.0, 10000.0, Duration::from_millis(100), clock.clone());
         assert_eq!(c.ceiling(), 100.0);
 
         c.start_now();
@@ -167,12 +138,7 @@ mod tests {
     #[test]
     fn set_end_value() {
         let clock = Arc::new(TestClock::new());
-        let mut c = ProgressiveCeiling::started_with_clock(
-            100.0,
-            10000.0,
-            Duration::from_millis(100),
-            clock.clone(),
-        );
+        let mut c = started(100.0, 10000.0, Duration::from_millis(100), clock.clone());
         clock.advance(Duration::from_millis(100));
         assert!((c.ceiling() - 10000.0).abs() < 1.0);
 
@@ -183,7 +149,7 @@ mod tests {
     #[test]
     fn zero_duration_gives_end_value() {
         let clock = Arc::new(TestClock::new());
-        let c = ProgressiveCeiling::started_with_clock(100.0, 10000.0, Duration::ZERO, clock);
+        let c = started(100.0, 10000.0, Duration::ZERO, clock);
         assert_eq!(c.ceiling(), 10000.0);
         assert_eq!(c.progress(), 1.0);
     }
@@ -191,12 +157,7 @@ mod tests {
     #[test]
     fn milestone_detection() {
         let clock = Arc::new(TestClock::new());
-        let mut c = ProgressiveCeiling::started_with_clock(
-            0.0,
-            100.0,
-            Duration::from_millis(100),
-            clock.clone(),
-        );
+        let mut c = started(0.0, 100.0, Duration::from_millis(100), clock.clone());
         assert_eq!(c.check_milestone(), None); // 0% — not a new milestone
 
         clock.advance(Duration::from_millis(30));

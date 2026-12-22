@@ -145,7 +145,8 @@ fn with_api_test(
 /// A test with the built-in HTTP components.
 fn http_test(
     config: TestConfig,
-) -> GenericTestBuilder<HttpExecutor, impl Fn(Option<HealthCounters>) -> HttpExecutor + Send> {
+) -> GenericTestBuilder<HttpExecutor, impl Fn(Option<HealthCounters>) -> HttpExecutor + Send + Sync>
+{
     let method = config.method.parse().unwrap();
     let generators = netanvil_http::generator_factory(config.targets.clone(), method);
     let transformers = netanvil_http::transformer_factory(vec![], ConnectionPolicy::KeepAlive);

@@ -61,13 +61,13 @@ A running test has three kinds of threads:
 
 ```mermaid
 graph TB
-    subgraph coord["Coordinator (main thread, ~10-100Hz)"]
+    subgraph coord["Coordinator (main thread, one tick per control interval)"]
         RC["RateController"]
         AM["AggregateMetrics"]
         SD["SaturationDetection"]
     end
 
-    subgraph timer["Timer Thread (core 0, spin-loop)"]
+    subgraph timer["Timer Thread (own core, spin-loop)"]
         HEAP["Min-heap of<br/>per-worker schedulers"]
     end
 
@@ -78,36 +78,103 @@ graph TB
     end
 
     coord -- "UpdateRate / Stop" --> timer
-    timer -- "Fire(intended_time)<br/>bounded channel" --> W0
-    timer -- "Fire" --> W1
-    timer -- "Fire" --> WN
+    timer -- "ScheduledRequest<br/>bounded channel" --> W0
+    timer -- "ScheduledRequest" --> W1
+    timer -- "ScheduledRequest" --> WN
     W0 -- "MetricsSnapshot" --> coord
     W1 -- "MetricsSnapshot" --> coord
     WN -- "MetricsSnapshot" --> coord
 ```
 
-The **coordinator** runs on the main thread as a synchronous `sleep`-loop at
-10–100 Hz. Each tick it drains metrics snapshots from workers, feeds a
+The **coordinator** runs on the main thread as a synchronous loop with one tick
+per control interval (at least 1 second). Each tick it drains metrics snapshots from workers, feeds a
 `MetricsSummary` to the rate controller, and sends the resulting target RPS to
 the timer thread. It also handles external commands (from the control API or
 distributed leader) and computes saturation assessments. The coordinator holds
 a `Box<dyn RateController>`, selected at startup based on CLI flags or config.
 
-The **timer thread** is pinned to core 0 and runs a synchronous spin-loop with
-no async runtime. It owns one `RequestScheduler` per I/O worker and maintains
-a min-heap of the next fire time for each. When a fire time arrives, it sends
-a `ScheduledRequest::Fire(intended_time)` through a bounded channel (capacity
-1024, roughly 10 ms of buffering at 100K RPS). If the channel is full, the
-event is dropped and an atomic counter is incremented — the coordinator reads
-this counter each tick for backpressure detection.
+The **timer thread** runs without an async runtime. It owns one
+`RequestScheduler` per I/O worker and keeps a min-heap of the next request time
+of each. It sleeps on its command channel until shortly before the next request
+is due and spins for the rest, so dispatch is precise and commands still take
+effect immediately at low rates. When a request is due, it sends a
+`ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
+buffering at 100K RPS). If the channel is full, the request is dropped and an
+atomic counter is incremented — the coordinator reads this counter each tick
+for backpressure detection. Target updates, header updates and stop messages use
+a separate unbounded channel per worker, so an overloaded worker cannot block
+the timer thread.
 
-Each **I/O worker** is pinned to a core and runs a compio event loop. On
-receiving a fire event, it calls the request generator, applies the
-transformer, then spawns a compio task to execute the request and record
-metrics. Generation and transformation are synchronous (run on the event
-loop); execution and recording are async (run as `!Send` tasks on the same
-core). Hundreds of requests can be in-flight concurrently on a single core
+Each **I/O worker** runs a compio event loop. On receiving a request, it calls
+the generator, applies the transformer, then spawns a compio task to execute the
+request and record metrics. Generation and transformation are synchronous (run on
+the event loop); execution and recording are async (run as `!Send` tasks on the
+same core). Hundreds of requests can be in-flight concurrently on a single core
 without blocking the event loop.
+
+The worker starts requests in small batches and gives way to the runtime after
+each. It takes no further requests until all tasks of the last batch have run.
+An overloaded worker therefore keeps completing requests, and the excess stays
+in the bounded channel, where it is dropped and counted. Metrics snapshots go out
+on a fixed cadence, whether requests arrive or not.
+
+### Threads and CPUs
+
+The CPUs the process may use (its affinity mask) are assigned in order: the
+first to the timer thread, then one per I/O worker, then one to the coordinator.
+Threads that do not get a CPU of their own are not pinned. The calling thread
+gets its original affinity back when the test ends.
+
+### Life of a test
+
+1. The configuration is validated and the rate controller is built.
+2. The workers start and build their pipelines. The schedule starts only when
+   all of them are ready, so setup time is not measured. Constant-rate workers
+   are staggered by a fraction of their interval; Poisson workers have
+   independent random streams. The test fails if the workers are not ready
+   after 30 seconds, if it is stopped before that, or if whoever asked for a
+   ready signal is gone.
+3. The timer thread dispatches requests until the test ends or is stopped. If it
+   is behind then, it first dispatches everything that is already due.
+4. Workers complete what was dispatched. After the drain timeout (default:
+   slightly more than the request timeout, at most 10 seconds), unfinished
+   requests are cancelled and reported as abandoned, and connections are closed.
+
+Every dispatched request ends up in exactly one of three counters: completed,
+dropped at the in-flight limit, or abandoned. A panic while executing a request
+counts as an error of that request. If a worker (including its metrics) or the
+timer thread itself fails, the other threads are stopped at once and the test
+returns an error.
+
+Requests that were due during the configured warmup period reach the rate
+controller but are left out of the results, however late they complete. The
+reported duration and rates cover only the time after the warmup.
+
+### Saturation
+
+Each tick, and once for the whole test, the load is assessed:
+
+- **Client**: requests are not dispatched at the target rate, are dropped before
+  a worker takes them, or start late. More CPUs or nodes help.
+- **Server**: errors, a high service time, drops at the in-flight limit, no
+  answers for much longer than usual while requests pile up, or (for the whole
+  test) more than 5% of the requests unfinished at the end. `server_signals`
+  tells which. More client capacity does not help.
+
+Two of these signals can have a harmless cause. A slow but healthy server
+reaches the in-flight limit if rate × latency exceeds it, so if that is the only
+signal, the report and a one-time warning say so and suggest a higher limit.
+Requests can also be unfinished because the drain timeout is short compared to
+the latency.
+
+### In-flight limit
+
+Each worker limits its concurrent requests. Requests beyond the limit are
+dropped and counted, which bounds memory when a target stops answering. The
+default allows for rate × request timeout / workers, but at least 1,024 and at
+most 4,096 per worker. A stalled HTTP request takes about 40 KB, so that is up
+to 170 MB per worker. If the rate can be changed from outside, the upper bound
+applies. `unlimited` turns the limit off.
 
 ## Request pipeline
 
@@ -127,8 +194,23 @@ Each I/O worker runs the same pipeline per request:
    response. Returns an `ExecutionResult` with timing breakdown, status, and
    any error.
 
-4. **Record** — `MetricsCollector::record()` logs the result into an HDR
-   histogram and increments counters.
+4. **Record** — `MetricsCollector::record()` logs the result into two HDR
+   histograms, one sample each, and increments counters.
+
+The histograms answer different questions:
+
+- **Response time** runs from the intended send time to completion. This is what
+  is reported as "latency". It includes delays inside the client, so it is free
+  of coordinated omission.
+- **Service time** runs from the start of execution to completion. It shows the
+  target alone. A large gap between the two means that the client is the
+  bottleneck.
+
+Rate controllers use the response time. If the client cannot keep up, a further
+increase would not reach the target, so backing off is the safe reaction; the
+service time would look healthy and invite an increase. Values above one hour
+are recorded as one hour and counted. Timeouts are counted, but are in neither
+histogram.
 
 All four traits are defined in `netanvil-types`. They are `!Send` (except
 `RequestScheduler`, which must be `Send` because schedulers are created on the
@@ -142,29 +224,56 @@ The coordinator selects a rate controller at startup. The controller receives a
 `MetricsSummary` each tick and returns a `RateDecision` (target RPS and next
 update interval). Implementations in `netanvil-core/src/controller/`:
 
-- **Static** — constant RPS, supports external `set_rate()` from the API.
+- **Static** — constant RPS, adjustable from the API.
 - **Step** — time-based rate changes from a predefined schedule.
-- **PID** — single-metric feedback loop (e.g. hold p99 latency at 200 ms).
-- **Autotuning PID** — runs a Cohen-Coon step-response exploration phase to
-  compute gains automatically.
-- **Composite PID** — multiple constraints (latency, error rate, external
-  signals), each running an independent PID loop. The minimum rate wins.
-  Non-binding constraints decay their integral to prevent windup.
-- **Adaptive (ramp)** — warmup phase to learn baseline latency, then ramps up
-  until a threshold or error limit is hit.
+- **Adaptive** (`Arbiter`) — raises the rate until a constraint objects.
+
+`build_rate_controller` validates the `RateConfig` and returns an error for one
+that cannot work.
+
+Each constraint of the adaptive controller watches one metric and returns a
+request: allow growth, slow it down, hold, cut by a factor, or track a rate. The
+arbiter applies the lowest one and owns everything that concerns the rate as a
+whole: growth, cooldown, rate-change limits, the known-good floor, and waiting
+for one feedback delay between cuts. There are two kinds of constraints:
+
+- **Threshold** — additive or multiplicative increase and multiplicative
+  decrease around a limit, which is absolute or a multiple of the latency
+  measured during warmup.
+- **Setpoint** — a PID loop in velocity form on the logarithm of the rate,
+  starting from the rate that was actually applied. It therefore has no
+  integral that could wind up while another constraint is in control. Gains are
+  configured, or derived from the response to a step of the rate near the
+  setpoint (SIMC rules).
+
+The error, timeout and drop fractions are judged by an exact binomial test on as
+many recent windows as it takes to be conclusive (`evidence.rs`). At a few
+requests per second a single failure is above any useful limit, and cutting the
+rate for it would make the next one look worse still.
+
+Policies are defined in time, not in control ticks, so the control interval does
+not change what a configuration means. Measurements that a window does not
+contain are `None` in `MetricsSummary`: a controller holds the rate through short
+gaps and never raises it without evidence that the target is healthy.
+`ControlTiming` tells it how old measurements are and how long a request may take.
+`tests/closed_loop_control.rs` and `tests/closed_loop_robustness.rs` run the
+controllers against simulated targets, and `tests/any_valid_config.rs` checks
+random configurations with random metrics.
 
 External signals can feed into the rate controller via two paths: a pull-based
 HTTP poller (`--response-signal`) or push-based delivery through `PUT /signal`
 on the control API. Both inject named values into `MetricsSummary` for
-controllers targeting `TargetMetric::External`.
+constraints with an external metric. A pushed value stays current for 9 seconds
+(`SignalStore`).
 
 ## Saturation detection
 
 Each coordinator tick, the system classifies the test state as `Healthy`,
 `ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
 detected from backpressure drops (fire channel full), scheduling delay
-(intended vs actual time divergence), and rate achievement ratio. Server
-saturation is detected from error rate and latency spikes.
+(from the intended time to the start of execution), and too few dispatched
+requests. Server saturation is detected from failed, slow, withheld and
+unanswered requests, see [Saturation](#saturation).
 
 ## Protocols
 
@@ -280,9 +389,11 @@ graph TB
 ```
 
 Each tick the leader discovers nodes, fetches metrics from each agent,
-aggregates them (conservative: max of percentiles across nodes), runs its rate
-controller on the aggregate, and distributes the resulting RPS to agents
-weighted by core count. The distributed layer is defined by three traits
+aggregates them, runs its rate controller on the aggregate, and distributes the
+resulting RPS to agents weighted by core count. Agents report cumulative
+counters. `NodeWindows` turns them into what the nodes that answered have done
+since the last tick, also when an agent restarts or was away, and takes the
+highest percentile of any node. The distributed layer is defined by three traits
 (`NodeDiscovery`, `MetricsFetcher`, `NodeCommander`) in `netanvil-types`, with
 HTTP implementations in `netanvil-distributed`. mTLS variants exist for
 secured clusters.

@@ -1,21 +1,59 @@
+//! Sets up and runs a load test: plans the thread layout, starts the worker
+//! and timer threads, and hands over to the [`Coordinator`].
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::coordinator::Coordinator;
-use crate::handle::IoWorkerHandle;
-use crate::io_worker::io_worker_loop;
-use crate::result::TestResult;
-use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
-use crate::timer_thread::{self, TimerThreadHandle, FIRE_CHANNEL_CAPACITY};
-use netanvil_metrics::HdrMetricsCollector;
+use netanvil_metrics::{
+    CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
+};
 use netanvil_types::{
-    EventRecorder, NoopEventRecorder, RequestExecutor, RequestScheduler, SchedulerConfig,
-    TestConfig,
+    EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, RateConfig, RequestExecutor,
+    RequestScheduler, Result, SchedulerConfig, TestConfig,
 };
 
-// ---------------------------------------------------------------------------
-// GenericTestBuilder
-// ---------------------------------------------------------------------------
+use crate::clock::Clock;
+use crate::command::{ScheduledRequest, WorkerCommand, WorkerControl};
+use crate::coordinator::{Coordinator, ProgressUpdate};
+use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
+use crate::in_flight::InFlightLimit;
+use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
+use crate::isolation::{self, AffinityGuard, CoreLayout};
+use crate::result::TestResult;
+use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
+use crate::timer_thread::{
+    timer_loop, TimerStats, TimerThreadHandle, WorkerLink, FIRE_CHANNEL_CAPACITY,
+};
+
+/// Lower limit for the control interval.
+const MIN_CONTROL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long workers may take to build their request pipelines.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time between the moment all workers are ready and the start of the
+/// schedule. Leaves room to start the timer thread.
+const START_LEAD: Duration = Duration::from_millis(5);
+
+/// Optional connections between a test run and its surroundings.
+#[derive(Default)]
+pub struct TestOptions {
+    /// Invoked each coordinator tick, on the thread that runs the test.
+    pub on_progress: Option<crate::ProgressCallback>,
+    /// Commands for mid-test control (HTTP API, distributed leader).
+    pub external_commands: Option<flume::Receiver<WorkerCommand>>,
+    /// Push-based signals, read each coordinator tick. They override polled
+    /// signals (from config) with the same key.
+    pub pushed_signal_source: Option<crate::SignalSourceFn>,
+    /// Creates a per-request event recorder for each I/O worker.
+    pub event_recorder_factory: Option<crate::EventRecorderFactory>,
+    /// Notified once all workers are ready and the test starts. If nobody
+    /// listens any more by then, the test is not started.
+    pub ready_tx: Option<flume::Sender<()>>,
+}
 
 /// Builder for configuring and running a load test with any protocol.
 ///
@@ -23,46 +61,40 @@ use netanvil_types::{
 /// transformer factories are all required. `netanvil-runner` chooses them from
 /// a `TestConfig`; use this builder directly to supply custom components.
 ///
+/// Each factory is called once per I/O worker, on that worker's thread, to
+/// create a core-local instance (the shared-nothing, thread-per-core design).
+///
 /// # Example
 ///
 /// ```ignore
 /// use netanvil_core::GenericTestBuilder;
-/// use netanvil_tcp::{TcpExecutor, SimpleTcpGenerator, TcpNoopTransformer, TcpFraming};
 ///
-/// let gen_factory = Box::new(move |_core_id| {
-///     Box::new(SimpleTcpGenerator::new(targets.clone(), payload.clone(), TcpFraming::Raw, true))
-///         as Box<dyn RequestGenerator<Spec = TcpRequestSpec>>
-/// });
-/// let trans_factory = Box::new(|_| {
-///     Box::new(TcpNoopTransformer) as Box<dyn RequestTransformer<Spec = TcpRequestSpec>>
-/// });
-///
-/// let result = GenericTestBuilder::new(config, || TcpExecutor::new(), gen_factory, trans_factory)
+/// let result = GenericTestBuilder::new(config, executor, generators, transformers)
 ///     .run()
 ///     .unwrap();
 /// ```
 pub struct GenericTestBuilder<E, F>
 where
     E: RequestExecutor + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
     config: TestConfig,
     executor_factory: F,
     generator_factory: crate::GenericGeneratorFactory<E::Spec>,
     transformer_factory: crate::GenericTransformerFactory<E::Spec>,
-    on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
-    pushed_signal_source: Option<crate::SignalSourceFn>,
-    event_recorder_factory: Option<crate::EventRecorderFactory>,
-    ready_tx: Option<flume::Sender<()>>,
+    options: TestOptions,
 }
 
 impl<E, F> GenericTestBuilder<E, F>
 where
     E: RequestExecutor + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
-    /// Create a new generic test builder. Generator and transformer factories are required.
+    /// Create a new test builder.
+    ///
+    /// The executor factory receives `Some` counters when
+    /// `config.health_sample_rate > 0`, `None` otherwise. The executor should
+    /// pass these counters to its connection health observation layer.
     pub fn new(
         config: TestConfig,
         executor_factory: F,
@@ -74,397 +106,609 @@ where
             executor_factory,
             generator_factory,
             transformer_factory,
-            on_progress: None,
-            external_command_rx: None,
-            pushed_signal_source: None,
-            event_recorder_factory: None,
-            ready_tx: None,
+            options: TestOptions::default(),
         }
     }
 
-    /// Set a progress callback invoked each coordinator tick (~10-100Hz).
-    pub fn on_progress(
-        mut self,
-        callback: impl FnMut(&crate::coordinator::ProgressUpdate) + 'static,
-    ) -> Self {
-        self.on_progress = Some(Box::new(callback));
+    /// Replace the generator factory.
+    pub fn generator_factory(mut self, factory: crate::GenericGeneratorFactory<E::Spec>) -> Self {
+        self.generator_factory = factory;
+        self
+    }
+
+    /// Replace all options at once.
+    pub fn options(mut self, options: TestOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Set a progress callback invoked each coordinator tick.
+    pub fn on_progress(mut self, callback: impl FnMut(&ProgressUpdate) + 'static) -> Self {
+        self.options.on_progress = Some(Box::new(callback));
         self
     }
 
     /// Set an external command channel for mid-test control (HTTP API, etc.).
-    pub fn external_commands(mut self, rx: flume::Receiver<crate::WorkerCommand>) -> Self {
-        self.external_command_rx = Some(rx);
+    pub fn external_commands(mut self, rx: flume::Receiver<WorkerCommand>) -> Self {
+        self.options.external_commands = Some(rx);
         self
     }
 
     /// Set a push-based signal source. Read each coordinator tick.
+    /// Pushed signals override polled signals (from config) with the same key.
+    /// Typically wired to `SharedState::pushed_signals()` for `PUT /signal`.
     pub fn pushed_signal_source(mut self, f: impl FnMut() -> Vec<(String, f64)> + 'static) -> Self {
-        self.pushed_signal_source = Some(Box::new(f));
+        self.options.pushed_signal_source = Some(Box::new(f));
         self
     }
 
     /// Set a per-request event recorder factory. Called once per I/O worker core.
     pub fn event_recorder_factory(mut self, factory: crate::EventRecorderFactory) -> Self {
-        self.event_recorder_factory = Some(factory);
+        self.options.event_recorder_factory = Some(factory);
         self
     }
 
-    /// Set a readiness signal. Fired when the coordinator is ready to process commands.
+    /// Set a readiness signal. Fired once all workers are ready. If the receiver
+    /// is gone by then, the test fails instead of sending unsupervised load.
     pub fn ready_signal(mut self, tx: flume::Sender<()>) -> Self {
-        self.ready_tx = Some(tx);
+        self.options.ready_tx = Some(tx);
         self
     }
 
     /// Build and run the test. Blocks until completion.
-    pub fn run(self) -> netanvil_types::Result<TestResult> {
-        run_test_core(
-            self.config,
-            self.executor_factory,
-            self.generator_factory,
-            self.transformer_factory,
-            self.on_progress,
-            self.external_command_rx,
-            self.pushed_signal_source,
-            self.event_recorder_factory,
-            self.ready_tx,
+    ///
+    /// Fails if the configuration is unusable, if the workers do not get ready
+    /// or are told to stop before that, or if a worker or the timer thread
+    /// fails while the test is running.
+    pub fn run(self) -> Result<TestResult> {
+        let TestOptions {
+            on_progress,
+            external_commands,
+            pushed_signal_source,
+            event_recorder_factory,
+            ready_tx,
+        } = self.options;
+        let config = self.config;
+        let plan = Plan::new(&config, external_commands.is_some())?;
+
+        // The controller comes first: if it cannot be built, no thread has to
+        // be cleaned up. Its clock stands still until the schedule starts.
+        let clock = Arc::new(ScheduleClock::new());
+        let rate_controller = crate::build_rate_controller(
+            &config.rate,
+            &crate::ControlTiming {
+                control_interval: plan.control_interval,
+                metrics_delay: Duration::ZERO,
+                request_timeout: config.connections.request_timeout,
+                test_duration: config.duration,
+            },
+            clock.epoch,
+            clock.clone(),
+            config.control_trace.as_deref(),
+        )?;
+        let initial_rps = rate_controller.current_rate();
+
+        // The coordinator runs on this thread. Pin it before spawning anything,
+        // so that threads started by libraries stay off the hot cores.
+        let _restore_affinity = AffinityGuard::save();
+        if let Some(cpu) = plan.layout.coordinator {
+            if !isolation::pin_current_thread(cpu) {
+                tracing::debug!(cpu, "failed to pin coordinator");
+            }
+        }
+
+        let pipeline = Arc::new(Pipeline {
+            config,
+            executor_factory: self.executor_factory,
+            generator_factory: self.generator_factory,
+            transformer_factory: self.transformer_factory,
+            event_recorder_factory,
+        });
+        let config = &pipeline.config;
+
+        let (events_tx, events_rx) = flume::unbounded();
+        let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx)?;
+        let setup = await_workers(
+            io_workers.len(),
+            &events_rx,
+            external_commands.as_ref(),
+            Instant::now() + SETUP_TIMEOUT,
         )
+        .and_then(|early_commands| match ready_tx.map(|tx| tx.send(())) {
+            Some(Err(_)) => Err(NetAnvilError::Engine(
+                "nobody waits for the test any more, not starting it".into(),
+            )),
+            _ => Ok(early_commands),
+        });
+        let early_commands = setup.map_err(|error| {
+            abort_workers(&io_workers);
+            error
+        })?;
+
+        let start_time = Instant::now() + START_LEAD;
+        clock.start(start_time);
+        for worker in &io_workers {
+            let _ = worker.control_tx.send(WorkerControl::Start {
+                at: start_time,
+                measure_from: start_time + plan.warmup,
+            });
+        }
+        let schedulers = build_schedulers(config, initial_rps, plan.num_workers(), start_time);
+        let timer_handle =
+            spawn_timer(schedulers, links, plan.layout.timer, events_tx).map_err(|error| {
+                abort_workers(&io_workers);
+                error
+            })?;
+
+        let mut coordinator = Coordinator::new(
+            rate_controller,
+            io_workers,
+            timer_handle,
+            events_rx,
+            start_time,
+            config.duration,
+            plan.control_interval,
+        );
+        configure_coordinator(&mut coordinator, config);
+        coordinator.warmup_duration(plan.warmup);
+        for command in early_commands {
+            coordinator.handle_external_command(command);
+        }
+        if let Some(callback) = on_progress {
+            coordinator.on_progress(callback);
+        }
+        if let Some(rx) = external_commands {
+            coordinator.set_external_commands(rx);
+        }
+        if let Some(source) = pushed_signal_source {
+            coordinator.set_pushed_signal_source(source);
+        }
+        coordinator.run()
     }
 }
 
 // ---------------------------------------------------------------------------
-// Internal implementation
+// Planning
 // ---------------------------------------------------------------------------
 
-/// Protocol-agnostic engine core. Orchestrates workers, timer, and coordinator.
-///
-fn run_test_core<E, F>(
+/// Everything derived from the config before any thread is started.
+struct Plan {
+    layout: CoreLayout,
+    control_interval: Duration,
+    /// Half the control interval, so that every coordinator tick sees fresh
+    /// data from every worker.
+    metrics_interval: Duration,
+    drain_timeout: Duration,
+    /// Requests due during this time are not part of the results.
+    warmup: Duration,
+    /// Per worker, `None` = unlimited.
+    in_flight_limit: Option<usize>,
+}
+
+impl Plan {
+    fn new(config: &TestConfig, rate_can_be_overridden: bool) -> Result<Self> {
+        let control_interval = config.control_interval.max(MIN_CONTROL_INTERVAL);
+        if control_interval != config.control_interval {
+            tracing::warn!(
+                control_interval_ms = config.control_interval.as_millis(),
+                "control_interval below 1s floor, clamping to 1s"
+            );
+        }
+        warn_if_too_short_for_adaptive(config, control_interval);
+
+        let num_workers = match config.num_cores {
+            0 => isolation::default_worker_count(),
+            n => n,
+        };
+        let allowed = isolation::allowed_cpus();
+        let layout = CoreLayout::new(&allowed, num_workers);
+        tracing::info!(allowed_cpus = ?allowed, ?layout, "thread pinning layout");
+
+        let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
+        let in_flight_limit = config.connections.max_in_flight_per_core.resolve(
+            rate_ceiling,
+            config.connections.request_timeout,
+            num_workers,
+        );
+
+        Ok(Self {
+            layout,
+            control_interval,
+            metrics_interval: control_interval / 2,
+            drain_timeout: config.effective_drain_timeout(),
+            warmup: planned_warmup(config)?,
+            in_flight_limit,
+        })
+    }
+
+    fn num_workers(&self) -> usize {
+        self.layout.workers.len()
+    }
+}
+
+fn planned_warmup(config: &TestConfig) -> Result<Duration> {
+    let warmup = config.warmup_duration.unwrap_or_default();
+    if !warmup.is_zero() && warmup >= config.duration {
+        return Err(NetAnvilError::Config(format!(
+            "warmup of {warmup:?} leaves nothing to measure in a test of {:?}",
+            config.duration
+        )));
+    }
+    if Instant::now()
+        .checked_add(warmup.saturating_mul(2))
+        .is_none()
+    {
+        return Err(NetAnvilError::Config(format!(
+            "warmup of {warmup:?} is too long"
+        )));
+    }
+    Ok(warmup)
+}
+
+/// Slow-start consumes about half the test. Autotuning looks at the starting
+/// point and at the response for 12 s each, or for at least 5 ticks.
+fn warn_if_too_short_for_adaptive(config: &TestConfig, control_interval: Duration) {
+    if !matches!(config.rate, RateConfig::Adaptive { .. }) {
+        return;
+    }
+    let duration = config.duration.as_secs_f64();
+    let exploration = (10.0 * control_interval.as_secs_f64()).max(24.0);
+    let steady_state = duration / 2.0 - exploration;
+    if steady_state < duration * 0.25 {
+        tracing::warn!(
+            duration_secs = duration,
+            control_interval_secs = control_interval.as_secs_f64(),
+            steady_state_secs = steady_state.max(0.0),
+            "test may be too short for PID to reach steady state; \
+             consider increasing duration or reducing control_interval (minimum 1s)"
+        );
+    }
+}
+
+fn build_schedulers(
+    config: &TestConfig,
+    total_rps: f64,
+    num_workers: usize,
+    start: Instant,
+) -> Vec<Box<dyn RequestScheduler>> {
+    let rps = total_rps / num_workers as f64;
+    let duration = Some(config.duration);
+    (0..num_workers)
+        .map(|worker| -> Box<dyn RequestScheduler> {
+            match config.scheduler {
+                SchedulerConfig::ConstantRate => {
+                    let phase = worker as f64 / num_workers as f64;
+                    Box::new(ConstantRateScheduler::with_phase(
+                        rps, start, duration, phase,
+                    ))
+                }
+                SchedulerConfig::Poisson { seed: Some(seed) } => Box::new(
+                    PoissonScheduler::for_worker(rps, start, duration, seed, worker),
+                ),
+                SchedulerConfig::Poisson { seed: None } => {
+                    Box::new(PoissonScheduler::new(rps, start, duration))
+                }
+            }
+        })
+        .collect()
+}
+
+/// The controllers' clock. Controllers are created before the workers are
+/// ready, so their time only begins to run with the schedule.
+struct ScheduleClock {
+    epoch: Instant,
+    started: OnceLock<Instant>,
+}
+
+impl ScheduleClock {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            started: OnceLock::new(),
+        }
+    }
+
+    fn start(&self, at: Instant) {
+        let _ = self.started.set(at);
+    }
+}
+
+impl Clock for ScheduleClock {
+    fn now(&self) -> Instant {
+        self.started.get().map_or(self.epoch, |start| {
+            self.epoch + Instant::now().saturating_duration_since(*start)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threads
+// ---------------------------------------------------------------------------
+
+/// What each worker thread needs to build its own request pipeline.
+struct Pipeline<E: RequestExecutor, F> {
     config: TestConfig,
     executor_factory: F,
     generator_factory: crate::GenericGeneratorFactory<E::Spec>,
     transformer_factory: crate::GenericTransformerFactory<E::Spec>,
-    on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
-    pushed_signal_source: Option<crate::SignalSourceFn>,
     event_recorder_factory: Option<crate::EventRecorderFactory>,
-    ready_tx: Option<flume::Sender<()>>,
-) -> netanvil_types::Result<TestResult>
+}
+
+/// Start a thread that reports how it ended, including panics.
+fn spawn_reporting(
+    name: String,
+    events_tx: flume::Sender<ThreadEvent>,
+    body: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
+) -> Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.clone())
+        .spawn(move || {
+            // Unwind safety: everything the body owns is dropped by unwinding,
+            // and the run is abandoned after a failure.
+            let error = match catch_unwind(AssertUnwindSafe(body)) {
+                Ok(result) => result.err(),
+                Err(payload) => Some(format!("panicked: {}", panic_message(&*payload))),
+            };
+            let _ = events_tx.send(ThreadEvent::Exited(ThreadExit {
+                thread: name,
+                error,
+            }));
+        })
+        .map_err(|e| NetAnvilError::Engine(format!("cannot start thread: {e}")))
+}
+
+fn spawn_workers<E, F>(
+    pipeline: &Arc<Pipeline<E, F>>,
+    plan: &Plan,
+    events_tx: &flume::Sender<ThreadEvent>,
+) -> Result<(Vec<IoWorkerHandle>, Vec<WorkerLink>)>
 where
     E: RequestExecutor + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
-    // ── Core budget: reserve 1 for timer, 1 for coordinator/API ──
-    let available_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let num_cores = if config.num_cores == 0 {
-        // Auto-detect: subtract 2 reserved cores (timer + misc)
-        available_cores.saturating_sub(2).max(1)
-    } else {
-        config.num_cores
-    };
-
-    let timer_core = 0usize;
-    let io_core_start = 1usize;
-    // Coordinator/API/misc get the last core (or share core 0 on small machines)
-    let misc_core = if available_cores > num_cores + 1 {
-        num_cores + 1
-    } else {
-        0 // share with timer on small machines
-    };
-
-    // Validate and enforce control_interval floor of 1 second.
-    let control_interval = if config.control_interval < Duration::from_secs(1) {
-        tracing::warn!(
-            control_interval_ms = config.control_interval.as_millis(),
-            "control_interval below 1s floor, clamping to 1s"
-        );
-        Duration::from_secs(1)
-    } else {
-        config.control_interval
-    };
-
-    // Derive metrics_interval from control_interval (Nyquist satisfied by construction).
-    let metrics_interval = control_interval / 2;
-
-    // Warn if test is too short for PID to reach steady state.
-    // Slow-start ramp consumes test_duration/2, exploration takes ~8 ticks.
-    let ramp_secs = config.duration.as_secs_f64() / 2.0;
-    let exploration_secs = 8.0 * control_interval.as_secs_f64();
-    let steady_state_secs = config.duration.as_secs_f64() - ramp_secs - exploration_secs;
-    if steady_state_secs < config.duration.as_secs_f64() * 0.25 {
-        let uses_pid = matches!(config.rate, netanvil_types::RateConfig::Adaptive { .. });
-        if uses_pid {
-            tracing::warn!(
-                duration_secs = config.duration.as_secs(),
-                control_interval_secs = control_interval.as_secs(),
-                ramp_secs = format!("{:.1}", ramp_secs),
-                exploration_secs = format!("{:.1}", exploration_secs),
-                steady_state_secs = format!("{:.1}", steady_state_secs),
-                "test may be too short for PID to reach steady state; \
-                 consider increasing duration or reducing control_interval (minimum 1s)"
-            );
-        }
-    }
-
-    tracing::info!(
-        available_cores,
-        io_workers = num_cores,
-        timer_core,
-        io_cores = ?(io_core_start..io_core_start + num_cores),
-        misc_core,
-        "thread pinning layout"
-    );
-
-    // Pin coordinator (main thread) to misc core BEFORE spawning children,
-    // so any library-spawned threads (tiny_http, tracing, etc.) inherit the
-    // restricted affinity. Hot-path threads override with their own pinning.
-    if misc_core > 0 && misc_core != timer_core {
-        let core = core_affinity::CoreId { id: misc_core };
-        if !core_affinity::set_for_current(core) {
-            tracing::debug!(misc_core, "failed to pin coordinator to misc core");
-        }
-    }
-
-    let start_time = Instant::now();
-
-    // ── Create N schedulers (one per I/O worker) ──
-    let initial_per_core = config.initial_rps() / num_cores as f64;
-    let mut schedulers: Vec<Box<dyn RequestScheduler>> = Vec::with_capacity(num_cores);
-    for _ in 0..num_cores {
-        let scheduler: Box<dyn RequestScheduler> = match &config.scheduler {
-            SchedulerConfig::ConstantRate => Box::new(ConstantRateScheduler::new(
-                initial_per_core,
-                start_time,
-                Some(config.duration),
-            )),
-            SchedulerConfig::Poisson { seed } => match seed {
-                Some(s) => Box::new(PoissonScheduler::with_seed(
-                    initial_per_core,
-                    start_time,
-                    Some(config.duration),
-                    *s,
-                )),
-                None => Box::new(PoissonScheduler::new(
-                    initial_per_core,
-                    start_time,
-                    Some(config.duration),
-                )),
-            },
-        };
-        schedulers.push(scheduler);
-    }
-
-    // ── Create N bounded fire channels (timer → I/O worker) ──
-    let mut fire_txs = Vec::with_capacity(num_cores);
-    let mut fire_rxs = Vec::with_capacity(num_cores);
-    for _ in 0..num_cores {
-        let (tx, rx) = flume::bounded(FIRE_CHANNEL_CAPACITY);
-        fire_txs.push(tx);
-        fire_rxs.push(rx);
-    }
-
-    // ── Create timer command channel (coordinator → timer) ──
-    let (timer_cmd_tx, timer_cmd_rx) = flume::unbounded();
-
-    // ── Spawn N I/O worker threads ──
-    let mut io_handles = Vec::with_capacity(num_cores);
-
-    // SAFETY: We pass factories as raw pointers to avoid requiring Clone.
-    // The pointers are valid for the lifetime of all worker threads because
-    // we join them before returning.
-    let executor_factory_ptr = &executor_factory as *const F as usize;
-    let generator_factory_ptr =
-        &generator_factory as *const crate::GenericGeneratorFactory<E::Spec> as usize;
-    let transformer_factory_ptr =
-        &transformer_factory as *const crate::GenericTransformerFactory<E::Spec> as usize;
-    let event_recorder_factory_ptr =
-        &event_recorder_factory as *const Option<crate::EventRecorderFactory> as usize;
-
-    for core_id in 0..num_cores {
+    let mut handles = Vec::with_capacity(plan.num_workers());
+    let mut links = Vec::with_capacity(plan.num_workers());
+    for (core_id, &cpu) in plan.layout.workers.iter().enumerate() {
+        let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(FIRE_CHANNEL_CAPACITY);
+        let (control_tx, control_rx) = flume::unbounded();
         let (metrics_tx, metrics_rx) = flume::unbounded();
-        let fire_rx = fire_rxs.remove(0);
-        let config = config.clone();
-
-        let thread = std::thread::Builder::new()
-            .name(format!("netanvil-io-{core_id}"))
-            .spawn(move || {
-                // Pin to dedicated core (offset by io_core_start)
-                let pin_id = io_core_start + core_id;
-                let pin_core = core_affinity::CoreId { id: pin_id };
-                if !core_affinity::set_for_current(pin_core) {
-                    tracing::warn!(core_id, pin_id, "failed to pin I/O worker");
-                }
-
-                // Elevate I/O worker priority (nice -10)
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    let rc = libc::setpriority(libc::PRIO_PROCESS, 0, -10);
-                    if rc != 0 {
-                        tracing::debug!(core_id, "I/O worker: nice -10 failed (not privileged)");
-                    }
-                }
-
-                // SAFETY: pointers valid because parent joins all threads before returning.
-                let executor_factory = unsafe { &*(executor_factory_ptr as *const F) };
-                let generator_factory = unsafe {
-                    &*(generator_factory_ptr as *const crate::GenericGeneratorFactory<E::Spec>)
-                };
-                let transformer_factory = unsafe {
-                    &*(transformer_factory_ptr as *const crate::GenericTransformerFactory<E::Spec>)
-                };
-                let event_recorder_factory = unsafe {
-                    &*(event_recorder_factory_ptr as *const Option<crate::EventRecorderFactory>)
-                };
-
-                let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-                rt.block_on(async {
-                    let generator = generator_factory(core_id);
-                    let transformer = transformer_factory(core_id);
-
-                    // Create shared health counters when health sampling is
-                    // enabled. Shared between executor (writer) and collector (reader).
-                    let health_counters = if config.health_sample_rate > 0.0 {
-                        Some(netanvil_metrics::HealthCounters {
-                            affinity: Rc::new(netanvil_metrics::CpuAffinityCounters::new()),
-                            tcp_health: Rc::new(netanvil_metrics::TcpHealthCounters::new()),
-                        })
-                    } else {
-                        None
-                    };
-
-                    let executor = executor_factory(health_counters.clone());
-                    let packet_source = executor.packet_counter_source().unwrap_or_default();
-                    let mut collector = HdrMetricsCollector::with_packet_source(
-                        config.error_status_threshold,
-                        config.tracked_response_headers.clone(),
-                        config.md5_check_enabled,
-                        config.response_signal_headers.clone(),
-                        packet_source,
-                    );
-                    if let Some(ref hc) = health_counters {
-                        collector.set_affinity_counters(hc.affinity.clone());
-                        collector.set_tcp_health_counters(hc.tcp_health.clone());
-                    }
-
-                    let event_recorder: Rc<dyn EventRecorder> = match event_recorder_factory {
-                        Some(factory) => Rc::from(factory(core_id)),
-                        None => Rc::new(NoopEventRecorder),
-                    };
-
-                    let in_flight_cap = config.connections.max_in_flight_per_core;
-                    let in_flight_limit =
-                        Rc::new(crate::in_flight::InFlightLimit::new(in_flight_cap));
-
-                    io_worker_loop(
-                        crate::io_worker::IoWorkerConfig {
-                            fire_rx,
-                            metrics_tx,
-                            core_id,
-                            metrics_interval,
-                            graceful_shutdown: config.graceful_shutdown,
-                        },
-                        generator,
-                        Rc::new(transformer),
-                        Rc::new(executor),
-                        Rc::new(collector),
-                        event_recorder,
-                        in_flight_limit,
-                    )
-                    .await;
-                });
-            })
-            .map_err(|e| netanvil_types::NetAnvilError::Other(format!("spawn io worker: {e}")))?;
-
-        io_handles.push(IoWorkerHandle {
+        let (recycle_tx, recycle_rx) = flume::unbounded::<MetricsSnapshot>();
+        let worker = IoWorkerConfig {
+            fire_rx,
+            control_rx,
+            metrics_tx,
+            recycle_rx,
+            core_id,
+            metrics_interval: plan.metrics_interval,
+            drain_timeout: plan.drain_timeout,
+        };
+        let pipeline = pipeline.clone();
+        let in_flight_limit = plan.in_flight_limit;
+        let ready_tx = events_tx.clone();
+        let thread = spawn_reporting(
+            format!("netanvil-io-{core_id}"),
+            events_tx.clone(),
+            move || {
+                prepare_worker_thread(core_id, cpu);
+                run_worker(&pipeline, worker, in_flight_limit, ready_tx)
+            },
+        )
+        // Workers started earlier exit by themselves: dropping `links` closes
+        // their fire channels.
+        ?;
+        handles.push(IoWorkerHandle {
             metrics_rx,
+            recycle_tx,
+            control_tx: control_tx.clone(),
             thread: Some(thread),
             core_id,
         });
+        links.push(WorkerLink {
+            fire_tx,
+            control_tx,
+        });
+    }
+    Ok((handles, links))
+}
+
+fn prepare_worker_thread(core_id: usize, cpu: Option<usize>) {
+    match cpu {
+        Some(cpu) if !isolation::pin_current_thread(cpu) => {
+            tracing::warn!(core_id, cpu, "failed to pin I/O worker");
+        }
+        Some(_) => {}
+        None => tracing::warn!(core_id, "more I/O workers than CPUs, not pinning"),
     }
 
-    // ── Spawn timer thread ──
-    let timer_stats = timer_thread::TimerStats::new();
-    let timer_stats_clone = timer_stats.clone();
-    let timer_thread = std::thread::Builder::new()
-        .name("netanvil-timer".into())
-        .spawn(move || {
-            // Pin timer to dedicated core
-            let core = core_affinity::CoreId { id: timer_core };
-            if !core_affinity::set_for_current(core) {
-                tracing::warn!(timer_core, "failed to pin timer thread");
+    // Elevate I/O worker priority (nice -10)
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) } != 0 {
+        tracing::debug!(core_id, "I/O worker: nice -10 failed (not privileged)");
+    }
+}
+
+/// Body of an I/O worker thread: build the core-local pipeline and run it.
+fn run_worker<E, F>(
+    pipeline: &Pipeline<E, F>,
+    worker: IoWorkerConfig,
+    in_flight_limit: Option<usize>,
+    ready_tx: flume::Sender<ThreadEvent>,
+) -> std::result::Result<(), String>
+where
+    E: RequestExecutor + 'static,
+    F: Fn(Option<HealthCounters>) -> E,
+{
+    let config = &pipeline.config;
+    let core_id = worker.core_id;
+    let runtime = compio::runtime::RuntimeBuilder::new()
+        .build()
+        .map_err(|e| format!("cannot create the I/O runtime: {e}"))?;
+
+    runtime.block_on(async {
+        let generator = (pipeline.generator_factory)(core_id);
+        let transformer = (pipeline.transformer_factory)(core_id);
+
+        // Shared between executor (writer) and collector (reader).
+        let health_counters = (config.health_sample_rate > 0.0).then(|| HealthCounters {
+            affinity: Rc::new(CpuAffinityCounters::new()),
+            tcp_health: Rc::new(TcpHealthCounters::new()),
+        });
+
+        let executor = (pipeline.executor_factory)(health_counters.clone());
+        let new_collector = || {
+            let packet_source = executor.packet_counter_source().unwrap_or_default();
+            let mut collector = HdrMetricsCollector::with_packet_source(
+                config.error_status_threshold,
+                config.tracked_response_headers.clone(),
+                config.md5_check_enabled,
+                config.response_signal_headers.clone(),
+                packet_source,
+            );
+            if let Some(counters) = &health_counters {
+                collector.set_affinity_counters(counters.affinity.clone());
+                collector.set_tcp_health_counters(counters.tcp_health.clone());
             }
+            Rc::new(collector)
+        };
+        let metrics = WorkerMetrics {
+            measured: new_collector(),
+            warmup: config
+                .warmup_duration
+                .filter(|warmup| !warmup.is_zero())
+                .map(|_| new_collector()),
+        };
 
-            // Elevate timer priority: try SCHED_FIFO first, fall back to nice -20
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let param = libc::sched_param { sched_priority: 50 };
-                if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
-                    tracing::info!("timer thread: SCHED_FIFO priority 50");
-                } else {
-                    // SCHED_FIFO requires CAP_SYS_NICE — fall back to nice
-                    if libc::setpriority(libc::PRIO_PROCESS, 0, -20) == 0 {
-                        tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
-                    } else {
-                        tracing::warn!("timer thread: failed to elevate priority");
-                    }
-                }
+        let event_recorder: Rc<dyn EventRecorder> = match &pipeline.event_recorder_factory {
+            Some(factory) => Rc::from(factory(core_id)),
+            None => Rc::new(NoopEventRecorder),
+        };
+
+        let _ = ready_tx.send(ThreadEvent::WorkerReady);
+        drop(ready_tx);
+
+        io_worker_loop(
+            worker,
+            generator,
+            Rc::new(transformer),
+            Rc::new(executor),
+            metrics,
+            event_recorder,
+            Rc::new(InFlightLimit::new(in_flight_limit)),
+        )
+        .await;
+    });
+    Ok(())
+}
+
+/// Wait until every worker has built its pipeline, so that setup time neither
+/// delays requests nor counts as latency.
+///
+/// Returns the commands that arrived in the meantime. Fails if a worker fails,
+/// at the deadline, or on a stop command: there is no result to return then.
+fn await_workers(
+    num_workers: usize,
+    events_rx: &flume::Receiver<ThreadEvent>,
+    commands_rx: Option<&flume::Receiver<WorkerCommand>>,
+    deadline: Instant,
+) -> Result<Vec<WorkerCommand>> {
+    /// How often to look for commands.
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+    let mut commands = Vec::new();
+    let mut ready = 0;
+    loop {
+        for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
+            if matches!(command, WorkerCommand::Stop) {
+                return Err(NetAnvilError::Engine(
+                    "stopped before the test started".into(),
+                ));
             }
+            commands.push(command);
+        }
+        if ready == num_workers {
+            return Ok(commands);
+        }
+        let failure = match events_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(ThreadEvent::WorkerReady) => {
+                ready += 1;
+                continue;
+            }
+            Ok(ThreadEvent::Exited(exit)) => exit.describe(),
+            Err(flume::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(flume::RecvTimeoutError::Timeout) => format!(
+                "{} of {num_workers} workers did not get ready in time",
+                num_workers - ready
+            ),
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                "all workers exited during startup".into()
+            }
+        };
+        return Err(NetAnvilError::Engine(failure));
+    }
+}
 
-            timer_thread::timer_loop(schedulers, fire_txs, timer_cmd_rx, timer_stats_clone);
-        })
-        .map_err(|e| netanvil_types::NetAnvilError::Other(format!("spawn timer thread: {e}")))?;
+fn abort_workers(workers: &[IoWorkerHandle]) {
+    for worker in workers {
+        let _ = worker.control_tx.send(WorkerControl::Abort);
+    }
+}
 
-    let timer_handle = TimerThreadHandle {
-        command_tx: timer_cmd_tx,
-        thread: Some(timer_thread),
-        stats: timer_stats,
-    };
+fn spawn_timer(
+    schedulers: Vec<Box<dyn RequestScheduler>>,
+    links: Vec<WorkerLink>,
+    cpu: Option<usize>,
+    events_tx: flume::Sender<ThreadEvent>,
+) -> Result<TimerThreadHandle> {
+    let (command_tx, command_rx) = flume::unbounded();
+    let stats = TimerStats::new();
+    let thread_stats = stats.clone();
+    let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
+        prepare_timer_thread(cpu);
+        timer_loop(schedulers, links, command_rx, thread_stats);
+        Ok(())
+    })?;
+    Ok(TimerThreadHandle {
+        command_tx,
+        thread: Some(thread),
+        stats,
+    })
+}
 
-    // ── Create coordinator ──
-    let rate_controller = crate::build_rate_controller(
-        &config.rate,
-        control_interval,
-        start_time,
-        config.duration,
-        crate::clock::system_clock(),
-        config.control_trace.as_deref(),
-    );
-
-    let mut coordinator = Coordinator::new(
-        rate_controller,
-        io_handles,
-        timer_handle,
-        config.duration,
-        control_interval,
-    );
-
-    if let Some(callback) = on_progress {
-        coordinator.on_progress(callback);
+fn prepare_timer_thread(cpu: Option<usize>) {
+    if let Some(cpu) = cpu {
+        if !isolation::pin_current_thread(cpu) {
+            tracing::warn!(cpu, "failed to pin timer thread");
+        }
     }
 
-    if let Some(rx) = external_command_rx {
-        coordinator.set_external_commands(rx);
+    // Elevate timer priority: try SCHED_FIFO first, fall back to nice -20
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let param = libc::sched_param { sched_priority: 50 };
+        if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
+            tracing::info!("timer thread: SCHED_FIFO priority 50");
+        } else if libc::setpriority(libc::PRIO_PROCESS, 0, -20) == 0 {
+            // SCHED_FIFO requires CAP_SYS_NICE
+            tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
+        } else {
+            tracing::warn!("timer thread: failed to elevate priority");
+        }
     }
+}
 
-    // Wire pull-based external signal source from config (e.g. server load metric)
+/// Apply signal sources and termination conditions from the config.
+fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
+    // Pull-based external signals (e.g. a server load metric)
     if let Some(source) = crate::signal::make_signal_source(
         config.external_metrics_url.as_deref(),
         config.external_metrics_field.as_deref(),
     ) {
         coordinator.set_external_signal_source(source);
     }
-
-    // Wire push-based signal source (e.g. from PUT /signal API endpoint)
-    if let Some(source) = pushed_signal_source {
-        coordinator.set_pushed_signal_source(source);
-    }
-
-    // Wire response signal extraction configs
     if !config.response_signal_headers.is_empty() {
         coordinator.set_response_signal_configs(config.response_signal_headers.clone());
     }
-
-    // Wire termination controls from config
+    coordinator.set_drain_timeout(config.effective_drain_timeout());
     if let Some(n) = config.max_requests {
         coordinator.max_requests(n);
     }
@@ -474,12 +718,70 @@ where
     if let Some(n) = config.refusestop_threshold {
         coordinator.refusestop_threshold(n);
     }
-    if let Some(d) = config.warmup_duration {
-        coordinator.warmup_duration(d);
-    }
     if let Some(n) = config.target_bytes {
         coordinator.target_bytes(n);
     }
+}
 
-    Ok(coordinator.run(ready_tx))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netanvil_types::NextRequest;
+
+    #[test]
+    fn a_rate_that_can_be_overridden_does_not_lower_the_in_flight_limit() {
+        let config = TestConfig::default(); // 100 rps
+        let limit = |external| Plan::new(&config, external).unwrap().in_flight_limit;
+        assert!(limit(true) > limit(false));
+    }
+
+    #[test]
+    fn workers_must_get_ready_in_time() {
+        let (events_tx, events_rx) = flume::unbounded();
+        events_tx.send(ThreadEvent::WorkerReady).unwrap();
+        let soon = || Instant::now() + Duration::from_millis(50);
+        assert!(await_workers(1, &events_rx, None, soon()).is_ok());
+        events_tx.send(ThreadEvent::WorkerReady).unwrap();
+        let error = await_workers(2, &events_rx, None, soon()).unwrap_err();
+        assert!(error.to_string().contains("1 of 2 workers"), "{error}");
+    }
+
+    #[test]
+    fn constant_rate_workers_are_evenly_staggered() {
+        let start = Instant::now();
+        let schedulers = build_schedulers(&TestConfig::default(), 100.0, 4, start);
+        let first: Vec<_> = schedulers.iter().map(|s| s.peek()).collect();
+        // 25 rps per worker: 40ms apart, so 10ms between workers.
+        let expected = [0, 10, 20, 30].map(|ms| NextRequest::At(start + Duration::from_millis(ms)));
+        assert_eq!(first, expected);
+    }
+
+    #[test]
+    fn seeded_poisson_workers_differ_but_are_reproducible() {
+        let config = TestConfig {
+            scheduler: SchedulerConfig::Poisson { seed: Some(7) },
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let first = || -> Vec<_> {
+            build_schedulers(&config, 100.0, 4, start)
+                .iter()
+                .map(|s| s.peek())
+                .collect()
+        };
+        let times = first();
+        assert_eq!(times, first());
+        for (i, a) in times.iter().enumerate() {
+            assert!(!times[i + 1..].contains(a), "{times:?}");
+        }
+    }
+
+    #[test]
+    fn schedule_clock_stands_still_until_started() {
+        let clock = ScheduleClock::new();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(clock.now(), clock.epoch);
+        clock.start(Instant::now() - Duration::from_secs(5));
+        assert!(clock.now() >= clock.epoch + Duration::from_secs(5));
+    }
 }

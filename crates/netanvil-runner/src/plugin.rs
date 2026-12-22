@@ -104,7 +104,7 @@ fn load_error(plugin_type: PluginType, e: PluginError) -> NetAnvilError {
 
 fn per_core<G: RequestGenerator + 'static>(
     failure: &LoadFailure,
-    create: impl Fn() -> netanvil_plugin::Result<G> + Send + 'static,
+    create: impl Fn() -> netanvil_plugin::Result<G> + Send + Sync + 'static,
 ) -> netanvil_plugin::Result<Generators<GenericGeneratorFactory<G::Spec>>> {
     let wants_responses = create()?.wants_responses();
     let failure = failure.clone();

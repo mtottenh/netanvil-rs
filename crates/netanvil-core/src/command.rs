@@ -33,7 +33,7 @@ pub enum WorkerCommand {
 ///
 /// The timer thread acts as a command multiplexer: rate commands are
 /// processed locally (distributed to per-worker schedulers), while
-/// target/header/stop commands are forwarded to I/O workers via fire channels.
+/// target/header/stop commands are forwarded to I/O workers as [`WorkerControl`].
 #[derive(Debug, Clone)]
 pub enum TimerCommand {
     /// Update the aggregate target rate. Timer thread distributes to its schedulers.
@@ -42,25 +42,43 @@ pub enum TimerCommand {
     UpdateTargets(Targets),
     /// Forward header updates to I/O workers.
     UpdateMetadata(Vec<(String, String)>),
-    /// Gracefully stop all I/O workers and the timer thread.
+    /// Stop dispatching and exit. Workers finish what is in flight.
     Stop,
+    /// Stop dispatching and exit. Workers exit without waiting for anything.
+    Abort,
 }
 
-/// Messages sent from the timer thread to I/O workers via bounded fire channels.
+/// Tells an I/O worker to execute one request now.
 ///
-/// The `Fire` variant is the hot-path message (one per request). Other variants
-/// are control messages forwarded from the coordinator through the timer thread.
+/// Sent by the timer thread through a bounded per-worker channel, one per
+/// request. Everything else goes through [`WorkerControl`].
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduledRequest {
+    /// When the schedule wanted this request to be sent.
+    pub intended_time: std::time::Instant,
+    /// When the timer thread dispatched it.
+    pub sent_time: std::time::Instant,
+}
+
+/// Control messages for an I/O worker.
+///
+/// These use their own unbounded channel, so they neither wait behind queued
+/// fire events nor block the timer thread when a worker is overloaded.
 #[derive(Debug, Clone)]
-pub enum ScheduledRequest {
-    /// Fire a request at the given intended send time.
-    Fire {
-        intended_time: std::time::Instant,
-        sent_time: std::time::Instant,
+pub enum WorkerControl {
+    /// All workers are ready and the schedule starts at `at`. Requests scheduled
+    /// before `measure_from` are warmup and reported separately.
+    Start {
+        at: std::time::Instant,
+        measure_from: std::time::Instant,
     },
     /// Replace the target URL list.
     UpdateTargets(Targets),
     /// Replace the header list.
     UpdateMetadata(Vec<(String, String)>),
-    /// Gracefully stop this worker.
+    /// No more requests will be dispatched: finish the outstanding ones
+    /// within the drain timeout, then exit.
     Stop,
+    /// Exit now, abandoning outstanding requests.
+    Abort,
 }

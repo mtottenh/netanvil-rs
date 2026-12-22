@@ -5,12 +5,14 @@
 //! the components directly. This validates the architecture independent of
 //! the engine wiring.
 
+mod common;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
-use netanvil_core::timer_thread::{self, FIRE_CHANNEL_CAPACITY};
+use netanvil_core::io_worker::{io_worker_loop, WorkerMetrics};
+use netanvil_core::timer_thread::{self, WorkerLink, FIRE_CHANNEL_CAPACITY};
 use netanvil_core::{ConstantRateScheduler, ScheduledRequest, TimerCommand};
 use netanvil_http::{NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
@@ -88,11 +90,15 @@ fn spawn_full_architecture(
     }
 
     // Create fire channels
-    let mut fire_txs = Vec::new();
+    let mut links = Vec::new();
     let mut fire_rxs = Vec::new();
     for _ in 0..num_workers {
         let (tx, rx) = flume::bounded::<ScheduledRequest>(FIRE_CHANNEL_CAPACITY);
-        fire_txs.push(tx);
+        links.push(WorkerLink {
+            fire_tx: tx,
+            // The workers stop when the timer drops their fire channel.
+            control_tx: flume::unbounded().0,
+        });
         fire_rxs.push(rx);
     }
 
@@ -118,19 +124,13 @@ fn spawn_full_architecture(
                     let collector = HdrMetricsCollector::new(0, vec![], false);
 
                     io_worker_loop(
-                        IoWorkerConfig {
-                            fire_rx,
-                            metrics_tx,
-                            core_id,
-                            metrics_interval,
-                            graceful_shutdown: true,
-                        },
+                        common::worker_config(fire_rx, metrics_tx, core_id, metrics_interval),
                         generator,
                         Rc::new(NoopTransformer),
                         Rc::new(executor),
-                        Rc::new(collector),
+                        WorkerMetrics::without_warmup(collector),
                         Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-                        Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+                        Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
                     )
                     .await;
                 });
@@ -144,12 +144,7 @@ fn spawn_full_architecture(
     let timer_join = std::thread::Builder::new()
         .name("test-timer".into())
         .spawn(move || {
-            timer_thread::timer_loop(
-                schedulers,
-                fire_txs,
-                cmd_rx,
-                timer_thread::TimerStats::new(),
-            );
+            timer_thread::timer_loop(schedulers, links, cmd_rx, timer_thread::TimerStats::new());
         })
         .unwrap();
 
@@ -358,14 +353,14 @@ fn timer_plus_workers_coordinated_omission_tracking() {
     // Send from another thread so the worker can process between messages
     std::thread::spawn(move || {
         fire_tx
-            .send(ScheduledRequest::Fire {
+            .send(ScheduledRequest {
                 intended_time,
                 sent_time: intended_time,
             })
             .unwrap();
         // Give the worker time to process and spawn the task
         std::thread::sleep(Duration::from_millis(200));
-        fire_tx.send(ScheduledRequest::Stop).unwrap();
+        drop(fire_tx);
     });
 
     // Use a capturing executor to verify the context
@@ -415,19 +410,13 @@ fn timer_plus_workers_coordinated_omission_tracking() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
 
         io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_secs(10),
-                graceful_shutdown: true,
-            },
+            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(10)),
             generator,
             Rc::new(NoopTransformer),
             exec_rc.clone(),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+            Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
         )
         .await;
 

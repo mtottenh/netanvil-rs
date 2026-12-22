@@ -158,7 +158,7 @@ impl RequestTransformer for ConnectionPolicyTransformer {
 
 /// Per-core factory for [`netanvil_types::RequestTransformer`]s over HTTP requests.
 pub type HttpTransformerFactory =
-    Box<dyn Fn(usize) -> Box<dyn RequestTransformer<Spec = HttpRequestSpec>> + Send>;
+    Box<dyn Fn(usize) -> Box<dyn RequestTransformer<Spec = HttpRequestSpec>> + Send + Sync>;
 
 /// Factory for the transformer chain that applies `headers` and `policy`.
 pub fn transformer_factory(

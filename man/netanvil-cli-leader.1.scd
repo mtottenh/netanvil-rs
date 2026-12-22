@@ -43,7 +43,21 @@ For a long-running daemon with an HTTP API and test queue, see
 	locally and pushed to every agent before the test starts.
 
 *--plugin-type* _TYPE_
-	_hybrid_, _lua_, _wasm_, _js_, or _auto_. Default: _auto_.
+	_hybrid_, _lua_, _wasm_, _js_, or _auto_. Default: _auto_. Agents only
+	accept _js_ if they were started with *--allow-js-plugins*.
+
+*--plugin-load-timeout* _DURATION_
+	Time that loading the plugin, including its *init* function, may take, at
+	most _60s_. If it takes longer, the test does not start. Default: _10s_.
+
+*--plugin-call-timeout* _DURATION_
+	Time that a single call of a plugin function may take, at most _10s_. If
+	generating a request takes longer, the request is not sent and counts as
+	a generator error. Default: _1s_.
+
+*--plugin-memory* _MIB_
+	Memory for each instance of the plugin, of which there is one per core:
+	_16_ to _2048_. Default: _128_.
 
 # TEST DURATION AND RATE
 

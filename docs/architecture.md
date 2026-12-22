@@ -295,6 +295,21 @@ runtime supports all protocols at once.
 | WASM | `netanvil-plugin` | Compiled module via wasmtime |
 | V8 JavaScript | `netanvil-plugin-v8` | Feature-gated (`--features v8`) due to binary size |
 
+Plugins are untrusted, because whoever may submit a test to an agent chooses the
+plugin. Every call into one runs through a `Watch` with a time limit. A single
+watchdog thread per process looks at all watches every 5 ms and interrupts calls
+that take too long, so the hot path only pays for two stores:
+
+| Runtime | How a call is interrupted | Afterwards | Memory limit |
+|---------|---------------------------|------------|--------------|
+| WASM | The engine's epoch advances; compiled code checks it in every loop | New instance | `ResourceLimiter` |
+| LuaJIT | A hook that raises an error is set in the state from outside. Compiled code ignores hooks, so the JIT compiler is never loaded. Library functions that run long in C are replaced | State stays usable | Allocator of the state |
+| V8 | `TerminateExecution` | Isolate stays usable; new one if it was out of memory | Heap limit and array buffer allocator |
+
+V8 does not enforce this against a determined script. The runner refuses
+JavaScript unless the process has called `allow_js_plugins()`, which the CLI does
+for its own tests and an agent only with `--allow-js-plugins`.
+
 See [plugins.md](plugins.md) for the user-facing plugin guide.
 
 ## Control API

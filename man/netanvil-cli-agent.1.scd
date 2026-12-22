@@ -38,6 +38,12 @@ SANs match *--trusted-san* are authorized to issue commands.
 	Number of I/O worker cores. _0_ = auto-detect from available cores.
 	Default: _0_.
 
+*--allow-js-plugins*
+	Accept JavaScript plugins (only in builds with the *v8* feature). Other
+	plugins cannot exceed their time and memory limits, but a malicious
+	JavaScript plugin can block or crash the agent. Use this only if you
+	trust everybody who can submit tests to it.
+
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before
 	starting workers. Shields timer and I/O worker cores from scheduling

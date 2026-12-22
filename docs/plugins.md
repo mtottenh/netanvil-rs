@@ -17,13 +17,16 @@ netanvil-cli test --url tcp://echo-server:7000 --plugin tcp_generator.lua
 # WASM: compiled module (Rust, C, Go, etc.) (any protocol)
 netanvil-cli test --url http://api.example.com --plugin generator.wasm
 
-# Rhai: Rust-native scripting (any protocol)
-netanvil-cli test --url udp://syslog:514 --plugin syslog_generator.rhai --plugin-type rhai
+# JavaScript: V8, only in builds with `--features v8` (any protocol)
+netanvil-cli test --url http://api.example.com --plugin generator.js
 ```
 
-The `--plugin-type` flag accepts `hybrid`, `lua`, `rhai`, or `wasm`. If omitted,
+The `--plugin-type` flag accepts `hybrid`, `lua`, `wasm`, or `js`. If omitted,
 it is auto-detected from the file extension (`.lua` defaults to per-request Lua,
-`.wasm` to WASM, `.rhai` to Rhai).
+`.wasm` to WASM, `.js` to JavaScript).
+
+`--url` and `--plugin` belong together: the plugin gets the URLs in `init`. An
+HTTP plugin that returns complete URLs of its own can do without `--url`.
 
 The protocol is auto-detected from the `--url` scheme: `http://` or `https://`
 for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
@@ -32,24 +35,72 @@ for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
 
 ## Plugin Types at a Glance
 
-| Capability                        | Hybrid       | Lua (LuaJIT)  | Rhai            | WASM (wasmtime) |
-|-----------------------------------|--------------|----------------|-----------------|-----------------|
-| Protocol support                  | HTTP only    | All | All | All |
-| Per-call overhead                 | ~576ns       | ~2.1us         | ~4.2us          | ~878ns          |
-| Max RPS/core                      | 50K+         | ~40K           | ~20K            | ~100K+          |
-| Conditional logic per request     | No           | Yes            | Yes             | Yes             |
-| Stateful across requests          | Counter only | Yes (globals)  | Yes (scope)     | Yes (globals)   |
-| Dynamic HTTP method per request   | No           | Yes            | Yes             | Yes             |
-| Dynamic headers per request       | No           | Yes            | Yes             | Yes             |
-| Session simulation                | No           | Yes            | Yes             | Yes             |
-| External data (files, tables)     | No           | Yes            | Limited         | Yes             |
-| Language                          | Lua (config) | Lua 5.1        | Rhai (Rust-like)| Any -> WASM     |
-| Sandboxing                        | N/A          | None           | Partial (no I/O)| Full (WASI)     |
-| Debugging                         | Easy         | print() + logs | print() + logs  | Limited         |
+| Capability                      | Hybrid       | Lua           | WASM           | JavaScript    |
+|---------------------------------|--------------|---------------|----------------|---------------|
+| Protocol support                | HTTP only    | All           | All            | All           |
+| Conditional logic per request   | No           | Yes           | Yes            | Yes           |
+| Stateful across requests        | Counter only | Yes (globals) | Yes (globals)  | Yes (globals) |
+| Dynamic HTTP method per request | No           | Yes           | Yes            | Yes           |
+| Dynamic headers per request     | No           | Yes           | Yes            | Yes           |
+| Session simulation              | No           | Yes           | Yes            | Yes           |
+| Language                        | Lua (config) | Lua 5.1       | Any -> WASM    | JavaScript    |
+| Safe for untrusted plugins      | Yes          | Yes           | Yes            | No            |
+| Debugging                       | Easy         | `print` to the log | Limited   | Limited       |
+| Availability                    | Always       | Always        | Always         | `--features v8` |
+
+## Limits and Access
+
+Whoever can submit a test chooses its plugin, so plugins are treated as
+untrusted code.
+
+Every core runs its own instance of the plugin, with these limits:
+
+| Limit | Default | Allowed | CLI option | In the test configuration |
+|-------|---------|---------|------------|---------------------------|
+| Loading: running the script, `init`, `response_config`, `configure` | 10 s | up to 60 s | `--plugin-load-timeout` | `plugin.limits.load_timeout_ms` |
+| One call of `generate`, `on_response` or `update_targets` | 1 s | up to 10 s | `--plugin-call-timeout` | `plugin.limits.call_timeout_ms` |
+| Memory of the instance | 128 MiB | 16 to 2048 MiB | `--plugin-memory` | `plugin.limits.memory_mb` |
+
+A single request can be at most an eighth as large as the memory limit.
+
+A plugin that exceeds a limit while it is loading fails the start of the test.
+Later, the call is stopped and counts as a [generator error](#errors). What
+happens to the plugin's own state depends on the runtime:
+
+- **Lua** and **JavaScript** keep it, and the next call goes on with whatever
+  the stopped one left behind. JavaScript that has run out of memory is loaded
+  again with the current targets.
+- **WASM** modules are always loaded again with the current targets, also after
+  a trap such as a Rust panic.
+
+If loading again fails, all further calls fail.
+
+All the responses that are delivered between two requests share the time limit of
+one call. A failure in `on_response` or `update_targets` is reported in place of
+the next request.
+
+These limits do not cover the compilation of a WASM module, which takes time in
+proportion to its size.
+
+Plugins cannot reach anything outside of their instance:
+
+| Runtime | Available | Not available |
+|---------|-----------|---------------|
+| Lua, hybrid | `string`, `table`, `math`, `bit`, `coroutine`, `os.time`, `os.clock`, `os.date`, `os.difftime`, `print` (to the log, up to 1000 lines) | `io`, the rest of `os`, `require` and `package`, `load`, `loadstring`, `loadfile`, `dofile`, `string.dump`, bytecode, `debug`, `ffi`, `jit`, `getfenv`, `setfenv`, `newproxy` |
+| WASM | WASI clocks and random numbers; empty arguments and environment; output is discarded | Files, sockets, waiting, threads, all imports that are not from WASI |
+| JavaScript | The language itself | Files, network, timers, modules, `WebAssembly`, `SharedArrayBuffer`, `Atomics`, resizable `ArrayBuffer`s |
+
+A plugin's requests can go to any address, not only to the configured targets.
+
+**JavaScript is not safe for scripts from people you do not trust.** V8 does not
+interrupt all of its built-in functions, and it ends the whole process when a
+single operation needs more memory than it supports. The limits catch mistakes
+but not attacks. An agent therefore refuses JavaScript plugins unless it is
+started with `--allow-js-plugins`.
 
 ## Multi-Protocol Plugins
 
-Plugins are not limited to HTTP. Lua, Rhai, and WASM plugins can generate
+Plugins are not limited to HTTP. Lua, WASM and JavaScript plugins can generate
 requests for any supported protocol: HTTP, DNS, TCP, UDP, and Redis. The protocol is
 determined by the `--url` scheme, and the plugin's `generate()` function must
 return a table (or struct) matching that protocol.
@@ -70,7 +121,7 @@ table shape to expect from the plugin:
 The same plugin script can only target one protocol per test run. A Lua plugin
 that returns DNS tables will not work if `--url` is `http://...`.
 
-### Return Table Shapes (Lua / Rhai)
+### Return Table Shapes
 
 **HTTP:**
 ```lua
@@ -121,8 +172,9 @@ test configuration (`--url` and CLI flags).
 
 DNS, TCP, UDP and Redis requests go to the `--url` targets in turn. A plugin can
 send a request elsewhere by also returning `target = "HOST:PORT"`. A host name is
-looked up the first time it is used, which blocks that core for the duration of
-the lookup, so prefer IP addresses.
+looked up the first time it is used. That blocks the core, for at most the time
+limit of one call; if the address is not known by then, requests to that name
+fail until it is. Prefer IP addresses.
 
 A target is always one address. If a name has several, the first IPv4 address is
 used, or the first one if there is no IPv4 address. To spread load over all of
@@ -152,7 +204,6 @@ decreasing rate if it keeps happening. There is no fallback request.
 |-------------|------|-----|-----|-----|-------|
 | Hybrid      | Yes  | No  | No  | No  | No    |
 | Lua (LuaJIT)| Yes  | Yes | Yes | Yes | Yes   |
-| Rhai        | Yes  | Yes | Yes | Yes | Yes   |
 | WASM        | Yes  | Yes | Yes | Yes | Yes   |
 | JavaScript  | Yes  | Yes | Yes | Yes | Yes   |
 
@@ -176,7 +227,7 @@ distributed mode.
 The hybrid plugin is the **fastest** option but is **HTTP-only**. A Lua script
 runs **once** at setup to produce a declarative `GeneratorConfig`. The hot path
 then executes in pure native Rust — no scripting engine is invoked per request.
-For DNS, TCP, or UDP protocols, use Lua, Rhai, or WASM plugins instead.
+For DNS, TCP, or UDP protocols, use Lua or WASM plugins instead.
 
 ### What It Can Do
 
@@ -227,13 +278,15 @@ netanvil-cli test --url http://api.example.com \
 
 This generates requests like:
 ```
-POST /users/42?          {"id":42,"seq":0,"core":0}
-POST /users/43?          {"id":43,"seq":1,"core":0}
-POST /users/44?          {"id":44,"seq":2,"core":0}
-POST /items/3?           {"id":45,"seq":3,"core":0}    <- weight 1:3 ratio
+POST /users/42           {"id":42,"seq":0,"core":0}
+POST /users/43           {"id":43,"seq":1,"core":0}
+POST /items/2            {"id":44,"seq":2,"core":0}    <- one in four
+POST /users/45           {"id":45,"seq":3,"core":0}
 ```
 
-75% of requests hit `/users`, 25% hit `/items`. All use POST with the same
+Weights are relative and can be any positive numbers. The patterns alternate in a
+fixed order that keeps to the proportions at all times. 75% of requests hit
+`/users`, 25% hit `/items`. All use POST with the same
 headers. The body varies only through placeholder expansion.
 
 ### Where Hybrid Falls Short
@@ -249,9 +302,10 @@ Hybrid cannot do any of these. You need Lua or WASM.
 
 ## Lua Plugin (LuaJIT)
 
-The Lua plugin runs a `generate(ctx)` function **on every request**. It has
-full access to Lua's standard library, can maintain arbitrary state, and can
-implement complex request generation logic.
+The Lua plugin runs a `generate(ctx)` function **on every request**. It can
+maintain arbitrary state and implement complex request generation logic.
+The language is Lua 5.1 with the extensions of LuaJIT. Scripts are interpreted,
+because compiled code could not be interrupted when it exceeds its time limit.
 
 ### What It Can Do (Beyond Hybrid)
 
@@ -262,15 +316,16 @@ implement complex request generation logic.
 - **External data at init**: load user pools, URL lists, or test data from
   tables defined in the script
 - **String manipulation**: format, concatenate, pattern-match on URLs and bodies
-- **Math/randomness**: Lua's `math.random()` for probabilistic workloads
+- **Math/randomness**: Lua's `math.random()` for probabilistic workloads. Every
+  core starts with a different random seed. A script that calls
+  `math.randomseed` itself, for repeatable runs, should include `ctx.core_id`;
+  otherwise all cores send the same requests
 
 ### Limitations
 
-- **No filesystem/network access at runtime** (by convention — Lua _can_ do
-  this but it would block the hot path and destroy performance)
+- **No filesystem or network access**: see [Limits and Access](#limits-and-access)
 - **No true parallelism**: each core gets its own Lua VM; they don't share state
-- **~2.1us overhead per call**: 10x slower than hybrid, but still well within
-  the 20us budget at 50K RPS
+- **Slower than hybrid and WASM**: see [Performance](#performance)
 
 ### Example: Session Simulation with User Pool
 
@@ -484,11 +539,9 @@ language** that compiles to WASM (Rust, C, C++, Go, AssemblyScript, Zig).
 Everything Lua can do, plus:
 
 - **Any language**: write plugins in Rust, C, Go, AssemblyScript — not just Lua
-- **Full sandboxing**: WASM runs in an isolated memory space with no host access
-  unless explicitly granted. Safe for untrusted plugins.
 - **Compiled performance**: complex logic (crypto, compression, parsing) runs
   at near-native speed inside the WASM VM
-- **Deterministic execution**: no GC pauses, no JIT warmup surprises
+- **Deterministic execution**: no GC pauses
 - **Large data structures**: WASM linear memory can hold hash maps, bloom
   filters, or pre-computed lookup tables efficiently
 - **Library ecosystem**: use any Rust/C library that compiles to wasm32-wasip1
@@ -496,8 +549,7 @@ Everything Lua can do, plus:
 ### Limitations
 
 - **Harder development workflow**: write code, compile to `.wasm`, then load
-- **Debugging is harder**: no `print()` equivalent without WASI stdout wiring
-- **Binary protocol overhead**: ~878ns per call (postcard encoding + WASM call transitions)
+- **Debugging is harder**: output of the module is discarded
 - **Binary size**: ~40KB for a minimal plugin (includes allocator and postcard)
 
 ### Example: HMAC-Signed Requests with Bloom Filter Dedup
@@ -786,7 +838,6 @@ Phase: spike (requests 5000+)
 - HMAC signing of request bodies (no crypto in Lua stdlib)
 - Multi-phase state machine with different read/write ratios per phase
 - Written in Rust with full access to `std` and crate ecosystem
-- Sandboxed: the plugin cannot access the host filesystem or network
 
 ### Building a WASM Plugin from Scratch
 
@@ -818,7 +869,8 @@ lto = true
 
 Your module must export five C-ABI functions: `get_input_buf_ptr`,
 `get_output_buf_ptr`, `init`, `generate`, and `update_targets`. See the
-template at `examples/wasm-plugin/src/lib.rs` for the full implementation.
+template at `examples/wasm-plugin/src/lib.rs` for the full implementation. If your
+input buffer is not exactly 65536 bytes long, also export `get_input_buf_len`.
 
 The key function is `generate()`:
 
@@ -905,27 +957,26 @@ Is the protocol HTTP?
 | Bloom filter / HyperLogLog deduplication         | WASM        |
 | Protocol buffer serialization                     | WASM        |
 | Plugin written in Go, C, or Zig                   | WASM        |
-| Untrusted third-party plugin                      | WASM        |
 | DNS with custom binary payload construction      | WASM        |
 | TCP with protocol-specific binary framing        | WASM        |
 | Multi-phase test (warmup -> steady -> spike)     | Lua or WASM |
 
 ## Performance
 
-Benchmarked with `cargo bench -p netanvil-plugin`:
+Time to generate one HTTP request, measured with `cargo bench -p netanvil-plugin`
+and `cargo bench -p netanvil-plugin-v8` on a shared virtual machine. Expect other
+absolute numbers elsewhere; the order is what matters.
 
-| Plugin type | Per-call overhead | Relative to native | Budget used (20us) |
-|-------------|-------------------|--------------------|---------------------|
-| Native Rust | 203ns             | 1x                 | 1.0%                |
-| Hybrid      | 603ns             | 3.0x               | 3.0%                |
-| WASM        | 878ns             | 4.3x               | 4.4%                |
-| LuaJIT      | 2.06us            | 10.1x              | 10.3%               |
-| Rhai        | 4.2us             | 20.7x              | 21.0%               |
+| Plugin type | Per request |
+|-------------|-------------|
+| Native Rust | 0.4 us      |
+| Hybrid      | 1.0 us      |
+| WASM        | 2.2 us      |
+| JavaScript  | 2.4 us      |
+| Lua         | 4.1 us      |
 
-All plugin types leave >79% of the per-request budget for actual protocol execution
-(HTTP, DNS, TCP, or UDP). Benchmarks measure generation overhead only; actual
-protocol execution latency varies by protocol.
-
+What the plugin itself does comes on top. Benchmarks measure generation overhead
+only; actual protocol execution latency varies by protocol.
 ## Plugin API Reference
 
 ### Hybrid Plugin (Lua)
@@ -935,7 +986,7 @@ Must define a `configure()` function returning a table:
 ```lua
 function configure()
     return {
-        method = "GET",                    -- HTTP method (required)
+        method = "GET",                    -- HTTP method (default: "GET")
         url_patterns = {                   -- at least one (required)
             { pattern = "http://...", weight = 1.0 },
         },
@@ -947,15 +998,16 @@ function configure()
 end
 ```
 
-### Lua Plugin (LuaJIT / Lua 5.4)
+### Lua Plugin
 
-Must define a `generate(ctx)` function. Optionally define `init(targets)` and
-`update_targets(targets)`.
+Must define a `generate(ctx)` function. The others are optional.
 
 ```lua
 function init(targets)         -- called once with target URLs
 function generate(ctx)         -- called per request, must return spec table
 function update_targets(new)   -- called when targets change mid-test
+function on_response(result)   -- called with the result of each request
+function response_config()     -- returns { headers = bool, body = bool }: what on_response needs
 ```
 
 **ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil)
@@ -989,18 +1041,14 @@ Redis (`redis://`):
 
 All but HTTP also accept `target = "HOST:PORT"`.
 
-### Rhai Plugin
+### JavaScript Plugin
 
-Must define a `generate(ctx)` function. The script receives `targets` and
-`counter` as global scope variables.
+The same functions, arguments and results as in Lua, with objects and arrays in
+place of tables:
 
-**ctx fields:** same as Lua (`request_id`, `core_id`, `is_sampled`, `session_id`)
-
-**Return map:** same shapes as Lua above, using Rhai object map syntax.
-
-```rhai
-fn generate(ctx) {
-    #{ method: "GET", url: `http://example.com/${ctx.request_id}`, headers: [], body: () }
+```js
+function generate(ctx) {
+    return { method: "GET", url: `http://example.com/${ctx.request_id}`, headers: [["K", "V"]] };
 }
 ```
 
@@ -1015,6 +1063,18 @@ init(input_len: i32) -> i32          -- initialize with postcard-encoded targets
 generate(input_len: i32) -> i32      -- generate request, returns output byte length
 update_targets(input_len: i32) -> i32 -- update targets with postcard-encoded list
 ```
+
+These are optional:
+
+```
+get_input_buf_len() -> i32           -- size of the input buffer (default: 65536)
+on_response(input_len: i32) -> i32   -- receives the result of a request
+response_config() -> i32             -- what on_response needs: bit 0 = headers, bit 1 = body
+```
+
+The host never writes more than `get_input_buf_len()` bytes. If a target list
+does not fit, loading or updating fails; a response that does not fit is an error
+like any other failure of `on_response`.
 
 **Binary protocol:**
 
@@ -1040,8 +1100,12 @@ update_targets(input_len: i32) -> i32 -- update targets with postcard-encoded li
   | TCP, UDP | `payload: Vec<u8>, payload_str: Option<String>` (the text wins if both are set) |
   | Redis    | `command: String, args: Vec<String>`                                       |
 
-  A `target: Option<String>` may follow the fields of any protocol but HTTP. A
-  guest that does not need it can end the output before it.
+  A `target: Option<String>` may follow the fields of any protocol but HTTP.
+
+  postcard has no field names, so fields can only be left out at the end. The
+  output may end after any of the fields that follow the required ones, which are
+  `method` and `url`, `query_name`, `payload`, and `command`. What is missing
+  gets the same default as in Lua. Bytes after the last field are an error.
 
 - **Target lists** (init/update_targets): `postcard`-encoded `Vec<String>`.
 

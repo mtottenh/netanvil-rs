@@ -60,6 +60,9 @@ Your WASM module must export these C-ABI functions:
 | `generate(input_len: i32) -> i32` | Generate request. Return output byte length    |
 | `update_targets(input_len: i32) -> i32` | Update targets mid-test. Return 0 = success |
 
+Export `get_input_buf_len() -> i32` as well if the input buffer is not 65536 bytes
+long.
+
 ## Customizing
 
 Edit `src/lib.rs` — modify the `generate()` function to implement your request

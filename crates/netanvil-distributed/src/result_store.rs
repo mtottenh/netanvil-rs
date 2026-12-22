@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
-use netanvil_proto::cluster::Counts;
+use netanvil_proto::cluster::{random_id, Counts};
 use netanvil_types::SaturationAssessment;
 use serde::{Deserialize, Serialize};
 
@@ -202,8 +202,10 @@ fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessme
 pub struct ResultStore {
     dir: PathBuf,
     max_results: usize,
-    /// All tests in the order of submission.
+    /// All tests in the order of submission. Their IDs are the names of their
+    /// files.
     index: Vec<(u64, TestInfo)>,
+    leader_id: String,
 }
 
 impl ResultStore {
@@ -215,14 +217,19 @@ impl ResultStore {
         let mut index = Vec::new();
         for file in fs::read_dir(&dir)? {
             let path = file?.path();
-            let is_test = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("t-") && name.ends_with(".json"));
-            if !is_test {
+            let name = path.file_name().and_then(|name| name.to_str());
+            let Some(id) = name.and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            if !id.starts_with("t-") {
                 continue;
             }
             match read_entry(&path) {
+                // The ID is what later becomes a path.
+                Ok(entry) if entry.info.id.0 != id => tracing::error!(
+                    "ignoring {path:?}: it contains a test with the ID {:?}",
+                    entry.info.id.0
+                ),
                 Ok(entry) => index.push((entry.number, entry.info)),
                 Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
             }
@@ -231,11 +238,19 @@ impl ResultStore {
         index.sort_by(|(m, a), (n, b)| {
             (&a.created_at, m, &a.id.0).cmp(&(&b.created_at, n, &b.id.0))
         });
+        let leader_id = leader_id(&dir)?;
         Ok(Self {
             dir,
             max_results,
             index,
+            leader_id,
         })
+    }
+
+    /// By which agents recognize the leader that uses this directory, also after
+    /// a restart.
+    pub fn leader_id(&self) -> &str {
+        &self.leader_id
     }
 
     /// All stored tests in the order of submission.
@@ -293,6 +308,20 @@ impl ResultStore {
             self.index.retain(|(_, i)| i.id != id);
         }
     }
+}
+
+/// Read the leader's ID, or make one up when the directory is new.
+fn leader_id(dir: &Path) -> std::io::Result<String> {
+    let path = dir.join("leader-id");
+    match fs::read_to_string(&path) {
+        Ok(id) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => return Ok(id),
+        Ok(_) => tracing::warn!("{path:?} is damaged, using a new leader ID"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let id = random_id();
+    atomic_write(&path, id.as_bytes())?;
+    Ok(id)
 }
 
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
@@ -403,6 +432,60 @@ mod tests {
         assert_eq!(ids(&again), expected);
         assert_eq!(again.next_number(), 12);
         assert!(dir.path().join("t-5.json").exists(), "kept for inspection");
+    }
+
+    /// The ID in a file is used to find it again and to remove it.
+    #[test]
+    fn a_file_is_ignored_if_it_does_not_contain_the_test_it_is_named_after() {
+        let outer = tempfile::tempdir().unwrap();
+        let victim = outer.path().join("t-victim.json");
+        fs::write(&victim, "{}").unwrap();
+        let dir = outer.path().join("results");
+        drop(ResultStore::open(&dir, 1).unwrap());
+        for (name, id) in [("t-1", "../t-victim"), ("t-2", "t-3")] {
+            let mut entry = entry(1, TestStatus::Completed);
+            entry.info.id = TestId(id.into());
+            let json = serde_json::to_string(&entry).unwrap();
+            fs::write(dir.join(format!("{name}.json")), json).unwrap();
+        }
+        let mut store = ResultStore::open(&dir, 1).unwrap();
+        assert_eq!(ids(&store), [""; 0]);
+        for i in 4..7 {
+            store.save(&entry(i, TestStatus::Completed)).unwrap();
+        }
+        assert_eq!(ids(&store), ["t-6"]);
+        assert!(victim.exists());
+        assert!(dir.join("t-1.json").exists() && dir.join("t-2.json").exists());
+    }
+
+    #[test]
+    fn a_file_is_replaced_and_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.save(&entry(1, TestStatus::Running)).unwrap();
+        // Another name for the old file. What happens to it would be visible
+        // after a crash.
+        let old = dir.path().join("old");
+        fs::hard_link(dir.path().join("t-1.json"), &old).unwrap();
+        store.save(&entry(1, TestStatus::Completed)).unwrap();
+        assert_eq!(read_entry(&old).unwrap().info.status, TestStatus::Running);
+        let new = store.load_entry(&TestId("t-1".into())).unwrap();
+        assert_eq!(new.info.status, TestStatus::Completed);
+    }
+
+    #[test]
+    fn the_leader_keeps_its_id() {
+        let open = |dir: &Path| {
+            let store = ResultStore::open(dir, 10).unwrap();
+            store.leader_id().to_string()
+        };
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let id = open(a.path());
+        assert_eq!(open(a.path()), id);
+        assert_ne!(open(b.path()), id);
+        fs::write(a.path().join("leader-id"), "").unwrap();
+        let new = open(a.path());
+        assert_eq!((new.len(), open(a.path())), (16, new));
     }
 
     #[test]

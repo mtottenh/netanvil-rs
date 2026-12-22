@@ -20,15 +20,31 @@ fn start_server() -> (String, Arc<LeaderApiState>) {
 
 /// A leader and its agent. As in the daemon, one thread does everything.
 fn start_leader_and_agent() -> String {
+    start_leader_with_results().0
+}
+
+/// Same, and the directory with the results.
+fn start_leader_with_results() -> (String, std::path::PathBuf) {
     let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
-    serve(Some(addr)).0
+    let dir = tempfile::tempdir().unwrap();
+    let addr = serve_in(dir.path(), Some(addr)).0;
+    let path = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    (addr, path)
 }
 
 fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = ResultStore::open(dir.path(), 100).unwrap();
+    let served = serve_in(dir.path(), agent);
+    // Keep the tempdir alive by leaking it (tests are short-lived).
+    std::mem::forget(dir);
+    served
+}
+
+fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<LeaderApiState>) {
+    let store = ResultStore::open(dir, 100).unwrap();
     let queue = TestQueue::new(store);
 
     let state = Arc::new(LeaderApiState {
@@ -77,9 +93,6 @@ fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-
-    // Keep the tempdir alive by leaking it (tests are short-lived).
-    std::mem::forget(dir);
 
     (addr, state)
 }
@@ -462,4 +475,41 @@ fn a_test_with_a_large_plugin_is_accepted() {
     let (status, reply) = post(&addr, "/tests", &spec.to_string());
     assert_eq!(status, 200, "{reply}");
     assert_eq!(state.queue.list().len(), 1);
+}
+
+/// The leader keeps what it cannot write to the disk.
+#[test]
+fn a_result_that_cannot_be_stored_is_still_available() {
+    for full in [true, false] {
+        let (addr, dir) = start_leader_with_results();
+        let server = recording::http();
+        let spec = serde_json::json!({
+            "targets": [format!("http://{}/", server.addr)],
+            "duration": "1s", "num_cores": 1,
+            "rate": { "type": "Static", "rps": 20.0 },
+        });
+        let (status, body) = post(&addr, "/tests", &spec.to_string());
+        assert_eq!(status, 200, "{body}");
+        let id = body["test"]["id"].as_str().unwrap();
+        wait_for_status(&addr, id, "running");
+        let (status, body) = get(&addr, &format!("/tests/{id}/result"));
+        assert_eq!(
+            (status, &body["error"]),
+            (404, &"test not yet complete".into())
+        );
+        if full {
+            // Nothing can be written, but the old file is there.
+            std::fs::create_dir(dir.join(format!("{id}.tmp"))).unwrap();
+        } else {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        wait_for_status(&addr, id, "completed");
+        let (status, body) = get(&addr, &format!("/tests/{id}/result"));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(
+            body["result"]["total_requests"],
+            server.requests().len() as u64
+        );
+    }
 }

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use netanvil_proto::cluster::{random_id, TestRef};
+use netanvil_proto::cluster::TestRef;
 use netanvil_types::{ControllerView, HoldCommand, TestConfig, TlsConfig};
 
 use crate::client::HttpNodeClient;
@@ -206,7 +206,15 @@ impl TestQueue {
         self.inner.lock().unwrap().info(id)
     }
 
-    /// Get the full stored entry (including result) for a test.
+    /// Get a finished test, whether it could be stored or not. `None` as long as
+    /// it has not finished.
+    pub fn get_finished(&self, id: &TestId) -> Option<(TestInfo, Option<StoredTestResult>)> {
+        let info = self.get_info(id).filter(|i| i.status.is_final())?;
+        Some((info, self.get_result(id)))
+    }
+
+    /// Get the stored entry (including result) for a test. A test that could not
+    /// be stored has none, or an outdated one.
     pub fn get_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         self.inner.lock().unwrap().store.load_entry(id)
     }
@@ -308,8 +316,9 @@ impl TestQueue {
     /// Run the scheduler loop. Processes queued tests one at a time, on the same
     /// runtime as the API server.
     pub async fn run_scheduler(&self, config: QueueConfig) {
-        // Agents can tell this leader from another one.
-        let leader_id = random_id();
+        // The same after a restart, so that agents which are still busy with a
+        // test of this leader can be freed.
+        let leader_id = self.inner.lock().unwrap().store.leader_id().to_string();
         loop {
             let next = {
                 let inner = self.inner.lock().unwrap();

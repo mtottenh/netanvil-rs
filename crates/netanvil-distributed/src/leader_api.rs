@@ -21,7 +21,6 @@ use utoipa_scalar::{Scalar, Servable};
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
-use crate::result_store::StoredTestEntry;
 use crate::test_queue::{CancelResult, EnqueueError, TestQueue};
 use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
@@ -200,35 +199,23 @@ async fn get_result(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let id = TestId(id);
-    let entry = match state.queue.get_entry(&id) {
-        Some(e) => e,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"ok": false, "error": "test not found"})),
-            )
-                .into_response()
-        }
+    let Some((info, result)) = state.queue.get_finished(&id) else {
+        let error = match state.queue.get_info(&id) {
+            Some(_) => "test not yet complete",
+            None => "test not found",
+        };
+        let body = serde_json::json!({"ok": false, "error": error});
+        return (StatusCode::NOT_FOUND, Json(body)).into_response();
     };
-
-    match entry {
-        StoredTestEntry { info, result, .. } if result.is_some() || info.error.is_some() => {
-            Json(serde_json::json!({
-                "id": info.id,
-                "status": info.status,
-                "started_at": info.started_at,
-                "completed_at": info.completed_at,
-                "result": result,
-                "error": info.error,
-            }))
-            .into_response()
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"ok": false, "error": "test not yet complete"})),
-        )
-            .into_response(),
-    }
+    Json(serde_json::json!({
+        "id": info.id,
+        "status": info.status,
+        "started_at": info.started_at,
+        "completed_at": info.completed_at,
+        "result": result,
+        "error": info.error,
+    }))
+    .into_response()
 }
 
 /// Latencies are those of the latest window, `null` if nothing completed in it.

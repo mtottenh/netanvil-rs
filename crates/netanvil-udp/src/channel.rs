@@ -123,14 +123,14 @@ impl Drop for Expectation {
 
 impl State {
     fn on_datagram(&self, datagram: &[u8]) {
-        let Some(seq) = datagram.first_chunk::<SEQ_LEN>() else {
+        let Some(seq) = datagram.get(..SEQ_LEN) else {
             tracing::debug!(
                 len = datagram.len(),
                 "ignoring reply without sequence number"
             );
             return;
         };
-        let seq = u64::from_be_bytes(*seq);
+        let seq = u64::from_be_bytes(seq.try_into().expect("sliced to this length"));
         let receipt = self.tracker.borrow_mut().on_receive(seq);
         if receipt == Receipt::Unknown {
             tracing::debug!(seq, "ignoring reply with a sequence number never sent");

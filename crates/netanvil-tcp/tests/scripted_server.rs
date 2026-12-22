@@ -172,7 +172,7 @@ async fn each_target_gets_its_own_requests() {
 
     // With room for both, and with a limit that forces them to share a slot.
     for (limit, expected_connections) in [(10, 1), (1, 5)] {
-        let before = servers.each_ref().map(|s| s.accepted.load(SeqCst));
+        let before: Vec<_> = servers.iter().map(|s| s.accepted.load(SeqCst)).collect();
         let executor = pool_of(limit, TIMEOUT);
         for _ in 0..10 {
             run_ok(&executor, &generator.generate(&context())).await;

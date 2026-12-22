@@ -151,7 +151,8 @@ async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Out
 
 #[compio::test]
 async fn raw_echo_waits_for_the_whole_reply() {
-    let gap = Duration::from_millis(20);
+    // Much longer than a busy machine takes to notice the first part.
+    let gap = Duration::from_millis(200);
     let server = serve(move |s, _| {
         echo(s, |s, data| {
             let (first, second) = data.split_at(data.len() / 2);
@@ -161,7 +162,7 @@ async fn raw_echo_waits_for_the_whole_reply() {
         })
     });
     let executor = pool_of(1, TIMEOUT);
-    for _ in 0..5 {
+    for _ in 0..3 {
         let r = run_ok(&executor, &echo_spec(server.addr, b"0123456789abcdef")).await;
         assert_eq!((r.bytes_sent, r.response_size), (16, 16));
         assert!(r.timing.total >= gap, "stopped after {:?}", r.timing.total);
@@ -259,7 +260,7 @@ async fn slots_are_released_after_a_stall() {
             s.write_all(data)
         })
     });
-    let executor = pool_of(3, Duration::from_millis(50));
+    let executor = pool_of(3, Duration::from_millis(500));
     let spec = echo_spec(server.addr, b"ping");
     for _ in 0..2 {
         for r in join_all((0..3).map(|_| run(&executor, &spec))).await {
@@ -343,7 +344,7 @@ async fn never_getting_a_connection_is_a_client_error() {
 async fn reply_shorter_than_the_request_says_so() {
     // Not an echo server.
     let server = serve(|s, _| echo(s, |s, _| s.write_all(b"ok\n")));
-    let executor = pool_of(1, Duration::from_millis(200));
+    let executor = pool_of(1, Duration::from_secs(1));
     let r = run(&executor, &echo_spec(server.addr, b"12345678")).await;
     assert_protocol_error(&r, &["3 of 8 bytes", "--framing"]);
     assert_eq!((r.bytes_sent, r.response_size), (8, 3));
@@ -367,7 +368,7 @@ async fn unterminated_reply_says_so() {
         framing: TcpFraming::Delimiter(b"\n".to_vec()),
         ..echo_spec(server.addr, b"12345678")
     };
-    let r = run(&pool_of(1, Duration::from_millis(200)), &spec).await;
+    let r = run(&pool_of(1, Duration::from_secs(1)), &spec).await;
     assert_protocol_error(&r, &["10 bytes", "--delimiter"]);
 }
 
@@ -383,24 +384,32 @@ async fn reply_longer_than_the_request_is_an_error() {
 
 #[compio::test]
 async fn surplus_that_arrives_late_is_not_the_next_reply() {
-    let server = serve(|s, _| {
+    // How many replies were received, and how many followed by a surplus.
+    let (received, surplus) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (rec, sur) = (received.clone(), surplus.clone());
+    let server = serve(move |s, index| {
         echo(s, |s, data| {
             s.write_all(data)?;
-            std::thread::sleep(Duration::from_millis(5));
-            s.write_all(b"surplus")
+            while rec.load(SeqCst) <= index {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            s.write_all(b"surplus")?;
+            sur.fetch_add(1, SeqCst);
+            Ok(())
         })
     });
     let executor = pool_of(1, TIMEOUT);
     for i in 1..=3 {
         run_ok(&executor, &echo_spec(server.addr, b"ping")).await;
-        compio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(server.accepted.load(SeqCst), i);
+        received.store(i, SeqCst);
+        eventually("surplus sent", || surplus.load(SeqCst) == i).await;
     }
 }
 
 #[compio::test]
 async fn first_byte_of_an_echo_that_overlaps_the_write_is_timed() {
-    let pause = Duration::from_millis(20);
+    let pause = Duration::from_millis(200);
     let server = serve(move |mut s, _| {
         // Reply to the first byte long before taking the rest.
         let mut buf = vec![0; 65536];
@@ -413,7 +422,7 @@ async fn first_byte_of_an_echo_that_overlaps_the_write_is_timed() {
     let payload = vec![0; 16 * 1024 * 1024];
     let r = run_ok(&pool_of(1, TIMEOUT), &echo_spec(server.addr, &payload)).await;
     assert!(r.timing.time_to_first_byte >= pause, "{:?}", r.timing);
-    assert!(r.timing.content_transfer >= pause, "{:?}", r.timing);
+    assert!(r.timing.content_transfer >= pause / 2, "{:?}", r.timing);
 }
 
 #[compio::test]

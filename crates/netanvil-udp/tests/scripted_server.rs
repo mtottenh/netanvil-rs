@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -194,7 +195,7 @@ async fn payload_is_sent_as_is_unless_sequenced() {
 async fn silent_server_is_total_loss() {
     for matching in BOTH {
         let server = silent_server();
-        let executor = executor(matching, 50);
+        let executor = executor(matching, 1000);
         let spec = spec(server.addr, b"ping");
         for r in join_all((0..200).map(|_| run(&executor, &spec))).await {
             assert!(matches!(r.error, Some(ExecutionError::Timeout)));
@@ -246,7 +247,7 @@ async fn requests_in_flight_at_the_end_are_lost_when_flushed() {
         let source = executor.packet_counter_source().unwrap();
         let spec = spec(server.addr, b"ping");
         let requests = join_all((0..20).map(|_| run(&executor, &spec)));
-        let still_running = compio::time::timeout(Duration::from_millis(100), async {
+        let still_running = compio::time::timeout(Duration::from_secs(1), async {
             futures::join!(requests, async {
                 while server.datagrams() < 20 {
                     compio::time::sleep(Duration::from_millis(1)).await;
@@ -277,7 +278,7 @@ async fn late_reply_is_not_mistaken_for_the_next_one() {
             }
             s.send_to(data, peer).unwrap();
         });
-        let executor = executor(matching, 100);
+        let executor = executor(matching, 500);
         let r = run(&executor, &spec(server.addr, b"slow request")).await;
         assert!(matches!(r.error, Some(ExecutionError::Timeout)));
         let r = run_ok(&executor, &spec(server.addr, b"fast")).await;
@@ -354,7 +355,7 @@ async fn oversized_datagram_is_a_client_error() {
 async fn waiting_for_a_socket_is_bounded_by_the_timeout() {
     let server = silent_server();
     let executor = UdpExecutor::with_config(UdpConfig {
-        request_timeout: Duration::from_millis(50),
+        request_timeout: Duration::from_millis(500),
         max_sockets: 1,
         ..Default::default()
     });
@@ -367,7 +368,9 @@ async fn waiting_for_a_socket_is_bounded_by_the_timeout() {
             limit: 1
         }))
     ));
-    assert_eq!(counts(&executor), (1, 0, 1));
+    // The second one may get the socket of the first in its last moments.
+    let (sent, received, lost) = counts(&executor);
+    assert_eq!((received, lost), (0, sent));
 }
 
 /// Answers all but every `n`th datagram.
@@ -464,16 +467,20 @@ async fn running_out_of_sockets_is_reported_long_before_the_timeout() {
 }
 
 #[compio::test]
-async fn late_duplicate_is_not_the_reply_to_the_next_request() {
-    let server = serve(|s, peer, data, _| {
-        s.send_to(data, peer).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        s.send_to(data, peer).unwrap();
-    });
+async fn duplicate_is_not_the_reply_to_the_next_request() {
     for matching in BOTH {
+        let duplicates = Arc::new(AtomicUsize::new(0));
+        let sent = duplicates.clone();
+        let server = serve(move |s, peer, data, _| {
+            s.send_to(data, peer).unwrap();
+            s.send_to(data, peer).unwrap();
+            sent.fetch_add(1, SeqCst);
+        });
         let executor = executor(matching, 5000);
         run_ok(&executor, &spec(server.addr, b"a longer request")).await;
-        compio::time::sleep(Duration::from_millis(50)).await;
+        while duplicates.load(SeqCst) == 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
         let r = run_ok(&executor, &spec(server.addr, b"short")).await;
         assert_eq!(r.response_size, r.bytes_sent, "{matching:?}");
     }

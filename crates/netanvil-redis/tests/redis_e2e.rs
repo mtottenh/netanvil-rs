@@ -249,7 +249,7 @@ async fn surplus_reply_that_arrives_late_does_not_answer_the_next_command() {
     let server = start();
     let executor = RedisExecutor::new(TIMEOUT);
     assert!(run(&executor, &server, &["LATE"]).await.error.is_none());
-    compio::time::sleep(Duration::from_millis(50)).await;
+    compio::time::sleep(Duration::from_millis(500)).await;
     assert!(run(&executor, &server, &["PING"]).await.error.is_none());
     assert_eq!(server.connections(), 2);
 }

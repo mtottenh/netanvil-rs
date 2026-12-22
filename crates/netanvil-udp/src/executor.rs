@@ -96,6 +96,9 @@ impl Default for UdpConfig {
 /// A socket whose request got no reply is closed, so that a late one finds
 /// nobody: the next request has another local port. (Unless the kernel happens
 /// to pick the same one of some 28,000 again before the reply arrives.)
+/// A duplicate of a reply that did arrive is noticed if it is there when the
+/// socket is used again, but in raw mode, one that comes later than that is
+/// indistinguishable from the reply to the next request.
 pub struct UdpExecutor {
     config: UdpConfig,
     connect: ConnectOptions,

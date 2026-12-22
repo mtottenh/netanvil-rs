@@ -1,4 +1,4 @@
-use crate::types::*;
+use crate::state::SharedState;
 
 /// Build Prometheus text exposition body from shared state.
 pub fn build_prometheus_body(state: &SharedState) -> String {

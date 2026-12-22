@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/netanvil-types",
+    "crates/netanvil-proto",
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
     "crates/netanvil-core",
@@ -26,6 +27,7 @@ members = [
 # Build lua54 explicitly: cargo build -p netanvil-plugin-lua54
 default-members = [
     "crates/netanvil-types",
+    "crates/netanvil-proto",
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
     "crates/netanvil-core",
@@ -113,6 +115,7 @@ clap = { version = "4.5", features = ["derive"] }
 
 # Workspace crate dependencies
 netanvil-types = { path = "crates/netanvil-types" }
+netanvil-proto = { path = "crates/netanvil-proto" }
 netanvil-sampling = { path = "crates/netanvil-sampling" }
 netanvil-metrics = { path = "crates/netanvil-metrics" }
 netanvil-core = { path = "crates/netanvil-core" }

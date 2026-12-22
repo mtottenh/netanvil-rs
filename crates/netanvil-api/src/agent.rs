@@ -27,7 +27,8 @@ use netanvil_types::{
 };
 
 use crate::handlers;
-use crate::types::*;
+use crate::state::SharedState;
+use netanvil_proto::*;
 
 /// Internal state for agent lifecycle.
 #[derive(Debug)]
@@ -93,7 +94,7 @@ impl AgentServer {
         node_id: Option<String>,
         tls: &TlsConfig,
     ) -> std::io::Result<Self> {
-        let tls_config = crate::tls::build_server_config(tls)
+        let tls_config = netanvil_proto::tls::build_server_config(tls)
             .map_err(|e| std::io::Error::other(format!("TLS setup: {e}")))?;
 
         let inner = make_inner(bind_addr, cores, node_id);

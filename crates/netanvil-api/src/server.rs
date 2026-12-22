@@ -12,7 +12,8 @@ use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::handlers;
-use crate::types::*;
+use crate::state::SharedState;
+use netanvil_proto::*;
 
 /// Handle to a running control server. Drop to shut down.
 pub struct ControlServerHandle {

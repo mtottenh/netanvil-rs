@@ -6,6 +6,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use netanvil_proto::AgentMetrics;
 use netanvil_types::{
     MetricsFetcher, NetAnvilError, NodeCommander, NodeDiscovery, NodeId, NodeInfo, NodeState,
     RemoteMetrics, TestConfig, TlsConfig,
@@ -97,39 +98,8 @@ impl MetricsFetcher for HttpMetricsFetcher {
         let url = format!("http://{}/metrics", node.addr);
         let resp = self.client.get(&url).send().await.ok()?;
 
-        #[derive(serde::Deserialize)]
-        struct MetricsResp {
-            current_rps: Option<f64>,
-            target_rps: Option<f64>,
-            total_requests: Option<u64>,
-            total_errors: Option<u64>,
-            error_rate: Option<f64>,
-            latency_p50_ms: Option<f64>,
-            latency_p90_ms: Option<f64>,
-            latency_p99_ms: Option<f64>,
-            #[serde(default)]
-            saturation: netanvil_types::SaturationInfo,
-            #[serde(default)]
-            timeout_count: u64,
-        }
-
-        let resp: MetricsResp = resp.json().await.ok()?;
-
-        Some(RemoteMetrics {
-            node_id: node.id.clone(),
-            current_rps: resp.current_rps.unwrap_or(0.0),
-            target_rps: resp.target_rps.unwrap_or(0.0),
-            total_requests: resp.total_requests.unwrap_or(0),
-            total_errors: resp.total_errors.unwrap_or(0),
-            error_rate: resp.error_rate.unwrap_or(0.0),
-            latency_p50_ms: resp.latency_p50_ms.unwrap_or(0.0),
-            latency_p90_ms: resp.latency_p90_ms.unwrap_or(0.0),
-            latency_p99_ms: resp.latency_p99_ms.unwrap_or(0.0),
-            timeout_count: resp.timeout_count,
-            in_flight_drops: resp.saturation.in_flight_drops,
-            in_flight_count: resp.saturation.in_flight_count,
-            in_flight_capacity: resp.saturation.in_flight_capacity,
-        })
+        let metrics: AgentMetrics = resp.json().await.ok()?;
+        Some(metrics.into_remote(node.id.clone()))
     }
 }
 
@@ -249,39 +219,8 @@ impl MetricsFetcher for MtlsMetricsFetcher {
         let url = format!("https://{}/metrics", node.addr);
         let resp = self.client.get(&url).send().await.ok()?;
 
-        #[derive(serde::Deserialize)]
-        struct MetricsResp {
-            current_rps: Option<f64>,
-            target_rps: Option<f64>,
-            total_requests: Option<u64>,
-            total_errors: Option<u64>,
-            error_rate: Option<f64>,
-            latency_p50_ms: Option<f64>,
-            latency_p90_ms: Option<f64>,
-            latency_p99_ms: Option<f64>,
-            #[serde(default)]
-            saturation: netanvil_types::SaturationInfo,
-            #[serde(default)]
-            timeout_count: u64,
-        }
-
-        let resp: MetricsResp = resp.json().await.ok()?;
-
-        Some(RemoteMetrics {
-            node_id: node.id.clone(),
-            current_rps: resp.current_rps.unwrap_or(0.0),
-            target_rps: resp.target_rps.unwrap_or(0.0),
-            total_requests: resp.total_requests.unwrap_or(0),
-            total_errors: resp.total_errors.unwrap_or(0),
-            error_rate: resp.error_rate.unwrap_or(0.0),
-            latency_p50_ms: resp.latency_p50_ms.unwrap_or(0.0),
-            latency_p90_ms: resp.latency_p90_ms.unwrap_or(0.0),
-            latency_p99_ms: resp.latency_p99_ms.unwrap_or(0.0),
-            timeout_count: resp.timeout_count,
-            in_flight_drops: resp.saturation.in_flight_drops,
-            in_flight_count: resp.saturation.in_flight_count,
-            in_flight_capacity: resp.saturation.in_flight_capacity,
-        })
+        let metrics: AgentMetrics = resp.json().await.ok()?;
+        Some(metrics.into_remote(node.id.clone()))
     }
 }
 
@@ -364,7 +303,7 @@ async fn probe_node_info(client: &reqwest::Client, addr: &str) -> Option<NodeInf
 
 /// Build an async reqwest client with mTLS.
 fn build_mtls_client(tls: &TlsConfig) -> Result<reqwest::Client, String> {
-    let client_config = netanvil_api::build_client_config(tls)?;
+    let client_config = netanvil_proto::build_client_config(tls)?;
 
     reqwest::Client::builder()
         .use_preconfigured_tls((*client_config).clone())

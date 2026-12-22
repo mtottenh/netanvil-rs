@@ -7,8 +7,9 @@ license.workspace = true
 description = "HTTP control API for netanvil-rs load testing"
 
 [dependencies]
-netanvil-types = { workspace = true, features = ["openapi"] }
+netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
+netanvil-proto = { workspace = true }
 netanvil-http = { workspace = true }
 netanvil-tcp = { workspace = true }
 netanvil-udp = { workspace = true }
@@ -28,8 +29,6 @@ flume = { workspace = true }
 tracing = { workspace = true }
 hostname = "0.4"
 rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
-webpki-roots = "0.26"
 tokio-rustls = "0.26"
 x509-parser = "0.16"
 http = { workspace = true }

@@ -132,7 +132,8 @@ fn one_cut_ahead_of_the_feedback_if_it_gets_much_worse() {
 fn failures_before_a_cut_do_not_cause_another() {
     let mut c = threshold("x", json!("TimeoutFraction"), 0.01, json!({}));
     c["smoother"] = json!({ "type": "None" });
-    let mut sim = controller(json!([c]), 100.0, json!({}), 3.0);
+    // Few requests, so that the ones after the cut do not outweigh the failures.
+    let mut sim = controller(json!([c]), 10.0, json!({}), 3.0);
     let run = sim.run(30.0, |t, rate, dt| {
         let mut m = window(rate, dt);
         if t == 0.0 {
@@ -141,7 +142,7 @@ fn failures_before_a_cut_do_not_cause_another() {
         m
     });
     assert_eq!(number_of_cuts(&run), 1);
-    assert_eq!(lowest(&run), 50.0);
+    assert_eq!(lowest(&run), 5.0);
 }
 
 #[test]
@@ -164,6 +165,30 @@ fn a_target_that_stops_answering_is_noticed_without_in_flight_counts() {
 
 fn window_at(_: f64, rate: f64, dt: f64) -> MetricsSummary {
     window(rate, dt)
+}
+
+#[test]
+fn a_floor_that_does_not_hold_is_given_up_for_good() {
+    let extra = json!({ "cooldown": { "feedback_delay": secs(9.0) } });
+    let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
+    sim.run(60.0, |_, rate, dt| with_load(rate, dt, 97.0));
+    assert_eq!(state(&sim, "netanvil_arbiter_floor"), Some(800.0));
+    let run = sim.run(60.0, |_, rate, dt| with_load(rate, dt, 130.0));
+    // 0.9 * 0.9 is just above the floor; the third cut stops at it.
+    let levels: Vec<f64> = run
+        .iter()
+        .map(|p| p.1.round())
+        .fold(Vec::new(), |mut levels, rate| {
+            if levels.last() != Some(&rate) {
+                levels.push(rate);
+            }
+            levels
+        });
+    assert_eq!(
+        levels,
+        [1000.0, 900.0, 810.0, 800.0, 720.0, 648.0, 583.0, 525.0]
+    );
+    assert_eq!(state(&sim, "netanvil_arbiter_floor"), None);
 }
 
 // ---------------------------------------------------------------------------

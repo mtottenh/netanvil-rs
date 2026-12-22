@@ -608,4 +608,20 @@ mod tests {
         assert!(windows_until_step(0.2) >= 30);
         assert!(windows_until_step(0.5) <= 62);
     }
+
+    #[test]
+    fn a_response_still_under_way_at_the_time_limit_is_awaited() {
+        // Half of the response is visible after the limit of 60 s.
+        let m = model(identify(3.0, 10.0, 52, |_| 0.0));
+        assert!((2.7..4.0).contains(&m.gain), "{m:?}");
+        assert!(m.dead_time > 47.0, "{m:?}");
+    }
+
+    #[test]
+    fn a_response_that_the_noise_leaves_uncertain_is_not_used() {
+        let noise = |i: usize| 0.23 * [1.0, -1.0, 0.7, -0.7][i % 4];
+        let weak = identify(0.5, 0.0, 0, noise);
+        assert!(matches!(weak, Progress::Failed(_)), "{weak:?}");
+        model(identify(1.5, 0.0, 0, noise));
+    }
 }

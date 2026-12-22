@@ -109,7 +109,7 @@ pub(crate) struct SendFailure {
 pub(crate) enum Retry {
     No,
     /// It never left; here it is.
-    Unsent(HttpRequest),
+    Unsent(Box<HttpRequest>),
     /// The server said that it did not and will not process it.
     Declined,
 }
@@ -219,7 +219,7 @@ impl Conn {
             shared.is_leaving.set(true);
         }
         let retry = match request {
-            Some(request) => Retry::Unsent(request),
+            Some(request) => Retry::Unsent(Box::new(request)),
             // hyper cancels requests whose stream was never opened.
             None if is_h2 && (declined.is_some() || e.is_canceled()) => Retry::Declined,
             None => Retry::No,

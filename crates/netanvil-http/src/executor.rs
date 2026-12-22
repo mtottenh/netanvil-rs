@@ -250,7 +250,7 @@ impl HttpExecutor {
                 // The server closed the idle connection just before it was
                 // picked. That is a normal part of keep-alive, not a failure
                 // of this request.
-                Retry::Unsent(unsent) if is_reused => unsent,
+                Retry::Unsent(unsent) if is_reused => *unsent,
                 // The same for HTTP/2, where the server can also say so after
                 // the request was sent.
                 Retry::Declined if declined < MAX_DECLINED => {

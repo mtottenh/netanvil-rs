@@ -37,12 +37,16 @@ impl KnownGoodRate {
         healthy: bool,
         delay: Duration,
     ) -> Option<f64> {
-        while let Some(known) = self.rate.as_mut() {
-            if now.duration_since(self.proven_at) < self.config.window {
-                break;
-            }
-            *known *= 0.95;
-            self.proven_at += self.config.window;
+        let periods = (now.duration_since(self.proven_at).as_secs_f64()
+            / self.config.window.as_secs_f64())
+        .floor();
+        if let (Some(known), true) = (self.rate.as_mut(), periods >= 1.0) {
+            *known *= 0.95f64.powf(periods);
+            self.proven_at += self
+                .config
+                .window
+                .mul_f64(periods)
+                .min(now - self.proven_at);
         }
 
         if !healthy {

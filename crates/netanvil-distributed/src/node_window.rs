@@ -213,6 +213,17 @@ mod tests {
         (s.total_requests, s.total_errors, s.timeout_count)
     }
 
+    /// After a missed report, a window is longer than those of the others.
+    #[test]
+    fn the_longest_window_counts() {
+        for (a, b) in [(5, 2), (2, 5)] {
+            let mut windows = windows();
+            let (a, b) = (report(a, 10, 0, 20), report(b, 10, 0, 20));
+            let sum = advance(&mut windows, &[("a", &a), ("b", &b)]).unwrap();
+            assert_eq!(sum.window_duration, Duration::from_secs(5));
+        }
+    }
+
     #[test]
     fn only_what_is_new_counts() {
         let mut windows = windows();

@@ -219,10 +219,6 @@ impl Timer {
         let mut commands_open = true;
 
         loop {
-            // First, since handling a command can send overdue requests.
-            if self.has_expired() {
-                return self.expire();
-            }
             while let Ok(cmd) = cmd_rx.try_recv() {
                 if let Some(end) = self.handle_command(cmd) {
                     return end;

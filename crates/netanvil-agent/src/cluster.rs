@@ -66,11 +66,7 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
         None => "idle".into(),
     };
     match &mut node.test {
-        Some(current) if current.owner.as_ref().is_some_and(|o| o.test == *test) => {
-            // This request may have been waiting while the process was suspended.
-            current.check_lease();
-            Ok(current)
-        }
+        Some(current) if current.owner.as_ref().is_some_and(|o| o.test == *test) => Ok(current),
         _ => Err(Refused(
             RefusalCode::WrongTest,
             format!("not running {test}; this agent is {doing}"),

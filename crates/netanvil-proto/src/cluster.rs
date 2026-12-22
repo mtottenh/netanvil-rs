@@ -25,9 +25,18 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MIN_LEASE: Duration = Duration::from_secs(5);
 
 /// How long an agent goes on without hearing from its leader, and how long the
-/// leader waits for an agent that does not answer.
+/// leader waits for an agent that does not answer. Two attempts in a row can
+/// fail, and the third is half an interval early.
 pub fn lease_for(control_interval: Duration) -> Duration {
-    (control_interval * 3).max(MIN_LEASE)
+    (control_interval * 7 / 2).max(MIN_LEASE)
+}
+
+/// An ID for a leader or agent process. Different every time.
+pub fn random_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // Every `RandomState` has different keys.
+    let random = std::collections::hash_map::RandomState::new();
+    format!("{:016x}", random.build_hasher().finish())
 }
 
 /// Which test a message is about, and whose test that is.

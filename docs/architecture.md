@@ -391,7 +391,7 @@ new window in which nothing happened.
 
 **Lease.** Every valid request for a test renews its lease. An agent that hears
 nothing from its leader for the length of the lease ends the test by itself. The
-lease lasts three control intervals, but at least 5 seconds. The leader applies
+lease lasts three and a half control intervals, but at least 5 seconds. The leader applies
 the same time in the other direction: an agent may miss some requests, and is
 only given up when it was silent for the length of the lease. Its share of the
 load goes to the other agents then and not earlier, because until that moment it

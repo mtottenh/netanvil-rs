@@ -216,3 +216,58 @@ fn a_distributed_test_that_agents_reject_fails_the_command() {
     assert!(stderr.contains("2 of 2 agents"), "{stderr}");
     assert!(stderr.contains("no-such-host.invalid"), "{stderr}");
 }
+
+/// Nothing arrives at the target, but the agents know why.
+#[test]
+fn a_distributed_test_that_fails_on_the_agents_prints_its_result_and_fails() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("broken.lua");
+    std::fs::write(&plugin, "function generate(ctx) error('no idea') end").unwrap();
+    let server = recording::http();
+    let (url, worker) = (format!("http://{}/", server.addr), start_agent());
+    let mut args = vec!["leader", "--workers", &worker, "--url", &url];
+    args.extend(["--plugin", plugin.to_str().unwrap(), "--duration", "2s"]);
+    args.extend(["--cores", "1", "--output", "json"]);
+    let output = cli(&args);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no request was sent"), "{stderr}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        result["generator_errors"].as_u64().unwrap() > 50,
+        "{result}"
+    );
+    assert_eq!(result["nodes"][0]["status"], "failed");
+}
+
+/// A target that never answers shows both limits.
+#[test]
+fn drain_and_in_flight_limits_reach_the_agents() {
+    let _alone = alone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    let worker = start_agent();
+    let mut args = vec!["leader", "--workers", &worker, "--url", &url];
+    args.extend(["--duration", "2s", "--cores", "1", "--output", "json"]);
+    args.extend(["--max-in-flight", "7", "--drain-timeout", "1s"]);
+    let started = Instant::now();
+    let output = cli(&args);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "drained too long"
+    );
+    assert!(output.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["abandoned_requests"], 7);
+    assert!(result["in_flight_drops"].as_u64().unwrap() > 50, "{result}");
+
+    args.pop();
+    args.push("1e300s");
+    let output = cli(&args);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid --drain-timeout"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}

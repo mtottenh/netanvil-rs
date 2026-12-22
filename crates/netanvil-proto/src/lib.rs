@@ -21,7 +21,7 @@ pub mod messages;
 pub mod tls;
 
 pub use messages::{
-    AgentMetrics, ApiResponse, MetricsView, PushSignalRequest, TestStatus, UpdateMetadataRequest,
+    ApiResponse, MetricsView, PushSignalRequest, TestStatus, UpdateMetadataRequest,
     UpdateRateRequest, UpdateTargetsRequest,
 };
 pub use tls::{build_client_config, build_server_config};

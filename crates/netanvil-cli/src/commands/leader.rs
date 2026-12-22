@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use netanvil_distributed::{LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue};
-use netanvil_types::{ConnectionConfig, SchedulerConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, InFlightCap, SchedulerConfig, TestConfig};
 
 use crate::parsing::*;
 
@@ -31,6 +31,8 @@ pub fn run(
     pid_autotune_duration: String,
     cores: usize,
     timeout: String,
+    drain_timeout: Option<String>,
+    max_in_flight: InFlightCap,
     headers: Vec<String>,
     error_threshold: u16,
     external_metrics_url: Option<String>,
@@ -67,6 +69,10 @@ pub fn run(
         crate::output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
     let duration = parse_duration(&duration).context("invalid --duration")?;
     let timeout = parse_duration(&timeout).context("invalid --timeout")?;
+    let drain_timeout = drain_timeout
+        .map(|t| parse_duration(&t))
+        .transpose()
+        .context("invalid --drain-timeout")?;
     let autotune_dur =
         parse_duration(&pid_autotune_duration).context("invalid --pid-autotune-duration")?;
     let ramp_warmup_dur = parse_duration(&ramp_warmup).context("invalid --ramp-warmup")?;
@@ -139,8 +145,10 @@ pub fn run(
         num_cores: cores,
         connections: ConnectionConfig {
             request_timeout: timeout,
+            max_in_flight_per_core: max_in_flight,
             ..Default::default()
         },
+        drain_timeout,
         control_interval: Duration::from_secs(3),
         error_status_threshold: error_threshold,
         external_metrics_url: external_metrics_url.clone(),
@@ -193,7 +201,7 @@ pub fn run(
     let queue = TestQueue::new(store);
     let test_id = queue
         .enqueue_config(config, summary)
-        .map_err(|e| anyhow::anyhow!(e))?;
+        .map_err(anyhow::Error::from)?;
 
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {
@@ -246,8 +254,8 @@ pub fn run(
                             "\r  [{:.1}s] {:.0} RPS target | {} requests | {} errors | {} nodes",
                             progress.elapsed.as_secs_f64(),
                             progress.target_rps,
-                            progress.total_requests,
-                            progress.total_errors,
+                            progress.counts.requests,
+                            progress.counts.errors,
                             progress.active_nodes,
                         );
                     } else if progress.elapsed.saturating_sub(last_log_elapsed)
@@ -257,19 +265,16 @@ pub fn run(
                         tracing::info!(
                             elapsed_secs = format!("{:.1}", progress.elapsed.as_secs_f64()),
                             target_rps = format!("{:.0}", progress.target_rps),
-                            total_requests = progress.total_requests,
-                            total_errors = progress.total_errors,
+                            total_requests = progress.counts.requests,
+                            total_errors = progress.counts.errors,
                             active_nodes = progress.active_nodes,
                             "test progress",
                         );
                     }
                 }
 
-                match status {
-                    Some(netanvil_distributed::TestStatus::Completed)
-                    | Some(netanvil_distributed::TestStatus::Failed)
-                    | Some(netanvil_distributed::TestStatus::Cancelled) => break,
-                    _ => continue,
+                if status.is_some_and(|s| s.is_final()) {
+                    break;
                 }
             }
         };
@@ -286,14 +291,15 @@ pub fn run(
         eprintln!(); // newline after progress
     }
 
+    // A test that lost an agent has a result, too.
+    if let Some(result) = result_queue.get_result(&result_test_id) {
+        crate::output::print_stored_results(&result, output_format);
+    }
     if let Some(error) = result_queue
         .get_info(&result_test_id)
         .and_then(|info| info.error)
     {
         anyhow::bail!("the test failed: {error}");
-    }
-    if let Some(result) = result_queue.get_result(&result_test_id) {
-        crate::output::print_stored_results(&result, output_format);
     }
 
     Ok(())

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_api::SharedState;
 use netanvil_core::{TestResult, WorkerCommand};
-use netanvil_proto::cluster::{TestPhase, TestRef};
+use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::Hooks;
 use netanvil_types::{NetAnvilError, NodeId, NodeState, TestConfig};
 
@@ -494,13 +494,6 @@ fn run_unless_abandoned(
             "the test panicked: {message}"
         ))))
     })
-}
-
-fn random_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    // Every `RandomState` has different keys.
-    let random = std::collections::hash_map::RandomState::new();
-    format!("{:016x}", random.build_hasher().finish())
 }
 
 #[cfg(test)]

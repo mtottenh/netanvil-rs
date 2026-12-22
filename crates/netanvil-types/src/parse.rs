@@ -361,6 +361,8 @@ mod tests {
             "-0.5h",
             "nan",
             "NaNs",
+            "infs",
+            "1e300s",
             "inf",
             "infm",
             "1e300",

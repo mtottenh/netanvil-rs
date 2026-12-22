@@ -12,9 +12,9 @@ use std::time::{Duration, SystemTime};
 use netanvil_types::parse::parse_duration;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig, CooldownPolicyConfig,
-    FloorPolicyConfig, GainsConfig, HttpVersion, IncreasePolicyConfig, PluginConfig,
-    ProtocolConfig, RateChangeLimitsConfig, RateConfig, SchedulerConfig, SetpointConstraintConfig,
-    TestConfig, WarmupConfig,
+    FloorPolicyConfig, GainsConfig, HttpVersion, InFlightCap, IncreasePolicyConfig, PluginConfig,
+    ProtocolConfig, RateChangeLimitsConfig, RateConfig, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, TestConfig, WarmupConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 pub struct TestId(pub String);
 
 impl TestId {
-    /// Generate a new test ID from the current wall-clock time.
+    /// Generate a new test ID from the current wall-clock time. Two IDs from the
+    /// same second can be equal.
     pub fn generate() -> Self {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -38,10 +39,11 @@ impl TestId {
 
         // Convert to UTC date/time components (no chrono dependency).
         let (y, m, d, hh, mm, ss) = secs_to_utc(secs);
-        let rand_suffix: u16 = (now.subsec_nanos() ^ (secs as u32).wrapping_mul(2654435761)) as u16;
+        let random = netanvil_proto::cluster::random_id();
 
         Self(format!(
-            "t-{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{rand_suffix:04x}"
+            "t-{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{}",
+            &random[..4]
         ))
     }
 }
@@ -162,6 +164,10 @@ pub struct TestSpec {
     #[serde(default)]
     pub external_metrics_field: Option<String>,
 
+    /// Response headers to extract as signals for the rate controller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_signal_headers: Vec<ResponseSignalConfig>,
+
     /// Stop after this many total requests.
     #[serde(default)]
     pub max_requests: Option<u64>,
@@ -169,6 +175,15 @@ pub struct TestSpec {
     /// Stop if error count exceeds this.
     #[serde(default)]
     pub autostop_threshold: Option<u64>,
+
+    /// How long to wait for outstanding requests at the end of the test, as a
+    /// human-readable string. Default: the request timeout, at most 10 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_timeout: Option<String>,
+
+    /// Limit on outstanding requests per core: a number, "auto" or "unlimited".
+    #[serde(default)]
+    pub max_in_flight: InFlightCap,
 
     /// Fraction of TCP reads to sample for health observation (0.0–1.0).
     #[serde(default)]
@@ -386,11 +401,18 @@ impl TestSpec {
         let timeout = parse_duration(&self.timeout)
             .map_err(|e| SpecError(format!("invalid timeout: {e}")))?;
 
+        let drain_timeout = self
+            .drain_timeout
+            .map(|t| parse_duration(&t))
+            .transpose()
+            .map_err(|e| SpecError(format!("invalid drain_timeout: {e}")))?;
+
         let rate = convert_rate(self.rate)?;
         rate.validate().map_err(|e| SpecError(e.to_string()))?;
 
         let mut connections = ConnectionConfig::default();
         connections.request_timeout = timeout;
+        connections.max_in_flight_per_core = self.max_in_flight;
         if let Some(policy) = self.connection_policy {
             connections.connection_policy = policy;
         }
@@ -414,7 +436,7 @@ impl TestSpec {
             autostop_threshold: self.autostop_threshold,
             refusestop_threshold: None,
             graceful_shutdown: true,
-            drain_timeout: None,
+            drain_timeout,
             plugin: self.plugin,
             protocol: self.protocol,
             http_version: self.http_version,
@@ -422,7 +444,7 @@ impl TestSpec {
             target_bytes: None,
             tracked_response_headers: Vec::new(),
             md5_check_enabled: false,
-            response_signal_headers: Vec::new(),
+            response_signal_headers: self.response_signal_headers,
             event_log: None,
             health_sample_rate: self.health_sample_rate,
             control_trace: self.control_trace,
@@ -583,6 +605,13 @@ pub enum TestStatus {
     Cancelled,
 }
 
+impl TestStatus {
+    /// Whether the test is over.
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
 impl std::fmt::Display for TestStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -664,8 +693,11 @@ mod tests {
             connection_policy: None,
             external_metrics_url: None,
             external_metrics_field: None,
+            response_signal_headers: vec![],
             max_requests: None,
             autostop_threshold: None,
+            drain_timeout: None,
+            max_in_flight: InFlightCap::Auto,
             health_sample_rate: 0.0,
             control_trace: None,
         };
@@ -813,8 +845,11 @@ mod tests {
             connection_policy: None,
             external_metrics_url: None,
             external_metrics_field: None,
+            response_signal_headers: vec![],
             max_requests: None,
             autostop_threshold: None,
+            drain_timeout: None,
+            max_in_flight: InFlightCap::Auto,
             health_sample_rate: 0.01,
             control_trace: None,
         };

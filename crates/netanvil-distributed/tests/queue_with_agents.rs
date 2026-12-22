@@ -1,0 +1,539 @@
+//! The leader's test queue with real agents: how tests start and end, and what
+//! is stored about them.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use netanvil_agent::AgentServer;
+use netanvil_distributed::{
+    LeaderMetricsState, QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestSpec, TestStatus,
+};
+use netanvil_test_servers::recording::{self, Recording};
+use netanvil_types::{PluginConfig, PluginType, RateConfig, ResponseSignalConfig, TestConfig};
+
+/// Every test pins its timer thread to the same CPU at real-time priority, so
+/// tests that ran at the same time would starve each other.
+fn alone() -> MutexGuard<'static, ()> {
+    static RUNNING: Mutex<()> = Mutex::new(());
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Start an agent that says it has `cores` cores and return its address.
+fn start_agent(cores: usize) -> String {
+    let server = AgentServer::new("127.0.0.1:0", cores, None).unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    std::thread::spawn(move || server.run());
+    addr
+}
+
+/// Run the scheduler of a leader that uses these agents.
+fn start_leader(agents: &[&str]) -> TestQueue {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = open_queue(dir.path());
+    // Kept until the process ends, like the thread.
+    std::mem::forget(dir);
+    run_scheduler(&queue, agents);
+    queue
+}
+
+fn open_queue(dir: &Path) -> TestQueue {
+    TestQueue::new(ResultStore::open(dir, 10).unwrap())
+}
+
+fn run_scheduler(queue: &TestQueue, agents: &[&str]) {
+    let scheduler = queue.clone();
+    let config = QueueConfig {
+        workers: agents.iter().map(|a| a.to_string()).collect(),
+        tls: None,
+        external_metrics_url: None,
+        external_metrics_field: None,
+        agents: Arc::new(Mutex::new(Vec::new())),
+        leader_metrics: LeaderMetricsState::new(),
+    };
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(scheduler.run_scheduler(config));
+    });
+}
+
+fn wait_for(queue: &TestQueue, id: &TestId) -> TestInfo {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let info = queue.get_info(id).unwrap();
+        if info.status.is_final() {
+            return info;
+        }
+        assert!(Instant::now() < deadline, "the test does not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn config(server: &Recording, rate: RateConfig) -> TestConfig {
+    TestConfig {
+        targets: vec![format!("http://{}/", server.addr)],
+        duration: Duration::from_secs(5),
+        rate,
+        num_cores: 1,
+        control_interval: Duration::from_secs(1),
+        ..Default::default()
+    }
+}
+
+fn steps(steps: &[(u64, f64)]) -> RateConfig {
+    RateConfig::Step {
+        steps: steps
+            .iter()
+            .map(|&(at, rps)| (Duration::from_secs(at), rps))
+            .collect(),
+    }
+}
+
+fn state_of(agent: &str) -> String {
+    let url = format!("http://{agent}/info");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let info: serde_json::Value = rt
+        .block_on(async { reqwest::get(url).await?.json().await })
+        .unwrap();
+    info["state"].as_str().unwrap().to_lowercase()
+}
+
+#[test]
+fn a_test_can_begin_with_a_pause() {
+    let _alone = alone();
+    let server = recording::http();
+    let (a, b) = (start_agent(1), start_agent(1));
+    let leader = start_leader(&[&a, &b]);
+    let rate = steps(&[(0, 0.0), (2, 40.0)]);
+    let id = leader
+        .enqueue_config(config(&server, rate), "pause".into())
+        .unwrap();
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let result = leader.get_result(&id).unwrap();
+    assert!(result.total_requests > 0);
+    for node in &result.nodes {
+        assert!(node.total_requests > 0, "{} sent nothing", node.node_id);
+    }
+    assert!(!server.requests().is_empty());
+}
+
+/// Both shares are below the lowest rate that can be scheduled.
+#[test]
+fn agents_with_a_tiny_share_take_part() {
+    let _alone = alone();
+    let server = recording::http();
+    let (a, b) = (start_agent(1), start_agent(1));
+    let leader = start_leader(&[&a, &b]);
+    let rate = RateConfig::Static {
+        rps: netanvil_types::MIN_RPS,
+    };
+    let id = leader
+        .enqueue_config(config(&server, rate), "share".into())
+        .unwrap();
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let result = leader.get_result(&id).unwrap();
+    assert_eq!((result.nodes.len(), result.total_requests), (2, 0));
+}
+
+#[test]
+fn a_test_that_every_agent_rejects_has_failed() {
+    let _alone = alone();
+    let (a, b) = (start_agent(1), start_agent(1));
+    let leader = start_leader(&[&a, &b]);
+    let spec: TestSpec = serde_json::from_str(
+        r#"{"targets": ["udp://no-such-host.invalid:80"], "duration": "5s",
+            "rate": {"type": "Static", "rps": 10},
+            "protocol": {"type": "Udp", "payload_hex": "00", "expect_response": true}}"#,
+    )
+    .unwrap();
+    let id = leader.enqueue(spec).unwrap();
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Failed);
+    let error = info.error.unwrap();
+    for expected in [&a, &b, "no-such-host.invalid"] {
+        let port_or_text = expected.rsplit(':').next().unwrap();
+        assert!(error.contains(port_or_text), "{error:?} vs {expected:?}");
+    }
+    assert!(leader.get_result(&id).is_none());
+    // What a daemon still knows after a restart.
+    let stored = leader.get_entry(&id).unwrap();
+    assert_eq!(stored.info.error, Some(error));
+    assert!(stored.result.is_none());
+}
+
+#[test]
+fn a_test_that_one_agent_rejects_is_stopped_on_the_others() {
+    let _alone = alone();
+    let server = recording::http();
+    let (free, busy) = (start_agent(1), start_agent(1));
+    let own_test = TestConfig {
+        duration: Duration::from_secs(300),
+        ..config(&recording::http(), RateConfig::Static { rps: 1.0 })
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let start = reqwest::Client::new()
+        .post(format!("http://{busy}/test/start"))
+        .json(&own_test);
+    assert!(rt.block_on(start.send()).unwrap().status().is_success());
+
+    let leader = start_leader(&[&free, &busy]);
+    let long = TestConfig {
+        duration: Duration::from_secs(300),
+        ..config(&server, RateConfig::Static { rps: 10.0 })
+    };
+    let id = leader.enqueue_config(long, "one busy".into()).unwrap();
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Failed);
+    let error = info.error.unwrap();
+    assert!(error.contains("1 of 2 agents"), "{error}");
+    assert!(error.contains("started by hand"), "{error}");
+    assert!(error.contains(busy.rsplit(':').next().unwrap()), "{error}");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state_of(&free) != "idle" {
+        assert!(Instant::now() < deadline, "the free agent keeps running");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Longer than it takes to stop.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(state_of(&busy), "running", "its own test goes on");
+}
+
+#[test]
+fn a_test_without_agents_has_failed() {
+    let _alone = alone();
+    let server = recording::http();
+    let leader = start_leader(&[]);
+    let id = leader
+        .enqueue_config(config(&server, RateConfig::Static { rps: 1.0 }), "".into())
+        .unwrap();
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Failed);
+    assert!(info.error.unwrap().contains("no agents"));
+}
+
+fn lua(source: String) -> Option<PluginConfig> {
+    Some(PluginConfig {
+        plugin_type: PluginType::Lua,
+        source: source.into_bytes(),
+    })
+}
+
+/// A server that never answers, so that every test ends with a drain.
+fn silent_server() -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let connections: Vec<_> = listener.incoming().collect();
+        drop(connections);
+    });
+    addr
+}
+
+#[test]
+fn queued_tests_run_one_after_another() {
+    let _alone = alone();
+    let (a, b) = (start_agent(1), start_agent(1));
+    let leader = start_leader(&[&a, &b]);
+    let silent = silent_server();
+    let ids: Vec<TestId> = (0..3)
+        .map(|_| {
+            let test = TestConfig {
+                targets: vec![format!("http://{silent}/")],
+                duration: Duration::from_secs(2),
+                drain_timeout: Some(Duration::from_secs(2)),
+                rate: RateConfig::Static { rps: 20.0 },
+                num_cores: 1,
+                control_interval: Duration::from_secs(1),
+                ..Default::default()
+            };
+            leader.enqueue_config(test, String::new()).unwrap()
+        })
+        .collect();
+    for id in &ids {
+        let info = wait_for(&leader, id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let result = leader.get_result(id).unwrap();
+        assert!(result.abandoned_requests > 20, "{result:?}");
+        assert!(result.nodes.iter().all(|n| n.status == "completed"));
+    }
+}
+
+/// Agents show the metrics of a test for some seconds after its end.
+#[test]
+fn a_test_does_not_contain_requests_of_the_previous_one() {
+    let _alone = alone();
+    let agent = start_agent(1);
+    let leader = start_leader(&[&agent]);
+    let (first, second) = (recording::http(), recording::http());
+    let busy = config(&first, RateConfig::Static { rps: 400.0 });
+    let calm = config(&second, RateConfig::Static { rps: 4.0 });
+    let busy = leader.enqueue_config(busy, "busy".into()).unwrap();
+    let calm = leader.enqueue_config(calm, "calm".into()).unwrap();
+    assert_eq!(wait_for(&leader, &busy).status, TestStatus::Completed);
+    assert!(leader.get_result(&busy).unwrap().total_requests > 1000);
+    let mut looks = 0;
+    while !leader.get_info(&calm).unwrap().status.is_final() {
+        if let Some(progress) = leader.get_progress(&calm) {
+            looks += 1;
+            let (total, rate) = (progress.counts.requests, progress.window.request_rate);
+            assert!(total <= 25 && rate < 20.0, "{total} at {rate} rps");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(looks > 10, "{looks}");
+    let result = leader.get_result(&calm).unwrap();
+    assert_eq!(result.total_requests, second.requests().len() as u64);
+}
+
+#[test]
+fn loading_a_plugin_does_not_take_time_from_the_test() {
+    let _alone = alone();
+    let server = recording::http();
+    let (a, b) = (start_agent(1), start_agent(1));
+    let leader = start_leader(&[&a, &b]);
+    // It is loaded twice: once to check it and then by the I/O worker. Only the
+    // second time counts for being ready.
+    let test = TestConfig {
+        duration: Duration::from_secs(3),
+        plugin: lua(format!(
+            "local start = os.clock()
+            while os.clock() - start < 2 do end
+            function generate(ctx) return {{ url = 'http://{}/' }} end",
+            server.addr
+        )),
+        ..config(&server, RateConfig::Static { rps: 50.0 })
+    };
+    let id = leader.enqueue_config(test, "slow".into()).unwrap();
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let result = leader.get_result(&id).unwrap();
+    assert!(result.total_requests > 100, "{}", result.total_requests);
+    assert!((2.9..4.0).contains(&result.duration_secs), "{result:?}");
+}
+
+#[test]
+fn a_test_that_generates_nothing_has_failed_and_can_be_stopped_early() {
+    let _alone = alone();
+    let server = recording::http();
+    let agent = start_agent(1);
+    let leader = start_leader(&[&agent]);
+    let broken = TestConfig {
+        plugin: lua("function generate(ctx) error('no idea') end".into()),
+        ..config(&server, RateConfig::Static { rps: 50.0 })
+    };
+    let endless = TestConfig {
+        duration: Duration::from_secs(300),
+        autostop_threshold: Some(100),
+        ..broken.clone()
+    };
+    for test in [broken, endless] {
+        let id = leader.enqueue_config(test, "broken".into()).unwrap();
+        let info = wait_for(&leader, &id);
+        assert_eq!(info.status, TestStatus::Failed);
+        let error = info.error.unwrap();
+        assert!(error.contains("no request was sent"), "{error}");
+        let result = leader.get_result(&id).unwrap();
+        assert!(result.generator_errors > 50, "{result:?}");
+    }
+}
+
+#[test]
+fn a_cancelled_test_keeps_its_result() {
+    let _alone = alone();
+    let server = recording::http();
+    let (a, b) = (start_agent(1), start_agent(1));
+    let leader = start_leader(&[&a, &b]);
+    let long = TestConfig {
+        duration: Duration::from_secs(300),
+        ..config(&server, RateConfig::Static { rps: 50.0 })
+    };
+    let id = leader.enqueue_config(long, "long".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.requests().len() < 50 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    leader.cancel(&id);
+    leader.cancel(&id);
+    let info = wait_for(&leader, &id);
+    assert_eq!((info.status, info.error), (TestStatus::Cancelled, None));
+    let sent = server.requests().len() as u64;
+    assert_eq!(leader.get_result(&id).unwrap().total_requests, sent);
+    assert_eq!((state_of(&a), state_of(&b)), ("idle".into(), "idle".into()));
+}
+
+fn spec(server: &Recording) -> TestSpec {
+    serde_json::from_value(serde_json::json!({
+        "targets": [format!("http://{}/", server.addr)],
+        "duration": "1s",
+        "num_cores": 1,
+        "drain_timeout": "3s",
+        "max_in_flight": 5,
+        "rate": { "type": "Static", "rps": 50 },
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_restarted_leader_continues_with_the_queue() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let before = open_queue(dir.path());
+    let ids: Vec<TestId> = (0..3)
+        .map(|_| before.enqueue(spec(&server)).unwrap())
+        .collect();
+    before.cancel(&ids[1]);
+    drop(before);
+    // What a crash leaves behind while a test runs.
+    let path = dir.path().join(format!("{}.json", ids[0]));
+    let entry = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, entry.replace("\"queued\"", "\"running\"")).unwrap();
+
+    let after = open_queue(dir.path());
+    let interrupted = after.get_info(&ids[0]).unwrap();
+    assert_eq!(interrupted.status, TestStatus::Failed);
+    assert!(interrupted.error.unwrap().contains("leader ended"));
+    run_scheduler(&after, &[&start_agent(1)]);
+    let info = wait_for(&after, &ids[2]);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+
+    let list = open_queue(dir.path()).list();
+    let list: Vec<_> = list.into_iter().map(|i| (i.id, i.status)).collect();
+    use TestStatus::*;
+    let expected: Vec<_> = ids
+        .into_iter()
+        .zip([Failed, Cancelled, Completed])
+        .collect();
+    assert_eq!(list, expected);
+}
+
+#[test]
+fn a_running_test_is_stored_as_running() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let leader = open_queue(dir.path());
+    let id = leader.enqueue(spec(&server)).unwrap();
+    run_scheduler(&leader, &[&start_agent(1)]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while leader.get_info(&id).unwrap().status != TestStatus::Running {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        leader.get_entry(&id).unwrap().info.status,
+        TestStatus::Running
+    );
+    wait_for(&leader, &id);
+}
+
+#[test]
+fn a_test_that_cannot_be_stored_is_not_accepted() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let leader = open_queue(&results);
+    std::fs::remove_dir_all(&results).unwrap();
+    let error = leader.enqueue(spec(&recording::http())).unwrap_err();
+    assert!(error.to_string().contains("cannot store"), "{error}");
+    assert!(leader.list().is_empty());
+}
+
+/// Serves `{"load": value}` and `x-load: value`, and counts the requests.
+fn metrics_server(value: f64) -> (String, Arc<Mutex<u32>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let count = Arc::new(Mutex::new(0));
+    let served = count.clone();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let _ = connection.read(&mut [0; 4096]);
+            *served.lock().unwrap() += 1;
+            let body = format!("{{\"load\": {value}}}");
+            let _ = write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nx-load: {value}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, count)
+}
+
+/// The rate falls only if the controller sees the signal, and the URL is polled
+/// once per interval only if the agents leave that to the leader.
+#[test]
+fn the_metrics_url_of_a_submitted_test_is_used() {
+    let _alone = alone();
+    let server = recording::http();
+    let leader = start_leader(&[&start_agent(1), &start_agent(1)]);
+    let (url, polls) = metrics_server(90.0);
+    let mut spec = serde_json::to_value(spec(&server)).unwrap();
+    spec["duration"] = "10s".into();
+    spec["external_metrics_url"] = url.into();
+    spec["external_metrics_field"] = "load".into();
+    spec["rate"] = serde_json::json!({
+        "type": "Adaptive",
+        "bounds": { "min_rps": 10.0, "max_rps": 100.0 },
+        "initial_rps": 100.0,
+        "constraints": [{ "type": "Threshold", "id": "load",
+                          "metric": { "name": "load" }, "threshold": 50.0 }],
+    });
+    let id = leader
+        .enqueue(serde_json::from_value(spec).unwrap())
+        .unwrap();
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let last_rate: f64 = leader
+        .get_result(&id)
+        .unwrap()
+        .nodes
+        .iter()
+        .map(|n| n.target_rps)
+        .sum();
+    assert!(last_rate < 90.0, "{last_rate}");
+    assert_eq!(*polls.lock().unwrap(), 3);
+}
+
+#[test]
+fn response_signals_and_throughput_reach_the_leader() {
+    let _alone = alone();
+    let (url, _) = metrics_server(90.0);
+    let leader = start_leader(&[&start_agent(1), &start_agent(1)]);
+    let test = TestConfig {
+        targets: vec![url],
+        response_signal_headers: vec![ResponseSignalConfig {
+            header: "x-load".into(),
+            signal_name: Some("load".into()),
+            aggregation: Default::default(),
+        }],
+        ..config(&recording::http(), RateConfig::Static { rps: 50.0 })
+    };
+    let id = leader.enqueue_config(test, "signals".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let window = loop {
+        assert!(Instant::now() < deadline);
+        match leader.get_progress(&id) {
+            Some(progress) if progress.counts.requests > 0 => break progress.window,
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert_eq!(window.external_signals, [("load".to_string(), 90.0)]);
+    assert!(window.throughput_recv_bps.unwrap() > 0.0);
+    assert!(window.throughput_send_bps.unwrap() > 0.0);
+    leader.cancel(&id);
+    wait_for(&leader, &id);
+    let result = leader.get_result(&id).unwrap();
+    assert!(result.throughput_recv_mbps > 0.0);
+    assert!(result.service_time_p99_ms > 0.0);
+    assert!(result.latency_p99_ms >= result.latency_p50_ms);
+}

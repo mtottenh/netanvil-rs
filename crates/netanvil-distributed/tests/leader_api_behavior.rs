@@ -8,10 +8,25 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use netanvil_agent::AgentServer;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
-use netanvil_distributed::{LeaderMetricsState, ResultStore, TestQueue};
+use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
+use netanvil_test_servers::recording;
 
+/// A leader that accepts tests but does not run them.
 fn start_server() -> (String, Arc<LeaderApiState>) {
+    serve(None)
+}
+
+/// A leader and its agent. As in the daemon, one thread does everything.
+fn start_leader_and_agent() -> String {
+    let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    std::thread::spawn(move || agent.run());
+    serve(Some(addr)).0
+}
+
+fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
     let dir = tempfile::tempdir().unwrap();
     let store = ResultStore::open(dir.path(), 100).unwrap();
     let queue = TestQueue::new(store);
@@ -34,8 +49,24 @@ fn start_server() -> (String, Arc<LeaderApiState>) {
             .enable_all()
             .build()
             .unwrap();
+        let config = QueueConfig {
+            workers: agent.iter().cloned().collect(),
+            tls: None,
+            external_metrics_url: None,
+            external_metrics_field: None,
+            agents: server_state.agents.clone(),
+            leader_metrics: server_state.leader_metrics.clone(),
+        };
+        let queue = server_state.queue.clone();
         rt.block_on(async {
-            leader_api::serve(&bind, server_state).await.unwrap();
+            let api = leader_api::serve(&bind, server_state);
+            match agent {
+                Some(_) => tokio::select! {
+                    result = api => result.unwrap(),
+                    _ = queue.run_scheduler(config) => {}
+                },
+                None => api.await.unwrap(),
+            }
         });
     });
 
@@ -348,4 +379,87 @@ fn put_signal_on_non_running_test_returns_409() {
     let resp: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
     assert_eq!(status, 409);
     assert_eq!(resp["ok"], false);
+}
+
+fn wait_for_status(addr: &str, id: &str, status: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let (_, info) = get(addr, &format!("/tests/{id}"));
+        if info["status"] == status {
+            return info;
+        }
+        assert!(std::time::Instant::now() < deadline, "{info}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_running_test_can_be_controlled_and_cancelled_twice() {
+    let addr = start_leader_and_agent();
+    let server = recording::http();
+    let spec = format!(
+        r#"{{"targets": ["http://{}/"], "duration": "300s", "num_cores": 1,
+            "rate": {{"type": "Static", "rps": 20}}}}"#,
+        server.addr
+    );
+    let (_, created) = post(&addr, "/tests", &spec);
+    let id = created["test"]["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while server.requests().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let asked = std::time::Instant::now();
+    let (status, controller) = get(&addr, &format!("/tests/{id}/controller"));
+    assert_eq!(status, 200, "{controller}");
+    assert_eq!(controller["controller_type"], "static");
+    let update = r#"{"action": "no_such_action"}"#;
+    let path = format!("/tests/{id}/controller");
+    let (status, _) = http_request(&addr, "PUT", &path, Some(update));
+    assert_eq!(status, 400);
+    let path = format!("/tests/{id}/hold");
+    let (status, _) = http_request(&addr, "PUT", &path, Some(r#"{"rps": 30}"#));
+    assert_eq!(status, 200);
+    let (_, controller) = get(&addr, &format!("/tests/{id}/controller"));
+    assert_eq!(controller["held_rps"], 30.0);
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    let (_, agents) = get(&addr, "/agents");
+    assert_eq!(agents["agents"][0]["state"], "Running");
+    assert!(agents["agents"][0]["last_seen"].is_string());
+
+    let path = format!("/tests/{id}");
+    for _ in 0..3 {
+        let (status, reply) = delete(&addr, &path);
+        assert_eq!((status, &reply["action"]), (200, &"stopping".into()));
+    }
+    assert_eq!(get(&addr, "/health").0, 200);
+    wait_for_status(&addr, &id, "cancelled");
+    let (status, result) = get(&addr, &format!("/tests/{id}/result"));
+    assert_eq!(status, 200);
+    assert!(result["result"]["total_requests"].as_u64().unwrap() > 0);
+    assert_eq!(get(&addr, "/agents").1["agents"][0]["state"], "Idle");
+    assert_eq!(delete(&addr, &path).0, 409);
+}
+
+/// As a list of numbers, this plugin would need more than 8 MB.
+#[test]
+fn a_test_with_a_large_plugin_is_accepted() {
+    let (addr, state) = start_server();
+    let mut source = b"function generate(ctx) return { url = 'http://x/' } end\n-- ".to_vec();
+    source.resize(3 * 1024 * 1024, b'x');
+    let plugin = netanvil_types::PluginConfig {
+        plugin_type: netanvil_types::PluginType::Lua,
+        source,
+    };
+    let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
+    spec["plugin"] = serde_json::to_value(plugin).unwrap();
+    let (status, reply) = post(&addr, "/tests", &spec.to_string());
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(state.queue.list().len(), 1);
 }

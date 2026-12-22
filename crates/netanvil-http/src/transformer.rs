@@ -74,7 +74,10 @@ impl ConnectionPolicyTransformer {
             ConnectionPolicy::Mixed {
                 connection_lifetime: Some(dist),
                 ..
-            } => Some(LifecycleCounter::new(dist.clone())),
+            } => Some(
+                LifecycleCounter::new(dist.clone())
+                    .expect("distribution was validated with the config"),
+            ),
             _ => None,
         };
 
@@ -97,7 +100,10 @@ impl ConnectionPolicyTransformer {
             ConnectionPolicy::Mixed {
                 connection_lifetime: Some(dist),
                 ..
-            } => Some(LifecycleCounter::with_seed(dist.clone(), seed)),
+            } => Some(
+                LifecycleCounter::with_seed(dist.clone(), seed)
+                    .expect("distribution was validated with the config"),
+            ),
             _ => None,
         };
 

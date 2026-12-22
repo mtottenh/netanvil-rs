@@ -466,6 +466,24 @@ mod tests {
     }
 
     #[test]
+    fn unsampleable_distributions_are_rejected_with_the_config() {
+        let bad = ValueDistribution::Normal {
+            mean: f64::NAN,
+            stddev: 1.0,
+        };
+        rejects(tcp(|t| t.response_size = bad), "response_size");
+        rejects(
+            with(|c| {
+                c.connections.connection_policy = ConnectionPolicy::Mixed {
+                    persistent_ratio: 0.5,
+                    connection_lifetime: Some(ValueDistribution::Exponential { mean: 0.0 }),
+                }
+            }),
+            "connection_lifetime",
+        );
+    }
+
+    #[test]
     fn udp_dns_and_redis_options() {
         let run = |target: &str, protocol| {
             with(|c| {

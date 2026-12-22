@@ -57,7 +57,7 @@ is the same across all protocols:
 
 ```lua
 -- ctx fields:
---   request_id  (number)  — globally unique request ID
+--   request_id  (number)  — request ID, unique on this node
 --   core_id     (number)  — worker core index (0-based)
 --   is_sampled  (boolean) — true if this request is being sampled for detailed metrics
 --   session_id  (number)  — session identifier for connection-aware generators

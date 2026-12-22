@@ -2,6 +2,7 @@
 name = "netanvil-test-servers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Compio-based test servers (TCP echo, UDP echo) for netanvil-rs integration testing"

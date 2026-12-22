@@ -15,10 +15,10 @@ use netanvil_types::parse::{decode_hex, parse_distribution, split_list, unescape
 use netanvil_types::{
     BaselineMultiplier, BoundsConfig, ConnectionPolicy, ConstraintClassConfig, ConstraintConfig,
     DnsProtocolConfig, GainsConfig, HttpVersion, InternalMetric, MetricRef, PluginConfig,
-    PluginType, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig,
-    SchedulerConfig, SetpointConstraintConfig, SignalAggregation, TargetMetric, TcpFraming,
-    TcpProtocolConfig, TcpTestMode, ThresholdConstraintConfig, ThresholdSource, UdpProtocolConfig,
-    ValueDistribution, WarmupConfig,
+    PluginLimits, PluginType, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
+    ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
+    TargetMetric, TcpFraming, TcpProtocolConfig, TcpTestMode, ThresholdConstraintConfig,
+    ThresholdSource, UdpProtocolConfig, ValueDistribution, WarmupConfig,
 };
 
 pub fn parse_header(s: &str) -> Result<(String, String)> {
@@ -505,14 +505,62 @@ fn build_tcp_config(payload: Vec<u8>, args: &ProtocolArgs<'_>) -> Result<TcpProt
     })
 }
 
-/// Read a plugin file into the form that is embedded in the configuration.
-pub fn load_plugin(path: &str, explicit_type: &str) -> Result<PluginConfig> {
+/// The options that select a plugin and what it may use.
+#[derive(clap::Args)]
+pub struct PluginArgs {
+    /// Path to a plugin script (.lua, .js) or WASM module (.wasm).
+    /// The plugin generates the requests.
+    #[arg(long)]
+    pub plugin: Option<String>,
+
+    /// Plugin type: "hybrid" (Lua configuration, native generator),
+    /// "lua" (Lua per request), "wasm" (WASM per request),
+    /// or "js" (V8 JavaScript, requires --features v8).
+    /// Auto-detected from file extension if omitted.
+    #[arg(long, default_value = "auto")]
+    pub plugin_type: String,
+
+    /// Time that loading the plugin and its init function may take, at most 60s
+    #[arg(long, default_value = "10s", requires = "plugin")]
+    pub plugin_load_timeout: String,
+
+    /// Time that a single call of a plugin function may take, at most 10s.
+    /// A request whose generation takes longer is not sent.
+    #[arg(long, default_value = "1s", requires = "plugin")]
+    pub plugin_call_timeout: String,
+
+    /// Memory in MiB for each instance of the plugin (one per core), 16 to 2048
+    #[arg(long, default_value_t = 128, requires = "plugin")]
+    pub plugin_memory: u32,
+}
+
+impl PluginArgs {
+    /// Read the plugin into the form that is embedded in the configuration.
+    pub fn load(&self) -> Result<Option<PluginConfig>> {
+        let Some(path) = &self.plugin else {
+            return Ok(None);
+        };
+        let millis = |option: &str, value: &str| -> Result<u64> {
+            let duration = parse_duration(value).context(format!("invalid {option}"))?;
+            Ok(u64::try_from(duration.as_millis())?)
+        };
+        let limits = PluginLimits {
+            load_timeout_ms: millis("--plugin-load-timeout", &self.plugin_load_timeout)?,
+            call_timeout_ms: millis("--plugin-call-timeout", &self.plugin_call_timeout)?,
+            memory_mb: self.plugin_memory,
+        };
+        load_plugin(path, &self.plugin_type, limits).map(Some)
+    }
+}
+
+fn load_plugin(path: &str, explicit_type: &str, limits: PluginLimits) -> Result<PluginConfig> {
     let plugin_type = detect_plugin_type(path, explicit_type)?;
     let source = std::fs::read(path).context(format!("failed to read plugin: {path}"))?;
     tracing::info!(plugin = %path, ?plugin_type, size = source.len(), "loaded plugin");
     Ok(PluginConfig {
         plugin_type,
         source,
+        limits,
     })
 }
 

@@ -1,0 +1,405 @@
+-- Runs once in every new Lua state, before the plugin's script.
+--
+-- Two things happen here. Globals that are not on the list below are removed,
+-- so that a script reaches nothing outside its own state. And library
+-- functions that can run for a long time in C, where the time limit cannot
+-- interrupt them, or that call back into Lua from C, where endless recursion
+-- would overflow the native stack, are replaced by versions that do neither.
+--
+-- Scripts can change every global, so the functions below only use locals.
+
+local host_log, host_find, host_find_plain = ...
+
+local error, ipairs, pcall, select, setmetatable, tonumber, tostring, type =
+    error, ipairs, pcall, select, setmetatable, tonumber, tostring, type
+local native_unpack, concat, floor = unpack, table.concat, math.floor
+local native_find, native_match, native_gmatch, native_gsub =
+    string.find, string.match, string.gmatch, string.gsub
+local native_format, native_insert, sub = string.format, table.insert, string.sub
+local create, native_resume, running = coroutine.create, coroutine.resume, coroutine.running
+
+---------------------------------------------------------------------------
+-- What scripts can use
+---------------------------------------------------------------------------
+
+local allowed = {
+    _G = true, _VERSION = true, assert = true, collectgarbage = true, error = true,
+    getmetatable = true, ipairs = true, next = true, pairs = true, pcall = true,
+    rawequal = true, rawget = true, rawset = true, select = true, setmetatable = true,
+    tonumber = true, tostring = true, type = true, unpack = true,
+    bit = { "arshift", "band", "bnot", "bor", "bswap", "bxor", "lshift", "rol", "ror",
+            "rshift", "tobit", "tohex" },
+    coroutine = { "create", "resume", "running", "status", "wrap", "yield" },
+    math = { "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "cosh", "deg", "exp",
+             "floor", "fmod", "frexp", "huge", "ldexp", "log", "log10", "max", "min", "modf",
+             "pi", "pow", "rad", "random", "randomseed", "sin", "sinh", "sqrt", "tan", "tanh" },
+    os = { "clock", "date", "difftime", "time" },
+    string = { "byte", "char", "find", "format", "gmatch", "gsub", "len", "lower", "match",
+               "rep", "reverse", "sub", "upper" },
+    table = { "concat", "foreach", "foreachi", "getn", "insert", "maxn", "move", "remove",
+              "sort" },
+}
+
+local names = {}
+for name in pairs(_G) do names[#names + 1] = name end
+for _, name in ipairs(names) do
+    local rule = allowed[name]
+    if not rule then
+        _G[name] = nil
+    elseif rule ~= true then
+        -- Changed in place: strings find their methods in the original table.
+        local library, keep, members = _G[name], {}, {}
+        for _, member in ipairs(rule) do keep[member] = true end
+        for member in pairs(library) do members[#members + 1] = member end
+        for _, member in ipairs(members) do
+            if not keep[member] then library[member] = nil end
+        end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Patterns
+---------------------------------------------------------------------------
+
+-- The longest subject for which a match of a pattern with this many
+-- repetitions stays cheap even if it has to backtrack completely.
+local native_limits = { [0] = 100000, 1000, 100, 32, 16 }
+local MAX_NATIVE_PATTERN = 100
+
+local repetitions = {}
+local known_patterns = 0
+
+local function count_repetitions(p)
+    local _, count = native_gsub(p, "[*+?-]", "")
+    local _, scans = native_gsub(p, "%%[b%d]", "")
+    count = count + scans
+    if known_patterns >= 1000 then
+        repetitions, known_patterns = {}, 0
+    end
+    repetitions[p] = count
+    known_patterns = known_patterns + 1
+    return count
+end
+
+local function is_cheap(s, p)
+    if #p > MAX_NATIVE_PATTERN then return false end
+    local limit = native_limits[repetitions[p] or count_repetitions(p)]
+    return limit ~= nil and #s <= limit
+end
+
+-- The C functions accept numbers as strings and the other way around, and so
+-- do the replacements. Anything else is left to the C functions, which raise
+-- the usual error.
+local function text(v)
+    local t = type(v)
+    if t == "string" then return v end
+    if t == "number" then return tostring(v) end
+end
+
+local function is_invalid_number(v) return v ~= nil and not tonumber(v) end
+
+-- The byte offset at which a search starts, counted from one.
+local function start_index(s, init)
+    init = tonumber(init or 1)
+    if init < 0 then init = #s + init + 1 end
+    if not (init >= 1) then return 1 end
+    if init > #s then return #s + 1 end
+    return floor(init)
+end
+
+local function checked(first, ...)
+    if first == false then error(..., 0) end
+    return first, ...
+end
+
+-- Returns the start and end of the match and its captures, or nil.
+local function find_match(s, p, init, anchor)
+    return checked(host_find(s, p, init, anchor))
+end
+
+function string.find(s, p, init, plain)
+    local str, pat = text(s), text(p)
+    if not str or not pat or is_invalid_number(init) then
+        return native_find(s, p, init, plain)
+    end
+    if plain or not native_find(pat, "[%^%$%*%+%?%.%(%[%%%-]") then
+        if #str * #pat <= 1000000 then return native_find(str, pat, init, true) end
+        return host_find_plain(str, pat, start_index(str, init))
+    end
+    if is_cheap(str, pat) then return native_find(str, pat, init) end
+    return find_match(str, pat, start_index(str, init), true)
+end
+
+-- The captures, or the whole match if there are none.
+local function captures(s, from, to, ...)
+    if from == nil then return nil end
+    if select("#", ...) == 0 then return sub(s, from, to) end
+    return ...
+end
+
+function string.match(s, p, init)
+    local str, pat = text(s), text(p)
+    if not str or not pat or is_invalid_number(init)
+        or is_cheap(str, pat) then
+        return native_match(s, p, init)
+    end
+    return captures(str, find_match(str, pat, start_index(str, init), true))
+end
+
+function string.gmatch(s, p)
+    local str, pat = text(s), text(p)
+    if not str or not pat or is_cheap(str, pat) then return native_gmatch(s, p) end
+    local position = 1
+    local function advance(from, to, ...)
+        if from == nil then
+            position = #str + 2
+            return nil
+        end
+        position = to >= from and to + 1 or from + 1
+        return captures(str, from, to, ...)
+    end
+    return function()
+        if position > #str + 1 then return nil end
+        return advance(find_match(str, pat, position, false))
+    end
+end
+
+-- Splits a replacement string into literal text and capture numbers.
+local function parse_replacement(r)
+    local parts, from = {}, 1
+    while true do
+        local at = native_find(r, "%", from, true)
+        if not at then break end
+        if at > from then parts[#parts + 1] = sub(r, from, at - 1) end
+        local c = sub(r, at + 1, at + 1)
+        parts[#parts + 1] = native_find(c, "^%d") and c + 0 or c
+        from = at + 2
+    end
+    if from <= #r then parts[#parts + 1] = sub(r, from) end
+    return parts
+end
+
+local function expand(parts, whole, ...)
+    local count, out = select("#", ...), {}
+    for i = 1, #parts do
+        local part = parts[i]
+        if type(part) == "number" then
+            if part == 0 or (part == 1 and count == 0) then
+                part = whole
+            elseif part > count then
+                error("invalid capture index", 0)
+            else
+                part = tostring((select(part, ...)))
+            end
+        end
+        out[i] = part
+    end
+    return concat(out)
+end
+
+function string.gsub(s, p, repl, max_n)
+    local str, pat, kind = text(s), text(p), type(repl)
+    local replacement = text(repl)
+    if not str or not pat or is_invalid_number(max_n)
+        or not (replacement or kind == "table" or kind == "function")
+        or (replacement and is_cheap(str, pat)) then
+        return native_gsub(s, p, repl, max_n)
+    end
+
+    max_n = tonumber(max_n)
+    local parts = replacement and parse_replacement(replacement)
+    local anchored = sub(pat, 1, 1) == "^"
+    local out, size = {}, 0
+    local position, copied, count = 1, 1, 0
+
+    local function replace(from, to, ...)
+        if from == nil then return false end
+        count = count + 1
+        local whole = sub(str, from, to)
+        local value
+        if parts then
+            value = expand(parts, whole, ...)
+        else
+            local key = whole
+            if select("#", ...) > 0 then key = ... end
+            if kind == "table" then
+                value = repl[key]
+            elseif select("#", ...) > 0 then
+                value = repl(...)
+            else
+                value = repl(whole)
+            end
+            if not value then
+                value = whole
+            elseif not text(value) then
+                error("invalid replacement value (a " .. type(value) .. ")", 0)
+            end
+        end
+        if from > copied then
+            size = size + 1
+            out[size] = sub(str, copied, from - 1)
+        end
+        size = size + 1
+        out[size] = value
+        copied = to + 1
+        position = to >= from and to + 1 or from + 1
+        return true
+    end
+
+    while position <= #str + 1 and (max_n == nil or count < max_n) do
+        if not replace(find_match(str, pat, position, true)) or anchored then break end
+    end
+    if copied <= #str then
+        size = size + 1
+        out[size] = sub(str, copied)
+    end
+    return concat(out), count
+end
+
+-- '%s' runs __tostring, which could call string.format again.
+function string.format(format, ...)
+    local count = select("#", ...)
+    for i = 1, count do
+        local kind = type((select(i, ...)))
+        if kind == "table" or kind == "userdata" then
+            local args = { ... }
+            for j = i, count do
+                kind = type(args[j])
+                if kind == "table" or kind == "userdata" then args[j] = tostring(args[j]) end
+            end
+            return native_format(format, native_unpack(args, 1, count))
+        end
+    end
+    return native_format(format, ...)
+end
+
+---------------------------------------------------------------------------
+-- Tables
+---------------------------------------------------------------------------
+
+local function less_than(a, b) return a < b end
+
+-- A merge sort. The native sort takes quadratic time for some inputs.
+function table.sort(list, less)
+    if type(list) ~= "table" then
+        error("bad argument #1 to 'sort' (table expected, got " .. type(list) .. ")", 2)
+    end
+    if less == nil then
+        less = less_than
+    elseif type(less) ~= "function" then
+        error("bad argument #2 to 'sort' (function expected, got " .. type(less) .. ")", 2)
+    end
+    local n = #list
+    local source, target, width = list, {}, 1
+    while width < n do
+        local left = 1
+        while left <= n do
+            local middle, stop = left + width, left + 2 * width
+            if middle > n + 1 then middle = n + 1 end
+            if stop > n + 1 then stop = n + 1 end
+            local i, j = left, middle
+            for k = left, stop - 1 do
+                if i < middle and (j >= stop or not less(source[j], source[i])) then
+                    target[k] = source[i]
+                    i = i + 1
+                else
+                    target[k] = source[j]
+                    j = j + 1
+                end
+            end
+            left = stop
+        end
+        source, target = target, source
+        width = width * 2
+    end
+    if source ~= list then
+        for i = 1, n do list[i] = source[i] end
+    end
+end
+
+-- A position below one would move elements for a very long time.
+function table.insert(list, ...)
+    if select("#", ...) == 2 then
+        local position = tonumber((...))
+        if position and not (position >= 1) then
+            error("bad argument #2 to 'insert' (position out of bounds)", 2)
+        end
+    end
+    return native_insert(list, ...)
+end
+
+---------------------------------------------------------------------------
+-- Coroutines
+---------------------------------------------------------------------------
+
+-- Every coroutine that resumes another one takes part of the native stack.
+local MAX_NESTING = 100
+local nesting = setmetatable({}, { __mode = "k" })
+
+function coroutine.resume(co, ...)
+    if type(co) == "thread" then
+        local level = (nesting[running() or 0] or 0) + 1
+        if level > MAX_NESTING then return false, "too many nested coroutines" end
+        nesting[co] = level
+    end
+    return native_resume(co, ...)
+end
+local resume = coroutine.resume
+
+local function unwrap(ok, ...)
+    if not ok then error((...), 2) end
+    return ...
+end
+
+function coroutine.wrap(f)
+    local co = create(f)
+    return function(...) return unwrap(resume(co, ...)) end
+end
+
+---------------------------------------------------------------------------
+-- Errors and output
+---------------------------------------------------------------------------
+
+local function handle(handler, ok, ...)
+    if ok then return true, ... end
+    return false, handler((...))
+end
+
+-- The native handler runs inside the interruption when the time is up, where
+-- it could not be interrupted again.
+function xpcall(f, handler, ...)
+    return handle(handler, pcall(f, ...))
+end
+
+function print(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+    host_log(concat(parts, "\t"))
+end
+
+---------------------------------------------------------------------------
+-- How the host calls the script
+---------------------------------------------------------------------------
+
+local globals = _G
+local context, result = {}, {}
+
+-- Both reuse their tables, so that calls leave no garbage behind. The
+-- functions are looked up every time because scripts may replace them.
+return function(request_id, core_id, is_sampled, session_id)
+    context.request_id = request_id
+    context.core_id = core_id
+    context.is_sampled = is_sampled
+    context.session_id = session_id
+    return globals.generate(context)
+end, function(request_id, status, latency_ms, bytes_sent, response_size, err, headers, body)
+    result.request_id = request_id
+    result.status = status
+    result.latency_ms = latency_ms
+    result.bytes_sent = bytes_sent
+    result.response_size = response_size
+    result.error = err
+    result.headers = headers
+    result.body = body
+    globals.on_response(result)
+end

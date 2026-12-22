@@ -15,8 +15,7 @@ use crate::parsing::*;
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     url: Vec<String>,
-    plugin: Option<String>,
-    plugin_type: String,
+    plugin: PluginArgs,
     method: String,
     rps: f64,
     duration: String,
@@ -146,10 +145,10 @@ pub fn run(
             dns_query_type: &dns_query_type,
         },
     )?;
-    let plugin = plugin
-        .as_deref()
-        .map(|path| load_plugin(path, &plugin_type))
-        .transpose()?;
+    let plugin = plugin.load()?;
+    // The script belongs to the user of this process.
+    #[cfg(feature = "v8")]
+    netanvil_runner::allow_js_plugins();
 
     let config = TestConfig {
         targets: url,

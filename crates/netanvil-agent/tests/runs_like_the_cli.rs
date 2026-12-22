@@ -97,6 +97,7 @@ fn lua(source: &str) -> Option<PluginConfig> {
     Some(PluginConfig {
         plugin_type: PluginType::Lua,
         source: source.into(),
+        limits: Default::default(),
     })
 }
 

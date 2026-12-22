@@ -1,10 +1,12 @@
 //! End-to-end: a `TestConfig` goes in, and the servers record what was sent.
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow_array::{Array, BooleanArray};
 use arrow_ipc::reader::StreamReader;
 use netanvil_core::{TestResult, WorkerCommand};
+#[cfg(feature = "v8")]
+use netanvil_runner::allow_js_plugins;
 use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
@@ -34,6 +36,7 @@ fn plugin(plugin_type: PluginType, source: impl Into<Vec<u8>>) -> Option<PluginC
     Some(PluginConfig {
         plugin_type,
         source: source.into(),
+        limits: Default::default(),
     })
 }
 
@@ -266,6 +269,7 @@ fn wasm_plugin_reaches_the_configured_or_its_own_target() {
 #[cfg(feature = "v8")]
 #[test]
 fn js_plugin_reaches_the_configured_target() {
+    allow_js_plugins();
     let server = recording::redis();
     run_clean(TestConfig {
         plugin: plugin(
@@ -393,6 +397,132 @@ fn generator_failures_do_not_disturb_the_other_requests() {
     failing_generate(2);
 }
 
+/// The same for each runtime: every second call never returns. Those requests
+/// are counted and not sent, and the others are.
+#[test]
+fn a_plugin_that_exceeds_a_limit_only_loses_that_request() {
+    #[cfg(feature = "v8")]
+    allow_js_plugins();
+    let endless_wasm = |url: &str| {
+        wasm_module(&postcard::to_stdvec(&("GET", url)).unwrap()).replace(
+            r#"(func (export "generate") (param i32) (result i32)"#,
+            r#"(global $calls (mut i32) (i32.const 0))
+            (func (export "generate") (param i32) (result i32)
+                (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
+                (if (i32.eqz (i32.rem_u (global.get $calls) (i32.const 2)))
+                    (then (loop $forever (br $forever))))"#,
+        )
+    };
+    let endless_lua = |url: &str| {
+        format!(
+            "local n = 0
+            function generate()
+                n = n + 1
+                while n % 2 == 0 do end
+                return {{ method = 'GET', url = '{url}' }}
+            end"
+        )
+    };
+    let server = recording::http();
+    let url = url(&server, "http");
+    #[allow(unused_mut)]
+    let mut plugins = vec![
+        plugin(PluginType::Lua, endless_lua(&url)),
+        plugin(PluginType::Wasm, endless_wasm(&url)),
+    ];
+    #[cfg(feature = "v8")]
+    plugins.push(plugin(
+        PluginType::Js,
+        format!(
+            "let n = 0;
+            function generate() {{
+                n++;
+                while (n % 2 == 0) {{}}
+                return {{ method: 'GET', url: '{url}' }};
+            }}"
+        ),
+    ));
+    for mut plugin in plugins {
+        let before = server.requests().len() as u64;
+        plugin.as_mut().unwrap().limits.call_timeout_ms = 50;
+        let kind = plugin.as_ref().unwrap().plugin_type;
+        let result = run(
+            TestConfig {
+                plugin,
+                ..config(&[url.clone()], None)
+            },
+            Hooks::default(),
+        )
+        .unwrap();
+        let (sent, failed) = (result.total_requests, result.generator_errors);
+        assert!(
+            sent > 0 && failed > 0,
+            "{kind:?}: {sent} sent, {failed} failed"
+        );
+        assert!(
+            sent.abs_diff(failed) <= 1,
+            "{kind:?}: {sent} sent, {failed} failed"
+        );
+        assert_eq!(server.requests().len() as u64 - before, sent, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_plugin_that_never_finishes_loading_fails_the_start() {
+    #[cfg(feature = "v8")]
+    allow_js_plugins();
+    for (plugin_type, source) in [
+        (PluginType::Lua, "while true do end".to_string()),
+        (PluginType::Hybrid, "while true do end".to_string()),
+        (
+            PluginType::Wasm,
+            wasm_module(b"x").replace(
+                r#"(func (export "init") (param i32) (result i32)"#,
+                r#"(func (export "init") (param i32) (result i32)
+                    (loop $forever (br $forever))"#,
+            ),
+        ),
+        #[cfg(feature = "v8")]
+        (PluginType::Js, "while (true) {}".to_string()),
+    ] {
+        let mut plugin = plugin(plugin_type, source);
+        plugin.as_mut().unwrap().limits.load_timeout_ms = 100;
+        let bad = TestConfig {
+            plugin,
+            ..config(&["http://127.0.0.1:9".into()], None)
+        };
+        rejects(
+            bad,
+            "loading the plugin took longer than the limit of 100ms",
+        );
+    }
+}
+
+/// Far more requests are waiting than the plugin can fail in time.
+#[test]
+fn a_test_can_be_stopped_while_its_plugin_hangs() {
+    let (command_tx, command_rx) = flume::unbounded();
+    let hooks = Hooks::new()
+        .commands(command_rx)
+        .on_progress(move |_| drop(command_tx.send(WorkerCommand::Stop)));
+    let mut plugin = plugin(PluginType::Lua, "function generate() while true do end end");
+    plugin.as_mut().unwrap().limits.call_timeout_ms = 200;
+    let started = Instant::now();
+    let result = run(
+        TestConfig {
+            duration: Duration::from_secs(600),
+            rate: RateConfig::Static { rps: 1000.0 },
+            plugin,
+            ..config(&["http://127.0.0.1:9".into()], None)
+        },
+        hooks,
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(60), "stop ignored");
+    assert!(result.generator_errors > 0);
+    assert_eq!(result.total_requests, 0);
+}
+
 #[test]
 fn unusable_configurations_are_rejected_before_the_start() {
     let tcp = || Some(ProtocolConfig::Tcp(Default::default()));
@@ -470,13 +600,11 @@ fn unusable_configurations_are_rejected_before_the_start() {
 #[test]
 fn a_plugin_that_fails_to_load_on_a_core_fails_the_test() {
     let server = recording::http();
-    let dir = tempfile::tempdir().unwrap();
+    let good_until = SystemTime::now() + Duration::from_secs(5);
     let script = format!(
-        "local path = '{}'
-        if io.open(path) then error('second load') end
-        io.open(path, 'w'):close()
+        "if os.time() >= {} then error('second load') end
         function generate(ctx) return {{ url = 'http://{}/' }} end",
-        dir.path().join("loaded").display(),
+        good_until.duration_since(UNIX_EPOCH).unwrap().as_secs(),
         server.addr
     );
     let test = prepare(TestConfig {
@@ -484,6 +612,9 @@ fn a_plugin_that_fails_to_load_on_a_core_fails_the_test() {
         ..config(&[url(&server, "http")], None)
     })
     .unwrap();
+    if let Ok(wait) = good_until.duration_since(SystemTime::now()) {
+        std::thread::sleep(wait);
+    }
     let error = test.run(Hooks::default()).unwrap_err().to_string();
     assert!(error.contains("second load"), "{error}");
     assert!(server.requests().is_empty());

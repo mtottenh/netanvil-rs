@@ -18,8 +18,8 @@ pub struct PluginRequestContext {
     pub session_id: Option<u64>,
 }
 
-/// Serializable version of HttpRequestSpec returned by plugins.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The HTTP request a plugin returned.
+#[derive(Debug, Clone, Serialize)]
 pub struct PluginHttpRequestSpec {
     pub method: String,
     pub url: String,
@@ -209,78 +209,4 @@ pub struct ResponseVarData {
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Option<Vec<u8>>,
-}
-
-/// Serializable version of TcpRequestSpec returned by plugins.
-///
-/// Framing, mode and sizes come from the test configuration. An optional
-/// `target` string may follow this struct on the wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginTcpSpec {
-    /// Payload bytes or UTF-8 string to send.
-    #[serde(default)]
-    pub payload: Vec<u8>,
-    /// Payload as a UTF-8 string (alternative to raw bytes).
-    /// If both `payload` and `payload_str` are set, `payload_str` takes priority.
-    #[serde(default)]
-    pub payload_str: Option<String>,
-}
-
-impl PluginTcpSpec {
-    pub(crate) fn into_payload(self) -> Vec<u8> {
-        self.payload_str.map_or(self.payload, String::into_bytes)
-    }
-}
-
-/// Serializable DNS query spec returned by plugins. An optional `target`
-/// string may follow this struct on the wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginDnsSpec {
-    pub query_name: String,
-    #[serde(default = "default_query_type")]
-    pub query_type: String,
-    #[serde(default = "default_true")]
-    pub recursion: bool,
-    #[serde(default)]
-    pub dnssec: bool,
-}
-
-fn default_query_type() -> String {
-    "A".into()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// Serializable UDP datagram spec returned by plugins.
-///
-/// Response settings come from the test configuration. An optional `target`
-/// string may follow this struct on the wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginUdpSpec {
-    /// Payload bytes to send.
-    #[serde(default)]
-    pub payload: Vec<u8>,
-    /// Payload as a UTF-8 string (alternative to raw bytes).
-    /// If both `payload` and `payload_str` are set, `payload_str` takes priority.
-    #[serde(default)]
-    pub payload_str: Option<String>,
-}
-
-impl PluginUdpSpec {
-    pub(crate) fn into_payload(self) -> Vec<u8> {
-        self.payload_str.map_or(self.payload, String::into_bytes)
-    }
-}
-
-/// Serializable Redis command spec returned by plugins.
-///
-/// Auth and database come from the test configuration. An optional `target`
-/// string may follow this struct on the wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginRedisSpec {
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
 }

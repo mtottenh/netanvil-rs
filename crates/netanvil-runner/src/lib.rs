@@ -28,6 +28,8 @@ mod prepare;
 use netanvil_core::{EventRecorderFactory, ProgressUpdate, TestResult, WorkerCommand};
 use netanvil_types::{Result, TestConfig};
 
+#[cfg(feature = "v8")]
+pub use plugin::allow_js_plugins;
 pub use prepare::{prepare, PreparedTest};
 
 /// Optional connections between a running test and its caller.

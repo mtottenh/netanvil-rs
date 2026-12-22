@@ -15,36 +15,59 @@
 //! Each `WasmGenerator` owns its own `Store` and `Instance`. Since our workers
 //! are `!Send`, this is safe — one instance per core, no sharing needed.
 //! Instance creation from a pre-compiled `Module` is cheap (~microseconds).
+//!
+//! ## Limits
+//!
+//! Compiled code checks the epoch of the engine in every loop and function.
+//! The watchdog advances the epoch when a call takes too long. Instances of
+//! other cores notice that too, but carry on.
+//!
+//! A trap leaves an instance in an unknown state: the program was stopped in
+//! the middle of what it was doing. It is therefore replaced by a new one.
 
 use wasmtime::*;
-use wasmtime_wasi::preview1::WasiP1Ctx;
-use wasmtime_wasi::WasiCtxBuilder;
 
+use netanvil_types::PluginLimits;
+
+use crate::callbacks::Callbacks;
 use crate::error::{PluginError, Result};
 use crate::spec::{PluginSetup, PluginSpec, SpecBuilder};
 use crate::types::{
     RawContext, RawResult, ResponseConfig, ResponseVarData, RAW_RESULT_HAS_VAR_DATA,
 };
+use crate::wasi;
+use crate::watchdog::{Expired, Watch};
+
+/// The input buffer of a guest that does not export `get_input_buf_len()`.
+const DEFAULT_INPUT_BYTES: usize = 65536;
+
+/// More table entries than a large program has functions.
+const MAX_TABLE_ELEMENTS: usize = 1_000_000;
 
 /// A RequestGenerator backed by a WASM module.
 ///
 /// The WASM module must export:
 /// - `get_input_buf_ptr() -> i32` — pointer to input buffer in linear memory
 /// - `get_output_buf_ptr() -> i32` — pointer to output buffer in linear memory
-/// - `init(input_len: i32) -> i32` — initialize with JSON target URLs
-/// - `generate(input_len: i32) -> i32` — generate request, returns output JSON length
+/// - `init(input_len: i32) -> i32` — initialize with the postcard-encoded target URLs
+/// - `generate(input_len: i32) -> i32` — generate request, returns output length
 /// - `update_targets(input_len: i32) -> i32` — update targets mid-test
+///
+/// Optional exports:
+/// - `get_input_buf_len() -> i32` — size of the input buffer, 65536 if absent
+/// - `on_response(input_len: i32) -> i32` — receives the result of a request
+/// - `response_config() -> i32` — what `on_response` needs: bit 0 = headers, bit 1 = body
 pub struct WasmGenerator<S: PluginSpec> {
-    store: Store<WasiP1Ctx>,
-    memory: Memory,
-    fn_generate: TypedFunc<i32, i32>,
-    fn_get_input_ptr: TypedFunc<(), i32>,
-    fn_get_output_ptr: TypedFunc<(), i32>,
-    fn_update_targets: TypedFunc<i32, i32>,
-    /// Optional `on_response(input_len: i32) -> i32` WASM export.
-    fn_on_response: Option<TypedFunc<i32, i32>>,
-    /// What response data the plugin wants (from `response_config()` export).
-    response_cfg: ResponseConfig,
+    module: Module,
+    limits: PluginLimits,
+    targets: Vec<String>,
+    watch: Watch,
+    /// `None` after a trap, until the next call.
+    guest: Option<Guest>,
+    /// Why the guest could not be replaced after a trap.
+    broken: Option<String>,
+    callbacks: Callbacks,
+    wants_responses: bool,
     /// Pre-allocated host buffer for building response payloads.
     /// Reused per call — after warmup, no allocations occur.
     response_buf: Vec<u8>,
@@ -55,8 +78,8 @@ impl<S: PluginSpec> WasmGenerator<S> {
     /// Create a new WasmGenerator from a pre-compiled WASM module.
     ///
     /// `targets` are the initial target URLs passed to the WASM `init()` function.
-    /// The `Engine` should be shared across all cores (it's thread-safe and holds
-    /// the compiled code). Each core creates its own `WasmGenerator` with its own Store.
+    /// The `Engine` and `Module` must come from [`compile_wasm_module`] and should
+    /// be shared across all cores (they are thread-safe and hold the compiled code).
     pub fn new(engine: &Engine, module: &Module, targets: &[String]) -> Result<Self> {
         Self::with_setup(
             engine,
@@ -67,130 +90,74 @@ impl<S: PluginSpec> WasmGenerator<S> {
 
     /// Like `new`, with protocol options for what the plugin leaves out.
     pub fn with_setup(engine: &Engine, module: &Module, setup: PluginSetup<S>) -> Result<Self> {
-        let wasi_ctx = WasiCtxBuilder::new().build_p1();
-        let mut store = Store::new(engine, wasi_ctx);
-        let mut linker = Linker::new(engine);
-        wasmtime_wasi::preview1::add_to_linker_sync(&mut linker, |ctx| ctx)
-            .map_err(|e| PluginError::Wasm(format!("WASI link: {e}")))?;
-        let instance = linker
-            .instantiate(&mut store, module)
-            .map_err(|e| PluginError::Wasm(format!("instantiation: {e}")))?;
-
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .ok_or_else(|| PluginError::Wasm("no 'memory' export".into()))?;
-
-        let fn_get_input_ptr = instance
-            .get_typed_func::<(), i32>(&mut store, "get_input_buf_ptr")
-            .map_err(|e| PluginError::Wasm(format!("missing get_input_buf_ptr: {e}")))?;
-
-        let fn_get_output_ptr = instance
-            .get_typed_func::<(), i32>(&mut store, "get_output_buf_ptr")
-            .map_err(|e| PluginError::Wasm(format!("missing get_output_buf_ptr: {e}")))?;
-
-        let fn_init = instance
-            .get_typed_func::<i32, i32>(&mut store, "init")
-            .map_err(|e| PluginError::Wasm(format!("missing init: {e}")))?;
-
-        let fn_generate = instance
-            .get_typed_func::<i32, i32>(&mut store, "generate")
-            .map_err(|e| PluginError::Wasm(format!("missing generate: {e}")))?;
-
-        let fn_update_targets = instance
-            .get_typed_func::<i32, i32>(&mut store, "update_targets")
-            .map_err(|e| PluginError::Wasm(format!("missing update_targets: {e}")))?;
-
-        // Optional: on_response export for response feedback
-        let fn_on_response = instance
-            .get_typed_func::<i32, i32>(&mut store, "on_response")
-            .ok();
-
-        // Probe for response_config() export to determine what data the plugin needs.
-        // Returns a flags byte: bit 0 = headers, bit 1 = body.
-        let response_cfg = if fn_on_response.is_some() {
-            if let Ok(config_fn) = instance.get_typed_func::<(), i32>(&mut store, "response_config")
-            {
-                let flags = config_fn.call(&mut store, ()).unwrap_or(0x01); // default: headers only
-                ResponseConfig {
-                    headers: flags & 0x01 != 0,
-                    body: flags & 0x02 != 0,
-                }
-            } else {
-                ResponseConfig::on_response_default()
-            }
-        } else {
-            ResponseConfig::default()
-        };
-
-        // Postcard-encoded targets for init().
-        let targets_bytes = postcard::to_allocvec(setup.targets())
-            .map_err(|e| PluginError::Wasm(format!("targets encode: {e}")))?;
-
-        let mut gen = Self {
-            store,
-            memory,
-            fn_generate,
-            fn_get_input_ptr,
-            fn_get_output_ptr,
-            fn_update_targets,
-            fn_on_response,
-            response_cfg,
+        let engine = engine.clone();
+        let mut generator = Self {
+            module: module.clone(),
+            limits: setup.limits(),
+            targets: setup.targets().to_vec(),
+            watch: Watch::new(move || engine.increment_epoch()),
+            guest: None,
+            broken: None,
+            callbacks: Callbacks::default(),
+            wants_responses: false,
             response_buf: Vec::with_capacity(4096),
             specs: SpecBuilder::new(setup),
         };
-
-        gen.write_to_guest(&targets_bytes)?;
-        let rc = fn_init
-            .call(&mut gen.store, targets_bytes.len() as i32)
-            .map_err(|e| PluginError::Wasm(format!("init call: {e}")))?;
-        if rc != 0 {
-            return Err(PluginError::Init("WASM init returned error".into()));
-        }
-
-        Ok(gen)
+        generator.load()?;
+        Ok(generator)
     }
 
-    /// Write data into the guest's input buffer.
-    fn write_to_guest(&mut self, data: &[u8]) -> Result<()> {
-        let ptr = self
-            .fn_get_input_ptr
-            .call(&mut self.store, ())
-            .map_err(|e| PluginError::Wasm(format!("get_input_buf_ptr: {e}")))?
-            as usize;
-
-        let mem = self.memory.data_mut(&mut self.store);
-        ptr.checked_add(data.len())
-            .and_then(|end| mem.get_mut(ptr..end))
-            .ok_or_else(|| PluginError::Wasm("input exceeds guest memory".into()))?
-            .copy_from_slice(data);
+    fn load(&mut self) -> Result<()> {
+        let limit = self.limits.load_timeout();
+        let load = || {
+            Guest::load(
+                &self.module,
+                self.limits,
+                self.watch.expired(),
+                &self.targets,
+            )
+        };
+        let guest = self
+            .watch
+            .run(limit, load, || ())
+            .ok_or(PluginError::TimeLimit {
+                call: "loading the plugin",
+                limit,
+            })??;
+        self.wants_responses = guest.on_response.is_some();
+        self.guest = Some(guest);
         Ok(())
     }
 
-    fn try_generate(&mut self, context: &netanvil_types::RequestContext) -> Result<S> {
-        // 24-byte repr(C) context, no serialization.
-        self.write_to_guest(RawContext::from_context(context).as_bytes())?;
-
-        let output_len = self
-            .fn_generate
-            .call(&mut self.store, 24)
-            .map_err(|e| PluginError::Wasm(format!("generate(): {e}")))?;
-        if output_len <= 0 {
-            return Err(PluginError::InvalidResponse(format!(
-                "generate() returned length {output_len}"
-            )));
+    /// Run one call of the guest, replacing it first if it had trapped.
+    fn call<R>(
+        &mut self,
+        call: &'static str,
+        f: impl FnOnce(&mut Guest, &SpecBuilder<S>) -> Result<R>,
+    ) -> Result<R> {
+        if let Some(reason) = &self.broken {
+            return Err(PluginError::Wasm(reason.clone()));
         }
-
-        // The spec is decoded in place from guest memory.
-        let ptr = self
-            .fn_get_output_ptr
-            .call(&mut self.store, ())
-            .map_err(|e| PluginError::Wasm(format!("get_output_buf_ptr: {e}")))?
-            as usize;
-        let output = ptr
-            .checked_add(output_len as usize)
-            .and_then(|end| self.memory.data(&self.store).get(ptr..end))
-            .ok_or_else(|| PluginError::Wasm("output exceeds guest memory".into()))?;
-        self.specs.from_postcard(output)
+        if self.guest.is_none() {
+            if let Err(e) = self.load() {
+                let reason = format!("the plugin failed to load again after an error: {e}");
+                self.broken = Some(reason.clone());
+                return Err(PluginError::Wasm(reason));
+            }
+        }
+        let guest = self.guest.as_mut().expect("loaded above");
+        let limit = self.limits.call_timeout();
+        let result = self
+            .watch
+            .run(limit, || f(guest, &self.specs), || ())
+            .unwrap_or(Err(PluginError::TimeLimit { call, limit }));
+        if matches!(
+            result,
+            Err(PluginError::Wasm(_) | PluginError::TimeLimit { .. })
+        ) {
+            self.guest = None;
+        }
+        result
     }
 }
 
@@ -201,89 +168,321 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
         &mut self,
         context: &netanvil_types::RequestContext,
     ) -> std::result::Result<S, netanvil_types::GenerateError> {
-        Ok(self.try_generate(context)?)
+        self.callbacks.check()?;
+        let context = RawContext::from_context(context);
+        let output = self.call("generate()", |guest, specs| guest.generate(&context, specs))?;
+        Ok(self.specs.build(output)?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {
-        if self.fn_on_response.is_none() {
+        if !self.wants_responses {
             return;
         }
-
-        // Build response into pre-allocated buffer (amortized zero alloc after warmup).
-        self.response_buf.clear();
-
-        // Fixed fields: 40-byte repr(C) struct, zero serialization.
-        let mut raw = RawResult::from_execution_result(result);
-
-        // Variable data: only include what response_config() requested.
-        let needs_var = result.error.is_some()
-            || (self.response_cfg.headers && result.response_headers.is_some())
-            || (self.response_cfg.body && result.response_body.is_some());
-
-        if needs_var {
-            raw.flags |= RAW_RESULT_HAS_VAR_DATA;
-            let var_data = ResponseVarData {
-                error: result.error.as_ref().map(|e| e.to_string()),
-                headers: if self.response_cfg.headers {
-                    result.response_headers.clone().unwrap_or_default()
-                } else {
-                    vec![]
-                },
-                body: if self.response_cfg.body {
-                    result.response_body.as_ref().map(|b| b.to_vec())
-                } else {
-                    None
-                },
-            };
-
-            self.response_buf.extend_from_slice(raw.as_bytes());
-            if let Ok(var_bytes) = postcard::to_allocvec(&var_data) {
-                self.response_buf.extend_from_slice(&var_bytes);
-            }
-        } else {
-            // Common fast path: just the 40-byte fixed struct, no variable data.
-            self.response_buf.extend_from_slice(raw.as_bytes());
-        }
-
-        // Write to guest memory — inline to avoid borrow conflict with self.response_buf.
-        let buf_len = self.response_buf.len();
-        let write_ok = {
-            let ptr = self
-                .fn_get_input_ptr
-                .call(&mut self.store, ())
-                .map(|p| p as usize);
-            if let Ok(ptr) = ptr {
-                let mem = self.memory.data_mut(&mut self.store);
-                if ptr + buf_len <= mem.len() {
-                    mem[ptr..ptr + buf_len].copy_from_slice(&self.response_buf);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if write_ok {
-            let func = self.fn_on_response.clone().unwrap();
-            let _ = func.call(&mut self.store, buf_len as i32);
-        }
+        let mut callbacks = std::mem::take(&mut self.callbacks);
+        let mut data = std::mem::take(&mut self.response_buf);
+        callbacks.on_response(self.limits.call_timeout(), || {
+            self.call("on_response()", |guest, _| {
+                encode_response(result, guest.response_cfg, &mut data)?;
+                guest.on_response(&data)
+            })
+        });
+        self.response_buf = data;
+        self.callbacks = callbacks;
     }
 
     fn wants_responses(&self) -> bool {
-        self.fn_on_response.is_some()
+        self.wants_responses
     }
 
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
         self.specs.update_targets(targets.addrs());
-        let targets = targets.names();
-        if let Ok(bytes) = postcard::to_allocvec(targets) {
-            if self.write_to_guest(&bytes).is_ok() {
-                let _ = self
-                    .fn_update_targets
-                    .call(&mut self.store, bytes.len() as i32);
+        self.targets = targets.into_names();
+        let update = encode_targets(&self.targets)
+            .and_then(|data| self.call("update_targets()", |guest, _| guest.update_targets(&data)));
+        self.callbacks.record(update);
+    }
+}
+
+fn encode_targets(targets: &[String]) -> Result<Vec<u8>> {
+    postcard::to_allocvec(targets).map_err(|e| PluginError::Wasm(format!("targets encode: {e}")))
+}
+
+/// Build the input of `on_response()`. Reuses the allocation of `buf`.
+fn encode_response(
+    result: &netanvil_types::ExecutionResult,
+    wanted: ResponseConfig,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    buf.clear();
+
+    // Fixed fields: 40-byte repr(C) struct, zero serialization.
+    let mut raw = RawResult::from_execution_result(result);
+
+    // Variable data: only include what response_config() requested.
+    let needs_var = result.error.is_some()
+        || (wanted.headers && result.response_headers.is_some())
+        || (wanted.body && result.response_body.is_some());
+    if !needs_var {
+        // Common fast path: just the 40-byte fixed struct, no variable data.
+        buf.extend_from_slice(raw.as_bytes());
+        return Ok(());
+    }
+
+    raw.flags |= RAW_RESULT_HAS_VAR_DATA;
+    buf.extend_from_slice(raw.as_bytes());
+    let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
+    let body = result.response_body.as_ref().filter(|_| wanted.body);
+    let var_data = ResponseVarData {
+        error: result.error.as_ref().map(|e| e.to_string()),
+        headers: headers.cloned().unwrap_or_default(),
+        body: body.map(|b| b.to_vec()),
+    };
+    let var_data = postcard::to_allocvec(&var_data)
+        .map_err(|e| PluginError::InvalidResponse(format!("response encode: {e}")))?;
+    buf.extend_from_slice(&var_data);
+    Ok(())
+}
+
+/// A running instance of the module.
+struct Guest {
+    store: Store<GuestLimiter>,
+    memory: Memory,
+    input_bytes: usize,
+    get_input_ptr: TypedFunc<(), i32>,
+    get_output_ptr: TypedFunc<(), i32>,
+    generate: TypedFunc<i32, i32>,
+    update_targets: TypedFunc<i32, i32>,
+    on_response: Option<TypedFunc<i32, i32>>,
+    /// What response data the plugin wants (from `response_config()` export).
+    response_cfg: ResponseConfig,
+}
+
+impl Guest {
+    fn load(
+        module: &Module,
+        limits: PluginLimits,
+        expired: Expired,
+        targets: &[String],
+    ) -> Result<Self> {
+        let engine = module.engine();
+        let limiter = GuestLimiter {
+            memory_bytes: limits.memory_bytes(),
+        };
+        let mut store = Store::new(engine, limiter);
+        store.limiter(|limiter| limiter);
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(move |_| {
+            if expired.get() {
+                return Err(Error::msg("time limit exceeded"));
             }
+            Ok(UpdateDeadline::Continue(1))
+        });
+
+        let mut linker = Linker::new(engine);
+        wasi::link(&mut linker, module).map_err(|e| trap("WASI link", e))?;
+        let instance = linker
+            .instantiate(&mut store, module)
+            .map_err(|e| trap("instantiation", e))?;
+
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| PluginError::Wasm("no 'memory' export".into()))?;
+        let get_input_ptr = export(&instance, &mut store, "get_input_buf_ptr")?;
+        let get_output_ptr = export(&instance, &mut store, "get_output_buf_ptr")?;
+        let init = export::<i32>(&instance, &mut store, "init")?;
+        let generate = export(&instance, &mut store, "generate")?;
+        let update_targets = export(&instance, &mut store, "update_targets")?;
+        let get_input_len = optional_export::<()>(&instance, &mut store, "get_input_buf_len")?;
+        let on_response = optional_export(&instance, &mut store, "on_response")?;
+        let response_config = optional_export::<()>(&instance, &mut store, "response_config")?;
+
+        let input_bytes = match get_input_len {
+            Some(get_input_len) => get_input_len
+                .call(&mut store, ())
+                .map_err(|e| trap("get_input_buf_len()", e))?
+                as u32 as usize,
+            None => DEFAULT_INPUT_BYTES,
+        };
+        let response_cfg = match (&on_response, response_config) {
+            (None, _) => ResponseConfig::default(),
+            (Some(_), None) => ResponseConfig::on_response_default(),
+            (Some(_), Some(response_config)) => {
+                let flags = response_config
+                    .call(&mut store, ())
+                    .map_err(|e| trap("response_config()", e))?;
+                ResponseConfig {
+                    headers: flags & 0x01 != 0,
+                    body: flags & 0x02 != 0,
+                }
+            }
+        };
+
+        let mut guest = Self {
+            store,
+            memory,
+            input_bytes,
+            get_input_ptr,
+            get_output_ptr,
+            generate,
+            update_targets,
+            on_response,
+            response_cfg,
+        };
+        let len = guest.write_input(&encode_targets(targets)?)?;
+        let rc = init
+            .call(&mut guest.store, len)
+            .map_err(|e| trap("init()", e))?;
+        if rc != 0 {
+            return Err(PluginError::Init(format!("init() returned error {rc}")));
         }
+        Ok(guest)
+    }
+
+    /// Write data into the guest's input buffer. Returns its length.
+    fn write_input(&mut self, data: &[u8]) -> Result<i32> {
+        if data.len() > self.input_bytes {
+            return Err(PluginError::InvalidResponse(format!(
+                "{} bytes of input do not fit into the plugin's buffer of {} bytes; \
+                 export get_input_buf_len() if it is larger",
+                data.len(),
+                self.input_bytes
+            )));
+        }
+        let ptr = self
+            .get_input_ptr
+            .call(&mut self.store, ())
+            .map_err(|e| trap("get_input_buf_ptr()", e))? as u32 as usize;
+        ptr.checked_add(data.len())
+            .and_then(|end| self.memory.data_mut(&mut self.store).get_mut(ptr..end))
+            .ok_or_else(|| PluginError::Wasm("the input buffer is outside of the memory".into()))?
+            .copy_from_slice(data);
+        Ok(data.len() as i32)
+    }
+
+    fn generate<S: PluginSpec>(
+        &mut self,
+        context: &RawContext,
+        specs: &SpecBuilder<S>,
+    ) -> Result<S::Output> {
+        // 24-byte repr(C) context, no serialization.
+        let len = self.write_input(context.as_bytes())?;
+        let output_len = self
+            .generate
+            .call(&mut self.store, len)
+            .map_err(|e| trap("generate()", e))?;
+        if output_len <= 0 {
+            return Err(PluginError::InvalidResponse(format!(
+                "generate() returned length {output_len}"
+            )));
+        }
+
+        // The spec is decoded in place from guest memory.
+        let ptr = self
+            .get_output_ptr
+            .call(&mut self.store, ())
+            .map_err(|e| trap("get_output_buf_ptr()", e))? as u32 as usize;
+        let output = ptr
+            .checked_add(output_len as usize)
+            .and_then(|end| self.memory.data(&self.store).get(ptr..end))
+            .ok_or_else(|| {
+                PluginError::InvalidResponse("the output is outside of the memory".into())
+            })?;
+        specs.decode(output)
+    }
+
+    fn on_response(&mut self, data: &[u8]) -> Result<()> {
+        let Some(on_response) = self.on_response.clone() else {
+            return Ok(());
+        };
+        let len = self.write_input(data)?;
+        on_response
+            .call(&mut self.store, len)
+            .map_err(|e| trap("on_response()", e))?;
+        Ok(())
+    }
+
+    fn update_targets(&mut self, data: &[u8]) -> Result<()> {
+        let len = self.write_input(data)?;
+        self.update_targets
+            .call(&mut self.store, len)
+            .map_err(|e| trap("update_targets()", e))?;
+        Ok(())
+    }
+}
+
+/// The error for a failed call. The first line of a trap's own message is a
+/// backtrace; the reason comes last.
+fn trap(call: &str, e: Error) -> PluginError {
+    PluginError::Wasm(format!("{call}: {}", e.root_cause()))
+}
+
+fn export<P: WasmParams>(
+    instance: &Instance,
+    store: &mut Store<GuestLimiter>,
+    name: &str,
+) -> Result<TypedFunc<P, i32>> {
+    instance
+        .get_typed_func(store, name)
+        .map_err(|e| PluginError::Wasm(format!("missing {name}: {e}")))
+}
+
+/// Like [`export`], but the function may be absent. It must still have the
+/// right type if it is there.
+fn optional_export<P: WasmParams>(
+    instance: &Instance,
+    store: &mut Store<GuestLimiter>,
+    name: &str,
+) -> Result<Option<TypedFunc<P, i32>>> {
+    match instance.get_export(&mut *store, name) {
+        Some(_) => instance
+            .get_typed_func(store, name)
+            .map(Some)
+            .map_err(|e| PluginError::Wasm(format!("{name}: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// Decides how much memory an instance gets.
+struct GuestLimiter {
+    memory_bytes: usize,
+}
+
+impl ResourceLimiter for GuestLimiter {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // Failing the call instead of the allocation names the reason.
+        if desired > self.memory_bytes {
+            return Err(Error::msg(format!(
+                "the memory limit of {} bytes is exceeded",
+                self.memory_bytes
+            )));
+        }
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(desired <= MAX_TABLE_ELEMENTS)
+    }
+
+    fn instances(&self) -> usize {
+        1
+    }
+
+    fn tables(&self) -> usize {
+        4
+    }
+
+    fn memories(&self) -> usize {
+        1
     }
 }
 
@@ -294,10 +493,14 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
 pub fn compile_wasm_module(wasm_bytes: &[u8]) -> Result<(Engine, Module)> {
     let mut config = Config::new();
     config.cranelift_opt_level(OptLevel::Speed);
+    config.epoch_interruption(true);
+    // Shared memory is not covered by the limiter, and waiting on it cannot
+    // be interrupted.
+    config.wasm_threads(false);
 
     let engine = Engine::new(&config).map_err(|e| PluginError::Wasm(format!("engine: {e}")))?;
-    let module =
-        Module::new(&engine, wasm_bytes).map_err(|e| PluginError::Wasm(format!("compile: {e}")))?;
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|e| PluginError::Wasm(format!("compile: {e:#}")))?;
 
     Ok((engine, module))
 }

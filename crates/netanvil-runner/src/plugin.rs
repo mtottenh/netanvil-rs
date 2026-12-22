@@ -31,6 +31,21 @@ impl LoadFailure {
     }
 }
 
+/// Whether JavaScript plugins may run in this process.
+#[cfg(feature = "v8")]
+static JS_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Accept JavaScript plugins from now on.
+///
+/// The limits of plugins do not hold for a malicious script: V8 cannot
+/// interrupt some of its functions, and ends the process when others need too
+/// much memory. So this is for processes where whoever starts the tests also
+/// owns the process. The other plugin runtimes need no such permission.
+#[cfg(feature = "v8")]
+pub fn allow_js_plugins() {
+    JS_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Build the generator factory for a plugin, for any protocol.
 ///
 /// One generator is created and discarded first, so that everything a script
@@ -42,7 +57,9 @@ pub(crate) fn factory<S: PluginSpec>(
     failure: &LoadFailure,
 ) -> Result<GenericGeneratorFactory<S>> {
     let load_error = |e| load_error(plugin.plugin_type, e);
-    let setup = PluginSetup::<S>::new(targets, config).map_err(load_error)?;
+    let setup = PluginSetup::<S>::new(targets, config)
+        .map_err(load_error)?
+        .with_limits(plugin.limits);
     match plugin.plugin_type {
         PluginType::Lua => {
             let script = script(plugin)?;
@@ -55,6 +72,15 @@ pub(crate) fn factory<S: PluginSpec>(
             per_core(failure, move || {
                 WasmGenerator::with_setup(&engine, &module, setup.clone())
             })
+        }
+        #[cfg(feature = "v8")]
+        PluginType::Js if !JS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(PluginError::Init(
+                "JavaScript plugins are not allowed here, because their limits cannot be \
+                 enforced reliably; start the agent with --allow-js-plugins if you trust \
+                 everybody who can submit tests to it"
+                    .into(),
+            ))
         }
         #[cfg(feature = "v8")]
         PluginType::Js => {
@@ -81,7 +107,7 @@ pub(crate) fn http_factory(
     if plugin.plugin_type != PluginType::Hybrid {
         return factory(plugin, targets, (), failure);
     }
-    netanvil_plugin_luajit::config_from_lua(&script(plugin)?)
+    netanvil_plugin_luajit::config_from_lua(&script(plugin)?, plugin.limits)
         .and_then(|config| per_core(failure, move || HybridGenerator::new(config.clone())))
         .map_err(|e| load_error(PluginType::Hybrid, e))
 }

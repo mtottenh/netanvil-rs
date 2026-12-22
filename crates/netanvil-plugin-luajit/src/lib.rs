@@ -1,16 +1,26 @@
 //! LuaJIT plugin runtime for netanvil-rs.
 //!
 //! Provides `LuaJitGenerator` — a `RequestGenerator` backed by LuaJIT via mlua.
-//! LuaJIT's tracing JIT compiler makes this the fastest scripting option (~2.1μs/call).
+//! Scripts are interpreted, not compiled, so that they can be interrupted (see
+//! `sandbox`).
 //!
 //! Also provides `config_from_lua` for the hybrid approach (Lua config → native execution).
 
+mod pattern;
+mod sandbox;
+
 use mlua::prelude::*;
 
+use netanvil_plugin::callbacks::Callbacks;
 use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::hybrid::{GeneratorConfig, WeightedPattern};
-use netanvil_plugin::spec::{wrong_type, OutputFields, PluginSetup, PluginSpec, SpecBuilder};
-use netanvil_plugin::types::{PluginRequestContext, ResponseConfig};
+use netanvil_plugin::spec::{
+    wrong_type, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
+};
+use netanvil_plugin::types::ResponseConfig;
+use netanvil_types::PluginLimits;
+
+use crate::sandbox::{lua_error, Sandbox};
 
 /// A RequestGenerator backed by LuaJIT.
 ///
@@ -22,18 +32,13 @@ use netanvil_plugin::types::{PluginRequestContext, ResponseConfig};
 /// Optionally:
 /// - `init(targets)` — called once with the target URL list
 /// - `update_targets(targets)` — called to update targets mid-test
+/// - `on_response(result)` — receives the result of each request
+/// - `response_config()` — returns `{headers, body}`: what `on_response` needs
 pub struct LuaJitGenerator<S: PluginSpec> {
-    lua: Lua,
-    /// Persistent context table — reused every call to avoid GC allocation.
-    ctx_table: LuaTable,
-    /// Persistent result table — reused every on_response call to avoid GC allocation.
-    result_table: Option<LuaTable>,
-    /// Persistent headers sub-table inside result_table.
-    headers_table: Option<LuaTable>,
-    /// Whether the script defines an `on_response(result)` function.
-    has_on_response: bool,
-    /// What response data the plugin needs.
-    response_cfg: ResponseConfig,
+    sandbox: Sandbox,
+    /// What response data the plugin needs. `None` without `on_response`.
+    responses: Option<ResponseConfig>,
+    callbacks: Callbacks,
     specs: SpecBuilder<S>,
 }
 
@@ -45,178 +50,53 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
 
     /// Create a new LuaJitGenerator from Lua source code.
     pub fn with_setup(script: &str, setup: PluginSetup<S>) -> Result<Self> {
-        let lua = Lua::new();
-
-        lua.load(script)
-            .exec()
-            .map_err(|e| PluginError::Lua(format!("script load: {e}")))?;
-
-        let globals = lua.globals();
-        globals
-            .get::<LuaFunction>("generate")
-            .map_err(|_| PluginError::Lua("script must define generate(ctx)".into()))?;
-        if let Ok(init_fn) = globals.get::<LuaFunction>("init") {
-            let targets_table = lua
-                .create_sequence_from(setup.targets().iter().map(|s| s.as_str()))
-                .map_err(|e| PluginError::Lua(format!("create targets table: {e}")))?;
-            init_fn
-                .call::<()>(targets_table)
-                .map_err(|e| PluginError::Lua(format!("init() call: {e}")))?;
-        }
-
-        // Pre-allocate the context table once — mutated per call instead of reallocated.
-        let ctx_table = lua
-            .create_table()
-            .map_err(|e| PluginError::Lua(format!("create ctx table: {e}")))?;
-        ctx_table
-            .set("request_id", 0u64)
-            .map_err(|e| PluginError::Lua(format!("init ctx table: {e}")))?;
-        ctx_table
-            .set("core_id", 0usize)
-            .map_err(|e| PluginError::Lua(format!("init ctx table: {e}")))?;
-        ctx_table
-            .set("is_sampled", false)
-            .map_err(|e| PluginError::Lua(format!("init ctx table: {e}")))?;
-        ctx_table
-            .set("session_id", LuaNil)
-            .map_err(|e| PluginError::Lua(format!("init ctx table: {e}")))?;
-
-        let has_on_response = lua.globals().get::<LuaFunction>("on_response").is_ok();
-
-        // Detect response_config() for what data the plugin needs.
-        let response_cfg = if has_on_response {
-            if let Ok(config_fn) = lua.globals().get::<LuaFunction>("response_config") {
-                if let Ok(table) = config_fn.call::<LuaTable>(()) {
-                    ResponseConfig {
-                        headers: table.get("headers").unwrap_or(false),
-                        body: table.get("body").unwrap_or(false),
-                    }
-                } else {
-                    ResponseConfig::on_response_default()
-                }
-            } else {
-                ResponseConfig::on_response_default()
+        let (sandbox, responses) = Sandbox::load(script, setup.limits(), |lua| {
+            if function(lua, "generate")?.is_none() {
+                return Err(PluginError::Lua("script must define generate(ctx)".into()));
             }
-        } else {
-            ResponseConfig::default()
-        };
-
-        // Pre-allocate persistent result table (like ctx_table) — reused per on_response call.
-        let (result_table, headers_table) = if has_on_response {
-            let rt = lua
-                .create_table()
-                .map_err(|e| PluginError::Lua(format!("create result table: {e}")))?;
-            rt.set("request_id", 0u64)
-                .map_err(|e| PluginError::Lua(format!("init result table: {e}")))?;
-            rt.set("status", LuaNil)
-                .map_err(|e| PluginError::Lua(format!("init result table: {e}")))?;
-            rt.set("latency_ms", 0.0)
-                .map_err(|e| PluginError::Lua(format!("init result table: {e}")))?;
-            rt.set("bytes_sent", 0u64)
-                .map_err(|e| PluginError::Lua(format!("init result table: {e}")))?;
-            rt.set("response_size", 0u64)
-                .map_err(|e| PluginError::Lua(format!("init result table: {e}")))?;
-
-            let ht = if response_cfg.headers {
-                let ht = lua
-                    .create_table()
-                    .map_err(|e| PluginError::Lua(format!("create headers table: {e}")))?;
-                rt.set("headers", ht.clone())
-                    .map_err(|e| PluginError::Lua(format!("set headers table: {e}")))?;
-                Some(ht)
-            } else {
-                None
-            };
-
-            (Some(rt), ht)
-        } else {
-            (None, None)
-        };
-
+            if let Some(init) = function(lua, "init")? {
+                call_with_targets(lua, &init, setup.targets()).map_err(lua_error("init()"))?;
+            }
+            read_response_config(lua)
+        })?;
         Ok(Self {
-            lua,
-            ctx_table,
-            result_table,
-            headers_table,
-            has_on_response,
-            response_cfg,
+            sandbox,
+            responses,
+            callbacks: Callbacks::default(),
             specs: SpecBuilder::new(setup),
         })
     }
+}
 
-    /// Update the persistent result table with new values (minimal allocation).
-    fn update_result_table(&self, result: &netanvil_types::ExecutionResult) {
-        let Some(ref rt) = self.result_table else {
-            return;
-        };
-
-        // Fixed fields: mutate existing table values (no allocation).
-        rt.set("request_id", result.request_id)
-            .expect("result table set failed");
-        rt.set("status", result.status)
-            .expect("result table set failed");
-        rt.set("latency_ms", result.timing.total.as_secs_f64() * 1000.0)
-            .expect("result table set failed");
-        rt.set("bytes_sent", result.bytes_sent)
-            .expect("result table set failed");
-        rt.set("response_size", result.response_size)
-            .expect("result table set failed");
-
-        // Error: string allocation only when present (unavoidable).
-        match &result.error {
-            Some(err) => rt.set("error", err.to_string()).expect("set error"),
-            None => rt.set("error", LuaNil).expect("clear error"),
-        }
-
-        // Headers: reuse persistent sub-table, clear and repopulate.
-        if self.response_cfg.headers {
-            if let Some(ref ht) = self.headers_table {
-                // Clear existing entries
-                let keys: Vec<String> = ht
-                    .pairs::<String, LuaValue>()
-                    .filter_map(|r| r.ok().map(|(k, _)| k))
-                    .collect();
-                for key in keys {
-                    let _ = ht.set(key, LuaNil);
-                }
-                // Populate from response
-                if let Some(ref headers) = result.response_headers {
-                    for (k, v) in headers {
-                        let _ = ht.set(k.as_str(), v.as_str());
-                    }
-                }
-            }
-        }
-
-        // Body: string allocation when present (unavoidable for Lua strings).
-        if self.response_cfg.body {
-            if let Some(ref body) = result.response_body {
-                if let Ok(s) = self.lua.create_string(body.as_ref()) {
-                    let _ = rt.set("body", s);
-                }
-            } else {
-                let _ = rt.set("body", LuaNil);
-            }
-        }
+/// A function that the script may define.
+fn function(lua: &Lua, name: &'static str) -> Result<Option<LuaFunction>> {
+    match lua.globals().get(name).map_err(lua_error(name))? {
+        LuaValue::Nil => Ok(None),
+        LuaValue::Function(function) => Ok(Some(function)),
+        _ => Err(PluginError::Lua(format!("'{name}' must be a function"))),
     }
+}
 
-    /// Update the persistent context table with new values (no allocation).
-    fn update_ctx_table(&self, ctx: &PluginRequestContext) {
-        self.ctx_table
-            .set("request_id", ctx.request_id)
-            .expect("ctx table set failed");
-        self.ctx_table
-            .set("core_id", ctx.core_id)
-            .expect("ctx table set failed");
-        self.ctx_table
-            .set("is_sampled", ctx.is_sampled)
-            .expect("ctx table set failed");
-        match ctx.session_id {
-            Some(id) => self.ctx_table.set("session_id", id),
-            None => self.ctx_table.set("session_id", LuaNil),
-        }
-        .expect("ctx table set failed");
+fn call_with_targets(lua: &Lua, function: &LuaFunction, targets: &[String]) -> LuaResult<()> {
+    let targets = lua.create_sequence_from(targets.iter().map(String::as_str))?;
+    function.call(targets)
+}
+
+fn read_response_config(lua: &Lua) -> Result<Option<ResponseConfig>> {
+    if function(lua, "on_response")?.is_none() {
+        return Ok(None);
     }
+    let Some(response_config) = function(lua, "response_config")? else {
+        return Ok(Some(ResponseConfig::on_response_default()));
+    };
+    let table: LuaTable = response_config
+        .call(())
+        .map_err(lua_error("response_config()"))?;
+    let mut fields = LuaFields::new(&table, Budget::new(1000));
+    Ok(Some(ResponseConfig {
+        headers: fields.boolean("headers")?.unwrap_or(false),
+        body: fields.boolean("body")?.unwrap_or(false),
+    }))
 }
 
 impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
@@ -226,72 +106,136 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
         &mut self,
         context: &netanvil_types::RequestContext,
     ) -> std::result::Result<S, netanvil_types::GenerateError> {
-        let plugin_ctx = PluginRequestContext::from(context);
-
-        // Reuse persistent table — avoids GC allocation per call.
-        self.update_ctx_table(&plugin_ctx);
-
-        let result = self
-            .lua
-            .globals()
-            .get::<LuaFunction>("generate")
-            .and_then(|generate| generate.call::<LuaTable>(self.ctx_table.clone()))
-            .map_err(|e| PluginError::Lua(format!("generate(): {e}")))
-            .and_then(|table| self.specs.from_fields(&mut LuaFields(&table)));
-        Ok(result?)
+        self.callbacks.check()?;
+        let args = (
+            context.request_id,
+            context.core_id,
+            context.is_sampled,
+            context.session_id,
+        );
+        let output = self.sandbox.call("generate()", |_| {
+            let table = self
+                .sandbox
+                .generate()
+                .call::<LuaTable>(args)
+                .map_err(lua_error("generate()"))?;
+            S::read(&mut LuaFields::new(&table, self.specs.budget()))
+        })?;
+        Ok(self.specs.build(output)?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {
-        if !self.has_on_response {
+        let Some(wanted) = self.responses else {
             return;
-        }
-        // Update persistent result table (mutate, don't allocate new table).
-        self.update_result_table(result);
-        if let Ok(on_resp) = self.lua.globals().get::<LuaFunction>("on_response") {
-            if let Some(ref rt) = self.result_table {
-                let _ = on_resp.call::<()>(rt.clone());
-            }
-        }
+        };
+        let call = |lua: &Lua| {
+            let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
+            let headers = headers
+                .map(|h| lua.create_table_from(h.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
+                .transpose()?;
+            let body = result.response_body.as_ref().filter(|_| wanted.body);
+            let body = body.map(|b| lua.create_string(b)).transpose()?;
+            self.sandbox.on_response().call::<()>((
+                result.request_id,
+                result.status,
+                result.timing.total.as_secs_f64() * 1000.0,
+                result.bytes_sent,
+                result.response_size,
+                result.error.as_ref().map(|e| e.to_string()),
+                headers,
+                body,
+            ))
+        };
+        self.callbacks
+            .on_response(self.sandbox.limits().call_timeout(), || {
+                self.sandbox.call("on_response()", |lua| {
+                    call(lua).map_err(lua_error("on_response()"))
+                })
+            });
     }
 
     fn wants_responses(&self) -> bool {
-        self.has_on_response
+        self.responses.is_some()
     }
 
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
         self.specs.update_targets(targets.addrs());
-        let targets = targets.names();
-        if let Ok(update_fn) = self.lua.globals().get::<LuaFunction>("update_targets") {
-            if let Ok(table) = self
-                .lua
-                .create_sequence_from(targets.iter().map(|s| s.as_str()))
-            {
-                let _ = update_fn.call::<()>(table);
-            }
-        }
+        let update = self.sandbox.call("update_targets()", |lua| {
+            let Some(update) = function(lua, "update_targets")? else {
+                return Ok(());
+            };
+            call_with_targets(lua, &update, targets.names()).map_err(lua_error("update_targets()"))
+        });
+        self.callbacks.record(update);
     }
 }
 
 /// Reads the table a script's `generate()` returned.
-struct LuaFields<'a>(&'a LuaTable);
+struct LuaFields<'a> {
+    table: &'a LuaTable,
+    budget: Budget,
+}
 
-impl LuaFields<'_> {
+impl<'a> LuaFields<'a> {
+    fn new(table: &'a LuaTable, budget: Budget) -> Self {
+        Self { table, budget }
+    }
+
     /// The field as `T`, with nil meaning absent.
     fn get<T: FromLua>(&self, key: &str, expected: &str) -> Result<Option<T>> {
-        self.0
+        self.table
             .get::<Option<T>>(key)
             .map_err(|_| wrong_type(key, expected))
+    }
+
+    fn text(&mut self, value: LuaString) -> Result<Option<String>> {
+        self.budget.take(value.as_bytes().len())?;
+        Ok(value.to_str().ok().map(|s| s.to_owned()))
+    }
+
+    /// The elements of a list up to the first nil. Without metamethods, which
+    /// could make it endless.
+    fn list<T, E: FromLua>(
+        &mut self,
+        list: &LuaTable,
+        mut element: impl FnMut(&mut Self, E) -> Result<Option<T>>,
+    ) -> Result<Option<Vec<T>>> {
+        let mut elements = Vec::new();
+        loop {
+            match list.raw_get::<Option<E>>(elements.len() + 1) {
+                Ok(None) => return Ok(Some(elements)),
+                Ok(Some(value)) => {
+                    self.budget.take(0)?;
+                    match element(self, value)? {
+                        Some(value) => elements.push(value),
+                        None => return Ok(None),
+                    }
+                }
+                Err(_) => return Ok(None),
+            }
+        }
     }
 }
 
 impl OutputFields for LuaFields<'_> {
     fn string(&mut self, key: &str) -> Result<Option<String>> {
-        self.get(key, "a UTF-8 string")
+        let expected = "a UTF-8 string";
+        match self.get::<LuaString>(key, expected)? {
+            None => Ok(None),
+            Some(value) => match self.text(value)? {
+                Some(text) => Ok(Some(text)),
+                None => Err(wrong_type(key, expected)),
+            },
+        }
     }
 
     fn bytes(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
-        let bytes = self.get::<LuaString>(key, "a string")?;
-        Ok(bytes.map(|s| s.as_bytes().to_vec()))
+        let Some(value) = self.get::<LuaString>(key, "a string")? else {
+            return Ok(None);
+        };
+        self.budget.take(value.as_bytes().len())?;
+        let bytes = value.as_bytes().to_vec();
+        Ok(Some(bytes))
     }
 
     fn boolean(&mut self, key: &str) -> Result<Option<bool>> {
@@ -304,21 +248,31 @@ impl OutputFields for LuaFields<'_> {
     }
 
     fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>> {
-        self.get(key, "a list of strings")
+        let expected = "a list of strings";
+        let Some(list) = self.get::<LuaTable>(key, expected)? else {
+            return Ok(None);
+        };
+        match self.list(&list, Self::text)? {
+            Some(strings) => Ok(Some(strings)),
+            None => Err(wrong_type(key, expected)),
+        }
     }
 
     fn pairs(&mut self, key: &str) -> Result<Option<Vec<(String, String)>>> {
         let expected = "a list of {name, value} pairs";
-        let Some(list) = self.get::<Vec<Vec<String>>>(key, expected)? else {
+        let Some(list) = self.get::<LuaTable>(key, expected)? else {
             return Ok(None);
         };
-        list.into_iter()
-            .map(|pair| match <[String; 2]>::try_from(pair) {
-                Ok([name, value]) => Ok((name, value)),
-                Err(_) => Err(wrong_type(key, expected)),
-            })
-            .collect::<Result<_>>()
-            .map(Some)
+        let pairs = self.list(&list, |fields, pair: LuaTable| {
+            let pair = fields.list(&pair, Self::text)?;
+            Ok(pair
+                .and_then(|p| <[String; 2]>::try_from(p).ok())
+                .map(Into::into))
+        })?;
+        match pairs {
+            Some(pairs) => Ok(Some(pairs)),
+            None => Err(wrong_type(key, expected)),
+        }
     }
 }
 
@@ -326,49 +280,35 @@ impl OutputFields for LuaFields<'_> {
 ///
 /// The script must define a `configure()` function returning a table with:
 /// `{method, url_patterns: [{pattern, weight}], headers: [[k,v]], body_template}`.
-pub fn config_from_lua(script: &str) -> Result<GeneratorConfig> {
-    let lua = Lua::new();
-    lua.load(script)
-        .exec()
-        .map_err(|e| PluginError::Lua(format!("load: {e}")))?;
+pub fn config_from_lua(script: &str, limits: PluginLimits) -> Result<GeneratorConfig> {
+    let (_, config) = Sandbox::load(script, limits, |lua| {
+        let configure = function(lua, "configure")?
+            .ok_or_else(|| PluginError::Lua("script must define configure()".into()))?;
+        let table: LuaTable = configure.call(()).map_err(lua_error("configure()"))?;
+        let mut fields = LuaFields::new(&table, Budget::new(limits.request_bytes()));
 
-    let configure_fn: LuaFunction = lua
-        .globals()
-        .get("configure")
-        .map_err(|e| PluginError::Lua(format!("missing configure(): {e}")))?;
+        let expected = "a list of {pattern = string, weight = number}";
+        let list = fields
+            .get::<LuaTable>("url_patterns", expected)?
+            .ok_or_else(|| PluginError::Lua("missing url_patterns".into()))?;
+        let url_patterns = fields
+            .list(&list, |fields, entry: LuaTable| {
+                let mut entry = LuaFields::new(&entry, fields.budget.split());
+                let pattern = entry
+                    .string("pattern")?
+                    .ok_or_else(|| PluginError::Lua("missing pattern in url_patterns".into()))?;
+                let weight = entry.get("weight", "a number")?.unwrap_or(1.0);
+                fields.budget = entry.budget;
+                Ok(Some(WeightedPattern { pattern, weight }))
+            })?
+            .ok_or_else(|| wrong_type("url_patterns", expected))?;
 
-    let table: LuaTable = configure_fn
-        .call(())
-        .map_err(|e| PluginError::Lua(format!("configure() call: {e}")))?;
-
-    let mut fields = LuaFields(&table);
-    let method = fields.string("method")?.unwrap_or_else(|| "GET".into());
-    let headers = fields.pairs("headers")?.unwrap_or_default();
-    let body_template = fields.string("body_template")?;
-
-    let url_patterns: Vec<WeightedPattern> = {
-        let patterns_table: LuaTable = table
-            .get("url_patterns")
-            .map_err(|e| PluginError::Lua(format!("missing url_patterns: {e}")))?;
-        let mut patterns = Vec::new();
-        for entry in patterns_table.sequence_values::<LuaTable>() {
-            let entry = entry.map_err(|e| PluginError::Lua(format!("url_patterns entry: {e}")))?;
-            let pattern: String = entry
-                .get("pattern")
-                .map_err(|e| PluginError::Lua(format!("missing pattern: {e}")))?;
-            let weight: f64 = entry
-                .get::<Option<f64>>("weight")
-                .map_err(|_| wrong_type("weight", "a number"))?
-                .unwrap_or(1.0);
-            patterns.push(WeightedPattern { pattern, weight });
-        }
-        patterns
-    };
-
-    Ok(GeneratorConfig {
-        url_patterns,
-        method,
-        headers,
-        body_template,
-    })
+        Ok(GeneratorConfig {
+            url_patterns,
+            method: fields.string("method")?.unwrap_or_else(|| "GET".into()),
+            headers: fields.pairs("headers")?.unwrap_or_default(),
+            body_template: fields.string("body_template")?,
+        })
+    })?;
+    Ok(config)
 }

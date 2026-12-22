@@ -13,8 +13,7 @@ use crate::parsing::*;
 pub fn run(
     workers: Vec<String>,
     url: Vec<String>,
-    plugin: Option<String>,
-    plugin_type: String,
+    plugin: PluginArgs,
     method: String,
     rps: f64,
     duration: String,
@@ -105,10 +104,7 @@ pub fn run(
     )?;
 
     // Embedded in the configuration so that agents can load it.
-    let plugin_config = plugin
-        .as_deref()
-        .map(|path| load_plugin(path, &plugin_type))
-        .transpose()?;
+    let plugin_config = plugin.load()?;
 
     let protocol = build_protocol_config(
         &url,
@@ -177,7 +173,7 @@ pub fn run(
         targets = config.targets.len(),
         rps,
         duration = config.duration.as_secs_f64(),
-        plugin = plugin.as_deref().unwrap_or("none"),
+        plugin = plugin.plugin.as_deref().unwrap_or("none"),
         version = crate::VERSION,
         "starting distributed test"
     );

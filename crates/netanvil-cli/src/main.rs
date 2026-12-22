@@ -34,17 +34,8 @@ enum Commands {
         #[arg(long, required_unless_present = "plugin", num_args = 1..)]
         url: Vec<String>,
 
-        /// Path to a plugin script (.lua, .js) or WASM module (.wasm).
-        /// The plugin implements request generation logic.
-        #[arg(long)]
-        plugin: Option<String>,
-
-        /// Plugin type: "hybrid" (Lua config → native hot path),
-        /// "lua" (LuaJIT per-request), "wasm" (WASM per-request),
-        /// or "js" (V8 JavaScript, requires --features v8).
-        /// Auto-detected from file extension if omitted.
-        #[arg(long, default_value = "auto")]
-        plugin_type: String,
+        #[command(flatten)]
+        plugin: parsing::PluginArgs,
 
         /// HTTP method
         #[arg(long, default_value = "GET")]
@@ -328,6 +319,12 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
+        /// Accept JavaScript plugins. Only for agents that get their tests
+        /// from people you trust: the limits of these plugins can be evaded.
+        #[cfg(feature = "v8")]
+        #[arg(long)]
+        allow_js_plugins: bool,
+
         /// Path to CA certificate PEM (enables mTLS)
         #[arg(long)]
         tls_ca: Option<String>,
@@ -371,14 +368,8 @@ enum Commands {
         #[arg(long, required = true, num_args = 1..)]
         url: Vec<String>,
 
-        /// Path to a plugin script (.lua, .js) or WASM module (.wasm).
-        /// The plugin is read locally and sent to all agents.
-        #[arg(long)]
-        plugin: Option<String>,
-
-        /// Plugin type: "hybrid", "lua", "wasm", or "js". Auto-detected from extension if omitted.
-        #[arg(long, default_value = "auto")]
-        plugin_type: String,
+        #[command(flatten)]
+        plugin: parsing::PluginArgs,
 
         /// HTTP method
         #[arg(long, default_value = "GET")]
@@ -663,7 +654,6 @@ fn main() -> Result<()> {
         Commands::Test {
             url,
             plugin,
-            plugin_type,
             method,
             rps,
             duration,
@@ -722,7 +712,6 @@ fn main() -> Result<()> {
         } => commands::test::run(
             url,
             plugin,
-            plugin_type,
             method,
             rps,
             duration,
@@ -783,29 +772,36 @@ fn main() -> Result<()> {
             listen,
             node_id,
             cores,
+            #[cfg(feature = "v8")]
+            allow_js_plugins,
             tls_ca,
             tls_cert,
             tls_key,
             metrics_port,
             trusted_san,
             isolate_cpus,
-        } => commands::agent::run(
-            listen,
-            node_id,
-            cores,
-            tls_ca,
-            tls_cert,
-            tls_key,
-            metrics_port,
-            trusted_san,
-            isolate_cpus,
-        )?,
+        } => {
+            #[cfg(feature = "v8")]
+            if allow_js_plugins {
+                netanvil_runner::allow_js_plugins();
+            }
+            commands::agent::run(
+                listen,
+                node_id,
+                cores,
+                tls_ca,
+                tls_cert,
+                tls_key,
+                metrics_port,
+                trusted_san,
+                isolate_cpus,
+            )?
+        }
 
         Commands::Leader {
             workers,
             url,
             plugin,
-            plugin_type,
             method,
             rps,
             duration,
@@ -859,7 +855,6 @@ fn main() -> Result<()> {
             workers,
             url,
             plugin,
-            plugin_type,
             method,
             rps,
             duration,

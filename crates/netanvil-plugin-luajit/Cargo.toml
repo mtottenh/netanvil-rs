@@ -9,5 +9,10 @@ description = "LuaJIT plugin runtime for netanvil-rs"
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-plugin = { workspace = true }
+memchr = "2"
+mlua = { version = "0.10", features = ["luajit", "vendored"] }
+rand = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
 http = { workspace = true }
-mlua = { version = "0.10", features = ["luajit", "vendored", "send"] }

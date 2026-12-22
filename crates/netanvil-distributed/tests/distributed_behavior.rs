@@ -266,6 +266,7 @@ fn an_agent_that_refuses_a_test_is_a_failed_start() {
             plugin: Some(netanvil_types::PluginConfig {
                 plugin_type: netanvil_types::PluginType::Lua,
                 source: b"function generate(".to_vec(),
+                limits: Default::default(),
             }),
             ..make_test_config(([127, 0, 0, 1], 9).into(), 1.0, 1)
         };

@@ -73,18 +73,22 @@ in *PAYLOADS* and *FRAMING* below. They also accept *--mode*, *--no-response*,
 and request/response size distributions for the multi-mode wire protocol used
 by *netanvil-test-server*(1).
 
-A request that finds all connections busy waits for one, and the wait is part of
-its latency. If the request timeout expires first, the request fails with a
-client-side error rather than as a timeout of the target. Running out of local
+The connection limit applies per core and target. A request that finds all
+connections to its target busy waits for one, and the wait is part of its
+latency. If most of the request timeout is spent waiting, the request fails with
+a client-side error rather than as a timeout of the target. Running out of local
 ports or file descriptors is reported as a client-side error as well.
 
-_TCP_NODELAY_ is set on all connections.
+_TCP_NODELAY_ is set on connections in modes where requests wait for replies. It
+is not set for *stream* and *bidir*, where it would send every chunk in a packet
+of its own and only cost throughput.
 
 ## Test modes (--mode)
 
 *echo* (default)
 	Send payload, read echoed response, measure round-trip. With *raw*
-	framing, the response has to be as long as the request.
+	framing, the response has to be as long as the request. A shorter or
+	longer one is an error that says how many bytes arrived.
 
 *rr*
 	Request-response mode: send request, read response of a potentially
@@ -109,7 +113,8 @@ _TCP_NODELAY_ is set on all connections.
 	Payload size distribution for *rr*, *source*, and *bidir* modes. See
 	*SIZE DISTRIBUTIONS* below. In *rr* mode with sizes that vary, each
 	request carries a 6-byte prefix with its sizes, which requires a
-	*netanvil-test-server*(1) of the same or a later version.
+	*netanvil-test-server*(1) of the same or a later version. An older one
+	is reported as such.
 
 *--no-response*
 	Fire-and-forget: don't wait for a response. Useful for UDP or TCP write
@@ -129,9 +134,14 @@ UDP targets (_udp://HOST:PORT_) accept the same payload flags as TCP.
 *--no-response* is especially useful for pure-send UDP workloads.
 
 Datagrams contain exactly the configured payload. A request that expects a reply
-has a socket to itself until the reply arrives, up to 512 per core; further
-requests wait, which counts as latency. A datagram without a reply within
+has a socket to itself until the reply arrives. A datagram without a reply within
 *--timeout* is counted as lost.
+
+The number of sockets per core is bounded by its share of half the file
+descriptor limit (*ulimit -n*), and by 4096. When all are taken, a request that
+has waited more than one second for its reply is counted as lost early, to free
+its socket for another one. A request that does not get a socket within two
+seconds fails with a client-side error.
 
 # DNS OPTIONS
 
@@ -146,7 +156,9 @@ DNS targets (_dns://HOST:PORT_) issue DNS queries and measure response time.
 	Query type: _A_, _AAAA_, _MX_, _CNAME_, _TXT_, _NS_, _SOA_, _PTR_,
 	_SRV_, or _ANY_. Default: _A_.
 
-A response has to carry the transaction ID and the question of the query.
+A response has to carry the transaction ID and the question of the query. Other
+datagrams are ignored; if nothing else arrives until the timeout, the error says
+why they were not accepted.
 Response codes other than NOERROR and NXDOMAIN, such as SERVFAIL and REFUSED,
 count as errors. Truncated responses are requested again over TCP.
 

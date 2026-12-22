@@ -269,6 +269,37 @@ pub struct SaturationInfo {
     /// In-flight capacity summed across all cores (0 = unlimited).
     #[serde(default)]
     pub in_flight_capacity: u64,
+    /// Why the server counts as saturated. Empty if it does not.
+    #[serde(default)]
+    pub server_signals: Vec<ServerSignal>,
+}
+
+impl SaturationInfo {
+    /// Whether the in-flight limit is all that speaks against the server. It may
+    /// then just be slow, and the limit too low for the rate.
+    pub fn only_in_flight_limit(&self) -> bool {
+        self.server_signals == [ServerSignal::InFlightLimit]
+    }
+}
+
+/// An observation that the server does not keep up.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+pub enum ServerSignal {
+    /// More than 5% of the requests failed.
+    Errors,
+    /// The p99 service time exceeds 5 seconds.
+    SlowResponses,
+    /// The in-flight limit was reached: requests were not sent, because too many
+    /// others were unanswered.
+    InFlightLimit,
+    /// Nothing was answered for much longer than answers took before, while
+    /// more and more requests were waiting.
+    NoResponses,
+    /// More than 5% of the requests were unfinished at the end of the test.
+    /// Also happens if the drain timeout is short compared to the latency.
+    Unfinished,
 }
 
 /// Classification of where the bottleneck is.

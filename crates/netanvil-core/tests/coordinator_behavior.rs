@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
@@ -36,6 +37,7 @@ struct Fake {
     command_rx: flume::Receiver<TimerCommand>,
     events_tx: flume::Sender<ThreadEvent>,
     progress: Rc<RefCell<Vec<ProgressUpdate>>>,
+    timer_stats: TimerStats,
 }
 
 fn fake(duration: Duration) -> Fake {
@@ -44,6 +46,7 @@ fn fake(duration: Duration) -> Fake {
     let (control_tx, control_rx) = flume::unbounded();
     let (command_tx, command_rx) = flume::unbounded();
     let (events_tx, events_rx) = flume::unbounded();
+    let timer_stats = TimerStats::new();
     let mut coordinator = Coordinator::new(
         Box::new(JumpingRate(100.0)),
         vec![IoWorkerHandle {
@@ -56,7 +59,7 @@ fn fake(duration: Duration) -> Fake {
         TimerThreadHandle {
             command_tx,
             thread: None,
-            stats: TimerStats::new(),
+            stats: timer_stats.clone(),
         },
         events_rx,
         Instant::now(),
@@ -74,6 +77,7 @@ fn fake(duration: Duration) -> Fake {
         command_rx,
         events_tx,
         progress,
+        timer_stats,
     }
 }
 
@@ -244,4 +248,94 @@ fn invalid_external_rates_are_ignored() {
     tx.send(WorkerCommand::Hold(HoldCommand::Hold(0.0)))
         .unwrap();
     assert_eq!(fake.coordinator.tick().target_rps, 0.0);
+}
+
+#[test]
+fn a_ramp_is_judged_by_the_target_in_force() {
+    // One tick, at the end. 100 rps were in force, the controller now wants 1000.
+    let mut fake = fake(Duration::from_millis(200));
+    fake.timer_stats.dispatched.store(20, Relaxed);
+    fake.metrics_tx.send(snapshot(20)).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    fake.coordinator.run().unwrap();
+    let progress = fake.progress.borrow();
+    assert_eq!(progress[0].target_rps, 1000.0);
+    assert_eq!(
+        progress[0].saturation.assessment,
+        SaturationAssessment::Healthy
+    );
+}
+
+#[test]
+fn the_latest_in_flight_count_is_kept_between_reports() {
+    let mut fake = fake(Duration::from_secs(1));
+    for count in [3, 7] {
+        let mut report = snapshot(1);
+        report.in_flight_count = count;
+        report.in_flight_capacity = 50;
+        fake.metrics_tx.send(report).unwrap();
+    }
+    fake.coordinator.tick();
+    fake.coordinator.tick();
+    for update in fake.progress.borrow().iter() {
+        assert_eq!(update.saturation.in_flight_count, 7);
+        assert_eq!(update.saturation.in_flight_capacity, 50);
+    }
+}
+
+#[test]
+fn drops_during_the_warmup_are_not_in_the_result() {
+    let mut fake = fake(Duration::from_millis(1000));
+    fake.coordinator.warmup_duration(Duration::from_millis(100));
+    fake.timer_stats.dropped.store(7, Relaxed);
+    let dropped = fake.timer_stats.dropped.clone();
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        dropped.fetch_add(3, Relaxed);
+    });
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    later.join().unwrap();
+    assert_eq!(result.saturation.backpressure_drops, 3);
+}
+
+#[test]
+fn a_test_stopped_during_the_warmup_has_no_drops() {
+    let mut fake = fake(Duration::from_secs(3600));
+    fake.coordinator.warmup_duration(Duration::from_secs(1800));
+    fake.timer_stats.dropped.store(7, Relaxed);
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    tx.send(WorkerCommand::Stop).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!(result.saturation.backpressure_drops, 0);
+}
+
+/// The summary after a test in which `report` was all a worker had to say.
+fn summary_of(report: MetricsSnapshot) -> String {
+    let mut fake = fake(Duration::from_millis(10));
+    fake.metrics_tx.send(report).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    netanvil_core::Report::new(&fake.coordinator.run().unwrap()).to_string()
+}
+
+#[test]
+fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
+    let mut withheld = snapshot(1000);
+    withheld.in_flight_drops = 180;
+    let summary = summary_of(withheld.clone());
+    assert!(summary.contains("--max-in-flight"), "{summary}");
+    assert!(!summary.contains("SERVER SATURATED"), "{summary}");
+
+    // Not the only sign: raising the limit would not help.
+    withheld.abandoned_requests = 500;
+    let summary = summary_of(withheld);
+    assert!(!summary.contains("--max-in-flight"), "{summary}");
+    assert!(summary.contains("SERVER SATURATED"), "{summary}");
+    assert!(summary.contains("unfinished at the end"), "{summary}");
 }

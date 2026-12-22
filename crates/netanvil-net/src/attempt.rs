@@ -172,10 +172,10 @@ impl Attempt {
     /// to blame, whatever it still managed to do with the rest.
     fn timed_out(&self, timeout: Duration) -> ExecutionError {
         if let Some(queue) = self.queue.get() {
-            if queue
+            let got_one_in_time = queue
                 .left
-                .map_or(true, |left| left - queue.since > timeout / 2)
-            {
+                .is_some_and(|left| left - queue.since <= timeout / 2);
+            if !got_one_in_time {
                 return ClientError::PoolExhausted { limit: queue.limit }.into();
             }
         }
@@ -315,9 +315,11 @@ mod tests {
                     a.framed_reply(Some(64), "check the framing");
                     a.received(3);
                     // A reply that still makes progress is just slow.
-                    while progresses {
-                        compio::time::sleep(Duration::from_millis(1)).await;
-                        a.received(1);
+                    if progresses {
+                        loop {
+                            compio::time::sleep(Duration::from_millis(1)).await;
+                            a.received(1);
+                        }
                     }
                     std::future::pending().await
                 })

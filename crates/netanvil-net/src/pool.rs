@@ -67,8 +67,10 @@ pub struct PoolConfig {
 /// different key is closed to make room rather than letting requests wait.
 pub struct Pool<K: Key, C: Reusable> {
     config: PoolConfig,
-    scopes: RefCell<HashMap<K::Scope, Rc<Scope<K, C>>>>,
+    scopes: RefCell<Scopes<K, C>>,
 }
+
+type Scopes<K, C> = HashMap<<K as Key>::Scope, Rc<Scope<K, C>>>;
 
 /// Connections that share one limit.
 struct Scope<K: Key, C: Reusable> {

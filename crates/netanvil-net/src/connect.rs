@@ -28,7 +28,7 @@ pub fn socket_budget() -> usize {
 }
 
 /// How client sockets are created.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
     /// `TCP_NODELAY`. `None` chooses by the kind of traffic: on where requests
     /// wait for replies, since Nagle's algorithm combined with delayed ACKs
@@ -42,16 +42,6 @@ pub struct ConnectOptions {
     /// Local address to send from. `None` lets the kernel choose. Must be of
     /// the same family as the target.
     pub source_addr: Option<IpAddr>,
-}
-
-impl Default for ConnectOptions {
-    fn default() -> Self {
-        Self {
-            nodelay: None,
-            linger: None,
-            source_addr: None,
-        }
-    }
 }
 
 impl ConnectOptions {

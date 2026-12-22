@@ -8,7 +8,8 @@
 use std::time::Duration;
 
 use crate::config::{
-    ConnectionPolicy, PluginType, Protocol, ProtocolConfig, TcpProtocolConfig, TestConfig,
+    ConnectionPolicy, PluginType, Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig,
+    TestConfig,
 };
 use crate::error::{NetAnvilError, Result};
 use crate::target::check_target;
@@ -17,6 +18,22 @@ use crate::tcp_spec::TcpFraming;
 /// Upper bound on configured durations. Far beyond any real test, and small
 /// enough that adding it to an `Instant` cannot overflow.
 const MAX_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+/// The coordinator reacts to commands once per interval, so this is also the
+/// longest that stopping a test can take.
+const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Threads are pinned with `cpu_set_t`, which has room for 1024 CPUs. Some are
+/// left for the timer and coordinator threads.
+const MAX_CORES: usize = 1000;
+
+/// The lowest rate above zero, one request in about twelve days. With a much
+/// lower one the time between requests does not fit in a `Duration`.
+pub const MIN_RPS: f64 = 1e-6;
+
+/// The highest rate. Schedulers count in nanoseconds, so requests cannot be
+/// closer together than one.
+pub const MAX_RPS: f64 = 1e9;
 
 /// Largest payload that fits in one UDP datagram over IPv4.
 const MAX_UDP_PAYLOAD: usize = 65_507;
@@ -35,6 +52,18 @@ fn check_duration(name: &str, d: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Check a requested rate: 0, which pauses the load, or a rate that the
+/// schedulers can keep.
+pub fn check_rps(name: &str, rps: f64) -> Result<()> {
+    if rps == 0.0 || (MIN_RPS..=MAX_RPS).contains(&rps) {
+        Ok(())
+    } else {
+        fail(format!(
+            "{name} must be 0 or between {MIN_RPS} and {MAX_RPS}, got {rps}"
+        ))
+    }
+}
+
 fn check_fraction(name: &str, v: f64) -> Result<()> {
     if (0.0..=1.0).contains(&v) {
         Ok(())
@@ -49,9 +78,22 @@ impl TestConfig {
     pub fn validate(&self) -> Result<()> {
         let protocol = self.protocol_kind();
         self.validate_targets(protocol)?;
+        self.validate_rates()?;
         self.rate.validate()?;
         check_duration("duration", self.duration)?;
         check_duration("control_interval", self.control_interval)?;
+        if self.control_interval > MAX_CONTROL_INTERVAL {
+            return fail(format!(
+                "control_interval must not exceed {MAX_CONTROL_INTERVAL:?}, got {:?}",
+                self.control_interval
+            ));
+        }
+        if self.num_cores > MAX_CORES {
+            return fail(format!(
+                "num_cores must not exceed {MAX_CORES}, got {}",
+                self.num_cores
+            ));
+        }
         if let Some(d) = self.warmup_duration {
             if d > MAX_DURATION {
                 return fail(format!("warmup_duration is too large: {d:?}"));
@@ -93,6 +135,30 @@ impl TestConfig {
                     ));
                 }
                 self.validate_protocol(options)
+            }
+        }
+    }
+
+    /// The limits on every rate in the configuration. Whether they make sense
+    /// together is for `RateConfig::validate` to judge.
+    fn validate_rates(&self) -> Result<()> {
+        match &self.rate {
+            RateConfig::Static { rps } => check_rps("rate.rps", *rps),
+            RateConfig::Step { steps } => steps
+                .iter()
+                .try_for_each(|(at, rps)| check_rps(&format!("rate: rps of step {at:?}"), *rps)),
+            RateConfig::Adaptive {
+                bounds,
+                warmup,
+                initial_rps,
+                ..
+            } => {
+                check_rps("rate.bounds.min_rps", bounds.min_rps)?;
+                check_rps("rate.bounds.max_rps", bounds.max_rps)?;
+                if let Some(w) = warmup {
+                    check_rps("rate.warmup.rps", w.rps)?;
+                }
+                initial_rps.map_or(Ok(()), |rps| check_rps("rate.initial_rps", rps))
             }
         }
     }
@@ -297,8 +363,26 @@ mod tests {
             with(|c| c.connections.request_timeout = Duration::ZERO),
             "request_timeout",
         );
-        for rps in [0.0, 1e-300, -1.0, f64::NAN, f64::INFINITY] {
-            rejects(with(|c| c.rate = RateConfig::Static { rps }), "rps");
+        rejects(
+            with(|c| c.control_interval = Duration::from_secs(300_000_000)),
+            "control_interval",
+        );
+        rejects(with(|c| c.num_cores = 100_000), "num_cores");
+        let static_rate = |rps| with(|c| c.rate = RateConfig::Static { rps });
+        let steps = |rps| {
+            with(|c| {
+                c.rate = RateConfig::Step {
+                    steps: vec![(Duration::ZERO, rps), (Duration::from_secs(1), 5.0)],
+                }
+            })
+        };
+        for rps in [1e-300, -1.0, 1e10, f64::NAN, f64::INFINITY] {
+            rejects(static_rate(rps), "rps");
+            rejects(steps(rps), "rps");
+        }
+        for rps in [0.0, MIN_RPS, MAX_RPS] {
+            static_rate(rps).unwrap();
+            steps(rps).unwrap();
         }
         rejects(
             with(|c| c.rate = RateConfig::Step { steps: vec![] }),
@@ -423,6 +507,17 @@ mod tests {
             ),
             "command",
         );
+    }
+
+    #[test]
+    fn debug_output_does_not_contain_the_redis_password() {
+        let options = ProtocolConfig::Redis(RedisProtocolConfig {
+            password: Some("hunter2".into()),
+            ..Default::default()
+        });
+        let text = format!("{options:?}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("redacted") && text.contains("PING"), "{text}");
     }
 
     #[test]

@@ -132,32 +132,31 @@ fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
     }
 }
 
-/// Only the scheme and authority are checked: the HTTP client percent-encodes
-/// paths itself, so characters that are unusual there are not errors.
+/// A URL is valid if the HTTP client can use it, so this parses it the same
+/// way. Two things the parser accepts can only be mistakes: port 0, and a
+/// missing host, for which it would take the first part of the path.
 fn check_http_target(target: &str) -> Result<()> {
     let bad = |why: String| Err(invalid(target, Protocol::Http, why));
-    let Some((scheme, rest)) = target.split_once("://") else {
+    let Some((_, rest)) = target.split_once("://") else {
         return bad("expected an http:// or https:// URL".into());
     };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return bad(format!("scheme is '{scheme}', expected 'http' or 'https'"));
+    let url = match url::Url::parse(target) {
+        Ok(url) => url,
+        Err(e) => return bad(e.to_string()),
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return bad(format!(
+            "scheme is '{}', expected 'http' or 'https'",
+            url.scheme()
+        ));
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    match authority.parse::<http::uri::Authority>() {
-        // `Authority` accepts an unparsable port and reports it as absent.
-        Ok(a) if a.host().is_empty() => bad("missing host".into()),
-        Ok(a) => {
-            let after_host = authority.rsplit('@').next().unwrap_or("");
-            let port = after_host.strip_prefix(a.host()).unwrap_or("");
-            match port.strip_prefix(':') {
-                Some(p) if p.parse::<u16>().map_or(true, |p| p == 0) => {
-                    bad(format!("bad port '{p}'"))
-                }
-                _ => Ok(()),
-            }
-        }
-        Err(e) => bad(e.to_string()),
+    if rest.starts_with(['/', '\\', '?', '#']) || rest.is_empty() {
+        return bad("missing host".into());
     }
+    if url.port() == Some(0) {
+        return bad("port must not be 0".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -222,6 +221,8 @@ mod tests {
             "https://example.com/a b?q=\u{e9}",
             "HTTP://[::1]:80/x",
             "http://user:pw@host/",
+            "http://b\u{fc}cher.example/",
+            "http://host:/",
         ] {
             check_target(target, Protocol::Http).unwrap();
         }

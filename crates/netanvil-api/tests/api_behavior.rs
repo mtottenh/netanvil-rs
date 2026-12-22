@@ -311,3 +311,16 @@ fn put_rate_rejects_invalid_json() {
         assert!(json["error"].as_str().unwrap().contains("invalid JSON"));
     });
 }
+
+#[test]
+fn unusable_rates_are_rejected() {
+    let target = start_target_server();
+    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
+        for path in ["/rate", "/hold"] {
+            for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 200), ("50", 200)] {
+                let (status, body) = http_put(api_addr, path, &format!(r#"{{"rps": {rps}}}"#));
+                assert_eq!(status, expected, "{path} {rps}: {body}");
+            }
+        }
+    });
+}

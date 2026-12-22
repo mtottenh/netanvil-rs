@@ -14,6 +14,7 @@ compio = { workspace = true }
 compio-driver = { workspace = true }
 compio-net = { workspace = true }
 cyper = { workspace = true }
+url = { workspace = true }
 cyper-core = "0.8"
 compio-tls = { version = "0.9", features = ["native-tls", "rustls"] }
 rand = { workspace = true }

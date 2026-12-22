@@ -183,38 +183,35 @@ async fn get_metrics_prometheus(State(state): State<ControlState>) -> impl IntoR
 
 #[utoipa::path(put, path = "/rate",
     request_body = UpdateRateRequest,
-    responses((status = 200, body = ApiResponse)),
+    responses((status = 200, body = ApiResponse), (status = 400, body = ApiResponse)),
     tag = "control")]
 async fn put_rate(
     State(state): State<ControlState>,
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = json_or_error(body)?;
-    tracing::warn!(
-        rps = body.rps,
-        "PUT /rate is deprecated, use PUT /hold instead"
-    );
+    let rps = handlers::accept_rate(&json_or_error(body)?)?;
+    tracing::warn!(rps, "PUT /rate is deprecated, use PUT /hold instead");
     let _ = state
         .command_tx
-        .send(WorkerCommand::Hold(HoldCommand::Hold(body.rps)));
+        .send(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
 
 #[utoipa::path(put, path = "/hold",
     request_body = UpdateRateRequest,
-    responses((status = 200, description = "Hold rate response")),
+    responses((status = 200, description = "Hold rate response"), (status = 400, body = ApiResponse)),
     tag = "control")]
 async fn put_hold(
     State(state): State<ControlState>,
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = json_or_error(body)?;
+    let rps = handlers::accept_rate(&json_or_error(body)?)?;
     let _ = state
         .command_tx
-        .send(WorkerCommand::Hold(HoldCommand::Hold(body.rps)));
+        .send(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(serde_json::json!({
         "ok": true,
-        "held_rps": body.rps,
+        "held_rps": rps,
         "controller_paused": true,
     })))
 }

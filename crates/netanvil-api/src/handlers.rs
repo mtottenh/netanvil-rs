@@ -1,5 +1,6 @@
-use netanvil_types::target::Targets;
+use netanvil_proto::{ApiResponse, UpdateRateRequest};
 use netanvil_types::Protocol;
+use netanvil_types::{check_rps, target::Targets};
 
 use crate::state::SharedState;
 
@@ -15,6 +16,19 @@ pub async fn accept_targets(protocol: Protocol, targets: Vec<String>) -> Result<
         .await
         .map_err(|e| format!("target lookup failed: {e}"))?
         .map_err(|e| e.to_string())
+}
+
+/// Check the body of a rate or hold request: 0 pauses the load.
+pub fn accept_rate(
+    request: &UpdateRateRequest,
+) -> Result<f64, (axum::http::StatusCode, axum::Json<ApiResponse>)> {
+    match check_rps("rps", request.rps) {
+        Ok(()) => Ok(request.rps),
+        Err(e) => Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(ApiResponse::error(e.to_string())),
+        )),
+    }
 }
 
 /// Build Prometheus text exposition body from shared state.

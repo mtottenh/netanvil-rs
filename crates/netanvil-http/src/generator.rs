@@ -4,6 +4,10 @@ use netanvil_types::target::Targets;
 use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGenerator};
 
 /// Simple request generator that round-robins through configured URLs.
+///
+/// The URLs are normalized up front, for example to encode a non-ASCII host.
+/// One of the HTTP clients does that for every request, but the other one only
+/// takes URLs that are already in that form.
 pub struct SimpleGenerator {
     targets: Vec<String>,
     method: http::Method,
@@ -14,7 +18,7 @@ impl SimpleGenerator {
     pub fn new(targets: Vec<String>, method: http::Method) -> Self {
         assert!(!targets.is_empty(), "at least one target URL required");
         Self {
-            targets,
+            targets: normalize(targets),
             method,
             index: 0,
         }
@@ -41,10 +45,20 @@ impl RequestGenerator for SimpleGenerator {
 
     fn update_targets(&mut self, targets: Targets) {
         if !targets.names().is_empty() {
-            self.targets = targets.into_names();
+            self.targets = normalize(targets.into_names());
             self.index = 0;
         }
     }
+}
+
+/// Anything that is not a URL is left alone, so that the client reports it.
+fn normalize(mut targets: Vec<String>) -> Vec<String> {
+    for target in &mut targets {
+        if let Ok(url) = url::Url::parse(target) {
+            *target = url.into();
+        }
+    }
+    targets
 }
 
 /// Per-core factory for [`RequestGenerator`]s over HTTP requests.

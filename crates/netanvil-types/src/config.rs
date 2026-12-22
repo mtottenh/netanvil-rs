@@ -242,8 +242,9 @@ impl Default for DnsProtocolConfig {
     }
 }
 
-/// Redis test options.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Redis test options. The password is left out of the `Debug` output, which
+/// ends up in logs.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RedisProtocolConfig {
     /// Optional AUTH password.
     pub password: Option<String>,
@@ -253,6 +254,23 @@ pub struct RedisProtocolConfig {
     pub command: String,
     /// Arguments sent when no plugin is configured.
     pub args: Vec<String>,
+}
+
+impl std::fmt::Debug for RedisProtocolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            password,
+            db,
+            command,
+            args,
+        } = self;
+        f.debug_struct("RedisProtocolConfig")
+            .field("password", &password.as_ref().map(|_| "[redacted]"))
+            .field("db", db)
+            .field("command", command)
+            .field("args", args)
+            .finish()
+    }
 }
 
 impl Default for RedisProtocolConfig {

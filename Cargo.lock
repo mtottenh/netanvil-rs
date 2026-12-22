@@ -2760,7 +2760,9 @@ dependencies = [
  "netanvil-core",
  "netanvil-distributed",
  "netanvil-runner",
+ "netanvil-test-servers",
  "netanvil-types",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -2878,6 +2880,7 @@ dependencies = [
  "tokio-rustls",
  "tower-service",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2968,6 +2971,8 @@ dependencies = [
 name = "netanvil-runner"
 version = "0.1.36"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
  "flume 0.11.1",
  "netanvil-core",
  "netanvil-dns",
@@ -3041,6 +3046,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
  "utoipa",
 ]
 

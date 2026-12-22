@@ -54,6 +54,7 @@ pub use traits::{
     RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
+pub use validation::{check_rps, MAX_RPS, MIN_RPS};
 
 #[cfg(test)]
 mod tests {

@@ -2,7 +2,7 @@
 
 pub mod aggregate;
 pub mod collector;
-pub mod encoding;
+mod encoding;
 pub mod health;
 pub mod histogram;
 

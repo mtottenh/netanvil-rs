@@ -2888,10 +2888,12 @@ dependencies = [
 name = "netanvil-metrics"
 version = "0.1.36"
 dependencies = [
+ "base64 0.22.1",
  "hdrhistogram",
  "libc",
  "md5",
  "netanvil-types",
+ "serde",
  "tracing",
 ]
 
@@ -2950,6 +2952,7 @@ dependencies = [
 name = "netanvil-proto"
 version = "0.1.36"
 dependencies = [
+ "netanvil-metrics",
  "netanvil-types",
  "rustls",
  "rustls-pemfile",

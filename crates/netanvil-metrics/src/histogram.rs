@@ -1,6 +1,7 @@
 //! The histogram layouts shared by collectors and aggregates.
 
 use hdrhistogram::Histogram;
+use serde::{Deserialize, Serialize};
 
 use crate::AggregateMetrics;
 
@@ -19,11 +20,13 @@ pub fn new_latency_histogram() -> Histogram<u64> {
 }
 
 /// The distributions of response times and service times.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatencyHistograms {
     /// From the intended send time to completion.
+    #[serde(with = "crate::encoding::base64_v2")]
     pub response_time: Histogram<u64>,
     /// From the start of execution to completion.
+    #[serde(with = "crate::encoding::base64_v2")]
     pub service_time: Histogram<u64>,
 }
 

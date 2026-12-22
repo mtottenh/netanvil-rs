@@ -89,6 +89,9 @@ impl SharedState {
             latency_p50_ms: update.window.latency_p50_ns.unwrap_or(0) as f64 / 1_000_000.0,
             latency_p90_ms: update.window.latency_p90_ns.unwrap_or(0) as f64 / 1_000_000.0,
             latency_p99_ms: update.window.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0,
+            service_time_p50_ms: update.window.service_time_p50_ns.unwrap_or(0) as f64 / 1e6,
+            service_time_p90_ms: update.window.service_time_p90_ns.unwrap_or(0) as f64 / 1e6,
+            service_time_p99_ms: update.window.service_time_p99_ns.unwrap_or(0) as f64 / 1e6,
             elapsed_secs: update.elapsed.as_secs_f64(),
             remaining_secs: update.remaining.as_secs_f64(),
             bytes_sent: update.total_bytes_sent,
@@ -176,6 +179,7 @@ mod tests {
                 latency_p50_ns: Some(5_000_000),
                 latency_p90_ns: Some(10_000_000),
                 latency_p99_ns: Some(20_000_000),
+                service_time_p99_ns: Some(15_000_000),
                 ..Default::default()
             },
             latency_buckets: vec![(0.005, 100), (0.01, 500), (f64::INFINITY, 9500)],
@@ -191,6 +195,9 @@ mod tests {
         let m = state.get_metrics().expect("metrics should be present");
         assert!(m.total_requests > 0);
         assert!(m.current_rps > 0.0);
+        assert_eq!(m.service_time_p99_ms, 15.0);
+        let prometheus = crate::handlers::build_prometheus_body(&state);
+        assert!(prometheus.contains("\nnetanvil_service_time_p99_seconds 0.015"));
 
         // Reset (simulates test completion).
         state.reset_metrics();

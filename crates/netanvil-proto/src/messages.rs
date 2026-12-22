@@ -25,6 +25,13 @@ pub struct MetricsView {
     pub latency_p50_ms: f64,
     pub latency_p90_ms: f64,
     pub latency_p99_ms: f64,
+    /// Latency without the time that requests waited inside the client.
+    #[serde(default)]
+    pub service_time_p50_ms: f64,
+    #[serde(default)]
+    pub service_time_p90_ms: f64,
+    #[serde(default)]
+    pub service_time_p99_ms: f64,
     pub elapsed_secs: f64,
     pub remaining_secs: f64,
     /// Total bytes sent across all cores (cumulative).
@@ -176,6 +183,9 @@ mod tests {
             latency_p50_ms: 1.0,
             latency_p90_ms: 2.0,
             latency_p99_ms: 3.0,
+            service_time_p50_ms: 0.0,
+            service_time_p90_ms: 0.0,
+            service_time_p99_ms: 0.0,
             elapsed_secs: 10.0,
             remaining_secs: 0.0,
             bytes_sent: 0,

@@ -51,11 +51,14 @@ impl RequestGenerator for SimpleGenerator {
     }
 }
 
-/// Anything that is not a URL is left alone, so that the client reports it.
+/// Rewrites only what is not in that form yet. Anything that is not a URL at
+/// all is left alone, so that the client reports it.
 fn normalize(mut targets: Vec<String>) -> Vec<String> {
     for target in &mut targets {
-        if let Ok(url) = url::Url::parse(target) {
-            *target = url.into();
+        if target.parse::<http::Uri>().is_err() {
+            if let Ok(url) = url::Url::parse(target) {
+                *target = url.into();
+            }
         }
     }
     targets

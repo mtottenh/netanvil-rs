@@ -10,13 +10,18 @@ use std::sync::Once;
 pub fn cap_memory() {
     static CAP: Once = Once::new();
     CAP.call_once(|| {
-        let bytes = 3 << 30;
-        let limit = libc::rlimit {
-            rlim_cur: bytes,
-            rlim_max: bytes,
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
         };
-        // SAFETY: `limit` is a valid rlimit for the duration of the call.
-        let result = unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) };
+        // SAFETY: `limit` is a valid rlimit for the duration of both calls.
+        let result = unsafe {
+            libc::getrlimit(libc::RLIMIT_DATA, &mut limit);
+            // Keep a lower limit from outside, which must not be raised.
+            limit.rlim_max = limit.rlim_max.min(3 << 30);
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_DATA, &limit)
+        };
         assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
     });
 }

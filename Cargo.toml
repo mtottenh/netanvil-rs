@@ -48,7 +48,7 @@ default-members = [
 version = "0.1.36"
 edition = "2021"
 authors = ["NetAnvil-RS Contributors"]
-license = "MIT OR Apache-2.0"
+license = "MIT"
 rust-version = "1.75"
 
 [workspace.dependencies]

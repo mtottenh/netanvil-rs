@@ -25,7 +25,9 @@
 mod plugin;
 mod prepare;
 
-use netanvil_core::{EventRecorderFactory, ProgressUpdate, TestResult, WorkerCommand};
+use netanvil_core::{
+    AggregateMetrics, EventRecorderFactory, ProgressUpdate, TestResult, WorkerCommand,
+};
 use netanvil_types::{Result, TestConfig};
 
 pub use prepare::{prepare, PreparedTest};
@@ -40,6 +42,9 @@ pub struct Hooks {
     commands: Option<flume::Receiver<WorkerCommand>>,
     pushed_signals: Option<netanvil_core::SignalSourceFn>,
     ready: Option<flume::Sender<()>>,
+    start_gate: Option<flume::Receiver<()>>,
+    on_window: Option<netanvil_core::WindowCallback>,
+    on_drain: Option<Box<dyn FnOnce()>>,
     event_recorder: Option<EventRecorderFactory>,
 }
 
@@ -66,10 +71,31 @@ impl Hooks {
         self
     }
 
-    /// Sent to once the coordinator accepts commands. Dropped without a
+    /// Sent to once every I/O worker has built its generator. Dropped without a
     /// message when the test cannot start.
     pub fn ready(mut self, tx: flume::Sender<()>) -> Self {
         self.ready = Some(tx);
+        self
+    }
+
+    /// Generate no load before a message arrives here, however long that takes.
+    /// Closing the channel cancels the test.
+    pub fn start_gate(mut self, rx: flume::Receiver<()>) -> Self {
+        self.start_gate = Some(rx);
+        self
+    }
+
+    /// Called on every coordinator tick, before `on_progress`, with everything
+    /// measured since the last tick.
+    pub fn on_window(mut self, callback: impl FnMut(&AggregateMetrics) + 'static) -> Self {
+        self.on_window = Some(Box::new(callback));
+        self
+    }
+
+    /// Called when no more requests are sent and the wait for outstanding ones
+    /// begins.
+    pub fn on_drain(mut self, callback: impl FnOnce() + 'static) -> Self {
+        self.on_drain = Some(Box::new(callback));
         self
     }
 

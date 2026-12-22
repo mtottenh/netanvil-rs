@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use netanvil_metrics::LatencyHistograms;
 use netanvil_types::SaturationInfo;
 use serde::Serialize;
 
@@ -41,6 +42,9 @@ pub struct TestResult {
     pub service_time_p99: Duration,
     #[serde(serialize_with = "ser_duration_secs")]
     pub service_time_max: Duration,
+    /// Requests that failed because they took longer than the request timeout.
+    /// Part of `total_errors`.
+    pub timeouts: u64,
     /// Requests that were sent or queued, but had no outcome when the drain
     /// timeout expired. Not part of `total_requests`.
     pub abandoned_requests: u64,
@@ -56,6 +60,20 @@ pub struct TestResult {
     pub throughput_recv_mbps: f64,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,
+    /// What the percentiles were read from, for merging with other results.
+    #[serde(skip)]
+    pub histograms: LatencyHistograms,
+}
+
+impl TestResult {
+    /// The generator failed every time, so the target was never involved.
+    pub(crate) fn generated_nothing(&self) -> bool {
+        self.generator_errors > 0
+            && self.total_requests == 0
+            && self.abandoned_requests == 0
+            && self.saturation.in_flight_drops == 0
+            && self.saturation.backpressure_drops == 0
+    }
 }
 
 fn ser_duration_secs<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {

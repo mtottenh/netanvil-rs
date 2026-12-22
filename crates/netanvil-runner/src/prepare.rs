@@ -276,6 +276,15 @@ where
             if let Some(tx) = hooks.ready {
                 builder = builder.ready_signal(tx);
             }
+            if let Some(rx) = hooks.start_gate {
+                builder = builder.start_gate(rx);
+            }
+            if let Some(callback) = hooks.on_window {
+                builder = builder.on_window(callback);
+            }
+            if let Some(callback) = hooks.on_drain {
+                builder = builder.on_drain(callback);
+            }
             builder.run()
         }),
     })

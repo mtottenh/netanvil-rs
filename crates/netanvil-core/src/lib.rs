@@ -24,6 +24,9 @@ pub type SignalSourceFn = Box<dyn FnMut() -> Vec<(String, f64)>>;
 /// A closure invoked each coordinator tick with live progress.
 pub type ProgressCallback = Box<dyn FnMut(&coordinator::ProgressUpdate)>;
 
+/// Callback invoked each coordinator tick with what was measured since the last one.
+pub type WindowCallback = Box<dyn FnMut(&AggregateMetrics)>;
+
 /// A factory closure that creates a [`netanvil_types::RequestGenerator`] per core
 pub type GenericGeneratorFactory<S> =
     Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestGenerator<Spec = S>> + Send + Sync>;
@@ -46,7 +49,7 @@ pub use coordinator::ProgressUpdate;
 pub use engine::{GenericTestBuilder, TestOptions};
 pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
-pub use netanvil_metrics::HealthCounters;
+pub use netanvil_metrics::{AggregateMetrics, HealthCounters, LatencyHistograms};
 pub use report::{ProgressLine, Report};
 pub use result::TestResult;
 pub use scheduler::{ConstantRateScheduler, PoissonScheduler};

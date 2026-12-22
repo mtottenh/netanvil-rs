@@ -9,3 +9,4 @@ pub mod histogram;
 pub use aggregate::AggregateMetrics;
 pub use collector::HdrMetricsCollector;
 pub use health::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
+pub use histogram::LatencyHistograms;

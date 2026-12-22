@@ -6,7 +6,7 @@ use netanvil_types::config::SignalAggregation;
 use netanvil_types::metrics::ResponseSignalAccumulator;
 use netanvil_types::{MetricsSnapshot, MetricsSummary};
 
-use crate::histogram::{merge_saturating, new_latency_histogram, new_size_histogram};
+use crate::histogram::{merge_saturating, new_latency_histogram, new_size_histogram, quantile_ns};
 
 /// Aggregated metrics from multiple sources (cores or nodes).
 ///
@@ -271,8 +271,6 @@ impl AggregateMetrics {
         };
 
         let secs = window_duration.as_secs_f64().max(0.001);
-        // An empty histogram reports 0, which would read as an instant response.
-        let quantile = |h: &Histogram<u64>, q| (!h.is_empty()).then(|| h.value_at_quantile(q));
 
         MetricsSummary {
             total_requests: self.total_requests,
@@ -283,12 +281,12 @@ impl AggregateMetrics {
                 0.0
             },
             request_rate: self.total_requests as f64 / secs,
-            latency_p50_ns: quantile(&self.histogram, 0.50),
-            latency_p90_ns: quantile(&self.histogram, 0.90),
-            latency_p99_ns: quantile(&self.histogram, 0.99),
-            service_time_p50_ns: quantile(&self.service_time_histogram, 0.50),
-            service_time_p90_ns: quantile(&self.service_time_histogram, 0.90),
-            service_time_p99_ns: quantile(&self.service_time_histogram, 0.99),
+            latency_p50_ns: quantile_ns(&self.histogram, 0.50),
+            latency_p90_ns: quantile_ns(&self.histogram, 0.90),
+            latency_p99_ns: quantile_ns(&self.histogram, 0.99),
+            service_time_p50_ns: quantile_ns(&self.service_time_histogram, 0.50),
+            service_time_p90_ns: quantile_ns(&self.service_time_histogram, 0.90),
+            service_time_p99_ns: quantile_ns(&self.service_time_histogram, 0.99),
             window_duration,
             bytes_sent: self.bytes_sent,
             bytes_received: self.bytes_received,
@@ -296,6 +294,7 @@ impl AggregateMetrics {
             throughput_recv_bps: Some(self.bytes_received as f64 / secs),
             external_signals: self.compute_response_signals(),
             timeout_count: self.timeout_count,
+            generator_errors: self.generator_errors,
             in_flight_drops: self.in_flight_drops,
             // A gauge, which cannot be aggregated over time. Set by the caller.
             in_flight: None,

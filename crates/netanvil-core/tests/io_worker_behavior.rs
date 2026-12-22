@@ -739,3 +739,30 @@ fn returned_snapshots_reach_the_collector() {
     assert_eq!(run_with_spy(config, false), 3);
     driver.join().unwrap();
 }
+
+#[test]
+fn the_first_window_does_not_include_the_setup_time() {
+    let (control_tx, control_rx) = flume::unbounded();
+    let (fire_tx, fire_rx) = flume::bounded(1);
+    let driver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        control_tx
+            .send(WorkerControl::Start {
+                at: start,
+                measure_from: start,
+            })
+            .unwrap();
+        fire_tx.send(due_now()).unwrap();
+        start
+    });
+    let snapshots = run_worker(
+        |config| config.control_rx = control_rx,
+        fire_rx,
+        None,
+        |_, _| std::future::ready(()),
+    );
+    let start = driver.join().unwrap();
+    assert_eq!(outcomes(&snapshots).0, 1);
+    assert!(snapshots[0].window_start >= start);
+}

@@ -81,6 +81,8 @@ The following rate-mode flags are documented in full in
 	Requests beyond the limit are dropped and counted in the results.
 	_auto_ allows for as many as the rate and *--timeout* can produce, between
 	1024 and 4096. Default: _auto_.
+	Raise it for a slow server at a high rate: about rate × latency / cores
+	requests are in flight on each core.
 
 # PROTOCOL OPTIONS
 

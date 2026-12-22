@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::coordinator::ProgressUpdate;
 use crate::result::TestResult;
+use netanvil_types::{SaturationAssessment, SaturationInfo, ServerSignal};
 
 /// A formatted report of test results.
 ///
@@ -138,18 +139,7 @@ impl fmt::Display for Report<'_> {
             )?;
         }
 
-        use netanvil_types::SaturationAssessment;
-        let assessment = match s.assessment {
-            SaturationAssessment::Healthy => None,
-            SaturationAssessment::ClientSaturated => {
-                Some("CLIENT SATURATED — add more cores or nodes")
-            }
-            SaturationAssessment::ServerSaturated => {
-                Some("SERVER SATURATED — it fails, stalls or answers slowly")
-            }
-            SaturationAssessment::BothSaturated => Some("CLIENT+SERVER SATURATED"),
-        };
-        if let Some(assessment) = assessment {
+        if let Some(assessment) = describe_assessment(s) {
             writeln!(f)?;
             writeln!(f, "  Assessment:      {assessment}")?;
         }
@@ -202,14 +192,46 @@ impl fmt::Display for ProgressLine<'_> {
         }
 
         // Show saturation warning inline when detected
-        use netanvil_types::SaturationAssessment;
         match u.saturation.assessment {
             SaturationAssessment::ClientSaturated => write!(f, "  [CLIENT SATURATED]")?,
+            SaturationAssessment::ServerSaturated if u.saturation.only_in_flight_limit() => {
+                write!(f, "  [IN-FLIGHT LIMIT]")?
+            }
             SaturationAssessment::ServerSaturated => write!(f, "  [SERVER SATURATED]")?,
             SaturationAssessment::BothSaturated => write!(f, "  [CLIENT+SERVER SATURATED]")?,
             SaturationAssessment::Healthy => {}
         }
         Ok(())
+    }
+}
+
+/// `None` if there is nothing to complain about.
+fn describe_assessment(s: &SaturationInfo) -> Option<String> {
+    const CLIENT: &str = "CLIENT SATURATED — add more cores or nodes";
+    let server = if s.only_in_flight_limit() {
+        "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
+         were unanswered; if the server is just slow, raise --max-in-flight"
+            .to_string()
+    } else {
+        let signals: Vec<_> = s.server_signals.iter().map(describe_signal).collect();
+        format!("SERVER SATURATED — {}", signals.join(", "))
+    };
+    match s.assessment {
+        SaturationAssessment::Healthy => None,
+        SaturationAssessment::ClientSaturated => Some(CLIENT.to_string()),
+        SaturationAssessment::ServerSaturated => Some(server),
+        SaturationAssessment::BothSaturated => Some(format!("{CLIENT}\n{:19}{server}", "")),
+    }
+}
+
+fn describe_signal(signal: &ServerSignal) -> &'static str {
+    match signal {
+        ServerSignal::Errors => "it fails requests",
+        ServerSignal::SlowResponses => "it answers slowly",
+        ServerSignal::InFlightLimit => "the in-flight limit was reached",
+        ServerSignal::NoResponses => "it stopped answering",
+        // Slow requests and a short drain timeout have the same effect.
+        ServerSignal::Unfinished => "many requests were unfinished at the end of the test",
     }
 }
 

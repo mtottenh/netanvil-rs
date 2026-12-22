@@ -448,9 +448,16 @@ fn a_stop_during_setup_is_honoured_at_once() {
 fn a_test_nobody_waits_for_is_not_started() {
     let (ready_tx, ready_rx) = flume::bounded(1);
     drop(ready_rx);
-    let error = TestBuilder::new(an_hour_at(100.0), |_| MockExecutor::instant())
-        .ready_signal(ready_tx)
-        .run()
+    let (result_tx, result_rx) = flume::bounded(1);
+    std::thread::spawn(move || {
+        let result = TestBuilder::new(an_hour_at(100.0), |_| MockExecutor::instant())
+            .ready_signal(ready_tx)
+            .run();
+        let _ = result_tx.send(result);
+    });
+    let error = result_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the test was started")
         .unwrap_err();
     assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
 }
@@ -586,4 +593,55 @@ fn connections_of_abandoned_requests_are_closed() {
 #[test]
 fn idle_connections_are_closed() {
     assert_eq!(abandoned_after_closing_all_connections(true), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Servers that stop answering
+// ---------------------------------------------------------------------------
+
+/// Answers at once, but no request that starts later than `healthy_for` after
+/// the first one.
+struct StallingExecutor {
+    healthy_for: Duration,
+    first: std::cell::OnceCell<Instant>,
+}
+
+impl RequestExecutor for StallingExecutor {
+    type Spec = HttpRequestSpec;
+    type PacketSource = netanvil_types::NoopPacketSource;
+
+    async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
+        if self.first.get_or_init(Instant::now).elapsed() > self.healthy_for {
+            std::future::pending::<()>().await;
+        }
+        MockExecutor::instant().execute(spec, context).await
+    }
+}
+
+#[test]
+fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
+    use netanvil_types::{SaturationAssessment, ServerSignal};
+
+    let config = TestConfig {
+        duration: Duration::from_secs(4),
+        control_interval: Duration::from_secs(1),
+        drain_timeout: Some(Duration::from_millis(100)),
+        ..one_second_at(200.0)
+    };
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ticks = seen.clone();
+    let result = TestBuilder::new(config, |_| StallingExecutor {
+        healthy_for: Duration::from_millis(1500),
+        first: Default::default(),
+    })
+    .on_progress(move |p| ticks.borrow_mut().push(p.saturation.server_signals.clone()))
+    .run()
+    .unwrap();
+
+    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.saturation.server_signals, [ServerSignal::Unfinished]);
+    assert_ne!(result.saturation.assessment, SaturationAssessment::Healthy);
+    let ticks = seen.borrow();
+    assert!(ticks[0].is_empty(), "{ticks:?}");
+    assert_eq!(*ticks.last().unwrap(), [ServerSignal::NoResponses]);
 }

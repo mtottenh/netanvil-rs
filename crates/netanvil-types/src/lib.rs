@@ -36,7 +36,8 @@ pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
     CpuAffinityCounters, HealthCounters, MetricsSnapshot, MetricsSummary, PacketCounterDeltas,
-    RateDecision, SaturationAssessment, SaturationInfo, TcpHealthCounters, TcpHealthSnapshot,
+    RateDecision, SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthCounters,
+    TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use redis_spec::RedisRequestSpec;

@@ -24,7 +24,7 @@ report viewer reads from *--results-dir* to render per-test summaries.
 
 *--workers* _HOSTS_
 	Comma-separated list of agent addresses (_host:port_). The daemon
-	connects to these agents once on startup and reuses them for every test.
+	contacts them at the start of every test.
 
 # SERVER OPTIONS
 
@@ -32,8 +32,9 @@ report viewer reads from *--results-dir* to render per-test summaries.
 	HTTP API listen address. Default: _0.0.0.0:8080_.
 
 *--results-dir* _DIR_
-	Directory where completed test results (metrics, configs, traces) are
-	stored. Each test produces a timestamped subdirectory. Default:
+	Directory where tests and their results are stored, each as one JSON
+	file. After a restart, the daemon runs the tests that were still queued
+	and marks one that was running as failed. Default:
 	_/opt/netanvil-rs/results_.
 
 *--max-results* _N_
@@ -66,8 +67,8 @@ HTTP API; deploy behind a reverse proxy for that.
 # EXTERNAL METRICS
 
 *--external-metrics-url* _URL_
-	Optional URL to poll for external metrics during tests. Available to
-	tests submitted via the HTTP API as an additional constraint input.
+	Optional URL to poll for external metrics during tests that do not have
+	an _external_metrics_url_ of their own.
 
 *--external-metrics-field* _FIELD_
 	JSON field name to extract from *--external-metrics-url* responses.
@@ -76,17 +77,25 @@ HTTP API; deploy behind a reverse proxy for that.
 
 The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 
-- *POST /tests* -- submit a new test specification (JSON body matching the
-  fields accepted by *netanvil-cli-leader*(1)).
-- *GET /tests* -- list queued, running, and completed tests.
+- *POST /tests* -- submit a new test specification (JSON). Required are
+  _targets_, _duration_ and _rate_. Among the optional fields are _timeout_,
+  _drain_timeout_, _max_in_flight_, _max_requests_, _autostop_threshold_,
+  _external_metrics_url_ with _external_metrics_field_, and
+  _response_signal_headers_.
+- *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
+  _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
+  the test to its end.
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one.
-- *GET /results/{id}* -- fetch the persisted result payload.
+- *GET /tests/{id}/result* -- fetch the result, also that of a test which was
+  cancelled or during which an agent failed. It has the state of each agent.
+- *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
+  _Unreachable_ as _state_.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
   *--metrics-port*).
 
-See the *netanvil-api* crate source for the authoritative endpoint list and
+See the *netanvil-distributed* crate source for the authoritative endpoint list and
 request/response schemas.
 
 # ENVIRONMENT
@@ -106,7 +115,7 @@ Production deployment with mTLS to agents and dedicated metrics port:
 
 Submit a test via curl:
 
-	curl -X POST http://localhost:8080/tests -H 'Content-Type: application/json' -d '{"url": ["http://target:8080/"], "rps": 1000, "duration": "5m", "rate_mode": "adaptive", "latency_limit": 300}'
+	curl -X POST http://localhost:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}}'
 
 # SEE ALSO
 

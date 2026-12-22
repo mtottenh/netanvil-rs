@@ -308,8 +308,9 @@ during a local test. Exposes live metrics, mid-test rate changes, target/header 
 injection.
 
 **Agent server** (`netanvil-agent`) — started with `netanvil-cli agent`. A long-lived process
-that accepts test commands from a distributed leader or manual operator. Same
-endpoints, plus `POST /test/start` and `POST /stop` for lifecycle management.
+that accepts tests from a distributed leader or a manual operator. Same
+endpoints, plus `POST /test/start` and `POST /stop` for operators and
+`POST /cluster/...` for leaders (see [Distributed testing](#distributed-testing)).
 `POST /test/start` answers once the test is running: 400 with the reason if the
 configuration cannot run on this node, 409 if a test is already running. A test
 that is not running after 30 seconds, or whose client goes away before that, is
@@ -391,16 +392,17 @@ new window in which nothing happened.
 
 **Lease.** Every valid request for a test renews its lease. An agent that hears
 nothing from its leader for the length of the lease ends the test by itself. The
-lease lasts three and a half control intervals, but at least 5 seconds. The leader applies
-the same time in the other direction: an agent may miss some requests, and is
-only given up when it was silent for the length of the lease. Its share of the
-load goes to the other agents then and not earlier, because until that moment it
-is probably still sending.
+lease lasts three and a half control intervals, but at least 5 seconds. The
+leader applies the same time in the other direction: an agent may miss some
+requests, and is only given up when it was silent for the length of the lease.
+Its share of the load goes to the other agents then and not earlier, because
+until that moment it is probably still sending. An agent that was given up does
+not come back into the test: it has ended it.
 
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
-have been started. An agent can end a test in any phase; it is `finished` then,
+are ready and it tells them to start. An agent can end a test in any phase; it is `finished` then,
 and the report carries the reason. A finished test does not occupy the agent, but
 its result stays available until the next one is prepared.
 
@@ -426,7 +428,8 @@ spends space on the range of values that occurred. Agents measure in windows of
 one second, whatever the control interval of the test.
 
 Response header signals are extracted by the agents and combined by the leader
-according to their aggregation. Signals from outside (`--external-metrics-url`,
+according to their aggregation; a maximum is that of the latest one-second
+window. Signals from outside (`--external-metrics-url`,
 `PUT /tests/{id}/signal`) go to the leader only.
 
 `max_requests`, the error thresholds and `target_bytes` apply to the whole
@@ -459,7 +462,9 @@ generator failed every time and nothing was sent has failed.
 
 The leader stores each change of a test's status before acting on it. After a
 restart it runs the tests that were still queued, and marks one that was running
-as failed; the agents have ended it when its lease expired.
+as failed; the agents end it when its lease expires. Every test is one file in
+the results directory. The list of tests is read from these files at the start,
+so there is no index that could disagree with them.
 
 ### Operating an agent without a leader
 
@@ -497,12 +502,12 @@ netanvil-cli            CLI entry point.
 Dependencies flow in one direction:
 
 ```
-types ── proto
-  └───── metrics ── core
+types ── metrics ── core
+           └─────── proto
 core, protocol crates, plugin crates, events ── runner
 core, proto ── api
 runner, api, proto ── agent
-core, proto ── distributed
+core, metrics, proto ── distributed
 everything ── cli
 ```
 

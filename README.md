@@ -84,7 +84,7 @@ runs the controller and distributes the resulting rate across agents each tick.
 For repeated or API-driven tests, run the leader as a long-lived server:
 
 ```
-netanvil-cli server --workers 10.0.0.2:9090,10.0.0.3:9090
+netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090
 ```
 
 Submit tests via the HTTP API:
@@ -92,13 +92,13 @@ Submit tests via the HTTP API:
 ```
 curl -X POST http://leader:8080/tests \
   -H 'Content-Type: application/json' \
-  -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"mode":"static","rps":5000}}'
+  -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"type":"Static","rps":5000}}'
 ```
 
 The server queues tests and runs them sequentially. While a test is running you
 can poll progress, push external signals, freeze/release the rate, or update
 controller parameters through the REST API. See `GET /tests/{id}/metrics` for
-live per-node breakdowns.
+live totals, and `GET /metrics/prometheus` for a per-node breakdown.
 
 Key API endpoints:
 
@@ -134,12 +134,13 @@ netanvil-cli leader --workers 10.0.0.2:9090 \
 ### Rate distribution
 
 Each control-loop tick the leader computes a new target RPS (via the configured
-rate controller) and splits it across agents weighted by core count. For
+rate controller) and splits it across agents weighted by the I/O workers they run. For
 example, three agents with 4, 8, and 4 cores receiving a total target of
 1000 RPS would get 250, 500, and 250 RPS respectively.
 
-If an agent becomes unreachable it is marked failed and excluded from future
-ticks. The remaining agents absorb its share of the load.
+An agent that cannot keep up gets less, and the others more. If an agent stops
+answering for about three control intervals, the remaining agents absorb its
+share of the load, and the test is reported as failed together with its result.
 
 ## Documentation
 

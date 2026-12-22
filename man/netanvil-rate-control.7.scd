@@ -226,10 +226,11 @@ and _smoothing_ to the range from 0.001 to 1.
 
 ## Distributed tests
 
-The leader runs the controller on what all agents that answer have measured since
-the last control interval: the sum of their requests, errors and timeouts, and
-the highest of their percentiles. Agents measure in windows of their own, so the
-leader assumes that metrics are two control intervals older than in a local test.
+The leader runs the controller on what all agents together have measured since
+their last reports. Percentiles are those of all requests of all agents. If no
+agent has reported anything new, the rate stays as it is. Agents measure in
+windows of one second, so the leader assumes that metrics are two seconds older
+than in a local test.
 
 # EXTERNAL SIGNALS
 

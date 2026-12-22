@@ -48,8 +48,8 @@ For a long-running daemon with an HTTP API and test queue, see
 # TEST DURATION AND RATE
 
 *--rps* _N_
-	Target requests per second, *total across all agents*. Each agent gets
-	_rps / len(workers)_. Default: _100_.
+	Target requests per second, *total across all agents*. Each agent gets a
+	share in proportion to its I/O workers. Default: _100_.
 
 *--duration* _DURATION_
 	Test duration. Default: _10s_.
@@ -75,6 +75,17 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 
 *--timeout* _DURATION_
 	Per-request timeout. Default: _30s_.
+
+*--drain-timeout* _DURATION_
+	How long each agent waits for in-flight requests at the end of the
+	test. Requests that are still unfinished then are reported as abandoned.
+	Default: slightly more than *--timeout*, at most _10s_.
+
+*--max-in-flight* _LIMIT_
+	Maximum concurrent requests per core of each agent: _auto_, _unlimited_
+	or a number. Requests beyond the limit are dropped and counted in the
+	results. _auto_ allows for as many as the rate and *--timeout* can
+	produce, between 1024 and 4096. Default: _auto_.
 
 # PROTOCOL OPTIONS
 
@@ -133,6 +144,19 @@ are provided. Both the leader and every agent must be configured consistently.
 *--control-trace* _FILE_
 	Record per-tick controller decisions to a JSONL file. See
 	*netanvil-rate-control*(7).
+
+# AGENT FAILURES
+
+Every agent has to take part. If one cannot be reached, runs another release
+with a different protocol, has the same *--node-id* as another or rejects the
+test, no load is generated and the command names each such agent.
+
+An agent that fails during the test, or that does not answer for three and a
+half control intervals (10.5 seconds), is replaced by the others, which take
+over its load. The test then counts as failed: the command prints the result,
+with the state of each agent, and exits with a non-zero status.
+
+Agents stop by themselves if the leader disappears.
 
 # EXAMPLES
 

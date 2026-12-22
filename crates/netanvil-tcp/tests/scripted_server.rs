@@ -420,9 +420,17 @@ async fn first_byte_of_an_echo_that_overlaps_the_write_is_timed() {
         echo(s, |s, data| s.write_all(data))
     });
     let payload = vec![0; 16 * 1024 * 1024];
-    let r = run_ok(&pool_of(1, TIMEOUT), &echo_spec(server.addr, &payload)).await;
-    assert!(r.timing.time_to_first_byte >= pause, "{:?}", r.timing);
-    assert!(r.timing.content_transfer >= pause / 2, "{:?}", r.timing);
+    let (executor, spec) = (pool_of(1, TIMEOUT), echo_spec(server.addr, &payload));
+    let results = join_all((0..2).map(|_| run_ok(&executor, &spec))).await;
+    let first = &results[0].timing;
+    assert!(first.time_to_first_byte >= pause, "{first:?}");
+    assert!(first.content_transfer >= pause / 2, "{first:?}");
+    // The wait for the connection is not part of it.
+    let second = &results[1].timing;
+    assert!(
+        second.time_to_first_byte + pause <= second.total,
+        "{second:?}"
+    );
 }
 
 #[compio::test]

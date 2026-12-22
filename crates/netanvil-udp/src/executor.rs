@@ -327,9 +327,18 @@ impl UdpExecutor {
         let mut acquire = pin!(self.exclusive.acquire(&key));
         // Each waiting request reclaims one socket at most, so there are never
         // more reclaimed than needed.
-        while let Some(overdue_at) = self.longest_waiting_overdue_at() {
-            if overdue_at <= Instant::now() {
+        loop {
+            let now = Instant::now();
+            // Nobody waits for a reply while all sockets are still being opened
+            // or written to.
+            let overdue_at = self
+                .longest_waiting_overdue_at()
+                .unwrap_or(now + self.config.loss_timeout);
+            if overdue_at <= now {
                 self.reclaim_longest_waiting();
+                break;
+            }
+            if overdue_at >= deadline {
                 break;
             }
             if let Ok(checkout) = timeout_at(overdue_at, acquire.as_mut()).await {

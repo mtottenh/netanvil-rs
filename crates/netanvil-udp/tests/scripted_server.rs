@@ -449,9 +449,11 @@ async fn running_out_of_sockets_is_reported_long_before_the_timeout() {
     });
     let spec = spec(server.addr, b"ping");
     let tasks: FuturesUnordered<_> = (0..10).map(|_| run(&executor, &spec)).collect();
-    // Two are sent, two take over their sockets, and nothing is left for six.
-    // The last two would wait for the request timeout.
+    // Most take a socket over from an earlier one. The last two that do would
+    // wait for the request timeout.
+    let start = Instant::now();
     let results: Vec<_> = tasks.take(8).collect().await;
+    assert!(start.elapsed() < Duration::from_secs(20));
     let exhausted = results
         .iter()
         .filter(|r| {

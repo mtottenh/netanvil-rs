@@ -636,10 +636,10 @@ fn per_core_files_are_independent() {
     let recorder_0 = factory(0);
     let recorder_1 = factory(1);
 
-    recorder_0.record(&make_simple_result(0 * 1_000_000_000 + 1, 200));
-    recorder_0.record(&make_simple_result(0 * 1_000_000_000 + 2, 200));
+    recorder_0.record(&make_simple_result(1, 200));
+    recorder_0.record(&make_simple_result(2, 200));
 
-    recorder_1.record(&make_simple_result(1 * 1_000_000_000 + 1, 404));
+    recorder_1.record(&make_simple_result(1_000_000_000 + 1, 404));
 
     drop(recorder_0);
     drop(recorder_1);
@@ -694,11 +694,13 @@ fn timestamps_are_epoch_microseconds() {
         intended.value(0)
     );
 
-    // scheduling_delay_us should be 0 since intended == actual in our test fixture
-    let delay = col_u64(batch, "scheduling_delay_us");
-    assert_eq!(
-        delay.value(0),
-        0,
-        "delay should be 0 when intended == actual"
-    );
+    // Every scheduling-delay component should be 0, since the fixture uses the
+    // same instant for intended, sent, actual and dispatch times.
+    for column in ["timer_lag_us", "channel_transit_us", "dispatch_gap_us"] {
+        assert_eq!(
+            col_u64(batch, column).value(0),
+            0,
+            "{column} should be 0 when intended == actual"
+        );
+    }
 }

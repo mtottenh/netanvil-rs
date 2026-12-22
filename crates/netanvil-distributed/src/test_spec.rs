@@ -598,6 +598,7 @@ mod tests {
             max_requests: None,
             autostop_threshold: None,
             health_sample_rate: 0.0,
+            control_trace: None,
         };
         let summary = spec.summary();
         assert!(summary.contains("Adaptive"), "got: {summary}");
@@ -625,6 +626,7 @@ mod tests {
             max_requests: None,
             autostop_threshold: None,
             health_sample_rate: 0.01,
+            control_trace: None,
         };
         let config = spec.into_config().unwrap();
         assert_eq!(config.duration, Duration::from_secs(120));

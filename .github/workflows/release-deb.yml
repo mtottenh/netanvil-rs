@@ -73,7 +73,7 @@ jobs:
         run: make -C man
 
       - name: Build release binaries
-        run: cargo build --release -p netanvil-cli -p netanvil-test-servers
+        run: cargo build --release --locked -p netanvil-cli -p netanvil-test-servers
 
       - name: Package netanvil-cli
         run: cargo deb -p netanvil-cli --no-build

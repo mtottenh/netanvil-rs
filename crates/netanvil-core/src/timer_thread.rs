@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::scheduler::is_valid_rate;
 use netanvil_types::{
     NextRequest, RequestScheduler, ScheduledRequest, TimerCommand, WorkerControl,
 };
@@ -69,6 +70,10 @@ pub const FIRE_CHANNEL_CAPACITY: usize = 1024;
 /// Final part of every wait that is spent spinning instead of sleeping.
 const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
 
+/// How long the timer may spend on catching up with overdue requests when it is
+/// told to stop. Only reached at rates far beyond what it can dispatch.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// The timer thread's channels to one I/O worker.
 pub struct WorkerLink {
     /// Hot path, bounded: a full channel means the worker cannot keep up, and
@@ -88,6 +93,9 @@ pub struct WorkerLink {
 /// arrives. Commands are handled while waiting for the next event, so they take
 /// effect immediately even at very low rates. Workers are always told to stop
 /// before this function returns.
+///
+/// Requests that are due when `Stop` arrives are still dispatched: that the
+/// timer did not get to them in time must not make them disappear.
 pub fn timer_loop(
     schedulers: Vec<Box<dyn RequestScheduler>>,
     workers: Vec<WorkerLink>,
@@ -101,6 +109,7 @@ pub fn timer_loop(
         schedulers,
         workers: workers.into_iter().map(Some).collect(),
         heap: BinaryHeap::new(),
+        rate_per_worker: 0.0,
         stats,
     };
     let end = timer.run(&cmd_rx);
@@ -140,6 +149,8 @@ struct Timer {
     workers: Vec<Option<WorkerLink>>,
     /// Next event per worker. Workers without a pending event have no entry.
     heap: BinaryHeap<Reverse<(Instant, usize)>>,
+    /// As of the last rate update.
+    rate_per_worker: f64,
     stats: TimerStats,
 }
 
@@ -229,6 +240,13 @@ impl Timer {
                 let per_worker = rps / self.schedulers.len() as f64;
                 tracing::debug!(total_rps = rps, per_worker, "rate update received");
                 let now = Instant::now();
+                if rps == 0.0 {
+                    // Pausing would forget what is overdue.
+                    self.flush_overdue(now);
+                }
+                if is_valid_rate(per_worker) {
+                    self.rate_per_worker = per_worker;
+                }
                 for s in &mut self.schedulers {
                     s.update_rate(per_worker, now);
                 }
@@ -246,8 +264,38 @@ impl Timer {
                 self.broadcast(|| WorkerControl::UpdateMetadata(headers.clone()));
                 None
             }
-            TimerCommand::Stop => Some(End::Stopped),
+            TimerCommand::Stop => {
+                self.flush_overdue(Instant::now());
+                Some(End::Stopped)
+            }
             TimerCommand::Abort => Some(End::Aborted),
+        }
+    }
+
+    /// Dispatch everything that was due before `now`. What cannot be dispatched
+    /// in reasonable time is counted as dropped.
+    fn flush_overdue(&mut self, now: Instant) {
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        while let Some(&Reverse((t, _))) = self.heap.peek() {
+            if t >= now {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            self.dispatch_next();
+        }
+        let skipped: f64 = self
+            .heap
+            .iter()
+            .map(|Reverse((t, _))| now.saturating_duration_since(*t).as_secs_f64())
+            .map(|overdue| (overdue * self.rate_per_worker).ceil())
+            .sum();
+        if skipped > 0.0 {
+            tracing::warn!(skipped, "too many overdue requests, dropping the rest");
+            self.stats
+                .dropped
+                .fetch_add(skipped as u64, Ordering::Relaxed);
         }
     }
 

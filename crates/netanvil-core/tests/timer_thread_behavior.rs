@@ -583,3 +583,65 @@ fn a_disconnected_worker_does_not_stop_the_others() {
     timer.thread.join().unwrap();
     assert_eq!(timer.fire_rxs[0].drain().count(), 20);
 }
+
+/// Run the timer for one worker on this thread, with all commands already
+/// waiting. Returns the dispatched requests and the number of drops.
+fn run_overdue(
+    rps: f64,
+    overdue: Duration,
+    commands: Vec<TimerCommand>,
+    capacity: usize,
+) -> (usize, u64) {
+    let (fire_tx, fire_rx) = flume::bounded(capacity);
+    let (control_tx, _control_rx) = flume::unbounded();
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    for command in commands {
+        cmd_tx.send(command).unwrap();
+    }
+    let stats = TimerStats::new();
+    let scheduler = ConstantRateScheduler::new(rps, Instant::now() - overdue, Some(overdue));
+    let link = WorkerLink {
+        fire_tx,
+        control_tx,
+    };
+    timer_thread::timer_loop(vec![Box::new(scheduler)], vec![link], cmd_rx, stats.clone());
+    let dropped = stats.dropped.load(std::sync::atomic::Ordering::Relaxed);
+    (fire_rx.drain().count(), dropped)
+}
+
+#[test]
+fn requests_overdue_at_the_stop_are_dispatched_or_counted() {
+    let second = Duration::from_secs(1);
+    let stop = || vec![TimerCommand::Stop];
+    assert_eq!(run_overdue(100.0, second, stop(), 1000), (100, 0));
+    assert_eq!(run_overdue(100.0, second, stop(), 30), (30, 70));
+}
+
+#[test]
+fn pausing_does_not_forget_overdue_requests() {
+    let commands = vec![TimerCommand::UpdateRate(0.0), TimerCommand::Stop];
+    let outcome = run_overdue(100.0, Duration::from_secs(1), commands, 1000);
+    assert_eq!(outcome, (100, 0));
+}
+
+#[test]
+fn stopping_does_not_dispatch_what_is_not_due() {
+    let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(
+        ConstantRateScheduler::with_phase(0.001, Instant::now(), None, 0.5),
+    )];
+    let timer = spawn_timer(schedulers, 10);
+    timer.cmd_tx.send(TimerCommand::Stop).unwrap();
+    timer.thread.join().unwrap();
+    assert!(timer.fire_rxs[0].is_empty());
+}
+
+#[test]
+fn an_impossible_backlog_is_counted_without_dispatching_it() {
+    let start = Instant::now();
+    let commands = vec![TimerCommand::UpdateRate(1e9), TimerCommand::Stop];
+    let (dispatched, dropped) = run_overdue(1e9, Duration::from_secs(100), commands, 10);
+    assert_eq!(dispatched, 10);
+    let error = (dropped as f64 - 1e11).abs() / 1e11;
+    assert!(error < 0.01, "{dropped}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}

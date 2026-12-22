@@ -125,7 +125,7 @@ enum Commands {
 
         /// Maximum concurrent requests per core: "auto", "unlimited" or a
         /// number. Requests beyond the limit are dropped and counted. Auto
-        /// allows for the rate and timeout, between 1024 and 16384.
+        /// allows for the rate and timeout, between 1024 and 4096.
         #[arg(long, default_value = "auto")]
         max_in_flight: netanvil_types::InFlightCap,
 

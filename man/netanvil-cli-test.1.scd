@@ -80,7 +80,7 @@ The following rate-mode flags are documented in full in
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
 	Requests beyond the limit are dropped and counted in the results.
 	_auto_ allows for as many as the rate and *--timeout* can produce, between
-	1024 and 16384. Default: _auto_.
+	1024 and 4096. Default: _auto_.
 
 # PROTOCOL OPTIONS
 

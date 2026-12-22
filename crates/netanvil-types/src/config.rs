@@ -49,9 +49,10 @@ pub struct TestConfig {
     /// Example values: 56_000 (56kbps modem), 1_000_000 (1 Mbps), 10_000_000 (10 Mbps).
     #[serde(default)]
     pub bandwidth_limit_bps: Option<u64>,
-    /// Warmup duration excluded from metrics. Workers run normally during
-    /// warmup (connections establish, caches warm) but the coordinator
-    /// discards all metrics until the warmup period ends.
+    /// Warmup duration excluded from the results. Workers run normally during
+    /// warmup (connections establish, caches warm), but requests that are due
+    /// in this period do not count, and neither does the time. Must be shorter
+    /// than the test.
     #[serde(default)]
     pub warmup_duration: Option<Duration>,
     /// Stop after this many total requests (across all cores).
@@ -411,7 +412,7 @@ pub struct ConnectionConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InFlightCap {
     /// As many as a target that never answers could accumulate: rate ceiling
-    /// × request timeout / cores, but between 1,024 and 16,384 per core. When
+    /// × request timeout / cores, but between 1,024 and 4,096 per core. When
     /// the rate can be changed from outside, the ceiling is unknown and the
     /// upper bound applies.
     #[default]
@@ -423,7 +424,7 @@ pub enum InFlightCap {
 
 impl InFlightCap {
     const AUTO_MIN: usize = 1024;
-    const AUTO_MAX: usize = 16_384;
+    const AUTO_MAX: usize = 4_096;
 
     /// The limit for one core, or `None` for unlimited.
     ///
@@ -1096,11 +1097,11 @@ mod tests {
     fn auto_in_flight_cap_is_always_finite() {
         let timeout = Duration::from_secs(10);
         let auto = |rate| InFlightCap::Auto.resolve(rate, timeout, 2).unwrap();
-        assert_eq!(auto(Some(1_000.0)), 5_000);
+        assert_eq!(auto(Some(400.0)), 2_000);
         assert_eq!(auto(Some(0.0)), 1_024);
-        assert_eq!(auto(Some(1e30)), 16_384);
+        assert_eq!(auto(Some(1e30)), 4_096);
         assert_eq!(auto(Some(f64::NAN)), 1_024);
-        assert_eq!(auto(None), 16_384);
+        assert_eq!(auto(None), 4_096);
         assert_eq!(InFlightCap::Unlimited.resolve(None, timeout, 2), None);
         assert_eq!(InFlightCap::from(7).resolve(None, timeout, 2), Some(7));
     }

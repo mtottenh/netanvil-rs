@@ -10,7 +10,7 @@ use netanvil_distributed::{
     LeaderMetricsState, QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestSpec, TestStatus,
 };
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{PluginConfig, PluginType, RateConfig, ResponseSignalConfig, TestConfig};
+use netanvil_types::{PluginConfig, PluginType, RateConfig, TestConfig};
 
 /// Every test pins its timer thread to the same CPU at real-time priority, so
 /// tests that ran at the same time would starve each other.
@@ -446,7 +446,7 @@ fn a_test_that_cannot_be_stored_is_not_accepted() {
     assert!(leader.list().is_empty());
 }
 
-/// Serves `{"load": value}` and `x-load: value`, and counts the requests.
+/// Serves `{"load": value}` and counts the requests.
 fn metrics_server(value: f64) -> (String, Arc<Mutex<u32>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -461,7 +461,7 @@ fn metrics_server(value: f64) -> (String, Arc<Mutex<u32>>) {
             let body = format!("{{\"load\": {value}}}");
             let _ = write!(
                 connection,
-                "HTTP/1.1 200 OK\r\nx-load: {value}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -505,20 +505,20 @@ fn the_metrics_url_of_a_submitted_test_is_used() {
 }
 
 #[test]
-fn response_signals_and_throughput_reach_the_leader() {
+fn throughput_and_service_times_reach_the_leader() {
     let _alone = alone();
     let (url, _) = metrics_server(90.0);
     let leader = start_leader(&[&start_agent(1), &start_agent(1)]);
     let test = TestConfig {
-        targets: vec![url],
-        response_signal_headers: vec![ResponseSignalConfig {
-            header: "x-load".into(),
-            signal_name: Some("load".into()),
-            aggregation: Default::default(),
-        }],
+        targets: vec![url.clone()],
+        plugin: lua(format!(
+            "function generate(ctx)
+                return {{ method = 'POST', url = '{url}', body = 'hello' }}
+            end"
+        )),
         ..config(&recording::http(), RateConfig::Static { rps: 50.0 })
     };
-    let id = leader.enqueue_config(test, "signals".into()).unwrap();
+    let id = leader.enqueue_config(test, "rates".into()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let window = loop {
         assert!(Instant::now() < deadline);
@@ -527,7 +527,6 @@ fn response_signals_and_throughput_reach_the_leader() {
             _ => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    assert_eq!(window.external_signals, [("load".to_string(), 90.0)]);
     assert!(window.throughput_recv_bps.unwrap() > 0.0);
     assert!(window.throughput_send_bps.unwrap() > 0.0);
     leader.cancel(&id);

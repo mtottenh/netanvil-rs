@@ -311,38 +311,39 @@ impl TestQueue {
         // Agents can tell this leader from another one.
         let leader_id = random_id();
         loop {
-            let next = self.inner.lock().unwrap().pending.pop_front();
+            let next = {
+                let inner = self.inner.lock().unwrap();
+                let next = inner.pending.front();
+                next.map(|entry| (entry.info.id.clone(), entry.config.clone()))
+            };
             match next {
-                Some(entry) => self.run_test(entry, &config, &leader_id).await,
+                Some((id, test)) => self.run_test(id, test, &config, &leader_id).await,
                 None => self.added.notified().await,
             }
         }
     }
 
-    async fn run_test(&self, mut entry: QueueEntry, config: &QueueConfig, leader_id: &str) {
-        let id = entry.info.id.clone();
+    /// Run the first test in the queue.
+    async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
         tracing::info!(test_id = %id, "starting queued test");
-        tracing::debug!(test_id = %id, config = ?entry.config, "applying test config");
-        let client = HttpNodeClient::new(config.tls.as_ref());
-        entry.info.status = TestStatus::Running;
-        entry.info.started_at = Some(format_timestamp(SystemTime::now()));
-
-        let mut coordinator = match client {
+        tracing::debug!(test_id = %id, config = ?own, "applying test config");
+        let mut coordinator = match HttpNodeClient::new(config.tls.as_ref()) {
             Ok(client) => {
                 let test = TestRef {
                     test_id: id.0.clone(),
                     leader_id: leader_id.into(),
                 };
                 let workers = config.workers.clone();
-                DistributedCoordinator::new(client, workers, entry.config.clone(), test)
+                DistributedCoordinator::new(client, workers, own.clone(), test)
             }
             Err(e) => {
                 let mut inner = self.inner.lock().unwrap();
-                inner.finish(entry, TestStatus::Failed, None, Some(e));
+                if let Some(entry) = inner.take_first(&id) {
+                    inner.finish(entry, TestStatus::Failed, None, Some(e));
+                }
                 return;
             }
         };
-        let own = &entry.config;
         let url = own.external_metrics_url.as_deref();
         let (url, field) = match url {
             Some(_) => (url, own.external_metrics_field.as_deref()),
@@ -363,7 +364,14 @@ impl TestQueue {
         });
 
         {
+            // In one step, so that everybody always finds the test in one state.
             let mut inner = self.inner.lock().unwrap();
+            let Some(mut entry) = inner.take_first(&id) else {
+                // Cancelled just now.
+                return;
+            };
+            entry.info.status = TestStatus::Running;
+            entry.info.started_at = Some(format_timestamp(SystemTime::now()));
             // Before anything happens: after a crash, this test must not be
             // mistaken for one that can still be run.
             if let Some(stored) = entry.stored(None) {
@@ -405,6 +413,12 @@ impl TestQueue {
 }
 
 impl QueueInner {
+    /// Take this test from the queue if it is the first one.
+    fn take_first(&mut self, id: &TestId) -> Option<QueueEntry> {
+        let is_first = self.pending.front().is_some_and(|e| e.info.id == *id);
+        is_first.then(|| self.pending.pop_front())?
+    }
+
     fn running(&self, id: &TestId) -> Option<&RunningTest> {
         self.running.as_ref().filter(|r| r.entry.info.id == *id)
     }

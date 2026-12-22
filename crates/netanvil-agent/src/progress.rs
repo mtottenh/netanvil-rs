@@ -95,11 +95,16 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::MetricsSummary;
-    use std::time::Duration;
+    use netanvil_metrics::HdrMetricsCollector;
+    use netanvil_types::{ExecutionResult, MetricsCollector, MetricsSummary, ResponseSignalConfig};
+    use std::time::{Duration, Instant};
 
     fn tick(recorder: &Recorder, secs: u64, requests: u64) {
-        recorder.on_window(&AggregateMetrics::new());
+        tick_with(recorder, &AggregateMetrics::new(), secs, requests);
+    }
+
+    fn tick_with(recorder: &Recorder, metrics: &AggregateMetrics, secs: u64, requests: u64) {
+        recorder.on_window(metrics);
         recorder.on_progress(&ProgressUpdate {
             elapsed: Duration::from_secs(secs),
             remaining: Duration::ZERO,
@@ -135,5 +140,45 @@ mod tests {
         assert_eq!((report.seq, report.elapsed_secs), (2, 2.0));
         assert_eq!(report.totals.requests, 15);
         assert_eq!(report.measured.requests, 0);
+    }
+
+    /// Sum and count add up; the maximum and the last value are those of the
+    /// latest window that had any.
+    #[test]
+    fn response_signals_are_part_of_the_report() {
+        let recorder = Progress::default().recorder();
+        for (secs, loads) in [(1, vec!["9", "3"]), (2, vec!["4", "2"]), (3, vec![])] {
+            let signal = ResponseSignalConfig {
+                header: "X-Load".into(),
+                signal_name: None,
+                aggregation: Default::default(),
+            };
+            let collector =
+                HdrMetricsCollector::with_signal_configs(0, vec![], false, vec![signal]);
+            for load in loads {
+                let now = Instant::now();
+                collector.record(&ExecutionResult {
+                    request_id: 1,
+                    intended_time: now,
+                    actual_time: now,
+                    sent_time: now,
+                    dispatch_time: now,
+                    timing: Default::default(),
+                    status: Some(200),
+                    bytes_sent: 0,
+                    response_size: 0,
+                    error: None,
+                    response_headers: Some(vec![("x-load".into(), load.into())]),
+                    response_body: None,
+                });
+            }
+            let mut metrics = AggregateMetrics::new();
+            metrics.merge(&collector.snapshot());
+            tick_with(&recorder, &metrics, secs, 0);
+        }
+        let report = recorder.published.latest().unwrap();
+        let load = &report.signals["X-Load"];
+        assert_eq!((load.sum, load.count), (18.0, 4));
+        assert_eq!((load.max, load.last), (4.0, 2.0));
     }
 }

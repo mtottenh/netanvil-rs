@@ -3043,8 +3043,11 @@ name = "netanvil-udp"
 version = "0.1.36"
 dependencies = [
  "compio",
+ "futures",
+ "libc",
  "netanvil-core",
  "netanvil-metrics",
+ "netanvil-net",
  "netanvil-sampling",
  "netanvil-test-servers",
  "netanvil-types",

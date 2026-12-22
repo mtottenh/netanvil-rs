@@ -14,6 +14,16 @@ use netanvil_types::{
     ConnectionPolicy, RateConfig, RequestGenerator, RequestTransformer, TestConfig,
 };
 
+/// Executor for tests where the client must be a single peer of the server per
+/// core, or has too many requests in flight for a socket each.
+fn sequenced_udp(request_timeout: Duration) -> netanvil_udp::UdpExecutor {
+    netanvil_udp::UdpExecutor::with_config(netanvil_udp::UdpConfig {
+        request_timeout,
+        matching: netanvil_udp::UdpMatching::Sequenced,
+        ..Default::default()
+    })
+}
+
 #[test]
 fn test_tcp_sustained_load() {
     let server = netanvil_test_servers::tcp::start_tcp_echo();
@@ -104,18 +114,25 @@ fn test_tcp_connection_storm() {
     .run()
     .expect("server crashed under connection storm — test framework error");
 
-    // Server must survive the storm (test completing is the primary assertion).
-    // Some errors are expected since we're hitting the connection limit.
     assert!(
         result.total_requests > 0,
         "expected some requests to complete during connection storm"
+    );
+    // Connections are far shorter than the time between 100 of them, so the
+    // server only turns some away if it stalls.
+    let error_rate = result.total_errors as f64 / result.total_requests as f64;
+    assert!(
+        error_rate < 0.01,
+        "{} of {} requests failed during connection storm",
+        result.total_errors,
+        result.total_requests
     );
 }
 
 #[test]
 #[serial_test::serial(udp)]
 fn test_udp_sustained_load() {
-    use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
+    use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
     let server = netanvil_test_servers::udp::start_udp_echo();
     let targets = vec![server.addr];
@@ -132,7 +149,7 @@ fn test_udp_sustained_load() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(Duration::from_secs(2)),
+        |_| sequenced_udp(Duration::from_secs(2)),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -309,6 +326,11 @@ fn test_tcp_multicore_connections_distributed() {
     .run()
     .expect("test run failed");
 
+    assert_eq!(
+        result.total_errors, 0,
+        "expected 0 errors with distributed connections, got {}",
+        result.total_errors
+    );
     assert!(
         result.total_requests > 0,
         "expected some requests to complete with distributed connections"
@@ -318,7 +340,7 @@ fn test_tcp_multicore_connections_distributed() {
 #[test]
 #[serial_test::serial(udp)]
 fn test_udp_multicore_throughput() {
-    use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
+    use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
     let server = netanvil_test_servers::TestServer::builder()
         .udp(0)
@@ -340,7 +362,7 @@ fn test_udp_multicore_throughput() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(Duration::from_secs(2)),
+        |_| sequenced_udp(Duration::from_secs(2)),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -525,7 +547,7 @@ fn test_tcp_source_sustained() {
 #[test]
 #[serial_test::serial(udp)]
 fn test_udp_small_packet_flood() {
-    use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
+    use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
     let server = netanvil_test_servers::TestServer::builder()
         .udp(0)
@@ -549,7 +571,7 @@ fn test_udp_small_packet_flood() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(Duration::from_secs(2)),
+        |_| sequenced_udp(Duration::from_secs(2)),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -700,7 +722,7 @@ fn test_udp_connected_throughput() {
         1.0
     };
     assert!(
-        loss_rate < 0.05,
+        loss_rate < 0.01,
         "connected UDP loss rate too high: {:.2}% ({} errors / {} requests)",
         loss_rate * 100.0,
         result.total_errors,
@@ -754,6 +776,11 @@ fn test_udp_connected_idle_cleanup() {
         assert!(
             result.total_requests > 0,
             "first run should complete requests"
+        );
+        assert_eq!(
+            result.total_errors, 0,
+            "expected 0 errors on first run, got {}",
+            result.total_errors
         );
     }
 
@@ -848,6 +875,13 @@ fn test_udp_connected_multi_client() {
         assert!(
             result.total_requests > 0,
             "run {run}: expected some requests completed"
+        );
+        let loss_rate = result.total_errors as f64 / result.total_requests as f64;
+        assert!(
+            loss_rate < 0.01,
+            "run {run}: {} of {} requests failed",
+            result.total_errors,
+            result.total_requests
         );
     }
 }
@@ -946,32 +980,32 @@ fn test_server_metrics_match_client() {
 
     let metrics = server.metrics_snapshot();
 
-    // Server requests_completed within 10% of client total_requests
+    // Server requests_completed within 1% of client total_requests
     let ratio = metrics.requests_completed as f64 / result.total_requests as f64;
     assert!(
-        (0.9..=1.1).contains(&ratio),
+        (0.99..=1.01).contains(&ratio),
         "requests mismatch: server={}, client={}, ratio={:.2}",
         metrics.requests_completed,
         result.total_requests,
         ratio
     );
 
-    // Server bytes_sent within 10% of expected (total_requests * 256)
+    // Server bytes_sent within 1% of expected (total_requests * 256)
     let expected_bytes_sent = result.total_requests * 256;
     let bytes_sent_ratio = metrics.bytes_sent as f64 / expected_bytes_sent as f64;
     assert!(
-        (0.9..=1.1).contains(&bytes_sent_ratio),
+        (0.99..=1.01).contains(&bytes_sent_ratio),
         "bytes_sent mismatch: server={}, expected={}, ratio={:.2}",
         metrics.bytes_sent,
         expected_bytes_sent,
         bytes_sent_ratio
     );
 
-    // Server bytes_received within 10% of expected (total_requests * 64)
+    // Server bytes_received within 1% of expected (total_requests * 64)
     let expected_bytes_received = result.total_requests * 64;
     let bytes_received_ratio = metrics.bytes_received as f64 / expected_bytes_received as f64;
     assert!(
-        (0.9..=1.1).contains(&bytes_received_ratio),
+        (0.99..=1.01).contains(&bytes_received_ratio),
         "bytes_received mismatch: server={}, expected={}, ratio={:.2}",
         metrics.bytes_received,
         expected_bytes_received,
@@ -1085,21 +1119,21 @@ fn test_server_metrics_udp_datagrams() {
 
     let metrics = server.metrics_snapshot();
 
-    // datagrams_received >= 90% of client requests
+    // datagrams_received >= 99% of client requests
     assert!(
-        metrics.datagrams_received as f64 >= result.total_requests as f64 * 0.90,
-        "datagrams_received ({}) should be >= 90% of total_requests ({})",
+        metrics.datagrams_received as f64 >= result.total_requests as f64 * 0.99,
+        "datagrams_received ({}) should be >= 99% of total_requests ({})",
         metrics.datagrams_received,
         result.total_requests
     );
 
-    // datagrams_sent within 5% of datagrams_received (echo sends one per recv)
+    // datagrams_sent within 1% of datagrams_received (echo sends one per recv)
     let recv = metrics.datagrams_received as f64;
     let sent = metrics.datagrams_sent as f64;
     let ratio = if recv > 0.0 { sent / recv } else { 0.0 };
     assert!(
-        (0.95..=1.05).contains(&ratio),
-        "datagrams_sent ({}) should be within 5% of datagrams_received ({}), ratio={:.2}",
+        (0.99..=1.01).contains(&ratio),
+        "datagrams_sent ({}) should be within 1% of datagrams_received ({}), ratio={:.2}",
         metrics.datagrams_sent,
         metrics.datagrams_received,
         ratio
@@ -1395,11 +1429,11 @@ fn test_error_injection() {
         "expected some requests completed"
     );
 
-    // With 10% error injection, observed error rate should be between 5% and 20%.
+    // With 10% error injection, observed error rate should be between 8% and 12%.
     let error_rate = result.total_errors as f64 / result.total_requests as f64;
     assert!(
-        (0.05..=0.20).contains(&error_rate),
-        "error rate should be between 5% and 20% with 10% injection, got {:.1}% ({} errors / {} requests)",
+        (0.08..=0.12).contains(&error_rate),
+        "error rate should be between 8% and 12% with 10% injection, got {:.1}% ({} errors / {} requests)",
         error_rate * 100.0,
         result.total_errors,
         result.total_requests
@@ -1837,10 +1871,8 @@ async fn test_udp_crr_treated_as_rr() {
 fn test_udp_drop_simulation() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
-    // Validate server-side drop simulation via server metrics. The client-side
-    // error rate is unreliable because the UDP executor's response mixing
-    // amplifies drops: when the server drops task A's echo, task A may receive
-    // task B's echo (seq mismatch), causing task B to time out too.
+    // Every datagram the server drops fails the request that sent it, and no
+    // other request.
     let server = netanvil_test_servers::TestServer::builder()
         .udp(0)
         .workers(1)
@@ -1860,9 +1892,9 @@ fn test_udp_drop_simulation() {
         ..Default::default()
     };
 
-    let _result = GenericTestBuilder::new(
+    let result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(Duration::from_secs(2)),
+        |_| UdpExecutor::with_timeout(Duration::from_millis(200)),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -1897,11 +1929,19 @@ fn test_udp_drop_simulation() {
     // Server-side drop ratio should be approximately 10%
     let server_drop_rate = metrics.datagrams_dropped as f64 / metrics.datagrams_received as f64;
     assert!(
-        (0.05..=0.20).contains(&server_drop_rate),
+        (0.08..=0.12).contains(&server_drop_rate),
         "server drop rate should be ~10%, got {:.1}% ({} dropped / {} received)",
         server_drop_rate * 100.0,
         metrics.datagrams_dropped,
         metrics.datagrams_received
+    );
+
+    // Drops shortly before the end have not timed out yet when the test stops:
+    // 200 ms out of 5 s.
+    let (errors, dropped) = (result.total_errors, metrics.datagrams_dropped);
+    assert!(
+        errors <= dropped && errors as f64 >= dropped as f64 * 0.9,
+        "client saw {errors} errors for {dropped} dropped datagrams"
     );
 }
 
@@ -1968,9 +2008,9 @@ fn test_udp_latency_injection_udp() {
 #[test]
 #[serial_test::serial(udp)]
 fn test_udp_pacing() {
-    use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
+    use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
-    // 100 KB/s pacing with 64-byte payloads. Client sends at 10k RPS
+    // Pacing applies per client socket. 100 KB/s pacing with 64-byte payloads. Client sends at 10k RPS
     // (unconstrained ~640 KB/s), so pacing should clearly constrain.
     let server = netanvil_test_servers::TestServer::builder()
         .udp(0)
@@ -2001,7 +2041,7 @@ fn test_udp_pacing() {
 
     let _result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(Duration::from_millis(200)),
+        |_| sequenced_udp(Duration::from_millis(200)),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),

@@ -2812,6 +2812,7 @@ dependencies = [
  "netanvil-proto",
  "netanvil-test-servers",
  "netanvil-types",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",

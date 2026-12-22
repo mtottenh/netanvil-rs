@@ -1,7 +1,8 @@
 mod common;
 
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
@@ -90,6 +91,23 @@ impl RequestExecutor for ErrorExecutor {
             response_headers: None,
             response_body: None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recording executor: notes the core and ID of every request
+// ---------------------------------------------------------------------------
+
+struct RecordingExecutor(Arc<Mutex<Vec<(usize, u64)>>>);
+
+impl RequestExecutor for RecordingExecutor {
+    type Spec = HttpRequestSpec;
+    type PacketSource = netanvil_types::NoopPacketSource;
+
+    async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
+        let request = (context.core_id, context.request_id);
+        self.0.lock().unwrap().push(request);
+        MockExecutor::instant().execute(spec, context).await
     }
 }
 
@@ -713,4 +731,29 @@ fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
     let ticks = seen.borrow();
     assert!(ticks[0].is_empty(), "{ticks:?}");
     assert_eq!(*ticks.last().unwrap(), [ServerSignal::NoResponses]);
+}
+
+#[test]
+fn request_ids_are_unique_across_the_workers_of_a_test() {
+    // More workers than CPUs, so that some of them share one.
+    let num_cores = std::thread::available_parallelism().unwrap().get() + 2;
+    let config = TestConfig {
+        targets: vec!["http://mock.test/".into()],
+        duration: Duration::from_secs(1),
+        rate: RateConfig::Static {
+            rps: 20.0 * num_cores as f64,
+        },
+        num_cores,
+        ..Default::default()
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+
+    run_test(config, move |_| RecordingExecutor(record.clone())).unwrap();
+
+    let seen = seen.lock().unwrap();
+    let workers: HashSet<usize> = seen.iter().map(|&(core, _)| core).collect();
+    assert_eq!(workers.len(), num_cores, "every worker sends requests");
+    let ids: HashSet<u64> = seen.iter().map(|&(_, id)| id).collect();
+    assert_eq!(ids.len(), seen.len(), "request IDs were reused");
 }

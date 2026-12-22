@@ -7,6 +7,7 @@ use std::net::{Shutdown, TcpListener};
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -277,17 +278,21 @@ fn urls_are_encoded_only_where_necessary() {
 #[test]
 fn a_connection_closed_while_idle_is_replaced_without_an_error() {
     // Closes after every response, without announcing it.
-    let server = raw_server(|_, mut stream| {
+    let (tx, rx) = channel();
+    let server = raw_server(move |_, mut stream| {
         read_request(&stream);
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        drop(stream);
+        let _ = tx.send(());
     });
     block_on(async {
         let executor = HttpExecutor::new();
         for _ in 0..50 {
             assert_ok(&send(&executor, get(server.url())).await);
-            // Time for the news to arrive. A request that crosses it on the
-            // way fails, since the server may have acted on it.
-            sleep_ms(5).await;
+            // A request that crosses the news on the way fails, since the
+            // server may have acted on it. So let the client notice first.
+            rx.recv().unwrap();
+            sleep_ms(1).await;
         }
     });
 }
@@ -423,6 +428,8 @@ fn connection_limit_survives_failures() {
                 } else {
                     assert!(results.iter().all(|r| r.error.is_some()));
                 }
+                // Let connections end while nobody waits for their place.
+                sleep_ms(30).await;
             }
         }
         // A request that asks for the connection to close frees it as well.
@@ -789,19 +796,22 @@ fn sampling_observes_every_socket_without_disturbing_it() {
     }
 }
 
-/// Both sides of the last connection in this process are still known.
 #[test]
 fn half_closed_server_still_delivers_the_response() {
-    let server = raw_server(|_, mut stream| {
+    let (tx, rx) = channel();
+    let server = raw_server(move |_, mut stream| {
         read_request(&stream);
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello");
         let _ = stream.shutdown(Shutdown::Write);
+        let _ = tx.send(());
         assert!(read_request(&stream).is_none());
     });
     block_on(async {
         let executor = HttpExecutor::new();
         for _ in 0..5 {
             assert_ok(&send(&executor, get(server.url())).await);
+            rx.recv().unwrap();
+            sleep_ms(1).await;
         }
     });
 }

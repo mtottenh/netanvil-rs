@@ -504,6 +504,8 @@ where
             external_signals: Vec::new(),
             timeout_count: self.node_metrics.values().map(|m| m.timeout_count).sum(),
             in_flight_drops: self.node_metrics.values().map(|m| m.in_flight_drops).sum(),
+            // Agents do not report service times.
+            ..Default::default()
         }
     }
 

@@ -25,8 +25,8 @@ pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
     DnsProtocolConfig, EventLogOutput, ExternalConstraintConfig, ExternalMetricRef,
-    FloorPolicyConfig, GainsConfig, HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef,
-    MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
+    FloorPolicyConfig, GainsConfig, HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric,
+    MetricRef, MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
     RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
     SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsConfig,
@@ -49,7 +49,7 @@ pub use request::{
 };
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
-    EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector,
+    EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,
     NoopEventRecorder, NoopPacketSource, PacketCounterSource, RateController, RequestExecutor,
     RequestGenerator, RequestScheduler, RequestTransformer,
 };

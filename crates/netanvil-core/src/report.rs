@@ -43,6 +43,38 @@ impl fmt::Display for Report<'_> {
         writeln!(f, "    p90:           {:>10.2?}", r.latency_p90)?;
         writeln!(f, "    p99:           {:>10.2?}", r.latency_p99)?;
         writeln!(f, "    max:           {:>10.2?}", r.latency_max)?;
+        if r.latency_overflow_count > 0 {
+            writeln!(
+                f,
+                "    off scale:     {:>10} (longer than max)",
+                r.latency_overflow_count
+            )?;
+        }
+        writeln!(f)?;
+        writeln!(f, "  Service time (without client-side delay):")?;
+        writeln!(f, "    p50:           {:>10.2?}", r.service_time_p50)?;
+        writeln!(f, "    p90:           {:>10.2?}", r.service_time_p90)?;
+        writeln!(f, "    p99:           {:>10.2?}", r.service_time_p99)?;
+        writeln!(f, "    max:           {:>10.2?}", r.service_time_max)?;
+
+        let in_flight_drops = r.saturation.in_flight_drops;
+        if in_flight_drops > 0 || r.abandoned_requests > 0 {
+            writeln!(f)?;
+            writeln!(f, "  Requests without a result:")?;
+            if in_flight_drops > 0 {
+                writeln!(
+                    f,
+                    "    Not sent:      {in_flight_drops:>10} (in-flight limit reached)"
+                )?;
+            }
+            if r.abandoned_requests > 0 {
+                writeln!(
+                    f,
+                    "    Abandoned:     {:>10} (unfinished at end of test)",
+                    r.abandoned_requests
+                )?;
+            }
+        }
 
         // Show throughput if any bytes were transferred
         if r.total_bytes_sent > 0 || r.total_bytes_received > 0 {
@@ -111,19 +143,22 @@ impl fmt::Display for Report<'_> {
                 "    Delayed (>1ms):{:>10.1}% of requests",
                 s.delayed_request_ratio * 100.0
             )?;
-            use netanvil_types::SaturationAssessment;
-            match s.assessment {
-                SaturationAssessment::ClientSaturated => {
-                    writeln!(
-                        f,
-                        "    Assessment:    CLIENT SATURATED — add more cores or nodes"
-                    )?;
-                }
-                SaturationAssessment::BothSaturated => {
-                    writeln!(f, "    Assessment:    CLIENT+SERVER SATURATED")?;
-                }
-                _ => {}
+        }
+
+        use netanvil_types::SaturationAssessment;
+        let assessment = match s.assessment {
+            SaturationAssessment::Healthy => None,
+            SaturationAssessment::ClientSaturated => {
+                Some("CLIENT SATURATED — add more cores or nodes")
             }
+            SaturationAssessment::ServerSaturated => {
+                Some("SERVER SATURATED — it fails, stalls or answers slowly")
+            }
+            SaturationAssessment::BothSaturated => Some("CLIENT+SERVER SATURATED"),
+        };
+        if let Some(assessment) = assessment {
+            writeln!(f)?;
+            writeln!(f, "  Assessment:      {assessment}")?;
         }
 
         write!(f, "\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}")

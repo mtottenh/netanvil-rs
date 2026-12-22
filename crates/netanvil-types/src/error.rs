@@ -16,6 +16,10 @@ pub enum NetAnvilError {
     #[error("channel error: {0}")]
     Channel(String),
 
+    /// A worker or the timer thread failed, so the measurements are unusable.
+    #[error("engine failure: {0}")]
+    Engine(String),
+
     #[error("{0}")]
     Other(String),
 }

@@ -72,6 +72,17 @@ The following rate-mode flags are documented in full in
 *--timeout* _DURATION_
 	Per-request timeout. Default: _30s_.
 
+*--drain-timeout* _DURATION_
+	How long to wait for in-flight requests at the end of the test.
+	Requests that are still unfinished then are reported as abandoned.
+	Default: slightly more than *--timeout*, at most _10s_.
+
+*--max-in-flight* _LIMIT_
+	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
+	Requests beyond the limit are dropped and counted in the results.
+	_auto_ allows for as many as the rate and *--timeout* can produce, between
+	1024 and 4096. Default: _auto_.
+
 # PROTOCOL OPTIONS
 
 Protocol-specific flags are documented in full in *netanvil-protocols*(7).

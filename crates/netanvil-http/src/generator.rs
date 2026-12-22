@@ -66,7 +66,7 @@ fn normalize(mut targets: Vec<String>) -> Vec<String> {
 
 /// Per-core factory for [`RequestGenerator`]s over HTTP requests.
 pub type HttpGeneratorFactory =
-    Box<dyn Fn(usize) -> Box<dyn RequestGenerator<Spec = HttpRequestSpec>> + Send>;
+    Box<dyn Fn(usize) -> Box<dyn RequestGenerator<Spec = HttpRequestSpec>> + Send + Sync>;
 
 /// Factory for generators that round-robin `method` requests over `targets`.
 ///

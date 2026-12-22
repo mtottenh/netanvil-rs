@@ -147,9 +147,9 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
 fn prepare_socket<S, G, T, E>(
     mut config: TestConfig,
     options: S::Config,
-    native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + 'static,
-    transformer: impl Fn() -> T + Send + 'static,
-    executor: impl Fn() -> E + Send + 'static,
+    native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
+    transformer: impl Fn() -> T + Send + Sync + 'static,
+    executor: impl Fn() -> E + Send + Sync + 'static,
     failure: &LoadFailure,
 ) -> Result<PreparedTest>
 where
@@ -255,7 +255,7 @@ fn assemble<E, F>(
 ) -> Result<PreparedTest>
 where
     E: RequestExecutor + 'static,
-    F: Fn(Option<HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
     let protocol = config.protocol_kind();
     if let Some(log) = &config.event_log {

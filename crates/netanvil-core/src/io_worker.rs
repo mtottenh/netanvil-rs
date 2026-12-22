@@ -2,27 +2,85 @@
 //!
 //! Each I/O worker runs on its own compio runtime thread. It receives
 //! `ScheduledRequest` messages from the timer thread via a bounded channel
-//! and executes HTTP requests. No scheduling logic — pure I/O execution.
+//! and executes requests. No scheduling logic — pure I/O execution.
 //!
-//! See `docs/design/timer-thread.md` for the full design.
+//! The loop and the request tasks share one thread, so the loop must never keep
+//! it to itself. It starts requests in small batches and does not take more
+//! from the channel until every task of the previous batch has run. A worker
+//! that cannot keep up therefore leaves requests in the bounded channel, where
+//! the timer thread drops and counts them, instead of piling up tasks that
+//! never get to execute. Metrics are reported on a fixed cadence that depends
+//! on neither the arrival of requests nor the absence of overload.
 
+use std::any::Any;
+use std::cell::Cell;
+use std::future::{poll_fn, Future};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use crate::command::ScheduledRequest;
 use netanvil_types::{
-    EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot, RequestContext,
-    RequestExecutor, RequestGenerator, RequestTransformer,
+    EventRecorder, ExecutionError, ExecutionResult, MetricsCollector, MetricsSnapshot,
+    RequestContext, RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
 };
+
+use crate::command::{ScheduledRequest, WorkerControl};
+use crate::in_flight::InFlightLimit;
+use crate::request_tasks::RequestTasks;
+
+/// Limits on one batch of requests started without giving way to the runtime.
+/// The time keeps running requests responsive. The count matches how many tasks
+/// compio runs between polls for I/O, which gives the best peak throughput.
+const MAX_BATCH: usize = 61;
+const MAX_BATCH_TIME: Duration = Duration::from_micros(50);
+
+/// Results waiting for a generator that wants responses. More are dropped, to
+/// bound memory if the generator is slower than the target.
+const RESPONSE_CHANNEL_CAPACITY: usize = 1024;
+
+/// How long cancelled requests get to release what they hold.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Turns of the event loop, 2ms apart, for ending what the executor has left:
+/// connections and background tasks. The runtime does not tell when they are
+/// gone, and leaks all its file descriptors if an operation is still pending
+/// when it is dropped. One or two turns are enough unless the machine is busy.
+const CLOSE_TURNS: u32 = 10;
+const CLOSE_TURN: Duration = Duration::from_millis(2);
 
 /// Infrastructure channels and config for an I/O worker.
 pub struct IoWorkerConfig {
+    /// Requests to execute. Disconnecting it ends the worker like
+    /// [`WorkerControl::Stop`].
     pub fire_rx: flume::Receiver<ScheduledRequest>,
+    pub control_rx: flume::Receiver<WorkerControl>,
     pub metrics_tx: flume::Sender<MetricsSnapshot>,
+    /// Consumed snapshots coming back for buffer reuse.
+    pub recycle_rx: flume::Receiver<MetricsSnapshot>,
     pub core_id: usize,
     pub metrics_interval: Duration,
-    /// Whether to yield for in-flight requests on shutdown.
-    pub graceful_shutdown: bool,
+    /// How long to wait for outstanding requests after dispatch has stopped.
+    /// Zero abandons them immediately.
+    pub drain_timeout: Duration,
+}
+
+/// Where a worker records its requests.
+pub struct WorkerMetrics<M> {
+    pub measured: Rc<M>,
+    /// For requests scheduled before the `measure_from` of
+    /// [`WorkerControl::Start`]. Without it, they count as measured.
+    pub warmup: Option<Rc<M>>,
+}
+
+impl<M> WorkerMetrics<M> {
+    pub fn without_warmup(collector: M) -> Self {
+        Self {
+            measured: Rc::new(collector),
+            warmup: None,
+        }
+    }
 }
 
 /// Run the I/O worker loop.
@@ -31,294 +89,517 @@ pub struct IoWorkerConfig {
 /// requests, and reports metrics. The worker has no scheduler — timing is
 /// entirely managed by the timer thread.
 ///
-/// While blocked on `recv_async()`, the compio runtime processes io_uring
-/// completions (TCP connects, HTTP responses, etc.). After receiving a
-/// message, the worker drains any accumulated messages, yielding to the
-/// runtime every ~50μs to ensure I/O completions are processed.
+/// When dispatch stops, already dispatched requests are completed within the
+/// drain timeout. Whatever is unfinished then is reported as abandoned in the
+/// final snapshot: every dispatched request ends up as completed, as an
+/// in-flight drop, or as abandoned.
+///
+/// A panic in the executor is recorded as an error of that request. A panic in
+/// the generator, transformer, metrics collector or event recorder unwinds out
+/// of this function, because the measurements would be incomplete.
+///
+/// Before returning, unfinished requests are cancelled and connections closed.
 pub async fn io_worker_loop<G, T, E, M>(
     config: IoWorkerConfig,
-    mut generator: G,
+    generator: G,
     transformer: Rc<T>,
     executor: Rc<E>,
-    metrics: Rc<M>,
+    metrics: WorkerMetrics<M>,
     event_recorder: Rc<dyn EventRecorder>,
-    in_flight_limit: Rc<crate::in_flight::InFlightLimit>,
+    in_flight_limit: Rc<InFlightLimit>,
 ) where
     G: RequestGenerator,
     T: RequestTransformer<Spec = G::Spec> + 'static,
     E: RequestExecutor<Spec = G::Spec> + 'static,
     M: MetricsCollector + 'static,
 {
-    let IoWorkerConfig {
-        fire_rx,
-        metrics_tx,
+    let core_id = config.core_id;
+    let responses = generator
+        .wants_responses()
+        .then(|| flume::bounded(RESPONSE_CHANNEL_CAPACITY));
+    let tasks = Rc::new(RequestTasks::default());
+    let worker = Worker {
         core_id,
-        metrics_interval,
-        graceful_shutdown,
-    } = config;
-    let mut request_seq: u64 = 0;
-    let mut last_report = Instant::now();
-    let in_flight_drops = std::sync::atomic::AtomicU64::new(0);
-    let mut last_in_flight_drops: u64 = 0; // for per-window delta
-
-    // Create response feedback channel only if the generator opts in.
-    // When disabled (default), zero overhead — no channel, no result cloning.
-    // Bounded to 1024 entries; try_send drops on backpressure to avoid
-    // blocking the executor runtime or accumulating unbounded memory.
-    let (response_tx, response_rx) = if generator.wants_responses() {
-        let (tx, rx) = flume::bounded(1024);
-        tracing::info!(
-            core_id,
-            "generator requested response callbacks, channel created"
-        );
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
+        generator,
+        transformer,
+        executor,
+        warming_up: metrics.warmup.is_some(),
+        warmup: metrics.warmup.map(Phase::new),
+        measured: Phase::new(metrics.measured),
+        measure_from: None,
+        event_recorder,
+        limit: in_flight_limit.clone(),
+        responses,
+        tasks: tasks.clone(),
+        request_seq: 0,
     };
+    tracing::info!(core_id, "io worker starting");
+    // Drops the worker, and with it the executor, however it ends.
+    let outcome = catch_panic(worker.run(config)).await;
 
-    tracing::info!(core_id, "io worker starting, waiting for fire events");
-
-    loop {
-        // Deliver completed responses to generator before next generate() call.
-        if let Some(ref rx) = response_rx {
-            while let Ok(result) = rx.try_recv() {
-                generator.on_response(&result);
-            }
-        }
-
-        // Wait for next message from timer thread.
-        // While suspended: compio processes io_uring completions.
-        // Wakes immediately when timer thread pushes a message.
-        let msg = match fire_rx.recv_async().await {
-            Ok(msg) => msg,
-            Err(_) => {
-                tracing::info!(core_id, request_seq, "fire channel disconnected, exiting");
-                break;
-            }
-        };
-
-        tracing::trace!(core_id, ?msg, "received message from timer thread");
-
-        if !handle_message(
-            msg,
-            &mut generator,
-            &transformer,
-            &executor,
-            &metrics,
-            &event_recorder,
-            &response_tx,
-            &in_flight_limit,
-            &in_flight_drops,
-            &mut request_seq,
-            core_id,
-        ) {
-            tracing::info!(core_id, request_seq, "received stop, exiting main loop");
-            break;
-        }
-
-        // Drain any messages that accumulated while we were yielding.
-        // Yield to the runtime every ~50μs of wall-clock time so
-        // io_uring completions are processed at a regular cadence.
-        let mut drained = 0u64;
-        let mut last_yield = Instant::now();
-        while let Ok(msg) = fire_rx.try_recv() {
-            drained += 1;
-
-            // Deliver any responses that completed during the burst.
-            if let Some(ref rx) = response_rx {
-                while let Ok(result) = rx.try_recv() {
-                    generator.on_response(&result);
-                }
-            }
-
-            if !handle_message(
-                msg,
-                &mut generator,
-                &transformer,
-                &executor,
-                &metrics,
-                &event_recorder,
-                &response_tx,
-                &in_flight_limit,
-                &in_flight_drops,
-                &mut request_seq,
-                core_id,
-            ) {
-                tracing::info!(
-                    core_id,
-                    request_seq,
-                    drained,
-                    "received stop during drain, exiting"
-                );
-                // Flush events and send final snapshot before exiting
-                event_recorder.flush();
-                let mut snapshot = metrics.snapshot();
-                let current_drops = in_flight_drops.load(std::sync::atomic::Ordering::Relaxed);
-                snapshot.in_flight_drops = current_drops - last_in_flight_drops;
-                snapshot.in_flight_count = in_flight_limit.in_flight() as u64;
-                snapshot.in_flight_capacity = in_flight_limit.capacity() as u64;
-                let _ = metrics_tx.try_send(snapshot);
-                return;
-            }
-
-            if last_yield.elapsed() > Duration::from_micros(50) {
-                compio::time::sleep(Duration::ZERO).await;
-                last_yield = Instant::now();
-            }
-        }
-
-        if drained > 0 {
-            tracing::trace!(core_id, drained, request_seq, "drained burst");
-        }
-
-        // Periodic metrics reporting + event flush
-        if last_report.elapsed() >= metrics_interval {
-            let mut snapshot = metrics.snapshot();
-            // Stamp in-flight data onto snapshot (per-window delta for drops)
-            let current_drops = in_flight_drops.load(std::sync::atomic::Ordering::Relaxed);
-            snapshot.in_flight_drops = current_drops - last_in_flight_drops;
-            last_in_flight_drops = current_drops;
-            snapshot.in_flight_count = in_flight_limit.in_flight() as u64;
-            snapshot.in_flight_capacity = in_flight_limit.capacity() as u64;
-            tracing::debug!(
-                core_id,
-                total_requests = snapshot.total_requests,
-                in_flight = snapshot.in_flight_count,
-                in_flight_drops = snapshot.in_flight_drops,
-                "sending periodic metrics snapshot"
-            );
-            let _ = metrics_tx.try_send(snapshot);
-            event_recorder.flush();
-            last_report = Instant::now();
-        }
+    tasks.cancel_all();
+    let cancelled =
+        compio::time::timeout(CANCEL_TIMEOUT, poll_fn(|cx| in_flight_limit.poll_idle(cx)));
+    if cancelled.await.is_err() {
+        tracing::warn!(core_id, "cancelled requests did not end in time");
+    }
+    for _ in 0..CLOSE_TURNS {
+        compio::time::sleep(CLOSE_TURN).await;
     }
 
-    // Give spawned tasks a chance to complete before taking the final snapshot.
-    // Without this yield, the metrics won't include requests still in-flight.
-    // Skip this when graceful_shutdown is false (-nowait mode).
-    if graceful_shutdown {
-        tracing::debug!(core_id, "yielding to let spawned tasks complete");
-        compio::time::sleep(Duration::from_millis(50)).await;
+    if let Err(payload) = outcome {
+        resume_unwind(payload);
     }
-
-    // Final drain of responses from in-flight tasks that completed during shutdown.
-    if let Some(ref rx) = response_rx {
-        while let Ok(result) = rx.try_recv() {
-            generator.on_response(&result);
-        }
-    }
-
-    // Flush remaining event records
-    event_recorder.flush();
-
-    // Send final snapshot
-    let mut snapshot = metrics.snapshot();
-    let current_drops = in_flight_drops.load(std::sync::atomic::Ordering::Relaxed);
-    snapshot.in_flight_drops = current_drops - last_in_flight_drops;
-    snapshot.in_flight_count = in_flight_limit.in_flight() as u64;
-    snapshot.in_flight_capacity = in_flight_limit.capacity() as u64;
-    tracing::info!(
-        core_id,
-        request_seq,
-        final_requests = snapshot.total_requests,
-        total_in_flight_drops = current_drops,
-        "sending final snapshot and exiting"
-    );
-    let _ = metrics_tx.try_send(snapshot);
 }
 
-/// Handle a single ScheduledRequest message.
+/// The two channels a worker listens to.
 ///
-/// Returns `true` to continue, `false` to stop the worker.
-fn handle_message<G, T, E, M>(
-    msg: ScheduledRequest,
-    generator: &mut G,
-    transformer: &Rc<T>,
-    executor: &Rc<E>,
-    metrics: &Rc<M>,
-    event_recorder: &Rc<dyn EventRecorder>,
-    response_tx: &Option<flume::Sender<ExecutionResult>>,
-    in_flight_limit: &Rc<crate::in_flight::InFlightLimit>,
-    in_flight_drops: &std::sync::atomic::AtomicU64,
-    seq: &mut u64,
+/// A closed channel is remembered, since polling it again would complete
+/// immediately. Messages that ended a `wait` are kept until they are taken.
+struct Inbox<'a> {
+    request_rx: &'a flume::Receiver<ScheduledRequest>,
+    control_rx: &'a flume::Receiver<WorkerControl>,
+    /// Whether more requests can arrive.
+    requests_open: bool,
+    control_open: bool,
+    pending_request: Option<ScheduledRequest>,
+    pending_control: Option<WorkerControl>,
+}
+
+impl<'a> Inbox<'a> {
+    fn new(
+        request_rx: &'a flume::Receiver<ScheduledRequest>,
+        control_rx: &'a flume::Receiver<WorkerControl>,
+    ) -> Self {
+        Self {
+            request_rx,
+            control_rx,
+            requests_open: true,
+            control_open: true,
+            pending_request: None,
+            pending_control: None,
+        }
+    }
+
+    fn try_request(&mut self) -> Option<ScheduledRequest> {
+        let pending = self.pending_request.take();
+        pending.or_else(|| self.request_rx.try_recv().ok())
+    }
+
+    fn try_control(&mut self) -> Option<WorkerControl> {
+        let pending = self.pending_control.take();
+        pending.or_else(|| self.control_rx.try_recv().ok())
+    }
+
+    fn has_request(&self) -> bool {
+        self.pending_request.is_some() || !self.request_rx.is_empty()
+    }
+
+    /// Whether all requests have been taken and no more can arrive.
+    fn is_finished(&self) -> bool {
+        !self.requests_open && !self.has_request()
+    }
+
+    /// Sleep until a message arrives, a channel closes, the given time is
+    /// reached, a task fails, or nothing is in flight in `limit` any more.
+    async fn wait(&mut self, until: Instant, limit: Option<&InFlightLimit>, tasks: &RequestTasks) {
+        let mut request = pin!(self.request_rx.recv_async());
+        let mut control = pin!(self.control_rx.recv_async());
+        let mut timer = pin!(compio::time::sleep_until(until));
+
+        poll_fn(|cx| {
+            if self.requests_open {
+                if let Poll::Ready(result) = request.as_mut().poll(cx) {
+                    self.requests_open = result.is_ok();
+                    self.pending_request = result.ok();
+                    return Poll::Ready(());
+                }
+            }
+            if self.control_open {
+                if let Poll::Ready(result) = control.as_mut().poll(cx) {
+                    self.control_open = result.is_ok();
+                    self.pending_control = result.ok();
+                    return Poll::Ready(());
+                }
+            }
+            if tasks.poll_failed(cx).is_ready() || limit.is_some_and(|l| l.poll_idle(cx).is_ready())
+            {
+                return Poll::Ready(());
+            }
+            timer.as_mut().poll(cx)
+        })
+        .await
+    }
+}
+
+/// Requests of either the warmup or the measured part of the test.
+struct Phase<M> {
+    metrics: Rc<M>,
+    /// Requests that were started but not recorded yet.
+    outstanding: Rc<Cell<u64>>,
+    /// In-flight drops since the last snapshot.
+    drops: u64,
+}
+
+impl<M> Phase<M> {
+    fn new(metrics: Rc<M>) -> Self {
+        Self {
+            metrics,
+            outstanding: Rc::new(Cell::new(0)),
+            drops: 0,
+        }
+    }
+}
+
+struct Worker<G: RequestGenerator, T, E, M> {
     core_id: usize,
-) -> bool
+    generator: G,
+    transformer: Rc<T>,
+    executor: Rc<E>,
+    /// Kept after the warmup, for its requests that are still running.
+    warmup: Option<Phase<M>>,
+    measured: Phase<M>,
+    warming_up: bool,
+    /// Known once the test starts.
+    measure_from: Option<Instant>,
+    event_recorder: Rc<dyn EventRecorder>,
+    limit: Rc<InFlightLimit>,
+    /// Results for the generator's `on_response`, if it wants them.
+    responses: Option<(
+        flume::Sender<ExecutionResult>,
+        flume::Receiver<ExecutionResult>,
+    )>,
+    tasks: Rc<RequestTasks>,
+    request_seq: u64,
+}
+
+impl<G, T, E, M> Worker<G, T, E, M>
 where
     G: RequestGenerator,
     T: RequestTransformer<Spec = G::Spec> + 'static,
     E: RequestExecutor<Spec = G::Spec> + 'static,
     M: MetricsCollector + 'static,
 {
-    match msg {
-        ScheduledRequest::Fire {
-            intended_time,
-            sent_time,
-        } => {
-            // Check in-flight limit before spawning. If at capacity, count
-            // as an in_flight_drop (distinct from fire_channel_drops).
-            let permit = match in_flight_limit.try_acquire() {
-                Some(p) => p,
-                None => {
-                    in_flight_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return true; // continue processing, just skip this request
+    async fn run(mut self, config: IoWorkerConfig) {
+        let mut inbox = Inbox::new(&config.fire_rx, &config.control_rx);
+        let mut next_report = Instant::now() + config.metrics_interval;
+        // Set once dispatch has stopped.
+        let mut drain_deadline: Option<Instant> = None;
+
+        loop {
+            if let Some(payload) = self.tasks.take_failure() {
+                resume_unwind(payload);
+            }
+
+            while let Some(message) = inbox.try_control() {
+                match message {
+                    WorkerControl::Start { at, measure_from } => {
+                        self.measure_from = Some(measure_from);
+                        // Discard the (empty) window that covers the setup time.
+                        for phase in self.warmup.iter().chain([&self.measured]) {
+                            phase.metrics.recycle(phase.metrics.snapshot());
+                        }
+                        // Report slightly before the coordinator's tick, so that
+                        // each tick sees the window that has just ended.
+                        next_report = at + config.metrics_interval.mul_f64(0.9);
+                    }
+                    WorkerControl::UpdateTargets(targets) => self.generator.update_targets(targets),
+                    WorkerControl::UpdateMetadata(headers) => {
+                        self.transformer.update_metadata(headers)
+                    }
+                    WorkerControl::Stop => {
+                        // The timer thread sends this after its last request, so
+                        // what is left to do is already in the channel.
+                        inbox.requests_open = false;
+                        drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
+                    }
+                    WorkerControl::Abort => drain_deadline = Some(Instant::now()),
                 }
-            };
+            }
 
-            let actual_time = Instant::now(); // T_dequeue
-            let context = RequestContext {
-                request_id: core_id as u64 * 1_000_000_000 + *seq,
-                intended_time,
-                sent_time,
-                actual_time,
-                dispatch_time: actual_time, // placeholder — updated after generate+transform
-                core_id,
-                is_sampled: false,
-                session_id: None,
-            };
-            *seq += 1;
-
-            let spec = match generator.generate(&context) {
-                Ok(spec) => spec,
-                Err(error) => {
-                    // Nothing to send; dropping the permit frees the slot.
-                    metrics.record_generator_error(&error);
-                    return true;
+            let now = Instant::now();
+            let warmup_ends = self.warming_up && self.measure_from.is_some_and(|t| now >= t);
+            if now >= next_report || warmup_ends {
+                while let Ok(spent) = config.recycle_rx.try_recv() {
+                    self.recycle(spent);
                 }
-            };
-            let spec = transformer.transform(spec, &context);
-
-            // Stamp dispatch_time AFTER generate+transform, before spawn.
-            let dispatch_time = Instant::now();
-            let context = RequestContext {
-                dispatch_time,
-                ..context
-            };
-
-            let exec = executor.clone();
-            let met = metrics.clone();
-            let evt = event_recorder.clone();
-            let resp_tx = response_tx.clone();
-            compio::runtime::spawn(async move {
-                let result = exec.execute(&spec, &context).await;
-                met.record(&result);
-                evt.record(&result);
-                if let Some(tx) = resp_tx {
-                    let _ = tx.try_send(result); // drop on backpressure
+                self.report(&config.metrics_tx, [0, 0]);
+                self.event_recorder.flush();
+                if warmup_ends {
+                    self.warming_up = false;
                 }
-                drop(permit); // release in-flight slot
-            })
-            .detach();
+            }
+            if now >= next_report {
+                // Keep the cadence, but do not try to catch up on missed reports.
+                next_report += config.metrics_interval;
+                if next_report <= now {
+                    next_report = now + config.metrics_interval;
+                }
+            }
 
-            true
+            if let Some(deadline) = drain_deadline {
+                let drained = inbox.is_finished() && self.limit.in_flight() == 0;
+                if drained || now >= deadline {
+                    break;
+                }
+            }
+
+            // Only take on more once everything started earlier has actually run.
+            if self.tasks.all_started() {
+                for _ in 0..MAX_BATCH {
+                    let Some(request) = inbox.try_request() else {
+                        break;
+                    };
+                    self.start_request(request);
+                    if now.elapsed() > MAX_BATCH_TIME {
+                        break;
+                    }
+                }
+            }
+
+            if inbox.has_request() {
+                yield_now().await;
+            } else {
+                let warmup_end = self.measure_from.filter(|_| self.warming_up);
+                let wake_at = [drain_deadline, warmup_end]
+                    .into_iter()
+                    .flatten()
+                    .fold(next_report, Instant::min);
+                // Once no more requests can arrive, the last completion matters too.
+                let limit = inbox.is_finished().then_some(&*self.limit);
+                inbox.wait(wake_at, limit, &self.tasks).await;
+            }
+            if inbox.is_finished() {
+                drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
+            }
         }
-        ScheduledRequest::UpdateTargets(targets) => {
-            generator.update_targets(targets);
-            true
+
+        // Last chance for the generator to see the results of the final requests.
+        self.deliver_responses();
+        self.event_recorder.flush();
+
+        let mut abandoned = [self.outstanding(true), self.outstanding(false)];
+        while let Some(request) = inbox.try_request() {
+            abandoned[usize::from(!self.is_warmup(&request))] += 1;
         }
-        ScheduledRequest::UpdateMetadata(headers) => {
-            transformer.update_metadata(headers);
-            true
+        if abandoned != [0, 0] {
+            tracing::warn!(
+                core_id = self.core_id,
+                in_flight = self.limit.in_flight(),
+                warmup = abandoned[0],
+                measured = abandoned[1],
+                "exiting with unfinished requests"
+            );
         }
-        ScheduledRequest::Stop => false,
+        tracing::info!(
+            core_id = self.core_id,
+            request_seq = self.request_seq,
+            "io worker finished"
+        );
+        // The last snapshot: whatever is still outstanding is final now.
+        self.report(&config.metrics_tx, abandoned);
     }
+
+    /// Whether the request belongs to the warmup. That depends on when it was
+    /// due, not on when it completes, so slow requests are neither left out of
+    /// the results nor moved into them.
+    fn is_warmup(&self, request: &ScheduledRequest) -> bool {
+        self.warmup.is_some() && self.measure_from.is_some_and(|t| request.intended_time < t)
+    }
+
+    /// Generate a request and spawn a task that executes and records it.
+    fn start_request(&mut self, request: ScheduledRequest) {
+        self.deliver_responses();
+
+        // At the limit, drop instead of queueing. Counted separately from
+        // fire channel drops, because the cause is a slow target.
+        let is_warmup = self.is_warmup(&request);
+        let phase = match &mut self.warmup {
+            Some(warmup) if is_warmup => warmup,
+            _ => &mut self.measured,
+        };
+        let Some(permit) = self.limit.try_acquire() else {
+            phase.drops += 1;
+            return;
+        };
+        let metrics = phase.metrics.clone();
+        let outstanding = phase.outstanding.clone();
+
+        let dequeued = Instant::now();
+        let mut context = RequestContext {
+            request_id: self.core_id as u64 * 1_000_000_000 + self.request_seq,
+            intended_time: request.intended_time,
+            sent_time: request.sent_time,
+            actual_time: dequeued,
+            dispatch_time: dequeued, // stamped when the task starts
+            core_id: self.core_id,
+            is_sampled: false,
+            session_id: None,
+        };
+        self.request_seq += 1;
+
+        let spec = match self.generator.generate(&context) {
+            Ok(spec) => spec,
+            Err(error) => {
+                // Nothing to send; dropping the permit frees the slot.
+                metrics.record_generator_error(&error);
+                return;
+            }
+        };
+        outstanding.set(outstanding.get() + 1);
+        let spec = self.transformer.transform(spec, &context);
+
+        let executor = self.executor.clone();
+        let event_recorder = self.event_recorder.clone();
+        let response_tx = self.responses.as_ref().map(|(tx, _)| tx.clone());
+        let tasks = self.tasks.clone();
+
+        self.tasks.spawn(async move {
+            // First of all, so that the wait for the first poll is measured.
+            context.dispatch_time = Instant::now();
+
+            let execution = async { executor.execute(&spec, &context).await };
+            let result = match catch_panic(execution).await {
+                Ok(result) => result,
+                Err(payload) => panicked_result(&context, &*payload),
+            };
+            // Unwind safety: a failure here ends the worker.
+            let recorded = catch_unwind(AssertUnwindSafe(|| {
+                metrics.record(&result);
+                event_recorder.record(&result);
+            }));
+            if let Err(payload) = recorded {
+                tasks.fail(payload);
+                return;
+            }
+            outstanding.set(outstanding.get() - 1);
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(result); // drop on backpressure
+            }
+            drop(permit);
+        });
+    }
+
+    /// Hand completed responses to the generator.
+    fn deliver_responses(&mut self) {
+        if let Some((_, rx)) = &self.responses {
+            while let Ok(result) = rx.try_recv() {
+                self.generator.on_response(&result);
+            }
+        }
+    }
+
+    fn outstanding(&self, warmup: bool) -> u64 {
+        let phase = if warmup {
+            self.warmup.as_ref()
+        } else {
+            Some(&self.measured)
+        };
+        phase.map_or(0, |p| p.outstanding.get())
+    }
+
+    fn recycle(&self, spent: MetricsSnapshot) {
+        let phase = match &self.warmup {
+            Some(warmup) if spent.warmup => warmup,
+            _ => &self.measured,
+        };
+        phase.metrics.recycle(spent);
+    }
+
+    /// Send the metrics of the current window. `abandoned` has the number of
+    /// abandoned requests of the warmup and of the measured part.
+    fn report(&mut self, tx: &flume::Sender<MetricsSnapshot>, abandoned: [u64; 2]) {
+        // Connection health and packet counters are not tied to requests, so
+        // the first snapshot takes them all: that of the current phase.
+        let order = if self.warming_up {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        for warmup in order {
+            let phase = if warmup {
+                self.warmup.as_mut()
+            } else {
+                Some(&mut self.measured)
+            };
+            let Some(phase) = phase else { continue };
+            let mut snapshot = phase.metrics.snapshot();
+            snapshot.in_flight_drops = std::mem::take(&mut phase.drops);
+            snapshot.in_flight_count = self.limit.in_flight() as u64;
+            snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
+            snapshot.abandoned_requests = abandoned[usize::from(!warmup)];
+            snapshot.warmup = warmup;
+            // Fails only if nobody is interested in the results any more.
+            let _ = tx.send(snapshot);
+        }
+    }
+}
+
+/// Let the runtime run other tasks and process I/O completions once.
+///
+/// `sleep(Duration::ZERO)` does not do this: compio completes it on the first
+/// poll, without ever leaving the current task.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
+}
+
+/// Await a future, returning the payload if it panics.
+async fn catch_panic<F: Future>(future: F) -> Result<F::Output, Box<dyn Any + Send>> {
+    let mut future = pin!(future);
+    poll_fn(|cx| {
+        // Unwind safety: the future is not polled again after a panic. State it
+        // shares with other requests is behind `RefCell`s, whose guards are
+        // released by unwinding.
+        match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    })
+    .await
+}
+
+fn panicked_result(context: &RequestContext, payload: &(dyn Any + Send)) -> ExecutionResult {
+    let message = panic_message(payload);
+    tracing::error!(
+        request_id = context.request_id,
+        message,
+        "request task panicked"
+    );
+    ExecutionResult {
+        request_id: context.request_id,
+        intended_time: context.intended_time,
+        sent_time: context.sent_time,
+        actual_time: context.actual_time,
+        dispatch_time: context.dispatch_time,
+        timing: TimingBreakdown {
+            total: context.dispatch_time.elapsed(),
+            ..Default::default()
+        },
+        status: None,
+        bytes_sent: 0,
+        response_size: 0,
+        error: Some(ExecutionError::Other(format!(
+            "request task panicked: {message}"
+        ))),
+        response_headers: None,
+        response_body: None,
+    }
+}
+
+/// The text of a panic, if it has one.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("panic without message")
 }

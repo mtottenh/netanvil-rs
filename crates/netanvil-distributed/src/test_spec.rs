@@ -333,6 +333,7 @@ impl TestSpec {
             autostop_threshold: self.autostop_threshold,
             refusestop_threshold: None,
             graceful_shutdown: true,
+            drain_timeout: None,
             plugin: self.plugin,
             protocol: self.protocol,
             http_version: self.http_version,

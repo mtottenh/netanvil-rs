@@ -12,7 +12,8 @@ use crate::anchor::TimeAnchor;
 use crate::recorder::ArrowEventRecorder;
 
 /// Factory that creates per-core event recorders.
-pub type EventRecorderFactory = Box<dyn Fn(usize) -> Box<dyn netanvil_types::EventRecorder> + Send>;
+pub type EventRecorderFactory =
+    Box<dyn Fn(usize) -> Box<dyn netanvil_types::EventRecorder> + Send + Sync>;
 
 /// Describes a response header to extract as a column.
 #[derive(Debug, Clone)]

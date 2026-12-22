@@ -11,7 +11,9 @@ pub mod in_flight;
 pub mod io_worker;
 pub mod isolation;
 pub mod report;
+mod request_tasks;
 pub mod result;
+mod saturation;
 pub mod scheduler;
 pub mod signal;
 pub mod timer_thread;
@@ -24,16 +26,17 @@ pub type ProgressCallback = Box<dyn FnMut(&coordinator::ProgressUpdate)>;
 
 /// A factory closure that creates a [`netanvil_types::RequestGenerator`] per core
 pub type GenericGeneratorFactory<S> =
-    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestGenerator<Spec = S>> + Send>;
+    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestGenerator<Spec = S>> + Send + Sync>;
 
 /// A factory closure that creates an [`netanvil_types::EventRecorder`] per core.
-pub type EventRecorderFactory = Box<dyn Fn(usize) -> Box<dyn netanvil_types::EventRecorder> + Send>;
+pub type EventRecorderFactory =
+    Box<dyn Fn(usize) -> Box<dyn netanvil_types::EventRecorder> + Send + Sync>;
 
 /// A factory closure that creates a [`netanvil_types::RequestTransformer`] per core
 pub type GenericTransformerFactory<S> =
-    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send>;
+    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send + Sync>;
 
-pub use command::{ScheduledRequest, TimerCommand, WorkerCommand};
+pub use command::{ScheduledRequest, TimerCommand, WorkerCommand, WorkerControl};
 pub use controller::builder::{build_arbiter, build_rate_controller};
 pub use controller::clock::{self, Clock, SystemClock, TestClock};
 pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
@@ -43,11 +46,11 @@ pub use controller::{
 };
 pub use coordinator::Coordinator;
 pub use coordinator::ProgressUpdate;
-pub use engine::GenericTestBuilder;
-pub use handle::IoWorkerHandle;
+pub use engine::{GenericTestBuilder, TestOptions};
+pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
 pub use netanvil_metrics::HealthCounters;
 pub use report::{ProgressLine, Report};
 pub use result::TestResult;
 pub use scheduler::{ConstantRateScheduler, PoissonScheduler};
-pub use timer_thread::TimerThreadHandle;
+pub use timer_thread::{TimerThreadHandle, WorkerLink};

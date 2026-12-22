@@ -1,13 +1,19 @@
-//! Runs the engine with the HTTP components, which live in `netanvil-http`.
+//! Runs the engine with the HTTP components, which live in `netanvil-http`, or
+//! an I/O worker without the engine.
+// Each test file uses only a part of this.
+#![allow(dead_code)]
 
-use netanvil_core::{GenericTestBuilder, HealthCounters, TestResult};
-use netanvil_types::{HttpRequestSpec, RequestExecutor, TestConfig};
+use std::time::Duration;
 
-/// Run `config` with the built-in HTTP generator and transformers.
-pub fn run_test<E, F>(config: TestConfig, executor_factory: F) -> netanvil_types::Result<TestResult>
+use netanvil_core::io_worker::IoWorkerConfig;
+use netanvil_core::{GenericTestBuilder, HealthCounters, ScheduledRequest, TestResult};
+use netanvil_types::{HttpRequestSpec, MetricsSnapshot, RequestExecutor, TestConfig};
+
+/// A builder with the built-in HTTP generator and transformers.
+pub fn http_test<E, F>(config: TestConfig, executor_factory: F) -> GenericTestBuilder<E, F>
 where
     E: RequestExecutor<Spec = HttpRequestSpec> + 'static,
-    F: Fn(Option<HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
     let method = config.method.parse().expect("valid HTTP method");
     let generators = netanvil_http::generator_factory(config.targets.clone(), method);
@@ -15,5 +21,33 @@ where
         config.headers.clone(),
         config.connections.connection_policy.clone(),
     );
-    GenericTestBuilder::new(config, executor_factory, generators, transformers).run()
+    GenericTestBuilder::new(config, executor_factory, generators, transformers)
+}
+
+/// Run `config` with the built-in HTTP generator and transformers.
+pub fn run_test<E, F>(config: TestConfig, executor_factory: F) -> netanvil_types::Result<TestResult>
+where
+    E: RequestExecutor<Spec = HttpRequestSpec> + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
+{
+    http_test(config, executor_factory).run()
+}
+
+/// Config for a worker that is controlled only through its fire channel:
+/// dropping the sender stops it.
+pub fn worker_config(
+    fire_rx: flume::Receiver<ScheduledRequest>,
+    metrics_tx: flume::Sender<MetricsSnapshot>,
+    core_id: usize,
+    metrics_interval: Duration,
+) -> IoWorkerConfig {
+    IoWorkerConfig {
+        fire_rx,
+        control_rx: flume::unbounded().1,
+        metrics_tx,
+        recycle_rx: flume::unbounded().1,
+        core_id,
+        metrics_interval,
+        drain_timeout: Duration::from_secs(5),
+    }
 }

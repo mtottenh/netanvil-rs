@@ -363,8 +363,9 @@ impl Coordinator {
         self.on_progress = Some(Box::new(f));
     }
 
-    /// Set a callback that receives what was measured in each tick.
-    pub fn on_window(&mut self, f: impl FnMut(&AggregateMetrics) + 'static) {
+    /// Set a callback that receives what was measured in each tick, and what was
+    /// measured since the end of the warmup.
+    pub fn on_window(&mut self, f: impl FnMut(&AggregateMetrics, &AggregateMetrics) + 'static) {
         self.on_window = Some(Box::new(f));
     }
 
@@ -655,7 +656,7 @@ impl Coordinator {
         self.distribute_rate(decision.target_rps);
 
         if let Some(callback) = &mut self.on_window {
-            callback(&self.tick_aggregate);
+            callback(&self.tick_aggregate, &self.total_aggregate);
         }
 
         // Emit progress update

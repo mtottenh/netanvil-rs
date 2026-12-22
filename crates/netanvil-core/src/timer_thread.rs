@@ -44,6 +44,45 @@ impl TimerStats {
     }
 }
 
+/// Until when requests may be sent, for a test that has to be allowed to go on
+/// again and again. Clones share the time.
+///
+/// The timer thread checks it before each request. A process that was suspended
+/// past this time therefore does not send what it has missed.
+#[derive(Debug, Clone)]
+pub struct SendPermit {
+    created: Instant,
+    /// Nanoseconds from `created`.
+    expires: Arc<AtomicU64>,
+}
+
+impl SendPermit {
+    pub fn until(expires: Instant) -> Self {
+        let created = Instant::now();
+        let permit = Self {
+            created,
+            expires: Arc::default(),
+        };
+        permit.extend(expires);
+        permit
+    }
+
+    /// Allow sending until this time, if it was not allowed for longer already.
+    pub fn extend(&self, expires: Instant) {
+        let length = expires.saturating_duration_since(self.created);
+        let nanos = u64::try_from(length.as_nanos()).unwrap_or(u64::MAX);
+        self.expires.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    pub fn expires(&self) -> Instant {
+        self.created + Duration::from_nanos(self.expires.load(Ordering::Relaxed))
+    }
+
+    pub fn has_expired(&self) -> bool {
+        Instant::now() >= self.expires()
+    }
+}
+
 /// Handle for the coordinator to communicate with the timer thread.
 pub struct TimerThreadHandle {
     pub command_tx: flume::Sender<TimerCommand>,
@@ -106,6 +145,18 @@ pub fn timer_loop(
     cmd_rx: flume::Receiver<TimerCommand>,
     stats: TimerStats,
 ) {
+    timer_loop_with_permit(schedulers, workers, cmd_rx, stats, None);
+}
+
+/// Like [`timer_loop`], but ends when the permit has expired. Requests that are
+/// overdue by then are not sent any more and count as dropped.
+pub fn timer_loop_with_permit(
+    schedulers: Vec<Box<dyn RequestScheduler>>,
+    workers: Vec<WorkerLink>,
+    cmd_rx: flume::Receiver<TimerCommand>,
+    stats: TimerStats,
+    permit: Option<SendPermit>,
+) {
     assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
     tracing::info!(num_workers = workers.len(), "timer thread starting");
 
@@ -115,6 +166,7 @@ pub fn timer_loop(
         heap: BinaryHeap::new(),
         rate_per_worker: None,
         stats,
+        permit,
     };
     let end = timer.run(&cmd_rx);
 
@@ -125,7 +177,7 @@ pub fn timer_loop(
         "timer loop finished, stopping workers"
     );
     timer.broadcast(|| match end {
-        End::ScheduleComplete | End::Stopped => WorkerControl::Stop,
+        End::ScheduleComplete | End::Stopped | End::Expired => WorkerControl::Stop,
         End::Aborted => WorkerControl::Abort,
     });
 }
@@ -134,6 +186,8 @@ pub fn timer_loop(
 enum End {
     ScheduleComplete,
     Stopped,
+    /// Sending is not permitted any more.
+    Expired,
     Aborted,
 }
 
@@ -156,6 +210,7 @@ struct Timer {
     /// As of the last rate update.
     rate_per_worker: Option<f64>,
     stats: TimerStats,
+    permit: Option<SendPermit>,
 }
 
 impl Timer {
@@ -164,6 +219,10 @@ impl Timer {
         let mut commands_open = true;
 
         loop {
+            // First, since handling a command can send overdue requests.
+            if self.has_expired() {
+                return self.expire();
+            }
             while let Ok(cmd) = cmd_rx.try_recv() {
                 if let Some(end) = self.handle_command(cmd) {
                     return end;
@@ -193,9 +252,21 @@ impl Timer {
                 while Instant::now() < t {
                     std::hint::spin_loop();
                 }
+                if self.has_expired() {
+                    return self.expire();
+                }
                 self.dispatch_next();
             }
         }
+    }
+
+    fn has_expired(&self) -> bool {
+        self.permit.as_ref().is_some_and(SendPermit::has_expired)
+    }
+
+    fn expire(&mut self) -> End {
+        self.drop_overdue(Instant::now());
+        End::Expired
     }
 
     fn next_wait(&self, now: Instant) -> Wait {
@@ -286,11 +357,15 @@ impl Timer {
             if t >= now {
                 return;
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || self.has_expired() {
                 break;
             }
             self.dispatch_next();
         }
+        self.drop_overdue(now);
+    }
+
+    fn drop_overdue(&mut self, now: Instant) {
         let skipped: u64 = self
             .schedulers
             .iter_mut()

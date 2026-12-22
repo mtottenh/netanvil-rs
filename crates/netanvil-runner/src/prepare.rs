@@ -279,6 +279,9 @@ where
             if let Some(rx) = hooks.start_gate {
                 builder = builder.start_gate(rx);
             }
+            if let Some(permit) = hooks.send_permit {
+                builder = builder.send_permit(permit);
+            }
             if let Some(callback) = hooks.on_window {
                 builder = builder.on_window(callback);
             }

@@ -360,7 +360,7 @@ impl Agent {
             let (windows, updates) = (recorder.clone(), shared_state.clone());
             let draining = agent.clone();
             let mut hooks = Hooks::new()
-                .on_window(move |metrics| windows.on_window(metrics))
+                .on_window(move |metrics, _| windows.on_window(metrics))
                 .on_progress(move |update| {
                     updates.update_from_progress(update);
                     recorder.on_progress(update);

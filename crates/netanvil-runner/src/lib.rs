@@ -26,7 +26,7 @@ mod plugin;
 mod prepare;
 
 use netanvil_core::{
-    AggregateMetrics, EventRecorderFactory, ProgressUpdate, TestResult, WorkerCommand,
+    AggregateMetrics, EventRecorderFactory, ProgressUpdate, SendPermit, TestResult, WorkerCommand,
 };
 use netanvil_types::{Result, TestConfig};
 
@@ -43,6 +43,7 @@ pub struct Hooks {
     pushed_signals: Option<netanvil_core::SignalSourceFn>,
     ready: Option<flume::Sender<()>>,
     start_gate: Option<flume::Receiver<()>>,
+    send_permit: Option<SendPermit>,
     on_window: Option<netanvil_core::WindowCallback>,
     on_drain: Option<Box<dyn FnOnce()>>,
     event_recorder: Option<EventRecorderFactory>,
@@ -85,9 +86,18 @@ impl Hooks {
         self
     }
 
+    /// Send no request after this has expired. That alone does not end the test.
+    pub fn send_permit(mut self, permit: SendPermit) -> Self {
+        self.send_permit = Some(permit);
+        self
+    }
+
     /// Called on every coordinator tick, before `on_progress`, with everything
-    /// measured since the last tick.
-    pub fn on_window(mut self, callback: impl FnMut(&AggregateMetrics) + 'static) -> Self {
+    /// measured since the last tick, and since the end of the warmup.
+    pub fn on_window(
+        mut self,
+        callback: impl FnMut(&AggregateMetrics, &AggregateMetrics) + 'static,
+    ) -> Self {
         self.on_window = Some(Box::new(callback));
         self
     }

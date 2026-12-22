@@ -710,8 +710,12 @@ fn windows_and_final_histograms_agree_with_the_totals() {
     let (window_tx, window_rx) = flume::unbounded();
     let (drain_tx, drain_rx) = flume::bounded(1);
     let hooks = Hooks::new()
-        .on_window(move |window| {
-            let _ = window_tx.send((window.total_requests(), window.histogram().len()));
+        .on_window(move |window, measured| {
+            let _ = window_tx.send((
+                window.total_requests(),
+                window.histogram().len(),
+                measured.total_requests(),
+            ));
         })
         .on_drain(move || drain_tx.send(()).unwrap());
     let result = run(config(&[url(&server, "http")], None), hooks).unwrap();
@@ -721,10 +725,12 @@ fn windows_and_final_histograms_agree_with_the_totals() {
     assert_eq!(histograms.service_time.len(), result.total_requests);
     let windows: Vec<_> = window_rx.drain().collect();
     assert!(!windows.is_empty());
-    for (requests, samples) in &windows {
+    let mut seen = 0;
+    for (requests, samples, measured) in windows {
         assert_eq!(requests, samples);
+        seen += requests;
+        assert_eq!(measured, seen, "there is no warmup");
     }
-    let seen: u64 = windows.iter().map(|(requests, _)| requests).sum();
     assert!(seen > 0 && seen <= result.total_requests);
 }
 

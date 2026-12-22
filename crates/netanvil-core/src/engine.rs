@@ -25,7 +25,8 @@ use crate::isolation::{self, AffinityGuard, CoreLayout};
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::timer_thread::{
-    timer_loop, TimerStats, TimerThreadHandle, WorkerLink, FIRE_CHANNEL_CAPACITY,
+    timer_loop_with_permit, SendPermit, TimerStats, TimerThreadHandle, WorkerLink,
+    FIRE_CHANNEL_CAPACITY,
 };
 
 /// Lower limit for the control interval.
@@ -56,8 +57,11 @@ pub struct TestOptions {
     /// If set, the ready test waits for a message before it generates load.
     /// Closing the channel cancels the test.
     pub start_gate: Option<flume::Receiver<()>>,
+    /// If set, no request is sent after it has expired.
+    pub send_permit: Option<SendPermit>,
     /// Invoked each coordinator tick before `on_progress`, with everything
-    /// measured since the previous tick, warmup included.
+    /// measured since the previous tick, warmup included, and everything
+    /// measured since the end of the warmup.
     pub on_window: Option<crate::WindowCallback>,
     /// Invoked when no more requests are sent and the wait for outstanding
     /// ones begins.
@@ -170,8 +174,18 @@ where
         self
     }
 
-    /// Set a callback that receives the measurements of each coordinator tick.
-    pub fn on_window(mut self, callback: impl FnMut(&AggregateMetrics) + 'static) -> Self {
+    /// Send requests only as long as this permits it.
+    pub fn send_permit(mut self, permit: SendPermit) -> Self {
+        self.options.send_permit = Some(permit);
+        self
+    }
+
+    /// Set a callback that receives the measurements of each coordinator tick
+    /// and those since the end of the warmup.
+    pub fn on_window(
+        mut self,
+        callback: impl FnMut(&AggregateMetrics, &AggregateMetrics) + 'static,
+    ) -> Self {
         self.options.on_window = Some(Box::new(callback));
         self
     }
@@ -195,6 +209,7 @@ where
             event_recorder_factory,
             ready_tx,
             start_gate,
+            send_permit,
             on_window,
             on_drain,
         } = self.options;
@@ -276,10 +291,12 @@ where
         }
         let schedulers = build_schedulers(config, initial_rps, plan.num_workers(), start_time);
         let timer_handle =
-            spawn_timer(schedulers, links, plan.layout.timer, events_tx).map_err(|error| {
-                abort_workers(&io_workers);
-                error
-            })?;
+            spawn_timer(schedulers, links, plan.layout.timer, events_tx, send_permit).map_err(
+                |error| {
+                    abort_workers(&io_workers);
+                    error
+                },
+            )?;
 
         let mut coordinator = Coordinator::new(
             rate_controller,
@@ -742,13 +759,14 @@ fn spawn_timer(
     links: Vec<WorkerLink>,
     cpu: Option<usize>,
     events_tx: flume::Sender<ThreadEvent>,
+    permit: Option<SendPermit>,
 ) -> Result<TimerThreadHandle> {
     let (command_tx, command_rx) = flume::unbounded();
     let stats = TimerStats::new();
     let thread_stats = stats.clone();
     let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
         prepare_timer_thread(cpu);
-        timer_loop(schedulers, links, command_rx, thread_stats);
+        timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit);
         Ok(())
     })?;
     Ok(TimerThreadHandle {

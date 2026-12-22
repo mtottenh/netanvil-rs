@@ -378,9 +378,9 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | Command | Carries, besides the test | Effect |
 |---------|---------------------------|--------|
 | `prepare` | protocol version, `TestConfig`, lease | Load everything the test needs. Answers at once; progress shows in reports |
-| `start` | sequence number, rps | Generate load. Only accepted when ready |
-| `rate` | sequence number, rps | Change this agent's rate |
-| `report` | | Return phase, latest window and running totals |
+| `start` | sequence number, rps, time of the last report received | Generate load. Only accepted when ready |
+| `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
+| `report` | time of the last report received | Return phase, latest window and running totals |
 | `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 
@@ -399,24 +399,34 @@ refuses one that is not newer than the last. Reports number the agent's
 measurement windows, so the leader can tell a repeated or outdated report from a
 new window in which nothing happened.
 
-**Lease.** Every valid request for a test renews its lease. An agent that hears
-nothing from its leader for the length of the lease ends the test by itself. The
-lease lasts three and a half control intervals, but at least 5 seconds. The
-leader applies the same time in the other direction: an agent may miss some
-requests, and is only given up when it was silent for the length of the lease.
-Its share of the load goes to the other agents then and not earlier, because
-until that moment it is probably still sending. An agent that was given up does
-not come back into the test: it has ended it.
+**Lease.** An agent only sends requests as long as it has a lease. Each report
+says when it was written, on the agent's clock. `start`, `rate` and `report` tell
+the agent which report the leader has received last, and the lease runs from the
+time of that one. The leader gives an agent up when it has received no report for
+the length of the lease, and shares its load out among the others.
+
+The agent therefore always stops first, whatever goes missing: commands, answers,
+or only one of them. That a command arrives proves nothing about the way back, so
+it does not renew the lease by itself. An agent whose lease has ended does not
+come back into the test. If its process was suspended meanwhile, it does not send
+what it has missed either; within the lease it does, like any open-loop test.
+
+The leader asks for a report once per control interval, or every 3 seconds or
+less if that is longer. The lease is three and a half times as long, but at least
+5 seconds. So an agent may miss some requests.
 
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
-are ready and it tells them to start. An agent can end a test in any phase; it is `finished` then,
-and the report carries the reason. A finished test does not occupy the agent, but
+are ready and it tells them to start. If an agent does not confirm that, its
+report tells whether it has started, and otherwise it is told again. If one agent
+cannot be started, the test ends with an error, and with a result, since the
+others did generate load. An agent can end a test in any phase; it is `finished`
+then, and the report carries the reason. A finished test does not occupy the agent, but
 its result stays available until the next one is prepared.
 
 **Deadlines.** The leader talks to all agents at once and gives each exchange at
-most a third of the control interval. A slow agent costs the others that long per
+most a third of the time between two reports. A slow agent costs the others that long per
 tick and no more. How long agents may load (30 seconds) and drain (the drain
 timeout, about 10 seconds by default) bounds the waits before and after the
 load. The leader starts the next queued test only when every agent that it
@@ -471,7 +481,9 @@ generator failed every time and nothing was sent has failed.
 
 The leader stores each change of a test's status before acting on it. After a
 restart it runs the tests that were still queued, and marks one that was running
-as failed; the agents end it when its lease expires. Every test is one file in
+as failed. `GET /info` names the test that an agent is busy with. If that is an
+earlier one of the same leader, which has kept its ID, the leader ends it before
+the next test. Every test is one file in
 the results directory. The list of tests is read from these files at the start,
 so there is no index that could disagree with them.
 

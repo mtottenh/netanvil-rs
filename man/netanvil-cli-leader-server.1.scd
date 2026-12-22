@@ -34,8 +34,9 @@ report viewer reads from *--results-dir* to render per-test summaries.
 *--results-dir* _DIR_
 	Directory where tests and their results are stored, each as one JSON
 	file. After a restart, the daemon runs the tests that were still queued
-	and marks one that was running as failed. Default:
-	_/opt/netanvil-rs/results_.
+	and marks one that was running as failed. The file _leader-id_ lets it
+	recognize and end that test on the agents, so two daemons must not share
+	a directory. Default: _/opt/netanvil-rs/results_.
 
 *--max-results* _N_
 	Maximum number of completed results to retain. Older results are
@@ -81,7 +82,10 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   _targets_, _duration_ and _rate_. Among the optional fields are _timeout_,
   _drain_timeout_, _max_in_flight_, _max_requests_, _autostop_threshold_,
   _external_metrics_url_ with _external_metrics_field_, and
-  _response_signal_headers_.
+  _response_signal_headers_. _max_requests_ and the other limits for the whole
+  test are checked whenever the agents have reported, which is once per control
+  interval and at least every 3 seconds. Until then the load goes on, so the
+  result can have more requests than _max_requests_.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.

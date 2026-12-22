@@ -178,6 +178,14 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
             "rps",
         ),
         (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1e-300}}"#,
+            "rps",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Step", "steps": []}}"#,
+            "step",
+        ),
+        (
             r#"{"targets": ["http://x"], "duration": "10s", "method": "GE T",
                 "rate": {"type": "Static", "rps": 1}}"#,
             "GE T",

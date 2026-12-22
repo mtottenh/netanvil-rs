@@ -297,7 +297,7 @@ mod tests {
             with(|c| c.connections.request_timeout = Duration::ZERO),
             "request_timeout",
         );
-        for rps in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for rps in [0.0, 1e-300, -1.0, f64::NAN, f64::INFINITY] {
             rejects(with(|c| c.rate = RateConfig::Static { rps }), "rps");
         }
         rejects(

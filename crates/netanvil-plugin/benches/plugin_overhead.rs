@@ -65,7 +65,10 @@ impl NativeGenerator {
 impl RequestGenerator for NativeGenerator {
     type Spec = netanvil_types::HttpRequestSpec;
 
-    fn generate(&mut self, ctx: &RequestContext) -> netanvil_types::HttpRequestSpec {
+    fn generate(
+        &mut self,
+        ctx: &RequestContext,
+    ) -> Result<netanvil_types::HttpRequestSpec, netanvil_types::GenerateError> {
         let idx = (self.counter as usize) % self.targets.len();
         let url = format!(
             "{}?seq={}&core={}",
@@ -76,7 +79,7 @@ impl RequestGenerator for NativeGenerator {
             ctx.request_id, self.counter, ctx.core_id
         );
         self.counter += 1;
-        netanvil_types::HttpRequestSpec {
+        Ok(netanvil_types::HttpRequestSpec {
             method: http::Method::GET,
             url,
             headers: vec![
@@ -84,7 +87,7 @@ impl RequestGenerator for NativeGenerator {
                 ("X-Request-ID".into(), format!("{}", ctx.request_id)),
             ],
             body: Some(body.into_bytes()),
-        }
+        })
     }
 }
 

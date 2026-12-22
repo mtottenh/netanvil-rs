@@ -60,6 +60,10 @@ pub struct MetricsView {
     /// not the server's response time, and is excluded from the histogram.
     #[serde(default)]
     pub timeout_count: u64,
+    /// Requests that were never sent because the generator failed to produce
+    /// them (cumulative). Not part of `total_requests` or `total_errors`.
+    #[serde(default)]
+    pub generator_errors: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -123,6 +127,7 @@ pub struct AgentMetrics {
     pub latency_p99_ms: f64,
     pub saturation: SaturationInfo,
     pub timeout_count: u64,
+    pub generator_errors: u64,
 }
 
 impl AgentMetrics {
@@ -139,6 +144,7 @@ impl AgentMetrics {
             latency_p90_ms: self.latency_p90_ms,
             latency_p99_ms: self.latency_p99_ms,
             timeout_count: self.timeout_count,
+            generator_errors: self.generator_errors,
             in_flight_drops: self.saturation.in_flight_drops,
             in_flight_count: self.saturation.in_flight_count,
             in_flight_capacity: self.saturation.in_flight_capacity,
@@ -186,6 +192,7 @@ mod tests {
             packets_received: 0,
             packets_lost: 0,
             timeout_count: 2,
+            generator_errors: 4,
         };
         let json = serde_json::to_string(&view).unwrap();
         let remote = serde_json::from_str::<AgentMetrics>(&json)
@@ -195,5 +202,6 @@ mod tests {
         assert_eq!(remote.latency_p99_ms, 3.0);
         assert_eq!(remote.in_flight_drops, 7);
         assert_eq!(remote.timeout_count, 2);
+        assert_eq!(remote.generator_errors, 4);
     }
 }

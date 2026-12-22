@@ -277,7 +277,14 @@ where
             };
             *seq += 1;
 
-            let spec = generator.generate(&context);
+            let spec = match generator.generate(&context) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    // Nothing to send; dropping the permit frees the slot.
+                    metrics.record_generator_error(&error);
+                    return true;
+                }
+            };
             let spec = transformer.transform(spec, &context);
 
             // Stamp dispatch_time AFTER generate+transform, before spawn.

@@ -49,9 +49,9 @@ pub use request::{
 };
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
-    EventRecorder, HttpGenerator, HttpTransformer, MetricsCollector, NoopEventRecorder,
-    NoopPacketSource, PacketCounterSource, RateController, RequestExecutor, RequestGenerator,
-    RequestScheduler, RequestTransformer,
+    EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector,
+    NoopEventRecorder, NoopPacketSource, PacketCounterSource, RateController, RequestExecutor,
+    RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
 
@@ -168,6 +168,7 @@ mod tests {
             latency_p90_ms: 8.0,
             latency_p99_ms: 25.0,
             timeout_count: 0,
+            generator_errors: 0,
             in_flight_drops: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,

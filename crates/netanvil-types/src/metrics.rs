@@ -77,6 +77,9 @@ pub struct MetricsSnapshot {
     /// Requests that completed due to timeout. Tracked separately from
     /// total_errors because timeout "latency" should not be in the histogram.
     pub timeout_count: u64,
+    /// Requests that were never sent because the generator failed to produce
+    /// them. Not part of `total_requests` or `total_errors`.
+    pub generator_errors: u64,
     /// Requests declined by the per-core in-flight limit this window.
     pub in_flight_drops: u64,
     /// Current in-flight request count at snapshot time.

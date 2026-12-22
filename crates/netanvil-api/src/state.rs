@@ -100,6 +100,7 @@ impl SharedState {
             packets_received: update.packets_received,
             packets_lost: update.packets_lost,
             timeout_count: update.total_timeouts,
+            generator_errors: update.total_generator_errors,
         });
     }
 
@@ -185,6 +186,7 @@ mod tests {
             packets_received: 0,
             packets_lost: 0,
             total_timeouts: 0,
+            total_generator_errors: 0,
         });
 
         // Verify metrics are populated.

@@ -73,7 +73,7 @@ I/O Worker (per-core, compio runtime, !Send)
 
 Hot-path traits (per-core, `!Send` except RequestScheduler):
 - `RequestScheduler: Send` — `fn next_request_time(&mut self) -> Option<Instant>` (Send for timer thread)
-- `RequestGenerator` — `fn generate(&mut self, ctx) -> HttpRequestSpec`
+- `RequestGenerator` — `fn generate(&mut self, ctx) -> Result<Spec, GenerateError>` (an error sends nothing and is counted as a generator error)
 - `RequestTransformer` — `fn transform(&self, spec, ctx) -> HttpRequestSpec`
 - `RequestExecutor` — `fn execute(&self, spec, ctx) -> impl Future<Output = ExecutionResult>`
 - `MetricsCollector` — `fn record(&self, result)` + `fn snapshot(&self) -> MetricsSnapshot`

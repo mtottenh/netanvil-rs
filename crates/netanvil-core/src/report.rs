@@ -28,6 +28,13 @@ impl fmt::Display for Report<'_> {
         writeln!(f, "  Duration:        {:>10.2?}", r.duration)?;
         writeln!(f, "  Total requests:  {:>10}", r.total_requests)?;
         writeln!(f, "  Total errors:    {:>10}", r.total_errors)?;
+        if r.generator_errors > 0 {
+            writeln!(
+                f,
+                "  Not generated:   {:>10}  (generate() failed, nothing sent)",
+                r.generator_errors
+            )?;
+        }
         writeln!(f, "  Request rate:    {:>10.1} req/s", r.request_rate)?;
         writeln!(f, "  Error rate:      {:>10.2}%", r.error_rate * 100.0)?;
         writeln!(f)?;

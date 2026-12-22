@@ -25,13 +25,22 @@ pub trait RequestScheduler: Send {
     fn update_rate(&mut self, rps: f64);
 }
 
+/// Why a [`RequestGenerator`] produced no request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct GenerateError(pub String);
+
 /// Creates protocol-specific request specifications from context.
 ///
 /// Implementations: SimpleGenerator, HybridGenerator, WasmGenerator, LuaJitGenerator
 pub trait RequestGenerator {
     type Spec: ProtocolSpec;
 
-    fn generate(&mut self, context: &RequestContext) -> Self::Spec;
+    /// Create the next request.
+    ///
+    /// On an error nothing is sent for this slot of the schedule. It is
+    /// counted as a generator error, apart from the errors of the target.
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError>;
 
     /// Called with the result of a completed request.
     ///
@@ -118,6 +127,10 @@ pub trait RequestExecutor {
 /// Implementations: HdrMetricsCollector (netanvil-metrics)
 pub trait MetricsCollector {
     fn record(&self, result: &ExecutionResult);
+    /// Count a request that was never sent because `generate()` failed. It is
+    /// not a completed request: it must not affect request counts, error
+    /// counts or latencies.
+    fn record_generator_error(&self, error: &GenerateError);
     fn snapshot(&self) -> MetricsSnapshot;
 }
 
@@ -139,7 +152,7 @@ impl RequestScheduler for Box<dyn RequestScheduler> {
 
 impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     type Spec = G::Spec;
-    fn generate(&mut self, context: &RequestContext) -> Self::Spec {
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError> {
         (**self).generate(context)
     }
     fn on_response(&mut self, result: &ExecutionResult) {

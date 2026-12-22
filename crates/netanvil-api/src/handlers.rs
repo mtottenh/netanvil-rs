@@ -82,6 +82,15 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
         m.total_errors
     ));
 
+    out.push_str(
+        "# HELP netanvil_generator_errors_total Requests never sent because the generator failed.\n",
+    );
+    out.push_str("# TYPE netanvil_generator_errors_total counter\n");
+    out.push_str(&format!(
+        "netanvil_generator_errors_total{label} {}\n",
+        m.generator_errors
+    ));
+
     // Throughput counters
     out.push_str("# HELP netanvil_bytes_sent_total Total bytes sent to targets.\n");
     out.push_str("# TYPE netanvil_bytes_sent_total counter\n");

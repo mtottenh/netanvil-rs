@@ -106,7 +106,9 @@ Each I/O worker runs the same pipeline per request:
 
 1. **Generate** — `RequestGenerator::generate()` produces a protocol-specific
    request spec (HTTP, TCP, UDP, DNS, or Redis). Generators may be native Rust
-   or a plugin runtime (Lua, WASM, V8, Rhai).
+   or a plugin runtime (Lua, WASM, V8, Rhai). When a generator returns an error,
+   the worker counts it with `MetricsCollector::record_generator_error()` and
+   sends nothing; the remaining steps are skipped.
 
 2. **Transform** — `RequestTransformer::transform()` modifies the spec. Used
    for injecting headers, applying connection policies, or bandwidth

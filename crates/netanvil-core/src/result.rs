@@ -11,6 +11,9 @@ use serde::Serialize;
 pub struct TestResult {
     pub total_requests: u64,
     pub total_errors: u64,
+    /// Requests that were never sent because the generator failed to produce
+    /// them. Not part of `total_requests`, `total_errors` or `error_rate`.
+    pub generator_errors: u64,
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
     #[serde(serialize_with = "ser_duration_secs")]

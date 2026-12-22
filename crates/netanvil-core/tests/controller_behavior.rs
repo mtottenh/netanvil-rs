@@ -140,7 +140,7 @@ fn simple_generator_round_robins_urls() {
         session_id: None,
     };
 
-    let urls: Vec<String> = (0..9).map(|_| gen.generate(&ctx).url).collect();
+    let urls: Vec<String> = (0..9).map(|_| gen.generate(&ctx).unwrap().url).collect();
     assert_eq!(
         urls,
         vec![

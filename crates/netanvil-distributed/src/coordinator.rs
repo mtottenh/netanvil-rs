@@ -159,6 +159,7 @@ where
             return DistributedTestResult {
                 total_requests: 0,
                 total_errors: 0,
+                generator_errors: 0,
                 duration: Duration::ZERO,
                 nodes: vec![],
             };
@@ -190,6 +191,7 @@ where
             return DistributedTestResult {
                 total_requests: 0,
                 total_errors: 0,
+                generator_errors: 0,
                 duration: Duration::ZERO,
                 nodes: vec![],
             };
@@ -269,6 +271,7 @@ where
         DistributedTestResult {
             total_requests,
             total_errors,
+            generator_errors: self.node_metrics.values().map(|m| m.generator_errors).sum(),
             duration: start.elapsed(),
             nodes: self
                 .node_metrics
@@ -508,6 +511,8 @@ where
 pub struct DistributedTestResult {
     pub total_requests: u64,
     pub total_errors: u64,
+    /// Requests agents never sent because their generator failed.
+    pub generator_errors: u64,
     pub duration: Duration,
     pub nodes: Vec<(NodeId, RemoteMetrics)>,
 }

@@ -1,6 +1,6 @@
 //! Built-in HTTP request generator.
 
-use netanvil_types::{HttpRequestSpec, RequestContext, RequestGenerator};
+use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGenerator};
 
 /// Simple request generator that round-robins through configured URLs.
 pub struct SimpleGenerator {
@@ -27,15 +27,15 @@ impl SimpleGenerator {
 impl RequestGenerator for SimpleGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, _context: &RequestContext) -> HttpRequestSpec {
+    fn generate(&mut self, _context: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
         let url = self.targets[self.index % self.targets.len()].clone();
         self.index += 1;
-        HttpRequestSpec {
+        Ok(HttpRequestSpec {
             method: self.method.clone(),
             url,
             headers: Vec::new(),
             body: None,
-        }
+        })
     }
 
     fn update_targets(&mut self, targets: Vec<String>) {

@@ -2888,6 +2888,7 @@ dependencies = [
  "libc",
  "md5",
  "netanvil-types",
+ "tracing",
 ]
 
 [[package]]

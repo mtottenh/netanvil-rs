@@ -327,36 +327,68 @@ fn host_name_targets_resolve() {
     assert!(!server.requests().is_empty());
 }
 
-#[test]
-fn failing_generate_counts_as_errors_and_sends_nothing() {
-    let tcp = recording::tcp_echo();
-    let udp = recording::udp_echo();
-    let http = recording::http();
-    let redis = recording::redis();
-    let dns = recording::dns();
-    for (server, scheme, protocol) in [
-        (&tcp, "tcp", Some(ProtocolConfig::Tcp(Default::default()))),
-        (&udp, "udp", Some(ProtocolConfig::Udp(Default::default()))),
-        (&dns, "dns", Some(ProtocolConfig::Dns(Default::default()))),
+/// Runs a plugin whose `generate()` fails on every `period`-th call against
+/// each protocol, and checks that the failures reach no server and are kept
+/// apart from the requests that were sent.
+fn failing_generate(period: u64) {
+    let good = [
+        (recording::tcp_echo(), "tcp", "{ payload = 'x' }"),
+        (recording::udp_echo(), "udp", "{ payload = 'x' }"),
+        (recording::dns(), "dns", "{ query_name = 'a.example' }"),
         (
-            &redis,
+            recording::redis(),
             "redis",
-            Some(ProtocolConfig::Redis(Default::default())),
+            "{ command = 'GET', args = {'k'} }",
         ),
-        (&http, "http", None),
-    ] {
+        (
+            recording::http(),
+            "http",
+            "{ method = 'GET', url = target }",
+        ),
+    ];
+    for (server, scheme, table) in good {
+        let protocol = match scheme {
+            "tcp" => Some(ProtocolConfig::Tcp(Default::default())),
+            "udp" => Some(ProtocolConfig::Udp(Default::default())),
+            "dns" => Some(ProtocolConfig::Dns(Default::default())),
+            "redis" => Some(ProtocolConfig::Redis(Default::default())),
+            _ => None,
+        };
+        let script = format!(
+            "local n, target = 0
+            function init(targets) target = targets[1] end
+            function generate(ctx)
+                n = n + 1
+                if n % {period} == 0 then error('boom') end
+                return {table}
+            end"
+        );
         let result = run(
             TestConfig {
-                plugin: lua("error('boom')"),
-                ..config(&[url(server, scheme)], protocol)
+                rate: RateConfig::Static { rps: 20.0 },
+                plugin: plugin(PluginType::Lua, script),
+                ..config(&[url(&server, scheme)], protocol)
             },
             Hooks::default(),
         )
         .unwrap();
-        assert!(result.total_requests > 0, "{scheme}");
-        assert_eq!(result.total_errors, result.total_requests, "{scheme}");
-        assert!(server.requests().is_empty(), "{scheme}");
+        let (sent, failed) = (result.total_requests, result.generator_errors);
+        assert!(failed > 0, "{scheme}");
+        assert_eq!(failed, (sent + failed) / period, "{scheme}");
+        assert_eq!(result.total_errors, 0, "{scheme}");
+        assert_eq!(server.requests().len() as u64, sent, "{scheme}");
+        assert!(server.distinct().len() <= 1, "{scheme}");
     }
+}
+
+#[test]
+fn a_generator_that_always_fails_sends_nothing() {
+    failing_generate(1);
+}
+
+#[test]
+fn generator_failures_do_not_disturb_the_other_requests() {
+    failing_generate(2);
 }
 
 #[test]

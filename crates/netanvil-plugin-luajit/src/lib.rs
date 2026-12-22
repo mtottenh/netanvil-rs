@@ -222,7 +222,10 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
 impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
     type Spec = S;
 
-    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
+    fn generate(
+        &mut self,
+        context: &netanvil_types::RequestContext,
+    ) -> std::result::Result<S, netanvil_types::GenerateError> {
         let plugin_ctx = PluginRequestContext::from(context);
 
         // Reuse persistent table — avoids GC allocation per call.
@@ -235,7 +238,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
             .and_then(|generate| generate.call::<LuaTable>(self.ctx_table.clone()))
             .map_err(|e| PluginError::Lua(format!("generate(): {e}")))
             .and_then(|table| self.specs.from_fields(&mut LuaFields(&table)));
-        self.specs.finish(result)
+        Ok(result?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {

@@ -91,7 +91,10 @@ impl<S: PluginSpec> RhaiGenerator<S> {
 impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
     type Spec = S;
 
-    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
+    fn generate(
+        &mut self,
+        context: &netanvil_types::RequestContext,
+    ) -> std::result::Result<S, netanvil_types::GenerateError> {
         let plugin_ctx = PluginRequestContext::from(context);
         let ctx_map = self.ctx_to_map(&plugin_ctx);
 
@@ -105,7 +108,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
                 })?;
                 self.specs.from_fields(&mut map)
             });
-        self.specs.finish(result)
+        Ok(result?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {

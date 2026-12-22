@@ -6,7 +6,8 @@ use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
 use netanvil_types::metrics::ResponseSignalAccumulator;
 use netanvil_types::{
-    ExecutionResult, MetricsCollector, MetricsSnapshot, NoopPacketSource, PacketCounterSource,
+    ExecutionResult, GenerateError, MetricsCollector, MetricsSnapshot, NoopPacketSource,
+    PacketCounterSource,
 };
 
 /// HDR histogram-based metrics collector for a single core.
@@ -62,6 +63,10 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     /// timeout "latency" (= timeout duration) is not real server response
     /// time and should not contaminate the latency histogram.
     timeout_count: Cell<u64>,
+    /// Generator failures in this window.
+    generator_errors: Cell<u64>,
+    /// Generator failures since the start, which paces their logging.
+    generator_errors_total: Cell<u64>,
 }
 
 impl HdrMetricsCollector {
@@ -139,6 +144,8 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             tcp_health_counters: None,
             packet_source,
             timeout_count: Cell::new(0),
+            generator_errors: Cell::new(0),
+            generator_errors_total: Cell::new(0),
         }
     }
 }
@@ -329,6 +336,17 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         }
     }
 
+    fn record_generator_error(&self, error: &GenerateError) {
+        self.generator_errors.set(self.generator_errors.get() + 1);
+        let total = self.generator_errors_total.get() + 1;
+        self.generator_errors_total.set(total);
+        // A broken generator tends to fail on every request, so log at
+        // exponentially growing intervals.
+        if total.is_power_of_two() {
+            tracing::error!(%error, total, "generate() failed; no request was sent");
+        }
+    }
+
     fn snapshot(&self) -> MetricsSnapshot {
         let now = Instant::now();
         let pkt_deltas = self.packet_source.take_packet_deltas();
@@ -398,6 +416,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             packets_received: pkt_deltas.received,
             packets_lost: pkt_deltas.lost,
             timeout_count: self.timeout_count.get(),
+            generator_errors: self.generator_errors.take(),
             in_flight_drops: 0,    // stamped by io_worker before sending
             in_flight_count: 0,    // stamped by io_worker before sending
             in_flight_capacity: 0, // stamped by io_worker before sending

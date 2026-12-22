@@ -200,7 +200,10 @@ impl<S: PluginSpec> Lua54Generator<S> {
 impl<S: PluginSpec> netanvil_types::RequestGenerator for Lua54Generator<S> {
     type Spec = S;
 
-    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
+    fn generate(
+        &mut self,
+        context: &netanvil_types::RequestContext,
+    ) -> std::result::Result<S, netanvil_types::GenerateError> {
         let plugin_ctx = PluginRequestContext::from(context);
 
         // Reuse persistent table — avoids GC allocation per call.
@@ -213,7 +216,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for Lua54Generator<S> {
             .and_then(|generate| generate.call::<LuaTable>(self.ctx_table.clone()))
             .map_err(|e| PluginError::Lua(format!("generate(): {e}")))
             .and_then(|table| self.specs.from_fields(&mut LuaFields(&table)));
-        self.specs.finish(result)
+        Ok(result?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {
@@ -348,9 +351,9 @@ pub fn config_from_lua(script: &str) -> Result<GeneratorConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::{RequestContext, RequestGenerator, UdpRequestSpec};
+    use netanvil_types::{GenerateError, RequestContext, RequestGenerator, UdpRequestSpec};
 
-    fn generate(body: &str) -> UdpRequestSpec {
+    fn generate(body: &str) -> std::result::Result<UdpRequestSpec, GenerateError> {
         let now = std::time::Instant::now();
         let ctx = RequestContext {
             request_id: 1,
@@ -370,10 +373,10 @@ mod tests {
 
     #[test]
     fn targets_and_failures() {
-        assert_eq!(generate("return {payload = 'x'}").target.port(), 1);
-        let own = generate("return {payload = 'x', target = '127.0.0.9:9'}");
+        assert_eq!(generate("return {payload = 'x'}").unwrap().target.port(), 1);
+        let own = generate("return {payload = 'x', target = '127.0.0.9:9'}").unwrap();
         assert_eq!(own.target.to_string(), "127.0.0.9:9");
-        assert_eq!(generate("error('boom')").target.port(), 0);
+        assert!(generate("error('boom')").is_err());
         assert!(Lua54Generator::<UdpRequestSpec>::new("x = 1", &[]).is_err());
     }
 }

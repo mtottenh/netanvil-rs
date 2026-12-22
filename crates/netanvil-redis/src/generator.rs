@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use netanvil_types::redis_spec::RedisRequestSpec;
-use netanvil_types::{RequestContext, RequestGenerator};
+use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 
 /// Generates identical Redis commands, cycling through targets round-robin.
 ///
@@ -29,15 +29,15 @@ impl SimpleRedisGenerator {
 impl RequestGenerator for SimpleRedisGenerator {
     type Spec = RedisRequestSpec;
 
-    fn generate(&mut self, _context: &RequestContext) -> RedisRequestSpec {
+    fn generate(&mut self, _context: &RequestContext) -> Result<RedisRequestSpec, GenerateError> {
         let target = self.targets[self.index % self.targets.len()];
         self.index += 1;
 
-        RedisRequestSpec {
+        Ok(RedisRequestSpec {
             target,
             command: self.command.clone(),
             args: self.args_template.clone(),
-        }
+        })
     }
 
     fn update_targets(&mut self, targets: Vec<String>) {

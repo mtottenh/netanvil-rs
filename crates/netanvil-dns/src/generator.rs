@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use netanvil_types::dns_spec::{DnsQueryType, DnsRequestSpec};
-use netanvil_types::{RequestContext, RequestGenerator};
+use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 
 /// Generates DNS queries cycling through servers and domains round-robin.
 pub struct SimpleDnsGenerator {
@@ -34,19 +34,19 @@ impl SimpleDnsGenerator {
 impl RequestGenerator for SimpleDnsGenerator {
     type Spec = DnsRequestSpec;
 
-    fn generate(&mut self, _ctx: &RequestContext) -> DnsRequestSpec {
+    fn generate(&mut self, _ctx: &RequestContext) -> Result<DnsRequestSpec, GenerateError> {
         let server = self.servers[self.index % self.servers.len()];
         let domain = self.domains[self.index % self.domains.len()].clone();
         self.index += 1;
 
-        DnsRequestSpec {
+        Ok(DnsRequestSpec {
             server,
             query_name: domain,
             query_type: self.query_type,
             recursion: self.recursion,
             dnssec: false,
             txid: 0,
-        }
+        })
     }
 
     fn update_targets(&mut self, targets: Vec<String>) {

@@ -132,9 +132,12 @@ A test does not start if the plugin cannot be loaded, has no `generate`
 function, or fails in `init`.
 
 A field that is missing takes the default given above. If `generate` fails, omits
-a required field, or returns a field of the wrong type, that request counts as an
-error and nothing is sent. The reason is logged, at a decreasing rate if it keeps
-happening. There is no fallback request.
+a required field, or returns a field of the wrong type, nothing is sent for that
+slot of the schedule. It is counted as a *generator error*, apart from the
+requests and errors of the target: "Not generated" in the results,
+`generator_errors` in the JSON output and the metrics API, and
+`netanvil_generator_errors_total` in Prometheus. The reason is logged, at a
+decreasing rate if it keeps happening. There is no fallback request.
 
 ### Protocol Support by Plugin Type
 

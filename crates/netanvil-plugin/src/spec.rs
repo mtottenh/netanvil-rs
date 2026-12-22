@@ -85,10 +85,6 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
     fn decode(bytes: &[u8]) -> Result<Self::Output>;
 
     fn build(output: Self::Output, defaults: &mut Self::Defaults) -> Result<Self>;
-
-    /// A spec that is certain to fail in the executor without contacting any
-    /// server, so that a broken `generate()` shows up as failed requests.
-    fn unsendable() -> Self;
 }
 
 /// Everything a plugin generator needs besides its code. Cheap to clone, one
@@ -138,14 +134,12 @@ fn resolve_for<S: PluginSpec>(targets: &[String]) -> Result<Vec<SocketAddr>> {
 /// Converts the output of one generator's `generate()` calls.
 pub struct SpecBuilder<S: PluginSpec> {
     defaults: S::Defaults,
-    failures: u64,
 }
 
 impl<S: PluginSpec> SpecBuilder<S> {
     pub fn new(setup: PluginSetup<S>) -> Self {
         Self {
             defaults: S::defaults(setup.config, setup.resolved),
-            failures: 0,
         }
     }
 
@@ -155,23 +149,6 @@ impl<S: PluginSpec> SpecBuilder<S> {
 
     pub fn from_postcard(&mut self, bytes: &[u8]) -> Result<S> {
         S::build(S::decode(bytes)?, &mut self.defaults)
-    }
-
-    /// Unwrap a conversion result, turning an error into a request that will
-    /// be counted as failed. Logged at exponentially growing intervals: a
-    /// broken script fails on every request.
-    pub fn finish(&mut self, result: Result<S>) -> S {
-        result.unwrap_or_else(|error| {
-            self.failures += 1;
-            if self.failures.is_power_of_two() {
-                tracing::error!(
-                    %error,
-                    failures = self.failures,
-                    "plugin generate() failed; the request is counted as an error"
-                );
-            }
-            S::unsendable()
-        })
     }
 
     /// Switch to new targets. The old ones stay in use when any is invalid.
@@ -241,10 +218,6 @@ impl TargetPicker {
     }
 }
 
-fn unsendable_addr() -> SocketAddr {
-    SocketAddr::from(([0, 0, 0, 0], 0))
-}
-
 fn decode_error(e: postcard::Error) -> PluginError {
     PluginError::InvalidResponse(format!("postcard: {e}"))
 }
@@ -292,15 +265,6 @@ impl PluginSpec for HttpRequestSpec {
 
     fn build(output: Self::Output, _: &mut ()) -> Result<Self> {
         output.into_http_request_spec()
-    }
-
-    fn unsendable() -> Self {
-        HttpRequestSpec {
-            method: http::Method::GET,
-            url: "http://0.0.0.0:0/".into(),
-            headers: vec![],
-            body: None,
-        }
     }
 }
 
@@ -393,21 +357,6 @@ impl PluginSpec for TcpRequestSpec {
             error_rate: config.error_rate,
         })
     }
-
-    fn unsendable() -> Self {
-        TcpRequestSpec {
-            target: unsendable_addr(),
-            payload: vec![],
-            framing: netanvil_types::TcpFraming::Raw,
-            expect_response: true,
-            response_max_bytes: RESPONSE_MAX_BYTES,
-            mode: netanvil_types::TcpTestMode::Echo,
-            request_size: 0,
-            response_size: 0,
-            latency_us: None,
-            error_rate: None,
-        }
-    }
 }
 
 impl PluginSpec for UdpRequestSpec {
@@ -443,15 +392,6 @@ impl PluginSpec for UdpRequestSpec {
             expect_response: config.expect_response,
             response_max_bytes: RESPONSE_MAX_BYTES,
         })
-    }
-
-    fn unsendable() -> Self {
-        UdpRequestSpec {
-            target: unsendable_addr(),
-            payload: vec![],
-            expect_response: true,
-            response_max_bytes: RESPONSE_MAX_BYTES,
-        }
     }
 }
 
@@ -514,17 +454,6 @@ impl PluginSpec for DnsRequestSpec {
             txid: 0,
         })
     }
-
-    fn unsendable() -> Self {
-        DnsRequestSpec {
-            server: unsendable_addr(),
-            query_name: "plugin.invalid".into(),
-            query_type: DnsQueryType::A,
-            recursion: false,
-            dnssec: false,
-            txid: 0,
-        }
-    }
 }
 
 /// Redis output before defaults.
@@ -570,14 +499,6 @@ impl PluginSpec for RedisRequestSpec {
             command: output.command.command,
             args: output.command.args,
         })
-    }
-
-    fn unsendable() -> Self {
-        RedisRequestSpec {
-            target: unsendable_addr(),
-            command: "PING".into(),
-            args: vec![],
-        }
     }
 }
 

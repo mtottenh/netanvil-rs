@@ -67,7 +67,10 @@ impl ApiWorkloadGenerator {
 impl RequestGenerator for ApiWorkloadGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, ctx: &RequestContext) -> HttpRequestSpec {
+    fn generate(
+        &mut self,
+        ctx: &RequestContext,
+    ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
         let user_id = self.user_id_base + (self.counter % 1000);
         let request_num = self.counter;
         self.counter += 1;
@@ -86,7 +89,7 @@ impl RequestGenerator for ApiWorkloadGenerator {
             ctx.intended_time.elapsed().as_nanos(),
         );
 
-        HttpRequestSpec {
+        Ok(HttpRequestSpec {
             method: http::Method::POST,
             url,
             headers: vec![
@@ -94,7 +97,7 @@ impl RequestGenerator for ApiWorkloadGenerator {
                 ("X-Request-ID".into(), format!("{}", ctx.request_id)),
             ],
             body: Some(body.into_bytes()),
-        }
+        })
     }
 
     fn update_targets(&mut self, targets: Vec<String>) {

@@ -24,4 +24,10 @@ pub enum PluginError {
     Serde(#[from] serde_json::Error),
 }
 
+impl From<PluginError> for netanvil_types::GenerateError {
+    fn from(error: PluginError) -> Self {
+        Self(error.to_string())
+    }
+}
+
 pub type Result<T> = std::result::Result<T, PluginError>;

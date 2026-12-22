@@ -197,9 +197,11 @@ impl<S: PluginSpec> WasmGenerator<S> {
 impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
     type Spec = S;
 
-    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
-        let result = self.try_generate(context);
-        self.specs.finish(result)
+    fn generate(
+        &mut self,
+        context: &netanvil_types::RequestContext,
+    ) -> std::result::Result<S, netanvil_types::GenerateError> {
+        Ok(self.try_generate(context)?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {

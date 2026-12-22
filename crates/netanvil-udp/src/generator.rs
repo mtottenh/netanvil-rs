@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use netanvil_sampling::Sampler;
 use netanvil_types::distribution::ValueDistribution;
-use netanvil_types::{RequestContext, RequestGenerator};
+use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 
@@ -61,7 +61,7 @@ impl SimpleUdpGenerator {
 impl RequestGenerator for SimpleUdpGenerator {
     type Spec = UdpRequestSpec;
 
-    fn generate(&mut self, _context: &RequestContext) -> UdpRequestSpec {
+    fn generate(&mut self, _context: &RequestContext) -> Result<UdpRequestSpec, GenerateError> {
         let target = self.targets[self.index % self.targets.len()];
         self.index += 1;
 
@@ -78,7 +78,7 @@ impl RequestGenerator for SimpleUdpGenerator {
                 // Need to pad — use a temporary allocation
                 let mut padded = self.payload.clone();
                 padded.resize(size, 0);
-                return UdpRequestSpec {
+                return Ok(UdpRequestSpec {
                     target,
                     payload: {
                         let mut wire = Vec::with_capacity(8 + size);
@@ -88,7 +88,7 @@ impl RequestGenerator for SimpleUdpGenerator {
                     },
                     expect_response: self.expect_response,
                     response_max_bytes: self.response_max_bytes,
-                };
+                });
             }
         } else {
             &self.payload[..]
@@ -98,12 +98,12 @@ impl RequestGenerator for SimpleUdpGenerator {
         wire_payload.extend_from_slice(&seq.to_le_bytes());
         wire_payload.extend_from_slice(body);
 
-        UdpRequestSpec {
+        Ok(UdpRequestSpec {
             target,
             payload: wire_payload,
             expect_response: self.expect_response,
             response_max_bytes: self.response_max_bytes,
-        }
+        })
     }
 
     fn update_targets(&mut self, targets: Vec<String>) {

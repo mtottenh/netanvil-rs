@@ -283,7 +283,10 @@ impl<S: PluginSpec> V8Generator<S> {
 impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
     type Spec = S;
 
-    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
+    fn generate(
+        &mut self,
+        context: &netanvil_types::RequestContext,
+    ) -> std::result::Result<S, netanvil_types::GenerateError> {
         let plugin_ctx = PluginRequestContext::from(context);
 
         let result = with_isolate(|isolate| {
@@ -313,7 +316,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
             })?;
             self.specs.from_fields(&mut V8Fields { scope, obj: &obj })
         });
-        self.specs.finish(result)
+        Ok(result?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {
@@ -548,7 +551,7 @@ mod tests {
             dispatch_time: now,
             session_id: None,
         };
-        let spec = gen.generate(&ctx);
+        let spec = gen.generate(&ctx).unwrap();
         assert_eq!(spec.method, http::Method::GET);
         assert!(spec.url.contains("localhost:8080"));
         assert!(spec.url.contains("seq=0"));
@@ -579,7 +582,7 @@ mod tests {
             dispatch_time: now,
             session_id: None,
         };
-        let spec = gen.generate(&ctx);
+        let spec = gen.generate(&ctx).unwrap();
         assert_eq!(spec.method, http::Method::POST);
         assert_eq!(spec.url, "http://example.com/api");
         let body = String::from_utf8(spec.body.unwrap()).unwrap();
@@ -648,13 +651,13 @@ mod tests {
             dispatch_time: now,
             session_id: None,
         };
-        assert_eq!(gen.generate(&ctx).url, "http://old.com");
+        assert_eq!(gen.generate(&ctx).unwrap().url, "http://old.com");
         gen.update_targets(vec!["http://new.com".into()]);
-        assert_eq!(gen.generate(&ctx).url, "http://new.com");
+        assert_eq!(gen.generate(&ctx).unwrap().url, "http://new.com");
     }
 
     #[test]
-    fn bad_return_value_gives_an_unsendable_request() {
+    fn bad_return_value_is_an_error() {
         let script = r#"
             function generate(ctx) { return "not an object"; }
         "#;
@@ -670,7 +673,7 @@ mod tests {
             dispatch_time: now,
             session_id: None,
         };
-        assert_eq!(gen.generate(&ctx).url, "http://0.0.0.0:0/");
+        assert!(gen.generate(&ctx).is_err());
     }
 
     #[test]
@@ -692,17 +695,17 @@ mod tests {
                 .unwrap()
                 .generate(&ctx)
         };
-        let spec = generate("return {command: 'SET', args: ['k', 7]}");
+        let spec = generate("return {command: 'SET', args: ['k', 7]}").unwrap();
         assert_eq!(spec.target.port(), 1);
         assert_eq!(spec.args, ["k", "7"]);
-        let own = generate("return {command: 'PING', target: '127.0.0.9:9'}");
+        let own = generate("return {command: 'PING', target: '127.0.0.9:9'}").unwrap();
         assert_eq!(own.target.to_string(), "127.0.0.9:9");
         for body in [
             "throw new Error('boom')",
             "return {}",
             "return {command: 'GET', args: 'k'}",
         ] {
-            assert_eq!(generate(body).target.port(), 0, "{body}");
+            assert!(generate(body).is_err(), "{body}");
         }
     }
 
@@ -739,8 +742,8 @@ mod tests {
         };
         let mut gen_a = V8Generator::<netanvil_types::HttpRequestSpec>::new(script_a, &[]).unwrap();
         let mut gen_b = V8Generator::<netanvil_types::HttpRequestSpec>::new(script_b, &[]).unwrap();
-        assert_eq!(gen_a.generate(&ctx).url, "http://A");
-        assert_eq!(gen_b.generate(&ctx).url, "http://B");
-        assert_eq!(gen_a.generate(&ctx).url, "http://A");
+        assert_eq!(gen_a.generate(&ctx).unwrap().url, "http://A");
+        assert_eq!(gen_b.generate(&ctx).unwrap().url, "http://B");
+        assert_eq!(gen_a.generate(&ctx).unwrap().url, "http://A");
     }
 }

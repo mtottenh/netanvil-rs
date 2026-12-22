@@ -111,7 +111,10 @@ impl HybridGenerator {
 impl RequestGenerator for HybridGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, context: &RequestContext) -> HttpRequestSpec {
+    fn generate(
+        &mut self,
+        context: &RequestContext,
+    ) -> std::result::Result<HttpRequestSpec, netanvil_types::GenerateError> {
         let idx = self.select_pattern();
         let pattern = &self.config.url_patterns[idx].pattern;
         let url = self.expand(pattern, context);
@@ -124,12 +127,12 @@ impl RequestGenerator for HybridGenerator {
 
         self.counter += 1;
 
-        HttpRequestSpec {
+        Ok(HttpRequestSpec {
             method: self.method.clone(),
             url,
             headers: self.config.headers.clone(),
             body,
-        }
+        })
     }
 }
 

@@ -492,6 +492,7 @@ impl TestQueue {
                             let empty = DistributedTestResult {
                                 total_requests: 0,
                                 total_errors: 0,
+                                generator_errors: 0,
                                 duration: std::time::Duration::ZERO,
                                 nodes: vec![],
                             };

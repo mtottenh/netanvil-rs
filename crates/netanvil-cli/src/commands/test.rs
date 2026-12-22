@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::{report::ProgressLine, GenericTestBuilder, TestBuilder};
 use netanvil_http::{HttpExecutor, Observe, ObserveConfig, SendObserveConfig};
-use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, InFlightCap, RateConfig, TestConfig};
 
 use crate::output;
 use crate::parsing::*;
@@ -30,6 +30,8 @@ pub fn run(
     scheduler: String,
     cores: usize,
     timeout: String,
+    drain_timeout: Option<String>,
+    max_in_flight: InFlightCap,
     headers: Vec<String>,
     error_threshold: u16,
     pid_constraints: Vec<String>,
@@ -70,6 +72,11 @@ pub fn run(
 ) -> Result<()> {
     let duration = parse_duration(&duration).context("invalid --duration")?;
     let timeout = parse_duration(&timeout).context("invalid --timeout")?;
+    let drain_timeout = drain_timeout
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .context("invalid --drain-timeout")?;
     let bandwidth_bps = bandwidth
         .as_deref()
         .map(parse_bandwidth)
@@ -130,8 +137,10 @@ pub fn run(
         connections: ConnectionConfig {
             request_timeout: timeout,
             connection_policy: conn_policy,
+            max_in_flight_per_core: max_in_flight,
             ..Default::default()
         },
+        drain_timeout,
         control_interval: Duration::from_secs(3),
         error_status_threshold: error_threshold,
         bandwidth_limit_bps: bandwidth_bps,

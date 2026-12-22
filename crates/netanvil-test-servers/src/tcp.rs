@@ -232,6 +232,25 @@ pub(crate) fn make_pool(config: &ServerConfig, buf_size: usize, high_water: usiz
     }
 }
 
+/// Connections that may wait to be accepted. The kernel caps it at
+/// `net.core.somaxconn`.
+const ACCEPT_BACKLOG: libc::c_int = 4096;
+
+/// Let more connections wait than the 128 that compio asks for.
+///
+/// At thousands of connections per second, that many arrive during a short
+/// scheduling hiccup. The kernel drops the rest, and their clients only try
+/// again after a second.
+fn extend_backlog(listener: &compio::net::TcpListener) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as the listener is borrowed.
+    // Listening again on a listening socket only changes its backlog.
+    if unsafe { libc::listen(listener.as_raw_fd(), ACCEPT_BACKLOG) } != 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::warn!("cannot extend the accept backlog: {e}");
+    }
+}
+
 /// Core TCP accept loop. Takes a pre-bound listener and runs until shutdown.
 ///
 /// Used by both `start_tcp_echo_with_config` (single-worker) and
@@ -247,6 +266,8 @@ pub(crate) async fn tcp_accept_loop(
         .nodelay(true)
         .recv_buffer_size(config.recv_buf_size)
         .send_buffer_size(config.send_buf_size);
+
+    extend_backlog(&listener);
 
     let active_connections = Rc::new(Cell::new(0u32));
     let max_connections = config.max_connections;
@@ -716,4 +737,22 @@ async fn handle_echo_loop(
         }
     }
     pool.give(buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn burst_of_connections_waits_to_be_accepted() {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        extend_backlog(&listener);
+        let addr = listener.local_addr().unwrap();
+        // Nothing accepts them, so they succeed only while the queue has room.
+        let clients: Vec<_> = (0..500)
+            .map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(900)))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(clients.len(), 500);
+    }
 }

@@ -148,6 +148,14 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
             one_request_per_connection(),
         ),
         (
+            &["--connection-policy", "no-reuse"],
+            with_policy(ConnectionPolicy::NoReuse),
+            Observed {
+                reuses_connections: false,
+                ..plain()
+            },
+        ),
+        (
             &["--http-version", "2c"],
             TestConfig {
                 http_version: HttpVersion::Http2c,

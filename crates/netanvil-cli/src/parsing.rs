@@ -106,6 +106,7 @@ pub fn parse_connection_policy(
     match s.to_lowercase().as_str() {
         "keepalive" | "keep-alive" => Ok(ConnectionPolicy::KeepAlive),
         "always-new" | "new" => Ok(ConnectionPolicy::AlwaysNew),
+        "no-reuse" => Ok(ConnectionPolicy::NoReuse),
         "mixed" => {
             if !(0.0..=1.0).contains(&persistent_ratio) {
                 anyhow::bail!("--persistent-ratio must be between 0.0 and 1.0");
@@ -120,7 +121,8 @@ pub fn parse_connection_policy(
             })
         }
         other => anyhow::bail!(
-            "unknown connection policy: {other} (use 'keepalive', 'always-new', or 'mixed')"
+            "unknown connection policy: {other} \
+             (use 'keepalive', 'always-new', 'no-reuse', or 'mixed')"
         ),
     }
 }

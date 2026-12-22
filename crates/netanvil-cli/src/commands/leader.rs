@@ -8,6 +8,7 @@ use netanvil_distributed::{LeaderMetricsState, LeaderServer, QueueConfig, Result
 use netanvil_types::{ConnectionConfig, SchedulerConfig, TestConfig};
 
 use crate::parsing::*;
+use crate::target_args::TargetArgs;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -62,6 +63,7 @@ pub fn run(
     output: String,
     health_sample_rate: f64,
     control_trace: Option<String>,
+    target: TargetArgs,
 ) -> Result<()> {
     let output_format =
         crate::output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
@@ -129,7 +131,7 @@ pub fn run(
         },
     )?;
 
-    let config = TestConfig {
+    let mut config = TestConfig {
         targets: url,
         method,
         duration,
@@ -154,6 +156,7 @@ pub fn run(
         control_trace,
         ..Default::default()
     };
+    target.apply(&mut config)?;
 
     let tls_config = match (&tls_ca, &tls_cert, &tls_key) {
         (Some(ca), Some(cert), Some(key)) => Some(netanvil_types::TlsConfig {

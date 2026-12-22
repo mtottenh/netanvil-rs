@@ -79,7 +79,11 @@ Summary:
 
 	*HTTP*: *--method*, *-H*/*--header*, *--http-version*,
 	*--connection-policy*, *--persistent-ratio*, *--conn-lifetime*,
-	*--bandwidth*, *--error-threshold*
+	*--bandwidth*, *--error-threshold*, *--connect-timeout*,
+	*--dns-mode*, *--target-ca*, *--target-cert*, *--target-key*,
+	*--target-sni*, *--target-insecure*
+
+	*HTTP and TCP*: *--max-connections*
 
 	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
 	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
@@ -107,9 +111,9 @@ Summary:
 	_1.0_. Lower values reduce disk I/O at high RPS.
 
 *--health-sample-rate* _FRACTION_
-	Fraction (0.0-1.0) of TCP reads to piggyback with getsockopt for
-	SO_INCOMING_CPU observation. Uses io_uring linked SQEs to atomically
-	read the value after recv. Requires kernel >= 6.7. Default: _0.0_.
+	Fraction (0.0-1.0) of HTTP socket reads after which to look at the
+	connection: which CPU received the data (SO_INCOMING_CPU) and the state
+	of TCP (TCP_INFO: round-trip time, retransmits). Default: _0.0_.
 
 *--control-trace* _FILE_
 	Record per-tick controller decisions to a JSONL file (adaptive mode

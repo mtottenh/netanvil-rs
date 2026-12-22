@@ -547,18 +547,17 @@ mod tests {
     #[test]
     fn what_was_not_measured_is_none_and_not_zero() {
         let mut agg = AggregateMetrics::new();
-        let unknown = agg.to_summary();
-        assert_eq!(unknown.in_flight, None);
-        assert_eq!(unknown.latency_p99_ns, None);
+        assert_eq!(agg.to_summary().latency_p99_ns, None);
 
-        // No request completed, but the number in flight is known.
+        // No request completed, though some may be in flight.
         for in_flight in [0, 7] {
             agg.reset();
             let mut idle = make_snapshot(&[], 0);
             idle.in_flight_count = in_flight;
             agg.merge(&idle);
             let summary = agg.to_summary();
-            assert_eq!(summary.in_flight, Some(in_flight));
+            // Known to the coordinator, which adds it.
+            assert_eq!(summary.in_flight, None);
             assert_eq!(summary.latency_p50_ns, None);
             assert_eq!(summary.latency_p90_ns, None);
             assert_eq!(summary.latency_p99_ns, None);

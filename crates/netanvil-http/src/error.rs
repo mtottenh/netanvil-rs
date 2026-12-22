@@ -34,6 +34,37 @@ pub(crate) fn exchange(e: &hyper::Error) -> ExecutionError {
     }
 }
 
+/// What an HTTP/2 server refused without processing it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Declined {
+    /// One stream, for example because there were too many.
+    Stream,
+    /// This and all later streams of the connection.
+    Connection,
+}
+
+/// Whether the server promised that it did not act on the request.
+pub(crate) fn declined(e: &hyper::Error) -> Option<Declined> {
+    let e = causes(e).find_map(|e| e.downcast_ref::<h2::Error>())?;
+    let reason = e.reason().filter(|_| e.is_remote())?;
+    // Only streams above the last one the server processed end with its GOAWAY.
+    // One that reports an error can also end the others.
+    if e.is_go_away() && reason == h2::Reason::NO_ERROR {
+        Some(Declined::Connection)
+    } else if e.is_reset() && reason == h2::Reason::REFUSED_STREAM {
+        Some(Declined::Stream)
+    } else {
+        None
+    }
+}
+
+/// The server kept refusing to process the request.
+pub(crate) fn declined_repeatedly(times: u32, last: &ExecutionError) -> ExecutionError {
+    ExecutionError::Http(format!(
+        "the server declined the request {times} times without processing it, last with: {last}"
+    ))
+}
+
 /// The TLS handshake failed.
 pub(crate) fn handshake(e: &io::Error) -> ExecutionError {
     ExecutionError::Tls(match tls_cause(e) {

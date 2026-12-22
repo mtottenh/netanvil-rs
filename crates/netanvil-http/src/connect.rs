@@ -2,20 +2,27 @@
 
 use std::cell::{Cell, OnceCell};
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use compio::net::{SocketOpts, TcpStream, ToSocketAddrsAsync};
+use compio::driver::op::Connect;
+use compio::driver::ToSharedFd;
+use compio::net::TcpStream;
 use netanvil_types::config::{DnsMode, HttpVersion};
 use netanvil_types::ExecutionError;
 use rustls::pki_types::ServerName;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::config::HttpConfig;
 use crate::observed::{ObserveConfig, Observer};
 use crate::progress::Progress;
+use crate::resolve::Resolver;
 use crate::stream::{HttpStream, SocketIo, SocketReader};
+use crate::tasks::Tasks;
 use crate::throttle::{self, MaybeThrottled, ThrottledStream};
 use crate::{error, tls};
 
@@ -35,6 +42,7 @@ pub(crate) struct Connector {
     config: Arc<HttpConfig>,
     tls: OnceCell<TlsSetup>,
     observe: Option<ObserveConfig>,
+    resolver: Resolver,
 }
 
 impl Connector {
@@ -42,11 +50,13 @@ impl Connector {
         config: Arc<HttpConfig>,
         tls: Option<TlsSetup>,
         observe: Option<ObserveConfig>,
+        tasks: Rc<Tasks>,
     ) -> Self {
         Self {
             config,
             tls: tls.map_or_else(OnceCell::new, OnceCell::from),
             observe,
+            resolver: Resolver::new(tasks),
         }
     }
 
@@ -79,7 +89,7 @@ impl Connector {
     ) -> Result<(HttpStream, bool), ExecutionError> {
         let addrs = self.resolve(endpoint, progress).await?;
         phase.set("TCP connect");
-        let tcp = timed(&progress.tcp, connect_any(&addrs)).await?;
+        let tcp = timed(&progress.tcp, self.connect_any(&addrs)).await?;
         let io = self.wrap(tcp);
 
         let version = self.config.http_version;
@@ -116,13 +126,12 @@ impl Connector {
         let mut addrs = match host.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, endpoint.port)],
             Err(_) => {
-                let target = (host, endpoint.port);
-                timed(&progress.dns, target.to_socket_addrs_async())
-                    .await
-                    .map_err(|e| {
-                        ExecutionError::Connect(format!("cannot resolve host '{host}': {e}"))
-                    })?
-                    .collect()
+                let lookup = timed(&progress.dns, self.resolver.resolve(host));
+                let mut addrs = lookup.await.map_err(|e| {
+                    ExecutionError::Connect(format!("cannot resolve host '{host}': {e}"))
+                })?;
+                addrs.iter_mut().for_each(|a| a.set_port(endpoint.port));
+                addrs
             }
         };
         if let Some(mode) = &self.config.dns_mode {
@@ -139,6 +148,19 @@ impl Connector {
             )));
         }
         Ok(addrs)
+    }
+
+    /// Connect to the first address that accepts.
+    async fn connect_any(&self, addrs: &[SocketAddr]) -> Result<TcpStream, ExecutionError> {
+        let max_segment = self.config.bandwidth_bps.map(|_| throttle::MAX_SEGMENT);
+        let mut last = None;
+        for addr in addrs {
+            match connect(*addr, max_segment).await {
+                Ok(tcp) => return Ok(tcp),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(error::connect(&last.expect("at least one address")))
     }
 
     /// Apply throttling and sampling to a new socket.
@@ -200,24 +222,27 @@ fn apply_dns_mode(addrs: &mut Vec<SocketAddr>, mode: &DnsMode) {
     }
 }
 
-/// Connect to the first address that accepts.
-async fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream, ExecutionError> {
+async fn connect(addr: SocketAddr, max_segment: Option<u32>) -> io::Result<TcpStream> {
+    // compio would have io_uring create the socket. If the request is given up
+    // meanwhile, nobody closes that. The system call takes microseconds.
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     // With Nagle's algorithm, the end of a request body could wait up to 40 ms
     // for the server to acknowledge the part before it.
-    let options = SocketOpts::new().nodelay(true);
-    let mut last = None;
-    for addr in addrs {
-        match TcpStream::connect_with_options(*addr, &options).await {
-            Ok(tcp) => return Ok(tcp),
-            Err(e) => last = Some(e),
-        }
+    socket.set_tcp_nodelay(true)?;
+    if let Some(max_segment) = max_segment {
+        socket.set_tcp_mss(max_segment)?;
     }
-    Err(error::connect(&last.expect("at least one address")))
+    let stream = TcpStream::from_std(socket.into())?;
+    let op = Connect::new(stream.to_shared_fd(), SockAddr::from(addr));
+    compio::runtime::submit(op).await.0?;
+    Ok(stream)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use socket2::SockRef;
+    use std::task::Poll;
 
     #[test]
     fn dns_mode_filters_or_orders_addresses() {
@@ -234,5 +259,67 @@ mod tests {
         assert_eq!(choose(DnsMode::V6), "::1 ::2");
         assert_eq!(choose(DnsMode::PreferV4), "1.1.1.1 2.2.2.2 ::1 ::2");
         assert_eq!(choose(DnsMode::PreferV6), "::1 ::2 1.1.1.1 2.2.2.2");
+    }
+
+    #[compio::test]
+    async fn the_next_address_is_tried_if_one_refuses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = listener.local_addr().unwrap();
+        // Nothing listens there, but nobody else gets the port either.
+        let unused = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        unused.bind(&local.into()).unwrap();
+        let bad = unused.local_addr().unwrap().as_socket().unwrap();
+
+        let connector = Connector::new(Arc::default(), None, None, Rc::default());
+        let stream = connector.connect_any(&[bad, good]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good);
+        assert!(connector.connect_any(&[bad]).await.is_err());
+
+        assert!(SockRef::from(&stream).tcp_nodelay().unwrap());
+    }
+
+    #[compio::test]
+    async fn giving_up_leaves_no_socket_behind() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut kept = Vec::new();
+        for _ in 0..200 {
+            let mut attempt = std::pin::pin!(connect(addr, None));
+            // The first poll creates the socket and asks to connect it.
+            let poll = std::future::poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx))).await;
+            kept.push(poll.is_pending());
+        }
+        assert!(kept.contains(&true));
+        // Sockets of other tests are in that state only for a moment.
+        for _ in 0..50 {
+            if unconnected_sockets() == 0 {
+                return;
+            }
+            compio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} sockets were left behind", unconnected_sockets());
+    }
+
+    /// TCP sockets of this process that have no address yet.
+    fn unconnected_sockets() -> usize {
+        let sockets = std::fs::read_dir("/proc/self/fd").unwrap().filter(|entry| {
+            let fd: i32 = entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            // SAFETY: only used for two system calls that check it.
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let socket = SockRef::from(&fd);
+            socket.r#type().is_ok_and(|t| t == Type::STREAM)
+                && socket
+                    .local_addr()
+                    .is_ok_and(|a| a.as_socket().is_some_and(|a| a.port() == 0))
+        });
+        sockets.count()
     }
 }

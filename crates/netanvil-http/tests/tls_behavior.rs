@@ -391,8 +391,8 @@ fn build_connector_with_nonexistent_ca_cert_fails() {
     let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_err());
     assert!(
-        result.unwrap_err().to_string().contains("reading CA cert"),
-        "error should mention CA cert path"
+        result.unwrap_err().to_string().contains("CA certificate"),
+        "error should say which setting is wrong"
     );
 }
 
@@ -413,9 +413,54 @@ fn build_connector_with_nonexistent_client_cert_fails() {
         result
             .unwrap_err()
             .to_string()
-            .contains("reading client cert"),
-        "error should mention client cert path"
+            .contains("client certificate"),
+        "error should say which setting is wrong"
     );
+}
+
+/// A key can be given where something else is expected, or be damaged.
+#[test]
+fn errors_do_not_repeat_keys() {
+    let certs = generate_test_certs();
+    let secret = "MIIEvQIBADANBgkqhkiG9w0B";
+    let one_line = format!("-----BEGIN PRIVATE KEY-----{secret}");
+    let damaged = format!("-----BEGIN PRIVATE KEY-----\n{secret}!\n-----END PRIVATE KEY-----");
+    for bad in [secret, &one_line, &damaged] {
+        let base = TlsClientConfig {
+            client_cert: Some(certs.client_cert_pem.clone()),
+            client_key: Some(certs.client_key_pem.clone()),
+            ..Default::default()
+        };
+        let bad = Some(bad.to_owned());
+        for (config, what) in [
+            (
+                TlsClientConfig {
+                    client_key: bad.clone(),
+                    ..base.clone()
+                },
+                "client key",
+            ),
+            (
+                TlsClientConfig {
+                    client_cert: bad.clone(),
+                    ..base.clone()
+                },
+                "client certificate",
+            ),
+            (
+                TlsClientConfig {
+                    ca_cert: bad.clone(),
+                    ..base.clone()
+                },
+                "CA certificate",
+            ),
+        ] {
+            let error = build_tls_config(&config, HttpVersion::Http1).unwrap_err();
+            let error = format!("{error} {error:?}");
+            assert!(error.contains(what), "{error}");
+            assert!(!error.contains(&secret[..8]), "{error}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

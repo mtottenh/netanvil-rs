@@ -19,11 +19,13 @@ rustls-pemfile = "2"
 rustls-native-certs = "0.8"
 http = { workspace = true }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
+h2 = "0.4"
 futures-util = { version = "0.3", features = ["io"] }
 http-body-util = "0.1"
 bytes = "1"
 libc = "0.2"
 slab = "0.4"
+socket2 = { version = "0.6", features = ["all"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

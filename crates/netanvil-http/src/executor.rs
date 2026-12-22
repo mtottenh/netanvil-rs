@@ -8,6 +8,7 @@ use bytes::{Bytes, BytesMut};
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING,
 };
+use http::uri::Authority;
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
@@ -21,12 +22,17 @@ use crate::config::{CaptureHeaders, HttpConfig};
 use crate::connect::{Connector, Endpoint, TlsSetup};
 use crate::error;
 use crate::observed::ObserveConfig;
-use crate::pool::{Checkout, Conn, HttpRequest, Origin};
+use crate::pool::{Checkout, Conn, HttpRequest, Origin, Retry, SendFailure};
 use crate::progress::Progress;
 use crate::tasks::Tasks;
 
 /// Parsed URLs to remember. Tests usually cycle through a few.
 const MAX_PARSED_URLS: usize = 1024;
+
+/// How often to send a request again that an HTTP/2 server declined. Requests
+/// that wait for one of a server's few streams can meet the end of several
+/// connections in a row.
+const MAX_DECLINED: u32 = 32;
 
 /// HTTP executor on hyper's connections over compio sockets.
 ///
@@ -43,7 +49,7 @@ pub struct HttpExecutor {
 }
 
 /// Scheme and authority. Targets that differ in either share no connections.
-type OriginKey = (bool, http::uri::Authority);
+type OriginKey = (bool, Authority);
 
 /// A URL, taken apart.
 struct Target {
@@ -86,12 +92,13 @@ impl HttpExecutor {
         tls: Option<TlsSetup>,
         observe: Option<ObserveConfig>,
     ) -> Self {
+        let tasks = Rc::<Tasks>::default();
         Self {
-            connector: Connector::new(config.clone(), tls, observe),
+            connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
             config,
             origins: RefCell::default(),
             urls: RefCell::default(),
-            tasks: Rc::default(),
+            tasks,
         }
     }
 
@@ -111,10 +118,10 @@ impl HttpExecutor {
     fn parse(&self, url: &str) -> Result<Target, ExecutionError> {
         let invalid = |why: String| error::invalid_request(format!("URL '{url}': {why}"));
         let absolute = match url.parse::<Uri>() {
-            Ok(uri) => uri,
-            // The strict parser takes what can go on the wire as it is. The
-            // lenient one encodes characters that a browser would.
-            Err(_) => url::Url::parse(url)
+            // `Uri` lets other characters pass, but they must be encoded.
+            Ok(uri) if url.is_ascii() => uri,
+            // The lenient parser encodes characters that a browser would.
+            _ => url::Url::parse(url)
                 .map_err(|e| invalid(e.to_string()))?
                 .as_str()
                 .parse::<Uri>()
@@ -193,17 +200,8 @@ impl HttpExecutor {
 
     async fn run(&self, spec: &HttpRequestSpec, progress: &Progress) -> Result<(), ExecutionError> {
         let target = self.target(&spec.url)?;
-        let headers = parse_headers(&spec.headers)?;
-        let body = spec
-            .body
-            .as_deref()
-            .map_or_else(Bytes::new, Bytes::copy_from_slice);
-        let mut request = Request::new(Full::new(body));
-        *request.method_mut() = spec.method.clone();
-        *request.headers_mut() = headers;
-
         let is_head = spec.method == Method::HEAD;
-        let (response, conn) = self.exchange(&target, request, progress).await?;
+        let (response, conn) = self.exchange(&target, spec, progress).await?;
         self.receive(response, is_head, progress).await?;
         if self.config.abandon_connections {
             target.origin.abandon(conn);
@@ -217,11 +215,13 @@ impl HttpExecutor {
     async fn exchange(
         &self,
         target: &Target,
-        mut request: HttpRequest,
+        spec: &HttpRequestSpec,
         progress: &Progress,
     ) -> Result<(Response<Incoming>, Conn), ExecutionError> {
+        let mut request = build_request(spec)?;
         let origin = &target.origin;
         let is_last_use = asks_to_close(request.headers());
+        let mut declined = 0;
         loop {
             let checkout = if self.config.abandon_connections {
                 origin.acquire_new(progress).await
@@ -240,16 +240,26 @@ impl HttpExecutor {
                     (conn, false)
                 }
             };
-            address(&mut request, target, conn.is_h2());
+            address(&mut request, target, conn.is_h2())?;
             progress.sending(conn.written());
-            match conn.send(request).await {
+            let SendFailure { error, retry } = match conn.send(request).await {
                 Ok(response) => return Ok((response, conn)),
+                Err(failure) => failure,
+            };
+            request = match retry {
                 // The server closed the idle connection just before it was
                 // picked. That is a normal part of keep-alive, not a failure
                 // of this request.
-                Err((_, Some(unsent))) if is_reused => request = unsent,
-                Err((e, _)) => return Err(e),
-            }
+                Retry::Unsent(unsent) if is_reused => unsent,
+                // The same for HTTP/2, where the server can also say so after
+                // the request was sent.
+                Retry::Declined if declined < MAX_DECLINED => {
+                    declined += 1;
+                    build_request(spec)?
+                }
+                Retry::Declined => return Err(error::declined_repeatedly(declined + 1, &error)),
+                Retry::Unsent(_) | Retry::No => return Err(error),
+            };
         }
     }
 
@@ -329,6 +339,17 @@ impl RequestExecutor for HttpExecutor {
     }
 }
 
+fn build_request(spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> {
+    let body = spec
+        .body
+        .as_deref()
+        .map_or_else(Bytes::new, Bytes::copy_from_slice);
+    let mut request = Request::new(Full::new(body));
+    *request.method_mut() = spec.method.clone();
+    *request.headers_mut() = parse_headers(&spec.headers)?;
+    Ok(request)
+}
+
 fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, ExecutionError> {
     let mut map = HeaderMap::with_capacity(headers.len() + 1);
     for (name, value) in headers {
@@ -351,12 +372,17 @@ fn asks_to_close(headers: &HeaderMap) -> bool {
 }
 
 /// Address the request the way the protocol of its connection wants it.
-fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) {
+fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) -> Result<(), ExecutionError> {
     if is_h2 {
-        *request.uri_mut() = target.absolute.clone();
-        // HTTP/2 has no such header; not reusing the connection is up to us.
+        // HTTP/2 has neither of these headers. Not reusing the connection is up
+        // to us, and the host is part of the address.
         request.headers_mut().remove(CONNECTION);
-        return;
+        let host = request.headers_mut().remove(HOST);
+        *request.uri_mut() = match host.filter(|_| request.method() != Method::CONNECT) {
+            Some(host) => with_authority(&target.absolute, &host)?,
+            None => target.absolute.clone(),
+        };
+        return Ok(());
     }
     *request.uri_mut() = if request.method() == Method::CONNECT {
         let authority = target.absolute.authority().expect("checked when parsed");
@@ -378,6 +404,15 @@ fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) {
     headers
         .entry(HOST)
         .or_insert_with(|| target.host_header.clone());
+    Ok(())
+}
+
+fn with_authority(uri: &Uri, host: &HeaderValue) -> Result<Uri, ExecutionError> {
+    let mut parts = uri.clone().into_parts();
+    let authority = Authority::try_from(host.as_bytes())
+        .map_err(|e| error::invalid_request(format!("Host header {host:?}: {e}")))?;
+    parts.authority = Some(authority);
+    Uri::from_parts(parts).map_err(|e| error::invalid_request(e.to_string()))
 }
 
 fn text(name: &HeaderName, value: &HeaderValue) -> (String, String) {

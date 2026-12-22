@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
@@ -258,7 +258,7 @@ fn urls_are_encoded_only_where_necessary() {
     let base = format!("http://{}", server.addr);
     block_on(async {
         let executor = HttpExecutor::new();
-        for path in ["", "?a", "/a b", "/a%2fb"] {
+        for path in ["", "?a", "/a b", "/a%2fb", "/caf\u{e9}?q=\u{fc}"] {
             assert_ok(&send(&executor, get(format!("{base}{path}"))).await);
         }
     });
@@ -268,7 +268,8 @@ fn urls_are_encoded_only_where_necessary() {
             "GET / HTTP/1.1",
             "GET /?a HTTP/1.1",
             "GET /a%20b HTTP/1.1",
-            "GET /a%2fb HTTP/1.1"
+            "GET /a%2fb HTTP/1.1",
+            "GET /caf%C3%A9?q=%C3%BC HTTP/1.1"
         ]
     );
 }
@@ -295,6 +296,65 @@ fn a_connection_closed_while_idle_is_replaced_without_an_error() {
             sleep_ms(1).await;
         }
     });
+}
+
+/// The connection is only free once the rest of the request is sent.
+#[test]
+fn an_early_response_does_not_cost_the_connection() {
+    let server = raw_server(|_, stream| {
+        let mut reader = BufReader::new(&stream);
+        loop {
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    return;
+                }
+            }
+            let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            (&stream).write_all(response).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            reader.read_exact(&mut vec![0; UPLOAD]).unwrap();
+        }
+    });
+    const UPLOAD: usize = 10 << 20;
+    block_on(async {
+        let executor = HttpExecutor::new();
+        for _ in 0..3 {
+            let spec = HttpRequestSpec {
+                method: Method::POST,
+                body: Some(vec![1; UPLOAD]),
+                ..get(server.url())
+            };
+            assert_ok(&send(&executor, spec).await);
+            sleep_ms(200).await;
+        }
+    });
+    assert_eq!(server.accepted(), 1);
+}
+
+/// A connection given to a waiting request that is cancelled before it could
+/// use it goes to the next one.
+#[test]
+fn a_connection_survives_the_cancellation_of_its_waiter() {
+    let server = hello_server(None);
+    let url = server.url("http");
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            max_connections: 1,
+            ..Default::default()
+        });
+        let mut first = Box::pin(send(&executor, get(&url)));
+        let mut second = Box::pin(send(&executor, get(&url)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        // Nobody polls the second one when the first hands it the connection.
+        assert_ok(&first.await);
+        sleep_ms(50).await;
+        drop(second);
+        assert_ok(&send(&executor, get(&url)).await);
+    });
+    assert_eq!(server.accepted(), 1);
 }
 
 #[test]
@@ -794,6 +854,55 @@ fn sampling_observes_every_socket_without_disturbing_it() {
             assert!(health.rtt_count >= 50, "{health:?}");
         });
     }
+}
+
+/// Whichever CPU the worker runs on, it is the one to compare with.
+#[test]
+fn sampling_compares_with_the_cpu_of_the_worker() {
+    // The highest CPU we may use. Only a machine with one has to be CPU 0.
+    // SAFETY: plain data, for which zeros are valid.
+    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&allowed);
+    // SAFETY: the kernel writes at most `size` bytes.
+    assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut allowed) }, 0);
+    let is_allowed = |cpu: &usize| unsafe { libc::CPU_ISSET(*cpu, &allowed) };
+    let cpu = (0..libc::CPU_SETSIZE as usize).rfind(is_allowed).unwrap();
+    let pin = move || {
+        // SAFETY: as above; the call only reads the set.
+        unsafe {
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut one);
+            assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
+        }
+    };
+    // Data on loopback arrives on the CPU it was sent from.
+    let server = raw_server(move |_, mut stream| {
+        pin();
+        while read_request(&stream).is_some() {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    let url = server.url();
+    let client = std::thread::spawn(move || {
+        pin();
+        block_on(async {
+            let counters = HealthCounters {
+                affinity: Rc::new(CpuAffinityCounters::new()),
+                tcp_health: Rc::new(TcpHealthCounters::new()),
+            };
+            let observe = ObserveConfig {
+                sample_rate: 1.0,
+                counters: counters.clone(),
+            };
+            let executor = HttpExecutorFactory::new(HttpConfig::default()).executor(Some(observe));
+            for _ in 0..50 {
+                assert_ok(&send(&executor, get(&url)).await);
+            }
+            counters.affinity.drain()
+        })
+    });
+    let (hits, misses, _) = client.join().unwrap();
+    assert!(hits > misses, "CPU {cpu}: {hits} hits, {misses} misses");
 }
 
 #[test]

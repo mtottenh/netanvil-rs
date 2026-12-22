@@ -17,11 +17,13 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2, TrySendError};
+use hyper::rt::Executor;
 use hyper::{Request, Response};
 use netanvil_types::ExecutionError;
 
 use crate::connect::Endpoint;
-use crate::error;
+use crate::error::{self, Declined};
+use crate::lifetime::{Lifetime, CLOSE_TIMEOUT};
 use crate::progress::Progress;
 use crate::stream::HttpStream;
 use crate::tasks::Tasks;
@@ -32,23 +34,84 @@ pub(crate) type HttpRequest = Request<Full<Bytes>>;
 /// about them without telling either side.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Requests on an HTTP/2 connection that may be given up in a row, without a
+/// response to any request in between, before new ones get another connection.
+const MAX_UNANSWERED: u32 = 3;
+
 enum Sender {
     H1(http1::SendRequest<Full<Bytes>>),
     H2(http2::SendRequest<Full<Bytes>>),
 }
 
-/// The part of a connection that outlives a single use of it.
+impl Sender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H1(sender) => sender.is_closed(),
+            Self::H2(sender) => sender.is_closed(),
+        }
+    }
+}
+
+/// What the users of a connection and its tasks know about it.
+#[derive(Default)]
 struct Shared {
     written: Rc<Cell<u64>>,
     /// Why the connection ended, if no request was told.
     failure: RefCell<Option<ExecutionError>>,
+    lifetime: Rc<Lifetime>,
+    /// The server announced that it takes no more requests.
+    is_leaving: Cell<bool>,
+    /// Requests given up since the last response.
+    unanswered: Cell<u32>,
+}
+
+/// Dropped by the last user of a connection.
+struct Users(Rc<Shared>);
+
+impl Drop for Users {
+    fn drop(&mut self) {
+        self.0.lifetime.close();
+    }
 }
 
 /// The right to send requests on an open connection. The connection closes
-/// when the last sender is gone and all responses are complete.
+/// when the last one is gone.
 pub(crate) struct Conn {
     sender: Sender,
-    shared: Rc<Shared>,
+    users: Rc<Users>,
+    /// A request was sent and its response has not arrived completely.
+    is_busy: Cell<bool>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if !self.is_busy.get() {
+            return;
+        }
+        // The request was given up.
+        let shared = &self.users.0;
+        match &self.sender {
+            // Nothing else can happen on this connection.
+            Sender::H1(_) => shared.lifetime.abort(),
+            Sender::H2(_) => shared.unanswered.set(shared.unanswered.get() + 1),
+        }
+    }
+}
+
+/// A request without a response.
+pub(crate) struct SendFailure {
+    pub(crate) error: ExecutionError,
+    pub(crate) retry: Retry,
+}
+
+/// Whether a failed request can be sent again without any risk that the server
+/// acts on it twice.
+pub(crate) enum Retry {
+    No,
+    /// It never left; here it is.
+    Unsent(HttpRequest),
+    /// The server said that it did not and will not process it.
+    Declined,
 }
 
 impl Conn {
@@ -61,37 +124,40 @@ impl Conn {
     ) -> Result<Self, ExecutionError> {
         let shared = Rc::new(Shared {
             written: stream.written(),
-            failure: RefCell::default(),
+            ..Default::default()
         });
+        let tasks = slot.0.tasks.clone();
+        let executor = LocalExecutor {
+            tasks: tasks.clone(),
+            lifetime: shared.lifetime.clone(),
+            slot: Rc::new(slot),
+        };
         let state = shared.clone();
-        // The slot is dropped after the connection, which owns the socket.
-        async fn drive(
-            slot: Slot,
-            state: Rc<Shared>,
-            connection: impl Future<Output = hyper::Result<()>>,
-        ) {
-            let _slot = slot;
-            if let Err(e) = connection.await {
+        let ended = move |result: hyper::Result<()>| {
+            if let Err(e) = result {
                 tracing::debug!("connection ended: {e:?}");
                 state.failure.replace(Some(error::exchange(&e)));
             }
-        }
-        let tasks = slot.0.tasks.clone();
+        };
         let sender = if is_h2 {
-            let (sender, connection) = http2::Builder::new(LocalExecutor(tasks.clone()))
+            let (sender, connection) = http2::Builder::new(executor.clone())
                 .handshake(stream)
                 .await
                 .map_err(|e| error::exchange(&e))?;
-            tasks.spawn(drive(slot, state, connection));
+            executor.execute(async move { ended(connection.await) });
             Sender::H2(sender)
         } else {
             let (sender, connection) = http1::handshake(stream)
                 .await
                 .map_err(|e| error::exchange(&e))?;
-            tasks.spawn(drive(slot, state, connection));
+            executor.execute(async move { ended(connection.await) });
             Sender::H1(sender)
         };
-        Ok(Self { sender, shared })
+        Ok(Self {
+            sender,
+            users: Rc::new(Users(shared)),
+            is_busy: Cell::new(false),
+        })
     }
 
     pub(crate) fn is_h2(&self) -> bool {
@@ -102,7 +168,12 @@ impl Conn {
     fn is_ready(&self) -> bool {
         match &self.sender {
             Sender::H1(sender) => sender.is_ready(),
-            Sender::H2(sender) => sender.is_ready(),
+            Sender::H2(sender) => {
+                let shared = &self.users.0;
+                sender.is_ready()
+                    && !shared.is_leaving.get()
+                    && shared.unanswered.get() < MAX_UNANSWERED
+            }
         }
     }
 
@@ -112,46 +183,85 @@ impl Conn {
             Sender::H1(_) => None,
             Sender::H2(sender) => Some(Self {
                 sender: Sender::H2(sender.clone()),
-                shared: self.shared.clone(),
+                users: self.users.clone(),
+                is_busy: Cell::new(false),
             }),
         }
     }
 
-    /// Send a request and wait for the head of the response. The request comes
-    /// back with the error if nothing of it was sent.
+    /// Send a request and wait for the head of the response.
     pub(crate) async fn send(
         &mut self,
         request: HttpRequest,
-    ) -> Result<Response<Incoming>, (ExecutionError, Option<HttpRequest>)> {
+    ) -> Result<Response<Incoming>, SendFailure> {
+        let shared = &self.users.0;
+        self.is_busy.set(true);
         let result = match &mut self.sender {
             Sender::H1(sender) => sender.try_send_request(request).await,
             Sender::H2(sender) => sender.try_send_request(request).await,
         };
-        result.map_err(|mut e: TrySendError<_>| {
-            let request = e.take_message();
-            // A connection that ended before it saw the request knows better
-            // why than the request does.
-            let failure = self.shared.failure.take();
-            (
-                failure.unwrap_or_else(|| error::exchange(&e.into_error())),
-                request,
-            )
+        let mut e: TrySendError<_> = match result {
+            Ok(response) => {
+                shared.unanswered.set(0);
+                return Ok(response);
+            }
+            Err(e) => e,
+        };
+        if self.is_h2() {
+            // The server answered, only not with a response.
+            self.is_busy.set(false);
+        }
+        let request = e.take_message();
+        let is_h2 = self.is_h2();
+        let e = e.into_error();
+        let declined = error::declined(&e);
+        if declined == Some(Declined::Connection) {
+            shared.is_leaving.set(true);
+        }
+        let retry = match request {
+            Some(request) => Retry::Unsent(request),
+            // hyper cancels requests whose stream was never opened.
+            None if is_h2 && (declined.is_some() || e.is_canceled()) => Retry::Declined,
+            None => Retry::No,
+        };
+        // A connection that ended before it saw the request knows better why
+        // than the request does.
+        let failure = shared.failure.take();
+        Err(SendFailure {
+            error: failure.unwrap_or_else(|| error::exchange(&e)),
+            retry,
         })
+    }
+
+    /// The response has arrived completely.
+    fn complete(&self) {
+        self.is_busy.set(false);
     }
 
     /// Counts the bytes of HTTP written to this connection.
     pub(crate) fn written(&self) -> Rc<Cell<u64>> {
-        self.shared.written.clone()
+        self.users.0.written.clone()
     }
 }
 
-/// Runs the background tasks of HTTP/2 connections on this core.
+/// Runs the tasks of one connection on this core. The last of them to end
+/// gives up its slot.
 #[derive(Clone)]
-struct LocalExecutor(Rc<Tasks>);
+struct LocalExecutor {
+    tasks: Rc<Tasks>,
+    lifetime: Rc<Lifetime>,
+    slot: Rc<Slot>,
+}
 
 impl<F: Future<Output = ()> + 'static> hyper::rt::Executor<F> for LocalExecutor {
     fn execute(&self, future: F) {
-        self.0.spawn(future);
+        let slot = self.slot.clone();
+        let limited = self.lifetime.clone().limit(future);
+        self.tasks.spawn(async move {
+            // Dropped after the future, which owns the socket.
+            let _slot = slot;
+            limited.await;
+        });
     }
 }
 
@@ -359,28 +469,32 @@ impl Origin {
         ours
     }
 
-    /// Take back an HTTP/1 connection whose response was read completely. HTTP/2
-    /// connections are shared, so there is nothing to take back.
+    /// Take back a connection whose response was read completely. HTTP/2
+    /// connections are shared, so there is nothing more to do.
     pub(crate) fn finished(self: &Rc<Self>, conn: Conn) {
-        let Sender::H1(sender) = &conn.sender else {
+        conn.complete();
+        if conn.is_h2() || conn.sender.is_closed() {
             return;
-        };
-        if sender.is_ready() {
-            self.release(conn);
-        } else if !sender.is_closed() {
-            // The connection task has yet to notice that it is done, or that
-            // the server wants to close.
-            let origin = self.clone();
-            compio::runtime::spawn(async move {
-                let mut conn = conn;
-                if let Sender::H1(sender) = &mut conn.sender {
-                    if sender.ready().await.is_ok() {
-                        origin.release(conn);
-                    }
-                }
-            })
-            .detach();
         }
+        if conn.is_ready() {
+            self.release(conn);
+            return;
+        }
+        // The connection task has yet to notice that it is done or that the
+        // server wants to close. Or the server answered early, and the rest of
+        // the request is still being sent. It may never read that.
+        let origin = self.clone();
+        self.tasks.spawn(async move {
+            let mut conn = conn;
+            let Sender::H1(sender) = &mut conn.sender else {
+                return;
+            };
+            match compio::time::timeout(CLOSE_TIMEOUT, sender.ready()).await {
+                Ok(Ok(())) => origin.release(conn),
+                Ok(Err(_closed)) => {}
+                Err(_elapsed) => conn.users.0.lifetime.abort(),
+            }
+        });
     }
 
     /// Hand an unused HTTP/1 connection to the next request.
@@ -403,13 +517,11 @@ impl Origin {
         if self.closed.get() {
             return;
         }
+        conn.complete();
         let mut abandoned = self.abandoned.borrow_mut();
         // Forget those that the server closed, but do not look every time.
         if abandoned.len() == abandoned.capacity() {
-            abandoned.retain(|conn| match &conn.sender {
-                Sender::H1(sender) => !sender.is_closed(),
-                Sender::H2(sender) => !sender.is_closed(),
-            });
+            abandoned.retain(|conn| !conn.sender.is_closed());
         }
         abandoned.push(conn);
     }
@@ -569,5 +681,193 @@ impl Drop for Wait<'_> {
                 line.retain(|waiter| !Rc::ptr_eq(waiter, &self.waiter));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connect::Connector;
+    use crate::HttpConfig;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{channel, Sender as Hangup};
+    use std::sync::Arc;
+
+    /// A server that says nothing but what opens an HTTP/2 connection, until
+    /// told to hang up.
+    struct Server {
+        port: u16,
+        hang_up: Hangup<()>,
+    }
+
+    fn server() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hang_up, told) = channel::<()>();
+        std::thread::spawn(move || {
+            let mut streams = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            while told.recv_timeout(Duration::from_millis(1)).is_err() {
+                if let Ok((stream, _)) = listener.accept() {
+                    stream.set_nonblocking(true).unwrap();
+                    streams.push(stream);
+                }
+                for stream in &mut streams {
+                    let mut request = [0; 1024];
+                    let is_read = stream.read(&mut request).is_ok();
+                    if is_read && request.starts_with(b"PRI * HTTP/2.0") {
+                        // Empty SETTINGS.
+                        stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+                    }
+                }
+            }
+        });
+        Server { port, hang_up }
+    }
+
+    struct Pool {
+        connector: Connector,
+        origin: Rc<Origin>,
+    }
+
+    impl Pool {
+        fn new(port: u16, limit: usize) -> Self {
+            let tasks = Rc::<Tasks>::default();
+            let endpoint = Endpoint {
+                https: false,
+                host: "127.0.0.1".into(),
+                port,
+            };
+            Self {
+                connector: Connector::new(Arc::default(), None, None, tasks.clone()),
+                origin: Origin::new(endpoint, limit, false, tasks),
+            }
+        }
+
+        async fn open(&self, permit: Permit) -> Conn {
+            let progress = Progress::new();
+            let connect = self.connector.connect(&self.origin.endpoint, &progress);
+            permit.open(&self.origin, false, connect).await.unwrap()
+        }
+
+        /// Whether a new request would get an open connection.
+        async fn acquire(&self) -> (Conn, bool) {
+            match self.origin.acquire(&Progress::new()).await.unwrap() {
+                Checkout::Reused(conn) => (conn, true),
+                Checkout::Open(permit) => (self.open(permit).await, false),
+            }
+        }
+
+        async fn put_back(&self, conn: Conn) {
+            self.origin.finished(conn);
+            turn(10).await;
+        }
+    }
+
+    async fn turn(ms: u64) {
+        compio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    #[compio::test]
+    async fn only_usable_connections_are_reused() {
+        let server = server();
+        let pool = Pool::new(server.port, 0);
+        let (conn, is_reused) = pool.acquire().await;
+        assert!(!is_reused);
+        pool.put_back(conn).await;
+        let (conn, is_reused) = pool.acquire().await;
+        assert!(is_reused);
+
+        pool.put_back(conn).await;
+        let long_ago = Instant::now().checked_sub(IDLE_TIMEOUT).unwrap();
+        pool.origin.idle.borrow_mut()[0].since = long_ago;
+        let (conn, is_reused) = pool.acquire().await;
+        assert!(!is_reused, "it was idle for too long");
+
+        pool.put_back(conn).await;
+        server.hang_up.send(()).unwrap();
+        turn(50).await;
+        assert_eq!(pool.origin.idle.borrow().len(), 1);
+        assert!(pool.origin.take_idle().is_none(), "the server closed it");
+    }
+
+    #[compio::test]
+    async fn a_waiting_request_is_not_given_a_closed_connection() {
+        let first = server();
+        let pool = Pool::new(first.port, 1);
+        let (conn, _) = pool.acquire().await;
+        let progress = Progress::new();
+        let mut waiting = std::pin::pin!(pool.origin.acquire(&progress));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        pool.origin.release(conn);
+        first.hang_up.send(()).unwrap();
+        turn(50).await;
+        // Not the connection, but permission to open another.
+        let next = waiting.await.unwrap();
+        assert!(matches!(next, Checkout::Open(_)));
+    }
+
+    #[compio::test]
+    async fn an_idle_connection_makes_room_for_a_new_one() {
+        let server = server();
+        let pool = Pool::new(server.port, 1);
+        let (conn, _) = pool.acquire().await;
+        pool.put_back(conn).await;
+        let progress = Progress::new();
+        let acquire = pool.origin.acquire_new(&progress);
+        let result = compio::time::timeout(Duration::from_secs(5), acquire).await;
+        assert!(matches!(result, Ok(Checkout::Open(_))));
+        assert_eq!(pool.origin.open.get(), 1);
+    }
+
+    #[compio::test]
+    async fn abandoned_connections_are_forgotten_once_closed() {
+        let server = server();
+        let pool = Pool::new(server.port, 0);
+        for _ in 0..4 {
+            let permit = Permit {
+                slot: Slot::try_new(&pool.origin).unwrap(),
+                lead: None,
+            };
+            let conn = pool.open(permit).await;
+            pool.origin.abandon(conn);
+        }
+        let abandoned = || pool.origin.abandoned.borrow().len();
+        assert_eq!(abandoned(), 4);
+        server.hang_up.send(()).unwrap();
+        turn(50).await;
+        let fresh = self::server();
+        let other = Pool::new(fresh.port, 0);
+        let capacity = pool.origin.abandoned.borrow().capacity();
+        for _ in 0..capacity {
+            let (conn, _) = other.acquire().await;
+            pool.origin.abandon(conn);
+        }
+        assert_eq!(abandoned(), capacity, "the first four are gone");
+    }
+
+    /// Several requests may open connections before it is known that the
+    /// server speaks HTTP/2.
+    #[compio::test]
+    async fn one_http2_connection_is_enough() {
+        let server = server();
+        let config = HttpConfig {
+            http_version: netanvil_types::HttpVersion::Http2c,
+            ..Default::default()
+        };
+        let mut pool = Pool::new(server.port, 0);
+        let tasks = pool.origin.tasks.clone();
+        pool.connector = Connector::new(Arc::new(config), None, None, tasks);
+        let permit = || Permit {
+            slot: Slot::try_new(&pool.origin).unwrap(),
+            lead: None,
+        };
+        let first = pool.open(permit()).await;
+        let second = pool.open(permit()).await;
+        assert!(Rc::ptr_eq(&first.users, &second.users));
+        drop((first, second));
+        turn(20).await;
+        assert_eq!(pool.origin.open.get(), 1);
     }
 }

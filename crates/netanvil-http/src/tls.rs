@@ -50,17 +50,14 @@ pub fn build_tls_config(
     // --- Client authentication ---
     let mut client_config = match (&config.client_cert, &config.client_key) {
         (Some(cert), Some(key)) => {
-            let cert_pem = read_pem("client cert", cert)?;
+            let cert_pem = read_pem("client certificate", cert)?;
             let key_pem = read_pem("client key", key)?;
 
-            let certs: Vec<CertificateDer<'static>> =
-                rustls_pemfile::certs(&mut &cert_pem[..]).collect::<Result<Vec<_>, _>>()?;
-            if certs.is_empty() {
-                return Err("no certificates found in client cert PEM file".into());
-            }
-
-            let key = rustls_pemfile::private_key(&mut &key_pem[..])?
-                .ok_or("no private key found in client key PEM file")?;
+            let certs = parse_certs("client certificate", &cert_pem)?;
+            // The parser's error can quote the key.
+            let key = rustls_pemfile::private_key(&mut &key_pem[..])
+                .map_err(|_| "client key: malformed PEM data")?
+                .ok_or("client key: no private key in the PEM data")?;
 
             builder_with_roots.with_client_auth_cert(certs, key)?
         }
@@ -83,14 +80,26 @@ pub fn build_tls_config(
     Ok(client_config)
 }
 
-/// PEM data given either as a path or as the text itself.
+fn parse_certs(what: &str, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, BoxError> {
+    // The file may contain a key as well, which the parser's error can quote.
+    let certs = rustls_pemfile::certs(&mut &pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| format!("{what}: malformed PEM data"))?;
+    if certs.is_empty() {
+        return Err(format!("{what}: no certificates in the PEM data").into());
+    }
+    Ok(certs)
+}
+
+/// PEM data given either as a path or as the text itself. What is neither may
+/// be a key in the wrong format, so the error does not repeat it.
 fn read_pem<'a>(what: &str, source: &'a str) -> Result<Cow<'a, [u8]>, BoxError> {
     if TlsClientConfig::is_inline_pem(source) {
         Ok(source.as_bytes().into())
     } else {
         std::fs::read(source)
             .map(Cow::from)
-            .map_err(|e| format!("reading {what} '{source}': {e}").into())
+            .map_err(|e| format!("{what}: neither PEM text nor a readable file: {e}").into())
     }
 }
 
@@ -99,12 +108,8 @@ fn build_root_store(config: &TlsClientConfig) -> Result<rustls::RootCertStore, B
     let mut root_store = rustls::RootCertStore::empty();
 
     if let Some(ca_path) = &config.ca_cert {
-        let ca_pem = read_pem("CA cert", ca_path)?;
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut &ca_pem[..]).collect::<Result<Vec<_>, _>>()?;
-        if certs.is_empty() {
-            return Err("no certificates found in the CA PEM data".into());
-        }
+        let ca_pem = read_pem("CA certificate", ca_path)?;
+        let certs = parse_certs("CA certificate", &ca_pem)?;
         let (added, _ignored) = root_store.add_parsable_certificates(certs);
         if added == 0 {
             return Err("no valid certificates in the CA PEM data".into());

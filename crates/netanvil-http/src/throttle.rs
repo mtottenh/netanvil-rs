@@ -220,6 +220,13 @@ impl<S: AsyncWrite> AsyncWrite for MaybeThrottled<S> {
 // OS-level socket tuning (per-socket, NOT global sysctls)
 // ---------------------------------------------------------------------------
 
+/// Largest TCP segment for throttled connections, as on Ethernet.
+///
+/// Loopback and jumbo frames have segments of up to 64 KiB. When the receive
+/// window is smaller than one, the server only sends once its persist timer
+/// expires, and a limit between 0.2 and 1.5 Mbit/s loses up to 30%.
+pub(crate) const MAX_SEGMENT: u32 = 1460;
+
 /// Set per-socket TCP receive buffer size via `setsockopt(SO_RCVBUF)`.
 ///
 /// This is a **per-socket** operation — it does NOT affect other sockets or

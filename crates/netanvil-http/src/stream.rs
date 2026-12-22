@@ -304,13 +304,10 @@ impl hyper::rt::Read for HttpStream {
                     std::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), len)
                 };
                 let read = futures_util::AsyncRead::poll_read(Pin::new(stream), cx, slice);
-                let n = match ready!(read) {
-                    Ok(n) => n,
-                    // Many servers close without saying so in TLS first. hyper
-                    // knows whether the response was complete.
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => 0,
-                    Err(e) => return Poll::Ready(Err(e)),
-                };
+                // The end without a goodbye in TLS is an error. If the response
+                // has no length, it may be a part that somebody cut off. If it
+                // has one, hyper does not read on after the last byte.
+                let n = ready!(read)?;
                 // SAFETY: the first `n` bytes were initialized above.
                 unsafe { buf.advance(n) };
             }
@@ -362,5 +359,36 @@ impl hyper::rt::Write for HttpStream {
             Transport::Plain(io) => futures_util::AsyncWrite::poll_close(Pin::new(io), cx),
             Transport::Tls(tls) => futures_util::AsyncWrite::poll_close(Pin::new(tls), cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::AsyncWriteExt as _;
+    use std::io::Read;
+
+    /// The kernel may take less than it is offered.
+    #[compio::test]
+    async fn short_writes_are_continued() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        socket2::SockRef::from(&client)
+            .set_send_buffer_size(1)
+            .unwrap();
+        let received = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).unwrap();
+            received
+        });
+        let tcp = TcpStream::from_std(client).unwrap();
+        let reader = SocketReader::new(MaybeThrottled::Direct(tcp.clone()), None);
+        let mut io = SocketIo::new(reader, tcp);
+        let data: Vec<u8> = (0..1_000_000u32).map(|n| n as u8).collect();
+        io.write_all(&data).await.unwrap();
+        io.close().await.unwrap();
+        drop(io);
+        assert!(received.join().unwrap() == data);
     }
 }

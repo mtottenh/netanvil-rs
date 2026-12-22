@@ -257,6 +257,36 @@ fn bandwidth_limited_request_succeeds() {
     });
 }
 
+/// Loopback has segments larger than the receive window of a slow connection.
+#[test]
+fn slow_connections_get_the_bandwidth_they_are_allowed() {
+    let (addr, _server) = start_test_server();
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(async {
+        for bandwidth in [384_000, 1_000_000] {
+            let executor = throttled(bandwidth, Duration::from_secs(30));
+            let spec = HttpRequestSpec {
+                method: http::Method::GET,
+                url: format!("http://{}/payload-large", addr),
+                headers: vec![],
+                body: None,
+            };
+            let start = Instant::now();
+            let mut bits = 0;
+            for _ in 0..(bandwidth / 250_000).max(2) {
+                let result = executor.execute(&spec, &make_context()).await;
+                assert!(result.error.is_none(), "{:?}", result.error);
+                bits += result.response_size * 8;
+            }
+            let ratio = bits as f64 / start.elapsed().as_secs_f64() / bandwidth as f64;
+            assert!(
+                (0.85..1.15).contains(&ratio),
+                "{bandwidth} bit/s: {ratio:.2}"
+            );
+        }
+    });
+}
+
 #[test]
 fn bandwidth_limited_transfer_is_slower_than_unlimited() {
     // Fetch a 64KB response with and without bandwidth limiting.

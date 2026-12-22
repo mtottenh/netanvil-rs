@@ -445,11 +445,11 @@ where
         let executor = self.executor.clone();
         let event_recorder = self.event_recorder.clone();
         let response_tx = self.responses.as_ref().map(|(tx, _)| tx.clone());
-        let tasks = self.tasks.clone();
 
-        self.tasks.spawn(async move {
+        self.tasks.spawn(|key| async move {
             // First of all, so that the wait for the first poll is measured.
             context.dispatch_time = Instant::now();
+            let task = key.started();
 
             let execution = async { executor.execute(&spec, &context).await };
             let result = match catch_panic(execution).await {
@@ -462,7 +462,7 @@ where
                 event_recorder.record(&result);
             }));
             if let Err(payload) = recorded {
-                tasks.fail(payload);
+                task.fail(payload);
                 return;
             }
             outstanding.set(outstanding.get() - 1);

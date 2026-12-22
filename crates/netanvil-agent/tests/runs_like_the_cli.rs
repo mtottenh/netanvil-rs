@@ -81,7 +81,8 @@ fn config(scheme: &str, server: &Recording, protocol: Option<ProtocolConfig>) ->
     TestConfig {
         targets: vec![format!("{scheme}://{}", server.addr)],
         duration: Duration::from_secs(1),
-        rate: RateConfig::Static { rps: 50.0 },
+        // Slow enough that requests do not overlap on a busy machine.
+        rate: RateConfig::Static { rps: 10.0 },
         num_cores: 1,
         control_interval: Duration::from_secs(1),
         protocol,

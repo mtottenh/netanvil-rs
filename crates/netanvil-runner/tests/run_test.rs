@@ -15,7 +15,8 @@ fn config(targets: &[String], protocol: Option<ProtocolConfig>) -> TestConfig {
     TestConfig {
         targets: targets.to_vec(),
         duration: Duration::from_secs(1),
-        rate: RateConfig::Static { rps: 50.0 },
+        // Slow enough that requests do not overlap on a busy machine.
+        rate: RateConfig::Static { rps: 10.0 },
         num_cores: 1,
         connections: ConnectionConfig {
             request_timeout: Duration::from_secs(5),

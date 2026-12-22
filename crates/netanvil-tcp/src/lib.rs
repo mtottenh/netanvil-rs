@@ -11,21 +11,20 @@
 //! - [`executor`] -- [`TcpExecutor`] implementing [`RequestExecutor`].
 //! - [`generator`] -- [`SimpleTcpGenerator`] implementing [`RequestGenerator`].
 //! - [`transformer`] -- [`TcpNoopTransformer`] implementing [`RequestTransformer`].
-//! - [`pool`] -- Per-core connection pool for persistent TCP connections.
 //! - [`protocol`] -- Test server protocol header encode/decode.
 
+mod conn;
 pub mod executor;
 pub mod framing;
 pub mod generator;
-pub mod pool;
 pub mod protocol;
 pub mod spec;
 pub mod transformer;
 
-pub use executor::TcpExecutor;
+pub use executor::{TcpConfig, TcpExecutor};
 pub use framing::{encode_frame, read_framed};
 pub use generator::SimpleTcpGenerator;
-pub use pool::ConnectionPool;
+pub use netanvil_net::ConnectOptions;
 pub use protocol::{encode_header, MODE_CRR, VERSION_V2};
 pub use spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use transformer::TcpNoopTransformer;

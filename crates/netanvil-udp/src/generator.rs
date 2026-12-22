@@ -11,13 +11,9 @@ use crate::spec::UdpRequestSpec;
 
 /// Simple round-robin UDP request generator with distribution-driven sizes.
 ///
-/// Cycles through the configured target addresses, producing a `UdpRequestSpec`
-/// with the same base payload for each request.  Each datagram is prefixed with
-/// an 8-byte little-endian sequence number so the executor can correlate
-/// responses and detect loss.
-///
-/// When `payload_size_sampler` is set to a non-Fixed distribution, the payload is
-/// truncated or padded to the sampled size on each request.
+/// Cycles through the configured target addresses with the same base payload.
+/// With a payload size distribution, the payload is truncated or padded with
+/// zeros to the sampled size.
 pub struct SimpleUdpGenerator {
     targets: Vec<SocketAddr>,
     payload: Vec<u8>,
@@ -25,7 +21,6 @@ pub struct SimpleUdpGenerator {
     response_max_bytes: usize,
     payload_size_sampler: Option<Sampler<usize>>,
     index: usize,
-    seq: u64,
     rng: SmallRng,
 }
 
@@ -38,7 +33,6 @@ impl SimpleUdpGenerator {
             response_max_bytes: 65536,
             payload_size_sampler: None,
             index: 0,
-            seq: 0,
             rng: SmallRng::from_entropy(),
         }
     }
@@ -51,8 +45,8 @@ impl SimpleUdpGenerator {
 
     /// Set payload size distribution.
     ///
-    /// When set, each datagram's payload (excluding the 8-byte sequence header)
-    /// is sized according to the distribution.
+    /// In [`Sequenced`](crate::UdpMatching::Sequenced) mode, the executor's
+    /// sequence number comes on top.
     pub fn with_payload_size_dist(mut self, dist: ValueDistribution<usize>) -> Self {
         self.payload_size_sampler = Some(Sampler::new(&dist));
         self
@@ -66,42 +60,14 @@ impl RequestGenerator for SimpleUdpGenerator {
         let target = self.targets[self.index % self.targets.len()];
         self.index += 1;
 
-        // Prepend 8-byte LE sequence number to the payload.
-        let seq = self.seq;
-        self.seq += 1;
-
-        // Determine payload body (after sequence header)
-        let body = if let Some(ref sampler) = self.payload_size_sampler {
-            let size = sampler.sample(&mut self.rng);
-            if self.payload.len() >= size {
-                &self.payload[..size]
-            } else {
-                // Need to pad — use a temporary allocation
-                let mut padded = self.payload.clone();
-                padded.resize(size, 0);
-                return Ok(UdpRequestSpec {
-                    target,
-                    payload: {
-                        let mut wire = Vec::with_capacity(8 + size);
-                        wire.extend_from_slice(&seq.to_le_bytes());
-                        wire.extend_from_slice(&padded);
-                        wire
-                    },
-                    expect_response: self.expect_response,
-                    response_max_bytes: self.response_max_bytes,
-                });
-            }
-        } else {
-            &self.payload[..]
-        };
-
-        let mut wire_payload = Vec::with_capacity(8 + body.len());
-        wire_payload.extend_from_slice(&seq.to_le_bytes());
-        wire_payload.extend_from_slice(body);
+        let mut payload = self.payload.clone();
+        if let Some(sampler) = &self.payload_size_sampler {
+            payload.resize(sampler.sample(&mut self.rng), 0);
+        }
 
         Ok(UdpRequestSpec {
             target,
-            payload: wire_payload,
+            payload,
             expect_response: self.expect_response,
             response_max_bytes: self.response_max_bytes,
         })

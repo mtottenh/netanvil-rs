@@ -116,6 +116,13 @@ pub trait RequestTransformer {
 /// mutability and return deltas since the last call.
 pub trait PacketCounterSource: Default {
     fn take_packet_deltas(&self) -> PacketCounterDeltas;
+
+    /// Declare every message still waiting for a reply lost.
+    ///
+    /// Call once, before the last `take_packet_deltas` of a test: no reply
+    /// that arrives later can be observed, so leaving those messages
+    /// unaccounted would hide a target that stopped answering.
+    fn flush_outstanding(&self) {}
 }
 
 /// No-op packet counter source for protocols that don't track packet loss.

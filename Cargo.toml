@@ -7,6 +7,7 @@ members = [
     "crates/netanvil-metrics",
     "crates/netanvil-core",
     "crates/netanvil-http",
+    "crates/netanvil-net",
     "crates/netanvil-api",
     "crates/netanvil-agent",
     "crates/netanvil-distributed",
@@ -33,6 +34,7 @@ default-members = [
     "crates/netanvil-metrics",
     "crates/netanvil-core",
     "crates/netanvil-http",
+    "crates/netanvil-net",
     "crates/netanvil-tcp",
     "crates/netanvil-udp",
     "crates/netanvil-dns",
@@ -133,6 +135,7 @@ netanvil-plugin-luajit = { path = "crates/netanvil-plugin-luajit" }
 netanvil-plugin-lua54 = { path = "crates/netanvil-plugin-lua54" }
 netanvil-plugin-v8 = { path = "crates/netanvil-plugin-v8" }
 netanvil-events = { path = "crates/netanvil-events" }
+netanvil-net = { path = "crates/netanvil-net" }
 netanvil-tcp = { path = "crates/netanvil-tcp" }
 netanvil-udp = { path = "crates/netanvil-udp" }
 netanvil-dns = { path = "crates/netanvil-dns" }

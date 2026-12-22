@@ -1,0 +1,503 @@
+//! Executor behaviour against servers that misbehave in a controlled way.
+
+use std::collections::HashSet;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
+use netanvil_types::{
+    ClientError, ExecutionError, ExecutionResult, PacketCounterSource, RequestContext,
+    RequestExecutor, RequestGenerator,
+};
+use netanvil_udp::{SimpleUdpGenerator, UdpConfig, UdpExecutor, UdpMatching, UdpRequestSpec};
+
+const BOTH: [UdpMatching; 2] = [UdpMatching::Raw, UdpMatching::Sequenced];
+
+#[derive(Default)]
+struct Seen {
+    datagrams: Vec<Vec<u8>>,
+    clients: HashSet<SocketAddr>,
+}
+
+struct Server {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Server {
+    fn datagrams(&self) -> usize {
+        self.seen.lock().unwrap().datagrams.len()
+    }
+
+    fn clients(&self) -> usize {
+        self.seen.lock().unwrap().clients.len()
+    }
+}
+
+/// Call `handler` with each datagram and its index.
+fn serve_on(
+    bind: &str,
+    mut handler: impl FnMut(&UdpSocket, SocketAddr, &[u8], usize) + Send + 'static,
+) -> Server {
+    let socket = UdpSocket::bind(bind).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 65536];
+        for index in 0.. {
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            {
+                let mut log = log.lock().unwrap();
+                log.datagrams.push(buf[..n].to_vec());
+                log.clients.insert(peer);
+            }
+            handler(&socket, peer, &buf[..n], index);
+        }
+    });
+    Server { addr, seen }
+}
+
+fn serve(handler: impl FnMut(&UdpSocket, SocketAddr, &[u8], usize) + Send + 'static) -> Server {
+    serve_on("127.0.0.1:0", handler)
+}
+
+fn echo_server() -> Server {
+    serve(|s, peer, data, _| {
+        s.send_to(data, peer).unwrap();
+    })
+}
+
+fn silent_server() -> Server {
+    serve(|_, _, _, _| {})
+}
+
+/// A port that refuses datagrams for as long as this exists.
+///
+/// The socket is connected elsewhere, so it does not accept datagrams from us,
+/// but keeps anyone else from getting the port.
+struct DeadPort {
+    addr: SocketAddr,
+    _socket: UdpSocket,
+}
+
+fn dead_port() -> DeadPort {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect("127.0.0.1:9").unwrap();
+    DeadPort {
+        addr: socket.local_addr().unwrap(),
+        _socket: socket,
+    }
+}
+
+fn executor(matching: UdpMatching, timeout_ms: u64) -> UdpExecutor {
+    UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_millis(timeout_ms),
+        matching,
+        ..Default::default()
+    })
+}
+
+fn spec(target: SocketAddr, payload: &[u8]) -> UdpRequestSpec {
+    UdpRequestSpec {
+        target,
+        payload: payload.to_vec(),
+        expect_response: true,
+        response_max_bytes: 65536,
+    }
+}
+
+fn context() -> RequestContext {
+    let now = Instant::now();
+    RequestContext {
+        request_id: 0,
+        intended_time: now,
+        sent_time: now,
+        actual_time: now,
+        dispatch_time: now,
+        core_id: 0,
+        is_sampled: false,
+        session_id: None,
+    }
+}
+
+async fn run(executor: &UdpExecutor, spec: &UdpRequestSpec) -> ExecutionResult {
+    executor.execute(spec, &context()).await
+}
+
+async fn run_ok(executor: &UdpExecutor, spec: &UdpRequestSpec) -> ExecutionResult {
+    let result = run(executor, spec).await;
+    assert!(result.error.is_none(), "{:?}", result.error);
+    result
+}
+
+/// `(sent, received, lost)` since the last call.
+fn counts(executor: &UdpExecutor) -> (u64, u64, u64) {
+    let source = executor.packet_counter_source().unwrap();
+    let d = source.take_packet_deltas();
+    (d.sent, d.received, d.lost)
+}
+
+#[compio::test]
+async fn overlapping_requests_get_their_own_replies() {
+    for matching in BOTH {
+        // Answers batches of 50 in reverse order.
+        let mut held = Vec::new();
+        let server = serve(move |s, peer, data, _| {
+            held.push((data.to_vec(), peer));
+            if held.len() == 50 {
+                for (data, peer) in held.drain(..).rev() {
+                    s.send_to(&data, peer).unwrap();
+                }
+            }
+        });
+        let executor = executor(matching, 5000);
+        for _ in 0..10 {
+            // Different sizes tell the replies apart.
+            let specs: Vec<_> = (0..50).map(|n| spec(server.addr, &vec![7; n])).collect();
+            for r in join_all(specs.iter().map(|spec| run_ok(&executor, spec))).await {
+                assert_eq!(r.response_size, r.bytes_sent, "{matching:?}");
+            }
+        }
+        assert_eq!(counts(&executor), (500, 500, 0), "{matching:?}");
+        let sockets = match matching {
+            UdpMatching::Raw => 50,
+            UdpMatching::Sequenced => 1,
+        };
+        assert_eq!(server.clients(), sockets, "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn payload_is_sent_as_is_unless_sequenced() {
+    let server = echo_server();
+    let raw = UdpExecutor::with_timeout(Duration::from_secs(5));
+    let mut generator = SimpleUdpGenerator::new(vec![server.addr], b"query".to_vec(), true);
+    let r = run_ok(&raw, &generator.generate(&context()).unwrap()).await;
+    assert_eq!((r.bytes_sent, r.response_size), (5, 5));
+
+    let sequenced = executor(UdpMatching::Sequenced, 5000);
+    for _ in 0..2 {
+        run_ok(&sequenced, &generator.generate(&context()).unwrap()).await;
+    }
+    let expected: [&[u8]; 3] = [
+        b"query",
+        b"\0\0\0\0\0\0\0\0query",
+        b"\0\0\0\0\0\0\0\x01query",
+    ];
+    assert_eq!(server.seen.lock().unwrap().datagrams, expected);
+}
+
+#[compio::test]
+async fn silent_server_is_total_loss() {
+    for matching in BOTH {
+        let server = silent_server();
+        let executor = executor(matching, 1000);
+        let spec = spec(server.addr, b"ping");
+        for r in join_all((0..200).map(|_| run(&executor, &spec))).await {
+            assert!(matches!(r.error, Some(ExecutionError::Timeout)));
+        }
+        assert_eq!(counts(&executor), (200, 0, 200), "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn closed_port_is_total_loss_without_waiting_for_the_timeout() {
+    for matching in BOTH {
+        let executor = executor(matching, 5000);
+        let port = dead_port();
+        let spec = spec(port.addr, b"ping");
+        let start = Instant::now();
+        for _ in 0..100 {
+            let r = run(&executor, &spec).await;
+            assert!(matches!(r.error, Some(ExecutionError::Protocol(_))));
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(counts(&executor), (100, 0, 100), "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn closed_port_is_reported_without_expecting_replies() {
+    for matching in BOTH {
+        let executor = executor(matching, 5000);
+        let port = dead_port();
+        let mut spec = spec(port.addr, b"ping");
+        spec.expect_response = false;
+        let mut errors = 0;
+        for _ in 0..100 {
+            errors += u32::from(run(&executor, &spec).await.error.is_some());
+            // Let the socket's reader see the refusal.
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Only the first request cannot know yet.
+        assert!(errors >= 99, "{matching:?}: {errors} errors");
+        assert_eq!(counts(&executor), (100, 0, 0), "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn requests_in_flight_at_the_end_are_lost_when_flushed() {
+    for matching in BOTH {
+        let server = silent_server();
+        let executor = executor(matching, 60_000);
+        let source = executor.packet_counter_source().unwrap();
+        let spec = spec(server.addr, b"ping");
+        let requests = join_all((0..20).map(|_| run(&executor, &spec)));
+        let still_running = compio::time::timeout(Duration::from_secs(1), async {
+            futures::join!(requests, async {
+                while server.datagrams() < 20 {
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+                compio::time::sleep(Duration::from_millis(5)).await;
+                source.flush_outstanding();
+                assert_eq!(counts(&executor), (20, 0, 20), "{matching:?}");
+            })
+        });
+        assert!(still_running.await.is_err());
+        // Cancelling them afterwards does not count them again.
+        assert_eq!(counts(&executor), (0, 0, 0), "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn late_reply_is_not_mistaken_for_the_next_one() {
+    for matching in BOTH {
+        // Answers the first datagram only together with the second.
+        let mut first = None;
+        let server = serve(move |s, peer, data, index| {
+            if index == 0 {
+                first = Some((data.to_vec(), peer));
+                return;
+            }
+            if let Some((data, peer)) = first.take() {
+                let _ = s.send_to(&data, peer);
+            }
+            s.send_to(data, peer).unwrap();
+        });
+        let executor = executor(matching, 500);
+        let r = run(&executor, &spec(server.addr, b"slow request")).await;
+        assert!(matches!(r.error, Some(ExecutionError::Timeout)));
+        let r = run_ok(&executor, &spec(server.addr, b"fast")).await;
+        assert_eq!(r.response_size, r.bytes_sent, "{matching:?}");
+        assert_eq!(counts(&executor), (2, 1, 1), "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn sequence_numbers_never_sent_are_ignored() {
+    let server = serve(|s, peer, data, _| {
+        s.send_to(&(1u64 << 40).to_be_bytes(), peer).unwrap();
+        s.send_to(b"short", peer).unwrap();
+        s.send_to(data, peer).unwrap();
+        s.send_to(data, peer).unwrap(); // duplicate
+    });
+    let executor = executor(UdpMatching::Sequenced, 5000);
+    let spec = spec(server.addr, b"ping");
+    for _ in 0..50 {
+        run_ok(&executor, &spec).await;
+    }
+    assert_eq!(counts(&executor), (50, 50, 0));
+}
+
+#[compio::test]
+async fn sockets_are_kept_when_alternating_between_targets() {
+    for matching in BOTH {
+        let servers = [echo_server(), echo_server()];
+        let targets = servers.iter().map(|s| s.addr).collect();
+        let mut generator = SimpleUdpGenerator::new(targets, b"ping".to_vec(), true);
+        let executor = executor(matching, 5000);
+        for _ in 0..20 {
+            run_ok(&executor, &generator.generate(&context()).unwrap()).await;
+        }
+        for server in &servers {
+            let seen = (server.datagrams(), server.clients());
+            assert_eq!(seen, (10, 1), "{matching:?}");
+        }
+    }
+}
+
+#[compio::test]
+async fn sequenced_socket_recovers_when_the_server_comes_back() {
+    let port = dead_port();
+    let addr = port.addr;
+    let executor = executor(UdpMatching::Sequenced, 5000);
+    let spec = spec(addr, b"ping");
+    assert!(run(&executor, &spec).await.error.is_some());
+    drop(port);
+    let _server = serve_on(&addr.to_string(), |s, peer, data, _| {
+        s.send_to(data, peer).unwrap();
+    });
+    run_ok(&executor, &spec).await;
+}
+
+#[compio::test]
+async fn oversized_datagram_is_a_client_error() {
+    for matching in BOTH {
+        let executor = executor(matching, 5000);
+        let r = run(&executor, &spec(dead_port().addr, &[0; 65_508])).await;
+        assert!(
+            matches!(
+                r.error,
+                Some(ExecutionError::Client(ClientError::InvalidRequest(_)))
+            ),
+            "{:?}",
+            r.error
+        );
+        assert_eq!(counts(&executor), (0, 0, 0), "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn waiting_for_a_socket_is_bounded_by_the_timeout() {
+    let server = silent_server();
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_millis(500),
+        max_sockets: 1,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let results = join_all((0..2).map(|_| run(&executor, &spec))).await;
+    assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
+    assert!(matches!(
+        results[1].error,
+        Some(ExecutionError::Client(ClientError::PoolExhausted {
+            limit: 1
+        }))
+    ));
+    // The second one may get the socket of the first in its last moments.
+    let (sent, received, lost) = counts(&executor);
+    assert_eq!((received, lost), (0, sent));
+}
+
+/// Answers all but every `n`th datagram.
+fn lossy_server(n: usize) -> Server {
+    serve(move |s, peer, data, index| {
+        if index % n != n - 1 {
+            s.send_to(data, peer).unwrap();
+        }
+    })
+}
+
+#[compio::test]
+async fn lost_replies_do_not_take_sockets_from_other_requests() {
+    let server = lossy_server(10);
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(4),
+        loss_timeout: Duration::from_millis(100),
+        max_sockets: 8,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let (mut answered, mut lost) = (0, 0);
+    let start = Instant::now();
+    // More tasks than sockets, and more losses than sockets.
+    let tasks = join_all((0..16).map(|_| async {
+        let mut results = Vec::new();
+        while server.datagrams() < 300 {
+            results.push(run(&executor, &spec).await);
+        }
+        results
+    }));
+    for r in tasks.await.into_iter().flatten() {
+        match r.error {
+            None => answered += 1,
+            Some(ExecutionError::Timeout) => {
+                assert!(r.timing.total >= Duration::from_millis(100));
+                lost += 1;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        answered >= 260 && lost >= 26,
+        "{answered} answered, {lost} lost"
+    );
+    assert_eq!(counts(&executor), (answered + lost, answered, lost));
+    // Four rounds of losing every socket take 4 x 100 ms; only then nobody
+    // needs the last ones any more, and they are held until the timeout.
+    assert!(start.elapsed() < Duration::from_secs(12));
+}
+
+#[compio::test]
+async fn sockets_are_not_reclaimed_while_there_are_others() {
+    let server = silent_server();
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_millis(200),
+        loss_timeout: Duration::from_millis(1),
+        max_sockets: 10,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    for r in join_all((0..10).map(|_| run(&executor, &spec))).await {
+        assert!(matches!(r.error, Some(ExecutionError::Timeout)));
+        assert!(r.timing.total >= Duration::from_millis(200));
+    }
+}
+
+#[compio::test]
+async fn running_out_of_sockets_is_reported_long_before_the_timeout() {
+    let server = silent_server();
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_millis(50),
+        max_sockets: 2,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let tasks: FuturesUnordered<_> = (0..10).map(|_| run(&executor, &spec)).collect();
+    // Most take a socket over from an earlier one. The last two that do would
+    // wait for the request timeout.
+    let start = Instant::now();
+    let results: Vec<_> = tasks.take(8).collect().await;
+    assert!(start.elapsed() < Duration::from_secs(20));
+    let exhausted = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.error,
+                Some(ExecutionError::Client(ClientError::PoolExhausted {
+                    limit: 2
+                }))
+            )
+        })
+        .count();
+    assert!(exhausted >= 6, "{results:?}");
+}
+
+#[compio::test]
+async fn duplicate_is_not_the_reply_to_the_next_request() {
+    for matching in BOTH {
+        let duplicates = Arc::new(AtomicUsize::new(0));
+        let sent = duplicates.clone();
+        let server = serve(move |s, peer, data, _| {
+            s.send_to(data, peer).unwrap();
+            s.send_to(data, peer).unwrap();
+            sent.fetch_add(1, SeqCst);
+        });
+        let executor = executor(matching, 5000);
+        run_ok(&executor, &spec(server.addr, b"a longer request")).await;
+        while duplicates.load(SeqCst) == 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let r = run_ok(&executor, &spec(server.addr, b"short")).await;
+        assert_eq!(r.response_size, r.bytes_sent, "{matching:?}");
+    }
+}
+
+#[compio::test]
+async fn ipv6_target() {
+    if UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("no IPv6 loopback; nothing to test");
+        return;
+    }
+    let server = serve_on("[::1]:0", |s, peer, data, _| {
+        s.send_to(data, peer).unwrap();
+    });
+    for matching in BOTH {
+        run_ok(&executor(matching, 5000), &spec(server.addr, b"ping")).await;
+    }
+}

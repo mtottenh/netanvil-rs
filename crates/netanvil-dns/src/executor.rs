@@ -1,34 +1,93 @@
-//! DNS executor using UDP datagrams via compio.
+//! DNS request executor implementing [`RequestExecutor`].
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use compio::net::UdpSocket;
-use compio::BufResult;
-
+use compio::buf::BufResult;
+use compio::io::AsyncWriteExt;
+use netanvil_net::{
+    classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, StreamReader,
+};
 use netanvil_types::dns_spec::DnsRequestSpec;
-use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
+use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::RequestExecutor;
 
-use crate::wire;
+use crate::wire::{self, Response, NXDOMAIN};
 
-/// Executes DNS queries over UDP.
+/// Largest datagram UDP can carry. Servers are only asked for up to 4096
+/// bytes, but one that sends more must not have its response cut silently.
+const MAX_DATAGRAM: usize = 65535;
+
+/// Configuration of a [`DnsExecutor`].
+#[derive(Debug, Clone)]
+pub struct DnsConfig {
+    /// Limit for a whole query, including a retry over TCP.
+    pub request_timeout: Duration,
+    /// Count NXDOMAIN as an error. Off by default: "this name does not exist"
+    /// is a correct answer, and tests with random names expect it.
+    pub nxdomain_is_error: bool,
+    /// Repeat a query over TCP if the UDP response was truncated, as resolvers
+    /// do. Otherwise a truncated response is an error.
+    pub tcp_fallback: bool,
+    /// Local address to send from.
+    pub source_addr: Option<IpAddr>,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(5),
+            nxdomain_is_error: false,
+            tcp_fallback: true,
+            source_addr: None,
+        }
+    }
+}
+
+/// Executes DNS queries over UDP, with TCP for truncated responses.
 ///
-/// Each query creates a fresh UDP socket bound to an ephemeral port.
-/// TCP fallback for truncated responses is a future enhancement.
+/// Each query has its own connected socket. Like a resolver, it thus uses a
+/// different source port every time, which spreads the load over servers that
+/// distribute it by port. A closed server port is reported immediately, and a
+/// late response cannot reach a different query.
+///
+/// # What counts as an error
+///
+/// A response must answer the query that was sent: same transaction ID, same
+/// question, marked as response. A datagram that does not is ignored, as
+/// resolvers do: anyone can send one, and the real response may still come. If
+/// it does not, the error says why the datagram was not accepted. Over TCP,
+/// where only the server can send, it is an error at once.
+///
+/// The status of the result is the RCODE. Only
+/// NOERROR and, unless configured otherwise, NXDOMAIN are successes; SERVFAIL,
+/// REFUSED and every other code mean that the server did not answer.
 pub struct DnsExecutor {
-    request_timeout: Duration,
+    config: DnsConfig,
+    connect: ConnectOptions,
+    receive_buffers: BufferCache,
 }
 
 impl DnsExecutor {
     pub fn new() -> Self {
-        Self {
-            request_timeout: Duration::from_secs(5),
-        }
+        Self::with_config(DnsConfig::default())
     }
 
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self {
+        Self::with_config(DnsConfig {
             request_timeout: timeout,
+            ..Default::default()
+        })
+    }
+
+    pub fn with_config(config: DnsConfig) -> Self {
+        Self {
+            connect: ConnectOptions {
+                source_addr: config.source_addr,
+                ..Default::default()
+            },
+            receive_buffers: BufferCache::new(MAX_DATAGRAM),
+            config,
         }
     }
 }
@@ -43,122 +102,101 @@ impl RequestExecutor for DnsExecutor {
     type Spec = DnsRequestSpec;
     type PacketSource = netanvil_types::NoopPacketSource;
 
-    async fn execute(&self, spec: &DnsRequestSpec, ctx: &RequestContext) -> ExecutionResult {
-        let start = Instant::now();
+    async fn execute(&self, spec: &DnsRequestSpec, context: &RequestContext) -> ExecutionResult {
+        let attempt = Attempt::start();
+        attempt
+            .run(
+                context,
+                self.config.request_timeout,
+                self.query(spec, &attempt),
+            )
+            .await
+    }
+}
 
-        // Build DNS wire-format query
-        let query_bytes = wire::encode_query(spec);
-        let bytes_sent = query_bytes.len() as u64;
-
-        // Create UDP socket
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => s,
-            Err(e) => {
-                return ExecutionResult {
-                    request_id: ctx.request_id,
-                    intended_time: ctx.intended_time,
-                    actual_time: ctx.actual_time,
-                    sent_time: ctx.sent_time,
-                    dispatch_time: ctx.dispatch_time,
-                    timing: TimingBreakdown {
-                        total: start.elapsed(),
-                        ..Default::default()
-                    },
-                    status: None,
-                    bytes_sent: 0,
-                    response_size: 0,
-                    error: Some(ExecutionError::Connect(format!("UDP bind: {e}"))),
-                    response_headers: None,
-                    response_body: None,
-                };
+impl DnsExecutor {
+    async fn query(&self, spec: &DnsRequestSpec, attempt: &Attempt) -> Result<(), ExecutionError> {
+        let query = wire::encode_query(spec)?;
+        let (mut response, query) = self.over_udp(spec, query, attempt).await?;
+        if response.truncated {
+            if !self.config.tcp_fallback {
+                attempt.status(response.rcode.into());
+                return Err(ExecutionError::Protocol("response truncated".into()));
             }
-        };
-
-        // Send query
-        let BufResult(send_result, _) = sock.send_to(query_bytes, spec.server).await;
-        if let Err(e) = send_result {
-            return ExecutionResult {
-                request_id: ctx.request_id,
-                intended_time: ctx.intended_time,
-                actual_time: ctx.actual_time,
-                sent_time: ctx.sent_time,
-                dispatch_time: ctx.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent,
-                response_size: 0,
-                error: Some(ExecutionError::Connect(format!("UDP send: {e}"))),
-                response_headers: None,
-                response_body: None,
-            };
+            response = self.over_tcp(spec, &query, attempt).await?;
         }
 
-        // Receive response with timeout
-        let recv_buf = vec![0u8; 4096];
-        let recv_future = sock.recv_from(recv_buf);
-        let result = compio::time::timeout(self.request_timeout, recv_future).await;
+        attempt.status(response.rcode.into());
+        match response.rcode {
+            0 => Ok(()),
+            NXDOMAIN if !self.config.nxdomain_is_error => Ok(()),
+            rcode => Err(ExecutionError::Other(format!(
+                "DNS response code {rcode} ({})",
+                wire::rcode_name(rcode)
+            ))),
+        }
+    }
 
-        match result {
-            Ok(BufResult(Ok((n, _addr)), buf)) => {
-                let ttfb = start.elapsed();
-                let rcode = wire::parse_rcode(&buf[..n]);
+    async fn over_udp(
+        &self,
+        spec: &DnsRequestSpec,
+        query: Vec<u8>,
+        attempt: &Attempt,
+    ) -> Result<(Response, Vec<u8>), ExecutionError> {
+        let socket = self
+            .connect
+            .connect_udp(spec.server)
+            .await
+            .map_err(classify_connect)?;
+        let BufResult(result, query) = socket.send(query).await;
+        attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
 
-                ExecutionResult {
-                    request_id: ctx.request_id,
-                    intended_time: ctx.intended_time,
-                    actual_time: ctx.actual_time,
-                    sent_time: ctx.sent_time,
-                    dispatch_time: ctx.dispatch_time,
-                    timing: TimingBreakdown {
-                        total: ttfb,
-                        time_to_first_byte: ttfb,
-                        ..Default::default()
-                    },
-                    status: Some(rcode as u16),
-                    bytes_sent,
-                    response_size: n as u64,
-                    error: None,
-                    response_headers: None,
-                    response_body: None,
+        let mut buf = self.receive_buffers.take();
+        loop {
+            let BufResult(result, returned) = socket.recv(buf).await;
+            buf = returned;
+            let len = result.map_err(|e| classify_io("receive", e))?;
+            match wire::check_response(&query, &buf[..len]) {
+                Ok(response) => {
+                    attempt.first_byte();
+                    attempt.received(len as u64);
+                    self.receive_buffers.give(buf);
+                    return Ok((response, query));
                 }
+                Err(e) => attempt.ignored(e.to_string()),
             }
-            Ok(BufResult(Err(e), _)) => ExecutionResult {
-                request_id: ctx.request_id,
-                intended_time: ctx.intended_time,
-                actual_time: ctx.actual_time,
-                sent_time: ctx.sent_time,
-                dispatch_time: ctx.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent,
-                response_size: 0,
-                error: Some(ExecutionError::Other(format!("UDP recv: {e}"))),
-                response_headers: None,
-                response_body: None,
-            },
-            Err(_timeout) => ExecutionResult {
-                request_id: ctx.request_id,
-                intended_time: ctx.intended_time,
-                actual_time: ctx.actual_time,
-                sent_time: ctx.sent_time,
-                dispatch_time: ctx.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent,
-                response_size: 0,
-                error: Some(ExecutionError::Timeout),
-                response_headers: None,
-                response_body: None,
-            },
         }
+    }
+
+    async fn over_tcp(
+        &self,
+        spec: &DnsRequestSpec,
+        query: &[u8],
+        attempt: &Attempt,
+    ) -> Result<Response, ExecutionError> {
+        let connecting = Instant::now();
+        let mut stream =
+            self.connect.connect_tcp(spec.server).await.map_err(|e| {
+                ExecutionError::Protocol(format!("connect for retry over TCP: {e}"))
+            })?;
+        attempt.connected(connecting.elapsed());
+
+        // Names are limited to 255 bytes, so queries are far below 64 KiB.
+        let mut message = (query.len() as u16).to_be_bytes().to_vec();
+        message.extend_from_slice(query);
+        let sent = message.len() as u64;
+        let BufResult(result, _) = stream.write_all(message).await;
+        result.map_err(|e| classify_io("write", e))?;
+        attempt.sent(sent);
+
+        let mut reader = StreamReader::new();
+        let response = async {
+            let prefix = reader.take(&mut stream, 2).await?;
+            let len = u16::from_be_bytes([prefix[0], prefix[1]]);
+            reader.take(&mut stream, len.into()).await
+        };
+        let response = response.await.map_err(|e| classify_io("read", e))?;
+        attempt.received(2 + response.len() as u64);
+        wire::check_response(query, &response)
     }
 }

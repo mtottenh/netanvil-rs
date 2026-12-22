@@ -1,0 +1,15 @@
+[package]
+name = "netanvil-net"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared per-core connection layer for netanvil-rs protocol executors"
+
+[dependencies]
+netanvil-types = { workspace = true }
+compio = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+socket2 = { workspace = true }

@@ -18,7 +18,7 @@ pub mod generator;
 pub mod resp;
 pub mod transformer;
 
-pub use executor::RedisExecutor;
+pub use executor::{RedisConfig, RedisExecutor};
 pub use generator::SimpleRedisGenerator;
 pub use netanvil_types::redis_spec::RedisRequestSpec;
 pub use resp::{encode_command, read_response, RespValue};

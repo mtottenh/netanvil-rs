@@ -11,7 +11,13 @@ use netanvil_types::{
 
 /// Answer each query with what `respond` makes of it.
 fn serve_on(bind: &str, respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) -> SocketAddr {
-    let socket = UdpSocket::bind(bind).unwrap();
+    serve_socket(UdpSocket::bind(bind).unwrap(), respond)
+}
+
+fn serve_socket(
+    socket: UdpSocket,
+    respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static,
+) -> SocketAddr {
     let addr = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0; 4096];
@@ -87,28 +93,60 @@ async fn response_codes() {
     assert_eq!(r.status, Some(3));
 }
 
+fn wrong_id(query: Vec<u8>) -> Vec<u8> {
+    let mut response = answer(query, 0);
+    response[0] ^= 0xFF;
+    response
+}
+
 #[compio::test]
-async fn response_to_another_query_is_an_error() {
-    let wrong_id = serve(|query| {
-        let mut response = answer(query, 0);
-        response[0] ^= 0xFF;
-        response
-    });
+async fn response_to_another_query_is_not_accepted() {
+    let config = DnsConfig {
+        request_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
     let echo = serve(|query| query);
     let garbage = serve(|_| b"hello".to_vec());
-    for server in [wrong_id, echo, garbage] {
-        let r = run(DnsConfig::default(), &spec(server)).await;
+    for (server, why) in [
+        (serve(wrong_id), "transaction ID"),
+        (echo, "not marked as response"),
+        (garbage, "shorter than"),
+    ] {
+        let r = run(config.clone(), &spec(server)).await;
         assert!(
-            matches!(r.error, Some(ExecutionError::Protocol(_))),
+            matches!(&r.error, Some(ExecutionError::Protocol(m)) if m.contains(why)),
             "{:?}",
             r.error
         );
-        assert_eq!(r.status, None);
+        assert_eq!((r.status, r.response_size), (None, 0));
     }
 }
 
 #[compio::test]
-async fn truncated_response_is_repeated_over_tcp() {
+async fn stray_datagrams_do_not_fail_the_query() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        let (n, peer) = socket.recv_from(&mut buf).unwrap();
+        let query = buf[..n].to_vec();
+        for datagram in [
+            wrong_id(query.clone()),
+            b"garbage".to_vec(),
+            vec![],
+            answer(query, 3),
+        ] {
+            socket.send_to(&datagram, peer).unwrap();
+        }
+    });
+    let r = run(DnsConfig::default(), &spec(addr)).await;
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(r.status, Some(3));
+}
+
+/// Answer over UDP with a truncated response, and over TCP with what `respond`
+/// makes of the query, in several parts.
+fn serve_tcp(respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) -> SocketAddr {
     // Both protocols on the same port; retry if another process has it.
     let (listener, udp) = loop {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -116,9 +154,8 @@ async fn truncated_response_is_repeated_over_tcp() {
             break (listener, udp);
         }
     };
+    serve_socket(udp, truncated);
     let addr = listener.local_addr().unwrap();
-    drop(udp);
-    serve_on(&addr.to_string(), truncated);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -126,16 +163,24 @@ async fn truncated_response_is_repeated_over_tcp() {
             stream.read_exact(&mut len).unwrap();
             let mut query = vec![0; u16::from_be_bytes(len).into()];
             stream.read_exact(&mut query).unwrap();
-            let mut response = answer(query, 0);
-            response.resize(20_000, 0);
+            let response = respond(query);
             let len = (response.len() as u16).to_be_bytes();
-            for part in [&len[..1], &len[1..], &response[..100], &response[100..]] {
+            for part in [&len[..1], &len[1..], &response[..10], &response[10..]] {
                 stream.write_all(part).unwrap();
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
     });
+    addr
+}
 
+#[compio::test]
+async fn truncated_response_is_repeated_over_tcp() {
+    let addr = serve_tcp(|query| {
+        let mut response = answer(query, 0);
+        response.resize(20_000, 0);
+        response
+    });
     let r = run(DnsConfig::default(), &spec(addr)).await;
     assert!(r.error.is_none(), "{:?}", r.error);
     assert_eq!(r.status, Some(0));
@@ -151,6 +196,17 @@ async fn truncated_response_is_repeated_over_tcp() {
 }
 
 #[compio::test]
+async fn response_over_tcp_must_answer_the_query() {
+    let r = run(DnsConfig::default(), &spec(serve_tcp(wrong_id))).await;
+    assert!(
+        matches!(&r.error, Some(ExecutionError::Protocol(m)) if m.contains("transaction ID")),
+        "{:?}",
+        r.error
+    );
+    assert_eq!(r.status, None);
+}
+
+#[compio::test]
 async fn failed_tcp_retry_is_an_error() {
     let server = serve(truncated);
     let r = run(DnsConfig::default(), &spec(server)).await;
@@ -162,10 +218,11 @@ async fn failed_tcp_retry_is_an_error() {
 
 #[compio::test]
 async fn closed_port_is_reported_at_once() {
-    let addr = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Connected elsewhere, the socket keeps the port reserved but does not
+    // accept datagrams from us.
+    let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+    reserved.connect("127.0.0.1:9").unwrap();
+    let addr = reserved.local_addr().unwrap();
     let r = run(DnsConfig::default(), &spec(addr)).await;
     assert!(matches!(r.error, Some(ExecutionError::Protocol(_))));
     assert!(r.timing.total < Duration::from_secs(4));

@@ -54,7 +54,12 @@ impl Default for DnsConfig {
 /// # What counts as an error
 ///
 /// A response must answer the query that was sent: same transaction ID, same
-/// question, marked as response. The status of the result is the RCODE. Only
+/// question, marked as response. A datagram that does not is ignored, as
+/// resolvers do: anyone can send one, and the real response may still come. If
+/// it does not, the error says why the datagram was not accepted. Over TCP,
+/// where only the server can send, it is an error at once.
+///
+/// The status of the result is the RCODE. Only
 /// NOERROR and, unless configured otherwise, NXDOMAIN are successes; SERVFAIL,
 /// REFUSED and every other code mean that the server did not answer.
 pub struct DnsExecutor {
@@ -146,13 +151,21 @@ impl DnsExecutor {
         let BufResult(result, query) = socket.send(query).await;
         attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
 
-        let BufResult(result, buf) = socket.recv(self.receive_buffers.take()).await;
-        let len = result.map_err(|e| classify_io("receive", e))?;
-        attempt.first_byte();
-        attempt.received(len as u64);
-        let response = wire::check_response(&query, &buf[..len])?;
-        self.receive_buffers.give(buf);
-        Ok((response, query))
+        let mut buf = self.receive_buffers.take();
+        loop {
+            let BufResult(result, returned) = socket.recv(buf).await;
+            buf = returned;
+            let len = result.map_err(|e| classify_io("receive", e))?;
+            match wire::check_response(&query, &buf[..len]) {
+                Ok(response) => {
+                    attempt.first_byte();
+                    attempt.received(len as u64);
+                    self.receive_buffers.give(buf);
+                    return Ok((response, query));
+                }
+                Err(e) => attempt.ignored(e.to_string()),
+            }
+        }
     }
 
     async fn over_tcp(

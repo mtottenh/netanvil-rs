@@ -149,6 +149,14 @@ const ENDLESS: &[(&str, &str)] = &[
         "sort",
         "table.sort({3, 2, 1}, function() while true do end end)",
     ),
+    // No Lua code runs between the comparisons.
+    (
+        "sorting long strings",
+        "local x, list = string.rep('x', 2000000), {}
+        local a, b = x .. 'a', x .. 'b'
+        for i = 1, 100000 do list[i] = i % 2 == 0 and a or b end
+        table.sort(list)",
+    ),
     (
         "gsub",
         "string.gsub('abc', '.', function() while true do end end)",

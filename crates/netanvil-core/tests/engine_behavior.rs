@@ -1,9 +1,11 @@
-use std::time::Duration;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use netanvil_core::run_test;
+use netanvil_core::{run_test, TestBuilder};
 use netanvil_types::{
-    ConnectionConfig, ExecutionResult, HttpRequestSpec, RateConfig, RequestContext,
-    RequestExecutor, TestConfig, TimingBreakdown,
+    ConnectionConfig, ExecutionResult, HttpRequestSpec, NetAnvilError, RateConfig, RequestContext,
+    RequestExecutor, RequestGenerator, TestConfig, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -229,4 +231,179 @@ fn engine_step_rate_changes_throughput() {
         "expected ~{expected} requests with step rate, got {} (bounds: {lower}..{upper})",
         result.total_requests
     );
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown accounting
+// ---------------------------------------------------------------------------
+
+fn one_second_at(rps: f64) -> TestConfig {
+    TestConfig {
+        targets: vec!["http://mock.test/".into()],
+        duration: Duration::from_secs(1),
+        control_interval: Duration::from_secs(1),
+        rate: RateConfig::Static { rps },
+        num_cores: 2,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn requests_in_flight_at_the_end_are_part_of_the_result() {
+    // Half of the requests are still running when the last one is sent.
+    let result = run_test(one_second_at(100.0), |_| {
+        MockExecutor::with_latency(Duration::from_millis(500))
+    })
+    .unwrap();
+    assert_eq!(result.total_requests, 100);
+    assert_eq!(result.abandoned_requests, 0);
+    // The wait for the last responses does not dilute the rate.
+    assert_eq!(result.duration, Duration::from_secs(1));
+}
+
+#[test]
+fn unfinished_requests_are_reported_as_abandoned() {
+    let config = TestConfig {
+        drain_timeout: Some(Duration::from_millis(100)),
+        ..one_second_at(100.0)
+    };
+    let result = run_test(config, |_| {
+        MockExecutor::with_latency(Duration::from_secs(3600))
+    })
+    .unwrap();
+    assert_eq!(result.total_requests, 0);
+    assert_eq!(result.abandoned_requests, 100);
+}
+
+#[test]
+fn drops_at_the_in_flight_limit_are_part_of_the_result() {
+    let mut config = one_second_at(100.0);
+    config.connections.max_in_flight_per_core = 5.into();
+    let result = run_test(config, |_| {
+        MockExecutor::with_latency(Duration::from_millis(1500))
+    })
+    .unwrap();
+    // Nothing completes while requests are being sent.
+    assert_eq!(result.total_requests, 10);
+    assert_eq!(result.saturation.in_flight_drops, 90);
+    assert_eq!(result.saturation.in_flight_capacity, 10);
+}
+
+// ---------------------------------------------------------------------------
+// Start and failure handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn worker_setup_time_is_not_measured_as_latency() {
+    let result = run_test(one_second_at(100.0), |_| {
+        std::thread::sleep(Duration::from_secs(2));
+        MockExecutor::instant()
+    })
+    .unwrap();
+    assert_eq!(result.total_requests, 100);
+    assert!(
+        result.latency_max < Duration::from_secs(1),
+        "{:?}",
+        result.latency_max
+    );
+}
+
+/// Generates requests, then panics.
+struct PanickingGenerator(u32);
+
+impl RequestGenerator for PanickingGenerator {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, _context: &RequestContext) -> HttpRequestSpec {
+        self.0 = self.0.checked_sub(1).expect("deliberate panic");
+        HttpRequestSpec {
+            method: http::Method::GET,
+            url: "http://mock.test/".into(),
+            headers: vec![],
+            body: None,
+        }
+    }
+}
+
+fn an_hour_at(rps: f64) -> TestConfig {
+    TestConfig {
+        duration: Duration::from_secs(3600),
+        ..one_second_at(rps)
+    }
+}
+
+#[test]
+fn a_panicking_worker_fails_the_test_promptly() {
+    let start = Instant::now();
+    // Requests of the healthy worker never finish, and must not be waited for.
+    let error = TestBuilder::new(an_hour_at(100.0), |_| {
+        MockExecutor::with_latency(Duration::from_secs(3600))
+    })
+    .generator_factory(|core_id| {
+        let requests = if core_id == 0 { 3 } else { u32::MAX };
+        Box::new(PanickingGenerator(requests))
+    })
+    .run()
+    .unwrap_err();
+    assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
+    assert!(error.to_string().contains("deliberate panic"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_panicking_factory_fails_the_test() {
+    let error = TestBuilder::new(an_hour_at(100.0), |_| MockExecutor::instant())
+        .generator_factory(|core_id| {
+            assert_ne!(core_id, 1, "deliberate panic");
+            Box::new(PanickingGenerator(u32::MAX))
+        })
+        .run()
+        .unwrap_err();
+    assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
+}
+
+#[test]
+fn invalid_rates_are_rejected_before_anything_starts() {
+    for rps in [f64::NAN, f64::INFINITY, -1.0] {
+        let error = run_test(an_hour_at(rps), |_| -> MockExecutor {
+            unreachable!("no worker may start")
+        })
+        .unwrap_err();
+        assert!(matches!(error, NetAnvilError::Config(_)), "{error}");
+    }
+}
+
+#[test]
+fn threads_end_if_the_calling_thread_panics() {
+    let alive = Arc::new(());
+    let in_factory = alive.clone();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        TestBuilder::new(an_hour_at(100.0), move |_| {
+            let _ = &in_factory;
+            MockExecutor::instant()
+        })
+        .on_progress(|_| panic!("deliberate panic"))
+        .run()
+    }));
+    assert!(outcome.is_err());
+    // The factory is dropped together with the last worker thread.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&alive) > 1 {
+        assert!(
+            Instant::now() < deadline,
+            "worker threads are still running"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_calling_thread_keeps_its_cpu_affinity() {
+    let before = netanvil_core::isolation::allowed_cpus();
+    let config = TestConfig {
+        num_cores: 1,
+        ..one_second_at(10.0)
+    };
+    run_test(config, |_| MockExecutor::instant()).unwrap();
+    assert_eq!(netanvil_core::isolation::allowed_cpus(), before);
 }

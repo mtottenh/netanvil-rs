@@ -18,11 +18,30 @@ use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestCont
 ///
 /// Implementations: ConstantRateScheduler, PoissonScheduler
 pub trait RequestScheduler: Send {
-    /// Returns the next intended send time, or None if the test is done.
+    /// When the next request is due, without consuming it.
+    fn peek(&self) -> NextRequest;
+
+    /// Consume the next request and return its intended send time.
+    /// Returns `None` whenever [`peek`](Self::peek) reports `IdleUntil`.
     fn next_request_time(&mut self) -> Option<Instant>;
 
-    /// Update this core's target request rate.
-    fn update_rate(&mut self, rps: f64);
+    /// Change this core's target request rate as of `now`.
+    ///
+    /// The pending request moves accordingly, so callers must `peek` again.
+    /// A rate of 0 pauses the schedule. NaN, infinite and negative rates are
+    /// ignored; implementations must not panic on them.
+    fn update_rate(&mut self, rps: f64, now: Instant);
+}
+
+/// Answer of [`RequestScheduler::peek`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextRequest {
+    /// The next request is due at this time.
+    At(Instant),
+    /// Nothing is due at the current rate: the schedule is paused, or the next
+    /// request would fall after its end. A rate change can still produce
+    /// requests until the given time (`None`: indefinitely).
+    IdleUntil(Option<Instant>),
 }
 
 /// Creates protocol-specific request specifications from context.
@@ -94,6 +113,10 @@ impl PacketCounterSource for NoopPacketSource {
 /// Takes `&self` because it is `Rc`-shared across concurrent spawned tasks
 /// on a single core. Uses interior mutability for connection pool state.
 ///
+/// Implementations report the time from the start of `execute` to completion
+/// as `TimingBreakdown::total`. Time spent waiting before `execute` runs is
+/// measured by the worker and must not be included.
+///
 /// Implementations: HttpExecutor (netanvil-http)
 pub trait RequestExecutor {
     type Spec: ProtocolSpec;
@@ -118,7 +141,13 @@ pub trait RequestExecutor {
 /// Implementations: HdrMetricsCollector (netanvil-metrics)
 pub trait MetricsCollector {
     fn record(&self, result: &ExecutionResult);
+    /// Return everything recorded since the previous snapshot and start a new
+    /// window.
     fn snapshot(&self) -> MetricsSnapshot;
+    /// Take back a snapshot whose contents have been consumed, so that its
+    /// buffers can be reused. Its histograms must already be empty, see
+    /// [`MetricsSnapshot::clear_histograms`]. Default: drop it.
+    fn recycle(&self, _spent: MetricsSnapshot) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -129,11 +158,14 @@ pub trait MetricsCollector {
 // ---------------------------------------------------------------------------
 
 impl RequestScheduler for Box<dyn RequestScheduler> {
+    fn peek(&self) -> NextRequest {
+        (**self).peek()
+    }
     fn next_request_time(&mut self) -> Option<Instant> {
         (**self).next_request_time()
     }
-    fn update_rate(&mut self, rps: f64) {
-        (**self).update_rate(rps)
+    fn update_rate(&mut self, rps: f64, now: Instant) {
+        (**self).update_rate(rps, now)
     }
 }
 

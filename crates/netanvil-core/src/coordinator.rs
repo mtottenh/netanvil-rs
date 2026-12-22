@@ -4,13 +4,18 @@ use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    MetricsSummary, RateController, RateDecision, SaturationAssessment, SaturationInfo,
-    TimerCommand, WorkerCommand,
+    MetricsSnapshot, MetricsSummary, NetAnvilError, RateController, RateDecision, Result,
+    SaturationAssessment, SaturationInfo, TimerCommand, WorkerCommand, WorkerControl,
 };
 
-use crate::handle::IoWorkerHandle;
+use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::result::TestResult;
+use crate::scheduler::is_valid_rate;
 use crate::timer_thread::TimerThreadHandle;
+
+/// Time that threads get to exit beyond the drain timeout. Workers enforce the
+/// drain timeout themselves, so exceeding this means that one is stuck.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// Sliding window for smoothing reported RPS / throughput.
 ///
@@ -154,6 +159,15 @@ pub struct Coordinator {
     io_workers: Vec<IoWorkerHandle>,
     /// Timer thread handle (command routing).
     timer_handle: TimerThreadHandle,
+    /// Reports when a worker or the timer thread ends.
+    thread_events: flume::Receiver<ThreadEvent>,
+    /// Worker and timer threads that have not ended yet.
+    running_threads: usize,
+    /// How long workers wait for outstanding requests after the test.
+    drain_timeout: Duration,
+    /// Latest (in-flight count, capacity) per worker. Kept outside the
+    /// aggregates because a gauge must not be summed over time.
+    in_flight: Vec<(u64, u64)>,
     /// Per-tick window aggregate (reset each tick, used by rate controller)
     tick_aggregate: AggregateMetrics,
     /// Running total across the entire test (never reset, used for final results)
@@ -209,23 +223,45 @@ fn upsert_signals(target: &mut Vec<(String, f64)>, source: Vec<(String, f64)>) {
     }
 }
 
+/// Give a consumed snapshot back to its worker. Clearing the histograms here
+/// keeps that work off the I/O core.
+fn recycle(worker: &IoWorkerHandle, mut snapshot: MetricsSnapshot) {
+    snapshot.clear_histograms();
+    let _ = worker.recycle_tx.send(snapshot);
+}
+
+fn exit_result(exit: &ThreadExit) -> Result<()> {
+    match exit.error {
+        Some(_) => Err(NetAnvilError::Engine(exit.describe())),
+        None => Ok(()),
+    }
+}
+
 impl Coordinator {
+    /// `start_time` is the start of the schedule. `thread_events` must report
+    /// the exit of every worker and of the timer thread.
     pub fn new(
         rate_controller: Box<dyn RateController>,
         io_workers: Vec<IoWorkerHandle>,
         timer_handle: TimerThreadHandle,
+        thread_events: flume::Receiver<ThreadEvent>,
+        start_time: Instant,
         test_duration: Duration,
         control_interval: Duration,
     ) -> Self {
         Self {
             rate_controller,
+            running_threads: io_workers.len() + 1,
+            in_flight: vec![(0, 0); io_workers.len()],
             io_workers,
             timer_handle,
+            thread_events,
+            drain_timeout: Duration::ZERO,
             tick_aggregate: AggregateMetrics::new(),
             total_aggregate: AggregateMetrics::new(),
             test_duration,
             control_interval,
-            start_time: Instant::now(),
+            start_time,
             on_progress: None,
             external_command_rx: None,
             stopped: false,
@@ -243,6 +279,12 @@ impl Coordinator {
             sliding_window: SlidingWindow::new(control_interval * 3),
             last_assessment: SaturationAssessment::Healthy,
         }
+    }
+
+    /// Configure how long workers wait for outstanding requests after the test.
+    /// Must match the value given to the workers.
+    pub fn set_drain_timeout(&mut self, d: Duration) {
+        self.drain_timeout = d;
     }
 
     /// Configure request count limit.
@@ -306,7 +348,26 @@ impl Coordinator {
     }
 
     /// Run the full coordinator loop. Blocks until the test completes.
-    pub fn run(&mut self, ready_tx: Option<flume::Sender<()>>) -> TestResult {
+    ///
+    /// Fails if a worker or the timer thread fails: the remaining threads are
+    /// stopped at once, because incomplete measurements would be misleading.
+    pub fn run(&mut self, ready_tx: Option<flume::Sender<()>>) -> Result<TestResult> {
+        let result = self.run_to_completion(ready_tx);
+        if let Err(error) = &result {
+            tracing::error!(%error, "test failed, stopping all threads");
+            let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
+            for worker in &self.io_workers {
+                let _ = worker.control_tx.send(WorkerControl::Abort);
+            }
+            // Further failures are most likely consequences of the first.
+            let deadline = Instant::now() + EXIT_GRACE;
+            while self.running_threads > 0 && self.next_thread_exit(deadline).is_some() {}
+        }
+        self.join_threads();
+        result
+    }
+
+    fn run_to_completion(&mut self, ready_tx: Option<flume::Sender<()>>) -> Result<TestResult> {
         // Distribute initial rate
         let initial_rps = self.rate_controller.current_rate();
         self.distribute_rate(initial_rps);
@@ -325,8 +386,17 @@ impl Coordinator {
             let _ = tx.send(());
         }
 
+        // `None` if the end is too far away to be represented.
+        let end_time = self.start_time.checked_add(self.test_duration);
+        let mut next_tick = self.start_time;
         loop {
-            std::thread::sleep(self.control_interval);
+            // Keep the cadence, but do not try to catch up on missed ticks.
+            let now = Instant::now();
+            next_tick += self.control_interval;
+            if next_tick <= now {
+                next_tick = now + self.control_interval;
+            }
+            self.watch_threads_until(end_time.map_or(next_tick, |end| next_tick.min(end)))?;
             self.tick();
 
             if self.is_test_complete() {
@@ -334,17 +404,74 @@ impl Coordinator {
             }
         }
 
-        let elapsed = self.start_time.elapsed();
+        // Rates refer to the time during which requests were sent.
+        let sending_time = self.start_time.elapsed().min(self.test_duration);
         tracing::info!(
-            elapsed_secs = format!("{:.1}", elapsed.as_secs_f64()),
+            elapsed_secs = format!("{:.1}", sending_time.as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
             total_errors = self.total_aggregate.total_errors(),
             final_rps = format!("{:.1}", self.rate_controller.current_rate()),
-            "test completed"
+            "test completed, waiting for outstanding requests"
         );
 
         self.stop_workers();
-        self.collect_final_metrics()
+        self.await_drain()?;
+        Ok(self.collect_final_metrics(sending_time))
+    }
+
+    /// Sleep until `deadline`, or fail as soon as a thread does.
+    fn watch_threads_until(&mut self, deadline: Instant) -> Result<()> {
+        while let Some(exit) = self.next_thread_exit(deadline) {
+            exit_result(&exit)?;
+        }
+        // Returns early if all threads have ended.
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Ok(())
+    }
+
+    /// Wait until all threads have ended by themselves.
+    fn await_drain(&mut self) -> Result<()> {
+        let deadline = Instant::now() + self.drain_timeout + EXIT_GRACE;
+        while self.running_threads > 0 {
+            let Some(exit) = self.next_thread_exit(deadline) else {
+                return Err(NetAnvilError::Engine(format!(
+                    "{} threads did not stop in time",
+                    self.running_threads
+                )));
+            };
+            exit_result(&exit)?;
+        }
+        Ok(())
+    }
+
+    /// The next thread that ends before `deadline`, however it ended.
+    fn next_thread_exit(&mut self, deadline: Instant) -> Option<ThreadExit> {
+        loop {
+            match self.thread_events.recv_deadline(deadline) {
+                Ok(ThreadEvent::WorkerReady) => {}
+                Ok(ThreadEvent::Exited(exit)) => {
+                    self.running_threads = self.running_threads.saturating_sub(1);
+                    return Some(exit);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Join the threads that have ended. One that is stuck is left behind: it
+    /// owns everything it uses, and waiting for it would block forever.
+    fn join_threads(&mut self) {
+        if self.running_threads > 0 {
+            tracing::error!(count = self.running_threads, "leaving stuck threads behind");
+            return;
+        }
+        let workers = self.io_workers.iter_mut().map(|w| &mut w.thread);
+        for thread in workers.chain([&mut self.timer_handle.thread]) {
+            if let Some(handle) = thread.take() {
+                // Panics were already reported through `thread_events`.
+                let _ = handle.join();
+            }
+        }
     }
 
     /// Single control loop iteration.
@@ -386,7 +513,7 @@ impl Coordinator {
 
         // Collect metrics from all I/O workers
         self.tick_aggregate.reset();
-        for worker in &self.io_workers {
+        for (worker, in_flight) in self.io_workers.iter().zip(&mut self.in_flight) {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
                 self.tick_aggregate.merge(&snapshot);
                 // During warmup, don't accumulate into total_aggregate.
@@ -394,6 +521,8 @@ impl Coordinator {
                 if self.warmup_complete {
                     self.total_aggregate.merge(&snapshot);
                 }
+                *in_flight = (snapshot.in_flight_count, snapshot.in_flight_capacity);
+                recycle(worker, snapshot);
             }
         }
 
@@ -484,6 +613,14 @@ impl Coordinator {
     }
 
     fn handle_external_command(&mut self, cmd: WorkerCommand) {
+        if let WorkerCommand::UpdateRate(rps)
+        | WorkerCommand::Hold(netanvil_types::HoldCommand::Hold(rps)) = cmd
+        {
+            if !is_valid_rate(rps) {
+                tracing::warn!(rps, "ignoring command with invalid request rate");
+                return;
+            }
+        }
         let timer_cmd = match cmd {
             WorkerCommand::UpdateRate(rps) => {
                 // Deprecated: translate to hold semantics.
@@ -626,7 +763,10 @@ impl Coordinator {
             || delayed_request_ratio > 0.10
             || rate_underachieving;
 
-        let server_signals = summary.error_rate > 0.05 || (summary.latency_p99_ns > 5_000_000_000); // p99 > 5s
+        // Service time, because delay inside the client says nothing about the
+        // server. More than 5s at p99 counts as saturated.
+        let server_signals =
+            summary.error_rate > 0.05 || summary.service_time_p99_ns > 5_000_000_000;
 
         let assessment = match (client_signals, server_signals) {
             (false, false) => SaturationAssessment::Healthy,
@@ -677,8 +817,8 @@ impl Coordinator {
             tcp_retransmit_ratio: self.tick_aggregate.tcp_retransmit_ratio(),
             assessment,
             in_flight_drops: self.tick_aggregate.in_flight_drops(),
-            in_flight_count: self.tick_aggregate.in_flight_count(),
-            in_flight_capacity: self.tick_aggregate.in_flight_capacity(),
+            in_flight_count: self.in_flight.iter().map(|(count, _)| count).sum(),
+            in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
         }
     }
 
@@ -727,37 +867,15 @@ impl Coordinator {
         false
     }
 
-    fn collect_final_metrics(&mut self) -> TestResult {
-        // Give workers a moment to send final snapshots, then join
-        std::thread::sleep(Duration::from_millis(200));
-
-        // Drain any remaining snapshots
-        for worker in &self.io_workers {
+    /// Compute the final result, after all workers have ended.
+    fn collect_final_metrics(&mut self, sending_time: Duration) -> TestResult {
+        for (worker, in_flight) in self.io_workers.iter().zip(&mut self.in_flight) {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
                 self.total_aggregate.merge(&snapshot);
+                in_flight.1 = snapshot.in_flight_capacity;
             }
         }
 
-        // Join timer thread first (it sends Stop to workers)
-        if let Some(handle) = self.timer_handle.thread.take() {
-            let _ = handle.join();
-        }
-
-        // Join worker threads
-        for worker in &mut self.io_workers {
-            if let Some(handle) = worker.thread.take() {
-                let _ = handle.join();
-            }
-        }
-
-        // Drain once more after join (workers send a final snapshot on exit)
-        for worker in &self.io_workers {
-            while let Ok(snapshot) = worker.metrics_rx.try_recv() {
-                self.total_aggregate.merge(&snapshot);
-            }
-        }
-
-        let elapsed = self.start_time.elapsed();
         let hist = self.total_aggregate.histogram();
 
         // Final saturation assessment from total timer stats + aggregate delay
@@ -825,23 +943,30 @@ impl Coordinator {
             } else {
                 SaturationAssessment::Healthy
             },
-            in_flight_drops: 0,
-            in_flight_count: 0,
-            in_flight_capacity: 0,
+            in_flight_drops: self.total_aggregate.in_flight_drops(),
+            in_flight_count: 0, // all workers have ended
+            in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
         };
 
         let bytes_sent = self.total_aggregate.bytes_sent();
         let bytes_received = self.total_aggregate.bytes_received();
-        let secs = elapsed.as_secs_f64();
+        let secs = sending_time.as_secs_f64().max(0.001);
+        let service = self.total_aggregate.service_time_histogram();
 
         TestResult {
             total_requests,
             total_errors: self.total_aggregate.total_errors(),
-            duration: elapsed,
+            duration: sending_time,
             latency_p50: Duration::from_nanos(hist.value_at_quantile(0.50)),
             latency_p90: Duration::from_nanos(hist.value_at_quantile(0.90)),
             latency_p99: Duration::from_nanos(hist.value_at_quantile(0.99)),
             latency_max: Duration::from_nanos(hist.max()),
+            latency_overflow_count: self.total_aggregate.latency_overflow_count(),
+            service_time_p50: Duration::from_nanos(service.value_at_quantile(0.50)),
+            service_time_p90: Duration::from_nanos(service.value_at_quantile(0.90)),
+            service_time_p99: Duration::from_nanos(service.value_at_quantile(0.99)),
+            service_time_max: Duration::from_nanos(service.max()),
+            abandoned_requests: self.total_aggregate.abandoned_requests(),
             request_rate: total_requests as f64 / secs,
             error_rate: if total_requests > 0 {
                 self.total_aggregate.total_errors() as f64 / total_requests as f64

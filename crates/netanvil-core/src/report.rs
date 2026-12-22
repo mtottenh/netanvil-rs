@@ -36,6 +36,38 @@ impl fmt::Display for Report<'_> {
         writeln!(f, "    p90:           {:>10.2?}", r.latency_p90)?;
         writeln!(f, "    p99:           {:>10.2?}", r.latency_p99)?;
         writeln!(f, "    max:           {:>10.2?}", r.latency_max)?;
+        if r.latency_overflow_count > 0 {
+            writeln!(
+                f,
+                "    off scale:     {:>10} (longer than max)",
+                r.latency_overflow_count
+            )?;
+        }
+        writeln!(f)?;
+        writeln!(f, "  Service time (without client-side delay):")?;
+        writeln!(f, "    p50:           {:>10.2?}", r.service_time_p50)?;
+        writeln!(f, "    p90:           {:>10.2?}", r.service_time_p90)?;
+        writeln!(f, "    p99:           {:>10.2?}", r.service_time_p99)?;
+        writeln!(f, "    max:           {:>10.2?}", r.service_time_max)?;
+
+        let in_flight_drops = r.saturation.in_flight_drops;
+        if in_flight_drops > 0 || r.abandoned_requests > 0 {
+            writeln!(f)?;
+            writeln!(f, "  Requests without a result:")?;
+            if in_flight_drops > 0 {
+                writeln!(
+                    f,
+                    "    Not sent:      {in_flight_drops:>10} (in-flight limit reached)"
+                )?;
+            }
+            if r.abandoned_requests > 0 {
+                writeln!(
+                    f,
+                    "    Abandoned:     {:>10} (unfinished at end of test)",
+                    r.abandoned_requests
+                )?;
+            }
+        }
 
         // Show throughput if any bytes were transferred
         if r.total_bytes_sent > 0 || r.total_bytes_received > 0 {

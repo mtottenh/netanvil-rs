@@ -10,8 +10,16 @@ use hdrhistogram::Histogram;
 /// must travel over the network (distributed coordinator).
 #[derive(Debug, Clone)]
 pub struct MetricsSnapshot {
-    /// HDR histogram of latencies (nanoseconds)
+    /// Response times in nanoseconds: from the intended send time to completion.
+    /// Includes all client-side delay, so it is free of coordinated omission.
+    /// One sample per completed request; timeouts are only counted.
     pub latency_histogram: Histogram<u64>,
+    /// Service times in nanoseconds: from the start of execution to completion.
+    /// Same requests as `latency_histogram`, without the client-side delay.
+    pub service_time_histogram: Histogram<u64>,
+    /// Response times beyond the histogram range. They are recorded as the
+    /// largest trackable value, so percentiles that reach it are lower bounds.
+    pub latency_overflow_count: u64,
     /// Total requests completed in this window
     pub total_requests: u64,
     /// Total errors in this window
@@ -31,10 +39,11 @@ pub struct MetricsSnapshot {
     // channel_transit = T_dequeue - T_send (message sitting in flume channel)
     pub channel_transit_sum_ns: u64,
     pub channel_transit_max_ns: u64,
-    // dispatch_gap = T_exec_start - T_dequeue (generate+transform+compio spawn)
+    // dispatch_gap = T_exec_start - T_dequeue (generate+transform+wait for the
+    // spawned task's first poll)
     pub dispatch_gap_sum_ns: u64,
     pub dispatch_gap_max_ns: u64,
-    // Total delay = T_dispatch - T_intended (sum of all three components per request)
+    // Total delay = T_exec_start - T_intended (sum of all three components per request)
     pub total_delay_sum_ns: u64,
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
@@ -83,6 +92,19 @@ pub struct MetricsSnapshot {
     pub in_flight_count: u64,
     /// Per-core in-flight capacity (0 = unlimited).
     pub in_flight_capacity: u64,
+    /// Dispatched requests without an outcome when the worker exited. Only set
+    /// in a worker's final snapshot.
+    pub abandoned_requests: u64,
+}
+
+impl MetricsSnapshot {
+    /// Empty all histograms, keeping their buffers, so that the snapshot can be
+    /// handed back through `MetricsCollector::recycle`.
+    pub fn clear_histograms(&mut self) {
+        self.latency_histogram.reset();
+        self.service_time_histogram.reset();
+        self.response_size_histogram.reset();
+    }
 }
 
 /// Protocol-level packet counter deltas for a metrics window.
@@ -238,6 +260,13 @@ pub struct HealthCounters {
 /// This type lives in netanvil-types so RateController doesn't depend on
 /// hdrhistogram. The coordinator computes this from AggregateMetrics
 /// (which lives in netanvil-metrics).
+///
+/// The `latency_*` fields hold response times, measured from the intended send
+/// time. When the client itself is saturated they rise even if the target is
+/// fast. Controllers use them on purpose: more load than the client can send on
+/// schedule cannot be measured, so backing off is right, whereas service times
+/// would look healthy and invite an increase. `SaturationInfo` tells the two
+/// causes apart, and `service_time_*` shows the target on its own.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MetricsSummary {
     pub total_requests: u64,
@@ -247,6 +276,10 @@ pub struct MetricsSummary {
     pub latency_p50_ns: u64,
     pub latency_p90_ns: u64,
     pub latency_p99_ns: u64,
+    /// Service time percentiles: latency without client-side delay.
+    pub service_time_p50_ns: u64,
+    pub service_time_p90_ns: u64,
+    pub service_time_p99_ns: u64,
     /// Window duration in milliseconds (serialized from `Duration`).
     #[serde(serialize_with = "serialize_duration_ms")]
     pub window_duration: Duration,
@@ -297,11 +330,12 @@ pub struct SaturationInfo {
     pub channel_transit_mean_ns: u64,
     /// Max channel transit time in nanoseconds.
     pub channel_transit_max_ns: u64,
-    /// Mean dispatch gap in nanoseconds (T_exec_start - T_dequeue).
+    /// Mean dispatch gap in nanoseconds (T_exec_start - T_dequeue): request
+    /// generation plus the wait until the request task first runs.
     pub dispatch_gap_mean_ns: u64,
     /// Max dispatch gap in nanoseconds.
     pub dispatch_gap_max_ns: u64,
-    /// Mean total scheduling delay in nanoseconds (T_dispatch - T_intended).
+    /// Mean total scheduling delay in nanoseconds (T_exec_start - T_intended).
     pub scheduling_delay_mean_ns: u64,
     /// Max total scheduling delay in nanoseconds.
     pub scheduling_delay_max_ns: u64,
@@ -329,7 +363,7 @@ pub struct SaturationInfo {
     /// Current number of in-flight requests across all cores.
     #[serde(default)]
     pub in_flight_count: u64,
-    /// Per-core in-flight capacity (0 = unlimited).
+    /// In-flight capacity summed across all cores (0 = unlimited).
     #[serde(default)]
     pub in_flight_capacity: u64,
 }

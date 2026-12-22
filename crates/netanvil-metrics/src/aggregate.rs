@@ -6,13 +6,18 @@ use netanvil_types::config::SignalAggregation;
 use netanvil_types::metrics::ResponseSignalAccumulator;
 use netanvil_types::{MetricsSnapshot, MetricsSummary};
 
+use crate::histogram::{merge_saturating, new_latency_histogram, new_size_histogram};
+
 /// Aggregated metrics from multiple sources (cores or nodes).
 ///
 /// Merge is associative and commutative for counters. The histogram
 /// merge is also commutative. This property is what makes the coordinator
 /// pattern work at both local and distributed levels.
 pub struct AggregateMetrics {
+    /// Response times, see [`MetricsSnapshot::latency_histogram`].
     histogram: Histogram<u64>,
+    service_time_histogram: Histogram<u64>,
+    latency_overflow_count: u64,
     size_histogram: Histogram<u64>,
     total_requests: u64,
     total_errors: u64,
@@ -55,19 +60,18 @@ pub struct AggregateMetrics {
     packets_lost: u64,
     // Timeout tracking (composable: sum)
     timeout_count: u64,
-    // In-flight tracking (composable: sum for drops, sum for count, max for capacity)
+    // Requests without an outcome (composable: sum)
     in_flight_drops: u64,
-    in_flight_count: u64,
-    in_flight_capacity: u64,
+    abandoned_requests: u64,
 }
 
 impl AggregateMetrics {
     pub fn new() -> Self {
         Self {
-            histogram: Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)
-                .expect("valid histogram params"),
-            size_histogram: Histogram::<u64>::new_with_bounds(1, 1_073_741_824, 3)
-                .expect("valid histogram params"),
+            histogram: new_latency_histogram(),
+            service_time_histogram: new_latency_histogram(),
+            latency_overflow_count: 0,
+            size_histogram: new_size_histogram(),
             total_requests: 0,
             total_errors: 0,
             bytes_sent: 0,
@@ -101,8 +105,7 @@ impl AggregateMetrics {
             packets_lost: 0,
             timeout_count: 0,
             in_flight_drops: 0,
-            in_flight_count: 0,
-            in_flight_capacity: 0,
+            abandoned_requests: 0,
         }
     }
 
@@ -124,7 +127,12 @@ impl Default for AggregateMetrics {
 impl AggregateMetrics {
     /// Merge a per-core snapshot into this aggregate.
     pub fn merge(&mut self, snapshot: &MetricsSnapshot) {
-        let _ = self.histogram.add(&snapshot.latency_histogram);
+        self.latency_overflow_count += snapshot.latency_overflow_count
+            + merge_saturating(&mut self.histogram, &snapshot.latency_histogram);
+        merge_saturating(
+            &mut self.service_time_histogram,
+            &snapshot.service_time_histogram,
+        );
 
         self.total_requests += snapshot.total_requests;
         self.total_errors += snapshot.total_errors;
@@ -156,7 +164,7 @@ impl AggregateMetrics {
         self.total_delay_count_over_1ms += snapshot.total_delay_count_over_1ms;
 
         // Merge response size histogram
-        let _ = self.size_histogram.add(&snapshot.response_size_histogram);
+        merge_saturating(&mut self.size_histogram, &snapshot.response_size_histogram);
 
         // Merge header value counts by summing
         for (header, values) in &snapshot.header_value_counts {
@@ -202,13 +210,14 @@ impl AggregateMetrics {
 
         // Merge in-flight tracking
         self.in_flight_drops += snapshot.in_flight_drops;
-        self.in_flight_count += snapshot.in_flight_count; // sum across cores
-        self.in_flight_capacity += snapshot.in_flight_capacity; // sum across cores
+        self.abandoned_requests += snapshot.abandoned_requests;
     }
 
     /// Reset for the next aggregation window.
     pub fn reset(&mut self) {
         self.histogram.reset();
+        self.service_time_histogram.reset();
+        self.latency_overflow_count = 0;
         self.size_histogram.reset();
         self.total_requests = 0;
         self.total_errors = 0;
@@ -242,8 +251,7 @@ impl AggregateMetrics {
         self.packets_lost = 0;
         self.timeout_count = 0;
         self.in_flight_drops = 0;
-        self.in_flight_count = 0;
-        self.in_flight_capacity = 0;
+        self.abandoned_requests = 0;
     }
 
     /// Protocol-level packet counters: (sent, received, lost).
@@ -272,6 +280,9 @@ impl AggregateMetrics {
             latency_p50_ns: self.histogram.value_at_quantile(0.50),
             latency_p90_ns: self.histogram.value_at_quantile(0.90),
             latency_p99_ns: self.histogram.value_at_quantile(0.99),
+            service_time_p50_ns: self.service_time_histogram.value_at_quantile(0.50),
+            service_time_p90_ns: self.service_time_histogram.value_at_quantile(0.90),
+            service_time_p99_ns: self.service_time_histogram.value_at_quantile(0.99),
             window_duration,
             bytes_sent: self.bytes_sent,
             bytes_received: self.bytes_received,
@@ -312,8 +323,24 @@ impl AggregateMetrics {
         self.total_errors
     }
 
+    /// Response times: intended send time to completion.
     pub fn histogram(&self) -> &Histogram<u64> {
         &self.histogram
+    }
+
+    /// Service times: start of execution to completion.
+    pub fn service_time_histogram(&self) -> &Histogram<u64> {
+        &self.service_time_histogram
+    }
+
+    /// Samples recorded as the largest trackable latency because they exceed it.
+    pub fn latency_overflow_count(&self) -> u64 {
+        self.latency_overflow_count
+    }
+
+    /// Dispatched requests that had no outcome when their worker exited.
+    pub fn abandoned_requests(&self) -> u64 {
+        self.abandoned_requests
     }
 
     pub fn source_count(&self) -> usize {
@@ -429,14 +456,6 @@ impl AggregateMetrics {
     pub fn in_flight_drops(&self) -> u64 {
         self.in_flight_drops
     }
-
-    pub fn in_flight_count(&self) -> u64 {
-        self.in_flight_count
-    }
-
-    pub fn in_flight_capacity(&self) -> u64 {
-        self.in_flight_capacity
-    }
 }
 
 #[cfg(test)]
@@ -444,14 +463,16 @@ mod tests {
     use super::*;
 
     fn make_snapshot(latencies_ms: &[u64], errors: u64) -> MetricsSnapshot {
-        let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
+        let mut hist = new_latency_histogram();
         for &lat_ms in latencies_ms {
             hist.record(lat_ms * 1_000_000).unwrap();
         }
 
         let now = Instant::now();
         MetricsSnapshot {
+            service_time_histogram: hist.clone(),
             latency_histogram: hist,
+            latency_overflow_count: 0,
             total_requests: latencies_ms.len() as u64,
             total_errors: errors,
             bytes_sent: 0,
@@ -468,8 +489,7 @@ mod tests {
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,
             header_value_counts: std::collections::HashMap::new(),
-            response_size_histogram: Histogram::<u64>::new_with_bounds(1, 1_073_741_824, 3)
-                .unwrap(),
+            response_size_histogram: new_size_histogram(),
             md5_mismatches: 0,
             response_signals: std::collections::HashMap::new(),
             cpu_affinity_hits: 0,
@@ -487,6 +507,7 @@ mod tests {
             in_flight_drops: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,
+            abandoned_requests: 0,
         }
     }
 

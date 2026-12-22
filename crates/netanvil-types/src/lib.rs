@@ -18,14 +18,14 @@ pub mod tcp_spec;
 pub mod traits;
 pub mod udp_spec;
 
-pub use command::{ScheduledRequest, TimerCommand, WorkerCommand};
+pub use command::{ScheduledRequest, TimerCommand, WorkerCommand, WorkerControl};
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
     EventLogOutput, ExternalConstraintConfig, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
-    HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef, MissingSignalBehavior,
-    PluginConfig, PluginType, ProtocolConfig, RateChangeLimitsConfig, RateConfig,
-    ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
+    HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
+    MissingSignalBehavior, PluginConfig, PluginType, ProtocolConfig, RateChangeLimitsConfig,
+    RateConfig, ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
     SignalDirection, SmootherConfig, TargetMetric, TestConfig, ThresholdConstraintConfig,
     ThresholdSource, TlsConfig, WarmupConfig,
 };
@@ -45,9 +45,9 @@ pub use request::{
 };
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
-    EventRecorder, HttpGenerator, HttpTransformer, MetricsCollector, NoopEventRecorder,
-    NoopPacketSource, PacketCounterSource, RateController, RequestExecutor, RequestGenerator,
-    RequestScheduler, RequestTransformer,
+    EventRecorder, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,
+    NoopEventRecorder, NoopPacketSource, PacketCounterSource, RateController, RequestExecutor,
+    RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
 

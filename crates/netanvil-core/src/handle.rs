@@ -1,12 +1,38 @@
-use netanvil_types::MetricsSnapshot;
+use netanvil_types::{MetricsSnapshot, WorkerControl};
 
 /// Coordinator's view of an I/O worker in the timer thread architecture.
 ///
-/// Commands are routed through the timer thread which forwards them via
-/// the fire channel. The coordinator only needs the metrics channel for
-/// collecting snapshots.
+/// Rate, target and stop commands are routed through the timer thread. The
+/// coordinator collects metrics, and uses `control_tx` only to abort workers
+/// after a failure, when the timer thread may be gone.
 pub struct IoWorkerHandle {
     pub metrics_rx: flume::Receiver<MetricsSnapshot>,
+    /// Returns consumed snapshots, so that the worker can reuse their buffers.
+    pub recycle_tx: flume::Sender<MetricsSnapshot>,
+    pub control_tx: flume::Sender<WorkerControl>,
     pub thread: Option<std::thread::JoinHandle<()>>,
     pub core_id: usize,
+}
+
+/// Life signs of the engine's threads, sent to the coordinating thread.
+#[derive(Debug)]
+pub enum ThreadEvent {
+    /// A worker has built its request pipeline and accepts requests.
+    WorkerReady,
+    /// A worker or the timer thread has ended.
+    Exited(ThreadExit),
+}
+
+#[derive(Debug)]
+pub struct ThreadExit {
+    pub thread: String,
+    /// Why the thread failed, or `None` if it ended as intended.
+    pub error: Option<String>,
+}
+
+impl ThreadExit {
+    pub(crate) fn describe(&self) -> String {
+        let reason = self.error.as_deref().unwrap_or("exited unexpectedly");
+        format!("thread {}: {reason}", self.thread)
+    }
 }

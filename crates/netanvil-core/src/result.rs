@@ -11,8 +11,12 @@ use serde::Serialize;
 pub struct TestResult {
     pub total_requests: u64,
     pub total_errors: u64,
+    /// How long requests were being sent. Does not include the time spent
+    /// waiting for the last responses.
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
+    /// Response time percentiles: from the intended send time to completion,
+    /// including any delay inside the client. Timeouts are not included.
     #[serde(serialize_with = "ser_duration_secs")]
     pub latency_p50: Duration,
     #[serde(serialize_with = "ser_duration_secs")]
@@ -21,6 +25,22 @@ pub struct TestResult {
     pub latency_p99: Duration,
     #[serde(serialize_with = "ser_duration_secs")]
     pub latency_max: Duration,
+    /// Responses that took longer than the largest trackable latency. They are
+    /// recorded as that maximum.
+    pub latency_overflow_count: u64,
+    /// Service time percentiles: the same requests, measured from the start of
+    /// execution. The gap to the response time is delay caused by the client.
+    #[serde(serialize_with = "ser_duration_secs")]
+    pub service_time_p50: Duration,
+    #[serde(serialize_with = "ser_duration_secs")]
+    pub service_time_p90: Duration,
+    #[serde(serialize_with = "ser_duration_secs")]
+    pub service_time_p99: Duration,
+    #[serde(serialize_with = "ser_duration_secs")]
+    pub service_time_max: Duration,
+    /// Requests that were sent or queued, but had no outcome when the drain
+    /// timeout expired. Not part of `total_requests`.
+    pub abandoned_requests: u64,
     pub request_rate: f64,
     pub error_rate: f64,
     /// Total bytes sent across all cores.

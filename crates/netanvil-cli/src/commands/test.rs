@@ -567,23 +567,13 @@ pub fn run(
 fn run_http_test<E, F>(
     config: TestConfig,
     make_executor: F,
-    plugin_factory: Option<
-        Box<
-            dyn Fn(
-                    usize,
-                ) -> Box<
-                    dyn netanvil_types::RequestGenerator<Spec = netanvil_types::HttpRequestSpec>,
-                > + Send,
-        >,
-    >,
-    event_recorder_factory: Option<
-        Box<dyn Fn(usize) -> Box<dyn netanvil_types::EventRecorder> + Send>,
-    >,
+    plugin_factory: Option<netanvil_core::GeneratorFactory>,
+    event_recorder_factory: Option<netanvil_core::EventRecorderFactory>,
     api_port: Option<u16>,
 ) -> Result<netanvil_core::TestResult>
 where
     E: netanvil_types::RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + Sync + 'static,
 {
     if let Some(port) = api_port {
         let shared_state = SharedState::new();

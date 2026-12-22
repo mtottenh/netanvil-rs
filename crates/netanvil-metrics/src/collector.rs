@@ -9,6 +9,30 @@ use netanvil_types::{
     ExecutionResult, MetricsCollector, MetricsSnapshot, NoopPacketSource, PacketCounterSource,
 };
 
+use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
+
+/// The histograms of one reporting window. `snapshot` hands them over by
+/// swapping in a spare set, so the I/O core neither copies nor clears them.
+struct WindowHistograms {
+    response_time: Histogram<u64>,
+    service_time: Histogram<u64>,
+    size: Histogram<u64>,
+}
+
+impl WindowHistograms {
+    fn new() -> Self {
+        Self {
+            response_time: new_latency_histogram(),
+            service_time: new_latency_histogram(),
+            size: new_size_histogram(),
+        }
+    }
+}
+
+/// Spare histogram sets to keep. More than a few are only in circulation if
+/// the consumer of the snapshots has fallen behind.
+const MAX_SPARES: usize = 4;
+
 /// HDR histogram-based metrics collector for a single core.
 ///
 /// Uses `RefCell`/`Cell` for interior mutability — this is `!Send` by design.
@@ -18,8 +42,11 @@ use netanvil_types::{
 /// inject packet-level counters (UDP loss bitmap, TCP_INFO, etc.) that get
 /// populated inside `snapshot()`.  Defaults to [`NoopPacketSource`] (zero cost).
 pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
-    histogram: RefCell<Histogram<u64>>,
-    size_histogram: RefCell<Histogram<u64>>,
+    window: RefCell<WindowHistograms>,
+    /// Empty histograms returned by `recycle`, ready for the next windows.
+    spares: RefCell<Vec<WindowHistograms>>,
+    /// Response times beyond the histogram range in this window.
+    latency_overflow_count: Cell<u64>,
     total_requests: Cell<u64>,
     total_errors: Cell<u64>,
     bytes_sent: Cell<u64>,
@@ -106,14 +133,9 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
         packet_source: P,
     ) -> Self {
         Self {
-            histogram: RefCell::new(
-                Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3)
-                    .expect("valid histogram params"),
-            ),
-            size_histogram: RefCell::new(
-                Histogram::<u64>::new_with_bounds(1, 1_073_741_824, 3)
-                    .expect("valid histogram params"),
-            ),
+            window: RefCell::new(WindowHistograms::new()),
+            spares: RefCell::new(vec![WindowHistograms::new()]),
+            latency_overflow_count: Cell::new(0),
             total_requests: Cell::new(0),
             total_errors: Cell::new(0),
             bytes_sent: Cell::new(0),
@@ -162,44 +184,11 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     }
 }
 
-impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
-    fn record(&self, result: &ExecutionResult) {
-        self.total_requests.set(self.total_requests.get() + 1);
-
-        // Timeouts are tracked separately. A timeout's "latency" is the
-        // timeout duration, not the server's response time — recording it
-        // in the histogram would corrupt p99 with 30-second sentinel values.
-        let is_timeout = matches!(result.error, Some(netanvil_types::ExecutionError::Timeout));
-        if is_timeout {
-            self.timeout_count.set(self.timeout_count.get() + 1);
-            self.total_errors.set(self.total_errors.get() + 1);
-            self.bytes_sent
-                .set(self.bytes_sent.get() + result.bytes_sent);
-            // Skip histogram, size histogram, and scheduling delay recording.
-            return;
-        }
-
-        // Count as error if: transport error, OR HTTP status >= threshold
-        let is_error = result.error.is_some()
-            || (self.error_status_threshold > 0
-                && result
-                    .status
-                    .is_some_and(|s| s >= self.error_status_threshold));
-
-        if is_error {
-            self.total_errors.set(self.total_errors.get() + 1);
-        }
-
-        self.bytes_sent
-            .set(self.bytes_sent.get() + result.bytes_sent);
-        self.bytes_received
-            .set(self.bytes_received.get() + result.response_size);
-
-        // Record total latency in nanoseconds
-        let latency_ns = result.timing.total.as_nanos() as u64;
-        let _ = self.histogram.borrow_mut().record(latency_ns.max(1));
-
-        // Track decomposed scheduling delay for saturation detection.
+impl<P: PacketCounterSource> HdrMetricsCollector<P> {
+    /// Track the decomposed scheduling delay for saturation detection. It says
+    /// something about the client, so it counts whatever the outcome was.
+    /// Returns the total delay from intended time to start of execution.
+    fn record_scheduling_delay(&self, result: &ExecutionResult) -> u64 {
         let timer_lag_ns = result
             .sent_time
             .saturating_duration_since(result.intended_time)
@@ -242,24 +231,60 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             self.total_delay_count_over_1ms
                 .set(self.total_delay_count_over_1ms.get() + 1);
         }
+        total_delay_ns
+    }
+}
 
-        // Coordinated omission correction: if the request was delayed
-        // (dispatch_time significantly after intended_time), also record
-        // the corrected latency so the histogram reflects what a user
-        // at the intended time would have experienced.
-        // Uses total_delay (intent-to-dispatch) not partial (intent-to-dequeue).
-        if total_delay_ns > 100_000 {
-            // > 100μs
-            let corrected_ns = latency_ns + total_delay_ns;
-            let _ = self.histogram.borrow_mut().record(corrected_ns.max(1));
+impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
+    fn record(&self, result: &ExecutionResult) {
+        self.total_requests.set(self.total_requests.get() + 1);
+        let total_delay_ns = self.record_scheduling_delay(result);
+
+        // Timeouts are tracked separately. A timeout's "latency" is the
+        // timeout duration, not the server's response time — recording it
+        // in the histogram would corrupt p99 with 30-second sentinel values.
+        let is_timeout = matches!(result.error, Some(netanvil_types::ExecutionError::Timeout));
+        if is_timeout {
+            self.timeout_count.set(self.timeout_count.get() + 1);
+            self.total_errors.set(self.total_errors.get() + 1);
+            self.bytes_sent
+                .set(self.bytes_sent.get() + result.bytes_sent);
+            // Skip the histograms.
+            return;
         }
 
-        // Record response size into size histogram
-        if result.response_size > 0 {
-            let _ = self
-                .size_histogram
-                .borrow_mut()
-                .record(result.response_size.max(1));
+        // Count as error if: transport error, OR HTTP status >= threshold
+        let is_error = result.error.is_some()
+            || (self.error_status_threshold > 0
+                && result
+                    .status
+                    .is_some_and(|s| s >= self.error_status_threshold));
+
+        if is_error {
+            self.total_errors.set(self.total_errors.get() + 1);
+        }
+
+        self.bytes_sent
+            .set(self.bytes_sent.get() + result.bytes_sent);
+        self.bytes_received
+            .set(self.bytes_received.get() + result.response_size);
+
+        // One sample per request in each histogram. The response time starts at
+        // the intended send time, so a request that had to wait in the client
+        // counts with that wait, exactly once.
+        let service_ns = result.timing.total.as_nanos().min(u64::MAX as u128) as u64;
+        let response_ns = total_delay_ns.saturating_add(service_ns);
+        if response_ns > MAX_LATENCY_NS {
+            self.latency_overflow_count
+                .set(self.latency_overflow_count.get() + 1);
+        }
+        {
+            let mut window = self.window.borrow_mut();
+            window.response_time.saturating_record(response_ns.max(1));
+            window.service_time.saturating_record(service_ns.max(1));
+            if result.response_size > 0 {
+                window.size.saturating_record(result.response_size);
+            }
         }
 
         // Track response header value distributions
@@ -333,18 +358,10 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         let now = Instant::now();
         let pkt_deltas = self.packet_source.take_packet_deltas();
 
-        // Clone histograms (memcpy of counts Vec), then reset originals
-        // in-place so the allocation is reused for the next window.
-        let latency_hist = self.histogram.borrow().clone();
-        let size_hist = self.size_histogram.borrow().clone();
-
-        // Clone and reset header counts
-        let header_counts = {
-            let mut counts = self.header_counts.borrow_mut();
-            let cloned = counts.clone();
-            counts.clear();
-            cloned
-        };
+        let spare = self.spares.borrow_mut().pop();
+        let window = self
+            .window
+            .replace(spare.unwrap_or_else(WindowHistograms::new));
 
         // Drain shared CPU affinity counters (atomically read and reset).
         let (aff_hits, aff_misses, aff_unknown) = self
@@ -361,7 +378,9 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             .unwrap_or_default();
 
         let snapshot = MetricsSnapshot {
-            latency_histogram: latency_hist,
+            latency_histogram: window.response_time,
+            service_time_histogram: window.service_time,
+            latency_overflow_count: self.latency_overflow_count.take(),
             total_requests: self.total_requests.get(),
             total_errors: self.total_errors.get(),
             bytes_sent: self.bytes_sent.get(),
@@ -377,15 +396,10 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             total_delay_sum_ns: self.total_delay_sum_ns.get(),
             total_delay_max_ns: self.total_delay_max_ns.get(),
             total_delay_count_over_1ms: self.total_delay_count_over_1ms.get(),
-            header_value_counts: header_counts,
-            response_size_histogram: size_hist,
+            header_value_counts: self.header_counts.take(),
+            response_size_histogram: window.size,
             md5_mismatches: self.md5_mismatches.get(),
-            response_signals: {
-                let mut acc = self.response_signal_accumulators.borrow_mut();
-                let cloned = acc.clone();
-                acc.clear();
-                cloned
-            },
+            response_signals: self.response_signal_accumulators.take(),
             cpu_affinity_hits: aff_hits,
             cpu_affinity_misses: aff_misses,
             cpu_affinity_unknown: aff_unknown,
@@ -398,14 +412,14 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             packets_received: pkt_deltas.received,
             packets_lost: pkt_deltas.lost,
             timeout_count: self.timeout_count.get(),
-            in_flight_drops: 0,    // stamped by io_worker before sending
-            in_flight_count: 0,    // stamped by io_worker before sending
-            in_flight_capacity: 0, // stamped by io_worker before sending
+            // Stamped by the I/O worker before sending
+            in_flight_drops: 0,
+            in_flight_count: 0,
+            in_flight_capacity: 0,
+            abandoned_requests: 0,
         };
 
-        // Reset for next window (keeps existing allocations)
-        self.histogram.borrow_mut().reset();
-        self.size_histogram.borrow_mut().reset();
+        // Reset for next window
         self.total_requests.set(0);
         self.total_errors.set(0);
         self.bytes_sent.set(0);
@@ -424,6 +438,24 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         self.timeout_count.set(0);
 
         snapshot
+    }
+
+    fn recycle(&self, spent: MetricsSnapshot) {
+        let histograms = WindowHistograms {
+            response_time: spent.latency_histogram,
+            service_time: spent.service_time_histogram,
+            size: spent.response_size_histogram,
+        };
+        debug_assert!(
+            histograms.response_time.is_empty()
+                && histograms.service_time.is_empty()
+                && histograms.size.is_empty(),
+            "recycled snapshots must be cleared first"
+        );
+        let mut spares = self.spares.borrow_mut();
+        if spares.len() < MAX_SPARES {
+            spares.push(histograms);
+        }
     }
 }
 
@@ -493,55 +525,87 @@ mod tests {
         assert_eq!(snapshot.total_errors, 1);
     }
 
+    /// A result that started `delay` after its intended time.
+    fn delayed(delay: Duration, service: Duration) -> ExecutionResult {
+        let mut result = make_result(service, None);
+        result.dispatch_time = result.intended_time + delay;
+        result
+    }
+
+    fn assert_close(actual_ns: u64, expected: Duration) {
+        let expected_ns = expected.as_nanos() as u64;
+        assert!(
+            actual_ns.abs_diff(expected_ns) <= expected_ns / 100,
+            "expected about {expected:?}, got {actual_ns}ns"
+        );
+    }
+
     #[test]
-    fn coordinated_omission_correction() {
+    fn delayed_requests_give_one_sample_measured_from_the_intended_time() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
-        let now = Instant::now();
-
-        // Normal request: intended == actual
-        collector.record(&ExecutionResult {
-            request_id: 0,
-            intended_time: now,
-            actual_time: now,
-            sent_time: now,
-            dispatch_time: now,
-            timing: TimingBreakdown {
-                total: Duration::from_millis(5),
-                ..Default::default()
-            },
-            status: Some(200),
-            bytes_sent: 0,
-            response_size: 0,
-            error: None,
-            response_headers: None,
-            response_body: None,
-        });
-
-        // Delayed request: 50ms queue delay
-        let intended = now;
-        let actual = now + Duration::from_millis(50);
-        collector.record(&ExecutionResult {
-            request_id: 1,
-            intended_time: intended,
-            actual_time: actual,
-            sent_time: actual,
-            dispatch_time: actual,
-            timing: TimingBreakdown {
-                total: Duration::from_millis(5),
-                ..Default::default()
-            },
-            status: Some(200),
-            bytes_sent: 0,
-            response_size: 0,
-            error: None,
-            response_headers: None,
-            response_body: None,
-        });
+        for _ in 0..10 {
+            collector.record(&delayed(Duration::from_secs(1), Duration::from_millis(5)));
+        }
 
         let snapshot = collector.snapshot();
-        // 2 real requests, but the delayed one generates an extra histogram entry
-        assert_eq!(snapshot.total_requests, 2);
-        // Histogram should have 3 entries (2 real + 1 corrected)
-        assert_eq!(snapshot.latency_histogram.len(), 3);
+        assert_eq!(snapshot.latency_histogram.len(), 10);
+        assert_eq!(snapshot.service_time_histogram.len(), 10);
+        // Even the fastest sample contains the delay.
+        assert_close(
+            snapshot.latency_histogram.min(),
+            Duration::from_millis(1005),
+        );
+        assert_close(
+            snapshot.service_time_histogram.max(),
+            Duration::from_millis(5),
+        );
+    }
+
+    #[test]
+    fn values_beyond_the_range_saturate_and_are_counted() {
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        collector.record(&make_result(Duration::from_secs(90), None));
+        collector.record(&delayed(
+            Duration::from_secs(2 * 3600),
+            Duration::from_secs(1),
+        ));
+
+        let snapshot = collector.snapshot();
+        assert_eq!(snapshot.latency_histogram.len(), 2);
+        assert_close(snapshot.latency_histogram.min(), Duration::from_secs(90));
+        assert_close(snapshot.latency_histogram.max(), Duration::from_secs(3600));
+        assert_eq!(snapshot.latency_overflow_count, 1);
+        assert_eq!(collector.snapshot().latency_overflow_count, 0);
+    }
+
+    #[test]
+    fn timeouts_count_towards_scheduling_delay_but_not_latency() {
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        let mut result = delayed(Duration::from_millis(50), Duration::from_secs(1));
+        result.error = Some(ExecutionError::Timeout);
+        collector.record(&result);
+
+        let snapshot = collector.snapshot();
+        assert_eq!(snapshot.timeout_count, 1);
+        assert!(snapshot.latency_histogram.is_empty());
+        assert_eq!(snapshot.total_delay_sum_ns, 50_000_000);
+    }
+
+    #[test]
+    fn snapshots_reuse_recycled_histograms() {
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        // Use up the initial spare.
+        let mut first = collector.snapshot();
+        first.clear_histograms();
+        assert!(collector.spares.borrow().is_empty());
+
+        collector.recycle(first);
+        assert_eq!(collector.spares.borrow().len(), 1);
+
+        collector.record(&make_result(Duration::from_millis(1), None));
+        let second = collector.snapshot();
+        assert_eq!(second.latency_histogram.len(), 1);
+        assert!(collector.spares.borrow().is_empty(), "spare was not used");
+        assert!(collector.snapshot().latency_histogram.is_empty());
     }
 }

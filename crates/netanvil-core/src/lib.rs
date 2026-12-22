@@ -26,14 +26,15 @@ pub type ProgressCallback = Box<dyn FnMut(&coordinator::ProgressUpdate)>;
 
 /// A factory closure that creates a [`netanvil_types::RequestGenerator`] per core (generic).
 pub type GenericGeneratorFactory<S> =
-    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestGenerator<Spec = S>> + Send>;
+    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestGenerator<Spec = S>> + Send + Sync>;
 
 /// A factory closure that creates an [`netanvil_types::EventRecorder`] per core.
-pub type EventRecorderFactory = Box<dyn Fn(usize) -> Box<dyn netanvil_types::EventRecorder> + Send>;
+pub type EventRecorderFactory =
+    Box<dyn Fn(usize) -> Box<dyn netanvil_types::EventRecorder> + Send + Sync>;
 
 /// A factory closure that creates a [`netanvil_types::RequestTransformer`] per core (generic).
 pub type GenericTransformerFactory<S> =
-    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send>;
+    Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send + Sync>;
 
 /// HTTP-specific generator factory (backward compatible alias).
 pub type GeneratorFactory = GenericGeneratorFactory<netanvil_types::HttpRequestSpec>;
@@ -52,13 +53,14 @@ pub use coordinator::Coordinator;
 pub use coordinator::ProgressUpdate;
 pub use engine::{
     run_test, run_test_with_api, run_test_with_progress, GenericTestBuilder, TestBuilder,
+    TestOptions,
 };
 pub use generator::SimpleGenerator;
-pub use handle::IoWorkerHandle;
+pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
 pub use lifecycle::{LifecycleCounter, SampleOutput, Sampler};
 pub use report::{ProgressLine, Report};
 pub use result::TestResult;
 pub use scheduler::{ConstantRateScheduler, PoissonScheduler};
-pub use timer_thread::TimerThreadHandle;
+pub use timer_thread::{TimerThreadHandle, WorkerLink};
 pub use transformer::{ConnectionPolicyTransformer, HeaderTransformer, NoopTransformer};

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,12 @@ pub struct TestConfig {
     /// Whether to wait for in-flight requests on shutdown. Default: true.
     #[serde(default = "default_true")]
     pub graceful_shutdown: bool,
+    /// How long to wait for in-flight requests after the last one was sent.
+    /// Requests that are still unfinished then are reported as abandoned.
+    /// Default: see [`TestConfig::effective_drain_timeout`]. Ignored when
+    /// `graceful_shutdown` is false. Limited to 24 hours.
+    #[serde(default)]
+    pub drain_timeout: Option<Duration>,
     /// Optional plugin configuration for custom request generation.
     /// When set, the test uses the plugin's generator instead of the default
     /// `SimpleGenerator`. In distributed mode, the leader embeds the plugin
@@ -245,6 +252,35 @@ impl TestConfig {
     }
 }
 
+impl TestConfig {
+    /// Highest total rate the configured rate control can reach by itself.
+    pub fn rate_ceiling(&self) -> f64 {
+        match &self.rate {
+            RateConfig::Static { rps } => *rps,
+            RateConfig::Step { steps } => steps.iter().map(|(_, rps)| *rps).fold(0.0, f64::max),
+            RateConfig::Adaptive { bounds, .. } => bounds.max_rps,
+        }
+    }
+
+    /// How long workers wait for in-flight requests at the end of the test.
+    ///
+    /// By default just over the request timeout, so that every request gets
+    /// its outcome, but at most 10 seconds.
+    pub fn effective_drain_timeout(&self) -> Duration {
+        const MARGIN: Duration = Duration::from_millis(250);
+        const MAX_DEFAULT: Duration = Duration::from_secs(10);
+        // Keeps deadline arithmetic from overflowing.
+        const MAX: Duration = Duration::from_secs(24 * 3600);
+        if !self.graceful_shutdown {
+            return Duration::ZERO;
+        }
+        let default = self.connections.request_timeout.saturating_add(MARGIN);
+        self.drain_timeout
+            .unwrap_or(default.min(MAX_DEFAULT))
+            .min(MAX)
+    }
+}
+
 impl Default for TestConfig {
     fn default() -> Self {
         Self {
@@ -266,6 +302,7 @@ impl Default for TestConfig {
             autostop_threshold: None,
             refusestop_threshold: None,
             graceful_shutdown: true,
+            drain_timeout: None,
             plugin: None,
             protocol: None,
             http_version: HttpVersion::default(),
@@ -363,10 +400,97 @@ pub struct ConnectionConfig {
     #[serde(default)]
     pub dns_mode: Option<DnsMode>,
     /// Maximum concurrent in-flight requests per I/O core. When at capacity,
-    /// new fire events are dropped (not queued), creating visible backpressure.
-    /// 0 = auto-compute from max_rps, cores, and latency budget.
+    /// new requests are dropped (not queued) and counted as in-flight drops.
     #[serde(default)]
-    pub max_in_flight_per_core: usize,
+    pub max_in_flight_per_core: InFlightCap,
+}
+
+/// Limit on concurrent in-flight requests per I/O core.
+///
+/// In JSON: `0` or `"auto"`, `"unlimited"`, or a positive number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InFlightCap {
+    /// As many as a target that never answers could accumulate: rate ceiling
+    /// × request timeout / cores, but between 1,024 and 16,384 per core. When
+    /// the rate can be changed from outside, the ceiling is unknown and the
+    /// upper bound applies.
+    #[default]
+    Auto,
+    /// No limit. A stalled target then accumulates tasks until they time out.
+    Unlimited,
+    Limit(NonZeroUsize),
+}
+
+impl InFlightCap {
+    const AUTO_MIN: usize = 1024;
+    const AUTO_MAX: usize = 16_384;
+
+    /// The limit for one core, or `None` for unlimited.
+    ///
+    /// `rate_ceiling` is the highest total rate the test can reach, if known.
+    pub fn resolve(
+        self,
+        rate_ceiling: Option<f64>,
+        request_timeout: Duration,
+        num_cores: usize,
+    ) -> Option<usize> {
+        match self {
+            Self::Unlimited => None,
+            Self::Limit(n) => Some(n.get()),
+            Self::Auto => Some(rate_ceiling.map_or(Self::AUTO_MAX, |rps| {
+                let worst_case = rps * request_timeout.as_secs_f64() / num_cores.max(1) as f64;
+                // Saturating cast: huge values become usize::MAX, NaN becomes 0.
+                (worst_case.ceil() as usize).clamp(Self::AUTO_MIN, Self::AUTO_MAX)
+            })),
+        }
+    }
+}
+
+impl From<usize> for InFlightCap {
+    /// Zero means [`Auto`](Self::Auto), as in the JSON format.
+    fn from(n: usize) -> Self {
+        NonZeroUsize::new(n).map_or(Self::Auto, Self::Limit)
+    }
+}
+
+impl std::str::FromStr for InFlightCap {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "unlimited" => Ok(Self::Unlimited),
+            _ => s.parse::<usize>().map(Self::from).map_err(|_| {
+                format!("invalid in-flight limit '{s}': expected 'auto', 'unlimited' or a number")
+            }),
+        }
+    }
+}
+
+impl Serialize for InFlightCap {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // Auto stays a number so that nodes predating this type can read it.
+        match self {
+            Self::Auto => s.serialize_u64(0),
+            Self::Unlimited => s.serialize_str("unlimited"),
+            Self::Limit(n) => s.serialize_u64(n.get() as u64),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InFlightCap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(usize),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Number(n) => Ok(n.into()),
+            Raw::Text(s) => s.parse().map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl Default for ConnectionConfig {
@@ -377,7 +501,7 @@ impl Default for ConnectionConfig {
             request_timeout: Duration::from_secs(30),
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,
-            max_in_flight_per_core: 0, // auto
+            max_in_flight_per_core: InFlightCap::Auto,
         }
     }
 }
@@ -943,4 +1067,59 @@ pub struct TlsConfig {
     pub cert: String,
     /// Path to this node's private key PEM file.
     pub key: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_cap_json_forms() {
+        let parse = |json: &str| serde_json::from_str::<InFlightCap>(json);
+        let limit = InFlightCap::from(7);
+        assert_eq!(parse("0").unwrap(), InFlightCap::Auto);
+        assert_eq!(parse("\"auto\"").unwrap(), InFlightCap::Auto);
+        assert_eq!(parse("\"unlimited\"").unwrap(), InFlightCap::Unlimited);
+        assert_eq!(parse("7").unwrap(), limit);
+        assert!(parse("\"many\"").is_err());
+        assert!(parse("-1").is_err());
+
+        for cap in [InFlightCap::Auto, InFlightCap::Unlimited, limit] {
+            let json = serde_json::to_string(&cap).unwrap();
+            assert_eq!(parse(&json).unwrap(), cap);
+        }
+        // Readable by nodes that only know numbers.
+        assert_eq!(serde_json::to_string(&InFlightCap::Auto).unwrap(), "0");
+    }
+
+    #[test]
+    fn auto_in_flight_cap_is_always_finite() {
+        let timeout = Duration::from_secs(10);
+        let auto = |rate| InFlightCap::Auto.resolve(rate, timeout, 2).unwrap();
+        assert_eq!(auto(Some(1_000.0)), 5_000);
+        assert_eq!(auto(Some(0.0)), 1_024);
+        assert_eq!(auto(Some(1e30)), 16_384);
+        assert_eq!(auto(Some(f64::NAN)), 1_024);
+        assert_eq!(auto(None), 16_384);
+        assert_eq!(InFlightCap::Unlimited.resolve(None, timeout, 2), None);
+        assert_eq!(InFlightCap::from(7).resolve(None, timeout, 2), Some(7));
+    }
+
+    #[test]
+    fn drain_timeout_follows_the_request_timeout_up_to_a_cap() {
+        let mut config = TestConfig::default();
+        config.connections.request_timeout = Duration::from_secs(2);
+        assert_eq!(
+            config.effective_drain_timeout(),
+            Duration::from_millis(2250)
+        );
+        config.connections.request_timeout = Duration::from_secs(60);
+        assert_eq!(config.effective_drain_timeout(), Duration::from_secs(10));
+        config.drain_timeout = Some(Duration::from_secs(45));
+        assert_eq!(config.effective_drain_timeout(), Duration::from_secs(45));
+        config.drain_timeout = Some(Duration::MAX);
+        assert!(config.effective_drain_timeout() <= Duration::from_secs(24 * 3600));
+        config.graceful_shutdown = false;
+        assert_eq!(config.effective_drain_timeout(), Duration::ZERO);
+    }
 }

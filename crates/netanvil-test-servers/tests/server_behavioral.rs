@@ -1993,7 +1993,7 @@ fn test_udp_pacing() {
         // UDP recvs into io-wq workers (they'd park in blocking recvmsg and
         // stall ring teardown at test end).
         connections: netanvil_types::ConnectionConfig {
-            max_in_flight_per_core: 1024,
+            max_in_flight_per_core: 1024.into(),
             ..Default::default()
         },
         ..Default::default()

@@ -25,7 +25,9 @@ pub struct RequestContext {
     pub sent_time: Instant,
     /// When the I/O worker dequeued the fire event from the channel.
     pub actual_time: Instant,
-    /// When generate+transform completed, just before the async task was spawned.
+    /// When the request task started executing. Everything before this point is
+    /// client-side delay. During `generate` and `transform`, which run earlier,
+    /// this equals `actual_time`.
     pub dispatch_time: Instant,
     /// Which core is executing this request
     pub core_id: usize,
@@ -77,6 +79,7 @@ pub struct TimingBreakdown {
     pub tls_handshake: Duration,
     pub time_to_first_byte: Duration,
     pub content_transfer: Duration,
+    /// Service time: from the start of execution to completion.
     pub total: Duration,
 }
 

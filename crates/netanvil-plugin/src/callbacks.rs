@@ -80,7 +80,10 @@ mod tests {
             assert!(callbacks.check().is_err());
         }
         // Requests in between start the time again.
-        callbacks.on_response(LIMIT * 100, || Ok(std::thread::sleep(LIMIT)));
+        callbacks.on_response(LIMIT * 100, || {
+            std::thread::sleep(LIMIT);
+            Ok(())
+        });
         assert!(callbacks.check().is_ok());
         assert_eq!(callbacks.spent, Duration::ZERO);
     }

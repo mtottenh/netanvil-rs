@@ -705,7 +705,7 @@ mod tests {
     }
 
     impl<S: PluginSpec> SpecBuilder<S> {
-        fn from_postcard(&mut self, bytes: &[u8]) -> Result<S> {
+        fn postcard(&mut self, bytes: &[u8]) -> Result<S> {
             let output = self.decode(bytes)?;
             self.build(output)
         }
@@ -724,30 +724,28 @@ mod tests {
     fn invalid_postcard_is_an_error() {
         let bad = &[0xFF, 0xFF, 0xFF];
         let t = &["127.0.0.1:1"];
-        assert!(builder::<HttpRequestSpec>(&[], ())
-            .from_postcard(bad)
-            .is_err());
+        assert!(builder::<HttpRequestSpec>(&[], ()).postcard(bad).is_err());
         assert!(builder::<TcpRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
         assert!(builder::<DnsRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
         assert!(builder::<UdpRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
         assert!(builder::<RedisRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
     }
 
     #[test]
     fn postcard_payload_as_string_or_bytes() {
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
-        let spec = b.from_postcard(&encode(&udp(b"", Some("HELLO")))).unwrap();
+        let spec = b.postcard(&encode(&udp(b"", Some("HELLO")))).unwrap();
         assert_eq!(spec.payload, b"HELLO");
         assert!(spec.expect_response);
-        let spec = b.from_postcard(&encode(&udp(&[0xCA, 0xFE], None))).unwrap();
+        let spec = b.postcard(&encode(&udp(&[0xCA, 0xFE], None))).unwrap();
         assert_eq!(spec.payload, vec![0xCA, 0xFE]);
     }
 
@@ -756,7 +754,7 @@ mod tests {
         let mut b =
             builder::<UdpRequestSpec>(&["udp://127.0.0.1:1", "127.0.0.2:2"], Default::default());
         let bytes = encode(&udp(b"x", None));
-        let mut next = || b.from_postcard(&bytes).unwrap().target.to_string();
+        let mut next = || b.postcard(&bytes).unwrap().target.to_string();
         assert_eq!(next(), "127.0.0.1:1");
         assert_eq!(next(), "127.0.0.2:2");
         assert_eq!(next(), "127.0.0.1:1");
@@ -771,23 +769,23 @@ mod tests {
             (Some("udp://127.0.0.8:8"), "127.0.0.8:8"),
             (None, "127.0.0.1:1"),
         ] {
-            let spec = b.from_postcard(&own(given)).unwrap();
+            let spec = b.postcard(&own(given)).unwrap();
             assert_eq!(spec.target.to_string(), expected);
         }
-        let named = b.from_postcard(&own(Some("localhost:7"))).unwrap();
+        let named = b.postcard(&own(Some("localhost:7"))).unwrap();
         assert!(named.target.ip().is_loopback());
-        assert!(b.from_postcard(&own(Some("nonsense"))).is_err());
-        assert!(b.from_postcard(&own(Some("127.0.0.1:0"))).is_err());
+        assert!(b.postcard(&own(Some("nonsense"))).is_err());
+        assert!(b.postcard(&own(Some("127.0.0.1:0"))).is_err());
 
         let mut junk = own(None);
         junk.push(7);
-        assert!(b.from_postcard(&junk).is_err());
+        assert!(b.postcard(&junk).is_err());
     }
 
     #[test]
     fn no_target_at_all_is_an_error() {
         let mut b = builder::<UdpRequestSpec>(&[], Default::default());
-        assert!(b.from_postcard(&encode(&udp(b"x", None))).is_err());
+        assert!(b.postcard(&encode(&udp(b"x", None))).is_err());
     }
 
     #[test]
@@ -795,9 +793,9 @@ mod tests {
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
         let bytes = encode(&udp(b"x", None));
         b.update_targets(&[]);
-        assert_eq!(b.from_postcard(&bytes).unwrap().target.port(), 1);
+        assert_eq!(b.postcard(&bytes).unwrap().target.port(), 1);
         b.update_targets(&["127.0.0.2:3".parse().unwrap()]);
-        assert_eq!(b.from_postcard(&bytes).unwrap().target.port(), 3);
+        assert_eq!(b.postcard(&bytes).unwrap().target.port(), 3);
     }
 
     #[test]
@@ -813,31 +811,31 @@ mod tests {
         };
         let tcp = |len: usize| encode(&udp(&vec![1; len], None));
         let mut b = builder::<TcpRequestSpec>(&["127.0.0.1:1"], config.clone());
-        let spec = b.from_postcard(&tcp(9)).unwrap();
+        let spec = b.postcard(&tcp(9)).unwrap();
         assert_eq!(spec.mode, config.mode);
         assert_eq!(spec.framing, config.framing);
         assert_eq!((spec.request_size, spec.response_size), (9, 77));
         assert!(!spec.expect_response);
         assert_eq!((spec.latency_us, spec.error_rate), (Some(5), Some(6)));
-        assert!(b.from_postcard(&tcp(70_000)).is_err());
+        assert!(b.postcard(&tcp(70_000)).is_err());
 
         let sized = TcpProtocolConfig {
             request_size: ValueDistribution::Fixed(4),
             ..config
         };
         let mut b = builder::<TcpRequestSpec>(&["127.0.0.1:1"], sized);
-        assert_eq!(b.from_postcard(&tcp(9)).unwrap().request_size, 4);
+        assert_eq!(b.postcard(&tcp(9)).unwrap().request_size, 4);
 
         let mut b = builder::<TcpRequestSpec>(&["127.0.0.1:1"], Default::default());
-        assert_eq!(b.from_postcard(&tcp(70_000)).unwrap().payload.len(), 70_000);
+        assert_eq!(b.postcard(&tcp(70_000)).unwrap().payload.len(), 70_000);
     }
 
     #[test]
     fn unknown_query_type_and_method_are_errors() {
         let mut dns = builder::<DnsRequestSpec>(&["127.0.0.1:53"], Default::default());
         let query = |query_type: &str| encode(&("a.example", query_type, true, false));
-        assert!(dns.from_postcard(&query("aaaa")).is_ok());
-        assert!(dns.from_postcard(&query("BOGUS")).is_err());
+        assert!(dns.postcard(&query("aaaa")).is_ok());
+        assert!(dns.postcard(&query("BOGUS")).is_err());
 
         let mut web = builder::<HttpRequestSpec>(&[], ());
         let request = |method: &str| {
@@ -849,17 +847,17 @@ mod tests {
             })
         };
         assert_eq!(
-            web.from_postcard(&request("post")).unwrap().method,
+            web.postcard(&request("post")).unwrap().method,
             http::Method::POST
         );
-        assert!(web.from_postcard(&request("NOT A METHOD")).is_err());
+        assert!(web.postcard(&request("NOT A METHOD")).is_err());
     }
 
     #[test]
     fn trailing_postcard_fields_are_optional() {
         let t = &["127.0.0.1:1"];
         let mut web = builder::<HttpRequestSpec>(&[], ());
-        let spec = web.from_postcard(&encode(&("PUT", "http://a/"))).unwrap();
+        let spec = web.postcard(&encode(&("PUT", "http://a/"))).unwrap();
         assert_eq!(
             (spec.method, spec.url.as_str()),
             (http::Method::PUT, "http://a/")
@@ -867,10 +865,10 @@ mod tests {
         assert!(spec.headers.is_empty() && spec.body.is_none());
         let headers = vec![("a", "b"), ("c", "d")];
         let spec = web
-            .from_postcard(&encode(&("PUT", "http://a/", headers)))
+            .postcard(&encode(&("PUT", "http://a/", headers)))
             .unwrap();
         assert_eq!(spec.headers[1], ("c".into(), "d".into()));
-        assert!(web.from_postcard(&encode(&"PUT")).is_err());
+        assert!(web.postcard(&encode(&"PUT")).is_err());
 
         // What the guest leaves out comes from the configuration.
         let config = DnsProtocolConfig {
@@ -879,34 +877,30 @@ mod tests {
             ..Default::default()
         };
         let mut dns = builder::<DnsRequestSpec>(t, config);
-        let spec = dns.from_postcard(&encode(&"a.example")).unwrap();
+        let spec = dns.postcard(&encode(&"a.example")).unwrap();
         assert_eq!((spec.query_type, spec.recursion), (DnsQueryType::MX, false));
-        let spec = dns.from_postcard(&encode(&("a.example", "TXT"))).unwrap();
+        let spec = dns.postcard(&encode(&("a.example", "TXT"))).unwrap();
         assert_eq!(
             (spec.query_type, spec.recursion),
             (DnsQueryType::TXT, false)
         );
         let spec = dns
-            .from_postcard(&encode(&("a.example", "TXT", true, true)))
+            .postcard(&encode(&("a.example", "TXT", true, true)))
             .unwrap();
         assert!(spec.recursion && spec.dnssec);
 
         let mut udp = builder::<UdpRequestSpec>(t, Default::default());
         assert_eq!(
-            udp.from_postcard(&encode(&b"xy".to_vec())).unwrap().payload,
+            udp.postcard(&encode(&b"xy".to_vec())).unwrap().payload,
             b"xy"
         );
         let mut redis = builder::<RedisRequestSpec>(t, Default::default());
-        assert!(redis
-            .from_postcard(&encode(&"PING"))
-            .unwrap()
-            .args
-            .is_empty());
+        assert!(redis.postcard(&encode(&"PING")).unwrap().args.is_empty());
 
         // A field that has begun must be complete.
         let whole = encode(&("PUT", "http://a/", vec![("a", "b")], Some(b"body".to_vec())));
         for len in 0..whole.len() {
-            let decoded = web.from_postcard(&whole[..len]);
+            let decoded = web.postcard(&whole[..len]);
             let ends_after_a_field = [14, 19].contains(&len);
             assert_eq!(decoded.is_ok(), ends_after_a_field, "{len}");
         }
@@ -921,13 +915,13 @@ mod tests {
         let setup = PluginSetup::new(&[], ()).unwrap().with_limits(limits);
         let mut web = SpecBuilder::<HttpRequestSpec>::new(setup);
         let request = |body: usize| encode(&("PUT", "http://a/", 0u8, Some(vec![1u8; body])));
-        assert!(web.from_postcard(&request(1 << 20)).is_ok());
-        assert!(web.from_postcard(&request(2 << 20)).is_err());
+        assert!(web.postcard(&request(1 << 20)).is_ok());
+        assert!(web.postcard(&request(2 << 20)).is_err());
 
         // Two bytes per header here, but a hundred in memory.
         let headers = |n: usize| encode(&("PUT", "http://a/", vec![("", ""); n]));
-        assert!(web.from_postcard(&headers(10_000)).is_ok());
-        assert!(web.from_postcard(&headers(100_000)).is_err());
+        assert!(web.postcard(&headers(10_000)).is_ok());
+        assert!(web.postcard(&headers(100_000)).is_err());
     }
 
     /// The cache is on the host's side, where the plugin's memory limit does

@@ -449,7 +449,7 @@ fn a_plugin_that_exceeds_a_limit_only_loses_that_request() {
         let result = run(
             TestConfig {
                 plugin,
-                ..config(&[url.clone()], None)
+                ..config(std::slice::from_ref(&url), None)
             },
             Hooks::default(),
         )

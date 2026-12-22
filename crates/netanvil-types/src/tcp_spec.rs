@@ -4,15 +4,23 @@
 //! can implement conversion traits for `TcpRequestSpec` without depending on
 //! the compio-based executor.
 
+use std::fmt;
 use std::net::SocketAddr;
+use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
+use crate::parse::{escape_bytes, unescape_bytes, ParseError};
 use crate::request::ProtocolSpec;
 
 /// Test mode for TCP connections.
 ///
 /// Determines the protocol behavior on the wire: whether a protocol header is
 /// sent, and how data flows between client and server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// Serialized as its lowercase name (see [`FromStr`] for the accepted names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum TcpTestMode {
     /// No protocol header. Send payload, optionally read response.
     /// Backward-compatible with plain echo servers.
@@ -28,6 +36,53 @@ pub enum TcpTestMode {
     Bidir,
     /// Protocol header 0x05. Connect-Request-Response-Close per transaction.
     CRR,
+}
+
+impl fmt::Display for TcpTestMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Echo => "echo",
+            Self::RR => "rr",
+            Self::Sink => "sink",
+            Self::Source => "source",
+            Self::Bidir => "bidir",
+            Self::CRR => "crr",
+        })
+    }
+}
+
+impl FromStr for TcpTestMode {
+    type Err = ParseError;
+
+    /// Accepts the canonical names plus the netperf names `stream` (sink) and
+    /// `maerts` (source), case-insensitively.
+    fn from_str(s: &str) -> Result<Self, ParseError> {
+        match s.to_lowercase().as_str() {
+            "echo" => Ok(Self::Echo),
+            "rr" => Ok(Self::RR),
+            "stream" | "sink" => Ok(Self::Sink),
+            "maerts" | "source" => Ok(Self::Source),
+            "bidir" => Ok(Self::Bidir),
+            "crr" => Ok(Self::CRR),
+            _ => Err(ParseError(format!(
+                "unknown TCP mode '{s}' (expected echo, rr, crr, stream/sink, maerts/source \
+                 or bidir)"
+            ))),
+        }
+    }
+}
+
+impl TryFrom<String> for TcpTestMode {
+    type Error = ParseError;
+    fn try_from(s: String) -> Result<Self, ParseError> {
+        s.parse()
+    }
+}
+
+impl From<TcpTestMode> for String {
+    fn from(mode: TcpTestMode) -> Self {
+        mode.to_string()
+    }
 }
 
 /// Protocol-specific request specification for raw TCP load testing.
@@ -59,7 +114,11 @@ pub struct TcpRequestSpec {
 impl ProtocolSpec for TcpRequestSpec {}
 
 /// Framing mode for TCP payloads.
-#[derive(Debug, Clone, Default)]
+///
+/// Serialized as `raw`, `length-prefix:N`, `delimiter:BYTES` (with backslash
+/// escapes) or `fixed:N`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum TcpFraming {
     /// Send raw bytes, read until timeout or connection close.
     #[default]
@@ -70,4 +129,137 @@ pub enum TcpFraming {
     Delimiter(Vec<u8>),
     /// Fixed-size messages.
     FixedSize(usize),
+}
+
+impl fmt::Display for TcpFraming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raw => f.write_str("raw"),
+            Self::LengthPrefixed { width } => write!(f, "length-prefix:{width}"),
+            Self::Delimiter(bytes) => write!(f, "delimiter:{}", escape_bytes(bytes)),
+            Self::FixedSize(size) => write!(f, "fixed:{size}"),
+        }
+    }
+}
+
+impl FromStr for TcpFraming {
+    type Err = ParseError;
+
+    /// A bare `delimiter` means CRLF.
+    fn from_str(s: &str) -> Result<Self, ParseError> {
+        let (kind, param) = match s.split_once(':') {
+            Some((kind, param)) => (kind, Some(param)),
+            None => (s, None),
+        };
+        let framing = match (kind, param) {
+            ("raw", None) => Self::Raw,
+            ("length-prefix", Some(width)) => Self::LengthPrefixed {
+                width: width.parse().map_err(|_| {
+                    ParseError(format!(
+                        "invalid framing '{s}': length-prefix width must be 1, 2 or 4"
+                    ))
+                })?,
+            },
+            ("delimiter", None) => Self::Delimiter(b"\r\n".to_vec()),
+            ("delimiter", Some(bytes)) => Self::Delimiter(
+                unescape_bytes(bytes)
+                    .map_err(|e| ParseError(format!("invalid framing '{s}': {e}")))?,
+            ),
+            ("fixed", Some(size)) => Self::FixedSize(size.parse().map_err(|_| {
+                ParseError(format!(
+                    "invalid framing '{s}': fixed size must be a number"
+                ))
+            })?),
+            _ => {
+                return Err(ParseError(format!(
+                    "unknown framing '{s}' (expected raw, length-prefix:N, delimiter, \
+                     delimiter:BYTES or fixed:N)"
+                )))
+            }
+        };
+        framing
+            .validate()
+            .map_err(|e| ParseError(format!("invalid framing '{s}': {e}")))?;
+        Ok(framing)
+    }
+}
+
+impl TcpFraming {
+    /// Check that the parameters describe a framing that can delimit messages.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::LengthPrefixed { width } if !matches!(width, 1 | 2 | 4) => Err(format!(
+                "length-prefix width must be 1, 2 or 4, got {width}"
+            )),
+            Self::Delimiter(bytes) if bytes.is_empty() => Err("delimiter must not be empty".into()),
+            Self::FixedSize(0) => Err("fixed size must be greater than zero".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl TryFrom<String> for TcpFraming {
+    type Error = ParseError;
+    fn try_from(s: String) -> Result<Self, ParseError> {
+        s.parse()
+    }
+}
+
+impl From<TcpFraming> for String {
+    fn from(framing: TcpFraming) -> Self {
+        framing.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_names_roundtrip() {
+        use TcpTestMode::*;
+        for mode in [Echo, RR, Sink, Source, Bidir, CRR] {
+            assert_eq!(mode.to_string().parse(), Ok(mode));
+        }
+        assert_eq!("stream".parse(), Ok(Sink));
+        assert_eq!("MAERTS".parse(), Ok(Source));
+        assert!("ech".parse::<TcpTestMode>().is_err());
+        assert!("".parse::<TcpTestMode>().is_err());
+    }
+
+    #[test]
+    fn framing_roundtrips_through_json() {
+        for framing in [
+            TcpFraming::Raw,
+            TcpFraming::LengthPrefixed { width: 2 },
+            TcpFraming::Delimiter(vec![0, b':', b'\\', 0xff]),
+            TcpFraming::FixedSize(64),
+        ] {
+            let json = serde_json::to_string(&framing).unwrap();
+            assert_eq!(serde_json::from_str::<TcpFraming>(&json).unwrap(), framing);
+        }
+        assert_eq!(
+            "delimiter".parse(),
+            Ok(TcpFraming::Delimiter(b"\r\n".to_vec()))
+        );
+    }
+
+    #[test]
+    fn bad_framing_is_an_error() {
+        for input in [
+            "",
+            "rawr",
+            "raw:1",
+            "length-prefix",
+            "length-prefix:3",
+            "length-prefix:x",
+            "delimiter:",
+            "delimiter:\\q",
+            "fixed",
+            "fixed:0",
+            "fixed:-1",
+        ] {
+            assert!(input.parse::<TcpFraming>().is_err(), "{input:?}");
+        }
+    }
 }

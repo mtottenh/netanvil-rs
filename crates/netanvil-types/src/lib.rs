@@ -11,21 +11,26 @@ pub mod dns_spec;
 pub mod error;
 pub mod metrics;
 pub mod node;
+pub mod parse;
+mod rate_validation;
 pub mod redis_spec;
 pub mod request;
+pub mod target;
 pub mod tcp_spec;
 pub mod traits;
 pub mod udp_spec;
+mod validation;
 
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
-    EventLogOutput, ExternalConstraintConfig, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
-    HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef, MissingSignalBehavior,
-    PluginConfig, PluginType, ProtocolConfig, RateChangeLimitsConfig, RateConfig,
-    ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
-    SignalDirection, SmootherConfig, TargetMetric, TestConfig, ThresholdConstraintConfig,
-    ThresholdSource, TlsConfig, WarmupConfig,
+    DnsProtocolConfig, EventLogOutput, ExternalConstraintConfig, ExternalMetricRef,
+    FloorPolicyConfig, GainsConfig, HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef,
+    MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
+    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
+    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsConfig,
+    UdpProtocolConfig, WarmupConfig,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use distributed::{MetricsFetcher, NodeCommander, NodeDiscovery, RemoteMetrics};
@@ -37,6 +42,7 @@ pub use metrics::{
     SaturationInfo, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
+pub use parse::ParseError;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
     ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,

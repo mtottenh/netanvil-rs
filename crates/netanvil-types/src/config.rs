@@ -3,6 +3,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::distribution::{CountDistribution, ValueDistribution};
+use crate::dns_spec::DnsQueryType;
+use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 fn default_true() -> bool {
     true
@@ -71,8 +73,7 @@ pub struct TestConfig {
     /// source (script text or WASM bytes) so agents can instantiate generators.
     #[serde(default)]
     pub plugin: Option<PluginConfig>,
-    /// Protocol-specific configuration for TCP/UDP tests.
-    /// When set, the agent uses this to construct non-HTTP executors.
+    /// Options for TCP/UDP/DNS/Redis tests. `None` means HTTP.
     /// Serializable for transmission from leader to agent nodes.
     #[serde(default)]
     pub protocol: Option<ProtocolConfig>,
@@ -138,51 +139,173 @@ fn default_sample_rate() -> f64 {
 
 /// Protocol-specific configuration for non-HTTP tests.
 ///
-/// Serializable for transmission from leader to agent nodes.
-/// Uses hex-encoded payloads for clean JSON representation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Every option is typed: unknown modes, framings, query types and malformed
+/// hex are rejected while deserializing. The JSON form uses the same strings
+/// as the command line, tagged by `type`:
+/// `{"type": "Tcp", "mode": "rr", "payload_hex": "00ff", "framing": "raw", ...}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ProtocolConfig {
-    /// TCP test configuration.
-    Tcp {
-        /// Test mode: "echo", "rr", "sink", "source", "bidir"
-        mode: String,
-        /// Hex-encoded payload (e.g. "48454c4c4f" for "HELLO")
-        payload_hex: String,
-        /// Framing: "raw", "length-prefix:N", "delimiter:XX", "fixed:N"
-        framing: String,
-        /// Request payload size distribution for RR protocol mode.
-        request_size: ValueDistribution<u16>,
-        /// Response payload size distribution for RR/SOURCE/BIDIR modes.
-        response_size: ValueDistribution<u32>,
-    },
-    /// UDP test configuration.
-    Udp {
-        /// Hex-encoded payload.
-        payload_hex: String,
-        /// Whether to wait for a response datagram.
-        expect_response: bool,
-    },
-    /// DNS test configuration.
-    Dns {
-        /// Comma-separated domain names to query.
-        domains: String,
-        /// Query type: "A", "AAAA", "MX", etc.
-        query_type: String,
-        /// Whether to set the RD (recursion desired) flag.
-        recursion: bool,
-    },
-    /// Redis test configuration.
-    Redis {
-        /// Optional AUTH password.
-        password: Option<String>,
-        /// Database number (SELECT).
-        db: Option<u16>,
-        /// Default command if no plugin specified.
-        command: String,
-        /// Default args if no plugin specified.
-        args: Vec<String>,
-    },
+    Tcp(TcpProtocolConfig),
+    Udp(UdpProtocolConfig),
+    Dns(DnsProtocolConfig),
+    Redis(RedisProtocolConfig),
+}
+
+impl ProtocolConfig {
+    pub fn kind(&self) -> Protocol {
+        match self {
+            Self::Tcp(_) => Protocol::Tcp,
+            Self::Udp(_) => Protocol::Udp,
+            Self::Dns(_) => Protocol::Dns,
+            Self::Redis(_) => Protocol::Redis,
+        }
+    }
+}
+
+/// TCP test options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TcpProtocolConfig {
+    pub mode: TcpTestMode,
+    /// Payload bytes. Hex-encoded as `payload_hex` in JSON.
+    #[serde(rename = "payload_hex", with = "crate::parse::hex_string")]
+    pub payload: Vec<u8>,
+    pub framing: TcpFraming,
+    /// Request size distribution for the modes with a protocol header.
+    pub request_size: ValueDistribution<u16>,
+    /// Response size distribution for RR/CRR/SOURCE/BIDIR modes.
+    pub response_size: ValueDistribution<u32>,
+    /// Whether echo mode waits for a response after sending.
+    #[serde(default = "default_true")]
+    pub expect_response: bool,
+    /// Server-side latency injection in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_us: Option<u32>,
+    /// Server-side error injection rate per 10,000 requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_rate: Option<u32>,
+}
+
+impl Default for TcpProtocolConfig {
+    fn default() -> Self {
+        Self {
+            mode: TcpTestMode::Echo,
+            payload: Vec::new(),
+            framing: TcpFraming::Raw,
+            request_size: ValueDistribution::Fixed(0),
+            response_size: ValueDistribution::Fixed(0),
+            expect_response: true,
+            latency_us: None,
+            error_rate: None,
+        }
+    }
+}
+
+/// UDP test options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UdpProtocolConfig {
+    /// Payload bytes. Hex-encoded as `payload_hex` in JSON.
+    #[serde(rename = "payload_hex", with = "crate::parse::hex_string")]
+    pub payload: Vec<u8>,
+    /// Whether to wait for a response datagram.
+    pub expect_response: bool,
+}
+
+impl Default for UdpProtocolConfig {
+    fn default() -> Self {
+        Self {
+            payload: Vec::new(),
+            expect_response: true,
+        }
+    }
+}
+
+/// DNS test options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DnsProtocolConfig {
+    /// Domain names to query. One comma-separated string in JSON; an array is
+    /// accepted too.
+    #[serde(with = "crate::parse::comma_separated")]
+    pub domains: Vec<String>,
+    pub query_type: DnsQueryType,
+    /// Whether to set the RD (recursion desired) flag.
+    pub recursion: bool,
+}
+
+impl Default for DnsProtocolConfig {
+    fn default() -> Self {
+        Self {
+            domains: Vec::new(),
+            query_type: DnsQueryType::A,
+            recursion: true,
+        }
+    }
+}
+
+/// Redis test options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RedisProtocolConfig {
+    /// Optional AUTH password.
+    pub password: Option<String>,
+    /// Database number (SELECT).
+    pub db: Option<u16>,
+    /// Command sent when no plugin is configured.
+    pub command: String,
+    /// Arguments sent when no plugin is configured.
+    pub args: Vec<String>,
+}
+
+impl Default for RedisProtocolConfig {
+    fn default() -> Self {
+        Self {
+            password: None,
+            db: None,
+            command: "PING".into(),
+            args: Vec::new(),
+        }
+    }
+}
+
+/// The protocol a test speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    Http,
+    Tcp,
+    Udp,
+    Dns,
+    Redis,
+}
+
+impl Protocol {
+    /// Lowercase name, which is also the URL scheme for socket protocols.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Dns => "dns",
+            Self::Redis => "redis",
+        }
+    }
+
+    /// The protocol implied by a target's scheme. Anything without one of the
+    /// socket schemes is treated as HTTP and left for validation to judge.
+    pub fn from_target(target: &str) -> Self {
+        [Self::Tcp, Self::Udp, Self::Dns, Self::Redis]
+            .into_iter()
+            .find(|p| {
+                target
+                    .strip_prefix(p.name())
+                    .is_some_and(|rest| rest.starts_with("://"))
+            })
+            .unwrap_or(Self::Http)
+    }
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// Plugin configuration embedded in TestConfig.
@@ -229,6 +352,13 @@ pub enum HttpVersion {
 }
 
 impl TestConfig {
+    /// The protocol this configuration runs, as declared by `protocol`.
+    pub fn protocol_kind(&self) -> Protocol {
+        self.protocol
+            .as_ref()
+            .map_or(Protocol::Http, ProtocolConfig::kind)
+    }
+
     /// Get the initial RPS from the rate config.
     pub fn initial_rps(&self) -> f64 {
         match &self.rate {

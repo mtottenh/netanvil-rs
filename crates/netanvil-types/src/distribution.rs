@@ -3,8 +3,7 @@
 //! `ValueDistribution<T>` describes how to draw values of type `T` from a
 //! statistical distribution.  The enum is pure data — it carries no RNG state
 //! and has no runtime dependencies beyond `serde`.  Sampling is provided by
-//! the `Sample` extension trait in `netanvil-core`, which owns the `rand`
-//! dependency.
+//! `netanvil-sampling`, which owns the `rand` dependency.
 //!
 //! # Variants
 //!
@@ -106,6 +105,67 @@ impl<T> WeightedValue<T> {
 impl<T: Default> Default for ValueDistribution<T> {
     fn default() -> Self {
         ValueDistribution::Fixed(T::default())
+    }
+}
+
+impl<T: PartialOrd + std::fmt::Display> ValueDistribution<T> {
+    /// Check that the parameters describe a distribution that can be sampled.
+    pub fn validate(&self) -> Result<(), String> {
+        let non_negative = |v: f64, name: &str| {
+            if v.is_finite() && v >= 0.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be a finite number >= 0, got {v}"))
+            }
+        };
+        let positive = |v: f64, name: &str| {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be a finite number > 0, got {v}"))
+            }
+        };
+        match self {
+            Self::Fixed(_) => Ok(()),
+            // `partial_cmp` rather than `min > max` so that an unordered pair
+            // (a NaN bound) is rejected too.
+            Self::Uniform { min, max } => match min.partial_cmp(max) {
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal) => Ok(()),
+                _ => Err(format!("uniform min ({min}) must be <= max ({max})")),
+            },
+            Self::Normal { mean, stddev } => {
+                if !mean.is_finite() {
+                    return Err(format!("mean must be finite, got {mean}"));
+                }
+                non_negative(*stddev, "stddev")
+            }
+            Self::Weighted(entries) => {
+                if entries.is_empty() {
+                    return Err("weighted distribution needs at least one entry".into());
+                }
+                entries
+                    .iter()
+                    .try_for_each(|e| positive(e.weight, "weight"))?;
+                positive(entries.iter().map(|e| e.weight).sum(), "total weight")
+            }
+            Self::Exponential { mean } => positive(*mean, "mean"),
+            Self::LogNormal { mu, sigma } => {
+                if !mu.is_finite() {
+                    return Err(format!("mu must be finite, got {mu}"));
+                }
+                non_negative(*sigma, "sigma")
+            }
+            Self::Pareto { scale, shape } => {
+                positive(*scale, "scale")?;
+                positive(*shape, "shape")
+            }
+            Self::Zipf { n, exponent } => {
+                if *n == 0 {
+                    return Err("zipf n must be >= 1".into());
+                }
+                non_negative(*exponent, "exponent")
+            }
+        }
     }
 }
 

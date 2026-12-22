@@ -5,13 +5,17 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A running server and the requests it has seen, in order of arrival.
 #[derive(Clone)]
 pub struct Recording {
     pub addr: SocketAddr,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl Recording {
@@ -19,15 +23,29 @@ impl Recording {
         Self {
             addr,
             requests: Arc::default(),
+            arrivals: Arc::default(),
+            connections: Arc::default(),
         }
     }
 
     fn record(&self, request: Vec<u8>) {
+        self.arrivals.lock().unwrap().push(Instant::now());
         self.requests.lock().unwrap().push(request);
     }
 
     pub fn requests(&self) -> Vec<Vec<u8>> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// The time between each request and the next.
+    pub fn gaps(&self) -> Vec<Duration> {
+        let arrivals = self.arrivals.lock().unwrap();
+        arrivals.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    /// How many TCP connections were accepted.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
     }
 
     /// The different requests seen, as text, sorted.
@@ -52,6 +70,7 @@ fn serve_tcp(
     let shared = recording.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            shared.connections.fetch_add(1, Ordering::Relaxed);
             let (shared, handle) = (shared.clone(), handle.clone());
             // An error means that the client went away.
             std::thread::spawn(move || handle(&shared, stream));
@@ -84,7 +103,17 @@ pub fn tcp_echo() -> Recording {
 /// Answers every request with an empty 200 and records
 /// `METHOD /path HTTP/1.1` followed by a space and the body, if any.
 pub fn http() -> Recording {
-    serve_tcp(loopback(), |recording, stream| {
+    http_server(false)
+}
+
+/// Like [`http`], but records the headers too, except for `host`, as sorted
+/// `name: value` lines in lower case after the request line.
+pub fn http_with_headers() -> Recording {
+    http_server(true)
+}
+
+fn http_server(keep_headers: bool) -> Recording {
+    serve_tcp(loopback(), move |recording, stream| {
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::new(stream);
         loop {
@@ -93,6 +122,7 @@ pub fn http() -> Recording {
                 return Ok(());
             }
             let mut length = 0;
+            let mut headers = Vec::new();
             loop {
                 let mut header = String::new();
                 reader.read_line(&mut header)?;
@@ -103,10 +133,15 @@ pub fn http() -> Recording {
                 if let Some(value) = header.strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
                 }
+                if keep_headers && !header.starts_with("host:") {
+                    headers.push(format!("\n{header}"));
+                }
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body)?;
             let mut line = request.trim_end().as_bytes().to_vec();
+            headers.sort();
+            line.extend(headers.concat().into_bytes());
             if !body.is_empty() {
                 line.push(b' ');
                 line.extend(body);

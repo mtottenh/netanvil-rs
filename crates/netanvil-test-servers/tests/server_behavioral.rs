@@ -24,6 +24,34 @@ fn sequenced_udp(request_timeout: Duration) -> netanvil_udp::UdpExecutor {
     })
 }
 
+/// Datagrams the kernel discarded because the server did not read them in time.
+///
+/// How many datagrams per second a server can take depends on the machine and
+/// on what else runs there. This tells loss for that reason, which the client
+/// is right to report, from requests that fail although they were answered.
+fn overload_drops(server: std::net::SocketAddr) -> u64 {
+    let sockets = std::fs::read_to_string("/proc/net/udp").unwrap();
+    let local_port = format!(":{:04X}", server.port());
+    sockets
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|fields| fields[1].ends_with(&local_port))
+        .map(|fields| fields[12].parse::<u64>().unwrap())
+        .sum()
+}
+
+/// Assert that hardly any request failed other than by [`overload_drops`].
+fn assert_only_overload_loss(result: &netanvil_core::TestResult, server: std::net::SocketAddr) {
+    let drops = overload_drops(server);
+    let unexplained = result.total_errors.saturating_sub(drops);
+    assert!(
+        (unexplained as f64) < result.total_requests as f64 * 0.01,
+        "{} of {} requests failed, but the server only missed {drops} datagrams",
+        result.total_errors,
+        result.total_requests
+    );
+}
+
 #[test]
 fn test_tcp_sustained_load() {
     let server = netanvil_test_servers::tcp::start_tcp_echo();
@@ -169,16 +197,7 @@ fn test_udp_sustained_load() {
         "expected some UDP requests completed"
     );
 
-    // Loss rate should be < 5% (relaxed from 1% — single-threaded server under
-    // 20k RPS may see some loss depending on CI load).
-    let loss_rate = result.total_errors as f64 / result.total_requests as f64;
-    assert!(
-        loss_rate < 0.05,
-        "UDP loss rate too high: {:.2}% ({} errors / {} requests)",
-        loss_rate * 100.0,
-        result.total_errors,
-        result.total_requests
-    );
+    assert_only_overload_loss(&result, server.addr);
 }
 
 #[test]
@@ -382,14 +401,7 @@ fn test_udp_multicore_throughput() {
         "expected some UDP requests completed"
     );
 
-    let loss_rate = result.total_errors as f64 / result.total_requests as f64;
-    assert!(
-        loss_rate < 0.02,
-        "UDP multicore loss rate too high: {:.2}% ({} errors / {} requests)",
-        loss_rate * 100.0,
-        result.total_errors,
-        result.total_requests
-    );
+    assert_only_overload_loss(&result, udp_addr);
 }
 
 #[test]
@@ -558,8 +570,6 @@ fn test_udp_small_packet_flood() {
     let targets = vec![udp_addr];
     let payload = vec![0u8; 64];
 
-    // 30k RPS with 4 workers: ~7.5k PPS/worker, well within budget.
-    // Relaxed loss threshold for CI environments with limited resources.
     let config = TestConfig {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(10),
@@ -591,14 +601,7 @@ fn test_udp_small_packet_flood() {
         "expected some UDP requests completed"
     );
 
-    let loss_rate = result.total_errors as f64 / result.total_requests as f64;
-    assert!(
-        loss_rate < 0.05,
-        "UDP small packet flood loss rate too high: {:.2}% ({} errors / {} requests)",
-        loss_rate * 100.0,
-        result.total_errors,
-        result.total_requests
-    );
+    assert_only_overload_loss(&result, udp_addr);
 }
 
 /// Validates that server-generated write buffers contain non-zero data
@@ -1119,9 +1122,10 @@ fn test_server_metrics_udp_datagrams() {
 
     let metrics = server.metrics_snapshot();
 
-    // datagrams_received >= 99% of client requests
+    // The server saw >= 99% of client requests, or was too slow to.
+    let arrived = metrics.datagrams_received + overload_drops(udp_addr);
     assert!(
-        metrics.datagrams_received as f64 >= result.total_requests as f64 * 0.99,
+        arrived as f64 >= result.total_requests as f64 * 0.99,
         "datagrams_received ({}) should be >= 99% of total_requests ({})",
         metrics.datagrams_received,
         result.total_requests

@@ -2824,12 +2824,12 @@ dependencies = [
  "compio",
  "netanvil-core",
  "netanvil-metrics",
+ "netanvil-net",
  "netanvil-plugin",
  "netanvil-plugin-luajit",
  "netanvil-test-servers",
  "netanvil-types",
  "rand 0.8.8",
- "tracing",
 ]
 
 [[package]]

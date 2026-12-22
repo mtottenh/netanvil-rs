@@ -7,14 +7,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 /// A running server and the requests it has seen, in order of arrival.
 #[derive(Clone)]
 pub struct Recording {
     pub addr: SocketAddr,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
-    arrivals: Arc<Mutex<Vec<Instant>>>,
     connections: Arc<AtomicUsize>,
 }
 
@@ -23,24 +21,16 @@ impl Recording {
         Self {
             addr,
             requests: Arc::default(),
-            arrivals: Arc::default(),
             connections: Arc::default(),
         }
     }
 
     fn record(&self, request: Vec<u8>) {
-        self.arrivals.lock().unwrap().push(Instant::now());
         self.requests.lock().unwrap().push(request);
     }
 
     pub fn requests(&self) -> Vec<Vec<u8>> {
         self.requests.lock().unwrap().clone()
-    }
-
-    /// The time between each request and the next.
-    pub fn gaps(&self) -> Vec<Duration> {
-        let arrivals = self.arrivals.lock().unwrap();
-        arrivals.windows(2).map(|w| w[1] - w[0]).collect()
     }
 
     /// How many TCP connections were accepted.

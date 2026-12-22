@@ -98,17 +98,20 @@ fn silent_udp() -> UdpSocket {
     UdpSocket::bind("127.0.0.1:0").unwrap()
 }
 
-/// Accepts connections, reads, and never answers.
-fn silent_tcp() -> SocketAddr {
+/// Accepts connections, reads, and never answers. Counts the connections.
+fn silent_tcp() -> (SocketAddr, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicU64::new(0));
+    let count = accepted.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
+            count.fetch_add(1, SeqCst);
             std::thread::spawn(move || while stream.read(&mut [0; 512]).is_ok_and(|n| n > 0) {});
         }
     });
-    addr
+    (addr, accepted)
 }
 
 /// An echo server that ignores every `n`th datagram. Counts those.
@@ -203,7 +206,7 @@ fn a_silent_datagram_server_shows_total_loss() {
 
 #[test]
 fn a_silent_stream_server_shows_up_in_the_result() {
-    let addr = silent_tcp();
+    let (addr, _) = silent_tcp();
     for protocol in [tcp(), redis()] {
         let config = config(&[addr], protocol);
 
@@ -215,6 +218,17 @@ fn a_silent_stream_server_shows_up_in_the_result() {
         let result = result_of(with_timeout(config));
         assert_eq!((result.total_requests, result.total_errors), (100, 100));
         assert_eq!(result.latency_max, Duration::ZERO);
+    }
+}
+
+#[test]
+fn the_connection_limit_applies() {
+    for protocol in [tcp(), redis()] {
+        let (addr, accepted) = silent_tcp();
+        let mut config = config(&[addr], protocol);
+        config.connections.max_connections_per_core = 3;
+        assert_eq!(result_of(config).abandoned_requests, 100);
+        assert_eq!(accepted.load(SeqCst), 3);
     }
 }
 

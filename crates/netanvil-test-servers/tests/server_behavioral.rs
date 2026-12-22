@@ -2,6 +2,9 @@
 //!
 //! These tests verify that the test servers survive sustained load, handle
 //! connection storms gracefully, and tolerate transient errors without crashing.
+//!
+//! The tests measure rates and latencies, so they do not share the machine with
+//! each other: all of them are serial, whatever the test runner's thread count.
 
 use std::time::Duration;
 
@@ -90,6 +93,7 @@ fn assert_udp_server_is_responsive(server: std::net::SocketAddr) {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_tcp_sustained_load() {
     let server = netanvil_test_servers::tcp::start_tcp_echo();
     let targets = vec![server.addr];
@@ -139,6 +143,7 @@ fn test_tcp_sustained_load() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_tcp_connection_storm() {
     let server = netanvil_test_servers::tcp::start_tcp_echo_with_config(ServerConfig {
         max_connections: 100,
@@ -195,7 +200,7 @@ fn test_tcp_connection_storm() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_sustained_load() {
     use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
@@ -239,7 +244,7 @@ fn test_udp_sustained_load() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_transient_errors_survive() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -290,6 +295,7 @@ fn test_udp_transient_errors_survive() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn test_tcp_multicore_throughput() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -341,6 +347,7 @@ fn test_tcp_multicore_throughput() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_tcp_multicore_connections_distributed() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -395,7 +402,7 @@ fn test_tcp_multicore_connections_distributed() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_multicore_throughput() {
     use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
@@ -444,6 +451,7 @@ fn test_udp_multicore_throughput() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_backward_compat_single_worker() {
     let server = netanvil_test_servers::tcp::start_tcp_echo();
     let targets = vec![server.addr];
@@ -492,6 +500,7 @@ fn test_backward_compat_single_worker() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn test_tcp_large_payload_sustained() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -548,6 +557,7 @@ fn test_tcp_large_payload_sustained() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_tcp_source_sustained() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -596,7 +606,7 @@ fn test_tcp_source_sustained() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_small_packet_flood() {
     use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
@@ -712,7 +722,7 @@ async fn test_response_data_has_entropy() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_connected_throughput() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -775,7 +785,7 @@ fn test_udp_connected_throughput() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_connected_idle_cleanup() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -874,7 +884,7 @@ fn test_udp_connected_idle_cleanup() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_connected_multi_client() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -931,7 +941,7 @@ fn test_udp_connected_multi_client() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_backward_compat_udp_unconnected() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -982,6 +992,7 @@ fn test_backward_compat_udp_unconnected() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn test_server_metrics_match_client() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -1058,6 +1069,7 @@ fn test_server_metrics_match_client() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_server_metrics_connections_tracked() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -1120,7 +1132,7 @@ fn test_server_metrics_connections_tracked() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_server_metrics_udp_datagrams() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -1193,6 +1205,7 @@ fn test_server_metrics_udp_datagrams() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_server_metrics_snapshot_accessible() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -1254,6 +1267,7 @@ fn test_server_metrics_snapshot_accessible() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[serial_test::serial]
 fn test_crr_mode() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -1321,6 +1335,7 @@ fn test_crr_mode() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_v2_backward_compat() {
     // v2 header with standard RR mode and no injection flags should behave
     // identically to the old v1 header.
@@ -1372,6 +1387,7 @@ fn test_v2_backward_compat() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_latency_injection() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -1433,6 +1449,7 @@ fn test_latency_injection() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_error_injection() {
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
@@ -1534,7 +1551,6 @@ fn build_udp_protocol_header(
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_rr_unconnected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1560,7 +1576,6 @@ async fn test_udp_rr_unconnected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_rr_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1613,7 +1628,6 @@ async fn test_udp_rr_connected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_sink_unconnected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1637,7 +1651,6 @@ async fn test_udp_sink_unconnected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_sink_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1681,7 +1694,6 @@ async fn test_udp_sink_connected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_source_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1722,7 +1734,6 @@ async fn test_udp_source_connected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_source_unconnected_rejected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1747,7 +1758,6 @@ async fn test_udp_source_unconnected_rejected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_bidir_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1802,7 +1812,6 @@ async fn test_udp_bidir_connected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_bidir_unconnected_rejected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1825,7 +1834,6 @@ async fn test_udp_bidir_unconnected_rejected() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_echo_fallback() {
     use compio::buf::BufResult;
 
@@ -1851,7 +1859,6 @@ async fn test_udp_echo_fallback() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_rr_error_injection() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1886,7 +1893,6 @@ async fn test_udp_rr_error_injection() {
 }
 
 #[compio::test]
-#[serial_test::serial(udp)]
 async fn test_udp_crr_treated_as_rr() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1919,7 +1925,7 @@ async fn test_udp_crr_treated_as_rr() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_drop_simulation() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -1998,7 +2004,7 @@ fn test_udp_drop_simulation() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_latency_injection_udp() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 
@@ -2058,7 +2064,7 @@ fn test_udp_latency_injection_udp() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_pacing() {
     use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
@@ -2127,7 +2133,7 @@ fn test_udp_pacing() {
 }
 
 #[test]
-#[serial_test::serial(udp)]
+#[serial_test::serial]
 fn test_udp_behavior_backward_compat() {
     use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
 

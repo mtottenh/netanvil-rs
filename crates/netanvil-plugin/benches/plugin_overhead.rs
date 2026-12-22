@@ -103,7 +103,7 @@ fn bench_native(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -120,7 +120,7 @@ fn bench_wasm(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -135,7 +135,7 @@ fn bench_luajit(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -150,7 +150,7 @@ fn bench_rhai(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -188,7 +188,7 @@ fn bench_hybrid(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -247,7 +247,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(native_gen.generate(&ctx));
+                black_box(native_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -260,7 +260,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(wasm_gen.generate(&ctx));
+                black_box(wasm_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -272,7 +272,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(lua_gen.generate(&ctx));
+                black_box(lua_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -284,7 +284,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(rhai_gen.generate(&ctx));
+                black_box(rhai_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -311,7 +311,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(hybrid_gen.generate(&ctx));
+                black_box(hybrid_gen.generate(&ctx).unwrap());
             }
         })
     });

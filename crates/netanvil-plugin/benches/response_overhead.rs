@@ -193,7 +193,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(gen_only.generate(&ctx));
+                black_box(gen_only.generate(&ctx).unwrap());
             }
         })
     });
@@ -207,7 +207,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(gen_resp.generate(&ctx));
+                black_box(gen_resp.generate(&ctx).unwrap());
                 let result = make_result(i, false);
                 black_box(gen_resp.on_response(&result));
             }
@@ -223,7 +223,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(gen_resp_hdr.generate(&ctx));
+                black_box(gen_resp_hdr.generate(&ctx).unwrap());
                 let result = make_result(i, true);
                 black_box(gen_resp_hdr.on_response(&result));
             }
@@ -242,7 +242,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(wasm_gen_only.generate(&ctx));
+                black_box(wasm_gen_only.generate(&ctx).unwrap());
             }
         })
     });
@@ -257,7 +257,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(wasm_gen_resp.generate(&ctx));
+                black_box(wasm_gen_resp.generate(&ctx).unwrap());
                 let result = make_result(i, true);
                 black_box(wasm_gen_resp.on_response(&result));
             }

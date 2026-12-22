@@ -653,7 +653,7 @@ mod tests {
             session_id: None,
         };
         assert_eq!(gen.generate(&ctx).unwrap().url, "http://old.com");
-        gen.update_targets(vec!["http://new.com".into()]);
+        gen.update_targets(vec!["http://new.com".to_string()].into());
         assert_eq!(gen.generate(&ctx).unwrap().url, "http://new.com");
     }
 

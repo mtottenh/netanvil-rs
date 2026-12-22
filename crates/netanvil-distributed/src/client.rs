@@ -10,6 +10,10 @@ use netanvil_types::TlsConfig;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+/// Largest accepted answer. The longest are reports, usually with less than
+/// 100 KB.
+const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+
 /// Why a request to an agent had no success.
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -67,7 +71,8 @@ pub struct HttpNodeClient {
 
 impl HttpNodeClient {
     pub fn new(tls: Option<&TlsConfig>) -> Result<Self, String> {
-        let builder = reqwest::Client::builder();
+        // Agents are not web sites: a proxy for those cannot reach them.
+        let builder = reqwest::Client::builder().no_proxy();
         let (builder, scheme) = match tls {
             Some(tls) => {
                 let config = netanvil_proto::build_client_config(tls)?;
@@ -104,9 +109,16 @@ impl HttpNodeClient {
 
 async fn answer<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, NodeError> {
     let no_answer = |e: reqwest::Error| NodeError::NoAnswer(chain(&e));
-    let response = request.send().await.map_err(no_answer)?;
+    let mut response = request.send().await.map_err(no_answer)?;
     let status = response.status();
-    let body = response.bytes().await.map_err(no_answer)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(no_answer)? {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            let message = format!("the answer is longer than {MAX_ANSWER_BYTES} bytes");
+            return Err(NodeError::NoAnswer(message));
+        }
+        body.extend_from_slice(&chunk);
+    }
     if status.is_success() {
         return serde_json::from_slice(&body)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")));

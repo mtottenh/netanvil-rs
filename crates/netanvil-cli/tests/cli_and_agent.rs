@@ -195,12 +195,33 @@ fn a_distributed_test_can_begin_with_a_pause() {
     let workers = format!("{},{}", start_agent(), start_agent());
     let mut args = vec!["leader", "--workers", &workers, "--url", &url];
     args.extend(["--rate-mode", "step", "--steps", "0s:0,2s:40"]);
-    args.extend(["--duration", "12s", "--cores", "1", "--output", "json"]);
+    args.extend(["--duration", "7s", "--cores", "1", "--output", "json"]);
     let output = cli(&args);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
+    assert!(!server.requests().is_empty());
+}
+
+/// It is there for the outside world, and agents are not.
+#[test]
+fn the_leader_does_not_look_for_agents_behind_a_proxy() {
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    let worker = start_agent();
+    let output = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
+        .args(["leader", "--workers", &worker, "--url", &url])
+        .args(["--rps", "20", "--duration", "1s", "--cores", "1"])
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env_remove("no_proxy")
+        .env_remove("NO_PROXY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
     assert!(!server.requests().is_empty());
 }
 

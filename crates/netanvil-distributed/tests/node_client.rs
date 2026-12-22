@@ -132,3 +132,26 @@ fn a_peer_that_is_not_an_agent_is_named() {
         assert!(error.contains(reason) && error.contains(&addr), "{error}");
     }
 }
+
+/// Whatever listens there must not use up the leader's memory and time.
+#[test]
+fn an_endless_answer_is_not_read_to_the_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut connection = listener.accept().unwrap().0;
+        let _ = connection.read(&mut [0; 4096]);
+        let _ = write!(connection, "HTTP/1.1 200 OK\r\n\r\n[");
+        let mut sent = 0;
+        while sent < 1 << 30 && connection.write_all(&[b' '; 65536]).is_ok() {
+            sent += 65536;
+        }
+        sent_tx.send(sent).unwrap();
+    });
+    let error = run(&addr, "http://127.0.0.1:1/", None).unwrap_err();
+    assert!(error.contains("the answer is longer than"), "{error}");
+    let sent = sent_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The rest was on its way.
+    assert!(sent < 64 << 20, "{sent}");
+}

@@ -39,15 +39,14 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 # TEST DURATION AND RATE
 
 *--rps* _N_
-	Target requests per second (initial RPS for *pid*/*ramp*/*adaptive*
-	modes). Default: _100_.
+	Target requests per second (warmup RPS, at most 100, for *adaptive*
+	mode). Default: _100_.
 
 *--duration* _DURATION_
 	Test duration. Accepts _10s_, _1m_, _500ms_. Default: _10s_.
 
 *--rate-mode* _MODE_
-	Rate control mode: _static_ (default), _step_, _pid_, _ramp_,
-	_adaptive_. See *netanvil-rate-control*(7) for the full flag set.
+	Rate control mode: _static_ (default), _step_, _adaptive_. See *netanvil-rate-control*(7) for the full flag set.
 
 *--scheduler* _DISCIPLINE_
 	_constant_ (default) or _poisson_. See *netanvil-rate-control*(7).
@@ -130,7 +129,7 @@ Adaptive with a latency ceiling and error cap:
 
 PID holding p99 at 150ms, traces written for analysis:
 
-	netanvil-cli test --url http://target:8080/ --rate-mode pid --pid-metric latency-p99 --pid-target 150 --control-trace /tmp/trace.jsonl --duration 2m
+	netanvil-cli test --url http://target:8080/ --rate-mode adaptive --latency-setpoint 150 --control-trace /tmp/trace.jsonl --duration 2m
 
 TCP request-response against a netanvil test server:
 

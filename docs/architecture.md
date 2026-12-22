@@ -131,21 +131,39 @@ The coordinator selects a rate controller at startup. The controller receives a
 `MetricsSummary` each tick and returns a `RateDecision` (target RPS and next
 update interval). Implementations in `netanvil-core/src/controller/`:
 
-- **Static** — constant RPS, supports external `set_rate()` from the API.
+- **Static** — constant RPS, adjustable from the API.
 - **Step** — time-based rate changes from a predefined schedule.
-- **PID** — single-metric feedback loop (e.g. hold p99 latency at 200 ms).
-- **Autotuning PID** — runs a Cohen-Coon step-response exploration phase to
-  compute gains automatically.
-- **Composite PID** — multiple constraints (latency, error rate, external
-  signals), each running an independent PID loop. The minimum rate wins.
-  Non-binding constraints decay their integral to prevent windup.
-- **Adaptive (ramp)** — warmup phase to learn baseline latency, then ramps up
-  until a threshold or error limit is hit.
+- **Adaptive** (`Arbiter`) — raises the rate until a constraint objects.
+
+`build_rate_controller` validates the `RateConfig` and returns an error for one
+that cannot work.
+
+Each constraint of the adaptive controller watches one metric and returns a
+request: allow growth, slow it down, hold, cut by a factor, or track a rate. The
+arbiter applies the lowest one and owns everything that concerns the rate as a
+whole: growth, cooldown, rate-change limits, the known-good floor, and waiting
+for one feedback delay between cuts. There are two kinds of constraints:
+
+- **Threshold** — additive or multiplicative increase and multiplicative
+  decrease around a limit, which is absolute or a multiple of the latency
+  measured during warmup.
+- **Setpoint** — a PID loop in velocity form on the logarithm of the rate,
+  starting from the rate that was actually applied. It therefore has no
+  integral that could wind up while another constraint is in control. Gains are
+  configured, or derived from the response to a step of the rate near the
+  setpoint (SIMC rules).
+
+Policies are defined in time, not in control ticks, so the control interval does
+not change what a configuration means. Measurements that a window does not
+contain are `None` in `MetricsSummary`: a controller holds the rate through short
+gaps and never raises it without evidence that the target is healthy.
+`tests/closed_loop_control.rs` runs the controllers against simulated targets.
 
 External signals can feed into the rate controller via two paths: a pull-based
 HTTP poller (`--response-signal`) or push-based delivery through `PUT /signal`
 on the control API. Both inject named values into `MetricsSummary` for
-controllers targeting `TargetMetric::External`.
+constraints with an external metric. A pushed value stays current for 9 seconds
+(`SignalStore`).
 
 ## Saturation detection
 

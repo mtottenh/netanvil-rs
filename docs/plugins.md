@@ -1023,7 +1023,7 @@ update_targets(input_len: i32) -> i32 -- update targets with postcard-encoded li
 
   | Offset | Type   | Field        | Description                              |
   |--------|--------|--------------|------------------------------------------|
-  | 0      | u64    | request_id   | Unique request ID (partitioned by core)  |
+  | 0      | u64    | request_id   | Unique request ID; workers take turns, so see core_id for the core  |
   | 8      | u32    | core_id      | Which core is executing (0-based)        |
   | 12     | u8     | flags        | Bit 0: is_sampled, Bit 1: has_session_id |
   | 13     | [u8;3] | _pad         | Alignment padding                        |

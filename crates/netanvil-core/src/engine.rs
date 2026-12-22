@@ -479,6 +479,7 @@ where
             metrics_tx,
             recycle_rx,
             core_id,
+            num_workers: plan.num_workers(),
             metrics_interval: plan.metrics_interval,
             drain_timeout: plan.drain_timeout,
         };

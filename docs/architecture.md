@@ -147,8 +147,16 @@ Each tick, and once for the whole test, the load is assessed:
 
 - **Client**: requests are not dispatched at the target rate, are dropped before
   a worker takes them, or start late. More CPUs or nodes help.
-- **Server**: errors, a high service time, drops at the in-flight limit, or a
-  full limit without any completion. More client capacity does not help.
+- **Server**: errors, a high service time, drops at the in-flight limit, no
+  answers for much longer than usual while requests pile up, or (for the whole
+  test) more than 5% of the requests unfinished at the end. `server_signals`
+  tells which. More client capacity does not help.
+
+Two of these signals can have a harmless cause. A slow but healthy server
+reaches the in-flight limit if rate × latency exceeds it, so if that is the only
+signal, the report and a one-time warning say so and suggest a higher limit.
+Requests can also be unfinished because the drain timeout is short compared to
+the latency.
 
 ### In-flight limit
 
@@ -254,8 +262,9 @@ constraints with an external metric. A pushed value stays current for 9 seconds
 Each coordinator tick, the system classifies the test state as `Healthy`,
 `ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
 detected from backpressure drops (fire channel full), scheduling delay
-(from the intended time to the start of execution), and rate achievement ratio. Server
-saturation is detected from error rate and latency spikes.
+(from the intended time to the start of execution), and too few dispatched
+requests. Server saturation is detected from failed, slow, withheld and
+unanswered requests, see [Saturation](#saturation).
 
 ## Protocols
 

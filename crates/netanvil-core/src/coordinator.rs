@@ -11,7 +11,7 @@ use netanvil_types::{
 
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::result::TestResult;
-use crate::saturation::{self, Load};
+use crate::saturation::{self, Load, StallDetector};
 use crate::scheduler::is_valid_rate;
 use crate::timer_thread::TimerThreadHandle;
 
@@ -240,6 +240,8 @@ pub struct Coordinator {
     sliding_window: SlidingWindow,
     /// Previous tick's saturation assessment (for logging transitions).
     last_assessment: SaturationAssessment,
+    stall_detector: StallDetector,
+    in_flight_limit_warned: bool,
 }
 
 /// Upsert signals into a target vec: existing keys are overwritten, new keys are appended.
@@ -313,6 +315,8 @@ impl Coordinator {
             target_bytes: None,
             sliding_window: SlidingWindow::new(control_interval * 3, start_time),
             last_assessment: SaturationAssessment::Healthy,
+            stall_detector: StallDetector::default(),
+            in_flight_limit_warned: false,
         }
     }
 
@@ -740,15 +744,26 @@ impl Coordinator {
     /// Assess the load since the previous tick, of which `expected` requests
     /// were due.
     fn compute_saturation(&mut self, expected: f64) -> SaturationInfo {
+        let now = self.last_tick;
         let dispatched = self.timer_handle.stats.dispatched.load(Ordering::Relaxed);
         let dropped = self.timer_handle.stats.dropped.load(Ordering::Relaxed);
-        let load = Load {
+        let mut load = Load {
             expected,
             dispatched: dispatched - self.last_timer_dispatched,
             dropped: dropped - self.last_timer_dropped,
             in_flight: self.in_flight.iter().map(|(count, _)| count).sum(),
             in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
+            stalled: false,
         };
+        let service = self.total_aggregate.service_time_histogram();
+        load.stalled = self.stall_detector.is_stalled(
+            now,
+            &load,
+            &self.tick_aggregate,
+            Duration::from_nanos(service.value_at_quantile(0.99)),
+            // Workers report twice per tick.
+            self.control_interval / 2,
+        );
         self.last_timer_dispatched = dispatched;
         self.last_timer_dropped = dropped;
 
@@ -766,6 +781,7 @@ impl Coordinator {
             } else {
                 tracing::warn!(
                     assessment = ?info.assessment,
+                    server_signals = ?info.server_signals,
                     previous = ?self.last_assessment,
                     backpressure_ratio = info.backpressure_ratio,
                     scheduling_delay_mean_ns = info.scheduling_delay_mean_ns,
@@ -777,7 +793,22 @@ impl Coordinator {
             }
             self.last_assessment = info.assessment;
         }
+        self.warn_about_in_flight_limit(&info);
         info
+    }
+
+    /// Once per test, because this is probably a matter of configuration.
+    fn warn_about_in_flight_limit(&mut self, info: &SaturationInfo) {
+        if self.in_flight_limit_warned || !info.only_in_flight_limit() {
+            return;
+        }
+        self.in_flight_limit_warned = true;
+        tracing::warn!(
+            limit = info.in_flight_capacity,
+            not_sent = info.in_flight_drops,
+            "in-flight limit reached, requests are not sent; if the server is \
+             just slow, raise the limit with --max-in-flight"
+        );
     }
 
     fn is_test_complete(&self) -> bool {
@@ -836,23 +867,27 @@ impl Coordinator {
             }
         }
 
-        let hist = self.total_aggregate.histogram();
-
         let total_requests = self.total_aggregate.total_requests();
-        let stats = &self.timer_handle.stats;
+        let dropped = self.timer_handle.stats.dropped.load(Ordering::Relaxed);
+        // The warmup may have been all there was.
+        let warmup_dropped = self.warmup_dropped.unwrap_or(dropped);
         let load = Load {
             expected: self.expected_total,
             dispatched: total_requests
                 + self.total_aggregate.in_flight_drops()
                 + self.total_aggregate.abandoned_requests(),
-            dropped: stats.dropped.load(Ordering::Relaxed) - self.warmup_dropped.unwrap_or(0),
+            dropped: dropped - warmup_dropped,
             in_flight: self.in_flight.iter().map(|(count, _)| count).sum(),
             in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
+            // What was never answered has been abandoned by now.
+            stalled: false,
         };
         let saturation = SaturationInfo {
             rate_achievement: achievement(total_requests, self.expected_total),
             ..saturation::assess(&load, &self.total_aggregate)
         };
+        self.warn_about_in_flight_limit(&saturation);
+        let hist = self.total_aggregate.histogram();
 
         let bytes_sent = self.total_aggregate.bytes_sent();
         let bytes_received = self.total_aggregate.bytes_received();

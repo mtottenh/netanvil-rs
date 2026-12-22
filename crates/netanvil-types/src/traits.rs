@@ -32,6 +32,17 @@ pub trait RequestScheduler: Send {
     /// A rate of 0 pauses the schedule. NaN, infinite and negative rates are
     /// ignored; implementations must not panic on them.
     fn update_rate(&mut self, rps: f64, now: Instant);
+
+    /// Give up on all requests due before `now`. Returns how many there were.
+    /// Implementations should not take time proportional to that number.
+    fn skip_overdue(&mut self, now: Instant) -> u64 {
+        let mut skipped = 0;
+        while matches!(self.peek(), NextRequest::At(t) if t < now) {
+            self.next_request_time();
+            skipped += 1;
+        }
+        skipped
+    }
 }
 
 /// Answer of [`RequestScheduler::peek`].
@@ -177,6 +188,9 @@ impl RequestScheduler for Box<dyn RequestScheduler> {
     }
     fn next_request_time(&mut self) -> Option<Instant> {
         (**self).next_request_time()
+    }
+    fn skip_overdue(&mut self, now: Instant) -> u64 {
+        (**self).skip_overdue(now)
     }
     fn update_rate(&mut self, rps: f64, now: Instant) {
         (**self).update_rate(rps, now)

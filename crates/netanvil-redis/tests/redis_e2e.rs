@@ -109,6 +109,13 @@ fn handle(mut stream: TcpStream, log: impl Fn(&[String])) {
                 }
                 continue;
             }
+            // A second reply that no command asked for, some time later.
+            ["LATE"] => {
+                stream.write_all(b"+OK\r\n").unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+                "-ERR surplus\r\n".into()
+            }
+            ["HANG"] => continue,
             ["CLOSE"] => return,
             _ => "-ERR unknown command\r\n".into(),
         };
@@ -238,14 +245,40 @@ async fn closed_and_confused_connections_are_not_reused() {
 }
 
 #[compio::test]
+async fn surplus_reply_that_arrives_late_does_not_answer_the_next_command() {
+    let server = start();
+    let executor = RedisExecutor::new(TIMEOUT);
+    assert!(run(&executor, &server, &["LATE"]).await.error.is_none());
+    compio::time::sleep(Duration::from_millis(50)).await;
+    assert!(run(&executor, &server, &["PING"]).await.error.is_none());
+    assert_eq!(server.connections(), 2);
+}
+
+#[compio::test]
+async fn idle_timeout_reaches_the_pool() {
+    for (idle_timeout, connections) in [(Duration::ZERO, 3), (TIMEOUT, 1)] {
+        let server = start();
+        let executor = RedisExecutor::with_config(RedisConfig {
+            idle_timeout: Some(idle_timeout),
+            ..Default::default()
+        });
+        for _ in 0..3 {
+            assert!(run(&executor, &server, &["PING"]).await.error.is_none());
+        }
+        assert_eq!(server.connections(), connections);
+    }
+}
+
+#[compio::test]
 async fn timed_out_connection_is_not_reused() {
     let server = start();
     let executor = RedisExecutor::with_config(RedisConfig {
-        request_timeout: Duration::from_millis(50),
+        // Long enough for the PING even on a busy machine.
+        request_timeout: Duration::from_millis(500),
         max_connections: 1,
         ..Default::default()
     });
-    let r = run(&executor, &server, &["SLEEP", "100"]).await;
+    let r = run(&executor, &server, &["HANG"]).await;
     assert!(matches!(r.error, Some(ExecutionError::Timeout)));
     assert!(run(&executor, &server, &["PING"]).await.error.is_none());
     assert_eq!(server.connections(), 2);

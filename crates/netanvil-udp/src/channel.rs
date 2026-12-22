@@ -88,6 +88,11 @@ impl Channel {
         self.state.closed.get()
     }
 
+    #[cfg(test)]
+    pub fn close(&self) {
+        self.state.closed.set(true);
+    }
+
     /// The target refused datagrams sent earlier, but not the one numbered
     /// `except`.
     pub fn refused(&self, error: &io::Error, except: Option<u64>) {
@@ -212,4 +217,24 @@ fn recv_now(socket: &UdpSocket, buf: &mut Vec<u8>) -> Option<usize> {
     // SAFETY: the kernel initialised the first `n` bytes.
     unsafe { buf.set_len(n) };
     Some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn refusal_spares_the_datagram_that_was_not_refused() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let channel = Channel::open(socket, Rc::default());
+        let mut earlier = channel.expect(1);
+        let mut current = channel.expect(2);
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        channel.refused(&refused, Some(2));
+
+        assert!(matches!(earlier.reply().await, Reply::Failed(_)));
+        channel.state.on_datagram(&2u64.to_be_bytes());
+        assert!(matches!(current.reply().await, Reply::Received(SEQ_LEN)));
+        assert!(channel.take_error().is_none());
+    }
 }

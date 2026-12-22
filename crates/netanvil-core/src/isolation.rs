@@ -86,8 +86,12 @@ struct Affinity {
 impl Affinity {
     /// Affinity of the calling thread.
     fn current() -> Option<Self> {
+        Self::of(0)
+    }
+
+    fn of(pid: libc::pid_t) -> Option<Self> {
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) };
+        let rc = unsafe { libc::sched_getaffinity(pid, std::mem::size_of_val(&set), &mut set) };
         (rc == 0).then_some(Self { set })
     }
 
@@ -281,16 +285,36 @@ pub fn shield_hot_cores(_hot_cores: &[usize], _housekeeping_core: usize) -> Shie
     ShieldResult::default()
 }
 
-/// Reset the calling process's CPU affinity to all online CPUs.
+/// Make all online CPUs available again if an earlier [`shield_hot_cores`] run
+/// has confined this process.
 ///
-/// A previous `shield_hot_cores` run may have migrated PID 1 (systemd) to a
-/// single housekeeping core. Child processes inherit that restricted mask,
-/// causing `available_parallelism()` to return 1 on multi-core machines.
+/// Such a run may have migrated PID 1 (systemd) to a single housekeeping core.
+/// Processes started by it inherit that mask, and would see only one CPU on a
+/// multi-core machine. Any other restriction, such as `taskset`, was chosen for
+/// this process and is kept.
 ///
-/// Call this **before** `available_parallelism()` to ensure the process sees
-/// all cores. Returns the number of online CPUs, or 0 on failure.
+/// Call this **before** asking for the available CPUs.
 #[cfg(target_os = "linux")]
-pub fn reset_affinity() -> usize {
+pub fn undo_inherited_shield() {
+    let cpus = |pid| Affinity::of(pid).map_or(Vec::new(), |affinity| affinity.cpus());
+    // PID 1 itself (in a container) has not inherited anything.
+    if std::process::id() != 1 && is_inherited_shield(&cpus(0), &cpus(1)) {
+        reset_affinity();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn undo_inherited_shield() {}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_inherited_shield(own_cpus: &[usize], init_cpus: &[usize]) -> bool {
+    own_cpus.len() == 1 && own_cpus == init_cpus
+}
+
+/// Reset the calling thread's CPU affinity to all online CPUs. Returns the
+/// number of online CPUs, or 0 on failure.
+#[cfg(target_os = "linux")]
+fn reset_affinity() -> usize {
     use std::fs;
 
     // Read the set of online CPUs from sysfs (e.g. "0-3" or "0-3,5,7-9").
@@ -339,11 +363,6 @@ pub fn reset_affinity() -> usize {
         "reset process CPU affinity to all online CPUs"
     );
     count
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn reset_affinity() -> usize {
-    0
 }
 
 /// Counts from a [`shield_hot_cores`] sweep.
@@ -410,6 +429,35 @@ mod tests {
         assert_eq!(layout.timer, Some(4));
         assert_eq!(layout.workers, [Some(5), None, None]);
         assert_eq!(layout.coordinator, None);
+    }
+
+    #[test]
+    fn only_a_mask_shared_with_init_is_an_inherited_shield() {
+        assert!(is_inherited_shield(&[3], &[3]));
+        // Chosen for this process alone.
+        assert!(!is_inherited_shield(&[3], &[0, 1, 2, 3]));
+        assert!(!is_inherited_shield(&[0, 1], &[3]));
+        // Restricted, but not by a shield, which leaves a single CPU.
+        assert!(!is_inherited_shield(&[0, 1], &[0, 1]));
+        assert!(!is_inherited_shield(&[], &[]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn undoing_an_inherited_shield_keeps_other_restrictions() {
+        // Affinity is per thread; do not disturb the test runner's.
+        std::thread::spawn(|| {
+            let init = Affinity::of(1).unwrap().cpus();
+            let cpu = allowed_cpus()[0];
+            if init == [cpu] {
+                return; // a machine that really is confined
+            }
+            assert!(pin_current_thread(cpu));
+            undo_inherited_shield();
+            assert_eq!(allowed_cpus(), [cpu]);
+        })
+        .join()
+        .unwrap();
     }
 
     #[cfg(target_os = "linux")]

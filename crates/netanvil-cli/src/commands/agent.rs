@@ -26,10 +26,9 @@ pub fn run(
 ) -> Result<()> {
     let bind_addr = parse_listen_addr(&listen);
 
-    // Reset affinity before auto-detecting cores. A previous --isolate-cpus
-    // run may have migrated PID 1 to a single housekeeping core, and child
-    // processes inherit that restricted mask.
-    isolation::reset_affinity();
+    // Before auto-detecting cores: a previous --isolate-cpus run may have
+    // confined PID 1, and therefore this process, to one housekeeping core.
+    isolation::undo_inherited_shield();
 
     let cores = if cores == 0 {
         // Auto-detect: use the I/O worker count (available - 2 reserved for

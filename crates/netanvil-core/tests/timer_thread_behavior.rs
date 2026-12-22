@@ -592,6 +592,15 @@ fn run_overdue(
     commands: Vec<TimerCommand>,
     capacity: usize,
 ) -> (usize, u64) {
+    let scheduler = ConstantRateScheduler::new(rps, Instant::now() - overdue, Some(overdue));
+    run_scheduler(scheduler, commands, capacity)
+}
+
+fn run_scheduler(
+    scheduler: ConstantRateScheduler,
+    commands: Vec<TimerCommand>,
+    capacity: usize,
+) -> (usize, u64) {
     let (fire_tx, fire_rx) = flume::bounded(capacity);
     let (control_tx, _control_rx) = flume::unbounded();
     let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -599,7 +608,6 @@ fn run_overdue(
         cmd_tx.send(command).unwrap();
     }
     let stats = TimerStats::new();
-    let scheduler = ConstantRateScheduler::new(rps, Instant::now() - overdue, Some(overdue));
     let link = WorkerLink {
         fire_tx,
         control_tx,
@@ -644,4 +652,37 @@ fn an_impossible_backlog_is_counted_without_dispatching_it() {
     let error = (dropped as f64 - 1e11).abs() / 1e11;
     assert!(error < 0.01, "{dropped}");
     assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_rate_change_neither_forgets_nor_multiplies_overdue_requests() {
+    let commands = vec![
+        TimerCommand::UpdateRate(1.0),
+        TimerCommand::UpdateRate(100_000.0),
+        TimerCommand::Stop,
+    ];
+    let (dispatched, dropped) = run_overdue(1000.0, Duration::from_secs(1), commands, 1000);
+    // Drops only if the machine is very busy.
+    assert_eq!(dispatched as u64 + dropped, 1000);
+}
+
+#[test]
+fn rate_changes_do_not_keep_an_overloaded_timer_from_other_commands() {
+    let start = Instant::now();
+    let mut commands: Vec<_> = (1..=50)
+        .map(|i| TimerCommand::UpdateRate(1e9 - i as f64))
+        .collect();
+    commands.push(TimerCommand::Abort);
+    let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
+    run_scheduler(scheduler, commands, 10);
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn requests_after_the_end_of_the_schedule_are_not_counted_as_dropped() {
+    let second = Duration::from_secs(1);
+    let start = Instant::now() - 100 * second;
+    let scheduler = ConstantRateScheduler::new(1e9, start, Some(second));
+    let (_, dropped) = run_scheduler(scheduler, vec![TimerCommand::Stop], 10);
+    assert!((0.99e9..1.01e9).contains(&(dropped as f64)), "{dropped}");
 }

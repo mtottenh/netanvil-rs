@@ -97,6 +97,25 @@ impl<G: GapSource> Pacer<G> {
         Some(t)
     }
 
+    /// Skip everything due before `now`, assuming evenly spaced events. For
+    /// random gaps the number is therefore the expected one.
+    pub fn skip_overdue(&mut self, now: Instant) -> u64 {
+        let limit = self.end_time.map_or(now, |end| now.min(end));
+        let Pending::At(first) = self.pending else {
+            return 0;
+        };
+        if first >= limit {
+            return 0;
+        }
+        let rate = self.rate.min(1.0 / MIN_INTERVAL.as_secs_f64());
+        // An event right at the limit is not overdue, whatever the rounding.
+        let intervals = (limit - first).as_secs_f64() * rate;
+        let skipped = (intervals - 1e-6).ceil().max(1.0);
+        let next = first + Duration::try_from_secs_f64(skipped / rate).unwrap_or(MAX_INTERVAL);
+        self.pending = Pending::At(next.max(limit));
+        skipped as u64
+    }
+
     pub fn update_rate(&mut self, rps: f64, now: Instant) {
         if !is_valid_rate(rps) {
             tracing::warn!(rps, current = self.rate, "ignoring invalid request rate");

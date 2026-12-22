@@ -178,7 +178,7 @@ fn bench_hybrid(c: &mut Criterion) {
         ),
     };
 
-    let mut gen = HybridGenerator::new(config);
+    let mut gen = HybridGenerator::new(config).unwrap();
     let mut id = 0u64;
 
     c.bench_function("hybrid_generate", |b| {
@@ -303,7 +303,7 @@ fn bench_throughput(c: &mut Criterion) {
             r#"{"request_id":{request_id},"seq":{seq},"core_id":{core_id}}"#.into(),
         ),
     };
-    let mut hybrid_gen = HybridGenerator::new(config);
+    let mut hybrid_gen = HybridGenerator::new(config).unwrap();
     group.bench_function("hybrid_1000", |b| {
         b.iter(|| {
             for i in 0..1000u64 {

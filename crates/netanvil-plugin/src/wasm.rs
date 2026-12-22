@@ -20,11 +20,10 @@ use wasmtime::*;
 use wasmtime_wasi::preview1::WasiP1Ctx;
 use wasmtime_wasi::WasiCtxBuilder;
 
-use std::marker::PhantomData;
-
 use crate::error::{PluginError, Result};
+use crate::spec::{PluginSetup, PluginSpec, SpecBuilder};
 use crate::types::{
-    FromPostcard, RawContext, RawResult, ResponseConfig, ResponseVarData, RAW_RESULT_HAS_VAR_DATA,
+    RawContext, RawResult, ResponseConfig, ResponseVarData, RAW_RESULT_HAS_VAR_DATA,
 };
 
 /// A RequestGenerator backed by a WASM module.
@@ -35,7 +34,7 @@ use crate::types::{
 /// - `init(input_len: i32) -> i32` — initialize with JSON target URLs
 /// - `generate(input_len: i32) -> i32` — generate request, returns output JSON length
 /// - `update_targets(input_len: i32) -> i32` — update targets mid-test
-pub struct WasmGenerator<S: FromPostcard> {
+pub struct WasmGenerator<S: PluginSpec> {
     store: Store<WasiP1Ctx>,
     memory: Memory,
     fn_generate: TypedFunc<i32, i32>,
@@ -49,16 +48,25 @@ pub struct WasmGenerator<S: FromPostcard> {
     /// Pre-allocated host buffer for building response payloads.
     /// Reused per call — after warmup, no allocations occur.
     response_buf: Vec<u8>,
-    _phantom: PhantomData<S>,
+    specs: SpecBuilder<S>,
 }
 
-impl<S: FromPostcard> WasmGenerator<S> {
+impl<S: PluginSpec> WasmGenerator<S> {
     /// Create a new WasmGenerator from a pre-compiled WASM module.
     ///
     /// `targets` are the initial target URLs passed to the WASM `init()` function.
     /// The `Engine` should be shared across all cores (it's thread-safe and holds
     /// the compiled code). Each core creates its own `WasmGenerator` with its own Store.
     pub fn new(engine: &Engine, module: &Module, targets: &[String]) -> Result<Self> {
+        Self::with_setup(
+            engine,
+            module,
+            PluginSetup::new(targets, S::Config::default())?,
+        )
+    }
+
+    /// Like `new`, with protocol options for what the plugin leaves out.
+    pub fn with_setup(engine: &Engine, module: &Module, setup: PluginSetup<S>) -> Result<Self> {
         let wasi_ctx = WasiCtxBuilder::new().build_p1();
         let mut store = Store::new(engine, wasi_ctx);
         let mut linker = Linker::new(engine);
@@ -114,6 +122,10 @@ impl<S: FromPostcard> WasmGenerator<S> {
             ResponseConfig::default()
         };
 
+        // Postcard-encoded targets for init().
+        let targets_bytes = postcard::to_allocvec(setup.targets())
+            .map_err(|e| PluginError::Wasm(format!("targets encode: {e}")))?;
+
         let mut gen = Self {
             store,
             memory,
@@ -124,12 +136,9 @@ impl<S: FromPostcard> WasmGenerator<S> {
             fn_on_response,
             response_cfg,
             response_buf: Vec::with_capacity(4096),
-            _phantom: PhantomData,
+            specs: SpecBuilder::new(setup),
         };
 
-        // Initialize the WASM module with targets (postcard-encoded).
-        let targets_bytes = postcard::to_allocvec(targets)
-            .map_err(|e| PluginError::Wasm(format!("targets encode: {e}")))?;
         gen.write_to_guest(&targets_bytes)?;
         let rc = fn_init
             .call(&mut gen.store, targets_bytes.len() as i32)
@@ -150,46 +159,47 @@ impl<S: FromPostcard> WasmGenerator<S> {
             as usize;
 
         let mem = self.memory.data_mut(&mut self.store);
-        if ptr + data.len() > mem.len() {
-            return Err(PluginError::Wasm("input exceeds guest buffer".into()));
-        }
-        mem[ptr..ptr + data.len()].copy_from_slice(data);
+        ptr.checked_add(data.len())
+            .and_then(|end| mem.get_mut(ptr..end))
+            .ok_or_else(|| PluginError::Wasm("input exceeds guest memory".into()))?
+            .copy_from_slice(data);
         Ok(())
     }
-}
 
-impl<S: FromPostcard> netanvil_types::RequestGenerator for WasmGenerator<S> {
-    type Spec = S;
+    fn try_generate(&mut self, context: &netanvil_types::RequestContext) -> Result<S> {
+        // 24-byte repr(C) context, no serialization.
+        self.write_to_guest(RawContext::from_context(context).as_bytes())?;
 
-    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
-        // Write 24-byte repr(C) context directly into guest memory (zero serialization).
-        let raw = RawContext::from_context(context);
-        let input_ptr = self
-            .fn_get_input_ptr
-            .call(&mut self.store, ())
-            .expect("get_input_buf_ptr trap") as usize;
-        self.memory.data_mut(&mut self.store)[input_ptr..input_ptr + 24]
-            .copy_from_slice(raw.as_bytes());
-
-        // Call generate(24) -> output_len
         let output_len = self
             .fn_generate
             .call(&mut self.store, 24)
-            .expect("generate trap");
-
+            .map_err(|e| PluginError::Wasm(format!("generate(): {e}")))?;
         if output_len <= 0 {
-            return S::fallback();
+            return Err(PluginError::InvalidResponse(format!(
+                "generate() returned length {output_len}"
+            )));
         }
 
-        // Read postcard-encoded spec directly from guest memory (no .to_vec() allocation).
-        let output_ptr = self
+        // The spec is decoded in place from guest memory.
+        let ptr = self
             .fn_get_output_ptr
             .call(&mut self.store, ())
-            .expect("get_output_buf_ptr trap") as usize;
-        let output_len = output_len as usize;
-        let output_slice = &self.memory.data(&self.store)[output_ptr..output_ptr + output_len];
+            .map_err(|e| PluginError::Wasm(format!("get_output_buf_ptr: {e}")))?
+            as usize;
+        let output = ptr
+            .checked_add(output_len as usize)
+            .and_then(|end| self.memory.data(&self.store).get(ptr..end))
+            .ok_or_else(|| PluginError::Wasm("output exceeds guest memory".into()))?;
+        self.specs.from_postcard(output)
+    }
+}
 
-        S::from_postcard_bytes(output_slice).unwrap_or_else(|_| S::fallback())
+impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
+    type Spec = S;
+
+    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
+        let result = self.try_generate(context);
+        self.specs.finish(result)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {
@@ -263,6 +273,7 @@ impl<S: FromPostcard> netanvil_types::RequestGenerator for WasmGenerator<S> {
     }
 
     fn update_targets(&mut self, targets: Vec<String>) {
+        self.specs.update_targets(&targets);
         if let Ok(bytes) = postcard::to_allocvec(&targets) {
             if self.write_to_guest(&bytes).is_ok() {
                 let _ = self

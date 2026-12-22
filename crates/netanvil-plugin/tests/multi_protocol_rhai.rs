@@ -60,7 +60,7 @@ fn rhai_dns_basic() {
         }
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = RhaiGenerator::<netanvil_types::DnsRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -78,7 +78,7 @@ fn rhai_dns_minimal_defaults() {
         }
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = RhaiGenerator::<netanvil_types::DnsRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -97,7 +97,7 @@ fn rhai_tcp_payload() {
         }
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = RhaiGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -112,7 +112,7 @@ fn rhai_tcp_empty_payload() {
         }
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = RhaiGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -129,9 +129,30 @@ fn rhai_udp_payload() {
         }
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = RhaiGenerator::<netanvil_types::UdpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
     assert_eq!(spec.payload, b"HELLO");
+}
+
+#[test]
+fn rhai_targets_and_failures() {
+    let targets = vec!["127.0.0.1:1".to_string()];
+    let generate = |body: &str| {
+        let script = format!("fn generate(ctx) {{ {body} }}");
+        RhaiGenerator::<netanvil_types::UdpRequestSpec>::new(&script, &targets)
+            .unwrap()
+            .generate(&mock_ctx(0, 0))
+    };
+    assert_eq!(generate("#{payload: \"x\"}").target.port(), 1);
+    let own = generate("#{payload: \"x\", target: \"127.0.0.9:9\"}");
+    assert_eq!(own.target.to_string(), "127.0.0.9:9");
+    for body in ["throw \"boom\"", "42", "#{payload: 42}", "#{target: \"x\"}"] {
+        assert_eq!(generate(body).target.port(), 0, "{body}");
+    }
+    assert!(
+        RhaiGenerator::<netanvil_types::UdpRequestSpec>::new("let x = 1;", &targets).is_err(),
+        "generate() is required"
+    );
 }

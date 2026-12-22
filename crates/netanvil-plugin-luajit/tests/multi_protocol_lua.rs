@@ -139,7 +139,7 @@ fn lua_dns_varied_query_types() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::DnsRequestSpec>::new(script, &targets).unwrap();
 
     let spec1 = gen.generate(&mock_ctx(1, 0));
@@ -171,7 +171,7 @@ fn lua_dns_with_dnssec() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::DnsRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -192,7 +192,7 @@ fn lua_dns_defaults_to_a_record_with_recursion() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::DnsRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -215,7 +215,7 @@ fn lua_dns_explicit_false_recursion_honored() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::DnsRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -251,7 +251,7 @@ fn lua_tcp_dynamic_payload() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
 
     let spec1 = gen.generate(&mock_ctx(1, 0));
@@ -270,7 +270,7 @@ fn lua_tcp_empty_payload_fallback() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0));
@@ -306,7 +306,7 @@ fn lua_udp_dynamic_payload() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::UdpRequestSpec>::new(script, &targets).unwrap();
 
     let spec1 = gen.generate(&mock_ctx(1, 0));
@@ -335,7 +335,7 @@ fn lua_context_fields_available_in_all_protocols() {
         end
     "#;
 
-    let targets = vec![];
+    let targets = vec!["127.0.0.1:9".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::DnsRequestSpec>::new(script, &targets).unwrap();
 
     // Should not panic — ctx fields are all present
@@ -363,4 +363,69 @@ fn lua_dns_enumeration_example_generates_valid_specs() {
         );
         assert!(spec.recursion);
     }
+}
+
+// ─── Targets and failures ────────────────────────────────────────────────────
+
+#[test]
+fn lua_specs_use_the_configured_targets_in_turn() {
+    let script = r#"function generate(ctx) return { command = "PING" } end"#;
+    let targets = vec!["redis://127.0.0.1:1".into(), "127.0.0.2:2".into()];
+    let mut gen =
+        LuaJitGenerator::<netanvil_types::RedisRequestSpec>::new(script, &targets).unwrap();
+    let mut next = || gen.generate(&mock_ctx(0, 0)).target.to_string();
+    assert_eq!(next(), "127.0.0.1:1");
+    assert_eq!(next(), "127.0.0.2:2");
+    assert_eq!(next(), "127.0.0.1:1");
+}
+
+#[test]
+fn lua_script_can_choose_its_own_target() {
+    let script = r#"
+        function generate(ctx)
+            return { payload = "x", target = "tcp://127.0.0.9:" .. (100 + ctx.request_id) }
+        end
+    "#;
+    let targets = vec!["127.0.0.1:1".into()];
+    let mut gen = LuaJitGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
+    let spec = gen.generate(&mock_ctx(5, 0));
+    assert_eq!(spec.target.to_string(), "127.0.0.9:105");
+}
+
+#[test]
+fn lua_binary_payload_is_passed_through() {
+    let script = r#"function generate(ctx) return { payload = "\255\0\1" } end"#;
+    let targets = vec!["127.0.0.1:1".into()];
+    let mut gen = LuaJitGenerator::<netanvil_types::UdpRequestSpec>::new(script, &targets).unwrap();
+    assert_eq!(gen.generate(&mock_ctx(0, 0)).payload, [255, 0, 1]);
+}
+
+#[test]
+fn lua_bad_output_becomes_an_unsendable_request() {
+    for body in [
+        "error('boom')",
+        "return nil",
+        "return {}",
+        "return { query_name = 'a.example', query_type = 'BOGUS' }",
+        "return { query_name = 'a.example', recursion = 'yes' }",
+        "return { query_name = 'a.example', target = 'nowhere' }",
+    ] {
+        let script = format!("function generate(ctx) {body} end");
+        let targets = vec!["127.0.0.1:53".into()];
+        let mut gen =
+            LuaJitGenerator::<netanvil_types::DnsRequestSpec>::new(&script, &targets).unwrap();
+        assert_eq!(gen.generate(&mock_ctx(0, 0)).server.port(), 0, "{body}");
+    }
+}
+
+#[test]
+fn lua_load_errors() {
+    let load = |script: &str, target: &str| {
+        LuaJitGenerator::<netanvil_types::UdpRequestSpec>::new(script, &[target.into()]).map(drop)
+    };
+    let good = "function generate(ctx) return {} end";
+    assert!(load(good, "127.0.0.1:1").is_ok());
+    assert!(load(good, "not a target").is_err());
+    assert!(load("function generate(", "127.0.0.1:1").is_err());
+    assert!(load("x = 1", "127.0.0.1:1").is_err());
 }

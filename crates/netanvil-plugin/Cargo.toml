@@ -8,6 +8,8 @@ description = "Plugin system core: WASM runtime, Rhai scripting, hybrid config, 
 
 [dependencies]
 netanvil-types = { workspace = true }
+netanvil-sampling = { workspace = true }
+rand = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

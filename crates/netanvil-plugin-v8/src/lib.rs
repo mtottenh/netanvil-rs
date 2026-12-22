@@ -15,7 +15,8 @@
 //!
 //! The JS script must define a global function `generate(ctx)` that receives
 //! an object with fields `{request_id, core_id, is_sampled, session_id}` and
-//! returns an object `{method, url, headers, body}`.
+//! returns an object with the fields of the protocol (see
+//! [`netanvil_plugin::spec`]).
 //!
 //! Optionally:
 //! - `init(targets)` — called once at startup with the target URL array
@@ -24,11 +25,11 @@
 //! - `update_targets(targets)` — called to update targets mid-test
 
 use std::cell::RefCell;
-use std::marker::PhantomData;
 use std::sync::Once;
 
 use netanvil_plugin::error::{PluginError, Result};
-use netanvil_plugin::types::{PluginHttpRequestSpec, PluginRequestContext, ResponseConfig};
+use netanvil_plugin::spec::{wrong_type, OutputFields, PluginSetup, PluginSpec, SpecBuilder};
+use netanvil_plugin::types::{PluginRequestContext, ResponseConfig};
 
 // ---------------------------------------------------------------------------
 // V8 platform initialization (once per process) + thread-local isolate.
@@ -81,20 +82,6 @@ fn get_function(
     Some(v8::Global::new(scope, func))
 }
 
-fn get_string_property(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: &v8::Object,
-    key: &str,
-) -> Option<String> {
-    let k = v8_string(scope, key);
-    let val = obj.get(scope, k.into())?;
-    if val.is_undefined() || val.is_null() {
-        return None;
-    }
-    let s = val.to_string(scope)?;
-    Some(s.to_rust_string_lossy(scope))
-}
-
 fn get_bool_property(
     scope: &mut v8::PinScope<'_, '_>,
     obj: &v8::Object,
@@ -145,7 +132,7 @@ fn set_null_property(scope: &mut v8::PinScope<'_, '_>, obj: &v8::Object, key: &s
 ///
 /// `Global` handles are safe to auto-drop because the thread-local isolate
 /// outlives the generator.
-pub struct V8Generator<S: FromV8Plugin> {
+pub struct V8Generator<S: PluginSpec> {
     /// V8 context — isolates this generator's script state.
     context: v8::Global<v8::Context>,
     /// Persistent context object — reused every call to avoid GC allocation.
@@ -164,12 +151,17 @@ pub struct V8Generator<S: FromV8Plugin> {
     has_on_response: bool,
     /// What response data the plugin needs.
     response_cfg: ResponseConfig,
-    _phantom: PhantomData<S>,
+    specs: SpecBuilder<S>,
 }
 
-impl<S: FromV8Plugin> V8Generator<S> {
-    /// Create a new V8Generator from JavaScript source code.
+impl<S: PluginSpec> V8Generator<S> {
+    /// Create a new V8Generator with default protocol options.
     pub fn new(script: &str, targets: &[String]) -> Result<Self> {
+        Self::with_setup(script, PluginSetup::new(targets, S::Config::default())?)
+    }
+
+    /// Create a new V8Generator from JavaScript source code.
+    pub fn with_setup(script: &str, setup: PluginSetup<S>) -> Result<Self> {
         with_isolate(|isolate| {
             v8::scope!(let scope, isolate);
 
@@ -200,6 +192,7 @@ impl<S: FromV8Plugin> V8Generator<S> {
 
             // Call init(targets) if defined.
             if let Some(ref init_fn) = init_fn {
+                let targets = setup.targets();
                 let targets_array = v8::Array::new(scope, targets.len() as i32);
                 for (i, target) in targets.iter().enumerate() {
                     let val = v8_string(scope, target);
@@ -207,7 +200,9 @@ impl<S: FromV8Plugin> V8Generator<S> {
                 }
                 let init_local = init_fn.open(scope);
                 let undefined = v8::undefined(&**scope);
-                init_local.call(scope, undefined.into(), &[targets_array.into()]);
+                init_local
+                    .call(scope, undefined.into(), &[targets_array.into()])
+                    .ok_or_else(|| PluginError::V8("init() threw an exception".into()))?;
             }
 
             // Detect response_config().
@@ -279,19 +274,19 @@ impl<S: FromV8Plugin> V8Generator<S> {
                 headers_object,
                 has_on_response,
                 response_cfg,
-                _phantom: PhantomData,
+                specs: SpecBuilder::new(setup),
             })
         })
     }
 }
 
-impl<S: FromV8Plugin> netanvil_types::RequestGenerator for V8Generator<S> {
+impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
     type Spec = S;
 
     fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
         let plugin_ctx = PluginRequestContext::from(context);
 
-        with_isolate(|isolate| {
+        let result = with_isolate(|isolate| {
             v8::scope!(let handle_scope, isolate);
             let v8_context = v8::Local::new(handle_scope, &self.context);
             let scope = &mut v8::ContextScope::new(handle_scope, v8_context);
@@ -310,19 +305,15 @@ impl<S: FromV8Plugin> netanvil_types::RequestGenerator for V8Generator<S> {
             let generate_fn = self.generate_fn.open(scope);
             let undefined = v8::undefined(&**scope);
             let ctx_local = v8::Local::new(scope, &self.ctx_object);
-            let result = generate_fn.call(scope, undefined.into(), &[ctx_local.into()]);
-
-            match result {
-                Some(val) => {
-                    if let Ok(obj) = v8::Local::<v8::Object>::try_from(val) {
-                        S::from_v8_object(scope, &*obj).unwrap_or_else(|_| S::fallback())
-                    } else {
-                        S::fallback()
-                    }
-                }
-                None => S::fallback(), // JS exception
-            }
-        })
+            let value = generate_fn
+                .call(scope, undefined.into(), &[ctx_local.into()])
+                .ok_or_else(|| PluginError::V8("generate() threw an exception".into()))?;
+            let obj = v8::Local::<v8::Object>::try_from(value).map_err(|_| {
+                PluginError::InvalidResponse("generate() must return an object".into())
+            })?;
+            self.specs.from_fields(&mut V8Fields { scope, obj: &obj })
+        });
+        self.specs.finish(result)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {
@@ -406,6 +397,7 @@ impl<S: FromV8Plugin> netanvil_types::RequestGenerator for V8Generator<S> {
     }
 
     fn update_targets(&mut self, targets: Vec<String>) {
+        self.specs.update_targets(&targets);
         let Some(ref update_fn) = self.update_targets_fn else {
             return;
         };
@@ -428,189 +420,94 @@ impl<S: FromV8Plugin> netanvil_types::RequestGenerator for V8Generator<S> {
 }
 
 // ---------------------------------------------------------------------------
-// Protocol-generic V8 plugin output conversion.
+// Reading the object a script's generate() returned.
 // ---------------------------------------------------------------------------
 
-/// Construct a protocol-specific spec from a V8 object.
-///
-/// Each protocol implements this for its spec type. The V8 generator calls
-/// `S::from_v8_object()` instead of hardcoding the HTTP field extraction.
-pub trait FromV8Plugin: netanvil_types::ProtocolSpec + Sized {
-    fn from_v8_object(
-        scope: &mut v8::PinScope<'_, '_>,
-        obj: &v8::Object,
-    ) -> std::result::Result<Self, PluginError>;
-    fn fallback() -> Self;
+struct V8Fields<'a, 'b, 's, 'i> {
+    scope: &'a mut v8::PinScope<'s, 'i>,
+    obj: &'b v8::Object,
 }
 
-impl FromV8Plugin for netanvil_types::HttpRequestSpec {
-    fn from_v8_object(
-        scope: &mut v8::PinScope<'_, '_>,
-        obj: &v8::Object,
-    ) -> std::result::Result<Self, PluginError> {
-        let method = get_string_property(scope, obj, "method")
-            .ok_or_else(|| PluginError::InvalidResponse("method missing".into()))?;
-        let url = get_string_property(scope, obj, "url")
-            .ok_or_else(|| PluginError::InvalidResponse("url missing".into()))?;
+impl<'s> V8Fields<'_, '_, 's, '_> {
+    /// The field's value, with `undefined` and `null` meaning absent.
+    fn value(&mut self, key: &str) -> Option<v8::Local<'s, v8::Value>> {
+        let k = v8_string(self.scope, key);
+        let val = self.obj.get(self.scope, k.into())?;
+        (!val.is_null_or_undefined()).then_some(val)
+    }
 
-        let headers: Vec<(String, String)> = {
-            let k = v8_string(scope, "headers");
-            let mut headers = Vec::new();
-            if let Some(val) = obj.get(scope, k.into()) {
-                if let Ok(arr) = v8::Local::<v8::Array>::try_from(val) {
-                    for i in 0..arr.length() {
-                        if let Some(pair) = arr.get_index(scope, i) {
-                            if let Ok(pair_arr) = v8::Local::<v8::Array>::try_from(pair) {
-                                let hk = pair_arr
-                                    .get_index(scope, 0)
-                                    .and_then(|v| v.to_string(scope))
-                                    .map(|s| s.to_rust_string_lossy(scope));
-                                let hv = pair_arr
-                                    .get_index(scope, 1)
-                                    .and_then(|v| v.to_string(scope))
-                                    .map(|s| s.to_rust_string_lossy(scope));
-                                if let (Some(hk), Some(hv)) = (hk, hv) {
-                                    headers.push((hk, hv));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            headers
+    /// Strings, and numbers in their usual string form.
+    fn text(&mut self, val: v8::Local<'s, v8::Value>) -> Option<String> {
+        if !val.is_string() && !val.is_number() {
+            return None;
+        }
+        let s = val.to_string(self.scope)?;
+        Some(s.to_rust_string_lossy(self.scope))
+    }
+
+    fn texts(&mut self, val: v8::Local<'s, v8::Value>) -> Option<Vec<String>> {
+        let array = v8::Local::<v8::Array>::try_from(val).ok()?;
+        (0..array.length())
+            .map(|i| {
+                let item = array.get_index(self.scope, i)?;
+                self.text(item)
+            })
+            .collect()
+    }
+}
+
+impl OutputFields for V8Fields<'_, '_, '_, '_> {
+    fn string(&mut self, key: &str) -> Result<Option<String>> {
+        let Some(val) = self.value(key) else {
+            return Ok(None);
         };
+        match self.text(val) {
+            Some(s) => Ok(Some(s)),
+            None => Err(wrong_type(key, "a string")),
+        }
+    }
 
-        let body: Option<Vec<u8>> = {
-            let k = v8_string(scope, "body");
-            obj.get(scope, k.into()).and_then(|val| {
-                if val.is_undefined() || val.is_null() {
-                    None
-                } else {
-                    val.to_string(scope)
-                        .map(|s| s.to_rust_string_lossy(scope).into_bytes())
+    fn bytes(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.string(key)?.map(String::into_bytes))
+    }
+
+    fn boolean(&mut self, key: &str) -> Result<Option<bool>> {
+        match self.value(key) {
+            None => Ok(None),
+            Some(val) if val.is_boolean() => Ok(Some(val.is_true())),
+            Some(_) => Err(wrong_type(key, "a boolean")),
+        }
+    }
+
+    fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>> {
+        let Some(val) = self.value(key) else {
+            return Ok(None);
+        };
+        match self.texts(val) {
+            Some(list) => Ok(Some(list)),
+            None => Err(wrong_type(key, "an array of strings")),
+        }
+    }
+
+    fn pairs(&mut self, key: &str) -> Result<Option<Vec<(String, String)>>> {
+        let expected = "an array of [name, value] arrays";
+        let Some(val) = self.value(key) else {
+            return Ok(None);
+        };
+        let array = v8::Local::<v8::Array>::try_from(val).map_err(|_| wrong_type(key, expected))?;
+        (0..array.length())
+            .map(|i| {
+                let pair = array
+                    .get_index(self.scope, i)
+                    .and_then(|pair| self.texts(pair))
+                    .and_then(|pair| <[String; 2]>::try_from(pair).ok());
+                match pair {
+                    Some([name, value]) => Ok((name, value)),
+                    None => Err(wrong_type(key, expected)),
                 }
             })
-        };
-
-        let plugin_spec = PluginHttpRequestSpec {
-            method,
-            url,
-            headers,
-            body,
-        };
-        Ok(plugin_spec.into_http_request_spec())
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::HttpRequestSpec {
-            method: http::Method::GET,
-            url: "http://error.invalid".into(),
-            headers: vec![],
-            body: None,
-        }
-    }
-}
-
-impl FromV8Plugin for netanvil_types::TcpRequestSpec {
-    fn from_v8_object(
-        scope: &mut v8::PinScope<'_, '_>,
-        obj: &v8::Object,
-    ) -> std::result::Result<Self, PluginError> {
-        let payload: Vec<u8> = get_string_property(scope, obj, "payload")
-            .map(|s| s.into_bytes())
-            .unwrap_or_default();
-
-        Ok(netanvil_types::TcpRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            payload,
-            framing: netanvil_types::TcpFraming::Raw,
-            expect_response: true,
-            response_max_bytes: 65536,
-            mode: netanvil_types::TcpTestMode::Echo,
-            request_size: 0,
-            response_size: 0,
-            latency_us: None,
-            error_rate: None,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::TcpRequestSpec {
-            target: "127.0.0.1:0".parse().unwrap(),
-            payload: vec![],
-            framing: netanvil_types::TcpFraming::Raw,
-            expect_response: true,
-            response_max_bytes: 65536,
-            mode: netanvil_types::TcpTestMode::Echo,
-            request_size: 0,
-            response_size: 0,
-            latency_us: None,
-            error_rate: None,
-        }
-    }
-}
-
-impl FromV8Plugin for netanvil_types::UdpRequestSpec {
-    fn from_v8_object(
-        scope: &mut v8::PinScope<'_, '_>,
-        obj: &v8::Object,
-    ) -> std::result::Result<Self, PluginError> {
-        let payload: Vec<u8> = get_string_property(scope, obj, "payload")
-            .map(|s| s.into_bytes())
-            .unwrap_or_default();
-
-        Ok(netanvil_types::UdpRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            payload,
-            expect_response: true,
-            response_max_bytes: 65536,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::UdpRequestSpec {
-            target: "127.0.0.1:0".parse().unwrap(),
-            payload: vec![],
-            expect_response: true,
-            response_max_bytes: 65536,
-        }
-    }
-}
-
-impl FromV8Plugin for netanvil_types::DnsRequestSpec {
-    fn from_v8_object(
-        scope: &mut v8::PinScope<'_, '_>,
-        obj: &v8::Object,
-    ) -> std::result::Result<Self, PluginError> {
-        let query_name = get_string_property(scope, obj, "query_name")
-            .ok_or_else(|| PluginError::InvalidResponse("query_name missing".into()))?;
-        let query_type_str =
-            get_string_property(scope, obj, "query_type").unwrap_or_else(|| "A".into());
-        let recursion = get_bool_property(scope, obj, "recursion").unwrap_or(true);
-        let dnssec = get_bool_property(scope, obj, "dnssec").unwrap_or(false);
-
-        let query_type = netanvil_types::DnsQueryType::from_str_name(&query_type_str)
-            .unwrap_or(netanvil_types::DnsQueryType::A);
-
-        Ok(netanvil_types::DnsRequestSpec {
-            server: "0.0.0.0:0".parse().unwrap(),
-            query_name,
-            query_type,
-            recursion,
-            dnssec,
-            txid: 0,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::DnsRequestSpec {
-            server: "127.0.0.1:53".parse().unwrap(),
-            query_name: "error.invalid".into(),
-            query_type: netanvil_types::DnsQueryType::A,
-            recursion: true,
-            dnssec: false,
-            txid: 0,
-        }
+            .collect::<Result<_>>()
+            .map(Some)
     }
 }
 
@@ -757,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_on_bad_script() {
+    fn bad_return_value_gives_an_unsendable_request() {
         let script = r#"
             function generate(ctx) { return "not an object"; }
         "#;
@@ -773,7 +670,40 @@ mod tests {
             dispatch_time: now,
             session_id: None,
         };
-        assert_eq!(gen.generate(&ctx).url, "http://error.invalid");
+        assert_eq!(gen.generate(&ctx).url, "http://0.0.0.0:0/");
+    }
+
+    #[test]
+    fn targets_and_failures() {
+        let now = std::time::Instant::now();
+        let ctx = netanvil_types::RequestContext {
+            request_id: 0,
+            core_id: 0,
+            is_sampled: false,
+            intended_time: now,
+            actual_time: now,
+            sent_time: now,
+            dispatch_time: now,
+            session_id: None,
+        };
+        let generate = |body: &str| {
+            let script = format!("function generate(ctx) {{ {body} }}");
+            V8Generator::<netanvil_types::RedisRequestSpec>::new(&script, &["127.0.0.1:1".into()])
+                .unwrap()
+                .generate(&ctx)
+        };
+        let spec = generate("return {command: 'SET', args: ['k', 7]}");
+        assert_eq!(spec.target.port(), 1);
+        assert_eq!(spec.args, ["k", "7"]);
+        let own = generate("return {command: 'PING', target: '127.0.0.9:9'}");
+        assert_eq!(own.target.to_string(), "127.0.0.9:9");
+        for body in [
+            "throw new Error('boom')",
+            "return {}",
+            "return {command: 'GET', args: 'k'}",
+        ] {
+            assert_eq!(generate(body).target.port(), 0, "{body}");
+        }
     }
 
     #[test]

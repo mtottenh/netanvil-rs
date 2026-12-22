@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/netanvil-types",
+    "crates/netanvil-proto",
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
     "crates/netanvil-core",
     "crates/netanvil-http",
     "crates/netanvil-api",
+    "crates/netanvil-agent",
     "crates/netanvil-distributed",
     "crates/netanvil-plugin",
     "crates/netanvil-plugin-luajit",
@@ -18,7 +20,7 @@ members = [
     "crates/netanvil-redis",
     "crates/netanvil-events",
     "crates/netanvil-test-servers",
-    "crates/netanvil-harness",
+    "crates/netanvil-runner",
     "crates/netanvil-cli",
 ]
 
@@ -26,6 +28,7 @@ members = [
 # Build lua54 explicitly: cargo build -p netanvil-plugin-lua54
 default-members = [
     "crates/netanvil-types",
+    "crates/netanvil-proto",
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
     "crates/netanvil-core",
@@ -37,10 +40,11 @@ default-members = [
     "crates/netanvil-events",
     "crates/netanvil-test-servers",
     "crates/netanvil-api",
+    "crates/netanvil-agent",
     "crates/netanvil-distributed",
     "crates/netanvil-plugin",
     "crates/netanvil-plugin-luajit",
-    "crates/netanvil-harness",
+    "crates/netanvil-runner",
     "crates/netanvil-cli",
 ]
 
@@ -87,6 +91,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # HTTP types
+# The parser of the HTTP client
+url = "2"
 http = "1.1"
 
 # System
@@ -113,10 +119,12 @@ clap = { version = "4.5", features = ["derive"] }
 
 # Workspace crate dependencies
 netanvil-types = { path = "crates/netanvil-types" }
+netanvil-proto = { path = "crates/netanvil-proto" }
 netanvil-sampling = { path = "crates/netanvil-sampling" }
 netanvil-metrics = { path = "crates/netanvil-metrics" }
 netanvil-core = { path = "crates/netanvil-core" }
 netanvil-http = { path = "crates/netanvil-http" }
+netanvil-agent = { path = "crates/netanvil-agent" }
 netanvil-api = { path = "crates/netanvil-api" }
 netanvil-distributed = { path = "crates/netanvil-distributed" }
 netanvil-plugin = { path = "crates/netanvil-plugin" }
@@ -129,7 +137,7 @@ netanvil-udp = { path = "crates/netanvil-udp" }
 netanvil-dns = { path = "crates/netanvil-dns" }
 netanvil-redis = { path = "crates/netanvil-redis" }
 netanvil-test-servers = { path = "crates/netanvil-test-servers" }
-netanvil-harness = { path = "crates/netanvil-harness" }
+netanvil-runner = { path = "crates/netanvil-runner" }
 netanvil-cli = { path = "crates/netanvil-cli" }
 
 [profile.release]

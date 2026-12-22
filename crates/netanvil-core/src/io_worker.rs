@@ -9,9 +9,10 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::command::ScheduledRequest;
 use netanvil_types::{
     EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot, RequestContext,
-    RequestExecutor, RequestGenerator, RequestTransformer, ScheduledRequest,
+    RequestExecutor, RequestGenerator, RequestTransformer,
 };
 
 /// Infrastructure channels and config for an I/O worker.
@@ -276,7 +277,14 @@ where
             };
             *seq += 1;
 
-            let spec = generator.generate(&context);
+            let spec = match generator.generate(&context) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    // Nothing to send; dropping the permit frees the slot.
+                    metrics.record_generator_error(&error);
+                    return true;
+                }
+            };
             let spec = transformer.transform(spec, &context);
 
             // Stamp dispatch_time AFTER generate+transform, before spawn.

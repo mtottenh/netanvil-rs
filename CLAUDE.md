@@ -48,24 +48,32 @@ I/O Worker (per-core, compio runtime, !Send)
   └── MetricsCollector (HDR histogram, Rc-shared with spawned tasks)
 ```
 
-### Crate Structure (10 crates)
+### Crate Structure
 
-- `netanvil-types` — Traits + data types. Zero runtime dependencies.
+- `netanvil-types` — Traits, data types, `TestConfig` parsing and validation. No async runtime or channels.
+- `netanvil-proto` — Messages between leader, agents and API clients, and mTLS setup. Depends on types.
+- `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector. Depends on hdrhistogram.
 - `netanvil-core` — Engine, Coordinator, timer thread, I/O workers, rate controllers. Depends on compio.
-- `netanvil-http` — HTTP executor (cyper + hyper). Depends on compio.
-- `netanvil-api` — Control API server (standalone + agent mode). Depends on tiny_http.
-- `netanvil-distributed` — Distributed coordinator (HTTP-based multi-node). Depends on netanvil-api.
+- `netanvil-http` — HTTP executor (cyper + hyper), generator and transformers. Depends on compio.
+- `netanvil-tcp`, `netanvil-udp`, `netanvil-dns`, `netanvil-redis` — One protocol each.
+- `netanvil-events` — Per-request event log (Arrow IPC).
+- `netanvil-api` — Control API of a running test (axum). Depends on core + proto.
+- `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
+- `netanvil-agent` — Remotely controlled node. Depends on runner, api and proto.
+- `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core + proto; must not depend on the runner, protocol or plugin crates.
 - `netanvil-plugin` — Plugin system (WASM, Rhai, Hybrid Lua). Depends on wasmtime, rhai, mlua.
 - `netanvil-plugin-luajit` — LuaJIT per-request generator. Depends on mlua/luajit.
 - `netanvil-plugin-lua54` — Lua 5.4 per-request generator. Depends on mlua/lua54. Not in default-members (link conflict with LuaJIT).
+- `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.
+- `netanvil-test-servers` — Loopback servers for tests, including ones that record what they receive.
 - `netanvil-cli` — CLI entry point. Depends on clap.
 
 ### Core Traits (in netanvil-types)
 
 Hot-path traits (per-core, `!Send` except RequestScheduler):
 - `RequestScheduler: Send` — `fn next_request_time(&mut self) -> Option<Instant>` (Send for timer thread)
-- `RequestGenerator` — `fn generate(&mut self, ctx) -> HttpRequestSpec`
+- `RequestGenerator` — `fn generate(&mut self, ctx) -> Result<Spec, GenerateError>` (an error sends nothing and is counted as a generator error)
 - `RequestTransformer` — `fn transform(&self, spec, ctx) -> HttpRequestSpec`
 - `RequestExecutor` — `fn execute(&self, spec, ctx) -> impl Future<Output = ExecutionResult>`
 - `MetricsCollector` — `fn record(&self, result)` + `fn snapshot(&self) -> MetricsSnapshot`

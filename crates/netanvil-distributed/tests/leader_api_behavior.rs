@@ -162,6 +162,57 @@ fn create_test_with_invalid_duration_returns_400() {
 }
 
 #[test]
+fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
+    let (addr, _) = start_server();
+    for (body, expected) in [
+        (
+            r#"{"targets": [], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
+            "target",
+        ),
+        (
+            r#"{"targets": ["ftp://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
+            "ftp://x",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": -1}}"#,
+            "rps",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1e-300}}"#,
+            "rps",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Step", "steps": []}}"#,
+            "step",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "method": "GE T",
+                "rate": {"type": "Static", "rps": 1}}"#,
+            "GE T",
+        ),
+    ] {
+        let (status, reply) = post(&addr, "/tests", body);
+        assert_eq!(status, 400, "{body}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{error:?} vs {expected:?}");
+    }
+    let (_, list) = get(&addr, "/tests");
+    assert_eq!(list["tests"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn unusable_rates_are_rejected_before_the_test_is_looked_up() {
+    let (addr, _) = start_server();
+    for path in ["/tests/none/rate", "/tests/none/hold"] {
+        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 409), ("500", 409)] {
+            let body = format!(r#"{{"rps": {rps}}}"#);
+            let (status, reply) = http_request(&addr, "PUT", path, Some(&body));
+            assert_eq!(status, expected, "{path} {rps}: {reply}");
+        }
+    }
+}
+
+#[test]
 fn list_tests_includes_created_test() {
     let (addr, _) = start_server();
     let (_, create_resp) = post(&addr, "/tests", &valid_spec_json());

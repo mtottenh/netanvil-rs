@@ -34,7 +34,7 @@ for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
 
 | Capability                        | Hybrid       | Lua (LuaJIT)  | Rhai            | WASM (wasmtime) |
 |-----------------------------------|--------------|----------------|-----------------|-----------------|
-| Protocol support                  | HTTP only    | All (HTTP, DNS, TCP, UDP) | All (HTTP, DNS, TCP, UDP) | All (HTTP, DNS, TCP, UDP) |
+| Protocol support                  | HTTP only    | All | All | All |
 | Per-call overhead                 | ~576ns       | ~2.1us         | ~4.2us          | ~878ns          |
 | Max RPS/core                      | 50K+         | ~40K           | ~20K            | ~100K+          |
 | Conditional logic per request     | No           | Yes            | Yes             | Yes             |
@@ -50,7 +50,7 @@ for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
 ## Multi-Protocol Plugins
 
 Plugins are not limited to HTTP. Lua, Rhai, and WASM plugins can generate
-requests for any supported protocol: HTTP, DNS, TCP, and UDP. The protocol is
+requests for any supported protocol: HTTP, DNS, TCP, UDP, and Redis. The protocol is
 determined by the `--url` scheme, and the plugin's `generate()` function must
 return a table (or struct) matching that protocol.
 
@@ -62,9 +62,10 @@ table shape to expect from the plugin:
 | URL scheme            | Protocol | Plugin return shape                                |
 |-----------------------|----------|----------------------------------------------------|
 | `http://`, `https://` | HTTP     | `{method, url, headers, body}`                     |
-| `dns://`              | DNS      | `{query_name, query_type, recursion, dnssec}`      |
-| `tcp://`              | TCP      | `{payload}`                                        |
-| `udp://`              | UDP      | `{payload}`                                        |
+| `dns://`              | DNS      | `{query_name, query_type, recursion, dnssec, target}` |
+| `tcp://`              | TCP      | `{payload, target}`                                |
+| `udp://`              | UDP      | `{payload, target}`                                |
+| `redis://`            | Redis    | `{command, args, target}`                          |
 
 The same plugin script can only target one protocol per test run. A Lua plugin
 that returns DNS tables will not work if `--url` is `http://...`.
@@ -74,7 +75,7 @@ that returns DNS tables will not work if `--url` is `http://...`.
 **HTTP:**
 ```lua
 return {
-    method = "GET",                     -- HTTP method (required)
+    method = "GET",                     -- HTTP method (default: "GET")
     url = "http://example.com/path",    -- full URL (required)
     headers = {{"Key", "Value"}},       -- list of {key, value} pairs (optional)
     body = nil,                         -- string or nil (optional)
@@ -85,8 +86,8 @@ return {
 ```lua
 return {
     query_name = "www.example.com",     -- domain to query (required)
-    query_type = "A",                   -- A, AAAA, MX, CNAME, TXT, NS, SOA, PTR, SRV, ANY (default: "A")
-    recursion = true,                   -- set RD flag (default: true)
+    query_type = "A",                   -- A, AAAA, MX, CNAME, TXT, NS, SOA, PTR, SRV, ANY (default: --dns-query-type)
+    recursion = true,                   -- set RD flag (default: from the test configuration, true)
     dnssec = false,                     -- set DO flag (default: false)
 }
 ```
@@ -94,42 +95,71 @@ return {
 **TCP:**
 ```lua
 return {
-    payload = "PING\r\n",              -- bytes to send (required)
+    payload = "PING\r\n",              -- bytes to send (default: --payload)
 }
 ```
 
 **UDP:**
 ```lua
 return {
-    payload = "PING\r\n",              -- bytes to send (required)
+    payload = "PING\r\n",              -- bytes to send (default: --payload)
 }
 ```
 
-For TCP and UDP, the plugin controls only the payload. Target address, framing
-mode, and response settings come from the test configuration (`--url` and CLI
-flags). The transformer fills in the remaining fields after the plugin generates
-its spec.
+**Redis:**
+```lua
+return {
+    command = "SET",                   -- command name (required)
+    args = {"key", "value"},           -- list of strings (optional)
+}
+```
 
-> **Note on DNS boolean defaults:** When a Lua plugin omits a boolean field like
-> `recursion`, Lua's `nil` coerces to `false`. We handle this correctly for DNS
-> queries: omitting `recursion` defaults to `true` (via `LuaValue::Boolean`
-> matching that distinguishes `nil` from `false`). Plugin authors should still be
-> explicit with boolean fields for clarity.
+Everything else, such as the framing, mode and response settings, comes from the
+test configuration (`--url` and CLI flags).
+
+### Targets
+
+DNS, TCP, UDP and Redis requests go to the `--url` targets in turn. A plugin can
+send a request elsewhere by also returning `target = "HOST:PORT"`. A host name is
+looked up the first time it is used, which blocks that core for the duration of
+the lookup, so prefer IP addresses.
+
+A target is always one address. If a name has several, the first IPv4 address is
+used, or the first one if there is no IPv4 address. To spread load over all of
+them, list the addresses as separate targets.
+
+`init` and `update_targets` both receive the targets exactly as they were
+configured, for example `udp://localhost:9000`.
+
+HTTP plugins always return the full `url`.
+
+### Errors
+
+A test does not start if the plugin cannot be loaded, has no `generate`
+function, or fails in `init`.
+
+A field that is missing takes the default given above. If `generate` fails, omits
+a required field, or returns a field of the wrong type, nothing is sent for that
+slot of the schedule. It is counted as a *generator error*, apart from the
+requests and errors of the target: "Not generated" in the results,
+`generator_errors` in the JSON output and the metrics API, and
+`netanvil_generator_errors_total` in Prometheus. The reason is logged, at a
+decreasing rate if it keeps happening. There is no fallback request.
 
 ### Protocol Support by Plugin Type
 
-| Plugin type | HTTP | DNS | TCP | UDP |
-|-------------|------|-----|-----|-----|
-| Hybrid      | Yes  | No  | No  | No  |
-| Lua (LuaJIT)| Yes | Yes | Yes | Yes |
-| Rhai        | Yes  | Yes | Yes | Yes |
-| WASM        | Yes  | Yes | Yes | Yes |
+| Plugin type | HTTP | DNS | TCP | UDP | Redis |
+|-------------|------|-----|-----|-----|-------|
+| Hybrid      | Yes  | No  | No  | No  | No    |
+| Lua (LuaJIT)| Yes  | Yes | Yes | Yes | Yes   |
+| Rhai        | Yes  | Yes | Yes | Yes | Yes   |
+| WASM        | Yes  | Yes | Yes | Yes | Yes   |
+| JavaScript  | Yes  | Yes | Yes | Yes | Yes   |
 
 Hybrid plugins remain HTTP-only because they produce a declarative
 `GeneratorConfig` with HTTP-specific fields (method, URL patterns, headers). The
-other plugin types use protocol-generic conversion traits (`FromLuaPlugin`,
-`FromRhaiPlugin`, `FromPostcard`) that dispatch to the appropriate spec type
-based on the detected protocol.
+other plugin types share one conversion per protocol (the `PluginSpec` trait), so
+they all accept the same fields.
 
 ### Distributed Mode
 
@@ -952,6 +982,13 @@ UDP (`udp://`):
 { payload = "PING\r\n" }
 ```
 
+Redis (`redis://`):
+```lua
+{ command = "GET", args = {"key"} }
+```
+
+All but HTTP also accept `target = "HOST:PORT"`.
+
 ### Rhai Plugin
 
 Must define a `generate(ctx)` function. The script receives `targets` and
@@ -993,19 +1030,18 @@ update_targets(input_len: i32) -> i32 -- update targets with postcard-encoded li
   | 16     | u64    | session_id   | Valid only if flags bit 1 is set         |
 
 - **Spec output** (guest -> host): `postcard`-encoded struct. The host reads
-  directly from guest memory and deserializes using the appropriate
-  `FromPostcard` impl based on the detected protocol:
+  directly from guest memory and decodes the fields of the detected protocol, in
+  this order:
 
-  | Protocol | Struct fields                                      |
-  |----------|----------------------------------------------------|
-  | HTTP     | `{method, url, headers, body}`                     |
-  | DNS      | `{query_name, query_type, recursion, dnssec}`      |
-  | TCP      | `{payload}` (or `{payload_str}`)                   |
-  | UDP      | `{payload}` (or `{payload_str}`)                   |
+  | Protocol | Fields                                                                     |
+  |----------|----------------------------------------------------------------------------|
+  | HTTP     | `method: String, url: String, headers: Vec<(String, String)>, body: Option<Vec<u8>>` |
+  | DNS      | `query_name: String, query_type: String, recursion: bool, dnssec: bool`    |
+  | TCP, UDP | `payload: Vec<u8>, payload_str: Option<String>` (the text wins if both are set) |
+  | Redis    | `command: String, args: Vec<String>`                                       |
 
-  The postcard encoding works the same regardless of protocol — the host
-  deserializes into `HttpRequestSpec`, `DnsRequestSpec`, `TcpRequestSpec`, or
-  `UdpRequestSpec` depending on the URL scheme.
+  A `target: Option<String>` may follow the fields of any protocol but HTTP. A
+  guest that does not need it can end the output before it.
 
 - **Target lists** (init/update_targets): `postcard`-encoded `Vec<String>`.
 

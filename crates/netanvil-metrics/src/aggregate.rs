@@ -55,6 +55,7 @@ pub struct AggregateMetrics {
     packets_lost: u64,
     // Timeout tracking (composable: sum)
     timeout_count: u64,
+    generator_errors: u64,
     // In-flight tracking (composable: sum for drops, sum for count, max for capacity)
     in_flight_drops: u64,
     in_flight_count: u64,
@@ -100,6 +101,7 @@ impl AggregateMetrics {
             packets_received: 0,
             packets_lost: 0,
             timeout_count: 0,
+            generator_errors: 0,
             in_flight_drops: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,
@@ -199,6 +201,7 @@ impl AggregateMetrics {
 
         // Merge timeout counter
         self.timeout_count += snapshot.timeout_count;
+        self.generator_errors += snapshot.generator_errors;
 
         // Merge in-flight tracking
         self.in_flight_drops += snapshot.in_flight_drops;
@@ -241,6 +244,7 @@ impl AggregateMetrics {
         self.packets_received = 0;
         self.packets_lost = 0;
         self.timeout_count = 0;
+        self.generator_errors = 0;
         self.in_flight_drops = 0;
         self.in_flight_count = 0;
         self.in_flight_capacity = 0;
@@ -422,6 +426,11 @@ impl AggregateMetrics {
         }
     }
 
+    /// Requests that were never sent because the generator failed.
+    pub fn generator_errors(&self) -> u64 {
+        self.generator_errors
+    }
+
     pub fn timeout_count(&self) -> u64 {
         self.timeout_count
     }
@@ -484,6 +493,7 @@ mod tests {
             packets_received: 0,
             packets_lost: 0,
             timeout_count: 0,
+            generator_errors: 0,
             in_flight_drops: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,

@@ -1,8 +1,10 @@
+//! Live state shared between the coordinator and the HTTP handlers.
+
 use std::sync::{Arc, Mutex};
 
 use netanvil_core::ProgressUpdate;
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use netanvil_proto::{MetricsView, TestStatus};
+use netanvil_types::Protocol;
 
 /// Shared state between the coordinator and HTTP server.
 /// Written by the coordinator's on_progress callback, read by GET endpoints.
@@ -19,6 +21,8 @@ struct SharedStateInner {
     pub pushed_signals: Vec<(String, f64)>,
     /// Node identifier, included as a label in Prometheus metrics.
     pub node_id: Option<String>,
+    /// Protocol of the running test, which decides what a target looks like.
+    pub protocol: Option<Protocol>,
 }
 
 impl Default for SharedState {
@@ -37,6 +41,20 @@ impl SharedState {
     /// Set the node identifier for Prometheus metric labels.
     pub fn set_node_id(&self, id: String) {
         self.inner.lock().unwrap().node_id = Some(id);
+    }
+
+    /// Set the protocol of the test that is about to run.
+    pub fn set_protocol(&self, protocol: Protocol) {
+        self.inner.lock().unwrap().protocol = Some(protocol);
+    }
+
+    /// The protocol of the running test. HTTP unless set.
+    pub fn protocol(&self) -> Protocol {
+        self.inner
+            .lock()
+            .unwrap()
+            .protocol
+            .unwrap_or(Protocol::Http)
     }
 
     /// Get the node identifier (if set).
@@ -82,6 +100,7 @@ impl SharedState {
             packets_received: update.packets_received,
             packets_lost: update.packets_lost,
             timeout_count: update.total_timeouts,
+            generator_errors: update.total_generator_errors,
         });
     }
 
@@ -134,112 +153,6 @@ impl Clone for SharedState {
     }
 }
 
-// --- JSON response types ---
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-pub struct TestStatus {
-    pub state: String,
-    pub elapsed_secs: f64,
-    pub remaining_secs: f64,
-    pub target_rps: f64,
-    pub current_rps: f64,
-    pub total_requests: u64,
-    pub total_errors: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct MetricsView {
-    pub current_rps: f64,
-    pub target_rps: f64,
-    pub total_requests: u64,
-    pub total_errors: u64,
-    pub error_rate: f64,
-    pub latency_p50_ms: f64,
-    pub latency_p90_ms: f64,
-    pub latency_p99_ms: f64,
-    pub elapsed_secs: f64,
-    pub remaining_secs: f64,
-    /// Total bytes sent across all cores (cumulative).
-    #[serde(default)]
-    pub bytes_sent: u64,
-    /// Total bytes received across all cores (cumulative).
-    #[serde(default)]
-    pub bytes_received: u64,
-    /// Send throughput in megabits per second.
-    #[serde(default)]
-    pub throughput_send_mbps: f64,
-    /// Receive throughput in megabits per second.
-    #[serde(default)]
-    pub throughput_recv_mbps: f64,
-    /// Cumulative histogram buckets: (upper_bound_seconds, cumulative_count).
-    /// Standard Prometheus bucket boundaries.
-    #[serde(default)]
-    pub latency_buckets: Vec<(f64, u64)>,
-    /// Client/server saturation assessment.
-    #[serde(default)]
-    pub saturation: netanvil_types::SaturationInfo,
-    /// Protocol-level packets sent (cumulative).
-    #[serde(default)]
-    pub packets_sent: u64,
-    /// Protocol-level packets received (cumulative).
-    #[serde(default)]
-    pub packets_received: u64,
-    /// Protocol-level packets declared lost (cumulative).
-    #[serde(default)]
-    pub packets_lost: u64,
-    /// Requests that completed due to timeout (cumulative).
-    /// Tracked separately because timeout "latency" is the timeout duration,
-    /// not the server's response time, and is excluded from the histogram.
-    #[serde(default)]
-    pub timeout_count: u64,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ApiResponse {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl ApiResponse {
-    pub fn success() -> Self {
-        Self {
-            ok: true,
-            error: None,
-        }
-    }
-
-    pub fn error(msg: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            error: Some(msg.into()),
-        }
-    }
-}
-
-// --- JSON request body types ---
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct UpdateRateRequest {
-    pub rps: f64,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct UpdateTargetsRequest {
-    pub targets: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct UpdateMetadataRequest {
-    pub headers: Vec<(String, String)>,
-}
-
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct PushSignalRequest {
-    pub name: String,
-    pub value: f64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +186,7 @@ mod tests {
             packets_received: 0,
             packets_lost: 0,
             total_timeouts: 0,
+            total_generator_errors: 0,
         });
 
         // Verify metrics are populated.

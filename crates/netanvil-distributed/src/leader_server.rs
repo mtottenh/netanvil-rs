@@ -129,6 +129,15 @@ fn format_prometheus(p: &DistributedProgressUpdate) -> String {
     out.push_str("# TYPE netanvil_errors_total counter\n");
     out.push_str(&format!("netanvil_errors_total{label} {total_errors}\n"));
 
+    let generator_errors: u64 = p.per_node.iter().map(|(_, m)| m.generator_errors).sum();
+    out.push_str(
+        "# HELP netanvil_generator_errors_total Requests never sent because the generator failed.\n",
+    );
+    out.push_str("# TYPE netanvil_generator_errors_total counter\n");
+    out.push_str(&format!(
+        "netanvil_generator_errors_total{label} {generator_errors}\n"
+    ));
+
     // -- Gauges --
     out.push_str("# HELP netanvil_request_rate Current aggregate requests per second.\n");
     out.push_str("# TYPE netanvil_request_rate gauge\n");
@@ -249,6 +258,7 @@ mod tests {
                         latency_p90_ms: 15.0,
                         latency_p99_ms: 45.0,
                         timeout_count: 0,
+                        generator_errors: 2,
                         in_flight_drops: 0,
                         in_flight_count: 0,
                         in_flight_capacity: 0,
@@ -267,6 +277,7 @@ mod tests {
                         latency_p90_ms: 12.0,
                         latency_p99_ms: 50.0,
                         timeout_count: 0,
+                        generator_errors: 2,
                         in_flight_drops: 0,
                         in_flight_count: 0,
                         in_flight_capacity: 0,

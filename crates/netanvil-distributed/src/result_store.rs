@@ -25,6 +25,9 @@ pub struct StoredTestEntry {
 pub struct StoredTestResult {
     pub total_requests: u64,
     pub total_errors: u64,
+    /// Requests agents never sent because their generator failed.
+    #[serde(default)]
+    pub generator_errors: u64,
     pub duration_secs: f64,
     pub request_rate: f64,
     pub error_rate: f64,
@@ -92,6 +95,7 @@ impl StoredTestResult {
         Self {
             total_requests: r.total_requests,
             total_errors: r.total_errors,
+            generator_errors: r.generator_errors,
             duration_secs: secs,
             request_rate: r.total_requests as f64 / secs,
             error_rate,
@@ -249,6 +253,7 @@ mod tests {
             started_at: None,
             completed_at: None,
             config_summary: "test".into(),
+            error: None,
         }
     }
 
@@ -287,6 +292,7 @@ mod tests {
             result: Some(StoredTestResult {
                 total_requests: 1000,
                 total_errors: 5,
+                generator_errors: 0,
                 duration_secs: 10.0,
                 request_rate: 100.0,
                 error_rate: 0.005,

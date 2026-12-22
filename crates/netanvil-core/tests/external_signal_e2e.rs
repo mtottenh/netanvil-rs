@@ -4,12 +4,14 @@
 //! A test server reports a "load" metric that scales with received requests.
 //! The PID controller targets load=70 and must adapt the rate accordingly.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::run_test;
+use common::run_test;
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConstraintConfig, ExternalMetricRef, GainsConfig,

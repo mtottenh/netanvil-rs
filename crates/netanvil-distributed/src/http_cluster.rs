@@ -6,6 +6,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use netanvil_proto::{AgentMetrics, ApiResponse, LEADER_START_TIMEOUT};
 use netanvil_types::{
     MetricsFetcher, NetAnvilError, NodeCommander, NodeDiscovery, NodeId, NodeInfo, NodeState,
     RemoteMetrics, TestConfig, TlsConfig,
@@ -97,39 +98,8 @@ impl MetricsFetcher for HttpMetricsFetcher {
         let url = format!("http://{}/metrics", node.addr);
         let resp = self.client.get(&url).send().await.ok()?;
 
-        #[derive(serde::Deserialize)]
-        struct MetricsResp {
-            current_rps: Option<f64>,
-            target_rps: Option<f64>,
-            total_requests: Option<u64>,
-            total_errors: Option<u64>,
-            error_rate: Option<f64>,
-            latency_p50_ms: Option<f64>,
-            latency_p90_ms: Option<f64>,
-            latency_p99_ms: Option<f64>,
-            #[serde(default)]
-            saturation: netanvil_types::SaturationInfo,
-            #[serde(default)]
-            timeout_count: u64,
-        }
-
-        let resp: MetricsResp = resp.json().await.ok()?;
-
-        Some(RemoteMetrics {
-            node_id: node.id.clone(),
-            current_rps: resp.current_rps.unwrap_or(0.0),
-            target_rps: resp.target_rps.unwrap_or(0.0),
-            total_requests: resp.total_requests.unwrap_or(0),
-            total_errors: resp.total_errors.unwrap_or(0),
-            error_rate: resp.error_rate.unwrap_or(0.0),
-            latency_p50_ms: resp.latency_p50_ms.unwrap_or(0.0),
-            latency_p90_ms: resp.latency_p90_ms.unwrap_or(0.0),
-            latency_p99_ms: resp.latency_p99_ms.unwrap_or(0.0),
-            timeout_count: resp.timeout_count,
-            in_flight_drops: resp.saturation.in_flight_drops,
-            in_flight_count: resp.saturation.in_flight_count,
-            in_flight_capacity: resp.saturation.in_flight_capacity,
-        })
+        let metrics: AgentMetrics = resp.json().await.ok()?;
+        Some(metrics.into_remote(node.id.clone()))
     }
 }
 
@@ -139,6 +109,8 @@ pub struct HttpNodeCommander {
 }
 
 impl HttpNodeCommander {
+    /// `timeout` applies to every command but the start of a test, which has
+    /// to be given [longer](LEADER_START_TIMEOUT).
     pub fn new(timeout: Duration) -> Self {
         let client = reqwest::Client::builder()
             .timeout(timeout)
@@ -151,13 +123,15 @@ impl HttpNodeCommander {
 impl NodeCommander for HttpNodeCommander {
     async fn start_test(&self, node: &NodeInfo, config: &TestConfig) -> Result<(), NetAnvilError> {
         let url = format!("http://{}/test/start", node.addr);
-        self.client
+        let response = self
+            .client
             .post(&url)
+            .timeout(LEADER_START_TIMEOUT)
             .json(config)
             .send()
             .await
             .map_err(|e| NetAnvilError::Other(format!("start_test {}: {e}", node.id)))?;
-        Ok(())
+        check_started(node, response).await
     }
 
     async fn set_rate(&self, node: &NodeInfo, rps: f64) -> Result<(), NetAnvilError> {
@@ -182,6 +156,22 @@ impl NodeCommander for HttpNodeCommander {
     }
 }
 
+/// An agent answers a test it will not run with an error status and the reason.
+async fn check_started(node: &NodeInfo, response: reqwest::Response) -> Result<(), NetAnvilError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let reason = match response.json::<ApiResponse>().await {
+        Ok(ApiResponse { error: Some(e), .. }) => e,
+        _ => "no reason given".into(),
+    };
+    Err(NetAnvilError::Other(format!(
+        "agent {} did not start the test ({status}): {reason}",
+        node.id
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // mTLS implementations
 // ---------------------------------------------------------------------------
@@ -201,13 +191,15 @@ impl MtlsNodeCommander {
 impl NodeCommander for MtlsNodeCommander {
     async fn start_test(&self, node: &NodeInfo, config: &TestConfig) -> Result<(), NetAnvilError> {
         let url = format!("https://{}/test/start", node.addr);
-        self.client
+        let response = self
+            .client
             .post(&url)
+            .timeout(LEADER_START_TIMEOUT)
             .json(config)
             .send()
             .await
             .map_err(|e| NetAnvilError::Other(format!("mTLS start_test {}: {e}", node.id)))?;
-        Ok(())
+        check_started(node, response).await
     }
 
     async fn set_rate(&self, node: &NodeInfo, rps: f64) -> Result<(), NetAnvilError> {
@@ -249,39 +241,8 @@ impl MetricsFetcher for MtlsMetricsFetcher {
         let url = format!("https://{}/metrics", node.addr);
         let resp = self.client.get(&url).send().await.ok()?;
 
-        #[derive(serde::Deserialize)]
-        struct MetricsResp {
-            current_rps: Option<f64>,
-            target_rps: Option<f64>,
-            total_requests: Option<u64>,
-            total_errors: Option<u64>,
-            error_rate: Option<f64>,
-            latency_p50_ms: Option<f64>,
-            latency_p90_ms: Option<f64>,
-            latency_p99_ms: Option<f64>,
-            #[serde(default)]
-            saturation: netanvil_types::SaturationInfo,
-            #[serde(default)]
-            timeout_count: u64,
-        }
-
-        let resp: MetricsResp = resp.json().await.ok()?;
-
-        Some(RemoteMetrics {
-            node_id: node.id.clone(),
-            current_rps: resp.current_rps.unwrap_or(0.0),
-            target_rps: resp.target_rps.unwrap_or(0.0),
-            total_requests: resp.total_requests.unwrap_or(0),
-            total_errors: resp.total_errors.unwrap_or(0),
-            error_rate: resp.error_rate.unwrap_or(0.0),
-            latency_p50_ms: resp.latency_p50_ms.unwrap_or(0.0),
-            latency_p90_ms: resp.latency_p90_ms.unwrap_or(0.0),
-            latency_p99_ms: resp.latency_p99_ms.unwrap_or(0.0),
-            timeout_count: resp.timeout_count,
-            in_flight_drops: resp.saturation.in_flight_drops,
-            in_flight_count: resp.saturation.in_flight_count,
-            in_flight_capacity: resp.saturation.in_flight_capacity,
-        })
+        let metrics: AgentMetrics = resp.json().await.ok()?;
+        Some(metrics.into_remote(node.id.clone()))
     }
 }
 
@@ -364,7 +325,7 @@ async fn probe_node_info(client: &reqwest::Client, addr: &str) -> Option<NodeInf
 
 /// Build an async reqwest client with mTLS.
 fn build_mtls_client(tls: &TlsConfig) -> Result<reqwest::Client, String> {
-    let client_config = netanvil_api::build_client_config(tls)?;
+    let client_config = netanvil_proto::build_client_config(tls)?;
 
     reqwest::Client::builder()
         .use_preconfigured_tls((*client_config).clone())

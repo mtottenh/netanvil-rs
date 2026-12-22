@@ -18,17 +18,20 @@
 //!
 //! # Shared types
 //!
-//! The `types` and `error` modules are public so that Lua crates can reuse
-//! `PluginRequestContext`, `PluginHttpRequestSpec`, and `PluginError`.
+//! The `types`, `spec` and `error` modules are public so that the script
+//! runtimes in other crates can reuse them. `spec` is the only place that
+//! knows what a plugin may return for each protocol.
 
 pub mod error;
 pub mod hybrid;
 pub mod rhai_runtime;
+pub mod spec;
 pub mod types;
 pub mod wasm;
 
 pub use error::{PluginError, Result};
 pub use hybrid::{GeneratorConfig, HybridGenerator, WeightedPattern};
-pub use rhai_runtime::{FromRhaiPlugin, RhaiGenerator};
-pub use types::{FromPostcard, ResponseConfig};
+pub use rhai_runtime::RhaiGenerator;
+pub use spec::{OutputFields, PluginSetup, PluginSpec, SpecBuilder};
+pub use types::ResponseConfig;
 pub use wasm::{compile_wasm_module, WasmGenerator};

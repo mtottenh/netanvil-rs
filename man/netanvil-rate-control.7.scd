@@ -71,6 +71,7 @@ invocation.
 	_0s:100,5s:500,10s:200_ starts at 100 RPS, jumps to 500 RPS at t=5s,
 	and drops to 200 RPS at t=10s. Offsets accept duration syntax
 	(_s_, _ms_, _m_).
+	A rate of 0 pauses the load until the next step.
 
 # PID MODE
 

@@ -9,16 +9,8 @@ description = "HTTP control API for netanvil-rs load testing"
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
-netanvil-http = { workspace = true }
-netanvil-tcp = { workspace = true }
-netanvil-udp = { workspace = true }
-netanvil-dns = { workspace = true }
-netanvil-redis = { workspace = true }
-netanvil-plugin = { workspace = true }
-netanvil-plugin-luajit = { workspace = true }
-netanvil-plugin-v8 = { workspace = true, optional = true }
+netanvil-proto = { workspace = true }
 axum = { workspace = true }
-axum-server = { workspace = true }
 tokio = { workspace = true }
 utoipa = { workspace = true }
 utoipa-scalar = { workspace = true }
@@ -26,18 +18,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
-hostname = "0.4"
-rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
-webpki-roots = "0.26"
-tokio-rustls = "0.26"
-x509-parser = "0.16"
-http = { workspace = true }
-tower = "0.5"
-pin-project-lite = "0.2"
-
-[features]
-v8 = ["netanvil-plugin-v8"]
 
 [dev-dependencies]
 netanvil-http = { workspace = true }

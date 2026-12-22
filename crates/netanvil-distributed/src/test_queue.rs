@@ -31,6 +31,9 @@ struct QueueInner {
     all_tests: Vec<TestInfo>,
     /// Result store for persistence.
     store: ResultStore,
+    /// Result of the last completed test. Tests queued without a spec are not
+    /// in the store.
+    latest_result: Option<(TestId, StoredTestResult)>,
 }
 
 struct QueueEntry {
@@ -97,21 +100,25 @@ impl TestQueue {
                 running: None,
                 all_tests,
                 store,
+                latest_result: None,
             })),
         }
     }
 
     /// Enqueue a test from a `TestSpec` (API path).
-    /// Converts to `TestConfig` immediately so validation happens at enqueue time.
+    /// Fails without queueing anything when the spec is not a valid test.
     pub fn enqueue(&self, spec: TestSpec) -> Result<TestId, String> {
         let config = spec.clone().into_config().map_err(|e| e.to_string())?;
         let summary = spec.summary();
+        config.validate().map_err(|e| e.to_string())?;
         Ok(self.enqueue_inner(config, Some(spec), summary))
     }
 
     /// Enqueue a test from a pre-built `TestConfig` (one-shot CLI path).
-    pub fn enqueue_config(&self, config: TestConfig, summary: String) -> TestId {
-        self.enqueue_inner(config, None, summary)
+    /// Fails without queueing anything when the configuration is not valid.
+    pub fn enqueue_config(&self, config: TestConfig, summary: String) -> Result<TestId, String> {
+        config.validate().map_err(|e| e.to_string())?;
+        Ok(self.enqueue_inner(config, None, summary))
     }
 
     fn enqueue_inner(&self, config: TestConfig, spec: Option<TestSpec>, summary: String) -> TestId {
@@ -125,6 +132,7 @@ impl TestQueue {
             started_at: None,
             completed_at: None,
             config_summary: summary,
+            error: None,
         };
 
         let mut inner = self.inner.lock().unwrap();
@@ -169,6 +177,15 @@ impl TestQueue {
     /// Get the full stored entry (including result) for a test.
     pub fn get_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         self.inner.lock().unwrap().store.load_entry(id)
+    }
+
+    /// Get the result of a completed test.
+    pub fn get_result(&self, id: &TestId) -> Option<StoredTestResult> {
+        let inner = self.inner.lock().unwrap();
+        match &inner.latest_result {
+            Some((latest, result)) if latest == id => Some(result.clone()),
+            _ => inner.store.load_entry(id)?.result,
+        }
     }
 
     /// Get live progress for the currently running test.
@@ -297,6 +314,7 @@ impl TestQueue {
                     started_at: None,
                     completed_at: Some(now_str),
                     config_summary: entry.summary,
+                    error: None,
                 };
                 let stored = StoredTestEntry {
                     info,
@@ -398,39 +416,45 @@ impl TestQueue {
         ))
     }
 
-    /// Mark a test as completed with results. Called by the scheduler thread.
-    fn mark_completed(&self, id: &TestId, result: &DistributedTestResult, status: TestStatus) {
+    /// Record how a test ended. Called by the scheduler thread.
+    fn mark_finished(&self, id: &TestId, outcome: Result<DistributedTestResult, String>) {
         let mut inner = self.inner.lock().unwrap();
         let now = SystemTime::now();
 
-        // Clear running state.
-        if inner.running.as_ref().map(|r| &r.id) == Some(id) {
-            let running = inner.running.take().unwrap();
+        if inner.running.as_ref().map(|r| &r.id) != Some(id) {
+            return;
+        }
+        let Some(running) = inner.running.take() else {
+            return;
+        };
+        let (status, result, error) = match outcome {
+            Ok(r) => (
+                TestStatus::Completed,
+                Some(StoredTestResult::from_distributed(&r)),
+                None,
+            ),
+            Err(e) => (TestStatus::Failed, None, Some(e)),
+        };
 
-            // Update all_tests.
-            if let Some(info) = inner.all_tests.iter_mut().find(|i| i.id == *id) {
-                info.status = status;
-                info.completed_at = Some(format_timestamp(now));
-            }
+        if let Some(info) = inner.all_tests.iter_mut().find(|i| i.id == *id) {
+            info.status = status;
+            info.completed_at = Some(format_timestamp(now));
+            info.error = error.clone();
+        }
+        inner.latest_result = result.clone().map(|r| (id.clone(), r));
 
-            // Persist result (only if we have a spec for serialization).
-            if let Some(spec) = running.spec {
-                let stored_result = StoredTestResult::from_distributed(result);
-                let info = TestInfo {
-                    id: id.clone(),
-                    status,
-                    created_at: format_timestamp(running.created_at),
-                    started_at: Some(format_timestamp(running.started_at)),
-                    completed_at: Some(format_timestamp(now)),
-                    config_summary: running.config_summary,
-                };
-                let entry = StoredTestEntry {
-                    info,
-                    spec,
-                    result: Some(stored_result),
-                };
-                let _ = inner.store.save(&entry);
-            }
+        // Persist result (only if we have a spec for serialization).
+        if let Some(spec) = running.spec {
+            let info = TestInfo {
+                id: id.clone(),
+                status,
+                created_at: format_timestamp(running.created_at),
+                started_at: Some(format_timestamp(running.started_at)),
+                completed_at: Some(format_timestamp(now)),
+                config_summary: running.config_summary,
+                error,
+            };
+            let _ = inner.store.save(&StoredTestEntry { info, spec, result });
         }
     }
 
@@ -474,27 +498,16 @@ impl TestQueue {
                         )
                         .await;
 
-                    match result {
-                        Ok(r) => {
-                            tracing::info!(
-                                test_id = %id,
-                                total_requests = r.total_requests,
-                                total_errors = r.total_errors,
-                                "test completed"
-                            );
-                            self.mark_completed(&id, &r, TestStatus::Completed);
-                        }
-                        Err(e) => {
-                            tracing::error!(test_id = %id, error = %e, "test failed");
-                            let empty = DistributedTestResult {
-                                total_requests: 0,
-                                total_errors: 0,
-                                duration: std::time::Duration::ZERO,
-                                nodes: vec![],
-                            };
-                            self.mark_completed(&id, &empty, TestStatus::Failed);
-                        }
+                    match &result {
+                        Ok(r) => tracing::info!(
+                            test_id = %id,
+                            total_requests = r.total_requests,
+                            total_errors = r.total_errors,
+                            "test completed"
+                        ),
+                        Err(e) => tracing::error!(test_id = %id, error = %e, "test failed"),
                     }
+                    self.mark_finished(&id, result);
                 }
             }
         }
@@ -584,7 +597,7 @@ impl TestQueue {
             .await
         };
 
-        Ok(result)
+        result.map_err(|e| e.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -598,7 +611,7 @@ impl TestQueue {
         hold_rx: flume::Receiver<HoldCommand>,
         ctrl_update_rx: flume::Receiver<ControllerUpdateCommand>,
         ctrl_info_rx: flume::Receiver<flume::Sender<ControllerView>>,
-    ) -> DistributedTestResult
+    ) -> netanvil_types::Result<DistributedTestResult>
     where
         D: netanvil_types::NodeDiscovery,
         M: netanvil_types::MetricsFetcher,

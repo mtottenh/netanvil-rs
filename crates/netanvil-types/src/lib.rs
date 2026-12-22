@@ -3,7 +3,6 @@
 //! This crate defines the contracts between all other crates.
 //! It has no runtime dependency (no compio, no tokio).
 
-pub mod command;
 pub mod config;
 pub mod controller;
 pub mod distributed;
@@ -12,22 +11,26 @@ pub mod dns_spec;
 pub mod error;
 pub mod metrics;
 pub mod node;
+pub mod parse;
+mod rate_validation;
 pub mod redis_spec;
 pub mod request;
+pub mod target;
 pub mod tcp_spec;
 pub mod traits;
 pub mod udp_spec;
+mod validation;
 
-pub use command::{ScheduledRequest, TimerCommand, WorkerCommand};
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
-    EventLogOutput, ExternalConstraintConfig, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
-    HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef, MissingSignalBehavior,
-    PluginConfig, PluginType, ProtocolConfig, RateChangeLimitsConfig, RateConfig,
-    ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
-    SignalDirection, SmootherConfig, TargetMetric, TestConfig, ThresholdConstraintConfig,
-    ThresholdSource, TlsConfig, WarmupConfig,
+    DnsProtocolConfig, EventLogOutput, ExternalConstraintConfig, ExternalMetricRef,
+    FloorPolicyConfig, GainsConfig, HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef,
+    MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
+    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
+    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsConfig,
+    UdpProtocolConfig, WarmupConfig,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use distributed::{MetricsFetcher, NodeCommander, NodeDiscovery, RemoteMetrics};
@@ -35,21 +38,23 @@ pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
-    CpuAffinityCounters, HealthCounters, MetricsSnapshot, MetricsSummary, PacketCounterDeltas,
-    RateDecision, SaturationAssessment, SaturationInfo, TcpHealthCounters, TcpHealthSnapshot,
+    MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment,
+    SaturationInfo, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
+pub use parse::ParseError;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
     ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
-    EventRecorder, HttpGenerator, HttpTransformer, MetricsCollector, NoopEventRecorder,
-    NoopPacketSource, PacketCounterSource, RateController, RequestExecutor, RequestGenerator,
-    RequestScheduler, RequestTransformer,
+    EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector,
+    NoopEventRecorder, NoopPacketSource, PacketCounterSource, RateController, RequestExecutor,
+    RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
+pub use validation::{check_rps, MAX_RPS, MIN_RPS};
 
 #[cfg(test)]
 mod tests {
@@ -164,6 +169,7 @@ mod tests {
             latency_p90_ms: 8.0,
             latency_p99_ms: 25.0,
             timeout_count: 0,
+            generator_errors: 0,
             in_flight_drops: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,

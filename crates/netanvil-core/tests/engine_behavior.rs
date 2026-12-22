@@ -1,6 +1,8 @@
+mod common;
+
 use std::time::Duration;
 
-use netanvil_core::run_test;
+use common::run_test;
 use netanvil_types::{
     ConnectionConfig, ExecutionResult, HttpRequestSpec, RateConfig, RequestContext,
     RequestExecutor, TestConfig, TimingBreakdown,

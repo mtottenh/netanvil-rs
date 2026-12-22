@@ -106,7 +106,9 @@ Each I/O worker runs the same pipeline per request:
 
 1. **Generate** — `RequestGenerator::generate()` produces a protocol-specific
    request spec (HTTP, TCP, UDP, DNS, or Redis). Generators may be native Rust
-   or a plugin runtime (Lua, WASM, V8, Rhai).
+   or a plugin runtime (Lua, WASM, V8, Rhai). When a generator returns an error,
+   the worker counts it with `MetricsCollector::record_generator_error()` and
+   sends nothing; the remaining steps are skipped.
 
 2. **Transform** — `RequestTransformer::transform()` modifies the spec. Used
    for injecting headers, applying connection policies, or bandwidth
@@ -169,8 +171,12 @@ implementations (generator, transformer, executor) in its own crate:
 | Redis | `netanvil-redis` | TCP-based RESP protocol |
 
 The protocol is selected by the URL scheme (`http://`, `tcp://`, `udp://`,
-`dns://`, `redis://`). The CLI and harness crate handle protocol detection and
-wiring the correct generator/transformer/executor factories.
+`dns://`, `redis://`). `netanvil-runner` is the only place that chooses the
+generator, transformer and executor for a `TestConfig`. The CLI's `test`
+command and the agent both call it, so a configuration runs the same way in
+either. Before the test counts as started it validates the configuration,
+resolves host names, and loads the plugin and TLS files; any failure is
+returned to the caller.
 
 ## Plugin system
 
@@ -178,6 +184,9 @@ Plugins implement `RequestGenerator` and replace the default native generator.
 The I/O worker does not know whether generation is native or scripted — it
 calls `generator.generate(context)` either way. Plugins are instantiated
 per-core (one instance per I/O worker) to maintain the shared-nothing model.
+Every runtime reads the script's output through the `OutputFields` trait and
+every protocol turns that output into its request through `PluginSpec`, so a new
+runtime supports all protocols at once.
 
 | Runtime | Crate | Notes |
 |---------|-------|-------|
@@ -192,18 +201,26 @@ See [plugins.md](plugins.md) for the user-facing plugin guide.
 
 ## Control API
 
-The `netanvil-api` crate provides an axum-based HTTP server in two modes:
+There are two axum-based HTTP servers:
 
-**Standalone control server** — started with `--api-port` during a local test.
-Exposes live metrics, mid-test rate changes, target/header updates, and signal
+**Standalone control server** (`netanvil-api`) — started with `--api-port`
+during a local test. Exposes live metrics, mid-test rate changes, target/header updates, and signal
 injection.
 
-**Agent server** — started with `netanvil-cli agent`. A long-lived process
+**Agent server** (`netanvil-agent`) — started with `netanvil-cli agent`. A long-lived process
 that accepts test commands from a distributed leader or manual operator. Same
 endpoints, plus `POST /test/start` and `POST /stop` for lifecycle management.
+`POST /test/start` answers once the test is running: 400 with the reason if the
+configuration cannot run on this node, 409 if a test is already running. A test
+that is not running after 30 seconds, or whose client goes away before that, is
+abandoned: it generates no load and the node is free for the next one. A panic
+ends the test, not the agent. After a failure `GET /test/result` returns 404 with
+the reason.
 
 Key endpoints: `GET /metrics`, `GET /metrics/prometheus`, `PUT /rate`,
 `PUT /targets`, `PUT /headers`, `PUT /signal`, `GET /info`, `GET /status`.
+Rates sent to `PUT /rate` and `PUT /hold` must be 0, which pauses the load, or
+within the limits that apply to a test configuration.
 TLS with client certificate verification is supported for distributed
 deployments.
 
@@ -212,6 +229,20 @@ coordinator writes metrics and status each tick via its progress callback; API
 handlers read from it. Push signals flow the other direction.
 
 ## Distributed testing
+
+The leader validates a test when it is submitted and rejects it with a precise
+error instead of queueing it. What only an agent can check, such as loading the
+plugin, is reported by the agent when the leader starts the test.
+
+Every agent has to take part. If one cannot be reached or does not start the
+test, the leader stops it on the others and the test fails with an error that
+names those agents and their reasons. Running on fewer nodes than asked for would
+give results that look valid but are not comparable. The leader waits longer for
+an answer (40 seconds) than an agent takes to give up on a start, so an agent
+never generates load for a leader that no longer listens.
+
+An agent's share of a very low rate can be too small to schedule. It then gets a
+rate of 0 and waits until its share is large enough.
 
 Multiple nodes can coordinate as a test cluster without modifying any core
 types. The pattern is recursive: a `DistributedCoordinator` wraps remote agent
@@ -250,30 +281,44 @@ secured clusters.
 ## Crate structure
 
 ```
-netanvil-types          Traits and data types. Zero runtime dependencies.
+netanvil-types          Traits, data types, TestConfig parsing and validation.
+netanvil-proto          Leader/agent messages and mTLS setup.
 netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
-netanvil-http           HTTP executor (compio + cyper + hyper).
+netanvil-http           HTTP executor (compio + cyper + hyper), generator, transformers.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
-netanvil-api            Control API server (axum, standalone + agent mode).
+netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).
 netanvil-plugin-luajit  LuaJIT per-request generator.
 netanvil-plugin-lua54   Lua 5.4 per-request generator (excluded from default build).
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
-netanvil-test-servers   Embeddable TCP/UDP/DNS echo servers for testing.
-netanvil-harness        Test orchestration, config building, protocol detection.
+netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
+netanvil-runner         Turns a TestConfig into a running test.
+netanvil-agent          Remotely controlled node: runs tests on request.
 netanvil-cli            CLI entry point.
 ```
 
-Dependencies flow downward: `cli` depends on everything, `core` depends on
-`types` and `metrics`, protocol crates depend on `types`, plugin crates depend
-on `types` and `plugin`. The dependency graph is in the workspace `Cargo.toml`.
+Dependencies flow in one direction:
+
+```
+types ── proto
+  └───── metrics ── core
+core, protocol crates, plugin crates, events ── runner
+core, proto ── api
+runner, api, proto ── agent
+core, proto ── distributed
+everything ── cli
+```
+
+`netanvil-distributed` must not depend on `runner` or on any protocol or plugin
+crate: the leader only validates and forwards a test. `cargo tree -p
+netanvil-distributed -e normal` shows whether that holds.
 
 ## Extension points
 
@@ -281,8 +326,9 @@ Every feature is a trait implementation, a decorator, or a new coordinator
 layer:
 
 - New rate control strategy → `impl RateController`
-- New protocol → generator + transformer + executor in a new crate
-- New plugin runtime → `impl RequestGenerator` in a new crate
+- New protocol → generator + transformer + executor in a new crate, a
+  `ProtocolConfig` variant, and an arm in `netanvil-runner`
+- New plugin runtime → `impl RequestGenerator` for every `PluginSpec` in a new crate
 - New scheduling discipline → `impl RequestScheduler`
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`

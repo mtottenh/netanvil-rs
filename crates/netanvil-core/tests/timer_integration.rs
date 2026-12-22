@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
 use netanvil_core::timer_thread::{self, FIRE_CHANNEL_CAPACITY};
-use netanvil_core::{ConstantRateScheduler, NoopTransformer, SimpleGenerator};
+use netanvil_core::{ConstantRateScheduler, ScheduledRequest, TimerCommand};
+use netanvil_http::{NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     EventRecorder, ExecutionResult, HttpRequestSpec, MetricsSnapshot, NoopEventRecorder,
-    RequestContext, RequestExecutor, RequestScheduler, ScheduledRequest, TimerCommand,
-    TimingBreakdown,
+    RequestContext, RequestExecutor, RequestScheduler, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use netanvil_types::parse::parse_duration;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig, GainsConfig, HttpVersion,
     PluginConfig, ProtocolConfig, RateConfig, SchedulerConfig, SetpointConstraintConfig,
@@ -300,10 +301,10 @@ impl TestSpec {
     /// and filling in daemon-level defaults.
     pub fn into_config(self) -> Result<TestConfig, SpecError> {
         let duration = parse_duration(&self.duration)
-            .map_err(|e| SpecError(format!("invalid duration '{}': {e}", self.duration)))?;
+            .map_err(|e| SpecError(format!("invalid duration: {e}")))?;
 
         let timeout = parse_duration(&self.timeout)
-            .map_err(|e| SpecError(format!("invalid timeout '{}': {e}", self.timeout)))?;
+            .map_err(|e| SpecError(format!("invalid timeout: {e}")))?;
 
         let rate = convert_rate(self.rate)?;
 
@@ -374,7 +375,7 @@ fn convert_rate(spec: RateSpecConfig) -> Result<RateConfig, SpecError> {
             let mut parsed = Vec::with_capacity(steps.len());
             for (dur_str, rps) in steps {
                 let d = parse_duration(&dur_str)
-                    .map_err(|e| SpecError(format!("invalid step duration '{dur_str}': {e}")))?;
+                    .map_err(|e| SpecError(format!("invalid step duration: {e}")))?;
                 parsed.push((d, rps));
             }
             Ok(RateConfig::Step { steps: parsed })
@@ -387,9 +388,8 @@ fn convert_rate(spec: RateSpecConfig) -> Result<RateConfig, SpecError> {
         } => {
             let warmup = match warmup {
                 Some(w) => {
-                    let d = parse_duration(&w.duration).map_err(|e| {
-                        SpecError(format!("invalid warmup duration '{}': {e}", w.duration))
-                    })?;
+                    let d = parse_duration(&w.duration)
+                        .map_err(|e| SpecError(format!("invalid warmup duration: {e}")))?;
                     Some(WarmupConfig {
                         rps: w.rps,
                         duration: d,
@@ -441,11 +441,8 @@ fn convert_gains_spec(spec: GainsSpecConfig) -> Result<GainsConfig, SpecError> {
             autotune_duration,
             smoothing,
         } => {
-            let d = parse_duration(&autotune_duration).map_err(|e| {
-                SpecError(format!(
-                    "invalid autotune_duration '{autotune_duration}': {e}"
-                ))
-            })?;
+            let d = parse_duration(&autotune_duration)
+                .map_err(|e| SpecError(format!("invalid autotune_duration: {e}")))?;
             Ok(GainsConfig::Auto {
                 autotune_duration: d,
                 smoothing,
@@ -453,45 +450,6 @@ fn convert_gains_spec(spec: GainsSpecConfig) -> Result<GainsConfig, SpecError> {
         }
         GainsSpecConfig::Manual { kp, ki, kd } => Ok(GainsConfig::Manual { kp, ki, kd }),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Duration parsing (self-contained, no external dependency)
-// ---------------------------------------------------------------------------
-
-/// Parse a human-readable duration string.
-///
-/// Supported formats: `"500ms"`, `"30s"`, `"5m"`, `"1h"`, or bare number
-/// (interpreted as seconds).
-fn parse_duration(s: &str) -> Result<Duration, String> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Err("empty duration string".into());
-    }
-
-    if let Some(ms) = s.strip_suffix("ms") {
-        let n: u64 = ms
-            .parse()
-            .map_err(|_| format!("invalid milliseconds: {ms}"))?;
-        return Ok(Duration::from_millis(n));
-    }
-    if let Some(h) = s.strip_suffix('h') {
-        let n: f64 = h.parse().map_err(|_| format!("invalid hours: {h}"))?;
-        return Ok(Duration::from_secs_f64(n * 3600.0));
-    }
-    if let Some(m) = s.strip_suffix('m') {
-        let n: f64 = m.parse().map_err(|_| format!("invalid minutes: {m}"))?;
-        return Ok(Duration::from_secs_f64(n * 60.0));
-    }
-    if let Some(secs) = s.strip_suffix('s') {
-        let n: f64 = secs
-            .parse()
-            .map_err(|_| format!("invalid seconds: {secs}"))?;
-        return Ok(Duration::from_secs_f64(n));
-    }
-    // Bare number = seconds.
-    let n: f64 = s.parse().map_err(|_| format!("invalid duration: {s}"))?;
-    Ok(Duration::from_secs_f64(n))
 }
 
 // ---------------------------------------------------------------------------
@@ -532,6 +490,9 @@ pub struct TestInfo {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
     pub config_summary: String,
+    /// Why the test failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// ISO 8601 timestamp from SystemTime (no chrono dependency).
@@ -553,17 +514,6 @@ mod tests {
         let id = TestId::generate();
         assert!(id.0.starts_with("t-"), "got: {}", id.0);
         assert_eq!(id.0.len(), 22, "got: {}", id.0); // t-YYYYMMDD-HHMMSS-XXXX
-    }
-
-    #[test]
-    fn test_parse_durations() {
-        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
-        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
-        assert_eq!(parse_duration("5m").unwrap(), Duration::from_secs(300));
-        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
-        assert_eq!(parse_duration("60").unwrap(), Duration::from_secs(60));
-        assert!(parse_duration("").is_err());
-        assert!(parse_duration("abc").is_err());
     }
 
     #[test]

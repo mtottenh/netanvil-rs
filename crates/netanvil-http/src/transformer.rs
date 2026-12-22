@@ -1,10 +1,12 @@
+//! HTTP request transformers: static headers and connection policy.
+
 use std::cell::RefCell;
 
 use netanvil_types::{ConnectionPolicy, HttpRequestSpec, RequestContext, RequestTransformer};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
-use crate::lifecycle::LifecycleCounter;
+use netanvil_sampling::LifecycleCounter;
 
 /// Transformer that passes requests through unchanged.
 pub struct NoopTransformer;
@@ -152,4 +154,26 @@ impl RequestTransformer for ConnectionPolicyTransformer {
     fn update_metadata(&self, headers: Vec<(String, String)>) {
         self.inner.update_metadata(headers);
     }
+}
+
+/// Per-core factory for [`netanvil_types::RequestTransformer`]s over HTTP requests.
+pub type HttpTransformerFactory =
+    Box<dyn Fn(usize) -> Box<dyn RequestTransformer<Spec = HttpRequestSpec>> + Send>;
+
+/// Factory for the transformer chain that applies `headers` and `policy`.
+pub fn transformer_factory(
+    headers: Vec<(String, String)>,
+    policy: ConnectionPolicy,
+) -> HttpTransformerFactory {
+    Box::new(move |_core_id| {
+        let base: Box<dyn RequestTransformer<Spec = HttpRequestSpec>> = if headers.is_empty() {
+            Box::new(NoopTransformer)
+        } else {
+            Box::new(HeaderTransformer::new(headers.clone()))
+        };
+        match &policy {
+            ConnectionPolicy::KeepAlive => base,
+            policy => Box::new(ConnectionPolicyTransformer::new(base, policy.clone())),
+        }
+    })
 }

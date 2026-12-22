@@ -87,7 +87,7 @@ fn bench_v8_generate(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -175,7 +175,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(gen.generate(&ctx));
+                black_box(gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -190,7 +190,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(gen_resp.generate(&ctx));
+                black_box(gen_resp.generate(&ctx).unwrap());
                 let result = make_result(i, false);
                 black_box(gen_resp.on_response(&result));
             }
@@ -207,7 +207,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(gen_resp_hdr.generate(&ctx));
+                black_box(gen_resp_hdr.generate(&ctx).unwrap());
                 let result = make_result(i, true);
                 black_box(gen_resp_hdr.on_response(&result));
             }

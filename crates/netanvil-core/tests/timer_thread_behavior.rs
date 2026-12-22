@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use netanvil_core::timer_thread::{self, FIRE_CHANNEL_CAPACITY};
 use netanvil_core::ConstantRateScheduler;
 use netanvil_core::PoissonScheduler;
-use netanvil_types::{RequestScheduler, ScheduledRequest, TimerCommand};
+use netanvil_core::{ScheduledRequest, TimerCommand};
+use netanvil_types::RequestScheduler;
 
 /// Helper: run the timer loop in a background thread, return the handle
 /// and a vec of fire receivers.
@@ -174,7 +175,9 @@ fn timer_target_update_forwarded_to_all_workers() {
     // Send target update, then stop
     std::thread::sleep(Duration::from_millis(100));
     cmd_tx
-        .send(TimerCommand::UpdateTargets(vec!["http://new.test/".into()]))
+        .send(TimerCommand::UpdateTargets(
+            vec!["http://new.test/".to_string()].into(),
+        ))
         .unwrap();
     std::thread::sleep(Duration::from_millis(100));
     cmd_tx.send(TimerCommand::Stop).unwrap();

@@ -1,0 +1,17 @@
+[package]
+name = "netanvil-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wire types and TLS setup shared by the netanvil-rs leader and agents"
+
+[dependencies]
+netanvil-types = { workspace = true, features = ["openapi"] }
+serde = { workspace = true }
+utoipa = { workspace = true }
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pemfile = "2"
+
+[dev-dependencies]
+serde_json = { workspace = true }

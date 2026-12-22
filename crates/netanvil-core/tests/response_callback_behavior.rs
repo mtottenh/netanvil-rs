@@ -8,11 +8,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
-use netanvil_core::NoopTransformer;
+use netanvil_core::ScheduledRequest;
+use netanvil_http::NoopTransformer;
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     EventRecorder, ExecutionResult, HttpRequestSpec, MetricsCollector, NoopEventRecorder,
-    RequestContext, RequestExecutor, RequestGenerator, ScheduledRequest, TimingBreakdown,
+    RequestContext, RequestExecutor, RequestGenerator, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,13 +80,16 @@ impl ResponseCapturingGenerator {
 impl RequestGenerator for ResponseCapturingGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, _ctx: &RequestContext) -> HttpRequestSpec {
-        HttpRequestSpec {
+    fn generate(
+        &mut self,
+        _ctx: &RequestContext,
+    ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
+        Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: self.targets.first().cloned().unwrap_or_default(),
             headers: vec![],
             body: None,
-        }
+        })
     }
 
     fn on_response(&mut self, result: &ExecutionResult) {
@@ -109,13 +113,16 @@ struct NoResponseGenerator;
 impl RequestGenerator for NoResponseGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, _ctx: &RequestContext) -> HttpRequestSpec {
-        HttpRequestSpec {
+    fn generate(
+        &mut self,
+        _ctx: &RequestContext,
+    ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
+        Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://localhost".into(),
             headers: vec![],
             body: None,
-        }
+        })
     }
 
     // Default: wants_responses() returns false, on_response is no-op
@@ -162,13 +169,16 @@ fn response_callbacks_receive_statuses() {
     impl RequestGenerator for Wrapper {
         type Spec = HttpRequestSpec;
 
-        fn generate(&mut self, _ctx: &RequestContext) -> HttpRequestSpec {
-            HttpRequestSpec {
+        fn generate(
+            &mut self,
+            _ctx: &RequestContext,
+        ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
+            Ok(HttpRequestSpec {
                 method: http::Method::GET,
                 url: "http://localhost".into(),
                 headers: vec![],
                 body: None,
-            }
+            })
         }
 
         fn on_response(&mut self, result: &ExecutionResult) {

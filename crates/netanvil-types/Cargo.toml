@@ -11,8 +11,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 http = { workspace = true }
-flume = { workspace = true }
-utoipa = { workspace = true }
-libc = { workspace = true }
+url = { workspace = true }
+utoipa = { workspace = true, optional = true }
 bytes = "1"
 hdrhistogram = { workspace = true }
+
+[features]
+# Derive OpenAPI schemas for the types that appear in the control APIs.
+openapi = ["dep:utoipa"]

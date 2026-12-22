@@ -118,7 +118,7 @@ fn make_summary(requests: u64, p99_ms: f64, error_rate: f64) -> MetricsSummary {
 
 #[test]
 fn simple_generator_round_robins_urls() {
-    use netanvil_core::SimpleGenerator;
+    use netanvil_http::SimpleGenerator;
     use netanvil_types::{RequestContext, RequestGenerator};
     use std::time::Instant;
 
@@ -140,7 +140,7 @@ fn simple_generator_round_robins_urls() {
         session_id: None,
     };
 
-    let urls: Vec<String> = (0..9).map(|_| gen.generate(&ctx).url).collect();
+    let urls: Vec<String> = (0..9).map(|_| gen.generate(&ctx).unwrap().url).collect();
     assert_eq!(
         urls,
         vec![
@@ -159,7 +159,7 @@ fn simple_generator_round_robins_urls() {
 
 #[test]
 fn header_transformer_appends_headers() {
-    use netanvil_core::{HeaderTransformer, NoopTransformer};
+    use netanvil_http::{HeaderTransformer, NoopTransformer};
     use netanvil_types::{HttpRequestSpec, RequestContext, RequestTransformer};
     use std::time::Instant;
 

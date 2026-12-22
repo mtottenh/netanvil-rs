@@ -9,11 +9,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
-use netanvil_core::{HeaderTransformer, NoopTransformer, SimpleGenerator};
+use netanvil_core::ScheduledRequest;
+use netanvil_http::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     EventRecorder, ExecutionResult, HttpRequestSpec, NoopEventRecorder, RequestContext,
-    RequestExecutor, ScheduledRequest, TimingBreakdown,
+    RequestExecutor, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -296,10 +297,13 @@ fn io_worker_handles_target_update() {
 
     // Update targets
     fire_tx
-        .send(ScheduledRequest::UpdateTargets(vec![
-            "http://new-target.test/a".into(),
-            "http://new-target.test/b".into(),
-        ]))
+        .send(ScheduledRequest::UpdateTargets(
+            vec![
+                "http://new-target.test/a".to_string(),
+                "http://new-target.test/b".to_string(),
+            ]
+            .into(),
+        ))
         .unwrap();
 
     // Fire more requests to the new targets

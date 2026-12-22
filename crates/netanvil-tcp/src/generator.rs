@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 
 use netanvil_sampling::Sampler;
 use netanvil_types::distribution::ValueDistribution;
-use netanvil_types::{RequestContext, RequestGenerator};
+use netanvil_types::target::Targets;
+use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 
@@ -103,14 +104,14 @@ impl SimpleTcpGenerator {
 impl RequestGenerator for SimpleTcpGenerator {
     type Spec = TcpRequestSpec;
 
-    fn generate(&mut self, _context: &RequestContext) -> TcpRequestSpec {
+    fn generate(&mut self, _context: &RequestContext) -> Result<TcpRequestSpec, GenerateError> {
         let target = self.targets[self.index % self.targets.len()];
         self.index += 1;
 
         let request_size = self.request_size_sampler.sample(&mut self.rng);
         let response_size = self.response_size_sampler.sample(&mut self.rng);
 
-        TcpRequestSpec {
+        Ok(TcpRequestSpec {
             target,
             payload: self.payload.clone(),
             framing: self.framing.clone(),
@@ -121,13 +122,12 @@ impl RequestGenerator for SimpleTcpGenerator {
             response_size,
             latency_us: self.latency_us,
             error_rate: self.error_rate,
-        }
+        })
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        let parsed: Vec<SocketAddr> = targets.iter().filter_map(|s| s.parse().ok()).collect();
-        if !parsed.is_empty() {
-            self.targets = parsed;
+    fn update_targets(&mut self, targets: Targets) {
+        if !targets.addrs().is_empty() {
+            self.targets = targets.addrs().to_vec();
             self.index = 0;
         }
     }

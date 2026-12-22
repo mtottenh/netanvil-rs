@@ -48,6 +48,12 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
             eprintln!("  Duration:       {:.1}s", result.duration_secs);
             eprintln!("  Total requests: {}", result.total_requests);
             eprintln!("  Total errors:   {}", result.total_errors);
+            if result.generator_errors > 0 {
+                eprintln!(
+                    "  Not generated:  {} (generate() failed, nothing sent)",
+                    result.generator_errors
+                );
+            }
             eprintln!("  Avg RPS:        {:.1}", result.request_rate);
             eprintln!("  Error rate:     {:.4}%", result.error_rate * 100.0);
             eprintln!("  Latency p50:    {:.2}ms", result.latency_p50_ms);

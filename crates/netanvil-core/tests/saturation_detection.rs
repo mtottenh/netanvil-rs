@@ -51,7 +51,7 @@ fn timer_backpressure_increments_dropped_counter() {
 
     // Don't drain the channel — let it fill up
     std::thread::sleep(Duration::from_millis(300));
-    let _ = cmd_tx.send(netanvil_types::TimerCommand::Stop);
+    let _ = cmd_tx.send(netanvil_core::TimerCommand::Stop);
     let _ = thread.join();
 
     let dispatched = stats_read.dispatched.load(Ordering::Relaxed);
@@ -252,6 +252,7 @@ fn aggregate_merges_scheduling_delay_fields() {
         packets_received: 0,
         packets_lost: 0,
         timeout_count: 0,
+        generator_errors: 0,
         in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
@@ -290,6 +291,7 @@ fn aggregate_merges_scheduling_delay_fields() {
         packets_received: 0,
         packets_lost: 0,
         timeout_count: 0,
+        generator_errors: 0,
         in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,

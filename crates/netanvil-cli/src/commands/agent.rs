@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 
-use netanvil_api::AgentServer;
+use netanvil_agent::AgentServer;
 
 /// Parse a listen address string into a bind address.
 /// Accepts either a bare port ("9090") or addr:port ("10.0.0.2:9090").
@@ -58,7 +58,9 @@ pub fn run(
     };
 
     if let Some(port) = metrics_port {
-        server.set_metrics_port(port);
+        server
+            .set_metrics_port(port)
+            .context(format!("failed to serve metrics on port {port}"))?;
     }
 
     if !trusted_san.is_empty() {

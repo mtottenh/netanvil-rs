@@ -43,7 +43,8 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	modes). Default: _100_.
 
 *--duration* _DURATION_
-	Test duration. Accepts _10s_, _1m_, _500ms_. Default: _10s_.
+	Test duration: a number with the unit _ms_, _s_, _m_ or _h_, such as
+	_500ms_, _10s_ or _1h_. Without a unit it is in seconds. Default: _10s_.
 
 *--rate-mode* _MODE_
 	Rate control mode: _static_ (default), _step_, _pid_, _ramp_,

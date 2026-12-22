@@ -79,7 +79,8 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 - *POST /tests* -- submit a new test specification (JSON body matching the
   fields accepted by *netanvil-cli-leader*(1)).
 - *GET /tests* -- list queued, running, and completed tests.
-- *GET /tests/{id}* -- fetch the status and metrics of a specific test.
+- *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
+  test that failed, _error_ says why, for example which agent rejected it.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one.
 - *GET /results/{id}* -- fetch the persisted result payload.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to

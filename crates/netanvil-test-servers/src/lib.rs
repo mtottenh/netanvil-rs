@@ -15,6 +15,7 @@ pub mod bufpool;
 pub mod dns;
 pub mod metrics;
 pub mod protocol;
+pub mod recording;
 pub mod reporter;
 pub mod tcp;
 pub mod udp;

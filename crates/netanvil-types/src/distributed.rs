@@ -89,6 +89,10 @@ pub struct RemoteMetrics {
     /// Requests that completed due to timeout this window.
     #[serde(default)]
     pub timeout_count: u64,
+    /// Requests that were never sent because the generator failed to produce
+    /// them (cumulative). Not part of `total_requests` or `total_errors`.
+    #[serde(default)]
+    pub generator_errors: u64,
     /// Requests declined by per-core in-flight limit this window.
     #[serde(default)]
     pub in_flight_drops: u64,

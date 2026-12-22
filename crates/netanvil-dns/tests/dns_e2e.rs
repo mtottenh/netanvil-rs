@@ -161,26 +161,10 @@ fn test_dns_lua_plugin() {
 
             let targets = vec![format!("{}", server_addr)];
 
-            // Wrap to inject the real server address since the plugin returns 0.0.0.0:0
-            struct DnsPluginWrapper {
-                inner: LuaJitGenerator<DnsRequestSpec>,
-                server: std::net::SocketAddr,
-            }
-
-            impl RequestGenerator for DnsPluginWrapper {
-                type Spec = DnsRequestSpec;
-
-                fn generate(&mut self, ctx: &netanvil_types::RequestContext) -> DnsRequestSpec {
-                    let mut spec = self.inner.generate(ctx);
-                    spec.server = self.server;
-                    spec
-                }
-            }
-
-            Box::new(DnsPluginWrapper {
-                inner: LuaJitGenerator::new(&script_owned, &targets).expect("LuaJIT init failed"),
-                server: server_addr,
-            }) as Box<dyn RequestGenerator<Spec = DnsRequestSpec>>
+            Box::new(
+                LuaJitGenerator::<DnsRequestSpec>::new(&script_owned, &targets)
+                    .expect("LuaJIT init failed"),
+            ) as Box<dyn RequestGenerator<Spec = DnsRequestSpec>>
         }),
         Box::new(|_| {
             Box::new(DnsNoopTransformer) as Box<dyn RequestTransformer<Spec = DnsRequestSpec>>

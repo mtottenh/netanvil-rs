@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::command::{TimerCommand, WorkerCommand};
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
     MetricsSummary, RateController, RateDecision, SaturationAssessment, SaturationInfo,
-    TimerCommand, WorkerCommand,
 };
 
 use crate::handle::IoWorkerHandle;
@@ -113,6 +113,8 @@ pub struct ProgressUpdate {
     pub packets_lost: u64,
     /// Total timeout completions (cumulative across all cores).
     pub total_timeouts: u64,
+    /// Requests never sent because the generator failed (cumulative).
+    pub total_generator_errors: u64,
 }
 
 /// Standard Prometheus latency bucket boundaries in nanoseconds.
@@ -471,6 +473,7 @@ impl Coordinator {
                 packets_received: pkts.1,
                 packets_lost: pkts.2,
                 total_timeouts: self.total_aggregate.timeout_count(),
+                total_generator_errors: self.total_aggregate.generator_errors(),
             };
             callback(&update);
         }
@@ -837,6 +840,7 @@ impl Coordinator {
         TestResult {
             total_requests,
             total_errors: self.total_aggregate.total_errors(),
+            generator_errors: self.total_aggregate.generator_errors(),
             duration: elapsed,
             latency_p50: Duration::from_nanos(hist.value_at_quantile(0.50)),
             latency_p90: Duration::from_nanos(hist.value_at_quantile(0.90)),

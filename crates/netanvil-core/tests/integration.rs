@@ -1,12 +1,14 @@
 //! End-to-end integration tests: spin up a real HTTP server,
 //! run the full load test pipeline, verify results.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use netanvil_core::run_test;
+use common::run_test;
 use netanvil_http::HttpExecutor;
 use netanvil_types::{ConnectionConfig, RateConfig, SchedulerConfig, TestConfig};
 

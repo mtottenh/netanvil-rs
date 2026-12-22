@@ -7,7 +7,7 @@ license.workspace = true
 description = "Distributed coordination for netanvil-rs load testing"
 
 [dependencies]
-netanvil-types = { workspace = true }
+netanvil-types = { workspace = true, features = ["openapi"] }
 netanvil-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -19,12 +19,10 @@ utoipa-scalar = { workspace = true }
 reqwest = { workspace = true }
 futures = { workspace = true }
 flume = { workspace = true }
-netanvil-api = { workspace = true }
-rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
+netanvil-proto = { workspace = true }
 
 [dev-dependencies]
-netanvil-api = { workspace = true }
+netanvil-agent = { workspace = true }
 netanvil-http = { workspace = true }
 netanvil-dns = { workspace = true }
 netanvil-core = { workspace = true }

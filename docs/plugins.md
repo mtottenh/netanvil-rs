@@ -960,6 +960,10 @@ function update_targets(new)   -- called when targets change mid-test
 
 **ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil)
 
+`request_id` is unique, but the cores take turns in one numbering, so on one core
+`ctx.request_id % N` can pick the same target every time. Count with a variable
+of your own to rotate through targets.
+
 **Return table** (shape depends on protocol detected from `--url`):
 
 HTTP (`http://`, `https://`):

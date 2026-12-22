@@ -59,7 +59,7 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, Refused> {
         .map_err(|e| Refused(RefusalCode::Invalid, format!("invalid JSON: {e}")))
 }
 
-/// The test that a command is about. Hearing from its leader renews the lease.
+/// The test that a command is about.
 fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Refused> {
     let doing = match node.active_test() {
         Some(active) => format!("busy with {}", active.describe()),
@@ -67,7 +67,8 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
     };
     match &mut node.test {
         Some(current) if current.owner.as_ref().is_some_and(|o| o.test == *test) => {
-            current.renew_lease();
+            // This request may have been waiting while the process was suspended.
+            current.check_lease();
             Ok(current)
         }
         _ => Err(Refused(
@@ -122,6 +123,7 @@ async fn prepare(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::
 /// Check a `start` or `rate` command and pass its rate on.
 fn accept_rate<'a>(node: &'a mut Node, request: &RateRequest) -> Result<&'a mut Test, Refused> {
     let test = addressed(node, &request.test)?;
+    test.renew_lease(Duration::from_millis(request.heard_ms));
     check_rps("rps", request.rps).map_err(|e| Refused(RefusalCode::Invalid, e.to_string()))?;
     if request.seq <= test.last_seq {
         let message = format!(
@@ -159,7 +161,8 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     let mut node = agent.lock();
     let test = accept_rate(&mut node, &request)?;
     let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
-    if test.phase != TestPhase::Running || test.commands.send(rate).is_err() {
+    let running = test.phase == TestPhase::Running && !test.is_abandoned();
+    if !running || test.commands.send(rate).is_err() {
         return Err(wrong_phase("change the rate", test));
     }
     test.last_seq = request.seq;
@@ -167,12 +170,19 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
 }
 
 async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
-    let request: TestRequest = parse(&body)?;
+    let request: ReportRequest = parse(&body)?;
     let mut node = agent.lock();
     let test = addressed(&mut node, &request.test)?;
+    test.renew_lease(Duration::from_millis(request.heard_ms));
+    let accepted = test.owner.as_ref().map(|o| o.accepted);
     Ok(Json(TestReport {
         test: request.test,
-        phase: test.phase,
+        at_ms: accepted.map_or(0, |t| t.elapsed().as_millis() as u64),
+        phase: match test.lease_has_ended() {
+            // The engine has yet to notice.
+            true => test.phase.max(TestPhase::Draining),
+            false => test.phase,
+        },
         error: test.outcome.as_ref().and_then(|o| o.error.clone()),
         workers: test.workers,
         window: test.progress.latest(),

@@ -297,6 +297,9 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
         protocol_version: PROTOCOL_VERSION,
         release: RELEASE.into(),
         instance: node.instance.clone(),
+        busy_with: node
+            .active_test()
+            .and_then(|t| Some(t.owner.as_ref()?.test.clone())),
     })
 }
 

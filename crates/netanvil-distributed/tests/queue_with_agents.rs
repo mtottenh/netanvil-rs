@@ -42,6 +42,21 @@ fn open_queue(dir: &Path) -> TestQueue {
 }
 
 fn run_scheduler(queue: &TestQueue, agents: &[&str]) {
+    let (kill, _) = run_until_killed(queue, agents);
+    // It is never sent.
+    std::mem::forget(kill);
+}
+
+/// The scheduler ends like a process that is killed as soon as something is
+/// sent: whatever it was doing is not finished.
+fn run_until_killed(
+    queue: &TestQueue,
+    agents: &[&str],
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (kill, killed) = tokio::sync::oneshot::channel();
     let scheduler = queue.clone();
     let config = QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
@@ -51,13 +66,19 @@ fn run_scheduler(queue: &TestQueue, agents: &[&str]) {
         agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(),
     };
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(scheduler.run_scheduler(config));
+        rt.block_on(async {
+            tokio::select! {
+                _ = scheduler.run_scheduler(config) => {}
+                _ = killed => {}
+            }
+        });
     });
+    (kill, thread)
 }
 
 fn wait_for(queue: &TestQueue, id: &TestId) -> TestInfo {
@@ -412,6 +433,39 @@ fn a_restarted_leader_continues_with_the_queue() {
         .zip([Failed, Cancelled, Completed])
         .collect();
     assert_eq!(list, expected);
+}
+
+/// The agent goes on for a while after its leader is gone.
+#[test]
+fn a_restarted_leader_frees_the_agents_from_its_interrupted_test() {
+    let _alone = alone();
+    let server = recording::http();
+    let agent = start_agent(1);
+    let dir = tempfile::tempdir().unwrap();
+    let before = open_queue(dir.path());
+    let endless = TestSpec {
+        duration: "300s".into(),
+        ..spec(&server)
+    };
+    let first = before.enqueue(endless).unwrap();
+    let second = before.enqueue(spec(&server)).unwrap();
+    let (kill, thread) = run_until_killed(&before, &[&agent]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while server.requests().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    kill.send(()).unwrap();
+    thread.join().unwrap();
+    drop(before);
+    assert_eq!(state_of(&agent), "running");
+
+    let after = open_queue(dir.path());
+    run_scheduler(&after, &[&agent]);
+    assert_eq!(after.get_info(&first).unwrap().status, TestStatus::Failed);
+    let info = wait_for(&after, &second);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    assert!((45..=55).contains(&after.get_result(&second).unwrap().total_requests));
 }
 
 #[test]

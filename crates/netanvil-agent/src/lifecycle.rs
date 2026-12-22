@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_api::SharedState;
-use netanvil_core::{TestResult, WorkerCommand};
+use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::Hooks;
 use netanvil_types::{NetAnvilError, NodeId, NodeState, TestConfig};
@@ -65,7 +65,22 @@ pub(crate) struct Test {
 pub(crate) struct Owner {
     pub test: TestRef,
     pub lease: Duration,
-    expires: Instant,
+    /// When this node accepted the test. Its reports count from then.
+    pub accepted: Instant,
+    /// Lasts until the lease ends.
+    permit: SendPermit,
+}
+
+impl Owner {
+    fn new(test: TestRef, lease: Duration) -> Self {
+        let accepted = Instant::now();
+        Self {
+            test,
+            lease,
+            accepted,
+            permit: SendPermit::until(accepted + lease),
+        }
+    }
 }
 
 /// A test that failed can still have a result.
@@ -109,10 +124,37 @@ impl Test {
         }
     }
 
-    pub fn renew_lease(&mut self) {
-        if let Some(owner) = &mut self.owner {
-            owner.expires = Instant::now() + owner.lease;
+    /// The leader has received the report from this time after the test was
+    /// accepted. Has no effect once the lease has ended.
+    pub fn renew_lease(&mut self, heard: Duration) {
+        if self.lease_has_ended() {
+            return;
         }
+        if let Some(owner) = &self.owner {
+            // Not longer than a report from now would.
+            let heard = heard.min(owner.accepted.elapsed());
+            owner.permit.extend(owner.accepted + heard + owner.lease);
+        }
+    }
+
+    /// Whether this node stopped sending because its leader is gone.
+    pub fn lease_has_ended(&self) -> bool {
+        self.owner.as_ref().is_some_and(|o| o.permit.has_expired())
+    }
+
+    /// End the test if its lease has ended. One that has already stopped
+    /// sending needs no lease.
+    pub fn check_lease(&mut self) {
+        let Some(owner) = &self.owner else { return };
+        let lease = owner.lease;
+        if self.phase < TestPhase::Draining && self.lease_has_ended() {
+            self.abandon(format!("no contact with the leader for {lease:?}"));
+        }
+    }
+
+    /// Whether this node is ending the test on its own account.
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned_because.is_some()
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -131,9 +173,15 @@ impl Test {
             return;
         }
         if self.loading {
+            // A leader knows that it has stopped the test. Whoever started one
+            // by hand still waits for it.
+            let error = match self.owner {
+                Some(_) => None,
+                None => Some("stopped before the test started".into()),
+            };
             self.finish(Outcome {
                 result: None,
-                error: Some("stopped before the test started".into()),
+                error,
             });
         } else {
             let _ = self.commands.send(WorkerCommand::Stop);
@@ -142,12 +190,12 @@ impl Test {
 
     /// Like [`stop`](Self::stop), but the test counts as failed.
     pub fn abandon(&mut self, reason: impl Into<String>) {
-        if self.is_finished() {
+        if self.is_finished() || self.is_abandoned() {
             return;
         }
         let reason = reason.into();
         tracing::warn!(%reason, "ending the test");
-        self.abandoned_because.get_or_insert(reason);
+        self.abandoned_because = Some(reason);
         self.stop();
     }
 
@@ -231,8 +279,8 @@ impl Agent {
         result
     }
 
-    /// Prepare a test for a leader, which has to start it and to be heard from
-    /// at least once per `lease`. Returns at once.
+    /// Prepare a test for a leader, which has to start it and to confirm a
+    /// report at least once per `lease`. Returns at once.
     pub fn prepare(
         &self,
         config: TestConfig,
@@ -240,12 +288,7 @@ impl Agent {
         lease: Duration,
     ) -> Result<(), StartError> {
         config.validate()?;
-        let owner = Owner {
-            test,
-            lease,
-            expires: Instant::now() + lease,
-        };
-        let launched = self.launch(config, Some(owner))?;
+        let launched = self.launch(config, Some(Owner::new(test, lease)))?;
         let number = launched.number;
         let agent = self.clone();
         tokio::spawn(async move {
@@ -256,7 +299,7 @@ impl Agent {
         Ok(())
     }
 
-    /// End test `number` when its leader is not heard from any more.
+    /// End test `number` when its lease does.
     async fn watch_lease(self, number: u64) {
         loop {
             let expires = {
@@ -264,17 +307,12 @@ impl Agent {
                 let Some(test) = node.unfinished(number) else {
                     return;
                 };
+                test.check_lease();
+                if test.phase >= TestPhase::Draining || test.is_abandoned() {
+                    return;
+                }
                 let Some(owner) = &test.owner else { return };
-                let (expires, lease) = (owner.expires, owner.lease);
-                // It is ending already, and nothing went wrong until now.
-                if test.phase == TestPhase::Draining {
-                    return;
-                }
-                if Instant::now() >= expires {
-                    test.abandon(format!("nothing heard from the leader for {lease:?}"));
-                    return;
-                }
-                expires
+                owner.permit.expires()
             };
             tokio::time::sleep_until(expires.into()).await;
         }
@@ -324,6 +362,7 @@ impl Agent {
             None => (None, None),
         };
 
+        let permit = owner.as_ref().map(|o| o.permit.clone());
         let (number, shared_state) = {
             let mut node = self.lock();
             if let Some(test) = node.active_test() {
@@ -360,7 +399,7 @@ impl Agent {
             let (windows, updates) = (recorder.clone(), shared_state.clone());
             let draining = agent.clone();
             let mut hooks = Hooks::new()
-                .on_window(move |metrics, _| windows.on_window(metrics))
+                .on_window(move |window, measured| windows.on_window(window, measured))
                 .on_progress(move |update| {
                     updates.update_from_progress(update);
                     recorder.on_progress(update);
@@ -373,6 +412,9 @@ impl Agent {
                 .commands(command_rx)
                 .pushed_signals(move || signals.pushed_signals())
                 .ready(ready_tx);
+            if let Some(permit) = permit {
+                hooks = hooks.send_permit(permit);
+            }
             if let Some(gate) = gate_rx {
                 hooks = hooks.start_gate(gate);
             }

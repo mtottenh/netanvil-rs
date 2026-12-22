@@ -1,5 +1,6 @@
 //! The agent's side of the protocol between a leader and its agents.
 
+use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ fn alone() -> MutexGuard<'static, ()> {
 struct Agent {
     url: String,
     client: reqwest::blocking::Client,
+    /// `at_ms` of the latest report, which every request confirms.
+    heard: Cell<u64>,
 }
 
 fn start_agent() -> Agent {
@@ -29,7 +32,8 @@ fn start_agent() -> Agent {
         .no_proxy()
         .build()
         .unwrap();
-    Agent { url, client }
+    let heard = Cell::new(0);
+    Agent { url, client, heard }
 }
 
 fn test_ref(id: &str) -> TestRef {
@@ -69,23 +73,38 @@ impl Agent {
             lease_ms: lease.as_millis() as u64,
             config: config.clone(),
         };
+        self.heard.set(0);
         self.command("prepare", &request)
     }
 
     fn rate(&self, command: &str, id: &str, seq: u64, rps: f64) -> Option<RefusalCode> {
-        let test = test_ref(id);
-        self.command(command, &RateRequest { test, seq, rps })
+        let request = RateRequest {
+            test: test_ref(id),
+            seq,
+            rps,
+            heard_ms: self.heard.get(),
+        };
+        self.command(command, &request)
     }
 
     fn about(&self, command: &str, id: &str) -> Option<RefusalCode> {
-        self.command(command, &TestRequest { test: test_ref(id) })
+        self.command(command, &self.request(test_ref(id)))
+    }
+
+    /// The commands that are not about the rate only differ in that some ignore
+    /// `heard_ms`.
+    fn request(&self, test: TestRef) -> ReportRequest {
+        let heard_ms = self.heard.get();
+        ReportRequest { test, heard_ms }
     }
 
     fn report(&self, id: &str) -> TestReport {
-        let request = TestRequest { test: test_ref(id) };
+        let request = self.request(test_ref(id));
         let (status, body) = self.send("POST", "/cluster/report", &request);
         assert_eq!(status, 200, "{body}");
-        serde_json::from_value(body).unwrap()
+        let report: TestReport = serde_json::from_value(body).unwrap();
+        self.heard.set(report.at_ms);
+        report
     }
 
     fn await_phase(&self, id: &str, phase: TestPhase) -> TestReport {
@@ -203,7 +222,7 @@ fn commands_for_another_test_are_refused() {
         // Same test ID, another leader.
         let mut test = test_ref("t");
         test.leader_id = "impostor".into();
-        assert_eq!(agent.command(command, &TestRequest { test }), wrong_test);
+        assert_eq!(agent.command(command, &agent.request(test)), wrong_test);
     }
     // Longer than it takes to stop.
     std::thread::sleep(Duration::from_millis(1500));
@@ -258,7 +277,7 @@ fn a_test_ends_when_its_leader_is_gone() {
     assert_eq!(agent.prepare("running", lease, &test), None);
     agent.await_phase("running", TestPhase::Ready);
     assert_eq!(agent.rate("start", "running", 1, 20.0), None);
-    // Any command renews the lease, but only for the test that it names.
+    // Reports renew the lease, but only for the test that they are about.
     for _ in 0..6 {
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(agent.report("running").phase, TestPhase::Running);
@@ -272,7 +291,7 @@ fn a_test_ends_when_its_leader_is_gone() {
     // Still there for a leader that comes back.
     let outcome = agent.result("running");
     let error = outcome.error.unwrap();
-    assert!(error.contains("nothing heard from the leader"), "{error}");
+    assert!(error.contains("no contact with the leader"), "{error}");
     assert!(outcome.result.unwrap().counts.requests >= 40);
 
     let sent = server.requests().len();
@@ -347,4 +366,153 @@ fn a_large_plugin_can_be_sent() {
     assert_eq!(agent.rate("start", "t", 1, 20.0), None);
     assert_eq!(agent.result("t").error, None);
     assert!(!server.requests().is_empty());
+}
+
+/// A leader that gets no answers gives the agent up and lets others take over,
+/// although its requests arrive.
+#[test]
+fn requests_of_a_leader_that_receives_nothing_do_not_renew_the_lease() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    let lease = Duration::from_millis(1500);
+    assert_eq!(agent.prepare("t", lease, &config(&server, 60)), None);
+    let accepted = Instant::now();
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 50.0), None);
+    let heard = agent.report("t").at_ms;
+    let mut sent = 0;
+    let mut seq = 1;
+    loop {
+        agent.heard.set(heard);
+        let elapsed = accepted.elapsed().as_millis() as u64;
+        // `accepted` is a bit late, and so is the arrival of a request.
+        let expired = elapsed > heard + 1500 + 100;
+        if expired && sent == 0 {
+            sent = server.requests().len();
+        }
+        if elapsed > heard + 3000 {
+            break;
+        }
+        seq += 1;
+        let refused = agent.rate("rate", "t", seq, 50.0);
+        assert!(refused.is_some() || !expired);
+        let phase = agent.report("t").phase;
+        assert!(phase >= TestPhase::Draining || !expired);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(sent > 50, "{sent}");
+    assert_eq!(server.requests().len(), sent, "load after the lease");
+    let outcome = agent.result("t");
+    assert!(outcome.error.unwrap().contains("no contact"));
+    assert_eq!(outcome.result.unwrap().counts.requests, sent as u64);
+}
+
+/// A target that never answers.
+fn silent_target() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    url
+}
+
+#[test]
+fn a_test_that_only_waits_for_answers_needs_no_leader() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    let mut test = config(&server, 3);
+    test.targets = vec![silent_target()];
+    test.drain_timeout = Some(Duration::from_secs(4));
+    test.connections.max_in_flight_per_core = 5.into();
+    let lease = Duration::from_millis(1500);
+    assert_eq!(agent.prepare("t", lease, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 50.0), None);
+    let mut last = agent.await_phase("t", TestPhase::Running);
+    while last.phase == TestPhase::Running {
+        std::thread::sleep(Duration::from_millis(100));
+        last = agent.report("t");
+    }
+    assert_eq!(last.phase, TestPhase::Draining);
+    let window = last.window.unwrap();
+    assert!(window.measured.in_flight_drops > 50, "{window:?}");
+    assert_eq!(
+        window.measured.in_flight_drops,
+        window.totals.in_flight_drops
+    );
+
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(agent.report("t").phase, TestPhase::Draining);
+    let outcome = agent.result("t");
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.result.unwrap().abandoned_requests, 5);
+}
+
+#[test]
+fn stopping_a_test_before_it_is_ready_is_not_a_failure() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    let mut test = config(&server, 3);
+    test.plugin = Some(netanvil_types::PluginConfig {
+        plugin_type: netanvil_types::PluginType::Lua,
+        source: b"local s = os.clock() while os.clock() - s < 1 do end
+            function generate(ctx) error('unused') end"
+            .to_vec(),
+    });
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    assert_eq!(agent.about("stop", "t"), None);
+    let outcome = agent.result("t");
+    assert!(outcome.error.is_none() && outcome.result.is_none());
+}
+
+#[test]
+fn an_agent_says_whose_test_it_is_busy_with() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    let busy_with = || {
+        let info = agent.client.get(format!("{}/info", agent.url)).send();
+        let info: NodeDescription = info.unwrap().json().unwrap();
+        info.busy_with
+    };
+    assert_eq!(busy_with(), None);
+    assert_eq!(agent.prepare("t", LONG, &config(&server, 60)), None);
+    assert_eq!(busy_with(), Some(test_ref("t")));
+    assert_eq!(agent.about("stop", "t"), None);
+    agent.result("t");
+    assert_eq!(busy_with(), None);
+}
+
+/// Both are needed: the rate controller sees the warmup, the result does not
+/// contain it.
+#[test]
+fn reports_tell_the_warmup_apart() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    let test = TestConfig {
+        warmup_duration: Some(Duration::from_secs(2)),
+        ..config(&server, 5)
+    };
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 50.0), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let window = loop {
+        assert!(Instant::now() < deadline);
+        match agent.report("t").window {
+            Some(window) if window.measured.requests > 50 => break window,
+            Some(window) if window.measured.requests == 0 => {
+                assert_eq!(window.warmup.as_ref(), Some(&window.histograms));
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let warmup = window.warmup.unwrap();
+    assert!((95..=105).contains(&warmup.response_time.len()));
+    let measured = window.histograms.since(&warmup).unwrap();
+    assert_eq!(measured.response_time.len(), window.measured.requests);
+    assert_eq!(measured.service_time.len(), window.measured.requests);
+    assert_eq!(
+        window.histograms.response_time.len(),
+        window.totals.requests
+    );
 }

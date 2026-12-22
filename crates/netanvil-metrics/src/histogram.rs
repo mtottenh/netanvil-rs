@@ -20,7 +20,7 @@ pub fn new_latency_histogram() -> Histogram<u64> {
 }
 
 /// The distributions of response times and service times.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LatencyHistograms {
     /// From the intended send time to completion.
     #[serde(with = "crate::encoding::base64_v2")]

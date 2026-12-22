@@ -24,11 +24,24 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// control interval.
 const MIN_LEASE: Duration = Duration::from_secs(5);
 
-/// How long an agent goes on without hearing from its leader, and how long the
-/// leader waits for an agent that does not answer. Two attempts in a row can
-/// fail, and the third is half an interval early.
+/// The longest time between two requests to an agent.
+const MAX_HEARTBEAT: Duration = Duration::from_secs(3);
+
+/// How often the leader asks its agents for reports: once per control interval,
+/// or several times if that is long.
+pub fn heartbeats_per_interval(control_interval: Duration) -> u32 {
+    let intervals = control_interval
+        .as_nanos()
+        .div_ceil(MAX_HEARTBEAT.as_nanos());
+    u32::try_from(intervals).unwrap_or(u32::MAX).max(1)
+}
+
+/// How long an agent goes on without its leader, and how long the leader waits
+/// for an agent that does not answer. Two attempts in a row can fail, and the
+/// third is half an interval early.
 pub fn lease_for(control_interval: Duration) -> Duration {
-    (control_interval * 7 / 2).max(MIN_LEASE)
+    let heartbeat = control_interval / heartbeats_per_interval(control_interval);
+    (heartbeat * 7 / 2).max(MIN_LEASE)
 }
 
 /// An ID for a leader or agent process. Different every time.
@@ -65,6 +78,9 @@ pub struct NodeDescription {
     /// Different for each agent process, also if the node ID is the same.
     #[serde(default)]
     pub instance: String,
+    /// The leader's test that occupies the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_with: Option<TestRef>,
 }
 
 /// `prepare`: load everything that the test needs.
@@ -84,9 +100,24 @@ pub struct RateRequest {
     /// Greater than in every earlier request for this test.
     pub seq: u64,
     pub rps: f64,
+    /// See [`ReportRequest::heard_ms`].
+    pub heard_ms: u64,
 }
 
-/// `report`, `stop` and `result`.
+/// `report`: say how the test is going, and go on with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportRequest {
+    pub test: TestRef,
+    /// [`TestReport::at_ms`] of the latest report that the leader has received,
+    /// 0 before the first. The agent's lease runs from then.
+    ///
+    /// It does not run from the arrival of a request, because a leader that
+    /// receives no answers gives the agent up, however well its requests
+    /// arrive. This way the agent is always the first to end the test.
+    pub heard_ms: u64,
+}
+
+/// `stop` and `result`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestRequest {
     pub test: TestRef,
@@ -140,6 +171,9 @@ pub enum TestPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
     pub test: TestRef,
+    /// When this was written, on the agent's clock: milliseconds since it
+    /// accepted the test.
+    pub at_ms: u64,
     pub phase: TestPhase,
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +199,10 @@ pub struct WindowReport {
     pub measured: Counts,
     /// Belong to `totals`.
     pub histograms: LatencyHistograms,
+    /// The part of `histograms` that does not belong to `measured`. Missing
+    /// without a warmup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<LatencyHistograms>,
     /// Response header signals by name.
     #[serde(default)]
     pub signals: BTreeMap<String, SignalReport>,

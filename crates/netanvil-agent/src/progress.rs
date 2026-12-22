@@ -37,11 +37,15 @@ struct Window {
     histograms: LatencyHistograms,
     /// Values, count, maximum and last value of each signal.
     signals: Vec<(String, f64, u64, f64, f64)>,
+    /// Everything since the end of the warmup.
+    measured: LatencyHistograms,
 }
 
 impl Recorder {
-    pub fn on_window(&self, metrics: &AggregateMetrics) {
+    pub fn on_window(&self, metrics: &AggregateMetrics, measured: &AggregateMetrics) {
         let mut window = self.window.borrow_mut();
+        window.measured = LatencyHistograms::default();
+        window.measured.add_window(measured);
         window.histograms = LatencyHistograms::default();
         window.histograms.add_window(metrics);
         window.signals = metrics
@@ -78,6 +82,12 @@ impl Recorder {
             bytes_received: update.total_bytes_received,
         };
         report.histograms.merge(&window.histograms);
+        // It only changes until the warmup has ended.
+        let samples = |h: &LatencyHistograms| h.response_time.len();
+        let in_warmup = samples(&report.histograms) - samples(&window.measured);
+        if in_warmup != report.warmup.as_ref().map_or(0, samples) {
+            report.warmup = report.histograms.since(&window.measured);
+        }
         for (name, sum, count, max, last) in window.signals {
             let signal = report.signals.entry(name).or_default();
             signal.sum += sum;
@@ -104,7 +114,7 @@ mod tests {
     }
 
     fn tick_with(recorder: &Recorder, metrics: &AggregateMetrics, secs: u64, requests: u64) {
-        recorder.on_window(metrics);
+        recorder.on_window(metrics, metrics);
         recorder.on_progress(&ProgressUpdate {
             elapsed: Duration::from_secs(secs),
             remaining: Duration::ZERO,

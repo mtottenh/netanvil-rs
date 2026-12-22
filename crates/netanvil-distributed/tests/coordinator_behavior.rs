@@ -31,10 +31,31 @@ struct Fake {
     loads_for: f64,
     drains_for: f64,
     capacity: f64,
+    /// Capacity from a later time of the test on.
+    later: Option<(f64, f64)>,
+    /// How long it takes to receive the test.
+    uploads_for: f64,
     /// Answers take this long.
     delay: f64,
     /// Gets and answers nothing in this part of the test.
     silent: std::ops::Range<f64>,
+    /// Gets everything in this part of the test, but its answers are lost.
+    mute: std::ops::Range<f64>,
+    /// So many commands to start, or to stop, are lost.
+    lost_starts: usize,
+    lost_stops: usize,
+    /// The answers to the first commands to start are lost.
+    lost_start_answers: usize,
+    /// The same for the test itself.
+    lost_prepare_answers: usize,
+    /// Reports that it is back at this phase from the time on.
+    goes_back: Option<(f64, TestPhase)>,
+    /// Reports about this test instead.
+    confuses: Option<TestRef>,
+    /// Fails so many requests per second.
+    refused: f64,
+    /// Another test, and how many stops it takes to end it.
+    busy_with: Option<(TestRef, u32)>,
     refuses: Option<&'static str>,
     fails_at: Option<f64>,
     /// Loses the test at this time.
@@ -46,7 +67,9 @@ struct Fake {
     prepared: Option<Instant>,
     started: Option<Instant>,
     stopped: Option<Instant>,
-    last_heard: Option<Instant>,
+    stops: u32,
+    /// The latest report that the leader has confirmed.
+    heard: Duration,
     /// Rates with the time from which they applied.
     rates: Vec<(Instant, f64)>,
     last_seq: u64,
@@ -61,8 +84,19 @@ fn agent(id: &str) -> Fake {
         loads_for: 0.0,
         drains_for: 0.0,
         capacity: f64::INFINITY,
+        later: None,
+        uploads_for: 0.0,
         delay: 0.0,
         silent: 0.0..0.0,
+        mute: 0.0..0.0,
+        lost_starts: 0,
+        lost_stops: 0,
+        lost_start_answers: 0,
+        lost_prepare_answers: 0,
+        goes_back: None,
+        confuses: None,
+        refused: 0.0,
+        busy_with: None,
         refuses: None,
         fails_at: None,
         restarts_at: None,
@@ -71,7 +105,8 @@ fn agent(id: &str) -> Fake {
         prepared: None,
         started: None,
         stopped: None,
-        last_heard: None,
+        stops: 0,
+        heard: Duration::ZERO,
         rates: Vec::new(),
         last_seq: 0,
     }
@@ -89,6 +124,13 @@ fn refused(code: RefusalCode, message: &str) -> NodeError {
 }
 
 impl Fake {
+    /// The leader confirms a report. A test that has ended does not go on.
+    fn hear(&mut self, at_ms: u64) {
+        if self.phase() < TestPhase::Draining {
+            self.heard = self.heard.max(Duration::from_millis(at_ms));
+        }
+    }
+
     fn elapsed(&self) -> f64 {
         self.started.map_or(0.0, |s| s.elapsed().as_secs_f64())
     }
@@ -97,7 +139,7 @@ impl Fake {
     fn end(&self) -> Option<Instant> {
         let request = self.config.as_ref()?;
         let lease = Duration::from_millis(request.lease_ms);
-        let mut end = self.last_heard? + lease;
+        let mut end = self.prepared? + self.heard + lease;
         if let Some(started) = self.started {
             end = end.min(started + request.config.duration);
             for failure in [self.fails_at, self.restarts_at].into_iter().flatten() {
@@ -128,13 +170,20 @@ impl Fake {
         }
     }
 
+    fn capacity_at(&self, time: Instant) -> f64 {
+        match (self.later, self.started) {
+            (Some((from, capacity)), Some(started)) if time >= started + secs(from) => capacity,
+            _ => self.capacity,
+        }
+    }
+
     /// The rate at which it sends at a time.
     fn rate_at(&self, time: Instant) -> f64 {
         if self.end().map_or(true, |end| time >= end) {
             return 0.0;
         }
         let rate = self.rates.iter().rev().find(|(from, _)| *from <= time);
-        rate.map_or(0.0, |(_, rps)| rps.min(self.capacity))
+        rate.map_or(0.0, |(_, rps)| rps.min(self.capacity_at(time)))
     }
 
     /// Requests sent until a time, in steps of 10 ms.
@@ -152,6 +201,7 @@ impl Fake {
         let requests = self.sent_until(until).round() as u64;
         Counts {
             requests,
+            errors: (self.refused * until) as u64,
             bytes_sent: requests * 10,
             bytes_received: requests * 1000,
             generator_errors: (self.generator_errors * until) as u64,
@@ -183,7 +233,7 @@ impl Fake {
                 last: 5.0,
             },
         );
-        if target_rps > self.capacity {
+        if target_rps > self.capacity_at(Instant::now()) {
             window.saturation.assessment = SaturationAssessment::ClientSaturated;
         }
         (seq > 0).then_some(window)
@@ -216,9 +266,10 @@ impl Cluster {
         addr: &str,
         handle: impl FnOnce(&mut Fake) -> Result<T, NodeError>,
     ) -> Result<T, NodeError> {
-        let Some((delay, silent)) = self.0.borrow().get(addr).map(|a| {
-            let silent = a.started.is_some() && a.silent.contains(&a.elapsed());
-            (a.delay, silent)
+        let Some((delay, silent, mute)) = self.0.borrow().get(addr).map(|a| {
+            let during =
+                |part: &std::ops::Range<f64>| a.started.is_some() && part.contains(&a.elapsed());
+            (a.delay, during(&a.silent), during(&a.mute))
         }) else {
             return Err(NodeError::NoAnswer("connection refused".into()));
         };
@@ -226,6 +277,9 @@ impl Cluster {
             std::future::pending::<()>().await;
         }
         let answer = handle(self.0.borrow_mut().get_mut(addr).unwrap());
+        if mute {
+            std::future::pending::<()>().await;
+        }
         tokio::time::sleep(secs(delay)).await;
         answer
     }
@@ -243,13 +297,18 @@ impl Cluster {
                 Some(config) if config.test == *test && !restarted => {}
                 _ => return Err(refused(RefusalCode::WrongTest, "never heard of it")),
             }
-            // A finished test does not come back to life.
-            if a.phase() < TestPhase::Draining {
-                a.last_heard = Some(Instant::now());
-            }
             handle(a)
         })
         .await
+    }
+
+    /// Whether this message is one of those that get lost.
+    fn loses(&self, addr: &str, counter: fn(&mut Fake) -> &mut usize) -> bool {
+        let mut agents = self.0.borrow_mut();
+        let left = agents.get_mut(addr).map(counter);
+        left.filter(|left| **left > 0)
+            .map(|left| *left -= 1)
+            .is_some()
     }
 
     async fn rate_command(
@@ -261,6 +320,7 @@ impl Cluster {
         self.command(addr, &request.test, |a| {
             assert!(request.seq > a.last_seq, "rates have to be in order");
             a.last_seq = request.seq;
+            a.hear(request.heard_ms);
             if a.phase() != expected {
                 return Err(refused(RefusalCode::WrongPhase, "not now"));
             }
@@ -286,39 +346,60 @@ impl NodeClient for Cluster {
                 protocol_version: a.version,
                 release: "1.2.3".into(),
                 instance: a.instance.clone(),
+                busy_with: a.busy_with.as_ref().map(|(test, _)| test.clone()),
             })
         })
         .await
     }
 
     async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
-        self.deliver(addr, |a| {
+        let upload = self.0.borrow()[addr].uploads_for;
+        tokio::time::sleep(secs(upload)).await;
+        let answer = self.deliver(addr, |a| {
             if let Some(why) = a.refuses {
                 return Err(refused(RefusalCode::Busy, why));
             }
+            if a.busy_with.is_some() {
+                return Err(refused(RefusalCode::Busy, "busy"));
+            }
             a.config = Some(request.clone());
             a.prepared = Some(Instant::now());
-            a.last_heard = Some(Instant::now());
             Ok(())
-        })
-        .await
+        });
+        let answer = answer.await;
+        if self.loses(addr, |a| &mut a.lost_prepare_answers) {
+            std::future::pending::<()>().await;
+        }
+        answer
     }
 
     async fn start(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
-        self.rate_command(addr, request, TestPhase::Ready).await
+        if self.loses(addr, |a| &mut a.lost_starts) {
+            std::future::pending::<()>().await;
+        }
+        let answer = self.rate_command(addr, request, TestPhase::Ready).await;
+        if self.loses(addr, |a| &mut a.lost_start_answers) {
+            std::future::pending::<()>().await;
+        }
+        answer
     }
 
     async fn set_rate(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
         self.rate_command(addr, request, TestPhase::Running).await
     }
 
-    async fn report(&self, addr: &str, request: &TestRequest) -> Result<TestReport, NodeError> {
+    async fn report(&self, addr: &str, request: &ReportRequest) -> Result<TestReport, NodeError> {
         self.command(addr, &request.test, |a| {
+            a.hear(request.heard_ms);
             let phase = a.phase();
             let failed = a.fails_at.is_some() && phase == TestPhase::Finished;
             Ok(TestReport {
-                test: request.test.clone(),
-                phase,
+                test: a.confuses.clone().unwrap_or(request.test.clone()),
+                at_ms: a.prepared.unwrap().elapsed().as_millis() as u64,
+                phase: match a.goes_back {
+                    Some((from, earlier)) if a.elapsed() >= from => earlier,
+                    _ => phase,
+                },
                 error: failed.then(|| "out of memory".into()),
                 workers: a.workers,
                 window: a.window(),
@@ -328,8 +409,24 @@ impl NodeClient for Cluster {
     }
 
     async fn stop(&self, addr: &str, request: &TestRequest) -> Result<(), NodeError> {
+        if self.loses(addr, |a| &mut a.lost_stops) {
+            std::future::pending::<()>().await;
+        }
+        let ended = self.0.borrow_mut().get_mut(addr).and_then(|a| {
+            let (test, left) = a.busy_with.as_mut()?;
+            (*test == request.test).then_some(())?;
+            *left -= 1;
+            if *left == 0 {
+                a.busy_with = None;
+            }
+            Some(())
+        });
+        if ended.is_some() {
+            return Ok(());
+        }
         self.command(addr, &request.test, |a| {
             a.stopped.get_or_insert_with(Instant::now);
+            a.stops += 1;
             Ok(())
         })
         .await
@@ -338,7 +435,13 @@ impl NodeClient for Cluster {
     async fn result(&self, addr: &str, request: &TestRequest) -> Result<TestOutcome, NodeError> {
         self.command(addr, &request.test, |a| {
             assert_eq!(a.phase(), TestPhase::Finished);
-            let sending = a.end().unwrap() - a.started.unwrap();
+            let Some(started) = a.started else {
+                return Ok(TestOutcome {
+                    error: None,
+                    result: None,
+                });
+            };
+            let sending = a.end().unwrap() - started;
             let counts = a.counts(sending.as_secs_f64());
             let mut result = NodeResult {
                 duration_secs: sending.as_secs_f64(),
@@ -596,6 +699,7 @@ async fn the_others_take_over_from_a_lost_agent() {
     assert_eq!(result.nodes[1].result.counts.requests, 100);
     let last_tick = &seen.progress[seen.progress.len() - 2];
     assert_eq!(last_tick.active_nodes, 2);
+    assert_eq!(cluster.get("b").stops, 0, "it hears nothing");
     assert_eq!(
         last_tick.window.request_rate, 100.0,
         "without the lost agent"
@@ -612,10 +716,11 @@ async fn the_result_of_a_lost_agent_that_is_back_at_the_end_is_fetched() {
     let seen = run(&cluster, coordinator(&cluster, config(60))).await;
     let lost = &seen.result().nodes[1];
     assert_eq!(lost.status, NodeStatus::Lost);
-    // It heard from the leader for the last time after 3 seconds, and went on
+    // Its last report that was confirmed is that after 3 seconds. It went on
     // for the length of the lease, which is 10.5 seconds.
     assert_eq!(lost.result.duration_secs, 13.5);
     assert_eq!(lost.result.counts.requests, 675);
+    assert_eq!(cluster.get("b").stops, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -666,13 +771,15 @@ async fn limits_apply_to_all_agents_together() {
         config
     };
     let failing = |id| Fake {
-        generator_errors: 10.0,
+        generator_errors: 5.0,
+        refused: 10.0,
         ..agent(id)
     };
     for limit in [
         limited(|c| c.max_requests = Some(1000)),
         limited(|c| c.target_bytes = Some(1_000_000)),
-        limited(|c| c.autostop_threshold = Some(200)),
+        limited(|c| c.autostop_threshold = Some(300)),
+        limited(|c| c.refusestop_threshold = Some(200)),
     ] {
         let cluster = Cluster::of(&[failing("a"), failing("b")]);
         let seen = run(&cluster, coordinator(&cluster, limit)).await;
@@ -685,6 +792,7 @@ async fn limits_apply_to_all_agents_together() {
         assert_eq!(sent.max_requests, None);
         assert_eq!(sent.target_bytes, None);
         assert_eq!(sent.autostop_threshold, None);
+        assert_eq!(sent.refusestop_threshold, None);
     }
 }
 
@@ -796,6 +904,7 @@ async fn a_cancelled_test_stops_the_agents_and_keeps_its_result() {
             let seen = run(&cluster, leader).await;
             assert!(before.elapsed() < secs(4.0));
             assert!(seen.result().cancelled);
+            assert_eq!(seen.result().error, None);
             assert_eq!(seen.highest_rate(), 0.0);
         })
         .await;
@@ -1006,4 +1115,283 @@ fn one_burst_of_timeouts_is_recovered_from_and_a_stall_is_not_missed() {
     // Nothing completes any more, while requests are in flight.
     let stalled = run(90, false, 0.0);
     assert!(stalled < 300.0, "stall not seen: {stalled:.0}");
+}
+
+/// Commands and answers do not have to get lost together. The agent hears all
+/// that the leader says, while the leader has to assume the worst.
+#[tokio::test(start_paused = true)]
+async fn the_total_rate_holds_when_only_answers_are_lost_or_late() {
+    let lost = Fake {
+        mute: 4.0..1000.0,
+        ..agent("b")
+    };
+    // Longer than the leader waits, once the test runs.
+    let late = Fake {
+        delay: 1.3,
+        ..agent("b")
+    };
+    for interval in [3, 60] {
+        for agent_b in [lost.clone(), late.clone()] {
+            let cluster = Cluster::of(&[agent("a"), agent_b, agent("c")]);
+            let config = TestConfig {
+                control_interval: Duration::from_secs(interval),
+                ..config(120)
+            };
+            let seen = run(&cluster, coordinator(&cluster, config)).await;
+            assert!(seen.highest_rate() < 100.001, "{}", seen.highest_rate());
+            let result = seen.result();
+            assert_eq!(result.nodes[1].status, NodeStatus::Lost);
+            // The others take over soon after.
+            assert_eq!(seen.rates[250], 100.0);
+            assert!(result.counts.requests > 11_500, "{:?}", result.counts);
+        }
+    }
+
+    // Answers are missing for less than a lease.
+    let hiccup = Fake {
+        mute: 4.0..10.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), hiccup]);
+    let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().counts.requests, 3000);
+    assert_eq!(seen.highest_rate(), 100.0);
+}
+
+/// Nobody is without supervision for minutes because the controller is slow.
+#[tokio::test(start_paused = true)]
+async fn agents_are_watched_more_often_than_the_rate_is_controlled() {
+    let fails = Fake {
+        fails_at: Some(4.0),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), fails]);
+    let config = TestConfig {
+        control_interval: Duration::from_secs(10),
+        max_requests: Some(3140),
+        ..config(300)
+    };
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let mut leader = coordinator(&cluster, config);
+    leader.set_rate_controller(Box::new(Recorder(recorded.clone())));
+    let seen = run(&cluster, leader).await;
+    let lease = cluster.get("a").config.unwrap().lease_ms;
+    assert_eq!(lease, 8750, "3.5 times a quarter of the interval");
+    assert_eq!(cluster.get("a").rates[2].1, 100.0, "after 5 seconds");
+    let requests = seen.result().counts.requests;
+    assert!((3140..3500).contains(&requests), "{requests}");
+    let summaries = &recorded.lock().unwrap().summaries;
+    assert_eq!(summaries.len(), 3);
+    for summary in summaries {
+        assert_eq!(summary.window_duration, secs(10.0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_may_have_started_without_an_answer() {
+    let deaf = Fake {
+        lost_starts: 1,
+        ..agent("b")
+    };
+    let mute = Fake {
+        lost_start_answers: 1,
+        ..agent("b")
+    };
+    for (agent_b, starts_late) in [(deaf, true), (mute, false)] {
+        let cluster = Cluster::of(&[agent("a"), agent_b]);
+        let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+        let result = seen.result();
+        assert_eq!(result.error, None);
+        assert_eq!(result.counts.requests, 3000);
+        let started = |id| cluster.get(id).started.unwrap();
+        // A fifth of the lease of 10.5 seconds later.
+        let late = started("b") - started("a");
+        assert_eq!(late, secs(if starts_late { 2.1 } else { 0.0 }));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn load_is_not_denied_when_an_agent_cannot_be_started() {
+    let deaf = Fake {
+        lost_starts: 100,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), deaf]);
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(3600))).await;
+    assert!(before.elapsed() < secs(20.0));
+    let result = seen.result();
+    assert!(result.counts.requests > 400, "{:?}", result.counts);
+    assert_eq!(result.nodes[1].result.counts.requests, 0);
+    let error = result.error.as_ref().unwrap();
+    assert!(error.contains("1 of 2") && error.contains("b (b:1)"));
+    assert!(error.contains("did not confirm the start"), "{error}");
+    assert!(error.contains("the test was stopped"), "{error}");
+    assert_eq!(cluster.rate(), 0.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_agents_wait_for_those_that_get_the_test_slowly() {
+    let slow = Fake {
+        uploads_for: 18.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), slow]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().counts.requests, 1000);
+
+    // The one that is too slow is blamed, and the other is free.
+    let stuck = Fake {
+        uploads_for: 1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), stuck]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("1 of 2 agents") && error.contains("b (b:1)"));
+    assert!(cluster.get("a").stopped.is_some());
+
+    // The answer is lost, so the agent has the test.
+    let mute = Fake {
+        lost_prepare_answers: 1,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), mute]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("1 of 2 agents") && error.contains("b (b:1)"));
+    assert!(cluster.get("b").stopped.is_some(), "holds the test");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_earlier_test_of_the_same_leader_is_ended() {
+    let earlier = |leader: &str| TestRef {
+        test_id: "earlier".into(),
+        leader_id: leader.into(),
+    };
+    let busy = |leader, stops| Fake {
+        busy_with: Some((earlier(leader), stops)),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), busy("l", 20)]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().counts.requests, 1000);
+
+    // It does not wait for ever.
+    let cluster = Cluster::of(&[agent("a"), busy("l", 10_000)]);
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert!(seen.error().contains("b (b:1): busy"));
+    assert!(before.elapsed() < secs(70.0));
+
+    // That of another leader is none of its business.
+    let cluster = Cluster::of(&[agent("a"), busy("other", 1)]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert!(seen.error().contains("b (b:1): busy"));
+    assert!(cluster.get("b").busy_with.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_about_another_test_or_an_earlier_phase_are_not_believed() {
+    let confused = Fake {
+        confuses: Some(TestRef {
+            test_id: "another".into(),
+            leader_id: "l".into(),
+        }),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), confused]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("b (b:1)"), "{error}");
+
+    // A test does not become ready again after it ran.
+    let stale = Fake {
+        goes_back: Some((4.0, TestPhase::Ready)),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), stale]);
+    let leader = coordinator(&cluster, config(20));
+    let seen = run(&cluster, leader).await;
+    assert_eq!(seen.highest_rate(), 100.0);
+    assert_eq!(cluster.get("a").rates.last().unwrap().1, 50.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_recovers_gets_its_share_back() {
+    let recovers = Fake {
+        capacity: 20.0,
+        later: Some((30.0, f64::INFINITY)),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), recovers]);
+    run(&cluster, coordinator(&cluster, config(120))).await;
+    let rates = cluster.get("b").rates;
+    assert!(rates[5].1 < 25.0, "{rates:?}");
+    assert_eq!(rates.last().unwrap().1, 50.0, "{rates:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_that_is_held_early_applies_from_the_start() {
+    let cluster = Cluster::of(&[agent("a")]);
+    let leader = coordinator(&cluster, config(5));
+    let hold = LeaderCommand::Hold(HoldCommand::Hold(30.0));
+    leader.commands().send(hold).unwrap();
+    let seen = run(&cluster, leader).await;
+    assert_eq!(seen.result().counts.requests, 150);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_is_repeated_until_it_is_confirmed() {
+    let deaf = Fake {
+        lost_stops: 3,
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[deaf]);
+    let config = TestConfig {
+        max_requests: Some(1000),
+        ..config(3600)
+    };
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+    // After 12 seconds, and 2.1 seconds for each stop that was lost.
+    let requests = seen.result().counts.requests;
+    assert!((1800..=1900).contains(&requests), "{requests}");
+    assert!(before.elapsed() < secs(20.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_may_drain_as_long_as_the_test_allows() {
+    let slow = Fake {
+        drains_for: 55.0,
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[slow]);
+    let config = TestConfig {
+        drain_timeout: Some(Duration::from_secs(60)),
+        ..config(5)
+    };
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().abandoned_requests, 1);
+}
+
+/// The time for which the agents were sending counts, not how long the leader
+/// waited for them.
+#[tokio::test(start_paused = true)]
+async fn the_duration_is_that_of_the_load() {
+    let fails = Fake {
+        fails_at: Some(4.0),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[fails]);
+    let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+    assert_eq!(seen.result().duration, secs(4.0));
 }

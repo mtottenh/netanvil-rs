@@ -195,6 +195,8 @@ fn default_error_threshold() -> u16 {
 /// Mirrors `RateConfig` but uses `String` for durations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
+// One exists per submitted test, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum RateSpecConfig {
     Static {
         rps: f64,

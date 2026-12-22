@@ -335,3 +335,15 @@ fn poisson_first_request_is_not_at_the_start() {
     let mean = total / n as f64;
     assert!((mean - 0.1).abs() < 0.01, "mean first gap {mean}");
 }
+
+#[test]
+fn a_rate_too_low_to_matter_does_not_lose_the_remaining_wait() {
+    let start = Instant::now();
+    let mut scheduler = ConstantRateScheduler::new(1.0, start, None);
+    assert_eq!(scheduler.next_request_time(), Some(start));
+    scheduler.update_rate(1e-12, start);
+    assert_eq!(scheduler.peek(), NextRequest::IdleUntil(None));
+    scheduler.update_rate(1.0, start);
+    let next = scheduler.next_request_time().unwrap() - start;
+    assert!(next.abs_diff(Duration::from_secs(1)) < Duration::from_micros(1));
+}

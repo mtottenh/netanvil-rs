@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_types::NextRequest;
 
-/// Longest interval a tiny positive rate can produce. Keeps `Instant`
-/// arithmetic far away from overflow while being "never" for any real test.
+/// An event further away than this never happens in any real test. Keeps
+/// `Instant` arithmetic far away from overflow.
 const MAX_INTERVAL: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Shortest interval between two events. Guarantees that the schedule always
@@ -25,11 +25,21 @@ pub(super) trait GapSource: Send {
 
 enum Pending {
     At(Instant),
-    /// Rate is zero. Remembers how far away the next event was, in units of
-    /// the mean interval, so that resuming continues where the pause began.
+    /// The rate is zero, or too low for the event to ever happen. Remembers how
+    /// far away the next event was, in units of the mean interval, so that
+    /// resuming continues where the pause began.
     Paused {
         gap: f64,
     },
+}
+
+impl Pending {
+    fn after(from: Instant, gap: f64, rate: f64) -> Self {
+        match interval(gap, rate) {
+            Some(interval) => Self::At(from + interval),
+            None => Self::Paused { gap },
+        }
+    }
 }
 
 /// Turns a stream of unit gaps into intended send times at a changeable rate.
@@ -61,11 +71,7 @@ impl<G: GapSource> Pacer<G> {
             tracing::warn!(rps, "invalid initial request rate, starting paused");
             0.0
         };
-        let pending = if rate > 0.0 {
-            Pending::At(start_time + interval(first_gap, rate))
-        } else {
-            Pending::Paused { gap: first_gap }
-        };
+        let pending = Pending::after(start_time, first_gap, rate);
         Self {
             gaps,
             rate,
@@ -87,7 +93,7 @@ impl<G: GapSource> Pacer<G> {
             return None;
         };
         let gap = self.gaps.next_gap();
-        self.pending = Pending::At(t + interval(gap, self.rate));
+        self.pending = Pending::after(t, gap, self.rate);
         Some(t)
     }
 
@@ -112,20 +118,19 @@ impl<G: GapSource> Pacer<G> {
             Pending::Paused { gap } => gap,
         };
         self.rate = rps;
-        self.pending = if rps > 0.0 {
-            Pending::At(now + interval(gap, rps))
-        } else {
-            Pending::Paused { gap }
-        };
+        self.pending = Pending::after(now, gap, rps);
     }
 }
 
-fn interval(gap: f64, rate: f64) -> Duration {
-    if gap <= 0.0 {
-        return Duration::ZERO;
+/// `None` if the interval is longer than any test.
+fn interval(gap: f64, rate: f64) -> Option<Duration> {
+    if rate <= 0.0 {
+        return None;
     }
-    // Fails only for values too large for a Duration, hence the fallback.
-    Duration::try_from_secs_f64(gap / rate)
-        .unwrap_or(MAX_INTERVAL)
-        .clamp(MIN_INTERVAL, MAX_INTERVAL)
+    if gap <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    // Fails only for values too large for a Duration.
+    let interval = Duration::try_from_secs_f64(gap / rate).ok()?;
+    (interval <= MAX_INTERVAL).then(|| interval.max(MIN_INTERVAL))
 }

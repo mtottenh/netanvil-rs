@@ -432,6 +432,11 @@ impl EventRecorder for ArrowEventRecorder {
 
     fn flush(&self) {
         self.flush_batch();
+        // Requests that never finish keep the recorder alive, so writing to
+        // disk cannot be left to `Drop`.
+        if let Err(e) = self.writer.borrow_mut().flush() {
+            tracing::warn!("event recorder: failed to flush: {e}");
+        }
     }
 }
 

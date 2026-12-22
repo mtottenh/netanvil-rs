@@ -273,6 +273,22 @@ fn explicit_flush_writes_partial_batch() {
 }
 
 #[test]
+fn flushed_records_are_on_disk_while_the_recorder_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().to_str().unwrap();
+    let schema = EventSchemaBuilder::new("http").with_all().build();
+    let recorder =
+        netanvil_events::ArrowEventRecorder::new(0, &schema, output_dir, TimeAnchor::now())
+            .unwrap();
+    recorder.record(&make_simple_result(1, 200));
+    recorder.flush();
+
+    let batches = read_arrow_file(&format!("{output_dir}/events_core_0.arrow"));
+    assert_eq!(total_rows(&batches), 1);
+    drop(recorder);
+}
+
+#[test]
 fn flush_on_empty_buffer_is_noop() {
     let dir = tempfile::tempdir().unwrap();
     let anchor = TimeAnchor::now();

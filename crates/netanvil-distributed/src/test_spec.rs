@@ -410,9 +410,11 @@ impl TestSpec {
         let rate = convert_rate(self.rate)?;
         rate.validate().map_err(|e| SpecError(e.to_string()))?;
 
-        let mut connections = ConnectionConfig::default();
-        connections.request_timeout = timeout;
-        connections.max_in_flight_per_core = self.max_in_flight;
+        let mut connections = ConnectionConfig {
+            request_timeout: timeout,
+            max_in_flight_per_core: self.max_in_flight,
+            ..Default::default()
+        };
         if let Some(policy) = self.connection_policy {
             connections.connection_policy = policy;
         }

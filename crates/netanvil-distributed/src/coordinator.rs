@@ -212,6 +212,8 @@ enum End {
 
 type Answers<T> = Vec<(usize, std::result::Result<T, NodeError>)>;
 
+type ProgressCallback = Box<dyn FnMut(&DistributedProgressUpdate)>;
+
 /// Orchestrates one load test across multiple agents.
 pub struct DistributedCoordinator<C> {
     client: Rc<C>,
@@ -235,7 +237,7 @@ pub struct DistributedCoordinator<C> {
     hold: HoldState,
     commands: (flume::Sender<LeaderCommand>, flume::Receiver<LeaderCommand>),
     cancelled: bool,
-    on_progress: Option<Box<dyn FnMut(&DistributedProgressUpdate)>>,
+    on_progress: Option<ProgressCallback>,
 }
 
 impl<C: NodeClient + 'static> DistributedCoordinator<C> {

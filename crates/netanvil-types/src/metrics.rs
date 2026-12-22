@@ -283,9 +283,8 @@ impl SaturationInfo {
 }
 
 /// An observation that the server does not keep up.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
-)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSignal {
     /// More than 5% of the requests failed.
     Errors,

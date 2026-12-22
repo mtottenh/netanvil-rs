@@ -9,9 +9,10 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::command::ScheduledRequest;
 use netanvil_types::{
     EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot, RequestContext,
-    RequestExecutor, RequestGenerator, RequestTransformer, ScheduledRequest,
+    RequestExecutor, RequestGenerator, RequestTransformer,
 };
 
 /// Infrastructure channels and config for an I/O worker.

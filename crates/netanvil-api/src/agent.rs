@@ -19,11 +19,11 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use netanvil_core::{TestBuilder, TestResult};
+use netanvil_core::{TestBuilder, TestResult, WorkerCommand};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
     ControllerView, HoldCommand, NodeId, NodeInfo, NodeState, PluginType, RequestGenerator,
-    TestConfig, TlsConfig, WorkerCommand,
+    TestConfig, TlsConfig,
 };
 
 use crate::handlers;
@@ -694,7 +694,7 @@ fn run_http_test(
     let tls_client = config.tls_client.clone();
     let bandwidth_bps = config.bandwidth_limit_bps;
     let http_version = config.http_version;
-    let make_executor = move |_: Option<netanvil_types::HealthCounters>| -> HttpExecutor {
+    let make_executor = move |_: Option<netanvil_core::HealthCounters>| -> HttpExecutor {
         match &tls_client {
             Some(tls_config) => HttpExecutor::with_tls_and_version(
                 tls_config,

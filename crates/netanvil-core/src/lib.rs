@@ -1,6 +1,7 @@
 //! Load test engine: worker, coordinator, schedulers, rate controllers.
 
 pub mod capture;
+pub mod command;
 pub mod controller;
 pub mod coordinator;
 pub mod dropping;
@@ -41,6 +42,7 @@ pub type GeneratorFactory = GenericGeneratorFactory<netanvil_types::HttpRequestS
 /// HTTP-specific transformer factory (backward compatible alias).
 pub type TransformerFactory = GenericTransformerFactory<netanvil_types::HttpRequestSpec>;
 
+pub use command::{ScheduledRequest, TimerCommand, WorkerCommand};
 pub use controller::builder::{build_arbiter, build_rate_controller};
 pub use controller::clock::{self, Clock, SystemClock, TestClock};
 pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
@@ -57,6 +59,7 @@ pub use generator::SimpleGenerator;
 pub use handle::IoWorkerHandle;
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
 pub use lifecycle::{LifecycleCounter, SampleOutput, Sampler};
+pub use netanvil_metrics::HealthCounters;
 pub use report::{ProgressLine, Report};
 pub use result::TestResult;
 pub use scheduler::{ConstantRateScheduler, PoissonScheduler};

@@ -8,6 +8,7 @@ description = "HTTP executor for load testing using compio and cyper"
 
 [dependencies]
 netanvil-types = { workspace = true }
+netanvil-metrics = { workspace = true }
 compio = { workspace = true }
 compio-driver = { workspace = true }
 compio-net = { workspace = true }

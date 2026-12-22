@@ -6,7 +6,7 @@ use std::rc::Rc;
 use compio::buf::{BufResult, IoBufMut, IoVectoredBufMut};
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::net::TcpStream;
-use netanvil_types::{CpuAffinityCounters, TcpHealthCounters};
+use netanvil_metrics::{CpuAffinityCounters, TcpHealthCounters};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 

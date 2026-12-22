@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use netanvil_core::timer_thread::{self, FIRE_CHANNEL_CAPACITY};
 use netanvil_core::ConstantRateScheduler;
 use netanvil_core::PoissonScheduler;
-use netanvil_types::{RequestScheduler, ScheduledRequest, TimerCommand};
+use netanvil_core::{ScheduledRequest, TimerCommand};
+use netanvil_types::RequestScheduler;
 
 /// Helper: run the timer loop in a background thread, return the handle
 /// and a vec of fire receivers.

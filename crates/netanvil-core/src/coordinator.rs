@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::command::{TimerCommand, WorkerCommand};
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
     MetricsSummary, RateController, RateDecision, SaturationAssessment, SaturationInfo,
-    TimerCommand, WorkerCommand,
 };
 
 use crate::handle::IoWorkerHandle;

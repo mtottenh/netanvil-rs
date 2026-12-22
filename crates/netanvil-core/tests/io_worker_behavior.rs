@@ -9,11 +9,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
+use netanvil_core::ScheduledRequest;
 use netanvil_core::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     EventRecorder, ExecutionResult, HttpRequestSpec, NoopEventRecorder, RequestContext,
-    RequestExecutor, ScheduledRequest, TimingBreakdown,
+    RequestExecutor, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------

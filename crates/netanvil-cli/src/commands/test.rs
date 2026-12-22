@@ -491,7 +491,7 @@ pub fn run(
 
                 let tls_client = config.tls_client.clone();
                 let make_executor =
-                    move |health: Option<netanvil_types::HealthCounters>| -> HttpExecutor<Observe> {
+                    move |health: Option<netanvil_core::HealthCounters>| -> HttpExecutor<Observe> {
                         let health = health.expect(
                             "engine must provide HealthCounters when health_sample_rate > 0",
                         );
@@ -524,7 +524,7 @@ pub fn run(
             } else {
                 let tls_client = config.tls_client.clone();
                 let make_executor =
-                    move |_health: Option<netanvil_types::HealthCounters>| -> HttpExecutor {
+                    move |_health: Option<netanvil_core::HealthCounters>| -> HttpExecutor {
                         match &tls_client {
                             Some(tls_config) => HttpExecutor::with_tls_and_version(
                                 tls_config,
@@ -583,7 +583,7 @@ fn run_http_test<E, F>(
 ) -> Result<netanvil_core::TestResult>
 where
     E: netanvil_types::RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_core::HealthCounters>) -> E + Send + 'static,
 {
     if let Some(port) = api_port {
         let shared_state = SharedState::new();

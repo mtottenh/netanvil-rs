@@ -6,7 +6,8 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use netanvil_types::{ControllerView, HoldCommand, WorkerCommand};
+use netanvil_core::WorkerCommand;
+use netanvil_types::{ControllerView, HoldCommand};
 use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 

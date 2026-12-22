@@ -52,10 +52,10 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     response_signal_accumulators: RefCell<HashMap<String, ResponseSignalAccumulator>>,
     /// Shared CPU affinity counters. Written by ObservedTcpStream, drained
     /// by snapshot(). None when health sampling is disabled.
-    affinity_counters: Option<std::rc::Rc<netanvil_types::CpuAffinityCounters>>,
+    affinity_counters: Option<std::rc::Rc<crate::health::CpuAffinityCounters>>,
     /// Shared TCP health counters. Written by ObservedTcpStream, drained
     /// by snapshot(). None when health sampling is disabled.
-    tcp_health_counters: Option<std::rc::Rc<netanvil_types::TcpHealthCounters>>,
+    tcp_health_counters: Option<std::rc::Rc<crate::health::TcpHealthCounters>>,
     /// Protocol-level packet counter source (UDP loss, TCP_INFO, etc.).
     packet_source: P,
     /// Requests that completed due to timeout. Tracked separately because
@@ -148,7 +148,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     /// drained by snapshot()). Call once during per-core setup.
     pub fn set_affinity_counters(
         &mut self,
-        counters: std::rc::Rc<netanvil_types::CpuAffinityCounters>,
+        counters: std::rc::Rc<crate::health::CpuAffinityCounters>,
     ) {
         self.affinity_counters = Some(counters);
     }
@@ -156,7 +156,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     /// Set the shared TCP health counters.
     pub fn set_tcp_health_counters(
         &mut self,
-        counters: std::rc::Rc<netanvil_types::TcpHealthCounters>,
+        counters: std::rc::Rc<crate::health::TcpHealthCounters>,
     ) {
         self.tcp_health_counters = Some(counters);
     }

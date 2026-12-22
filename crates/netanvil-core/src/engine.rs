@@ -26,7 +26,7 @@ use netanvil_types::{
 pub fn run_test<E, F>(config: TestConfig, executor_factory: F) -> netanvil_types::Result<TestResult>
 where
     E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
 {
     TestBuilder::new(config, executor_factory).run()
 }
@@ -39,7 +39,7 @@ pub fn run_test_with_progress<E, F, P>(
 ) -> netanvil_types::Result<TestResult>
 where
     E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
     P: FnMut(&crate::coordinator::ProgressUpdate) + 'static,
 {
     TestBuilder::new(config, executor_factory)
@@ -55,11 +55,11 @@ pub fn run_test_with_api<E, F, P>(
     config: TestConfig,
     executor_factory: F,
     on_progress: P,
-    external_command_rx: flume::Receiver<netanvil_types::WorkerCommand>,
+    external_command_rx: flume::Receiver<crate::WorkerCommand>,
 ) -> netanvil_types::Result<TestResult>
 where
     E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
     P: FnMut(&crate::coordinator::ProgressUpdate) + 'static,
 {
     TestBuilder::new(config, executor_factory)
@@ -129,14 +129,14 @@ where
 pub struct TestBuilder<E, F>
 where
     E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
 {
     config: TestConfig,
     executor_factory: F,
     generator_factory: Option<crate::GeneratorFactory>,
     transformer_factory: Option<crate::TransformerFactory>,
     on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<netanvil_types::WorkerCommand>>,
+    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
     pushed_signal_source: Option<crate::SignalSourceFn>,
     event_recorder_factory: Option<crate::EventRecorderFactory>,
     ready_tx: Option<flume::Sender<()>>,
@@ -145,7 +145,7 @@ where
 impl<E, F> TestBuilder<E, F>
 where
     E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
 {
     /// Create a new test builder with the given configuration and executor factory.
     ///
@@ -208,7 +208,7 @@ where
     }
 
     /// Set an external command channel for mid-test control (HTTP API, etc.).
-    pub fn external_commands(mut self, rx: flume::Receiver<netanvil_types::WorkerCommand>) -> Self {
+    pub fn external_commands(mut self, rx: flume::Receiver<crate::WorkerCommand>) -> Self {
         self.external_command_rx = Some(rx);
         self
     }
@@ -280,14 +280,14 @@ where
 pub struct GenericTestBuilder<E, F>
 where
     E: RequestExecutor + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
 {
     config: TestConfig,
     executor_factory: F,
     generator_factory: crate::GenericGeneratorFactory<E::Spec>,
     transformer_factory: crate::GenericTransformerFactory<E::Spec>,
     on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<netanvil_types::WorkerCommand>>,
+    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
     pushed_signal_source: Option<crate::SignalSourceFn>,
     event_recorder_factory: Option<crate::EventRecorderFactory>,
     ready_tx: Option<flume::Sender<()>>,
@@ -296,7 +296,7 @@ where
 impl<E, F> GenericTestBuilder<E, F>
 where
     E: RequestExecutor + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
 {
     /// Create a new generic test builder. Generator and transformer factories are required.
     pub fn new(
@@ -328,7 +328,7 @@ where
     }
 
     /// Set an external command channel for mid-test control (HTTP API, etc.).
-    pub fn external_commands(mut self, rx: flume::Receiver<netanvil_types::WorkerCommand>) -> Self {
+    pub fn external_commands(mut self, rx: flume::Receiver<crate::WorkerCommand>) -> Self {
         self.external_command_rx = Some(rx);
         self
     }
@@ -378,14 +378,14 @@ fn run_test_impl<E, F>(
     generator_factory: Option<crate::GeneratorFactory>,
     transformer_factory: Option<crate::TransformerFactory>,
     on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<netanvil_types::WorkerCommand>>,
+    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
     pushed_signal_source: Option<crate::SignalSourceFn>,
     event_recorder_factory: Option<crate::EventRecorderFactory>,
     ready_tx: Option<flume::Sender<()>>,
 ) -> netanvil_types::Result<TestResult>
 where
     E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
 {
     // Fill in HTTP-specific defaults for generator
     let gen_factory: crate::GeneratorFactory = match generator_factory {
@@ -447,14 +447,14 @@ fn run_test_core<E, F>(
     generator_factory: crate::GenericGeneratorFactory<E::Spec>,
     transformer_factory: crate::GenericTransformerFactory<E::Spec>,
     on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<netanvil_types::WorkerCommand>>,
+    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
     pushed_signal_source: Option<crate::SignalSourceFn>,
     event_recorder_factory: Option<crate::EventRecorderFactory>,
     ready_tx: Option<flume::Sender<()>>,
 ) -> netanvil_types::Result<TestResult>
 where
     E: RequestExecutor + 'static,
-    F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
+    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
 {
     // ── Core budget: reserve 1 for timer, 1 for coordinator/API ──
     let available_cores = std::thread::available_parallelism()
@@ -628,9 +628,9 @@ where
                     // Create shared health counters when health sampling is
                     // enabled. Shared between executor (writer) and collector (reader).
                     let health_counters = if config.health_sample_rate > 0.0 {
-                        Some(netanvil_types::HealthCounters {
-                            affinity: Rc::new(netanvil_types::CpuAffinityCounters::new()),
-                            tcp_health: Rc::new(netanvil_types::TcpHealthCounters::new()),
+                        Some(netanvil_metrics::HealthCounters {
+                            affinity: Rc::new(netanvil_metrics::CpuAffinityCounters::new()),
+                            tcp_health: Rc::new(netanvil_metrics::TcpHealthCounters::new()),
                         })
                     } else {
                         None

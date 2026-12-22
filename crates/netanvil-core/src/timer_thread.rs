@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use netanvil_types::{RequestScheduler, ScheduledRequest, TimerCommand};
+use crate::command::{ScheduledRequest, TimerCommand};
+use netanvil_types::RequestScheduler;
 
 /// Shared counters for timer thread activity.
 ///

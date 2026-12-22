@@ -1,4 +1,7 @@
-use crate::controller::{ControllerView, HoldCommand};
+//! Messages exchanged between the control API, the coordinator, the timer
+//! thread and the I/O workers.
+
+use netanvil_types::{ControllerView, HoldCommand};
 
 /// Commands sent from the control API to the coordinator via channel.
 #[derive(Debug, Clone)]

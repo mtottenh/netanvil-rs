@@ -3,7 +3,6 @@
 //! This crate defines the contracts between all other crates.
 //! It has no runtime dependency (no compio, no tokio).
 
-pub mod command;
 pub mod config;
 pub mod controller;
 pub mod distributed;
@@ -18,7 +17,6 @@ pub mod tcp_spec;
 pub mod traits;
 pub mod udp_spec;
 
-pub use command::{ScheduledRequest, TimerCommand, WorkerCommand};
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
@@ -35,8 +33,8 @@ pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
-    CpuAffinityCounters, HealthCounters, MetricsSnapshot, MetricsSummary, PacketCounterDeltas,
-    RateDecision, SaturationAssessment, SaturationInfo, TcpHealthCounters, TcpHealthSnapshot,
+    MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment,
+    SaturationInfo, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use redis_spec::RedisRequestSpec;

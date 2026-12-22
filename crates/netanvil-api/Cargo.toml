@@ -7,7 +7,7 @@ license.workspace = true
 description = "HTTP control API for netanvil-rs load testing"
 
 [dependencies]
-netanvil-types = { workspace = true }
+netanvil-types = { workspace = true, features = ["openapi"] }
 netanvil-core = { workspace = true }
 netanvil-http = { workspace = true }
 netanvil-tcp = { workspace = true }

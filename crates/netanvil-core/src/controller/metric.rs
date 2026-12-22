@@ -140,3 +140,76 @@ fn latency_ms(
     }
     recorded_ns.map(|ns| ns as f64 / 1e6)
 }
+
+#[cfg(test)]
+mod tests {
+    use netanvil_types::{ExternalMetricRef, MetricsSummary};
+
+    use super::super::history::RateHistory;
+    use super::*;
+
+    fn read(metric: MetricRef, summary: MetricsSummary, limit: Option<f64>) -> Reading {
+        let now = Instant::now();
+        MetricSource::new(metric, now).read(
+            &EvalContext {
+                summary: &summary,
+                now,
+                dt: 1.0,
+                rate: 100.0,
+                history: &RateHistory::default(),
+                delay: POLICY_TICK,
+                last_increase: None,
+            },
+            limit,
+        )
+    }
+
+    #[test]
+    fn what_was_not_measured_is_a_gap_and_not_zero() {
+        use InternalMetric::*;
+        for metric in [
+            LatencyP50,
+            LatencyP90,
+            LatencyP99,
+            ErrorRate,
+            TimeoutFraction,
+            InFlightDropFraction,
+            ThroughputSend,
+            ThroughputRecv,
+        ] {
+            for limit in [None, Some(0.5)] {
+                let empty = MetricsSummary {
+                    throughput_send_bps: None,
+                    throughput_recv_bps: None,
+                    ..Default::default()
+                };
+                let reading = read(MetricRef::Internal(metric.clone()), empty, limit);
+                assert_eq!(reading, Reading::Gap, "{metric:?}, {limit:?}");
+            }
+        }
+        // Requests completed, but none has a latency.
+        let no_latency = MetricsSummary {
+            total_requests: 100,
+            ..Default::default()
+        };
+        let reading = read(MetricRef::Internal(LatencyP99), no_latency, None);
+        assert_eq!(reading, Reading::Gap);
+    }
+
+    #[test]
+    fn a_signal_that_is_not_a_number_is_a_gap() {
+        let metric = MetricRef::External(ExternalMetricRef {
+            name: "load".into(),
+            direction: SignalDirection::default(),
+            stale_after_ticks: 3,
+            on_missing: MissingSignalBehavior::default(),
+        });
+        for (value, expected) in [(f64::NAN, Reading::Gap), (5.0, Reading::Value(5.0))] {
+            let summary = MetricsSummary {
+                external_signals: vec![("other".into(), 1.0), ("load".into(), value)],
+                ..Default::default()
+            };
+            assert_eq!(read(metric.clone(), summary, None), expected);
+        }
+    }
+}

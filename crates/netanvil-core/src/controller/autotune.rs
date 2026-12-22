@@ -502,4 +502,110 @@ mod tests {
         let g = simc_gains(&slow, &timing);
         assert!((g.kp / g.ki - 24.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn simc_counts_the_filter_of_the_controller() {
+        let model = ProcessModel {
+            gain: 1.0,
+            time_constant: 4.0,
+            dead_time: 2.0,
+        };
+        // A slower filter becomes the main lag; half of the target's is dead
+        // time: T = 10 + 2, theta = 2 + 3 + 1 + 2.
+        let g = simc_gains(
+            &model,
+            &LoopTiming {
+                interval: 1.0,
+                filter_time_constant: 10.0,
+                filter_dead_time: 3.0,
+            },
+        );
+        assert!((g.kp - 12.0 / 16.0).abs() < 1e-9, "{g:?}");
+        assert!((g.ki - 1.0 / 16.0).abs() < 1e-9, "{g:?}");
+    }
+
+    #[test]
+    fn fallback_gains_keep_a_strongly_reacting_target_stable() {
+        let timing = LoopTiming {
+            interval: 1.0,
+            filter_time_constant: 0.0,
+            filter_dead_time: 0.0,
+        };
+        let g = fallback_gains(Duration::from_secs(9), &timing);
+        // Integral control of a gain of 5 behind 10 s of delay.
+        assert_eq!(g.kp, 0.0);
+        assert!((g.ki * 5.0 * 10.0 - 0.5).abs() < 1e-9, "{g:?}");
+    }
+
+    #[test]
+    fn a_curved_response_is_extrapolated_to_the_target() {
+        // Latency of a queue at 90% load: 1 / (1 - load) has elasticity 9 there,
+        // but falls by less over a step of 14%.
+        let mut now = Instant::now();
+        let mut rate = 900.0;
+        let mut test = StepTest::new(rate, true, now, DT, DT, DT * 60);
+        let m = loop {
+            now += DT;
+            let value = 0.1 / (1.0 - rate / 1000.0);
+            match test.observe(now, rate, Some(value)) {
+                Progress::Running { rate: next } => rate = next,
+                end => break model(end),
+            }
+        };
+        let slope = (1.0 - 0.1 / (1.0 - rate / 1000.0)) / (900.0f64 / rate).ln();
+        assert!(m.gain > slope * 1.3, "{m:?}, slope {slope}");
+    }
+
+    #[test]
+    fn a_metric_far_above_the_target_ends_the_test() {
+        for windows in [3, 14] {
+            let mut now = Instant::now();
+            let mut rate = 1000.0;
+            let mut test = StepTest::new(rate, true, now, DT, DT, DT * 60);
+            for _ in 0..windows {
+                now += DT;
+                match test.observe(now, rate, Some(rate / 1000.0)) {
+                    Progress::Running { rate: next } => rate = next,
+                    end => panic!("{end:?}"),
+                }
+            }
+            let end = test.observe(now + DT, rate, Some(2.5));
+            assert!(matches!(end, Progress::Interrupted(_)), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_metric_far_below_the_target_ends_the_baseline() {
+        let mut now = Instant::now();
+        let mut test = StepTest::new(1000.0, true, now, DT, DT, DT * 60);
+        let ends: Vec<bool> = [0.9, 0.3, 0.9, 0.9, 0.3, 0.3]
+            .into_iter()
+            .map(|value| {
+                now += DT;
+                let progress = test.observe(now, 1000.0, Some(value));
+                matches!(progress, Progress::Interrupted(_))
+            })
+            .collect();
+        // One noisy window does not.
+        assert_eq!(ends, [false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_noisy_baseline_is_averaged_for_longer() {
+        let windows_until_step = |noise: f64| {
+            let mut now = Instant::now();
+            let mut test = StepTest::new(1000.0, true, now, DT, DT, DT * 60);
+            (1..200usize)
+                .find(|i| {
+                    now += DT;
+                    let value = 1.0 + noise * [1.0, -1.0, 0.7, -0.7][i % 4];
+                    test.observe(now, 1000.0, Some(value));
+                    test.has_stepped()
+                })
+                .unwrap()
+        };
+        assert!(windows_until_step(0.01) <= 14);
+        assert!(windows_until_step(0.2) >= 30);
+        assert!(windows_until_step(0.5) <= 62);
+    }
 }

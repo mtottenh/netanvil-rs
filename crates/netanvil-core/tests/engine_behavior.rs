@@ -230,3 +230,68 @@ fn engine_step_rate_changes_throughput() {
         result.total_requests
     );
 }
+
+#[test]
+fn released_controller_continues_from_the_held_rate() {
+    use netanvil_types::{HoldCommand, WorkerCommand};
+
+    let rate: RateConfig = serde_json::from_value(serde_json::json!({ "Adaptive": {
+        "bounds": { "min_rps": 10.0, "max_rps": 2000.0 },
+        "initial_rps": 100.0,
+        "constraints": [
+            { "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 50.0 },
+        ],
+    }}))
+    .unwrap();
+    let config = TestConfig {
+        targets: vec!["http://mock.test/".into()],
+        duration: Duration::from_secs(8),
+        rate,
+        num_cores: 1,
+        control_interval: Duration::from_secs(1),
+        connections: ConnectionConfig::default(),
+        ..Default::default()
+    };
+
+    let (tx, rx) = flume::unbounded();
+    let targets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = targets.clone();
+    // Commands are sent from the progress callback, so they do not depend on
+    // timing: hold after the 2nd tick, release after the 4th.
+    let result = netanvil_core::TestBuilder::new(config, |_| MockExecutor::instant())
+        .external_commands(rx)
+        .on_progress(move |update| {
+            let mut seen = seen.borrow_mut();
+            seen.push(update.target_rps);
+            match seen.len() {
+                2 => tx
+                    .send(WorkerCommand::Hold(HoldCommand::Hold(1000.0)))
+                    .unwrap(),
+                4 => tx.send(WorkerCommand::Hold(HoldCommand::Release)).unwrap(),
+                _ => {}
+            }
+        })
+        .run()
+        .unwrap();
+
+    let targets = targets.borrow();
+    assert!(targets[1] < 150.0, "{targets:?}");
+    assert_eq!(targets[3], 1000.0, "{targets:?}");
+    assert!((950.0..1200.0).contains(&targets[5]), "{targets:?}");
+    assert!(result.total_requests > 0);
+}
+
+#[test]
+fn invalid_rate_config_is_an_error_before_anything_runs() {
+    let config = TestConfig {
+        targets: vec!["http://mock.test/".into()],
+        duration: Duration::from_secs(60),
+        rate: RateConfig::Step { steps: vec![] },
+        num_cores: 1,
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let error = run_test(config, |_| MockExecutor::instant()).unwrap_err();
+    assert!(error.to_string().contains("steps"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

@@ -117,8 +117,10 @@ impl Attempt {
     /// `bytes` of response were received. Called as they arrive, so that a
     /// request that fails halfway reports what it got.
     pub fn received(&self, bytes: u64) {
-        self.bytes_received.set(self.bytes_received.get() + bytes);
-        self.last_byte_at.set(Some(Instant::now()));
+        if bytes > 0 {
+            self.bytes_received.set(self.bytes_received.get() + bytes);
+            self.last_byte_at.set(Some(Instant::now()));
+        }
     }
 
     /// Bytes of response received so far.

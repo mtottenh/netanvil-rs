@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use netanvil_proto::{AgentMetrics, ApiResponse};
+use netanvil_proto::{AgentMetrics, ApiResponse, LEADER_START_TIMEOUT};
 use netanvil_types::{
     MetricsFetcher, NetAnvilError, NodeCommander, NodeDiscovery, NodeId, NodeInfo, NodeState,
     RemoteMetrics, TestConfig, TlsConfig,
@@ -109,6 +109,8 @@ pub struct HttpNodeCommander {
 }
 
 impl HttpNodeCommander {
+    /// `timeout` applies to every command but the start of a test, which has
+    /// to be given [longer](LEADER_START_TIMEOUT).
     pub fn new(timeout: Duration) -> Self {
         let client = reqwest::Client::builder()
             .timeout(timeout)
@@ -124,6 +126,7 @@ impl NodeCommander for HttpNodeCommander {
         let response = self
             .client
             .post(&url)
+            .timeout(LEADER_START_TIMEOUT)
             .json(config)
             .send()
             .await
@@ -191,6 +194,7 @@ impl NodeCommander for MtlsNodeCommander {
         let response = self
             .client
             .post(&url)
+            .timeout(LEADER_START_TIMEOUT)
             .json(config)
             .send()
             .await

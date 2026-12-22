@@ -11,6 +11,7 @@
 //! Lifecycle: idle → POST /test/start → running → (test ends or POST /stop) → idle
 
 use std::net::{SocketAddr, TcpListener};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,14 +42,49 @@ struct AgentInner {
     shared_state: SharedState,
     /// Command sender for the running test (None when idle).
     command_tx: Option<flume::Sender<WorkerCommand>>,
-    /// Latest test result (available after completion).
-    last_result: Option<TestResult>,
+    /// Outcome of the latest test, once it has ended.
+    last_outcome: Option<Result<TestResult, String>>,
+    /// The test that owns this node, if any.
+    test: Option<OwningTest>,
+    /// How many tests were started, which identifies them.
+    tests_started: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OwningTest {
+    id: u64,
+    /// The configuration is still being prepared: no load is generated yet.
+    preparing: bool,
+}
+
+impl AgentInner {
+    /// End test `id`. Does nothing if it no longer owns the node.
+    fn release(&mut self, id: u64, outcome: Result<TestResult, String>) {
+        if self.test.as_ref().is_some_and(|t| t.id == id) {
+            self.test = None;
+            self.state = NodeState::Idle;
+            self.command_tx = None;
+            self.last_outcome = Some(outcome);
+        }
+    }
+
+    /// Move test `id` from preparing to running. False if it was abandoned.
+    fn begin_run(&mut self, id: u64) -> bool {
+        match &mut self.test {
+            Some(test) if test.id == id => {
+                test.preparing = false;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Shared state for agent axum handlers.
 #[derive(Clone)]
 pub struct AgentState {
     inner: Arc<Mutex<AgentInner>>,
+    start_timeout: Duration,
 }
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
@@ -65,6 +101,7 @@ pub struct AgentServer {
     /// Trusted SANs from leader certificates. When non-empty, the SAN
     /// verification middleware rejects requests from certs not in this list.
     trusted_sans: Vec<String>,
+    start_timeout: Duration,
     inner: Arc<Mutex<AgentInner>>,
 }
 
@@ -82,6 +119,7 @@ impl AgentServer {
             tls_config: None,
             metrics_listener: None,
             trusted_sans: Vec::new(),
+            start_timeout: AGENT_START_TIMEOUT,
             inner,
         })
     }
@@ -107,6 +145,7 @@ impl AgentServer {
             tls_config: Some(tls_config),
             metrics_listener: None,
             trusted_sans: Vec::new(),
+            start_timeout: AGENT_START_TIMEOUT,
             inner,
         })
     }
@@ -132,6 +171,12 @@ impl AgentServer {
         self.trusted_sans = sans;
     }
 
+    /// How long a test may take to start, [`AGENT_START_TIMEOUT`] by default.
+    /// The leader's patience is fixed, so this should not be longer.
+    pub fn set_start_timeout(&mut self, timeout: Duration) {
+        self.start_timeout = timeout;
+    }
+
     /// Run the agent server (blocking). Call from the main thread.
     ///
     /// Creates a single tokio `current_thread` runtime for all control-plane
@@ -151,6 +196,7 @@ impl AgentServer {
 
         let state = AgentState {
             inner: self.inner.clone(),
+            start_timeout: self.start_timeout,
         };
         let router = agent_router(state.clone());
         let Self {
@@ -310,7 +356,7 @@ async fn post_test_start(
         Err(e) => return e.into_response(),
     };
 
-    match start_test(&state.inner, config).await {
+    match start_test(&state, config).await {
         Ok(()) => Json(ApiResponse::success()).into_response(),
         Err(e) => {
             tracing::warn!("test rejected: {}", e.message());
@@ -321,8 +367,13 @@ async fn post_test_start(
 
 async fn get_test_result(State(state): State<AgentState>) -> impl IntoResponse {
     let inner = state.inner.lock().unwrap();
-    match &inner.last_result {
-        Some(r) => Json(serde_json::to_value(r).unwrap()).into_response(),
+    match &inner.last_outcome {
+        Some(Ok(r)) => Json(serde_json::to_value(r).unwrap()).into_response(),
+        Some(Err(e)) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::error(format!("the last test failed: {e}"))),
+        )
+            .into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Json(ApiResponse::error("no test result available")),
@@ -335,11 +386,11 @@ async fn put_rate(
     State(state): State<AgentState>,
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = json_or_error(body)?;
+    let rps = handlers::accept_rate(&json_or_error(body)?)?;
     let tx = require_command_tx(&state.inner)?;
     // Agent-level PUT /rate uses UpdateRate (not Hold) because agents run
     // StaticRateController and the leader distributes rate shares this way.
-    let _ = tx.send(WorkerCommand::UpdateRate(body.rps));
+    let _ = tx.send(WorkerCommand::UpdateRate(rps));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
 
@@ -347,12 +398,12 @@ async fn put_hold(
     State(state): State<AgentState>,
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = json_or_error(body)?;
+    let rps = handlers::accept_rate(&json_or_error(body)?)?;
     let tx = require_command_tx(&state.inner)?;
-    let _ = tx.send(WorkerCommand::Hold(HoldCommand::Hold(body.rps)));
+    let _ = tx.send(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(serde_json::json!({
         "ok": true,
-        "held_rps": body.rps,
+        "held_rps": rps,
         "controller_paused": true,
     })))
 }
@@ -494,7 +545,9 @@ fn make_inner(addr: SocketAddr, cores: usize, node_id: Option<String>) -> Arc<Mu
         state: NodeState::Idle,
         shared_state: SharedState::new(),
         command_tx: None,
-        last_result: None,
+        last_outcome: None,
+        test: None,
+        tests_started: 0,
     }))
 }
 
@@ -536,29 +589,68 @@ impl From<NetAnvilError> for StartError {
 /// Start a test and wait until it accepts commands.
 ///
 /// The test runs on its own thread; the wait is asynchronous so that the
-/// server keeps answering.
-async fn start_test(inner: &Arc<Mutex<AgentInner>>, config: TestConfig) -> Result<(), StartError> {
+/// server keeps answering. When the wait ends early, because of the timeout or
+/// because the client went away and axum dropped this future, nobody knows
+/// about the test any more, so it must not generate load: see [`StartGuard`].
+async fn start_test(state: &AgentState, config: TestConfig) -> Result<(), StartError> {
     config.validate()?;
-    let started = spawn_test(inner, config)?;
-    match tokio::time::timeout(START_TIMEOUT, started.ready.recv_async()).await {
-        Ok(Ok(())) => Ok(()),
+    let started = spawn_test(&state.inner, config)?;
+    let mut guard = StartGuard {
+        inner: state.inner.clone(),
+        id: started.id,
+        stop: Some(started.stop),
+        reason: "the client that started the test went away",
+    };
+    match tokio::time::timeout(state.start_timeout, started.ready.recv_async()).await {
+        Ok(Ok(())) => {
+            guard.stop = None;
+            Ok(())
+        }
         // The sender is dropped without a message when the test ends early.
         Ok(Err(_)) => Err(match started.error.recv_async().await {
             Ok(e) => e.into(),
             Err(_) => StartError::Failed("the test ended during startup".into()),
         }),
         Err(_) => {
-            // The thread still owns the node. Tell it to stop as soon as it
-            // listens; it marks the node idle when it is done.
-            let _ = started.stop.send(WorkerCommand::Stop);
-            Err(StartError::Failed("test startup timed out".into()))
+            guard.reason = "test startup timed out";
+            Err(StartError::Failed(guard.reason.into()))
         }
     }
 }
 
-const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Abandons a test on drop, unless `stop` was taken because it started.
+///
+/// A test that is still preparing loses the node at once, however long its
+/// thread goes on: a plugin may never finish loading. The thread checks that
+/// it still owns the node before it generates load. A test past that point
+/// keeps the node until it has stopped.
+struct StartGuard {
+    inner: Arc<Mutex<AgentInner>>,
+    id: u64,
+    stop: Option<flume::Sender<WorkerCommand>>,
+    reason: &'static str,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        let Some(stop) = self.stop.take() else { return };
+        let mut agent = self.inner.lock().unwrap();
+        match &agent.test {
+            Some(test) if test.id == self.id => {
+                tracing::warn!("abandoning a test that did not start: {}", self.reason);
+                if test.preparing {
+                    agent.release(self.id, Err(self.reason.into()));
+                } else {
+                    let _ = stop.send(WorkerCommand::Stop);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 struct Started {
+    id: u64,
     ready: flume::Receiver<()>,
     /// Receives the error of a test that failed.
     error: flume::Receiver<NetAnvilError>,
@@ -570,9 +662,9 @@ fn spawn_test(
     mut config: TestConfig,
 ) -> Result<Started, StartError> {
     let (command_tx, command_rx) = flume::unbounded();
-    let shared_state = {
+    let (id, shared_state) = {
         let mut agent = inner.lock().unwrap();
-        if agent.state == NodeState::Running {
+        if agent.test.is_some() {
             return Err(StartError::AlreadyRunning);
         }
 
@@ -584,13 +676,19 @@ fn spawn_test(
             config.num_cores = agent.cores;
         }
 
+        agent.tests_started += 1;
+        let id = agent.tests_started;
+        agent.test = Some(OwningTest {
+            id,
+            preparing: true,
+        });
         agent.state = NodeState::Running;
         agent.shared_state = SharedState::new();
         agent.shared_state.set_node_id(agent.node_id.0.clone());
         agent.shared_state.set_protocol(config.protocol_kind());
         agent.command_tx = Some(command_tx.clone());
-        agent.last_result = None;
-        agent.shared_state.clone()
+        agent.last_outcome = None;
+        (id, agent.shared_state.clone())
     };
 
     let (ready_tx, ready_rx) = flume::bounded(1);
@@ -606,27 +704,28 @@ fn spawn_test(
                 .commands(command_rx)
                 .pushed_signals(move || signals.drain_pushed_signals())
                 .ready(ready_tx);
-            let result = netanvil_runner::run(config, hooks);
-
-            {
-                let mut agent = inner_clone.lock().unwrap();
-                agent.state = NodeState::Idle;
-                agent.command_tx = None;
-                match result {
-                    Ok(r) => {
-                        tracing::info!(
-                            total_requests = r.total_requests,
-                            total_errors = r.total_errors,
-                            "test completed"
-                        );
-                        agent.last_result = Some(r);
-                    }
-                    Err(e) => {
-                        tracing::error!("test failed: {e}");
-                        let _ = error_tx.send(e);
-                    }
-                }
+            let begin_run = || inner_clone.lock().unwrap().begin_run(id);
+            let Some(result) = run_unless_abandoned(config, hooks, begin_run) else {
+                return;
+            };
+            match &result {
+                Ok(r) => tracing::info!(
+                    total_requests = r.total_requests,
+                    total_errors = r.total_errors,
+                    "test completed"
+                ),
+                Err(e) => tracing::error!("test failed: {e}"),
             }
+            let (outcome, error) = match result {
+                Ok(r) => (Ok(r), None),
+                Err(e) => (Err(e.to_string()), Some(e)),
+            };
+            inner_clone.lock().unwrap().release(id, outcome);
+            // Only now, so that a client told of a failure finds the node idle.
+            if let Some(e) = error {
+                let _ = error_tx.send(e);
+            }
+
             // Defer metrics reset so the leader (and Prometheus) can fetch
             // final metrics before they're cleared. The next test start also
             // resets metrics, so this is just a cleanup backstop.
@@ -637,15 +736,78 @@ fn spawn_test(
             });
         });
     if let Err(e) = spawned {
-        let mut agent = inner.lock().unwrap();
-        agent.state = NodeState::Idle;
-        agent.command_tx = None;
-        return Err(StartError::Failed(format!("spawn test thread: {e}")));
+        let reason = format!("spawn test thread: {e}");
+        inner.lock().unwrap().release(id, Err(reason.clone()));
+        return Err(StartError::Failed(reason));
     }
 
     Ok(Started {
+        id,
         ready: ready_rx,
         error: error_rx,
         stop: command_tx,
     })
+}
+
+/// Prepare and run a test. `begin_run` is asked in between; `None` means that
+/// it said no.
+///
+/// A panic becomes an error: an agent has to survive whatever a configuration
+/// provokes and be ready for the next test.
+fn run_unless_abandoned(
+    config: TestConfig,
+    hooks: Hooks,
+    begin_run: impl FnOnce() -> bool,
+) -> Option<netanvil_types::Result<TestResult>> {
+    let run = || match netanvil_runner::prepare(config) {
+        Err(e) => Some(Err(e)),
+        Ok(test) => begin_run().then(|| test.run(hooks)),
+    };
+    // Nothing the closure touches is used after a panic.
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown reason");
+        Some(Err(NetAnvilError::Other(format!(
+            "the test panicked: {message}"
+        ))))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_becomes_an_error() {
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let outcome = run_unless_abandoned(config.clone(), Hooks::new(), || panic!("boom {}", 1));
+        let error = outcome.unwrap().unwrap_err().to_string();
+        assert!(error.contains("boom 1"), "{error}");
+
+        assert!(run_unless_abandoned(config, Hooks::new(), || false).is_none());
+    }
+
+    #[test]
+    fn only_the_owner_can_release_the_node() {
+        let inner = make_inner("127.0.0.1:1".parse().unwrap(), 1, None);
+        let mut agent = inner.lock().unwrap();
+        agent.test = Some(OwningTest {
+            id: 2,
+            preparing: true,
+        });
+        agent.state = NodeState::Running;
+        assert!(!agent.begin_run(1));
+        agent.release(1, Err("stale".into()));
+        assert_eq!(agent.state, NodeState::Running);
+        assert!(agent.begin_run(2));
+        agent.release(2, Err("over".into()));
+        assert_eq!(agent.state, NodeState::Idle);
+        assert!(matches!(&agent.last_outcome, Some(Err(e)) if e == "over"));
+    }
 }

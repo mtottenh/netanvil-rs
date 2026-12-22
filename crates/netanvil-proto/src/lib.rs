@@ -6,6 +6,16 @@
 //! that can execute a test, so a leader stays free of protocol executors and
 //! plugin runtimes.
 
+use std::time::Duration;
+
+/// How long an agent lets a test take to start before it gives up on it.
+pub const AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the leader waits for an agent's answer to a start request. Longer
+/// than [`AGENT_START_TIMEOUT`], so that the agent gives up first and can say
+/// why.
+pub const LEADER_START_TIMEOUT: Duration = Duration::from_secs(40);
+
 pub mod messages;
 pub mod tls;
 

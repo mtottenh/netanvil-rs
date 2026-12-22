@@ -22,7 +22,10 @@ struct Agent {
 
 impl Agent {
     fn start() -> Self {
-        let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+        Self::serve(AgentServer::new("127.0.0.1:0", 1, None).unwrap())
+    }
+
+    fn serve(server: AgentServer) -> Self {
         let url = format!("http://{}", server.local_addr().unwrap());
         std::thread::spawn(move || server.run());
         let client = reqwest::blocking::Client::builder()
@@ -205,6 +208,62 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     assert!(!server.requests().is_empty());
 }
 
+/// A test whose plugin takes `seconds` of CPU time to load.
+fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
+    let script = format!(
+        "local start = os.clock()
+        while os.clock() - start < {seconds} do end
+        function generate(ctx) return {{ url = 'http://{}/' }} end",
+        server.addr
+    );
+    TestConfig {
+        plugin: lua(&script),
+        ..config("http", server, None)
+    }
+}
+
+#[test]
+fn a_test_that_takes_too_long_to_start_is_abandoned() {
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    server.set_start_timeout(Duration::from_millis(200));
+    let agent = Agent::serve(server);
+    let target = recording::http();
+
+    let (status, error) = agent.start_test(&slow_plugin(&target, 1.0));
+    assert_eq!(status, 500);
+    assert!(error.contains("timed out"), "{error}");
+    // The plugin is still loading, but the node is free.
+    assert!(agent.is_idle());
+    let result = agent.get("/test/result");
+    assert!(result["error"].as_str().unwrap().contains("timed out"));
+
+    // Neither the end of the loading nor the next test revives it.
+    let next = recording::http();
+    assert_eq!(agent.start_test(&config("http", &next, None)).0, 200);
+    std::thread::sleep(Duration::from_secs(1));
+    agent.finish();
+    assert!(!next.requests().is_empty());
+    assert!(target.requests().is_empty());
+}
+
+#[test]
+fn a_test_whose_client_went_away_never_runs() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let impatient = agent
+        .client
+        .post(format!("{}/test/start", agent.url))
+        .timeout(Duration::from_millis(300))
+        .json(&slow_plugin(&target, 1.5))
+        .send();
+    assert!(impatient.unwrap_err().is_timeout());
+    wait_until("the agent notices", || agent.is_idle());
+    // Longer than the rest of the loading.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(agent.is_idle());
+    assert!(target.requests().is_empty());
+}
+
 #[test]
 fn control_requests_reach_the_running_test() {
     let agent = Agent::start();
@@ -224,6 +283,12 @@ fn control_requests_reach_the_running_test() {
     assert_eq!(agent.send("PUT", "/targets", &targets(&other)).0, 200);
     wait_until("the new target is used", || !second.requests().is_empty());
 
+    for path in ["/rate", "/hold"] {
+        for (rps, expected) in [(-1.0, 400), (1e300, 400), (0.0, 200), (20.0, 200)] {
+            let (status, error) = agent.send("PUT", path, &json!({ "rps": rps }));
+            assert_eq!(status, expected, "{path} {rps}: {error}");
+        }
+    }
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
     agent.finish();
 }

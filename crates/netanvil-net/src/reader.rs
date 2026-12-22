@@ -91,8 +91,21 @@ impl StreamReader {
     }
 
     /// Consume everything up to and including `delimiter`, and return the
-    /// number of bytes before it. Fails once `max` bytes arrived without it.
+    /// number of bytes before it. Fails if that is more than `max`.
     pub async fn skip_until<S: AsyncRead>(
+        &mut self,
+        stream: &mut S,
+        delimiter: &[u8],
+        max: usize,
+    ) -> io::Result<usize> {
+        let len = self.fill_until(stream, delimiter, max).await?;
+        self.consume(len + delimiter.len());
+        Ok(len)
+    }
+
+    /// Read until `delimiter` is buffered, without consuming anything, and
+    /// return the number of bytes before it. Fails if that is more than `max`.
+    pub async fn fill_until<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         delimiter: &[u8],
@@ -102,11 +115,11 @@ impl StreamReader {
         loop {
             if let Some(at) = find(&self.buffered()[searched..], delimiter) {
                 let len = searched + at;
-                if len > max {
-                    return Err(too_long(max));
-                }
-                self.consume(len + delimiter.len());
-                return Ok(len);
+                return if len > max {
+                    Err(too_long(max))
+                } else {
+                    Ok(len)
+                };
             }
             // The delimiter may straddle this read and the next.
             searched = (self.buffered().len() + 1).saturating_sub(delimiter.len());
@@ -126,7 +139,7 @@ fn too_long(max: usize) -> io::Error {
 }
 
 /// Position of the first occurrence of a non-empty `needle`.
-pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 

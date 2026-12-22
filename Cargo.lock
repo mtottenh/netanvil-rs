@@ -2971,9 +2971,9 @@ name = "netanvil-redis"
 version = "0.1.36"
 dependencies = [
  "compio",
+ "futures",
+ "netanvil-net",
  "netanvil-types",
- "tokio",
- "tracing",
 ]
 
 [[package]]

@@ -1,128 +1,110 @@
 //! Redis request executor implementing [`RequestExecutor`].
-//!
-//! The executor manages a per-core connection pool and dispatches Redis
-//! commands encoded as RESP protocol over TCP.
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
+use compio::net::TcpStream;
+use netanvil_net::{
+    classify_connect, classify_io, probe, Attempt, BufferCache, Checkout, ConnectOptions, Lease,
+    Pool, PoolConfig, Reusable, SocketState, StreamReader,
+};
 use netanvil_types::redis_spec::RedisRequestSpec;
-use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
+use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::RequestExecutor;
 
-use crate::resp;
+use crate::resp::{self, RespValue};
 
-/// A single pooled Redis TCP connection with bookkeeping metadata.
-#[allow(dead_code)]
-struct PooledConnection {
-    /// The underlying TCP stream.
-    stream: compio::net::TcpStream,
-    /// Whether AUTH/SELECT have been sent on this connection.
-    initialized: bool,
-    /// Number of commands completed on this connection.
-    request_count: u32,
-    /// When this connection was established.
-    created_at: Instant,
+/// Initial capacity of the buffers commands are encoded in.
+const WRITE_BUFFER: usize = 1024;
+
+/// Configuration of a [`RedisExecutor`].
+///
+/// Not `Debug`, to keep the password out of logs.
+#[derive(Clone)]
+pub struct RedisConfig {
+    /// Limit for a whole request, including the wait for a free connection.
+    pub request_timeout: Duration,
+    /// Sent with AUTH on new connections.
+    pub password: Option<String>,
+    /// Database to SELECT on new connections.
+    pub db: Option<u16>,
+    /// Connections open at once per core, over all targets. 0 = unlimited.
+    pub max_connections: usize,
+    /// Close connections that were idle for longer than this.
+    pub idle_timeout: Option<Duration>,
+    /// Larger replies are an error.
+    pub max_response_bytes: usize,
+    pub connect: ConnectOptions,
+}
+
+impl Default for RedisConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(30),
+            password: None,
+            db: None,
+            max_connections: 0,
+            idle_timeout: None,
+            max_response_bytes: 64 * 1024 * 1024,
+            connect: ConnectOptions::default(),
+        }
+    }
 }
 
 /// Redis executor with per-core connection pooling.
 ///
-/// Each I/O worker core owns one `RedisExecutor` instance. The internal
-/// connection pool is wrapped in `RefCell` because the executor is
-/// `Rc`-shared across concurrent spawned tasks on a single core.
-/// All `RefCell` borrows are brief and never held across await points.
+/// Each I/O worker core owns one instance, `Rc`-shared between the request
+/// tasks of that core. Requests beyond the connection limit wait for a
+/// connection; the wait is part of their latency.
+///
+/// # Status
+///
+/// - 0: success
+/// - 1: null reply, e.g. the key does not exist
+/// - 2: the reply is an error or contains one, as after a failed command in a
+///   transaction. The result carries it as an error as well.
 pub struct RedisExecutor {
-    request_timeout: Duration,
-    pool: RefCell<VecDeque<PooledConnection>>,
-    /// Optional AUTH password (sent on new connections).
-    password: Option<String>,
-    /// Optional database number (SELECT on new connections).
-    db: Option<u16>,
+    config: RedisConfig,
+    pool: Pool<SocketAddr, Conn>,
+    write_buffers: BufferCache,
+}
+
+struct Conn {
+    stream: TcpStream,
+    reader: StreamReader,
+}
+
+impl Reusable for Conn {
+    fn is_reusable(&self) -> bool {
+        self.reader.buffered().is_empty() && probe(&self.stream) == SocketState::Quiet
+    }
 }
 
 impl RedisExecutor {
     pub fn new(timeout: Duration) -> Self {
-        Self {
-            request_timeout: timeout,
-            pool: RefCell::new(VecDeque::new()),
-            password: None,
-            db: None,
-        }
+        Self::with_auth(timeout, None, None)
     }
 
     pub fn with_auth(timeout: Duration, password: Option<String>, db: Option<u16>) -> Self {
-        Self {
+        Self::with_config(RedisConfig {
             request_timeout: timeout,
-            pool: RefCell::new(VecDeque::new()),
             password,
             db,
-        }
+            ..Default::default()
+        })
     }
 
-    /// Acquire a connection from the pool or open a new one.
-    async fn acquire_connection(
-        &self,
-        target: std::net::SocketAddr,
-    ) -> Result<(PooledConnection, Duration), ExecutionError> {
-        // Try pool first (brief borrow, released before any await)
-        let from_pool = self.pool.borrow_mut().pop_front();
-        if let Some(conn) = from_pool {
-            return Ok((conn, Duration::ZERO));
+    pub fn with_config(config: RedisConfig) -> Self {
+        Self {
+            pool: Pool::new(PoolConfig {
+                max_connections: config.max_connections,
+                idle_timeout: config.idle_timeout,
+            }),
+            write_buffers: BufferCache::new(WRITE_BUFFER),
+            config,
         }
-
-        // Open new connection
-        let connect_start = Instant::now();
-        let stream = compio::net::TcpStream::connect(target)
-            .await
-            .map_err(|e| ExecutionError::Connect(e.to_string()))?;
-        let connect_time = connect_start.elapsed();
-
-        let mut conn = PooledConnection {
-            stream,
-            initialized: false,
-            request_count: 0,
-            created_at: Instant::now(),
-        };
-
-        // Send AUTH if configured
-        if let Some(ref pw) = self.password {
-            self.send_command(&mut conn, "AUTH", &[pw.clone()]).await?;
-        }
-
-        // Send SELECT if configured
-        if let Some(db) = self.db {
-            self.send_command(&mut conn, "SELECT", &[db.to_string()])
-                .await?;
-        }
-
-        conn.initialized = true;
-        Ok((conn, connect_time))
-    }
-
-    /// Send a command and read the response, returning an error if the
-    /// server returns a RESP error.
-    async fn send_command(
-        &self,
-        conn: &mut PooledConnection,
-        command: &str,
-        args: &[String],
-    ) -> Result<(), ExecutionError> {
-        let cmd_bytes = resp::encode_command(command, args);
-        let BufResult(result, _) = conn.stream.write_all(cmd_bytes).await;
-        result.map_err(|e| ExecutionError::Protocol(format!("{command} write: {e}")))?;
-
-        let (val, _) = resp::read_response(&mut conn.stream, 65536)
-            .await
-            .map_err(|e| ExecutionError::Protocol(format!("{command} read: {e}")))?;
-
-        if let resp::RespValue::Error(msg) = val {
-            return Err(ExecutionError::Protocol(format!("{command}: {msg}")));
-        }
-
-        Ok(())
     }
 }
 
@@ -130,129 +112,127 @@ impl RequestExecutor for RedisExecutor {
     type Spec = RedisRequestSpec;
     type PacketSource = netanvil_types::NoopPacketSource;
 
-    async fn execute(&self, spec: &RedisRequestSpec, ctx: &RequestContext) -> ExecutionResult {
-        let start = Instant::now();
-
-        let result = compio::time::timeout(self.request_timeout, async {
-            self.do_execute(spec, start).await
-        })
-        .await;
-
-        match result {
-            Ok(Ok((response_size, timing, status, error))) => ExecutionResult {
-                request_id: ctx.request_id,
-                intended_time: ctx.intended_time,
-                actual_time: ctx.actual_time,
-                sent_time: ctx.sent_time,
-                dispatch_time: ctx.dispatch_time,
-                timing,
-                status,
-                bytes_sent: resp::encode_command(&spec.command, &spec.args).len() as u64,
-                response_size,
-                error,
-                response_headers: None,
-                response_body: None,
-            },
-            Ok(Err(err)) => ExecutionResult {
-                request_id: ctx.request_id,
-                intended_time: ctx.intended_time,
-                actual_time: ctx.actual_time,
-                sent_time: ctx.sent_time,
-                dispatch_time: ctx.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(err),
-                response_headers: None,
-                response_body: None,
-            },
-            Err(_timeout) => ExecutionResult {
-                request_id: ctx.request_id,
-                intended_time: ctx.intended_time,
-                actual_time: ctx.actual_time,
-                sent_time: ctx.sent_time,
-                dispatch_time: ctx.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(ExecutionError::Timeout),
-                response_headers: None,
-                response_body: None,
-            },
-        }
+    async fn execute(&self, spec: &RedisRequestSpec, context: &RequestContext) -> ExecutionResult {
+        let attempt = Attempt::start();
+        attempt
+            .run(
+                context,
+                self.config.request_timeout,
+                self.request(spec, &attempt),
+            )
+            .await
     }
 }
 
 impl RedisExecutor {
-    async fn do_execute(
+    async fn request(
         &self,
         spec: &RedisRequestSpec,
-        start: Instant,
-    ) -> Result<(u64, TimingBreakdown, Option<u16>, Option<ExecutionError>), ExecutionError> {
-        // 1. Acquire connection
-        let (mut conn, tcp_connect) = self.acquire_connection(spec.target).await?;
+        attempt: &Attempt,
+    ) -> Result<(), ExecutionError> {
+        let mut lease = self.checkout(spec.target, attempt).await?;
+        let reply = self
+            .exchange(lease.conn(), &spec.command, &spec.args, Some(attempt))
+            .await?;
+        // The reply was read completely, so the connection can be used again
+        // even if it is an error.
+        lease.release();
 
-        // 2. Encode and send command
-        let cmd_bytes = resp::encode_command(&spec.command, &spec.args);
-        let BufResult(result, _) = conn.stream.write_all(cmd_bytes).await;
-        if let Err(e) = result {
-            // Connection broken, don't return to pool
-            return Err(ExecutionError::Protocol(format!("write: {e}")));
+        if let Some(message) = reply.first_error() {
+            attempt.status(2);
+            return Err(ExecutionError::Other(message.to_owned()));
+        }
+        attempt.status(reply.is_null().into());
+        Ok(())
+    }
+
+    /// Get a connection that is ready for commands.
+    async fn checkout(
+        &self,
+        target: SocketAddr,
+        attempt: &Attempt,
+    ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
+        attempt.queued(self.pool.limit());
+        let checkout = self.pool.acquire(&target).await;
+        attempt.dequeued();
+        let vacancy = match checkout {
+            Checkout::Reused(lease) => return Ok(lease),
+            Checkout::Vacant(vacancy) => vacancy,
+        };
+
+        let connecting = Instant::now();
+        let stream = self
+            .config
+            .connect
+            .connect_tcp(target)
+            .await
+            .map_err(classify_connect)?;
+        attempt.connected(connecting.elapsed());
+        let mut lease = vacancy.fill(Conn {
+            stream,
+            reader: StreamReader::new(),
+        });
+        if let Some(password) = &self.config.password {
+            self.set_up(lease.conn(), "AUTH", password.clone()).await?;
+        }
+        if let Some(db) = self.config.db {
+            self.set_up(lease.conn(), "SELECT", db.to_string()).await?;
+        }
+        Ok(lease)
+    }
+
+    /// Run a command that prepares a new connection. The request itself was
+    /// not sent if this fails, so every failure is one to connect.
+    async fn set_up(
+        &self,
+        conn: &mut Conn,
+        command: &str,
+        arg: String,
+    ) -> Result<(), ExecutionError> {
+        let failed = |why: String| ExecutionError::Connect(format!("{command}: {why}"));
+        let reply = self
+            .exchange(conn, command, &[arg], None)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        match reply.first_error() {
+            Some(message) => Err(failed(message.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    /// Send a command and read its reply, reporting progress to `attempt`.
+    async fn exchange(
+        &self,
+        conn: &mut Conn,
+        command: &str,
+        args: &[String],
+        attempt: Option<&Attempt>,
+    ) -> Result<RespValue, ExecutionError> {
+        let mut buf = self.write_buffers.take();
+        resp::append_command(&mut buf, command, args);
+        let len = buf.len();
+        let BufResult(result, buf) = conn.stream.write_all(buf).await;
+        self.write_buffers.give(buf);
+        result.map_err(|e| classify_io("write", e))?;
+        if let Some(attempt) = attempt {
+            attempt.sent(len as u64);
         }
 
-        // 3. Read response
-        let read_start = Instant::now();
-        let resp_result = resp::read_response(&mut conn.stream, 1024 * 1024).await;
-        let ttfb = read_start.elapsed();
-
-        let (resp_value, response_bytes) = match resp_result {
-            Ok((val, bytes)) => (val, bytes as u64),
-            Err(e) => {
-                // Connection broken, don't return to pool
-                return Err(ExecutionError::Protocol(format!("read: {e}")));
+        let Conn { stream, reader } = conn;
+        let max = self.config.max_response_bytes;
+        let read = async {
+            if reader.buffered().is_empty() {
+                reader.fill(stream, 0).await?;
             }
+            if let Some(attempt) = attempt {
+                attempt.first_byte();
+            }
+            resp::read_response(stream, reader, max).await
         };
-
-        conn.request_count += 1;
-
-        let total = start.elapsed();
-
-        // 4. Map RESP response to status/error
-        //    0 = success (SimpleString, Integer, BulkString, Array)
-        //    1 = nil (null bulk string -- key not found)
-        //    2 = server error (-ERR ...)
-        let (status, error) = match &resp_value {
-            resp::RespValue::SimpleString(_)
-            | resp::RespValue::Integer(_)
-            | resp::RespValue::Array(_) => (Some(0u16), None),
-            resp::RespValue::BulkString(Some(_)) => (Some(0u16), None),
-            resp::RespValue::BulkString(None) => (Some(1u16), None),
-            resp::RespValue::Error(msg) => (Some(2u16), Some(ExecutionError::Other(msg.clone()))),
-        };
-
-        // 5. Return connection to pool
-        self.pool.borrow_mut().push_back(conn);
-
-        Ok((
-            response_bytes,
-            TimingBreakdown {
-                dns_lookup: Duration::ZERO,
-                tcp_connect,
-                tls_handshake: Duration::ZERO,
-                time_to_first_byte: ttfb,
-                content_transfer: total.saturating_sub(tcp_connect).saturating_sub(ttfb),
-                total,
-            },
-            status,
-            error,
-        ))
+        let (reply, len) = read.await.map_err(|e| classify_io("read", e))?;
+        if let Some(attempt) = attempt {
+            attempt.received(len as u64);
+        }
+        Ok(reply)
     }
 }

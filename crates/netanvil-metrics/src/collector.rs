@@ -6,7 +6,8 @@ use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
 use netanvil_types::metrics::ResponseSignalAccumulator;
 use netanvil_types::{
-    ExecutionResult, MetricsCollector, MetricsSnapshot, NoopPacketSource, PacketCounterSource,
+    ExecutionError, ExecutionResult, MetricsCollector, MetricsSnapshot, NoopPacketSource,
+    PacketCounterSource,
 };
 
 use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
@@ -235,17 +236,23 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     }
 }
 
+/// Errors that are counted, but whose duration says nothing about the target.
+///
+/// The "latency" of a timeout is the configured limit. Recording it would
+/// corrupt p99 with 30-second sentinel values.
+fn has_no_latency(error: &ExecutionError) -> bool {
+    matches!(error, ExecutionError::Timeout)
+}
+
 impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
     fn record(&self, result: &ExecutionResult) {
         self.total_requests.set(self.total_requests.get() + 1);
         let total_delay_ns = self.record_scheduling_delay(result);
 
-        // Timeouts are tracked separately. A timeout's "latency" is the
-        // timeout duration, not the server's response time — recording it
-        // in the histogram would corrupt p99 with 30-second sentinel values.
-        let is_timeout = matches!(result.error, Some(netanvil_types::ExecutionError::Timeout));
-        if is_timeout {
+        if matches!(result.error, Some(ExecutionError::Timeout)) {
             self.timeout_count.set(self.timeout_count.get() + 1);
+        }
+        if result.error.as_ref().is_some_and(has_no_latency) {
             self.total_errors.set(self.total_errors.get() + 1);
             self.bytes_sent
                 .set(self.bytes_sent.get() + result.bytes_sent);
@@ -417,6 +424,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             in_flight_count: 0,
             in_flight_capacity: 0,
             abandoned_requests: 0,
+            warmup: false,
         };
 
         // Reset for next window
@@ -462,7 +470,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::{ExecutionError, TimingBreakdown};
+    use netanvil_types::TimingBreakdown;
     use std::time::Duration;
 
     fn make_result(latency: Duration, error: Option<ExecutionError>) -> ExecutionResult {
@@ -607,5 +615,15 @@ mod tests {
         assert_eq!(second.latency_histogram.len(), 1);
         assert!(collector.spares.borrow().is_empty(), "spare was not used");
         assert!(collector.snapshot().latency_histogram.is_empty());
+    }
+
+    #[test]
+    fn the_pool_of_spare_histograms_is_bounded() {
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        let snapshots: Vec<_> = (0..3 * MAX_SPARES).map(|_| collector.snapshot()).collect();
+        for snapshot in snapshots {
+            collector.recycle(snapshot);
+        }
+        assert_eq!(collector.spares.borrow().len(), MAX_SPARES);
     }
 }

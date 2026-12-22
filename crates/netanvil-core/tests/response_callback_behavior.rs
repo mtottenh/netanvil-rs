@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use netanvil_core::io_worker::io_worker_loop;
+use netanvil_core::io_worker::{io_worker_loop, WorkerMetrics};
 use netanvil_core::NoopTransformer;
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
@@ -195,7 +195,7 @@ fn response_callbacks_receive_statuses() {
         };
         let transformer = Rc::new(NoopTransformer);
         let executor = Rc::new(MockExecutor::new(200));
-        let metrics = Rc::new(HdrMetricsCollector::new(400, vec![], false));
+        let metrics = WorkerMetrics::without_warmup(HdrMetricsCollector::new(400, vec![], false));
 
         io_worker_loop(
             common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60)),
@@ -247,7 +247,7 @@ fn no_response_generator_has_zero_overhead() {
 
         let transformer = Rc::new(NoopTransformer);
         let executor = Rc::new(MockExecutor::new(200));
-        let metrics = Rc::new(HdrMetricsCollector::new(400, vec![], false));
+        let metrics = WorkerMetrics::without_warmup(HdrMetricsCollector::new(400, vec![], false));
 
         io_worker_loop(
             common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60)),

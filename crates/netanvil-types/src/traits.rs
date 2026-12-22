@@ -243,7 +243,7 @@ pub type HttpGenerator = dyn RequestGenerator<Spec = HttpRequestSpec>;
 pub type HttpTransformer = dyn RequestTransformer<Spec = HttpRequestSpec>;
 
 // ---------------------------------------------------------------------------
-// Control-plane trait: runs in coordinator, called at ~10-100Hz.
+// Control-plane trait: runs in coordinator, called once per control interval.
 // ---------------------------------------------------------------------------
 
 /// Pure computation: metrics summary in, rate decision out.

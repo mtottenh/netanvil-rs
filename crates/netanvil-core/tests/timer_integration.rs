@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use netanvil_core::io_worker::io_worker_loop;
+use netanvil_core::io_worker::{io_worker_loop, WorkerMetrics};
 use netanvil_core::timer_thread::{self, WorkerLink, FIRE_CHANNEL_CAPACITY};
 use netanvil_core::{ConstantRateScheduler, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
@@ -128,7 +128,7 @@ fn spawn_full_architecture(
                         generator,
                         Rc::new(NoopTransformer),
                         Rc::new(executor),
-                        Rc::new(collector),
+                        WorkerMetrics::without_warmup(collector),
                         Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
                         Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
                     )
@@ -414,7 +414,7 @@ fn timer_plus_workers_coordinated_omission_tracking() {
             generator,
             Rc::new(NoopTransformer),
             exec_rc.clone(),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
             Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
         )

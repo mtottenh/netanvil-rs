@@ -52,7 +52,7 @@ A running test has three kinds of threads:
 
 ```mermaid
 graph TB
-    subgraph coord["Coordinator (main thread, ~10-100Hz)"]
+    subgraph coord["Coordinator (main thread, one tick per control interval)"]
         RC["RateController"]
         AM["AggregateMetrics"]
         SD["SaturationDetection"]
@@ -122,23 +122,41 @@ gets its original affinity back when the test ends.
 2. The workers start and build their pipelines. The schedule starts only when
    all of them are ready, so setup time is not measured. Constant-rate workers
    are staggered by a fraction of their interval; Poisson workers have
-   independent random streams.
-3. The timer thread dispatches requests until the test ends.
+   independent random streams. The test fails if the workers are not ready
+   after 30 seconds, if it is stopped before that, or if whoever asked for a
+   ready signal is gone.
+3. The timer thread dispatches requests until the test ends or is stopped. If it
+   is behind then, it first dispatches everything that is already due.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
-   requests are reported as abandoned.
+   requests are cancelled and reported as abandoned, and connections are closed.
 
 Every dispatched request ends up in exactly one of three counters: completed,
 dropped at the in-flight limit, or abandoned. A panic while executing a request
-counts as an error of that request. If a worker or the timer thread itself
-fails, the other threads are stopped at once and the test returns an error.
+counts as an error of that request. If a worker (including its metrics) or the
+timer thread itself fails, the other threads are stopped at once and the test
+returns an error.
+
+Requests that were due during the configured warmup period reach the rate
+controller but are left out of the results, however late they complete. The
+reported duration and rates cover only the time after the warmup.
+
+### Saturation
+
+Each tick, and once for the whole test, the load is assessed:
+
+- **Client**: requests are not dispatched at the target rate, are dropped before
+  a worker takes them, or start late. More CPUs or nodes help.
+- **Server**: errors, a high service time, drops at the in-flight limit, or a
+  full limit without any completion. More client capacity does not help.
 
 ### In-flight limit
 
 Each worker limits its concurrent requests. Requests beyond the limit are
 dropped and counted, which bounds memory when a target stops answering. The
 default allows for rate × request timeout / workers, but at least 1,024 and at
-most 16,384 per worker. If the rate can be changed from outside, the upper bound
+most 4,096 per worker. A stalled HTTP request takes about 40 KB, so that is up
+to 170 MB per worker. If the rate can be changed from outside, the upper bound
 applies. `unlimited` turns the limit off.
 
 ## Request pipeline

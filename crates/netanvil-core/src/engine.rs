@@ -20,7 +20,7 @@ use crate::coordinator::{Coordinator, ProgressUpdate};
 use crate::generator::SimpleGenerator;
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::in_flight::InFlightLimit;
-use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig};
+use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
 use crate::isolation::{self, AffinityGuard, CoreLayout};
 use crate::result::TestResult;
 use crate::scheduler::{is_valid_rate, ConstantRateScheduler, PoissonScheduler};
@@ -31,6 +31,9 @@ use crate::transformer::{ConnectionPolicyTransformer, HeaderTransformer, NoopTra
 
 /// Lower limit for the control interval.
 const MIN_CONTROL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long workers may take to build their request pipelines.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Time between the moment all workers are ready and the start of the
 /// schedule. Leaves room to start the timer thread.
@@ -105,7 +108,8 @@ pub struct TestOptions {
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
     /// Creates a per-request event recorder for each I/O worker.
     pub event_recorder_factory: Option<crate::EventRecorderFactory>,
-    /// Notified once the test accepts commands.
+    /// Notified once all workers are ready and the test starts. If nobody
+    /// listens any more by then, the test is not started.
     pub ready_tx: Option<flume::Sender<()>>,
 }
 
@@ -259,7 +263,8 @@ where
         self
     }
 
-    /// Set a readiness signal. Fired when the coordinator is ready to process commands.
+    /// Set a readiness signal. Fired once all workers are ready. If the receiver
+    /// is gone by then, the test fails instead of sending unsupervised load.
     pub fn ready_signal(mut self, tx: flume::Sender<()>) -> Self {
         self.options.ready_tx = Some(tx);
         self
@@ -267,8 +272,9 @@ where
 
     /// Build and run the test. Blocks until completion.
     ///
-    /// Fails if the configuration is unusable, or if a worker or the timer
-    /// thread fails while the test is running.
+    /// Fails if the configuration is unusable, if the workers do not get ready
+    /// or are told to stop before that, or if a worker or the timer thread
+    /// fails while the test is running.
     pub fn run(self) -> Result<TestResult> {
         let TestOptions {
             on_progress,
@@ -313,14 +319,30 @@ where
 
         let (events_tx, events_rx) = flume::unbounded();
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx)?;
-        await_workers(&io_workers, &events_rx)?;
+        let setup = await_workers(
+            io_workers.len(),
+            &events_rx,
+            external_commands.as_ref(),
+            Instant::now() + SETUP_TIMEOUT,
+        )
+        .and_then(|early_commands| match ready_tx.map(|tx| tx.send(())) {
+            Some(Err(_)) => Err(NetAnvilError::Engine(
+                "nobody waits for the test any more, not starting it".into(),
+            )),
+            _ => Ok(early_commands),
+        });
+        let early_commands = setup.map_err(|error| {
+            abort_workers(&io_workers);
+            error
+        })?;
 
         let start_time = Instant::now() + START_LEAD;
         clock.start(start_time);
         for worker in &io_workers {
-            let _ = worker
-                .control_tx
-                .send(WorkerControl::Start { at: start_time });
+            let _ = worker.control_tx.send(WorkerControl::Start {
+                at: start_time,
+                measure_from: start_time + plan.warmup,
+            });
         }
         let schedulers = build_schedulers(config, initial_rps, plan.num_workers(), start_time);
         let timer_handle =
@@ -339,6 +361,10 @@ where
             plan.control_interval,
         );
         configure_coordinator(&mut coordinator, config);
+        coordinator.warmup_duration(plan.warmup);
+        for command in early_commands {
+            coordinator.handle_external_command(command);
+        }
         if let Some(callback) = on_progress {
             coordinator.on_progress(callback);
         }
@@ -348,7 +374,7 @@ where
         if let Some(source) = pushed_signal_source {
             coordinator.set_pushed_signal_source(source);
         }
-        coordinator.run(ready_tx)
+        coordinator.run()
     }
 }
 
@@ -414,6 +440,8 @@ struct Plan {
     /// data from every worker.
     metrics_interval: Duration,
     drain_timeout: Duration,
+    /// Requests due during this time are not part of the results.
+    warmup: Duration,
     /// Per worker, `None` = unlimited.
     in_flight_limit: Option<usize>,
 }
@@ -451,6 +479,7 @@ impl Plan {
             control_interval,
             metrics_interval: control_interval / 2,
             drain_timeout: config.effective_drain_timeout(),
+            warmup: planned_warmup(config)?,
             in_flight_limit,
         })
     }
@@ -499,6 +528,25 @@ fn validate_rates(rate: &RateConfig) -> Result<()> {
             initial_rps.map_or(Ok(()), |rps| check("initial rate", rps))
         }
     }
+}
+
+fn planned_warmup(config: &TestConfig) -> Result<Duration> {
+    let warmup = config.warmup_duration.unwrap_or_default();
+    if !warmup.is_zero() && warmup >= config.duration {
+        return Err(NetAnvilError::Config(format!(
+            "warmup of {warmup:?} leaves nothing to measure in a test of {:?}",
+            config.duration
+        )));
+    }
+    if Instant::now()
+        .checked_add(warmup.saturating_mul(2))
+        .is_none()
+    {
+        return Err(NetAnvilError::Config(format!(
+            "warmup of {warmup:?} is too long"
+        )));
+    }
+    Ok(warmup)
 }
 
 /// Slow-start consumes about half the test, exploration about 8 ticks.
@@ -709,18 +757,28 @@ where
         });
 
         let executor = (pipeline.executor_factory)(health_counters.clone());
-        let packet_source = executor.packet_counter_source().unwrap_or_default();
-        let mut collector = HdrMetricsCollector::with_packet_source(
-            config.error_status_threshold,
-            config.tracked_response_headers.clone(),
-            config.md5_check_enabled,
-            config.response_signal_headers.clone(),
-            packet_source,
-        );
-        if let Some(counters) = health_counters {
-            collector.set_affinity_counters(counters.affinity);
-            collector.set_tcp_health_counters(counters.tcp_health);
-        }
+        let new_collector = || {
+            let packet_source = executor.packet_counter_source().unwrap_or_default();
+            let mut collector = HdrMetricsCollector::with_packet_source(
+                config.error_status_threshold,
+                config.tracked_response_headers.clone(),
+                config.md5_check_enabled,
+                config.response_signal_headers.clone(),
+                packet_source,
+            );
+            if let Some(counters) = &health_counters {
+                collector.set_affinity_counters(counters.affinity.clone());
+                collector.set_tcp_health_counters(counters.tcp_health.clone());
+            }
+            Rc::new(collector)
+        };
+        let metrics = WorkerMetrics {
+            measured: new_collector(),
+            warmup: config
+                .warmup_duration
+                .filter(|warmup| !warmup.is_zero())
+                .map(|_| new_collector()),
+        };
 
         let event_recorder: Rc<dyn EventRecorder> = match &pipeline.event_recorder_factory {
             Some(factory) => Rc::from(factory(core_id)),
@@ -735,7 +793,7 @@ where
             generator,
             Rc::new(transformer),
             Rc::new(executor),
-            Rc::new(collector),
+            metrics,
             event_recorder,
             Rc::new(InFlightLimit::new(in_flight_limit)),
         )
@@ -744,22 +802,51 @@ where
     Ok(())
 }
 
-/// Wait until every worker has built its pipeline, however long that takes, so
-/// that setup time neither delays requests nor counts as latency.
+/// Wait until every worker has built its pipeline, so that setup time neither
+/// delays requests nor counts as latency.
+///
+/// Returns the commands that arrived in the meantime. Fails if a worker fails,
+/// at the deadline, or on a stop command: there is no result to return then.
 fn await_workers(
-    workers: &[IoWorkerHandle],
+    num_workers: usize,
     events_rx: &flume::Receiver<ThreadEvent>,
-) -> Result<()> {
-    for _ in workers {
-        let failure = match events_rx.recv() {
-            Ok(ThreadEvent::WorkerReady) => continue,
+    commands_rx: Option<&flume::Receiver<WorkerCommand>>,
+    deadline: Instant,
+) -> Result<Vec<WorkerCommand>> {
+    /// How often to look for commands.
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+    let mut commands = Vec::new();
+    let mut ready = 0;
+    loop {
+        for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
+            if matches!(command, WorkerCommand::Stop) {
+                return Err(NetAnvilError::Engine(
+                    "stopped before the test started".into(),
+                ));
+            }
+            commands.push(command);
+        }
+        if ready == num_workers {
+            return Ok(commands);
+        }
+        let failure = match events_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(ThreadEvent::WorkerReady) => {
+                ready += 1;
+                continue;
+            }
             Ok(ThreadEvent::Exited(exit)) => exit.describe(),
-            Err(_) => "all workers exited during startup".into(),
+            Err(flume::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(flume::RecvTimeoutError::Timeout) => format!(
+                "{} of {num_workers} workers did not get ready in time",
+                num_workers - ready
+            ),
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                "all workers exited during startup".into()
+            }
         };
-        abort_workers(workers);
         return Err(NetAnvilError::Engine(failure));
     }
-    Ok(())
 }
 
 fn abort_workers(workers: &[IoWorkerHandle]) {
@@ -833,9 +920,6 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
     if let Some(n) = config.refusestop_threshold {
         coordinator.refusestop_threshold(n);
     }
-    if let Some(d) = config.warmup_duration {
-        coordinator.warmup_duration(d);
-    }
     if let Some(n) = config.target_bytes {
         coordinator.target_bytes(n);
     }
@@ -844,7 +928,7 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::NextRequest;
+    use netanvil_types::{BoundsConfig, NextRequest};
 
     #[test]
     fn invalid_rates_are_config_errors() {
@@ -861,6 +945,41 @@ mod tests {
         }
         assert!(validate_rates(&RateConfig::Step { steps: vec![] }).is_err());
         assert!(validate_rates(&RateConfig::Static { rps: 0.0 }).is_ok());
+    }
+
+    #[test]
+    fn a_minimum_rate_above_the_maximum_is_a_config_error() {
+        let rate = |min_rps, max_rps| RateConfig::Adaptive {
+            bounds: BoundsConfig { min_rps, max_rps },
+            warmup: None,
+            initial_rps: None,
+            constraints: vec![],
+            increase: None,
+            cooldown: None,
+            floor: None,
+            rate_change_limits: None,
+        };
+        assert!(validate_rates(&rate(1.0, 1.0)).is_ok());
+        let error = validate_rates(&rate(2.0, 1.0)).unwrap_err();
+        assert!(matches!(error, NetAnvilError::Config(_)), "{error}");
+    }
+
+    #[test]
+    fn a_rate_that_can_be_overridden_does_not_lower_the_in_flight_limit() {
+        let config = TestConfig::default(); // 100 rps
+        let limit = |external| Plan::new(&config, external).unwrap().in_flight_limit;
+        assert!(limit(true) > limit(false));
+    }
+
+    #[test]
+    fn workers_must_get_ready_in_time() {
+        let (events_tx, events_rx) = flume::unbounded();
+        events_tx.send(ThreadEvent::WorkerReady).unwrap();
+        let soon = || Instant::now() + Duration::from_millis(50);
+        assert!(await_workers(1, &events_rx, None, soon()).is_ok());
+        events_tx.send(ThreadEvent::WorkerReady).unwrap();
+        let error = await_workers(2, &events_rx, None, soon()).unwrap_err();
+        assert!(error.to_string().contains("1 of 2 workers"), "{error}");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use netanvil_types::{
 
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::result::TestResult;
+use crate::saturation::{self, Load};
 use crate::scheduler::is_valid_rate;
 use crate::timer_thread::TimerThreadHandle;
 
@@ -27,28 +28,43 @@ struct SlidingWindow {
     total_errors: VecDeque<u64>,
     bytes_sent: VecDeque<u64>,
     bytes_received: VecDeque<u64>,
+    /// Requests that the target rate called for.
+    expected: VecDeque<f64>,
     window_duration: Duration,
+    /// Start of the interval that the oldest entry covers.
+    covered_since: Instant,
 }
 
 impl SlidingWindow {
-    fn new(window_duration: Duration) -> Self {
+    fn new(window_duration: Duration, start: Instant) -> Self {
         Self {
             timestamps: VecDeque::new(),
             total_requests: VecDeque::new(),
             total_errors: VecDeque::new(),
             bytes_sent: VecDeque::new(),
             bytes_received: VecDeque::new(),
+            expected: VecDeque::new(),
             window_duration,
+            covered_since: start,
         }
     }
 
     /// Push one tick's worth of counters.
-    fn push(&mut self, now: Instant, requests: u64, errors: u64, sent: u64, received: u64) {
+    fn push(
+        &mut self,
+        now: Instant,
+        expected: f64,
+        requests: u64,
+        errors: u64,
+        sent: u64,
+        received: u64,
+    ) {
         self.timestamps.push_back(now);
         self.total_requests.push_back(requests);
         self.total_errors.push_back(errors);
         self.bytes_sent.push_back(sent);
         self.bytes_received.push_back(received);
+        self.expected.push_back(expected);
         self.evict(now);
     }
 
@@ -59,37 +75,41 @@ impl SlidingWindow {
             if ts >= cutoff {
                 break;
             }
+            self.covered_since = ts;
             self.timestamps.pop_front();
             self.total_requests.pop_front();
             self.total_errors.pop_front();
             self.bytes_sent.pop_front();
             self.bytes_received.pop_front();
+            self.expected.pop_front();
         }
     }
 
     /// Smoothed requests-per-second over the window.
     ///
     /// Each entry's request count covers the interval *ending* at its
-    /// timestamp.  The measured span runs from `timestamps[0]` to
-    /// `timestamps[N-1]`, so entry[0]'s data falls *before* the span.
-    /// We skip it to avoid a fencepost overcount of one-tick/span
-    /// (≈ control_interval / window_duration).
+    /// timestamp, so the first interval starts before the first timestamp.
     fn request_rate(&self) -> f64 {
-        if self.timestamps.len() < 2 {
-            // With fewer than 2 entries we can't compute a time span;
-            // fall back to the raw tick value.
-            return self.total_requests.back().copied().unwrap_or(0) as f64
-                / self.window_duration.as_secs_f64().max(0.001);
-        }
-        let span = self
-            .timestamps
-            .back()
-            .unwrap()
-            .saturating_duration_since(*self.timestamps.front().unwrap());
-        let secs = span.as_secs_f64().max(0.001);
-        let total: u64 = self.total_requests.iter().skip(1).sum();
-        total as f64 / secs
+        let Some(last) = self.timestamps.back() else {
+            return 0.0;
+        };
+        let span = last.saturating_duration_since(self.covered_since);
+        self.total_requests.iter().sum::<u64>() as f64 / span.as_secs_f64().max(0.001)
     }
+
+    /// Completed requests relative to what the target rates called for while
+    /// they were in force, see [`achievement`].
+    fn achievement(&self) -> f64 {
+        achievement(self.total_requests.iter().sum(), self.expected.iter().sum())
+    }
+}
+
+/// Ratio of completed to expected requests. 1.0 if none were due.
+fn achievement(requests: u64, expected: f64) -> f64 {
+    if expected <= 0.0 {
+        return 1.0;
+    }
+    (requests as f64 / expected).min(2.0)
 }
 
 /// Snapshot of live progress during a test, emitted each tick.
@@ -150,7 +170,7 @@ fn histogram_to_prometheus_buckets(hist: &hdrhistogram::Histogram<u64>) -> Vec<(
 /// Orchestrates a load test by distributing rate targets to workers
 /// and collecting metrics.
 ///
-/// Runs on its own thread as a synchronous control loop (~10-100Hz).
+/// Runs on its own thread as a synchronous loop, one tick per control interval.
 /// Routes commands through the `TimerThreadHandle` and collects metrics
 /// from `IoWorkerHandle`s.
 pub struct Coordinator {
@@ -163,6 +183,8 @@ pub struct Coordinator {
     thread_events: flume::Receiver<ThreadEvent>,
     /// Worker and timer threads that have not ended yet.
     running_threads: usize,
+    /// When to stop waiting for the threads to end. Set once they were told to.
+    give_up_at: Option<Instant>,
     /// How long workers wait for outstanding requests after the test.
     drain_timeout: Duration,
     /// Latest (in-flight count, capacity) per worker. Kept outside the
@@ -199,10 +221,16 @@ pub struct Coordinator {
     autostop_threshold: Option<u64>,
     /// Stop if cumulative refused connections exceed this.
     refusestop_threshold: Option<u64>,
-    /// Warmup period — metrics merged into total_aggregate only after warmup ends.
-    warmup_duration: Option<Duration>,
-    /// Whether warmup has completed.
-    warmup_complete: bool,
+    /// Requests scheduled before this time are warmup. They count for the rate
+    /// controller, but not for the results. Workers tell the two apart.
+    measure_from: Instant,
+    /// Timer drops at the end of the warmup, not part of the result.
+    warmup_dropped: Option<u64>,
+    /// Total rate the timer thread currently follows.
+    target_in_force: f64,
+    last_tick: Instant,
+    /// Requests that the target rates called for since the end of the warmup.
+    expected_total: f64,
     /// Stop when cumulative bytes received reaches this.
     target_bytes: Option<u64>,
     /// Sliding window for smoothing reported RPS (not fed to rate controller).
@@ -256,6 +284,7 @@ impl Coordinator {
             io_workers,
             timer_handle,
             thread_events,
+            give_up_at: None,
             drain_timeout: Duration::ZERO,
             tick_aggregate: AggregateMetrics::new(),
             total_aggregate: AggregateMetrics::new(),
@@ -273,10 +302,13 @@ impl Coordinator {
             max_requests: None,
             autostop_threshold: None,
             refusestop_threshold: None,
-            warmup_duration: None,
-            warmup_complete: false,
+            measure_from: start_time,
+            warmup_dropped: None,
+            target_in_force: 0.0,
+            last_tick: start_time,
+            expected_total: 0.0,
             target_bytes: None,
-            sliding_window: SlidingWindow::new(control_interval * 3),
+            sliding_window: SlidingWindow::new(control_interval * 3, start_time),
             last_assessment: SaturationAssessment::Healthy,
         }
     }
@@ -307,9 +339,10 @@ impl Coordinator {
         self.refusestop_threshold = Some(n);
     }
 
-    /// Configure warmup duration (metrics excluded until warmup ends).
+    /// Exclude requests scheduled during the first `d` from the results.
+    /// Must match what the workers were told.
     pub fn warmup_duration(&mut self, d: Duration) {
-        self.warmup_duration = Some(d);
+        self.measure_from = self.start_time + d;
     }
 
     /// Set a callback that receives live progress updates each tick.
@@ -351,8 +384,8 @@ impl Coordinator {
     ///
     /// Fails if a worker or the timer thread fails: the remaining threads are
     /// stopped at once, because incomplete measurements would be misleading.
-    pub fn run(&mut self, ready_tx: Option<flume::Sender<()>>) -> Result<TestResult> {
-        let result = self.run_to_completion(ready_tx);
+    pub fn run(&mut self) -> Result<TestResult> {
+        let result = self.run_to_completion();
         if let Err(error) = &result {
             tracing::error!(%error, "test failed, stopping all threads");
             let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
@@ -360,16 +393,22 @@ impl Coordinator {
                 let _ = worker.control_tx.send(WorkerControl::Abort);
             }
             // Further failures are most likely consequences of the first.
-            let deadline = Instant::now() + EXIT_GRACE;
+            let deadline = *self
+                .give_up_at
+                .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
             while self.running_threads > 0 && self.next_thread_exit(deadline).is_some() {}
         }
         self.join_threads();
         result
     }
 
-    fn run_to_completion(&mut self, ready_tx: Option<flume::Sender<()>>) -> Result<TestResult> {
+    fn run_to_completion(&mut self) -> Result<TestResult> {
         // Distribute initial rate
-        let initial_rps = self.rate_controller.current_rate();
+        let initial_rps = match self.hold_state {
+            // A command may have arrived before the start.
+            netanvil_types::HoldState::Held { rps } => rps,
+            netanvil_types::HoldState::Released => self.rate_controller.current_rate(),
+        };
         self.distribute_rate(initial_rps);
 
         tracing::info!(
@@ -379,12 +418,6 @@ impl Coordinator {
             num_workers = self.io_workers.len(),
             "test started"
         );
-
-        // Signal that the coordinator is ready to process commands.
-        // Ignore send error: the receiver may have timed out and dropped.
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(());
-        }
 
         // `None` if the end is too far away to be represented.
         let end_time = self.start_time.checked_add(self.test_duration);
@@ -404,8 +437,10 @@ impl Coordinator {
             }
         }
 
-        // Rates refer to the time during which requests were sent.
+        // Rates refer to the time during which measured requests were sent.
+        let warmup = self.measure_from - self.start_time;
         let sending_time = self.start_time.elapsed().min(self.test_duration);
+        let measured_time = sending_time.saturating_sub(warmup);
         tracing::info!(
             elapsed_secs = format!("{:.1}", sending_time.as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
@@ -416,11 +451,19 @@ impl Coordinator {
 
         self.stop_workers();
         self.await_drain()?;
-        Ok(self.collect_final_metrics(sending_time))
+        Ok(self.collect_final_metrics(measured_time))
     }
 
     /// Sleep until `deadline`, or fail as soon as a thread does.
     fn watch_threads_until(&mut self, deadline: Instant) -> Result<()> {
+        if self.warmup_dropped.is_none() && self.measure_from <= deadline {
+            self.sleep_watching_threads(self.measure_from)?;
+            self.warmup_dropped = Some(self.timer_handle.stats.dropped.load(Ordering::Relaxed));
+        }
+        self.sleep_watching_threads(deadline)
+    }
+
+    fn sleep_watching_threads(&mut self, deadline: Instant) -> Result<()> {
         while let Some(exit) = self.next_thread_exit(deadline) {
             exit_result(&exit)?;
         }
@@ -432,6 +475,7 @@ impl Coordinator {
     /// Wait until all threads have ended by themselves.
     fn await_drain(&mut self) -> Result<()> {
         let deadline = Instant::now() + self.drain_timeout + EXIT_GRACE;
+        self.give_up_at = Some(deadline);
         while self.running_threads > 0 {
             let Some(exit) = self.next_thread_exit(deadline) else {
                 return Err(NetAnvilError::Engine(format!(
@@ -496,29 +540,12 @@ impl Coordinator {
             self.handle_external_command(cmd);
         }
 
-        // Check if warmup just completed — must happen before draining
-        // metrics so that the first tick's data is not silently lost when
-        // no warmup is configured.
-        if !self.warmup_complete {
-            if let Some(warmup) = self.warmup_duration {
-                if self.start_time.elapsed() >= warmup {
-                    self.warmup_complete = true;
-                    tracing::info!("warmup complete, metrics collection started");
-                }
-            } else {
-                // No warmup configured
-                self.warmup_complete = true;
-            }
-        }
-
         // Collect metrics from all I/O workers
         self.tick_aggregate.reset();
         for (worker, in_flight) in self.io_workers.iter().zip(&mut self.in_flight) {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
                 self.tick_aggregate.merge(&snapshot);
-                // During warmup, don't accumulate into total_aggregate.
-                // This ensures the final results exclude warmup data.
-                if self.warmup_complete {
+                if !snapshot.warmup {
                     self.total_aggregate.merge(&snapshot);
                 }
                 *in_flight = (snapshot.in_flight_count, snapshot.in_flight_capacity);
@@ -551,10 +578,21 @@ impl Coordinator {
         };
 
         // Push this tick's counters into the sliding window for
-        // smoothed RPS reporting (API / Prometheus / CLI).
+        // smoothed RPS reporting (API / Prometheus / CLI). What was due follows
+        // from the target of the past interval, not from the new decision.
         let now = Instant::now();
+        let expected_since = |from: Instant| {
+            // Nothing is due after the end, even if this tick is late.
+            let end = self.start_time.checked_add(self.test_duration);
+            let until = end.map_or(now, |end| now.min(end));
+            self.target_in_force * until.saturating_duration_since(from).as_secs_f64()
+        };
+        let expected = expected_since(self.last_tick);
+        self.expected_total += expected_since(self.last_tick.max(self.measure_from));
+        self.last_tick = now;
         self.sliding_window.push(
             now,
+            expected,
             summary.total_requests,
             summary.total_errors,
             summary.bytes_sent,
@@ -572,12 +610,10 @@ impl Coordinator {
             "coordinator tick"
         );
 
+        let saturation = self.compute_saturation(expected);
+
         // Distribute to workers via timer thread
         self.distribute_rate(decision.target_rps);
-
-        // Compute saturation info from timer stats + tick aggregate.
-        // Uses smoothed_rps so empty ticks don't trigger false ClientSaturated.
-        let saturation = self.compute_saturation(&summary, decision.target_rps, smoothed_rps);
 
         // Emit progress update
         if let Some(ref mut callback) = self.on_progress {
@@ -612,7 +648,7 @@ impl Coordinator {
         &self.total_aggregate
     }
 
-    fn handle_external_command(&mut self, cmd: WorkerCommand) {
+    pub(crate) fn handle_external_command(&mut self, cmd: WorkerCommand) {
         if let WorkerCommand::UpdateRate(rps)
         | WorkerCommand::Hold(netanvil_types::HoldCommand::Hold(rps)) = cmd
         {
@@ -679,7 +715,8 @@ impl Coordinator {
     }
 
     /// Send total rate to timer thread — it distributes to schedulers internally.
-    fn distribute_rate(&self, total_rps: f64) {
+    fn distribute_rate(&mut self, total_rps: f64) {
+        self.target_in_force = total_rps;
         let _ = self
             .timer_handle
             .command_tx
@@ -690,136 +727,47 @@ impl Coordinator {
         let _ = self.timer_handle.command_tx.send(TimerCommand::Stop);
     }
 
-    /// Compute client/server saturation info from timer stats and tick metrics.
-    /// `smoothed_rps` comes from the sliding window so that empty ticks don't
-    /// trigger false `ClientSaturated` assessments.
-    fn compute_saturation(
-        &mut self,
-        summary: &MetricsSummary,
-        target_rps: f64,
-        smoothed_rps: f64,
-    ) -> SaturationInfo {
-        // Read timer stats and compute per-tick deltas
-        let current_dispatched = self.timer_handle.stats.dispatched.load(Ordering::Relaxed);
-        let current_dropped = self.timer_handle.stats.dropped.load(Ordering::Relaxed);
-
-        let tick_dispatched = current_dispatched - self.last_timer_dispatched;
-        let tick_dropped = current_dropped - self.last_timer_dropped;
-        self.last_timer_dispatched = current_dispatched;
-        self.last_timer_dropped = current_dropped;
-
-        let total_attempted = tick_dispatched + tick_dropped;
-        let backpressure_ratio = if total_attempted > 0 {
-            tick_dropped as f64 / total_attempted as f64
-        } else {
-            0.0
+    /// Assess the load since the previous tick, of which `expected` requests
+    /// were due.
+    fn compute_saturation(&mut self, expected: f64) -> SaturationInfo {
+        let dispatched = self.timer_handle.stats.dispatched.load(Ordering::Relaxed);
+        let dropped = self.timer_handle.stats.dropped.load(Ordering::Relaxed);
+        let load = Load {
+            expected,
+            dispatched: dispatched - self.last_timer_dispatched,
+            dropped: dropped - self.last_timer_dropped,
+            in_flight: self.in_flight.iter().map(|(count, _)| count).sum(),
+            in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
         };
+        self.last_timer_dispatched = dispatched;
+        self.last_timer_dropped = dropped;
 
-        // Decomposed scheduling delay from the tick aggregate
-        let total_requests = summary.total_requests;
-        let timer_lag_mean_ns = if total_requests > 0 {
-            self.tick_aggregate.timer_lag_sum_ns() / total_requests
-        } else {
-            0
+        let info = SaturationInfo {
+            rate_achievement: self.sliding_window.achievement(),
+            ..saturation::assess(&load, &self.tick_aggregate)
         };
-        let timer_lag_max_ns = self.tick_aggregate.timer_lag_max_ns();
-        let channel_transit_mean_ns = if total_requests > 0 {
-            self.tick_aggregate.channel_transit_sum_ns() / total_requests
-        } else {
-            0
-        };
-        let channel_transit_max_ns = self.tick_aggregate.channel_transit_max_ns();
-        let dispatch_gap_mean_ns = if total_requests > 0 {
-            self.tick_aggregate.dispatch_gap_sum_ns() / total_requests
-        } else {
-            0
-        };
-        let dispatch_gap_max_ns = self.tick_aggregate.dispatch_gap_max_ns();
-        let scheduling_delay_mean_ns = if total_requests > 0 {
-            self.tick_aggregate.total_delay_sum_ns() / total_requests
-        } else {
-            0
-        };
-        let scheduling_delay_max_ns = self.tick_aggregate.total_delay_max_ns();
-        let delay_over_1ms = self.tick_aggregate.total_delay_count_over_1ms();
-        let delayed_request_ratio = if total_requests > 0 {
-            delay_over_1ms as f64 / total_requests as f64
-        } else {
-            0.0
-        };
-
-        let rate_achievement = if target_rps > 0.0 {
-            (smoothed_rps / target_rps).min(2.0)
-        } else {
-            1.0
-        };
-
-        // Only flag rate underachievement when there's data in the window.
-        // An empty window (e.g. startup) means "no data yet", not "can't keep up".
-        let rate_underachieving = summary.total_requests > 0 && rate_achievement < 0.90;
-
-        let client_signals = backpressure_ratio > 0.01
-            || scheduling_delay_mean_ns > 5_000_000
-            || delayed_request_ratio > 0.10
-            || rate_underachieving;
-
-        // Service time, because delay inside the client says nothing about the
-        // server. More than 5s at p99 counts as saturated.
-        let server_signals =
-            summary.error_rate > 0.05 || summary.service_time_p99_ns > 5_000_000_000;
-
-        let assessment = match (client_signals, server_signals) {
-            (false, false) => SaturationAssessment::Healthy,
-            (true, false) => SaturationAssessment::ClientSaturated,
-            (false, true) => SaturationAssessment::ServerSaturated,
-            (true, true) => SaturationAssessment::BothSaturated,
-        };
-
-        if assessment != self.last_assessment {
-            let latency_p99_ms = summary.latency_p99_ns as f64 / 1_000_000.0;
-            if assessment == SaturationAssessment::Healthy {
+        if info.assessment != self.last_assessment {
+            if info.assessment == SaturationAssessment::Healthy {
                 tracing::info!(
                     previous = ?self.last_assessment,
-                    rate_achievement,
+                    rate_achievement = info.rate_achievement,
                     "saturation recovered"
                 );
             } else {
                 tracing::warn!(
-                    ?assessment,
+                    assessment = ?info.assessment,
                     previous = ?self.last_assessment,
-                    backpressure_ratio,
-                    scheduling_delay_mean_ns,
-                    rate_achievement,
-                    error_rate = summary.error_rate,
-                    latency_p99_ms,
+                    backpressure_ratio = info.backpressure_ratio,
+                    scheduling_delay_mean_ns = info.scheduling_delay_mean_ns,
+                    rate_achievement = info.rate_achievement,
+                    in_flight_drops = info.in_flight_drops,
+                    errors = self.tick_aggregate.total_errors(),
                     "saturation detected"
                 );
             }
-            self.last_assessment = assessment;
+            self.last_assessment = info.assessment;
         }
-
-        SaturationInfo {
-            backpressure_drops: tick_dropped,
-            backpressure_ratio,
-            timer_lag_mean_ns,
-            timer_lag_max_ns,
-            channel_transit_mean_ns,
-            channel_transit_max_ns,
-            dispatch_gap_mean_ns,
-            dispatch_gap_max_ns,
-            scheduling_delay_mean_ns,
-            scheduling_delay_max_ns,
-            delayed_request_ratio,
-            rate_achievement,
-            cpu_affinity_ratio: self.tick_aggregate.cpu_affinity_ratio(),
-            tcp_rtt_mean_ms: self.tick_aggregate.tcp_rtt_mean_us() / 1000.0,
-            tcp_rtt_max_ms: self.tick_aggregate.tcp_rtt_max_us() as f64 / 1000.0,
-            tcp_retransmit_ratio: self.tick_aggregate.tcp_retransmit_ratio(),
-            assessment,
-            in_flight_drops: self.tick_aggregate.in_flight_drops(),
-            in_flight_count: self.in_flight.iter().map(|(count, _)| count).sum(),
-            in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
-        }
+        info
     }
 
     fn is_test_complete(&self) -> bool {
@@ -868,95 +816,43 @@ impl Coordinator {
     }
 
     /// Compute the final result, after all workers have ended.
-    fn collect_final_metrics(&mut self, sending_time: Duration) -> TestResult {
+    fn collect_final_metrics(&mut self, measured_time: Duration) -> TestResult {
         for (worker, in_flight) in self.io_workers.iter().zip(&mut self.in_flight) {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
-                self.total_aggregate.merge(&snapshot);
-                in_flight.1 = snapshot.in_flight_capacity;
+                if !snapshot.warmup {
+                    self.total_aggregate.merge(&snapshot);
+                }
+                *in_flight = (snapshot.in_flight_count, snapshot.in_flight_capacity);
             }
         }
 
         let hist = self.total_aggregate.histogram();
 
-        // Final saturation assessment from total timer stats + aggregate delay
-        let total_dispatched = self.timer_handle.stats.dispatched.load(Ordering::Relaxed);
-        let total_dropped = self.timer_handle.stats.dropped.load(Ordering::Relaxed);
-        let total_attempted = total_dispatched + total_dropped;
         let total_requests = self.total_aggregate.total_requests();
-
-        let timer_lag_mean_ns = if total_requests > 0 {
-            self.total_aggregate.timer_lag_sum_ns() / total_requests
-        } else {
-            0
-        };
-        let timer_lag_max_ns = self.total_aggregate.timer_lag_max_ns();
-        let channel_transit_mean_ns = if total_requests > 0 {
-            self.total_aggregate.channel_transit_sum_ns() / total_requests
-        } else {
-            0
-        };
-        let channel_transit_max_ns = self.total_aggregate.channel_transit_max_ns();
-        let dispatch_gap_mean_ns = if total_requests > 0 {
-            self.total_aggregate.dispatch_gap_sum_ns() / total_requests
-        } else {
-            0
-        };
-        let dispatch_gap_max_ns = self.total_aggregate.dispatch_gap_max_ns();
-        let scheduling_delay_mean_ns = if total_requests > 0 {
-            self.total_aggregate.total_delay_sum_ns() / total_requests
-        } else {
-            0
-        };
-        let scheduling_delay_max_ns = self.total_aggregate.total_delay_max_ns();
-        let delay_over_1ms = self.total_aggregate.total_delay_count_over_1ms();
-        let delayed_request_ratio = if total_requests > 0 {
-            delay_over_1ms as f64 / total_requests as f64
-        } else {
-            0.0
-        };
-
-        let saturation = SaturationInfo {
-            backpressure_drops: total_dropped,
-            backpressure_ratio: if total_attempted > 0 {
-                total_dropped as f64 / total_attempted as f64
-            } else {
-                0.0
-            },
-            timer_lag_mean_ns,
-            timer_lag_max_ns,
-            channel_transit_mean_ns,
-            channel_transit_max_ns,
-            dispatch_gap_mean_ns,
-            dispatch_gap_max_ns,
-            scheduling_delay_mean_ns,
-            scheduling_delay_max_ns,
-            delayed_request_ratio,
-            cpu_affinity_ratio: self.total_aggregate.cpu_affinity_ratio(),
-            tcp_rtt_mean_ms: self.total_aggregate.tcp_rtt_mean_us() / 1000.0,
-            tcp_rtt_max_ms: self.total_aggregate.tcp_rtt_max_us() as f64 / 1000.0,
-            tcp_retransmit_ratio: self.total_aggregate.tcp_retransmit_ratio(),
-            rate_achievement: 1.0, // not meaningful for final result
-            assessment: if total_dropped > 0
-                || delay_over_1ms as f64 / total_requests.max(1) as f64 > 0.10
-            {
-                SaturationAssessment::ClientSaturated
-            } else {
-                SaturationAssessment::Healthy
-            },
-            in_flight_drops: self.total_aggregate.in_flight_drops(),
-            in_flight_count: 0, // all workers have ended
+        let stats = &self.timer_handle.stats;
+        let load = Load {
+            expected: self.expected_total,
+            dispatched: total_requests
+                + self.total_aggregate.in_flight_drops()
+                + self.total_aggregate.abandoned_requests(),
+            dropped: stats.dropped.load(Ordering::Relaxed) - self.warmup_dropped.unwrap_or(0),
+            in_flight: self.in_flight.iter().map(|(count, _)| count).sum(),
             in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
+        };
+        let saturation = SaturationInfo {
+            rate_achievement: achievement(total_requests, self.expected_total),
+            ..saturation::assess(&load, &self.total_aggregate)
         };
 
         let bytes_sent = self.total_aggregate.bytes_sent();
         let bytes_received = self.total_aggregate.bytes_received();
-        let secs = sending_time.as_secs_f64().max(0.001);
+        let secs = measured_time.as_secs_f64().max(0.001);
         let service = self.total_aggregate.service_time_histogram();
 
         TestResult {
             total_requests,
             total_errors: self.total_aggregate.total_errors(),
-            duration: sending_time,
+            duration: measured_time,
             latency_p50: Duration::from_nanos(hist.value_at_quantile(0.50)),
             latency_p90: Duration::from_nanos(hist.value_at_quantile(0.90)),
             latency_p99: Duration::from_nanos(hist.value_at_quantile(0.99)),

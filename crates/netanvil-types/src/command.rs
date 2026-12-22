@@ -62,8 +62,12 @@ pub struct ScheduledRequest {
 /// fire events nor block the timer thread when a worker is overloaded.
 #[derive(Debug, Clone)]
 pub enum WorkerControl {
-    /// All workers are ready and the schedule starts at this time.
-    Start { at: std::time::Instant },
+    /// All workers are ready and the schedule starts at `at`. Requests scheduled
+    /// before `measure_from` are warmup and reported separately.
+    Start {
+        at: std::time::Instant,
+        measure_from: std::time::Instant,
+    },
     /// Replace the target URL list.
     UpdateTargets(Vec<String>),
     /// Replace the header list.

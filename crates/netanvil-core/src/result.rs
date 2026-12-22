@@ -11,8 +11,8 @@ use serde::Serialize;
 pub struct TestResult {
     pub total_requests: u64,
     pub total_errors: u64,
-    /// How long requests were being sent. Does not include the time spent
-    /// waiting for the last responses.
+    /// How long the requests in this result were being sent: without the warmup
+    /// and without the wait for the last responses.
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
     /// Response time percentiles: from the intended send time to completion,

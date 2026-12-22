@@ -95,6 +95,9 @@ pub struct MetricsSnapshot {
     /// Dispatched requests without an outcome when the worker exited. Only set
     /// in a worker's final snapshot.
     pub abandoned_requests: u64,
+    /// Whether this covers requests scheduled during the warmup, which do not
+    /// belong to the results.
+    pub warmup: bool,
 }
 
 impl MetricsSnapshot {

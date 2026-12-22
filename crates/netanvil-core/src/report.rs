@@ -136,19 +136,22 @@ impl fmt::Display for Report<'_> {
                 "    Delayed (>1ms):{:>10.1}% of requests",
                 s.delayed_request_ratio * 100.0
             )?;
-            use netanvil_types::SaturationAssessment;
-            match s.assessment {
-                SaturationAssessment::ClientSaturated => {
-                    writeln!(
-                        f,
-                        "    Assessment:    CLIENT SATURATED — add more cores or nodes"
-                    )?;
-                }
-                SaturationAssessment::BothSaturated => {
-                    writeln!(f, "    Assessment:    CLIENT+SERVER SATURATED")?;
-                }
-                _ => {}
+        }
+
+        use netanvil_types::SaturationAssessment;
+        let assessment = match s.assessment {
+            SaturationAssessment::Healthy => None,
+            SaturationAssessment::ClientSaturated => {
+                Some("CLIENT SATURATED — add more cores or nodes")
             }
+            SaturationAssessment::ServerSaturated => {
+                Some("SERVER SATURATED — it fails, stalls or answers slowly")
+            }
+            SaturationAssessment::BothSaturated => Some("CLIENT+SERVER SATURATED"),
+        };
+        if let Some(assessment) = assessment {
+            writeln!(f)?;
+            writeln!(f, "  Assessment:      {assessment}")?;
         }
 
         write!(f, "\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}")

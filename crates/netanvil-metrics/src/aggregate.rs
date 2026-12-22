@@ -508,6 +508,7 @@ mod tests {
             in_flight_count: 0,
             in_flight_capacity: 0,
             abandoned_requests: 0,
+            warmup: false,
         }
     }
 

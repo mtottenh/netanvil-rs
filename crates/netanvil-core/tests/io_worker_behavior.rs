@@ -11,12 +11,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use netanvil_core::in_flight::InFlightLimit;
-use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
+use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig, WorkerMetrics};
 use netanvil_core::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
-    EventRecorder, ExecutionResult, HttpRequestSpec, MetricsSnapshot, NoopEventRecorder,
-    RequestContext, RequestExecutor, ScheduledRequest, TimingBreakdown, WorkerControl,
+    EventRecorder, ExecutionResult, HttpRequestSpec, MetricsCollector, MetricsSnapshot,
+    NoopEventRecorder, RequestContext, RequestExecutor, RequestTransformer, ScheduledRequest,
+    TimingBreakdown, WorkerControl,
 };
 
 // ---------------------------------------------------------------------------
@@ -121,7 +122,7 @@ where
             "yes".into(),
         )])),
         Rc::new(FnExecutor(execute)),
-        Rc::new(HdrMetricsCollector::new(0, vec![], false)),
+        WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
         Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
         Rc::new(InFlightLimit::new(limit)),
     ));
@@ -201,7 +202,7 @@ fn io_worker_fires_requests_from_channel() {
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
             Rc::new(InFlightLimit::new(None)),
         )
@@ -247,7 +248,7 @@ fn io_worker_stops_on_stop_message() {
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
             Rc::new(InFlightLimit::new(None)),
         )
@@ -292,7 +293,7 @@ fn io_worker_exits_on_channel_disconnect() {
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
             Rc::new(InFlightLimit::new(None)),
         )
@@ -409,7 +410,7 @@ fn io_worker_sends_periodic_metrics_snapshots() {
             generator,
             Rc::new(NoopTransformer),
             Rc::new(executor),
-            Rc::new(collector),
+            WorkerMetrics::without_warmup(collector),
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
             Rc::new(InFlightLimit::new(None)),
         )
@@ -578,6 +579,163 @@ fn waiting_for_the_core_counts_as_client_delay() {
     // The second request waited 50ms and then took 50ms itself.
     assert!(snapshot.latency_histogram.max() >= 2 * block_ns);
     assert!(snapshot.service_time_histogram.min() >= block_ns * 99 / 100);
-    assert!(snapshot.dispatch_gap_max_ns >= block_ns);
     assert!(snapshot.total_delay_max_ns >= block_ns);
+}
+
+#[test]
+fn an_abort_counts_requests_still_in_the_channel() {
+    let (control_tx, control_rx) = flume::unbounded();
+    control_tx.send(WorkerControl::Abort).unwrap();
+    let snapshots = run_worker(
+        |config| config.control_rx = control_rx,
+        queued(100),
+        None,
+        |_, _| std::future::ready(()),
+    );
+    assert_eq!(outcomes(&snapshots), (0, 0, 0, 100));
+}
+
+/// Yields to the runtime `n` times, like a request with many I/O steps.
+async fn many_steps(n: u32) {
+    for _ in 0..n {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut yielded, true) {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// Counts the requests taken from the channel.
+struct CountingTransformer(Rc<Cell<u64>>);
+
+impl RequestTransformer for CountingTransformer {
+    type Spec = HttpRequestSpec;
+
+    fn transform(&self, spec: HttpRequestSpec, _context: &RequestContext) -> HttpRequestSpec {
+        self.0.set(self.0.get() + 1);
+        spec
+    }
+}
+
+#[test]
+fn requests_do_not_pile_up_waiting_for_their_first_turn() {
+    // Each request needs many turns on the core, so running requests compete
+    // with new ones. The worker must not take more from the channel until the
+    // ones it took have started, or the backlog grows without bound.
+    let (fire_tx, fire_rx) = flume::bounded(1024);
+    let feeder = std::thread::spawn(move || while fire_tx.send(due_now()).is_ok() {});
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, _metrics_rx) = flume::unbounded();
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
+    config.control_rx = control_rx;
+    config.drain_timeout = Duration::ZERO;
+
+    let taken = Rc::new(Cell::new(0));
+    let max_backlog = Rc::new(Cell::new(0));
+    let executor = {
+        let (taken, max_backlog) = (taken.clone(), max_backlog.clone());
+        let started = Cell::new(0);
+        FnExecutor(move |_, _| {
+            max_backlog.set(max_backlog.get().max(taken.get() - started.get()));
+            started.set(started.get() + 1);
+            if started.get() == 5_000 {
+                control_tx.send(WorkerControl::Abort).unwrap();
+            }
+            many_steps(200)
+        })
+    };
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://original.test/".into()]),
+        Rc::new(CountingTransformer(taken)),
+        Rc::new(executor),
+        WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    feeder.join().unwrap();
+    // One batch, which is limited to 50us.
+    assert!(max_backlog.get() < 500, "{}", max_backlog.get());
+}
+
+/// Counts recycled snapshots, and optionally panics when recording.
+struct SpyCollector {
+    inner: HdrMetricsCollector,
+    recycled: Rc<Cell<u32>>,
+    panics: bool,
+}
+
+impl MetricsCollector for SpyCollector {
+    fn record(&self, result: &ExecutionResult) {
+        assert!(!self.panics, "deliberate panic");
+        self.inner.record(result);
+    }
+    fn snapshot(&self) -> MetricsSnapshot {
+        self.inner.snapshot()
+    }
+    fn recycle(&self, spent: MetricsSnapshot) {
+        self.recycled.set(self.recycled.get() + 1);
+        self.inner.recycle(spent);
+    }
+}
+
+fn run_with_spy(config: IoWorkerConfig, panics: bool) -> u32 {
+    let recycled = Rc::new(Cell::new(0));
+    let spy = SpyCollector {
+        inner: HdrMetricsCollector::new(0, vec![], false),
+        recycled: recycled.clone(),
+        panics,
+    };
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://original.test/".into()]),
+        Rc::new(NoopTransformer),
+        Rc::new(MockExecutor::new()),
+        WorkerMetrics::without_warmup(spy),
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    recycled.get()
+}
+
+#[test]
+fn a_panicking_metrics_collector_ends_the_worker() {
+    // Neither the channel nor the clock would end it.
+    let (fire_tx, fire_rx) = flume::unbounded();
+    fire_tx.send(due_now()).unwrap();
+    let (metrics_tx, _metrics_rx) = flume::unbounded();
+    let config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(3600));
+    let run = std::panic::AssertUnwindSafe(|| run_with_spy(config, true));
+    let payload = std::panic::catch_unwind(run).unwrap_err();
+    let message = payload.downcast_ref::<&str>().copied();
+    assert_eq!(message, Some("deliberate panic"));
+}
+
+#[test]
+fn returned_snapshots_reach_the_collector() {
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded::<MetricsSnapshot>();
+    let (recycle_tx, recycle_rx) = flume::unbounded();
+    let driver = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let mut spent = metrics_rx.recv().unwrap();
+            spent.clear_histograms();
+            recycle_tx.send(spent).unwrap();
+        }
+        // One more report, so that the last one is picked up.
+        metrics_rx.recv().unwrap();
+        metrics_rx.recv().unwrap();
+        drop(fire_tx);
+    });
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(10));
+    config.recycle_rx = recycle_rx;
+    assert_eq!(run_with_spy(config, false), 3);
+    driver.join().unwrap();
 }

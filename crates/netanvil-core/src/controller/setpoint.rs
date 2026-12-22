@@ -301,7 +301,8 @@ impl SetpointConstraint {
             // no going back to its rate.
             Progress::Interrupted(reason) => self.give_up_tuning(ctx, reason, dead_time, None),
             Progress::Failed(reason) => {
-                // The response may just be later than the test could wait for.
+                // The response may just be later or slower than the test could
+                // wait for.
                 self.give_up_tuning(ctx, reason, dead_time.max(waited / 2), base_rate)
             }
         }

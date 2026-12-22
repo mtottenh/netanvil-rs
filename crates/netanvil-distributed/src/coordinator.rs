@@ -245,15 +245,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     pub fn new(client: C, addrs: Vec<String>, config: TestConfig, test: TestRef) -> Self {
         let rate = config.rate.clone();
         let trace = config.control_trace.clone();
-        let timing = netanvil_core::ControlTiming {
-            control_interval: config.control_interval,
-            // The latest window that an agent can report ended up to one
-            // interval ago, and the one in which the rate changed shows the old
-            // rate in part.
-            metrics_delay: REPORT_INTERVAL * 2,
-            request_timeout: config.connections.request_timeout,
-            test_duration: config.duration,
-        };
+        let timing = control_timing(&config);
         let new_controller = move |start| {
             let clock = netanvil_core::clock::system_clock();
             netanvil_core::build_rate_controller(&rate, &timing, start, clock, trace.as_deref())
@@ -1167,4 +1159,37 @@ async fn within<T>(
     tokio::time::timeout(limit, answer)
         .await
         .unwrap_or_else(|_| Err(NodeError::NoAnswer(format!("no answer within {limit:?}"))))
+}
+
+/// What the leader's rate controller has to expect.
+fn control_timing(test: &TestConfig) -> netanvil_core::ControlTiming {
+    netanvil_core::ControlTiming {
+        control_interval: test.control_interval,
+        // The latest window that an agent can report ended up to one interval
+        // ago, and the one in which the rate changed shows the old rate in part.
+        metrics_delay: REPORT_INTERVAL * 2,
+        request_timeout: test.connections.request_timeout,
+        test_duration: test.duration,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_controller_is_told_how_late_metrics_of_agents_are() {
+        let mut test = TestConfig {
+            control_interval: Duration::from_secs(5),
+            duration: Duration::from_secs(600),
+            ..Default::default()
+        };
+        test.connections.request_timeout = Duration::from_secs(7);
+        let timing = control_timing(&test);
+        assert_eq!(timing.control_interval, Duration::from_secs(5));
+        // Agents measure once per second, whatever the control interval.
+        assert_eq!(timing.metrics_delay, Duration::from_secs(2));
+        assert_eq!(timing.request_timeout, Duration::from_secs(7));
+        assert_eq!(timing.test_duration, Duration::from_secs(600));
+    }
 }

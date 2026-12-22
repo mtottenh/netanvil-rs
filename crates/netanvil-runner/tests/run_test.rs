@@ -752,3 +752,27 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         ..config(&[target], Some(ProtocolConfig::Dns(options)))
     });
 }
+
+/// The rate controller has to tell a target that hangs from an idle one.
+#[test]
+fn requests_in_flight_are_known_while_nothing_completes() {
+    let _alone = alone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    let (seen_tx, seen_rx) = flume::unbounded();
+    let hooks = Hooks::new().on_progress(move |update| {
+        let window = &update.window;
+        let _ = seen_tx.send((window.in_flight, window.latency_p99_ns));
+    });
+    let hanging = TestConfig {
+        duration: Duration::from_secs(2),
+        drain_timeout: Some(Duration::from_millis(100)),
+        rate: RateConfig::Static { rps: 50.0 },
+        ..config(&[target], None)
+    };
+    run(hanging, hooks).unwrap();
+    let (in_flight, latency) = seen_rx.drain().last().unwrap();
+    assert!(in_flight.unwrap() > 20, "{in_flight:?}");
+    assert_eq!(latency, None);
+}

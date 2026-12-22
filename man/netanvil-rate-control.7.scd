@@ -182,8 +182,22 @@ overshoots, it learns from that how slowly the target reacts, returns to just
 below the rate that was too high, and continues more slowly. Then it holds the
 rate for about 12s, or longer if the metric is noisy, lowers it by 14 to 33
 percent, and derives gains from the size and the delay of the response. If the
-metric does not respond, does not settle or is too noisy for a reliable result,
-it logs a warning and uses cautious gains.
+metric does not respond or does not settle, it logs a warning and uses cautious
+gains. If it is noisy, the response is averaged for longer, and what remains
+uncertain makes the gains lower.
+
+Tuning takes about 1.5 to 3 minutes if the metric follows the rate within a few
+seconds. It takes longer the slower the target is. In simulations it took:
+
+- up to 5 minutes with a dead time of 15s and a lag of 5s
+- up to 7 minutes (430s) with a dead time of 15s and a lag of 10s
+- up to 8.5 minutes (500s) with a dead time of 5s and a lag of 20s
+- up to 10 minutes with a dead time of 30s and a lag of 5s
+
+Make the test longer than that, set _cooldown.feedback_delay_ to the known delay
+to avoid an overshoot, or give the gains explicitly. With gains from a metric
+that varies by 20% from window to window at an interval of 3s, it typically takes
+2 minutes, and up to 7, to follow a capacity that halves or doubles.
 
 ## Policies
 
@@ -231,6 +245,9 @@ their last reports. Percentiles are those of all requests of all agents. If no
 agent has reported anything new, the rate stays as it is. Agents measure in
 windows of one second, so the leader assumes that metrics are two seconds older
 than in a local test.
+It therefore reacts more slowly. If the metrics of a target arrive two control
+intervals late or more, expect the rate to need 200 to 400 seconds to settle at
+the new limit after a sudden loss of capacity.
 
 # EXTERNAL SIGNALS
 

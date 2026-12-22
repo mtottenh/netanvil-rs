@@ -232,6 +232,18 @@ fn a_steady_violation_by_few_requests_is_established() {
 }
 
 #[test]
+fn a_failure_rate_just_below_the_limit_is_mostly_tolerated() {
+    // 0.9% against a limit of 1%: chance puts a window above it now and then.
+    for seed in 0..3 {
+        let c = json!([threshold("x", json!("TimeoutFraction"), 0.01, json!({}))]);
+        let mut sim = Loop::new(adaptive(1.0, 1000.0, 1000.0, c, json!({})), 3.0, 1.0);
+        let run = sim.run(3600.0, unreliable(seed, |_| 0.009));
+        let mean = run.iter().map(|s| s.1).sum::<f64>() / run.len() as f64;
+        assert!(mean > 700.0, "seed {seed}: mean {mean:.0}");
+    }
+}
+
+#[test]
 fn autotuned_gains_are_safe_with_strong_noise() {
     for level in [0.1, 0.2] {
         for seed in 0..40 {
@@ -246,6 +258,47 @@ fn autotuned_gains_are_safe_with_strong_noise() {
             let late = after(&run, 900.0);
             assert_between(&case, lowest(late), 750.0, 1000.0);
             assert_between(&case, peak(late), 900.0, 1300.0);
+        }
+    }
+}
+
+#[test]
+fn a_capacity_change_is_followed_in_minutes_despite_strong_noise() {
+    for dt in [1.0, 3.0] {
+        let (mut halved, mut doubled) = (vec![], vec![]);
+        for seed in 0..40 {
+            let mut sim = autotuned(None, dt);
+            let mut noise = Noise(seed * 7919 + 13);
+            let mut target = Lagged::new(1.0, 5.0, 2.0);
+            let run = sim.run(4500.0, |t, rate, dt| {
+                let capacity = if (1500.0..3000.0).contains(&t) {
+                    0.5
+                } else {
+                    1.0
+                };
+                let ms = target.step(rate / capacity, dt) * (1.0 + 0.2 * noise.next());
+                with_p99(window(rate, dt), ms.max(1.0))
+            });
+            // When the average of 5 windows is within 15% of the new rate.
+            let time_to = |ideal: f64, since: f64| {
+                after(&run, since)
+                    .windows(5)
+                    .find(|w| {
+                        let mean = w.iter().map(|s| s.1).sum::<f64>() / 5.0;
+                        (mean / ideal - 1.0).abs() < 0.15
+                    })
+                    .map_or(f64::INFINITY, |w| w[0].0 - since)
+            };
+            halved.push(time_to(500.0, 1500.0));
+            doubled.push(time_to(1000.0, 3000.0));
+            let late = after(&run, 4000.0);
+            assert!(lowest(late) > 600.0, "seed {seed}: {:.0}", lowest(late));
+            assert!(peak(late) < 1400.0, "seed {seed}: {:.0}", peak(late));
+        }
+        for (what, times) in [("halved", &mut halved), ("doubled", &mut doubled)] {
+            times.sort_by(f64::total_cmp);
+            assert!(times[20] < 200.0, "dt {dt}, {what}: median {}", times[20]);
+            assert!(times[39] < 600.0, "dt {dt}, {what}: worst {}", times[39]);
         }
     }
 }

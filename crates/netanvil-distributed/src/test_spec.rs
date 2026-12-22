@@ -845,4 +845,22 @@ mod tests {
         let (y, m, d, h, mi, s) = secs_to_utc(1709209845);
         assert_eq!((y, m, d, h, mi, s), (2024, 2, 29, 12, 30, 45));
     }
+
+    #[test]
+    fn impossible_durations_are_errors() {
+        for number in ["-1", "NaN", "inf", "-inf", "1e300"] {
+            for unit in ["ms", "s", "m", "h", ""] {
+                let text = format!("{number}{unit}");
+                assert!(parse_duration(&text).is_err(), "{text}");
+            }
+        }
+        assert_eq!(parse_duration("1.5m"), Ok(Duration::from_secs(90)));
+        // They reach the user as an error of the test specification.
+        let spec: TestSpec = serde_json::from_value(serde_json::json!({
+            "targets": ["http://localhost"], "duration": "-1s",
+            "rate": { "type": "Static", "rps": 1.0 },
+        }))
+        .unwrap();
+        assert!(spec.into_config().is_err());
+    }
 }

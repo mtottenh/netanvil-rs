@@ -521,3 +521,59 @@ fn a_signal_is_not_stale_because_of_a_hold() {
     let cut = time_to_cut(&run, resumed).expect("stale in the end");
     assert_between("first cut", cut, 9.0, 11.0);
 }
+
+#[test]
+fn failures_before_a_hold_do_not_count_after_it() {
+    let rate_after = |hold: bool| {
+        let mut c = threshold("x", json!("TimeoutFraction"), 0.01, json!({}));
+        c["smoother"] = json!({ "type": "None" });
+        let mut sim = controller(json!([c]), 10.0, json!({}), 3.0);
+        // One of 30: not a violation yet, but a reason not to grow.
+        sim.run(3.0, |_, rate, dt| MetricsSummary {
+            timeout_count: 1,
+            ..window(rate, dt)
+        });
+        assert_eq!(sim.rate(), 10.0);
+        if hold {
+            sim.controller.resume_from(10.0);
+        }
+        sim.run(3.0, window_at);
+        sim.rate()
+    };
+    assert_eq!(rate_after(false), 10.0);
+    assert!(rate_after(true) > 10.5);
+}
+
+// ---------------------------------------------------------------------------
+// Autotuning with unknown delays
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cuts_after_an_overshoot_become_rarer() {
+    // The load stays high whatever the rate is, as if the delay were endless.
+    let mut c = setpoint(json!({ "name": "load" }), 100.0, json!({}));
+    c["smoother"] = json!({ "type": "None" });
+    let mut sim = controller(json!([c]), 100_000.0, json!({ "floor": null }), 3.0);
+    let run = sim.run(400.0, |_, rate, dt| with_load(rate, dt, 250.0));
+    let cuts: Vec<f64> = run
+        .windows(2)
+        .filter(|w| w[1].1 < w[0].1 * 0.99)
+        .map(|w| w[0].0)
+        .collect();
+    let waits: Vec<f64> = cuts.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(waits.len() >= 4, "{cuts:?}");
+    assert!(waits.windows(2).all(|w| w[1] >= w[0] * 1.2), "{waits:?}");
+}
+
+#[test]
+fn a_target_that_did_not_respond_in_time_is_assumed_to_be_slow() {
+    let mut c = setpoint(json!({ "name": "load" }), 100.0, json!({}));
+    c["smoother"] = json!({ "type": "None" });
+    let mut sim = controller(json!([c]), 1000.0, json!({}), 3.0);
+    sim.run(200.0, |_, rate, dt| with_load(rate, dt, 95.0));
+    assert_eq!(constraint_state(&sim, "tuning"), Some(0.0));
+    // Integral gain for a dead time of half the 36 s that it was given, plus
+    // the interval, and a strong reaction (5).
+    let ki = constraint_state(&sim, "ki").unwrap();
+    assert_between("assumed dead time", 1.0 / (10.0 * ki), 18.0, 27.0);
+}

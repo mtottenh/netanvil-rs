@@ -89,3 +89,26 @@ impl Growth {
         self.failure_rate
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_step_does_not_jump_over_the_start_of_congestion_avoidance() {
+        let mut growth = Growth::new(IncreasePolicyConfig::Multiplicative {
+            factor: 2.0,
+            congestion_avoidance: Some(CongestionAvoidanceConfig {
+                trigger_threshold: 0.9,
+                additive_fraction: 0.01,
+                failure_rate_alpha: 0.5,
+            }),
+        });
+        assert_eq!(growth.grow(800.0, 3.0), 1600.0);
+        growth.record_failure(1000.0);
+        // Fast up to 900, then by 1% of 1000.
+        assert_eq!(growth.grow(400.0, 3.0), 800.0);
+        assert_eq!(growth.grow(800.0, 3.0), 910.0);
+        assert_eq!(growth.grow(910.0, 3.0), 920.0);
+    }
+}

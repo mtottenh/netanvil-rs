@@ -308,16 +308,23 @@ impl StepTest {
         // Until the response stands out from the noise, a flat signal only means
         // that the dead time has not passed yet.
         let visible = (2.0 * uncertainty).max(0.02 * self.base);
+        let last_chance = elapsed >= self.limit * MAX_EXTENSION;
+        // Before the end, noise that looks like a change only costs time. At
+        // the end it would discard the test, so allow for more of it.
+        let deviations = if last_chance { 3.0 } else { 1.5 };
         let settled = points[n - 1].0 >= MIN_RESPONSE.as_secs_f64()
-            && change.abs() <= (0.07 * end.abs()).max(1.5 * uncertainty);
+            && change.abs() <= (0.07 * end.abs()).max(deviations * uncertainty);
 
         if end > visible {
-            if settled && uncertainty <= ACCURACY * end {
+            // More time makes the averages better. If they are still inaccurate
+            // at the end, the fit is worth more than no knowledge at all: it
+            // allows for its own error, so noise makes the gains lower. But a
+            // response that is not complete says nothing about its size.
+            if settled && (last_chance || uncertainty <= ACCURACY * end) {
                 return Some(Progress::Done(self.fit(points, end, uncertainty)));
             }
-            return (elapsed >= self.limit * MAX_EXTENSION).then_some(Progress::Failed(
-                "the response of the metric is too slow or too noisy",
-            ));
+            return last_chance
+                .then_some(Progress::Failed("the response of the metric is too slow"));
         }
         out_of_time.then_some(Progress::Failed(if end < -visible {
             "the metric moves against the expected direction"
@@ -618,10 +625,38 @@ mod tests {
     }
 
     #[test]
-    fn a_response_that_the_noise_leaves_uncertain_is_not_used() {
+    fn a_noisy_response_is_averaged_for_longer_and_then_used_with_caution() {
         let noise = |i: usize| 0.23 * [1.0, -1.0, 0.7, -0.7][i % 4];
-        let weak = identify(0.5, 0.0, 0, noise);
-        assert!(matches!(weak, Progress::Failed(_)), "{weak:?}");
-        model(identify(1.5, 0.0, 0, noise));
+        let windows = std::cell::Cell::new(0);
+        let counted = |i: usize| {
+            windows.set(i + 1);
+            noise(i)
+        };
+        model(identify(1.5, 0.0, 0, counted));
+        assert!(windows.get() < 200, "{} windows", windows.get());
+        // Too weak to be measured well: watched for 240 s after the
+        // baseline. The gain covers the uncertainty.
+        let m = model(identify(0.5, 0.0, 0, counted));
+        assert!(windows.get() >= 250, "{} windows", windows.get());
+        assert!((0.58..0.75).contains(&m.gain), "{m:?}");
+    }
+
+    #[test]
+    fn a_response_that_never_settles_is_not_used() {
+        // Drifts away linearly after the step, so any fit would be a guess.
+        let mut now = Instant::now();
+        let mut rate = 1000.0;
+        let mut test = StepTest::new(rate, true, now, DT, DT, DT * 60);
+        let mut drift = 0.0;
+        let end = loop {
+            now += DT;
+            drift += if test.has_stepped() { 0.002 } else { 0.0 };
+            match test.observe(now, rate, Some(1.0 - drift)) {
+                Progress::Running { rate: next } => rate = next,
+                end => break end,
+            }
+        };
+        assert!(matches!(end, Progress::Failed(_)), "{end:?}");
+        assert!(test.waited(now) >= DT * 240);
     }
 }

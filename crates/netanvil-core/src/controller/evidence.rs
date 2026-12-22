@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// With this many failures expected at the limit, the measured fraction is
-/// accurate enough (about 20%) to be compared with the limit directly.
-const ENOUGH_EXPECTED: f64 = 20.0;
+/// accurate enough (about 10%) to be compared with the limit directly.
+const ENOUGH_EXPECTED: f64 = 100.0;
 /// Failures are called a violation from fewer requests if a target that is just
 /// at the limit would produce as many with at most this probability. Small,
 /// because the question is asked again with every window.

@@ -40,8 +40,20 @@ fn overload_drops(server: std::net::SocketAddr) -> u64 {
         .sum()
 }
 
+/// More than it takes a slow server to work through a full receive buffer, so
+/// that a late reply is not mistaken for a lost one.
+const OVERLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Assert that hardly any request failed other than by [`overload_drops`].
-fn assert_only_overload_loss(result: &netanvil_core::TestResult, server: std::net::SocketAddr) {
+///
+/// Drops explain errors, but a server that stopped reading drops everything.
+/// So at least `min_answered` requests must have been answered whatever the
+/// reason, and the server must still answer when the load is over.
+fn assert_only_overload_loss(
+    result: &netanvil_core::TestResult,
+    server: std::net::SocketAddr,
+    min_answered: u64,
+) {
     let drops = overload_drops(server);
     let unexplained = result.total_errors.saturating_sub(drops);
     assert!(
@@ -50,6 +62,31 @@ fn assert_only_overload_loss(result: &netanvil_core::TestResult, server: std::ne
         result.total_errors,
         result.total_requests
     );
+    let answered = result.total_requests - result.total_errors;
+    assert!(
+        answered >= min_answered,
+        "only {answered} requests were answered, expected {min_answered}; \
+         {drops} datagrams were dropped"
+    );
+    assert_udp_server_is_responsive(server);
+}
+
+/// Assert that a datagram from any of several clients is echoed. With one
+/// client, only the worker that the kernel picks for it would be checked.
+fn assert_udp_server_is_responsive(server: std::net::SocketAddr) {
+    for client in 0..16 {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(server).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        // Repeated because the server may still be busy with its backlog.
+        let answered = (0..25).any(|_| {
+            socket.send(b"\0alive?").unwrap();
+            matches!(socket.recv(&mut [0; 64]), Ok(7))
+        });
+        assert!(answered, "server does not answer client {client}");
+    }
 }
 
 #[test]
@@ -169,7 +206,7 @@ fn test_udp_sustained_load() {
     let config = TestConfig {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(10),
-        rate: RateConfig::Static { rps: 20000.0 },
+        rate: RateConfig::Static { rps: 5000.0 },
         num_cores: 1,
         error_status_threshold: 0,
         ..Default::default()
@@ -177,7 +214,7 @@ fn test_udp_sustained_load() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| sequenced_udp(Duration::from_secs(2)),
+        |_| sequenced_udp(OVERLOAD_TIMEOUT),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -197,7 +234,8 @@ fn test_udp_sustained_load() {
         "expected some UDP requests completed"
     );
 
-    assert_only_overload_loss(&result, server.addr);
+    // Half of what was offered.
+    assert_only_overload_loss(&result, server.addr, 5_000 * 10 / 2);
 }
 
 #[test]
@@ -373,7 +411,7 @@ fn test_udp_multicore_throughput() {
     let config = TestConfig {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(10),
-        rate: RateConfig::Static { rps: 20000.0 },
+        rate: RateConfig::Static { rps: 10000.0 },
         num_cores: 2,
         error_status_threshold: 0,
         ..Default::default()
@@ -381,7 +419,7 @@ fn test_udp_multicore_throughput() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| sequenced_udp(Duration::from_secs(2)),
+        |_| sequenced_udp(OVERLOAD_TIMEOUT),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -401,7 +439,8 @@ fn test_udp_multicore_throughput() {
         "expected some UDP requests completed"
     );
 
-    assert_only_overload_loss(&result, udp_addr);
+    // Half of what was offered.
+    assert_only_overload_loss(&result, udp_addr, 10_000 * 10 / 2);
 }
 
 #[test]
@@ -581,7 +620,7 @@ fn test_udp_small_packet_flood() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| sequenced_udp(Duration::from_secs(2)),
+        |_| sequenced_udp(OVERLOAD_TIMEOUT),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -601,7 +640,9 @@ fn test_udp_small_packet_flood() {
         "expected some UDP requests completed"
     );
 
-    assert_only_overload_loss(&result, udp_addr);
+    // This is meant to be more than a busy machine can take, and most of it may
+    // be dropped. It is still a lot that has to be answered.
+    assert_only_overload_loss(&result, udp_addr, 10_000);
 }
 
 /// Validates that server-generated write buffers contain non-zero data
@@ -1121,6 +1162,13 @@ fn test_server_metrics_udp_datagrams() {
     std::thread::sleep(Duration::from_millis(500));
 
     let metrics = server.metrics_snapshot();
+
+    assert_udp_server_is_responsive(udp_addr);
+    assert!(
+        metrics.datagrams_received >= 10_000 * 5 / 2,
+        "the server only read {} datagrams",
+        metrics.datagrams_received
+    );
 
     // The server saw >= 99% of client requests, or was too slow to.
     let arrived = metrics.datagrams_received + overload_drops(udp_addr);

@@ -229,6 +229,14 @@ fn a_failed_callback_is_reported_once_by_the_next_generate() {
     let error = url(&mut generator).unwrap_err();
     assert!(error.contains("update_targets() took longer"), "{error}");
     assert_eq!(url(&mut generator).unwrap(), "http://a/1");
+
+    let mut generator = load(&module(&[("update", "i32.const 3")], "")).unwrap();
+    generator.update_targets(vec!["http://new/".to_string()].into());
+    let error = url(&mut generator).unwrap_err();
+    assert!(
+        error.contains("update_targets() returned error 3"),
+        "{error}"
+    );
 }
 
 #[test]

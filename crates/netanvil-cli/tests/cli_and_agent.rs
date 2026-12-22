@@ -216,3 +216,66 @@ fn a_distributed_test_that_agents_reject_fails_the_command() {
     assert!(stderr.contains("2 of 2 agents"), "{stderr}");
     assert!(stderr.contains("no-such-host.invalid"), "{stderr}");
 }
+
+/// The same options work for all kinds of plugins, here and on agents.
+#[test]
+fn plugin_limits_come_from_the_command_line() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, script: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, script).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let endless = file("endless.lua", "while true do end");
+    let memory = file("memory.lua", "s = string.rep('x', 20 * 2^20)");
+    let url = format!("http://{}/", server.addr);
+    let agent = start_agent();
+
+    let fails = |args: &[&str], expected: &str| {
+        let output = cli(args);
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    let limit = ["--plugin-load-timeout", "150ms"];
+    let on_agent = ["leader", "--workers", &agent, "--url", &url];
+    let base = ["test", "--url", &url, "--cores", "1"];
+    fails(
+        &[&base[..], &limit, &["--plugin", &endless]].concat(),
+        "150ms",
+    );
+    let hybrid = ["--plugin", &endless, "--plugin-type", "hybrid"];
+    fails(&[&base[..], &limit, &hybrid].concat(), "150ms");
+    fails(
+        &[&on_agent[..], &limit, &["--plugin", &endless]].concat(),
+        "150ms",
+    );
+    let small = ["--plugin", &memory, "--plugin-memory", "16"];
+    fails(&[&base[..], &small].concat(), "not enough memory");
+    let invalid = ["--plugin", &memory, "--plugin-memory", "1"];
+    fails(&[&base[..], &invalid].concat(), "memory_mb");
+
+    // Without --url, the plugin has to know where to send its requests.
+    let script = format!(
+        "local s, n = string.rep('x', 20 * 2^20), 0
+        function generate()
+            n = n + 1
+            while n % 2 == 0 do end
+            return {{ method = 'GET', url = '{url}' }}
+        end"
+    );
+    let generator = file("generator.lua", &script);
+    let mut args = vec!["test", "--plugin", &generator, "--plugin-call-timeout"];
+    args.extend(["20ms", "--rps", "10", "--duration", "1s", "--cores", "1"]);
+    args.extend(["--output", "json"]);
+    let output = cli(&args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let count = |name: &str| result[name].as_u64().unwrap();
+    assert!(count("generator_errors") >= 3, "{result}");
+    assert_eq!(count("total_requests"), server.requests().len() as u64);
+    assert!(count("total_requests") >= 3, "{result}");
+}

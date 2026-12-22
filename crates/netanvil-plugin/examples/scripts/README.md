@@ -4,13 +4,17 @@ Example Lua, JavaScript and WASM request generators for netanvil-rs.
 
 ## Plugin Modes
 
-netanvil-rs supports three plugin execution modes:
+netanvil-rs supports these plugin execution modes:
 
-| Mode | Language | Per-request overhead | Use case |
-|------|----------|---------------------|----------|
-| **Hybrid** | Lua (config only) | 0 ns | Static URL patterns, weighted routing |
-| **Lua** | LuaJIT | ~2 us | Dynamic logic, conditional paths, state |
-| **WASM** | Rust/C/etc | ~1 us | Maximum performance with full flexibility |
+| Mode | Language | Use case |
+|------|----------|----------|
+| **Hybrid** | Lua, once at startup | Static URL patterns, weighted routing |
+| **Lua** | Lua per request | Dynamic logic, conditional paths, state |
+| **WASM** | Rust/C/etc | Maximum performance with full flexibility |
+| **JavaScript** | V8, in builds with `--features v8` | Like Lua |
+
+See [docs/plugins.md](../../../../docs/plugins.md) for their limits and
+performance.
 
 ## Protocol Support
 

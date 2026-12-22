@@ -403,9 +403,15 @@ impl Guest {
 
     fn update_targets(&mut self, data: &[u8]) -> Result<()> {
         let len = self.write_input(data)?;
-        self.update_targets
+        let rc = self
+            .update_targets
             .call(&mut self.store, len)
             .map_err(|e| trap("update_targets()", e))?;
+        if rc != 0 {
+            return Err(PluginError::InvalidResponse(format!(
+                "update_targets() returned error {rc}"
+            )));
+        }
         Ok(())
     }
 }

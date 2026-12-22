@@ -14,7 +14,7 @@ use common::*;
 use futures_util::future::{FutureExt, LocalBoxFuture};
 use http::Method;
 use netanvil_http::{HttpConfig, HttpExecutor};
-use netanvil_types::{ExecutionError, HttpRequestSpec};
+use netanvil_types::{ExecutionError, HttpRequestSpec, HttpVersion};
 
 static TURN: Mutex<()> = Mutex::new(());
 
@@ -39,7 +39,7 @@ fn deaf_server(
     certs: Option<&Certs>,
     handle: impl Fn(&mut dyn ReadWrite) + Send + Sync + 'static,
 ) -> RawServer {
-    let tls = certs.map(|certs| Arc::new(certs.server(&["http/1.1"])));
+    let tls = certs.map(|certs| Arc::new(certs.server(&["h2", "http/1.1"])));
     raw_server(move |_, mut tcp: TcpStream| {
         match &tls {
             None => handle(&mut tcp),
@@ -70,6 +70,7 @@ fn read_head(stream: &mut dyn ReadWrite) {
 /// Run `requests` with room for two connections, for plain HTTP and TLS, and
 /// check that only the sockets of the server stay open.
 fn check(
+    http_version: HttpVersion,
     timeout: u64,
     handle: impl Fn(&mut dyn ReadWrite) + Clone + Send + Sync + 'static,
     requests: impl for<'a> Fn(&'a HttpExecutor, &'a str) -> LocalBoxFuture<'a, ()>,
@@ -86,6 +87,7 @@ fn check(
             let executor = HttpExecutor::with_config(HttpConfig {
                 request_timeout: Duration::from_millis(timeout),
                 max_connections: 2,
+                http_version,
                 tls: certs.map(Certs::client).unwrap_or_default(),
                 ..Default::default()
             });
@@ -106,6 +108,7 @@ fn check(
 #[test]
 fn requests_that_time_out_while_sending() {
     check(
+        HttpVersion::Http1,
         150,
         |_| {},
         |executor, url| {
@@ -124,11 +127,51 @@ fn requests_that_time_out_while_sending() {
     );
 }
 
+/// The server allows the client to send everything, but does not read it. Even
+/// the goodbye of the client cannot be sent then.
+#[test]
+fn http2_requests_that_time_out_while_sending() {
+    check(
+        HttpVersion::Http2,
+        400,
+        |stream| {
+            // SETTINGS with an initial window of 2^31 - 1 bytes per stream,
+            // and WINDOW_UPDATE for the connection up to the same size.
+            let settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 127, 255, 255, 255];
+            let update = [0, 0, 4, 8, 0, 0, 0, 0, 0, 127, 255, 0, 0];
+            stream.write_all(&settings).unwrap();
+            stream.write_all(&update).unwrap();
+            stream.flush().unwrap();
+        },
+        |executor, url| {
+            async move {
+                // Every third one gives up on a connection.
+                for _ in 0..REQUESTS {
+                    let result = send(executor, upload(url)).await;
+                    assert!(
+                        matches!(result.error, Some(ExecutionError::Timeout)),
+                        "{:?}",
+                        result.error
+                    );
+                }
+                // The last connection is still in use.
+                sleep_ms(400).await;
+                let quit = with_header(upload(url), "connection", "close");
+                for _ in 0..3 {
+                    send(executor, quit.clone()).await;
+                }
+            }
+            .boxed_local()
+        },
+    );
+}
+
 #[test]
 fn early_responses() {
     for close in ["", "connection: close\r\n"] {
         let response = format!("HTTP/1.1 413 Too Large\r\n{close}content-length: 3\r\n\r\nbig");
         check(
+            HttpVersion::Http1,
             3000,
             move |stream| {
                 read_head(stream);

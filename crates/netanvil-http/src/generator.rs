@@ -84,7 +84,8 @@ mod tests {
     fn urls_are_encoded_where_necessary() {
         let normalized = |url: &str| normalize(vec![url.into()]).remove(0);
         assert_eq!(normalized("http://a/%2f?q"), "http://a/%2f?q");
-        assert_eq!(normalized("http://a/\u{e9} b"), "http://a/%C3%A9%20b");
+        assert_eq!(normalized("http://a/\u{e9}"), "http://a/%C3%A9");
+        assert_eq!(normalized("http://a/a b"), "http://a/a%20b");
         assert_eq!(normalized("no url \u{e9}"), "no url \u{e9}");
     }
 }

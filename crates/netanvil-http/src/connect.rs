@@ -286,9 +286,10 @@ mod tests {
         let mut kept = Vec::new();
         for _ in 0..200 {
             let mut attempt = std::pin::pin!(connect(addr, None));
-            // The first poll creates the socket and asks to connect it.
             let poll = std::future::poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx))).await;
             kept.push(poll.is_pending());
+            // What it asked the kernel for is done, but it never hears of it.
+            compio::runtime::Runtime::with_current(|r| r.poll_with(Some(Duration::ZERO)));
         }
         assert!(kept.contains(&true));
         // Sockets of other tests are in that state only for a moment.

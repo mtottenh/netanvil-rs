@@ -867,7 +867,13 @@ mod tests {
         let second = pool.open(permit()).await;
         assert!(Rc::ptr_eq(&first.users, &second.users));
         drop((first, second));
-        turn(20).await;
+        for _ in 0..200 {
+            if pool.origin.open.get() == 1 {
+                break;
+            }
+            turn(10).await;
+        }
         assert_eq!(pool.origin.open.get(), 1);
+        assert!(pool.origin.shared_h2().is_some());
     }
 }

@@ -12,7 +12,7 @@ use netanvil_types::{
     RequestTransformer, Result, TestConfig,
 };
 
-use crate::plugin::{self, LoadFailure};
+use crate::plugin;
 use crate::Hooks;
 
 /// A test that is ready to run.
@@ -38,21 +38,13 @@ pub fn prepare(config: TestConfig) -> Result<PreparedTest> {
         connections = ?config.connections,
         "preparing test"
     );
-    let failure = LoadFailure::default();
-    let test = assemble_for_protocol(config, &failure)?;
-    Ok(PreparedTest {
-        start: Box::new(move |hooks| {
-            let result = test.run(hooks)?;
-            failure.check()?;
-            Ok(result)
-        }),
-    })
+    assemble_for_protocol(config)
 }
 
-fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTest> {
+fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
     let timeout = config.connections.request_timeout;
     match config.protocol.clone() {
-        None => prepare_http(config, failure),
+        None => prepare_http(config),
         Some(ProtocolConfig::Tcp(tcp)) => {
             let options = tcp.clone();
             let native = move |targets| {
@@ -83,7 +75,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 move || {
                     netanvil_tcp::TcpExecutor::with_pool(timeout, max_connections, policy.clone())
                 },
-                failure,
             )
         }
         Some(ProtocolConfig::Udp(udp)) => {
@@ -100,7 +91,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 },
                 || netanvil_udp::UdpNoopTransformer,
                 move || netanvil_udp::UdpExecutor::with_timeout(timeout),
-                failure,
             )
         }
         Some(ProtocolConfig::Dns(dns)) => {
@@ -118,7 +108,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 },
                 || netanvil_dns::DnsNoopTransformer,
                 move || netanvil_dns::DnsExecutor::with_timeout(timeout),
-                failure,
             )
         }
         Some(ProtocolConfig::Redis(redis)) => {
@@ -136,7 +125,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 },
                 || netanvil_redis::RedisNoopTransformer,
                 move || netanvil_redis::RedisExecutor::with_auth(timeout, password.clone(), db),
-                failure,
             )
         }
     }
@@ -150,7 +138,6 @@ fn prepare_socket<S, G, T, E>(
     native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
     transformer: impl Fn() -> T + Send + Sync + 'static,
     executor: impl Fn() -> E + Send + Sync + 'static,
-    failure: &LoadFailure,
 ) -> Result<PreparedTest>
 where
     S: PluginSpec,
@@ -163,7 +150,7 @@ where
     config.error_status_threshold = 0;
 
     let generators: GenericGeneratorFactory<S> = match &config.plugin {
-        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options, failure)?,
+        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?,
         None => {
             let targets = Targets::resolve(config.targets.clone(), S::PROTOCOL)?;
             Box::new(move |_| Box::new(native(targets.addrs().to_vec())))
@@ -177,9 +164,9 @@ where
     )
 }
 
-fn prepare_http(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTest> {
+fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
     let generators = match &config.plugin {
-        Some(plugin) => plugin::http_factory(plugin, &config.targets, failure)?,
+        Some(plugin) => plugin::http_factory(plugin, &config.targets)?,
         None => {
             let method = config
                 .method

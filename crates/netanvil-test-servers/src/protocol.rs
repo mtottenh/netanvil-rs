@@ -4,11 +4,15 @@
 //!   [0]    version:        0xF0 (sentinel — distinguishes from non-protocol data)
 //!   [1]    header_len:     u8 (total header length, min 10)
 //!   [2]    mode:           0x01=RR, 0x02=SINK, 0x03=SOURCE, 0x04=BIDIR, 0x05=CRR
-//!   [3]    flags:          u8 bitfield (bit 1: latency injection, bit 2: error injection)
+//!   [3]    flags:          u8 bitfield (bit 1: latency injection, bit 2: error injection,
+//!                          bit 3: per-request sizes)
 //!   [4..6] request_size:   u16 BE — client payload per operation
 //!   [6..10] response_size: u32 BE — server payload per operation
 //!   [10..14] latency_us:   u32 BE (if flag bit 1)
 //!   [14..18] error_rate:   u32 BE (if flag bit 2, errors per 10000)
+//!
+//! With flag bit 3 (TCP RR only), the sizes in the header are ignored and every
+//! request is preceded by a 6-byte prefix: request_size (u16 BE), response_size (u32 BE).
 //!
 //! If the first byte is not the v2 sentinel, the server falls back to echo mode.
 
@@ -36,6 +40,12 @@ pub const FLAG_LATENCY: u8 = 0x02;
 /// Flag: error injection enabled (bit 2).
 pub const FLAG_ERROR: u8 = 0x04;
 
+/// Flag: every request carries its own sizes (bit 3).
+pub const FLAG_PER_REQUEST_SIZES: u8 = 0x08;
+
+/// Length of the prefix that carries one request's sizes.
+pub const REQUEST_SIZES_LEN: usize = 6;
+
 /// Minimum header size: version(1) + len(1) + mode(1) + flags(1) + req_size(2) + resp_size(4) = 10.
 pub const HEADER_MIN: usize = 10;
 
@@ -46,6 +56,14 @@ pub struct ParsedHeader {
     pub response_size: u32,
     pub latency_us: Option<u32>,
     pub error_rate: Option<u32>,
+    /// Sizes come with each request instead of from this header.
+    pub per_request_sizes: bool,
+}
+
+/// Decode the size prefix of one request: `(request_size, response_size)`.
+pub fn parse_request_sizes(prefix: [u8; REQUEST_SIZES_LEN]) -> (u16, u32) {
+    let [a, b, c, d, e, f] = prefix;
+    (u16::from_be_bytes([a, b]), u32::from_be_bytes([c, d, e, f]))
 }
 
 /// Parse a protocol header from a buffer.
@@ -115,6 +133,7 @@ pub fn parse_header(buf: &[u8]) -> Option<ParsedHeader> {
         response_size,
         latency_us,
         error_rate,
+        per_request_sizes: flags & FLAG_PER_REQUEST_SIZES != 0,
     })
 }
 

@@ -108,7 +108,9 @@ multiple of what was measured during warmup.
 *--pid-autotune-duration* _DURATION_
 	How long automatic tuning may wait for the target to respond to a change of
 	the rate. It ends earlier when the response is complete, and is raised to 12
-	control intervals and to 36s if it is shorter. Default: _3s_.
+	control intervals, to 36s and to three feedback delays if it is shorter. If
+	the target has begun to respond but has not settled by then, it is observed
+	for up to four times as long. Default: _3s_.
 
 These options can be combined. For example,
 _--rate-mode adaptive --latency-limit 500 --error-rate-limit 1.0_ composes a
@@ -126,6 +128,12 @@ Settings that count ticks refer to ticks of 3 seconds, the default control
 interval, whatever the actual interval is. A shorter interval makes the
 controller react sooner; it does not change what a configuration means.
 
+A longer interval makes it react later. Nothing is measured between two updates,
+so one update never raises the rate by more than one tick's growth. But a sudden
+loss of capacity shows only in the next window, and a setpoint waits for a second
+window to be sure. With an interval of 10s, a target can be overloaded for 20s
+or more. Use 3s or less if that matters.
+
 ## Threshold constraints
 
 A threshold is a limit, enforced at exactly the configured value. Growth slows
@@ -141,6 +149,13 @@ react more slowly.
 
 A limit given as _threshold_from_baseline_ needs a warmup and a latency metric.
 If the warmup yields too few samples, the rate is held until there are enough.
+Only latencies measured at the warmup rate count.
+
+Error rate, timeouts and dropped requests are fractions of a number of requests.
+At a low rate, one failed request is a large fraction of a window but proves
+little. The controller therefore combines recent windows until the requests show
+that the limit is, or is not, exceeded, and holds the rate until then. An outage
+is conclusive within a window or two.
 
 ## Setpoint constraints
 
@@ -161,10 +176,13 @@ Gains therefore depend neither on the unit of the metric nor on the rate:
 Reasonable values for a target that responds within one interval of 3s are
 _kp_ = 0.2 and _ki_ = 0.05. Halve both if the rate oscillates.
 
-Without explicit gains, the controller approaches the target, holds the rate for
-about 12s, lowers it by 14 to 33 percent, and derives gains from the size and the
-delay of the response. If the metric does not respond, it logs a warning and uses
-cautious gains.
+Without explicit gains, the controller first approaches the target. If the metric
+overshoots, it learns from that how slowly the target reacts, returns to just
+below the rate that was too high, and continues more slowly. Then it holds the
+rate for about 12s, or longer if the metric is noisy, lowers it by 14 to 33
+percent, and derives gains from the size and the delay of the response. If the
+metric does not respond, does not settle or is too noisy for a reliable result,
+it logs a warning and uses cautious gains.
 
 ## Policies
 
@@ -187,7 +205,8 @@ These apply to the result of all constraints:
 The rate never rises without evidence that the target is healthy:
 
 - If requests are outstanding and none completes, the rate is held for 9s, or for
-  two feedback delays if that is longer, and then halved repeatedly.
+  two feedback delays if that is longer, and then halved repeatedly. Until the
+  first request completes, the request timeout is waited for instead.
 - If a metric is missing for less than _stale_after_ticks_ (default 3), the rate
   is held. After that, _on_missing_ decides: _Ignore_ (default) leaves the
   decision to the other constraints, _Hold_ prevents increases, and _Backoff_
@@ -198,6 +217,18 @@ The rate never rises without evidence that the target is healthy:
 
 *PUT /hold* on the control API holds the rate at a value and suspends the
 controller. After *DELETE /hold* it continues from the held rate.
+
+## Accepted values
+
+Durations are limited to 365 days, numbers to 1e15, and weights such as _alpha_
+and _smoothing_ to the range from 0.001 to 1.
+
+## Distributed tests
+
+The leader runs the controller on what all agents that answer have measured since
+the last control interval: the sum of their requests, errors and timeouts, and
+the highest of their percentiles. Agents measure in windows of their own, so the
+leader assumes that metrics are two control intervals older than in a local test.
 
 # EXTERNAL SIGNALS
 

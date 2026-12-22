@@ -153,11 +153,19 @@ for one feedback delay between cuts. There are two kinds of constraints:
   configured, or derived from the response to a step of the rate near the
   setpoint (SIMC rules).
 
+The error, timeout and drop fractions are judged by an exact binomial test on as
+many recent windows as it takes to be conclusive (`evidence.rs`). At a few
+requests per second a single failure is above any useful limit, and cutting the
+rate for it would make the next one look worse still.
+
 Policies are defined in time, not in control ticks, so the control interval does
 not change what a configuration means. Measurements that a window does not
 contain are `None` in `MetricsSummary`: a controller holds the rate through short
 gaps and never raises it without evidence that the target is healthy.
-`tests/closed_loop_control.rs` runs the controllers against simulated targets.
+`ControlTiming` tells it how old measurements are and how long a request may take.
+`tests/closed_loop_control.rs` and `tests/closed_loop_robustness.rs` run the
+controllers against simulated targets, and `tests/any_valid_config.rs` checks
+random configurations with random metrics.
 
 External signals can feed into the rate controller via two paths: a pull-based
 HTTP poller (`--response-signal`) or push-based delivery through `PUT /signal`
@@ -258,9 +266,11 @@ graph TB
 ```
 
 Each tick the leader discovers nodes, fetches metrics from each agent,
-aggregates them (conservative: max of percentiles across nodes), runs its rate
-controller on the aggregate, and distributes the resulting RPS to agents
-weighted by core count. The distributed layer is defined by three traits
+aggregates them, runs its rate controller on the aggregate, and distributes the
+resulting RPS to agents weighted by core count. Agents report cumulative
+counters. `NodeWindows` turns them into what the nodes that answered have done
+since the last tick, also when an agent restarts or was away, and takes the
+highest percentile of any node. The distributed layer is defined by three traits
 (`NodeDiscovery`, `MetricsFetcher`, `NodeCommander`) in `netanvil-types`, with
 HTTP implementations in `netanvil-distributed`. mTLS variants exist for
 secured clusters.

@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use arrow_array::{Array, BooleanArray};
+use arrow_ipc::reader::StreamReader;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
@@ -401,6 +403,14 @@ fn unusable_configurations_are_rejected_before_the_start() {
         "no-such-host.invalid",
     );
     rejects(config(&["tcp://127.0.0.1".into()], tcp()), "HOST:PORT");
+    // Nothing but the validation of the whole configuration looks at this.
+    rejects(
+        TestConfig {
+            control_interval: Duration::from_secs(300_000_000),
+            ..config(&target(), tcp())
+        },
+        "control_interval",
+    );
     for (plugin_type, source, expected) in [
         (PluginType::Lua, "function generate(", "Lua"),
         (PluginType::Lua, "x = 1", "generate"),
@@ -455,6 +465,30 @@ fn unusable_configurations_are_rejected_before_the_start() {
     );
 }
 
+/// Loading is checked before the start, but a script can still behave
+/// differently when each core loads its own copy.
+#[test]
+fn a_plugin_that_fails_to_load_on_a_core_fails_the_test() {
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let script = format!(
+        "local path = '{}'
+        if io.open(path) then error('second load') end
+        io.open(path, 'w'):close()
+        function generate(ctx) return {{ url = 'http://{}/' }} end",
+        dir.path().join("loaded").display(),
+        server.addr
+    );
+    let test = prepare(TestConfig {
+        plugin: plugin(PluginType::Lua, script),
+        ..config(&[url(&server, "http")], None)
+    })
+    .unwrap();
+    let error = test.run(Hooks::default()).unwrap_err().to_string();
+    assert!(error.contains("second load"), "{error}");
+    assert!(server.requests().is_empty());
+}
+
 #[test]
 fn a_rejected_test_never_signals_readiness() {
     let (tx, rx) = flume::bounded(1);
@@ -483,6 +517,55 @@ fn event_log_names_the_protocol() {
     let log = std::fs::read(dir.path().join("new/events_core_0.arrow")).unwrap();
     assert!(log.windows(6).any(|w| w == b"udpudp"));
     assert!(!log.windows(4).any(|w| w == b"http"));
+}
+
+/// The log and the results classify status codes by the same threshold.
+#[test]
+fn event_log_uses_the_configured_error_threshold() {
+    let server = recording::http(); // always answers 200
+    for (threshold, is_error) in [(200, true), (201, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let test = TestConfig {
+            error_status_threshold: threshold,
+            event_log: Some(EventLogOutput {
+                output_dir: dir.path().to_str().unwrap().into(),
+                sample_rate: 1.0,
+            }),
+            ..config(&[url(&server, "http")], None)
+        };
+        let result = run(test, Hooks::default()).unwrap();
+        assert_eq!(result.total_errors > 0, is_error);
+
+        let file = std::fs::File::open(dir.path().join("events_core_0.arrow")).unwrap();
+        let mut rows = 0;
+        for batch in StreamReader::try_new(file, None).unwrap() {
+            let batch = batch.unwrap();
+            let column = batch.column_by_name("is_error").unwrap();
+            let column = column.as_any().downcast_ref::<BooleanArray>().unwrap();
+            assert!(column.iter().all(|v| v == Some(is_error)), "{threshold}");
+            rows += batch.num_rows();
+        }
+        assert!(rows > 0);
+    }
+}
+
+/// Both HTTP clients, the usual one and the one behind a bandwidth limit,
+/// accept what validation accepts.
+#[test]
+fn http_targets_may_need_normalization() {
+    for bandwidth_limit_bps in [None, Some(1_000_000_000)] {
+        let server = recording::http();
+        // Full-width digits, which mean 127.
+        let target = format!(
+            "http://\u{ff11}\u{ff12}\u{ff17}.0.0.1:{}/",
+            server.addr.port()
+        );
+        run_clean(TestConfig {
+            bandwidth_limit_bps,
+            ..config(&[target], None)
+        });
+        assert!(!server.requests().is_empty());
+    }
 }
 
 #[test]

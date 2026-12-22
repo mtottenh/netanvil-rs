@@ -599,6 +599,12 @@ enum Commands {
 
         #[command(flatten)]
         target: target_args::TargetArgs,
+
+        /// Send the private key of --target-key to the agents even if the
+        /// connections to them are not encrypted (no --tls-ca, --tls-cert and
+        /// --tls-key), so that anyone on the network can read it
+        #[arg(long)]
+        allow_unencrypted_target_key: bool,
     },
 
     /// Run as a persistent leader daemon with HTTP API and test queue
@@ -866,6 +872,7 @@ fn main() -> Result<()> {
             health_sample_rate,
             control_trace,
             target,
+            allow_unencrypted_target_key,
         } => commands::leader::run(
             workers,
             url,
@@ -919,6 +926,7 @@ fn main() -> Result<()> {
             health_sample_rate,
             control_trace,
             target,
+            allow_unencrypted_target_key,
         )?,
 
         Commands::LeaderServer {

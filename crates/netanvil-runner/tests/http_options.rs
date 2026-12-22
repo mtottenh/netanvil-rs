@@ -234,7 +234,8 @@ fn unusable_tls_settings_are_rejected_before_the_start() {
             ..config(format!("{scheme}://127.0.0.1:1/"))
         };
         let error = prepare(config).err().unwrap().to_string();
-        assert!(error.contains("/does/not/exist.pem"), "{error}");
+        // Not the value itself, which may be a key given by mistake.
+        assert!(error.contains("CA certificate: neither PEM"), "{error}");
     }
 }
 

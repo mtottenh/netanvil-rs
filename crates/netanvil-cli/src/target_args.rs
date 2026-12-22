@@ -72,8 +72,9 @@ impl TargetArgs {
                 verify_server: !self.target_insecure,
                 ..Default::default()
             };
-            tls.embed_files()
-                .context("invalid --target-ca, --target-cert or --target-key")?;
+            tls.embed_files().map_err(|e| {
+                anyhow::anyhow!("invalid --target-ca, --target-cert or --target-key: {e}")
+            })?;
             config.tls_client = Some(tls);
         }
         Ok(())
@@ -147,5 +148,16 @@ mod tests {
         assert!(apply(&["--target-cert", &cert]).is_err());
         assert!(apply(&["--target-ca", &ca, "--target-insecure"]).is_err());
         assert!(apply(&["--target-ca", "/does/not/exist"]).is_err());
+
+        // Neither what is no PEM file nor what is no file at all is repeated.
+        let secret = "MIIEvQIBADANBgkqhkiG9w0B";
+        let raw = dir.path().join("RAW");
+        std::fs::write(&raw, secret).unwrap();
+        for given in [raw.to_str().unwrap(), secret] {
+            let args = ["--target-cert", &cert, "--target-key", given];
+            let e = format!("{:#}", apply(&args).unwrap_err());
+            assert!(e.contains("client key"), "{e}");
+            assert!(!e.contains(secret), "{e}");
+        }
     }
 }

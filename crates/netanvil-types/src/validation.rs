@@ -221,6 +221,18 @@ impl TestConfig {
         if self.bandwidth_limit_bps == Some(0) {
             return fail("bandwidth_limit_bps must be greater than zero");
         }
+        let limit = self.connections.max_connections_per_core.unwrap_or(0);
+        if limit > 0
+            && matches!(
+                self.connections.connection_policy,
+                ConnectionPolicy::NoReuse
+            )
+        {
+            return fail(
+                "a connection limit does not work with the no-reuse policy: connections stay \
+                 open, so no request could be sent once the limit is reached",
+            );
+        }
         if let Some(tls) = &self.tls_client {
             if tls.client_cert.is_some() != tls.client_key.is_some() {
                 return fail("tls_client: client_cert and client_key must be given together");
@@ -352,6 +364,20 @@ mod tests {
         let v4 = |c: &mut TestConfig| c.connections.dns_mode = Some(DnsMode::V4);
         rejects(udp(v4), "dns_mode");
         with(v4).unwrap();
+    }
+
+    #[test]
+    fn a_connection_limit_needs_a_policy_that_frees_connections() {
+        let check = |policy: ConnectionPolicy, limit| {
+            with(|c| {
+                c.connections.connection_policy = policy;
+                c.connections.max_connections_per_core = limit;
+            })
+        };
+        check(ConnectionPolicy::NoReuse, None).unwrap();
+        check(ConnectionPolicy::NoReuse, Some(0)).unwrap();
+        rejects(check(ConnectionPolicy::NoReuse, Some(5)), "no-reuse");
+        check(ConnectionPolicy::AlwaysNew, Some(5)).unwrap();
     }
 
     #[test]

@@ -112,6 +112,12 @@ are provided. Both the leader and every agent must be configured consistently.
 These are about connections to agents. For https:// targets, see the *--target-*
 options in *netanvil-protocols*(7).
 
+*--allow-unencrypted-target-key*
+	Send the private key given with *--target-key* to the agents even though
+	mTLS is not enabled. Anyone who can read the traffic then has the key.
+	Without this option, the command fails before it contacts any agent, also
+	if the agents run on this machine.
+
 *--tls-ca* _PATH_
 	CA certificate PEM used to verify agent certificates.
 

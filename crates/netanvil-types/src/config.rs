@@ -733,7 +733,9 @@ pub enum ConnectionPolicy {
     KeepAlive,
 
     /// Close the connection after every request.
-    /// Forces a new TCP connection (+ TLS handshake) for each request.
+    /// Forces a new TCP connection (+ TLS handshake) for each request. The
+    /// handshakes are full ones, without session resumption, here and with
+    /// `NoReuse`, but not with `Mixed`.
     /// Useful for testing connection establishment rate.
     AlwaysNew,
 
@@ -742,7 +744,8 @@ pub enum ConnectionPolicy {
     /// server sees idle persistent connections accumulating.
     /// Does NOT send `Connection: close` — connections appear keep-alive.
     /// Useful for stress-testing server idle connection handling.
-    /// Users need high ulimits (each request opens a new fd).
+    /// Users need high ulimits (each request opens a new fd), and
+    /// `max_connections_per_core` cannot be combined with this.
     NoReuse,
 
     /// Mixed behavior simulating realistic client populations.
@@ -826,30 +829,52 @@ impl TlsClientConfig {
 
     /// Replace the paths of certificates and keys by the contents of the
     /// files, so that the settings work on another machine.
-    pub fn embed_files(&mut self) -> std::io::Result<()> {
-        for source in [
-            &mut self.client_cert,
-            &mut self.client_key,
-            &mut self.ca_cert,
+    ///
+    /// Errors do not repeat the settings, as someone may give the key itself
+    /// where a path is expected.
+    pub fn embed_files(&mut self) -> std::result::Result<(), String> {
+        for (what, source) in [
+            ("client certificate", &mut self.client_cert),
+            ("client key", &mut self.client_key),
+            ("CA certificate", &mut self.ca_cert),
         ] {
             let Some(source) = source else { continue };
-            if !Self::is_inline_pem(source) {
-                *source = std::fs::read_to_string(&*source).map_err(|e| {
-                    std::io::Error::new(e.kind(), format!("cannot read '{source}': {e}"))
-                })?;
+            if Self::is_inline_pem(source) {
+                continue;
             }
+            let data = std::fs::read(&*source)
+                .map_err(|e| format!("cannot read the file with the {what}: {e}"))?;
+            *source = String::from_utf8(data)
+                .ok()
+                .filter(|text| Self::is_inline_pem(text))
+                .ok_or_else(|| format!("the file with the {what} is not in PEM format"))?;
         }
         Ok(())
+    }
+
+    /// Whether these settings contain a private key or the path of one. A PEM
+    /// file with a certificate can hold its key as well.
+    pub fn has_private_key(&self) -> bool {
+        let certs = [&self.client_cert, &self.ca_cert];
+        self.client_key.is_some() || certs.into_iter().flatten().any(|pem| holds_key(pem))
     }
 }
 
 /// Leaves out the private key.
+fn holds_key(pem: &str) -> bool {
+    pem.contains("PRIVATE KEY-----")
+}
+
 impl std::fmt::Debug for TlsClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let show = |pem: &Option<String>| {
+            let pem = pem.as_deref();
+            pem.map(|pem| if holds_key(pem) { "[hidden]" } else { pem }.to_owned())
+        };
         f.debug_struct("TlsClientConfig")
-            .field("client_cert", &self.client_cert)
+            .field("client_cert", &show(&self.client_cert))
             .field("client_key", &self.client_key.as_ref().map(|_| "[hidden]"))
-            .field("ca_cert", &self.ca_cert)
+            .field("ca_cert", &show(&self.ca_cert))
             .field("verify_server", &self.verify_server)
             .field("sni_override", &self.sni_override)
             .field("cipher_list", &self.cipher_list)
@@ -1599,6 +1624,16 @@ mod tests {
             ..tls
         };
         assert!(!format!("{tls:?}").contains("secret"));
+        assert!(tls.has_private_key());
+
+        let combined = "-----BEGIN CERTIFICATE-----\n-----BEGIN EC PRIVATE KEY-----\nsecret";
+        let tls = TlsClientConfig {
+            client_cert: Some(combined.into()),
+            ..Default::default()
+        };
+        assert!(!format!("{tls:?}").contains("secret"));
+        assert!(tls.has_private_key());
+        assert!(!TlsClientConfig::default().has_private_key());
     }
 
     #[test]

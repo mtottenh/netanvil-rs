@@ -41,8 +41,11 @@ Multiple *--url* arguments select round-robin across targets.
 	_keepalive_ (default): reuse connections across requests. _always-new_:
 	open a fresh connection per request and close it afterwards. _no-reuse_:
 	open a fresh connection per request and leave the old ones open, which
-	needs a high file descriptor limit. _mixed_: reuse a fraction controlled
-	by *--persistent-ratio*.
+	needs a high file descriptor limit and cannot be combined with
+	*--max-connections*. _mixed_: reuse a fraction controlled by
+	*--persistent-ratio*. For https:// targets, _always-new_ and _no-reuse_ do
+	a full TLS handshake every time. To measure resumed handshakes, use
+	_mixed_ with *--persistent-ratio* _0_ instead.
 
 *--persistent-ratio* _FRACTION_
 	For *mixed* policy only: fraction (0.0-1.0) of requests that reuse
@@ -97,7 +100,13 @@ Multiple *--url* arguments select round-robin across targets.
 	Do not verify certificates.
 
 The *--target-* files are read by the command that starts the test and sent to
-the agents with it.
+the agents with it. A leader refuses to send a private key to agents over
+unencrypted connections; see *netanvil-cli-leader*(1).
+
+TLS connections to targets use TLS 1.2 or 1.3 with ECDHE key exchange and
+AES-GCM or ChaCha20-Poly1305. Targets that only offer TLS 1.0 or 1.1, CBC cipher
+suites, or key exchange without ECDHE (RSA or DHE) cannot be tested: the
+handshake fails.
 
 *--error-threshold* _CODE_
 	HTTP status codes >= this value count as errors. _0_ = transport errors

@@ -10,7 +10,7 @@ use netanvil_plugin::PluginSpec;
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ConnectionPolicy, EventLogOutput, NetAnvilError, Protocol, ProtocolConfig, RequestExecutor,
-    RequestGenerator, RequestTransformer, Result, TestConfig,
+    RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
 };
 
 use crate::plugin::{self, LoadFailure};
@@ -182,6 +182,17 @@ where
     )
 }
 
+fn tls_settings(config: &TestConfig) -> TlsClientConfig {
+    let mut tls = config.tls_client.clone().unwrap_or_default();
+    // These policies are there to measure what a new client costs the server.
+    // Resumed handshakes skip most of that.
+    tls.disable_session_resumption |= matches!(
+        config.connections.connection_policy,
+        ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse
+    );
+    tls
+}
+
 fn prepare_http(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTest> {
     let mut capture = capture_for_metrics(&config);
     let generators = match &config.plugin {
@@ -217,7 +228,7 @@ fn prepare_http(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTes
         dns_mode: connections.dns_mode.clone(),
         http_version: config.http_version,
         bandwidth_bps: config.bandwidth_limit_bps,
-        tls: config.tls_client.clone().unwrap_or_default(),
+        tls: tls_settings(&config),
         capture,
     });
     // A plugin may request https:// URLs that are not among the targets. If
@@ -332,4 +343,28 @@ fn event_log(
 
 fn invalid(message: impl Into<String>) -> NetAnvilError {
     NetAnvilError::Config(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policies_that_open_a_connection_per_request_do_full_handshakes() {
+        let resumes = |connection_policy, disable_session_resumption| {
+            let mut config = TestConfig {
+                tls_client: Some(TlsClientConfig {
+                    disable_session_resumption,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            config.connections.connection_policy = connection_policy;
+            !tls_settings(&config).disable_session_resumption
+        };
+        assert!(resumes(ConnectionPolicy::KeepAlive, false));
+        assert!(!resumes(ConnectionPolicy::KeepAlive, true));
+        assert!(!resumes(ConnectionPolicy::AlwaysNew, false));
+        assert!(!resumes(ConnectionPolicy::NoReuse, false));
+    }
 }

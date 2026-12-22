@@ -46,8 +46,10 @@ For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
 on compio sockets. It opens and pools the connections itself: that way each
 request can report how long its name resolution, TCP connect and TLS handshake
 took and which of them failed, and connection limits and policies are exact. TLS
-is rustls; certificates and trusted roots are loaded once, when the test is
-prepared. HTTP/1.1 connections carry one request at a time and are reused most
+is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
+nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
+certificates and trusted roots are loaded once, when the test is prepared.
+Requests that need the same host name at the same time share one lookup. HTTP/1.1 connections carry one request at a time and are reused most
 recently used first. All HTTP/2 requests of a core to one target share one
 connection.
 
@@ -474,7 +476,9 @@ layer:
 
 1. **HTTP/2 on one connection.** All HTTP/2 requests of a core to one target
    share a connection, so beyond the server's stream limit they queue in the
-   client. The wait counts as latency, but nothing says that it happened.
+   client. The wait counts as latency, but nothing says that it happened. When
+   the server ends the connection or refuses streams, requests that it did not
+   process are sent again.
 
 2. **io_uring completion latency.** Under extreme load, io_uring completion
    processing in I/O workers may delay `recv_async()`, increasing the gap

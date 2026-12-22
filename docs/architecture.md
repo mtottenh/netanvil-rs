@@ -165,7 +165,7 @@ implementations (generator, transformer, executor) in its own crate:
 | HTTP/1.1, HTTP/2 | `netanvil-http` | cyper + hyper |
 | TCP | `netanvil-tcp` | compio-net, with framing (raw, length-prefix, delimiter, fixed) |
 | UDP | `netanvil-udp` | compio-net, with loss tracking |
-| DNS | `netanvil-dns` | UDP-based, wire-format encoding/decoding |
+| DNS | `netanvil-dns` | UDP with TCP retry, wire-format encoding/decoding |
 | Redis | `netanvil-redis` | TCP-based RESP protocol |
 
 The protocol is selected by the URL scheme (`http://`, `tcp://`, `udp://`,
@@ -255,6 +255,8 @@ netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + cyper + hyper).
+netanvil-net            Connection pool, buffered reads and error classification
+                        shared by the TCP, UDP, DNS and Redis executors.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.

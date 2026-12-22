@@ -73,10 +73,18 @@ in *PAYLOADS* and *FRAMING* below. They also accept *--mode*, *--no-response*,
 and request/response size distributions for the multi-mode wire protocol used
 by *netanvil-test-server*(1).
 
+A request that finds all connections busy waits for one, and the wait is part of
+its latency. If the request timeout expires first, the request fails with a
+client-side error rather than as a timeout of the target. Running out of local
+ports or file descriptors is reported as a client-side error as well.
+
+_TCP_NODELAY_ is set on all connections.
+
 ## Test modes (--mode)
 
 *echo* (default)
-	Send payload, read echoed response, measure round-trip.
+	Send payload, read echoed response, measure round-trip. With *raw*
+	framing, the response has to be as long as the request.
 
 *rr*
 	Request-response mode: send request, read response of a potentially
@@ -99,7 +107,9 @@ by *netanvil-test-server*(1).
 
 *--request-size* _SPEC_, *--response-size* _SPEC_
 	Payload size distribution for *rr*, *source*, and *bidir* modes. See
-	*SIZE DISTRIBUTIONS* below.
+	*SIZE DISTRIBUTIONS* below. In *rr* mode with sizes that vary, each
+	request carries a 6-byte prefix with its sizes, which requires a
+	*netanvil-test-server*(1) of the same or a later version.
 
 *--no-response*
 	Fire-and-forget: don't wait for a response. Useful for UDP or TCP write
@@ -118,17 +128,27 @@ by *netanvil-test-server*(1).
 UDP targets (_udp://HOST:PORT_) accept the same payload flags as TCP.
 *--no-response* is especially useful for pure-send UDP workloads.
 
+Datagrams contain exactly the configured payload. A request that expects a reply
+has a socket to itself until the reply arrives, up to 512 per core; further
+requests wait, which counts as latency. A datagram without a reply within
+*--timeout* is counted as lost.
+
 # DNS OPTIONS
 
 DNS targets (_dns://HOST:PORT_) issue DNS queries and measure response time.
 
 *--dns-domains* _LIST_
 	Comma-separated list of domain names to query. Queries are issued
-	round-robin across the list.
+	round-robin across the list. With several servers, each one is asked for
+	every name.
 
 *--dns-query-type* _TYPE_
 	Query type: _A_, _AAAA_, _MX_, _CNAME_, _TXT_, _NS_, _SOA_, _PTR_,
 	_SRV_, or _ANY_. Default: _A_.
+
+A response has to carry the transaction ID and the question of the query.
+Response codes other than NOERROR and NXDOMAIN, such as SERVFAIL and REFUSED,
+count as errors. Truncated responses are requested again over TCP.
 
 # PAYLOADS
 
@@ -149,11 +169,16 @@ TCP and UDP protocols accept exactly one of the following payload sources:
 TCP targets support pluggable framing:
 
 *--framing* _MODE_
-	- *raw*: no framing; bytes flow both ways unstructured (default).
+	- *raw*: no framing (default). A response ends after as many bytes as
+	  were sent, so this only suits echo servers.
 	- *length-prefix:1*, *length-prefix:2*, *length-prefix:4*: prefix each
 	  frame with a big-endian length of 1, 2, or 4 bytes.
 	- *delimiter*: frames are separated by *--delimiter* bytes.
-	- *fixed:N*: every frame is exactly _N_ bytes.
+	- *fixed:N*: every frame is exactly _N_ bytes. Shorter payloads are padded
+	  with zeros.
+
+	Requests whose payload the framing cannot represent fail: longer than the
+	length prefix or the fixed size allows, or containing the delimiter.
 
 *--delimiter* _BYTES_
 	Delimiter for *delimiter* framing. Backslash escapes accepted

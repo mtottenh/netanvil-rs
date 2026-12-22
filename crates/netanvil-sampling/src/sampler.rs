@@ -7,6 +7,7 @@
 //! cost.
 
 use netanvil_types::distribution::{ValueDistribution, WeightedValue};
+use netanvil_types::{NetAnvilError, Result};
 use rand::rngs::SmallRng;
 use rand::Rng;
 use rand_distr::{Distribution, Exp, LogNormal, Normal, Pareto, Zipf};
@@ -55,10 +56,10 @@ impl<T: SampleOutput> Sampler<T> {
     /// Build a sampler from a distribution config.
     ///
     /// Pre-builds the internal `rand_distr` object and pre-computes
-    /// cumulative weights for `Weighted` distributions. If distribution
-    /// parameters are invalid (e.g., negative stddev), falls back to a
-    /// safe default matching the existing behavior.
-    pub fn new(dist: &ValueDistribution<T>) -> Self {
+    /// cumulative weights for `Weighted` distributions. Parameters that
+    /// [`ValueDistribution::validate`] rejects are an error.
+    pub fn new(dist: &ValueDistribution<T>) -> Result<Self> {
+        dist.validate().map_err(invalid)?;
         let kind = match dist {
             ValueDistribution::Fixed(v) => SamplerKind::Fixed(v.clone()),
 
@@ -68,37 +69,29 @@ impl<T: SampleOutput> Sampler<T> {
             },
 
             ValueDistribution::Normal { mean, stddev } => {
-                let d =
-                    Normal::new(*mean, *stddev).unwrap_or_else(|_| Normal::new(1.0, 0.0).unwrap());
-                SamplerKind::Normal(d)
+                SamplerKind::Normal(Normal::new(*mean, *stddev).map_err(invalid)?)
             }
 
             ValueDistribution::Exponential { mean } => {
-                let d = Exp::new(1.0 / *mean).unwrap_or_else(|_| Exp::new(1.0).unwrap());
-                SamplerKind::Exponential(d)
+                SamplerKind::Exponential(Exp::new(1.0 / *mean).map_err(invalid)?)
             }
 
             ValueDistribution::LogNormal { mu, sigma } => {
-                let d = LogNormal::new(*mu, *sigma)
-                    .unwrap_or_else(|_| LogNormal::new(0.0, 1.0).unwrap());
-                SamplerKind::LogNormal(d)
+                SamplerKind::LogNormal(LogNormal::new(*mu, *sigma).map_err(invalid)?)
             }
 
             ValueDistribution::Pareto { scale, shape } => {
-                let d =
-                    Pareto::new(*scale, *shape).unwrap_or_else(|_| Pareto::new(1.0, 1.0).unwrap());
-                SamplerKind::Pareto(d)
+                SamplerKind::Pareto(Pareto::new(*scale, *shape).map_err(invalid)?)
             }
 
             ValueDistribution::Zipf { n, exponent } => {
-                let d = Zipf::new(*n, *exponent).unwrap_or_else(|_| Zipf::new(1, 1.0).unwrap());
-                SamplerKind::Zipf(d)
+                SamplerKind::Zipf(Zipf::new(*n, *exponent).map_err(invalid)?)
             }
 
             ValueDistribution::Weighted(entries) => build_weighted(entries),
         };
 
-        Self { kind }
+        Ok(Self { kind })
     }
 
     /// Draw a single sample from the distribution.
@@ -121,13 +114,12 @@ impl<T: SampleOutput> Sampler<T> {
     }
 }
 
+fn invalid(reason: impl std::fmt::Display) -> NetAnvilError {
+    NetAnvilError::Config(format!("invalid distribution: {reason}"))
+}
+
 /// Pre-compute cumulative weights at construction time.
 fn build_weighted<T: SampleOutput>(entries: &[WeightedValue<T>]) -> SamplerKind<T> {
-    debug_assert!(
-        !entries.is_empty(),
-        "weighted distribution must have entries"
-    );
-
     let mut cumulative_weights = Vec::with_capacity(entries.len());
     let mut total = 0.0;
     let mut values = Vec::with_capacity(entries.len());
@@ -170,7 +162,7 @@ mod tests {
 
     #[test]
     fn fixed_always_returns_same_value() {
-        let s = Sampler::new(&ValueDistribution::Fixed(42u32));
+        let s = Sampler::new(&ValueDistribution::Fixed(42u32)).unwrap();
         let mut rng = SmallRng::seed_from_u64(0);
         for _ in 0..100 {
             assert_eq!(s.sample(&mut rng), 42);
@@ -182,7 +174,8 @@ mod tests {
         let s = Sampler::new(&ValueDistribution::Uniform {
             min: 10u32,
             max: 20,
-        });
+        })
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(0);
         for _ in 0..1000 {
             let v = s.sample(&mut rng);
@@ -195,7 +188,8 @@ mod tests {
         let s: Sampler<u32> = Sampler::new(&ValueDistribution::Normal {
             mean: 1.0,
             stddev: 10.0,
-        });
+        })
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(0);
         for _ in 0..1000 {
             let v = s.sample(&mut rng);
@@ -205,7 +199,8 @@ mod tests {
 
     #[test]
     fn exponential_positive_and_reasonable() {
-        let s: Sampler<u32> = Sampler::new(&ValueDistribution::Exponential { mean: 100.0 });
+        let s: Sampler<u32> =
+            Sampler::new(&ValueDistribution::Exponential { mean: 100.0 }).unwrap();
         let mut rng = SmallRng::seed_from_u64(42);
         let mut sum = 0u64;
         let n = 10_000;
@@ -227,7 +222,8 @@ mod tests {
         let s: Sampler<u32> = Sampler::new(&ValueDistribution::LogNormal {
             mu: 5.0,
             sigma: 0.5,
-        });
+        })
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(42);
         for _ in 0..1000 {
             let v = s.sample(&mut rng);
@@ -240,7 +236,8 @@ mod tests {
         let s: Sampler<u32> = Sampler::new(&ValueDistribution::Pareto {
             scale: 10.0,
             shape: 2.0,
-        });
+        })
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(42);
         for _ in 0..1000 {
             let v = s.sample(&mut rng);
@@ -253,7 +250,8 @@ mod tests {
         let s: Sampler<u32> = Sampler::new(&ValueDistribution::Zipf {
             n: 1000,
             exponent: 1.0,
-        });
+        })
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(42);
         for _ in 0..1000 {
             let v = s.sample(&mut rng);
@@ -266,7 +264,8 @@ mod tests {
         let s: Sampler<u32> = Sampler::new(&ValueDistribution::Zipf {
             n: 100,
             exponent: 1.0,
-        });
+        })
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(42);
         let mut low_count = 0u32;
         let n = 10_000;
@@ -288,7 +287,8 @@ mod tests {
         let s = Sampler::new(&ValueDistribution::Weighted(vec![
             WeightedValue::new(1u32, 1.0),
             WeightedValue::new(2u32, 3.0),
-        ]));
+        ]))
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(42);
         let mut counts = [0u32; 3];
         for _ in 0..10_000 {
@@ -309,7 +309,8 @@ mod tests {
         let s = Sampler::new(&ValueDistribution::Uniform {
             min: 200u16,
             max: 1500,
-        });
+        })
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(0);
         for _ in 0..1000 {
             let v = s.sample(&mut rng);
@@ -323,9 +324,70 @@ mod tests {
             WeightedValue::new(200usize, 0.3),
             WeightedValue::new(1200usize, 0.5),
             WeightedValue::new(1500usize, 0.2),
-        ]));
+        ]))
+        .unwrap();
         let mut rng = SmallRng::seed_from_u64(42);
         let v = s.sample(&mut rng);
         assert!([200, 1200, 1500].contains(&v));
+    }
+
+    #[test]
+    fn invalid_parameters_are_errors() {
+        use ValueDistribution as D;
+        const BAD: [f64; 3] = [f64::NAN, f64::INFINITY, -1.0];
+        let weighted =
+            |a, b| D::Weighted(vec![WeightedValue::new(1u32, a), WeightedValue::new(2, b)]);
+
+        let mut cases: Vec<D<u32>> = vec![
+            D::Uniform { min: 9, max: 1 },
+            D::Exponential { mean: 0.0 },
+            D::Pareto {
+                scale: 0.0,
+                shape: 1.0,
+            },
+            D::Pareto {
+                scale: 1.0,
+                shape: 0.0,
+            },
+            D::Zipf {
+                n: 0,
+                exponent: 1.0,
+            },
+            D::Weighted(vec![]),
+            weighted(0.0, 1.0),
+            weighted(f64::MAX, f64::MAX),
+        ];
+        // A negative mean or mu is a valid location, only non-finite is not.
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            cases.push(D::Normal {
+                mean: v,
+                stddev: 1.0,
+            });
+            cases.push(D::LogNormal { mu: v, sigma: 1.0 });
+        }
+        for v in BAD {
+            cases.extend([
+                D::Normal {
+                    mean: 1.0,
+                    stddev: v,
+                },
+                D::LogNormal { mu: 1.0, sigma: v },
+                D::Exponential { mean: v },
+                D::Pareto {
+                    scale: v,
+                    shape: 1.0,
+                },
+                D::Pareto {
+                    scale: 1.0,
+                    shape: v,
+                },
+                D::Zipf { n: 10, exponent: v },
+                weighted(v, 1.0),
+            ]);
+        }
+
+        for case in cases {
+            assert!(Sampler::new(&case).is_err(), "{case:?} was accepted");
+        }
     }
 }

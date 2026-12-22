@@ -215,7 +215,7 @@ where
 
     /// Set a push-based signal source. Read each coordinator tick.
     /// Pushed signals override polled signals (from config) with the same key.
-    /// Typically wired to `SharedState::drain_pushed_signals()` for `PUT /signal`.
+    /// Typically wired to `SharedState::pushed_signals()` for `PUT /signal`.
     pub fn pushed_signal_source(mut self, f: impl FnMut() -> Vec<(String, f64)> + 'static) -> Self {
         self.pushed_signal_source = Some(Box::new(f));
         self
@@ -491,9 +491,10 @@ where
     let metrics_interval = control_interval / 2;
 
     // Warn if test is too short for PID to reach steady state.
-    // Slow-start ramp consumes test_duration/2, exploration takes ~8 ticks.
+    // Slow-start ramp consumes test_duration/2; autotuning looks at the starting
+    // point and at the response for 12 s each, or for at least 5 ticks.
     let ramp_secs = config.duration.as_secs_f64() / 2.0;
-    let exploration_secs = 8.0 * control_interval.as_secs_f64();
+    let exploration_secs = (10.0 * control_interval.as_secs_f64()).max(24.0);
     let steady_state_secs = config.duration.as_secs_f64() - ramp_secs - exploration_secs;
     if steady_state_secs < config.duration.as_secs_f64() * 0.25 {
         let uses_pid = matches!(config.rate, netanvil_types::RateConfig::Adaptive { .. });
@@ -530,6 +531,17 @@ where
     }
 
     let start_time = Instant::now();
+
+    // Built before any thread starts, so that a configuration error has
+    // nothing to clean up.
+    let rate_controller = crate::build_rate_controller(
+        &config.rate,
+        control_interval,
+        start_time,
+        config.duration,
+        crate::clock::system_clock(),
+        config.control_trace.as_deref(),
+    )?;
 
     // ── Create N schedulers (one per I/O worker) ──
     let initial_per_core = config.initial_rps() / num_cores as f64;
@@ -725,15 +737,6 @@ where
     };
 
     // ── Create coordinator ──
-    let rate_controller = crate::build_rate_controller(
-        &config.rate,
-        control_interval,
-        start_time,
-        config.duration,
-        crate::clock::system_clock(),
-        config.control_trace.as_deref(),
-    );
-
     let mut coordinator = Coordinator::new(
         rate_controller,
         io_handles,

@@ -1,0 +1,282 @@
+//! Semantic checks for rate-control configuration.
+
+use crate::config::{
+    ConstraintConfig, GainsConfig, IncreasePolicyConfig, InternalMetric, MetricRef, RateConfig,
+    SetpointConstraintConfig, SmootherConfig, ThresholdConstraintConfig, ThresholdSource,
+};
+use crate::error::NetAnvilError;
+
+type Check = std::result::Result<(), String>;
+
+fn ensure(ok: bool, message: impl FnOnce() -> String) -> Check {
+    if ok {
+        Ok(())
+    } else {
+        Err(message())
+    }
+}
+
+fn positive(name: &str, v: f64) -> Check {
+    ensure(v.is_finite() && v > 0.0, || {
+        format!("{name} must be a positive number, got {v}")
+    })
+}
+
+fn non_negative(name: &str, v: f64) -> Check {
+    ensure(v.is_finite() && v >= 0.0, || {
+        format!("{name} must be zero or a positive number, got {v}")
+    })
+}
+
+/// `v` in (0, 1], or in [0, 1] when `zero_ok`. Rejects NaN.
+fn fraction(name: &str, v: f64, zero_ok: bool) -> Check {
+    ensure(v <= 1.0 && (v > 0.0 || (zero_ok && v == 0.0)), || {
+        let open = if zero_ok { "[0" } else { "(0" };
+        format!("{name} must be in {open}, 1], got {v}")
+    })
+}
+
+impl RateConfig {
+    /// Check that a controller can be built from this configuration and will
+    /// do what it says. The error names the offending field and value.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.check()
+            .map_err(|e| NetAnvilError::Config(format!("rate config: {e}")))
+    }
+
+    fn check(&self) -> Check {
+        match self {
+            RateConfig::Static { rps } => non_negative("rps", *rps),
+            RateConfig::Step { steps } => {
+                ensure(!steps.is_empty(), || "steps must not be empty".into())?;
+                for (i, (_, rps)) in steps.iter().enumerate() {
+                    non_negative(&format!("steps[{i}] rps"), *rps)?;
+                }
+                for (i, pair) in steps.windows(2).enumerate() {
+                    ensure(pair[0].0 < pair[1].0, || {
+                        format!(
+                            "steps must be in increasing time order, but steps[{}] at {:?} \
+                             does not come after steps[{i}] at {:?}",
+                            i + 1,
+                            pair[1].0,
+                            pair[0].0
+                        )
+                    })?;
+                }
+                Ok(())
+            }
+            RateConfig::Adaptive {
+                bounds,
+                warmup,
+                initial_rps,
+                constraints,
+                increase,
+                cooldown,
+                floor,
+                rate_change_limits,
+            } => {
+                non_negative("bounds.min_rps", bounds.min_rps)?;
+                positive("bounds.max_rps", bounds.max_rps)?;
+                ensure(bounds.min_rps <= bounds.max_rps, || {
+                    format!(
+                        "bounds.min_rps ({}) must not exceed bounds.max_rps ({})",
+                        bounds.min_rps, bounds.max_rps
+                    )
+                })?;
+                let in_bounds = |name: &str, v: f64| {
+                    ensure(v >= bounds.min_rps && v <= bounds.max_rps, || {
+                        format!(
+                            "{name} ({v}) must be within bounds ({} to {})",
+                            bounds.min_rps, bounds.max_rps
+                        )
+                    })
+                };
+                if let Some(w) = warmup {
+                    positive("warmup.rps", w.rps)?;
+                    in_bounds("warmup.rps", w.rps)?;
+                }
+                if let Some(rps) = initial_rps {
+                    in_bounds("initial_rps", *rps)?;
+                }
+
+                for (i, c) in constraints.iter().enumerate() {
+                    let (id, result) = match c {
+                        ConstraintConfig::Threshold(t) => (&t.id, t.check(warmup.is_some())),
+                        ConstraintConfig::Setpoint(s) => (&s.id, s.check()),
+                    };
+                    ensure(!id.is_empty(), || {
+                        format!("constraints[{i}] has an empty id")
+                    })?;
+                    ensure(
+                        !constraints[..i].iter().any(|other| other.id() == id),
+                        || format!("constraint id '{id}' is used more than once"),
+                    )?;
+                    result.map_err(|e| format!("constraint '{id}': {e}"))?;
+                }
+
+                match increase {
+                    None => {}
+                    Some(IncreasePolicyConfig::Additive { increment }) => {
+                        positive("increase.increment", *increment)?
+                    }
+                    Some(IncreasePolicyConfig::Multiplicative {
+                        factor,
+                        congestion_avoidance,
+                    }) => {
+                        ensure(factor.is_finite() && *factor > 1.0, || {
+                            format!("increase.factor must be greater than 1, got {factor}")
+                        })?;
+                        if let Some(ca) = congestion_avoidance {
+                            let name = "increase.congestion_avoidance";
+                            fraction(
+                                &format!("{name}.trigger_threshold"),
+                                ca.trigger_threshold,
+                                false,
+                            )?;
+                            positive(&format!("{name}.additive_fraction"), ca.additive_fraction)?;
+                            fraction(
+                                &format!("{name}.failure_rate_alpha"),
+                                ca.failure_rate_alpha,
+                                false,
+                            )?;
+                        }
+                    }
+                }
+                if let Some(c) = cooldown {
+                    non_negative("cooldown.recovery_multiplier", c.recovery_multiplier)?;
+                }
+                if let Some(f) = floor {
+                    fraction("floor.fraction", f.fraction, true)?;
+                    ensure(!f.window.is_zero(), || {
+                        "floor.window must be longer than zero".into()
+                    })?;
+                }
+                if let Some(l) = rate_change_limits {
+                    positive("rate_change_limits.max_increase_pct", l.max_increase_pct)?;
+                    fraction(
+                        "rate_change_limits.max_decrease_pct",
+                        l.max_decrease_pct,
+                        false,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl ConstraintConfig {
+    /// The constraint's identifier, unique within a [`RateConfig`].
+    pub fn id(&self) -> &str {
+        match self {
+            ConstraintConfig::Threshold(t) => &t.id,
+            ConstraintConfig::Setpoint(s) => &s.id,
+        }
+    }
+}
+
+impl ThresholdConstraintConfig {
+    fn check(&self, has_warmup: bool) -> Check {
+        use InternalMetric::*;
+        if let MetricRef::Internal(m @ (ThroughputSend | ThroughputRecv)) = &self.metric {
+            return Err(format!(
+                "a Threshold on {m:?} is not supported, because it only falls when load is \
+                 reduced; use a Setpoint constraint"
+            ));
+        }
+        match &self.threshold_source {
+            ThresholdSource::Absolute { threshold } => positive("threshold", *threshold)?,
+            ThresholdSource::FromBaseline {
+                threshold_from_baseline: b,
+            } => {
+                ensure(
+                    matches!(
+                        self.metric,
+                        MetricRef::Internal(LatencyP50 | LatencyP90 | LatencyP99)
+                    ),
+                    || {
+                        format!(
+                            "threshold_from_baseline needs a latency metric, not {:?}; \
+                             use an absolute threshold",
+                            self.metric
+                        )
+                    },
+                )?;
+                ensure(has_warmup, || {
+                    "threshold_from_baseline needs a warmup to measure the baseline in; \
+                     add a warmup block or use an absolute threshold"
+                        .into()
+                })?;
+                ensure(b.multiplier.is_finite() && b.multiplier > 1.0, || {
+                    format!(
+                        "threshold_from_baseline.multiplier must be greater than 1, got {}",
+                        b.multiplier
+                    )
+                })?;
+                non_negative(
+                    "threshold_from_baseline.baseline_floor_ms",
+                    b.baseline_floor_ms,
+                )?;
+            }
+        }
+        check_smoother(self.smoother.as_ref())?;
+        ensure(self.persistence >= 1, || {
+            "persistence must be at least 1".into()
+        })?;
+        if let Some(cap) = self.self_caused_cap {
+            positive("self_caused_cap", cap)?;
+        }
+        if let Some(b) = &self.backoff {
+            for (name, v) in [
+                ("backoff.gentle", b.gentle),
+                ("backoff.moderate", b.moderate),
+                ("backoff.hard", b.hard),
+            ] {
+                ensure(v > 0.0 && v < 1.0, || {
+                    format!("{name} must be between 0 and 1 (exclusive), got {v}")
+                })?;
+            }
+            ensure(b.gentle >= b.moderate && b.moderate >= b.hard, || {
+                format!(
+                    "backoff factors must not increase with severity, got gentle {}, \
+                     moderate {}, hard {}",
+                    b.gentle, b.moderate, b.hard
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl SetpointConstraintConfig {
+    fn check(&self) -> Check {
+        use InternalMetric::*;
+        if let MetricRef::Internal(m @ (TimeoutFraction | InFlightDropFraction)) = &self.metric {
+            return Err(format!(
+                "a Setpoint on {m:?} is not supported; use a Threshold constraint"
+            ));
+        }
+        positive("target", self.target)?;
+        check_smoother(self.smoother.as_ref())?;
+        match self.gains {
+            GainsConfig::Auto { smoothing, .. } => fraction("gains.smoothing", smoothing, false),
+            GainsConfig::Manual { kp, ki, kd } => {
+                non_negative("gains.kp", kp)?;
+                positive("gains.ki", ki).map_err(|e| {
+                    format!("{e} (without integral action the target is not reached)")
+                })?;
+                non_negative("gains.kd", kd)
+            }
+        }
+    }
+}
+
+fn check_smoother(smoother: Option<&SmootherConfig>) -> Check {
+    match smoother {
+        None | Some(SmootherConfig::None) => Ok(()),
+        Some(SmootherConfig::Ema { alpha }) => fraction("smoother.alpha", *alpha, false),
+        Some(SmootherConfig::Median { size }) => {
+            ensure(*size >= 1, || "smoother.size must be at least 1".into())
+        }
+    }
+}

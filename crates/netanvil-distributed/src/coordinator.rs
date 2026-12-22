@@ -68,6 +68,7 @@ where
     rate_override_rx: Option<flume::Receiver<f64>>,
     /// External signal push channel (from leader API PUT /tests/{id}/signal).
     signal_push_rx: Option<flume::Receiver<(String, f64)>>,
+    pushed_signals: netanvil_types::SignalStore,
     /// Hold state: when Held, controller.update() is skipped.
     hold_state: HoldState,
     /// Channel for hold/release commands.
@@ -104,6 +105,7 @@ where
             cancel_rx: None,
             rate_override_rx: None,
             signal_push_rx: None,
+            pushed_signals: Default::default(),
             hold_state: HoldState::Released,
             hold_command_rx: None,
             controller_update_rx: None,
@@ -313,16 +315,13 @@ where
 
         // Inject externally pushed signals (from leader API PUT /signal).
         if let Some(ref rx) = self.signal_push_rx {
+            let now = Instant::now();
             while let Ok((name, value)) = rx.try_recv() {
-                if let Some(existing) = summary
-                    .external_signals
-                    .iter_mut()
-                    .find(|(k, _)| *k == name)
-                {
-                    existing.1 = value;
-                } else {
-                    summary.external_signals.push((name, value));
-                }
+                self.pushed_signals.push(name, value, now);
+            }
+            for (name, value) in self.pushed_signals.current(now) {
+                summary.external_signals.retain(|(k, _)| *k != name);
+                summary.external_signals.push((name, value));
             }
         }
 
@@ -339,7 +338,10 @@ where
                 new_rps = decision.target_rps,
                 active_nodes = nodes.len(),
                 error_rate = format!("{:.4}", summary.error_rate),
-                latency_p99_ms = format!("{:.1}", summary.latency_p99_ns as f64 / 1_000_000.0),
+                latency_p99_ms = format!(
+                    "{:.1}",
+                    summary.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0
+                ),
                 "leader rate adjustment"
             );
         }
@@ -384,10 +386,10 @@ where
                         self.hold_state = HoldState::Held { rps };
                     }
                     HoldCommand::Release => {
-                        tracing::info!(
-                            controller_rps = self.rate_controller.current_rate(),
-                            "rate hold released, resuming controller"
-                        );
+                        if let HoldState::Held { rps } = self.hold_state {
+                            tracing::info!(rps, "rate hold released, resuming controller");
+                            self.rate_controller.resume_from(rps);
+                        }
                         self.hold_state = HoldState::Released;
                     }
                 }
@@ -461,19 +463,24 @@ where
             0.0
         };
 
+        // Agents report 0 when no latency was recorded.
+        let measured_ns = |ms: f64| (ms > 0.0).then_some((ms * 1_000_000.0) as u64);
+
         MetricsSummary {
             total_requests,
             total_errors,
             request_rate,
             error_rate,
-            latency_p50_ns: (p50 * 1_000_000.0) as u64,
-            latency_p90_ns: (p90 * 1_000_000.0) as u64,
-            latency_p99_ns: (p99 * 1_000_000.0) as u64,
+            latency_p50_ns: measured_ns(p50),
+            latency_p90_ns: measured_ns(p90),
+            latency_p99_ns: measured_ns(p99),
             window_duration: self.config.control_interval,
             bytes_sent: 0,
             bytes_received: 0,
-            throughput_send_bps: 0.0,
-            throughput_recv_bps: 0.0,
+            // Agents do not report these.
+            throughput_send_bps: None,
+            throughput_recv_bps: None,
+            in_flight: None,
             external_signals: Vec::new(),
             timeout_count: self.node_metrics.values().map(|m| m.timeout_count).sum(),
             in_flight_drops: self.node_metrics.values().map(|m| m.in_flight_drops).sum(),

@@ -220,13 +220,12 @@ pub struct WarmupSpecConfig {
 }
 
 /// Gains configuration with human-readable duration string for auto-tune.
+/// Meaning, units and JSON rules are those of [`GainsConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, try_from = "RawGainsSpec")]
 pub enum GainsSpecConfig {
     Auto {
-        #[serde(default = "default_autotune_duration_str")]
         autotune_duration: String,
-        #[serde(default = "default_smoothing")]
         smoothing: f64,
     },
     Manual {
@@ -234,6 +233,41 @@ pub enum GainsSpecConfig {
         ki: f64,
         kd: f64,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGainsSpec {
+    kp: Option<f64>,
+    ki: Option<f64>,
+    kd: Option<f64>,
+    autotune_duration: Option<String>,
+    smoothing: Option<f64>,
+}
+
+impl TryFrom<RawGainsSpec> for GainsSpecConfig {
+    type Error = String;
+
+    fn try_from(raw: RawGainsSpec) -> Result<Self, String> {
+        let manual = raw.kp.is_some() || raw.ki.is_some() || raw.kd.is_some();
+        let auto = raw.autotune_duration.is_some() || raw.smoothing.is_some();
+        match (manual, auto) {
+            (true, true) => Err("gains: use either kp/ki/kd or \
+                                 autotune_duration/smoothing, not both"
+                .into()),
+            (true, false) => Ok(GainsSpecConfig::Manual {
+                kp: raw.kp.ok_or("gains: missing field `kp`")?,
+                ki: raw.ki.ok_or("gains: missing field `ki`")?,
+                kd: raw.kd.unwrap_or(0.0),
+            }),
+            (false, _) => Ok(GainsSpecConfig::Auto {
+                autotune_duration: raw
+                    .autotune_duration
+                    .unwrap_or_else(default_autotune_duration_str),
+                smoothing: raw.smoothing.unwrap_or_else(default_smoothing),
+            }),
+        }
+    }
 }
 
 impl Default for GainsSpecConfig {
@@ -253,12 +287,9 @@ fn default_smoothing() -> f64 {
     0.3
 }
 
-fn default_tracking_gain() -> f64 {
-    0.5
-}
-
 /// Setpoint constraint config with string-based durations for the spec layer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetpointSpecConstraintConfig {
     pub id: String,
     pub metric: netanvil_types::MetricRef,
@@ -267,8 +298,6 @@ pub struct SetpointSpecConstraintConfig {
     pub target: f64,
     #[serde(default)]
     pub gains: GainsSpecConfig,
-    #[serde(default = "default_tracking_gain")]
-    pub tracking_gain: f64,
 }
 
 /// Constraint config for the spec layer, with string-based durations.
@@ -306,6 +335,7 @@ impl TestSpec {
             .map_err(|e| SpecError(format!("invalid timeout '{}': {e}", self.timeout)))?;
 
         let rate = convert_rate(self.rate)?;
+        rate.validate().map_err(|e| SpecError(e.to_string()))?;
 
         let mut connections = ConnectionConfig::default();
         connections.request_timeout = timeout;
@@ -428,7 +458,6 @@ fn convert_constraint_spec(spec: ConstraintSpecConfig) -> Result<ConstraintConfi
                 smoother: sc.smoother,
                 target: sc.target,
                 gains,
-                tracking_gain: sc.tracking_gain,
             }))
         }
     }
@@ -603,6 +632,39 @@ mod tests {
         let summary = spec.summary();
         assert!(summary.contains("Adaptive"), "got: {summary}");
         assert!(summary.contains("50000"), "got: {summary}");
+    }
+
+    #[test]
+    fn gains_spec_keeps_manual_gains_and_rejects_mixtures() {
+        let parse = |json: &str| serde_json::from_str::<GainsSpecConfig>(json);
+        let manual = parse(r#"{"kp": 0.3, "ki": 0.02}"#).unwrap();
+        assert!(matches!(
+            manual,
+            GainsSpecConfig::Manual { kp, ki, kd } if (kp, ki, kd) == (0.3, 0.02, 0.0)
+        ));
+        let again = parse(&serde_json::to_string(&manual).unwrap()).unwrap();
+        assert!(matches!(again, GainsSpecConfig::Manual { .. }));
+        assert!(matches!(parse("{}").unwrap(), GainsSpecConfig::Auto { .. }));
+        for bad in [
+            r#"{"kp": 0.3}"#,
+            r#"{"kp": 0.3, "ki": 0.02, "smoothing": 0.3}"#,
+            r#"{"kP": 0.3}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_rate_is_rejected_when_the_spec_is_converted() {
+        let spec: TestSpec = serde_json::from_value(serde_json::json!({
+            "targets": ["http://localhost"],
+            "duration": "60s",
+            "rate": { "type": "Adaptive",
+                      "bounds": { "min_rps": 100.0, "max_rps": 10.0 }, "constraints": [] },
+        }))
+        .unwrap();
+        let error = spec.into_config().unwrap_err().to_string();
+        assert!(error.contains("min_rps"), "{error}");
     }
 
     #[test]

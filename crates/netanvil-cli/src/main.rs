@@ -101,7 +101,8 @@ enum Commands {
         #[arg(long = "pid-constraint", num_args = 1)]
         pid_constraints: Vec<String>,
 
-        /// Autotuning exploration duration (e.g. "3s", "5s").
+        /// How long autotuning may wait for the target to respond (e.g. "60s").
+        /// Raised to 12 control intervals and to 36s if shorter.
         /// Only used when PID gains are not manually specified.
         #[arg(long, default_value = "3s")]
         pid_autotune_duration: String,
@@ -420,7 +421,8 @@ enum Commands {
         #[arg(long = "pid-constraint", num_args = 1)]
         pid_constraints: Vec<String>,
 
-        /// Autotuning exploration duration
+        /// How long autotuning may wait for the target to respond.
+        /// Raised to 12 control intervals and to 36s if shorter.
         #[arg(long, default_value = "3s")]
         pid_autotune_duration: String,
 

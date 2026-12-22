@@ -439,7 +439,10 @@ impl Coordinator {
             smoothed_rps,
             target_rps = decision.target_rps,
             error_rate = format!("{:.4}", summary.error_rate),
-            p99_ms = format!("{:.2}", summary.latency_p99_ns as f64 / 1_000_000.0),
+            p99_ms = format!(
+                "{:.2}",
+                summary.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0
+            ),
             "coordinator tick"
         );
 
@@ -504,10 +507,10 @@ impl Coordinator {
                         self.hold_state = netanvil_types::HoldState::Held { rps };
                     }
                     netanvil_types::HoldCommand::Release => {
-                        tracing::info!(
-                            controller_rps = self.rate_controller.current_rate(),
-                            "rate hold released, resuming controller"
-                        );
+                        if let netanvil_types::HoldState::Held { rps } = self.hold_state {
+                            tracing::info!(rps, "rate hold released, resuming controller");
+                            self.rate_controller.resume_from(rps);
+                        }
                         self.hold_state = netanvil_types::HoldState::Released;
                     }
                 }
@@ -626,7 +629,8 @@ impl Coordinator {
             || delayed_request_ratio > 0.10
             || rate_underachieving;
 
-        let server_signals = summary.error_rate > 0.05 || (summary.latency_p99_ns > 5_000_000_000); // p99 > 5s
+        let server_signals = summary.error_rate > 0.05
+            || summary.latency_p99_ns.is_some_and(|ns| ns > 5_000_000_000); // p99 > 5s
 
         let assessment = match (client_signals, server_signals) {
             (false, false) => SaturationAssessment::Healthy,
@@ -636,7 +640,7 @@ impl Coordinator {
         };
 
         if assessment != self.last_assessment {
-            let latency_p99_ms = summary.latency_p99_ns as f64 / 1_000_000.0;
+            let latency_p99_ms = summary.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0;
             if assessment == SaturationAssessment::Healthy {
                 tracing::info!(
                     previous = ?self.last_assessment,

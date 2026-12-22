@@ -160,7 +160,7 @@ fn main() {
             update.target_rps,
             update.total_requests,
             update.total_errors,
-            update.window.latency_p99_ns as f64 / 1_000_000.0,
+            update.window.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0,
         );
     })
     .run()

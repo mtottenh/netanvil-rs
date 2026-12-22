@@ -5,108 +5,83 @@ use netanvil_types::{
     ControllerInfo, ControllerType, MetricsSummary, RateController, RateDecision,
 };
 
-use super::clock::{Clock, SystemClock};
+use super::clock::Clock;
 
 /// Rate controller that changes rates at predefined time offsets.
 ///
-/// Steps are `(offset_from_start, rps)` pairs. The controller looks up
-/// the current step based on elapsed time since construction.
+/// Steps are `(offset_from_start, rps)` pairs in increasing order of offset.
+/// The first step also applies before its offset.
 pub struct StepRateController {
     steps: Vec<(Duration, f64)>,
     current_rps: f64,
-    start_time: Instant,
+    /// Moment and schedule position from which elapsed time is counted.
+    reference: (Instant, Duration),
     clock: Arc<dyn Clock>,
 }
 
 impl StepRateController {
-    pub fn new(steps: Vec<(Duration, f64)>) -> Self {
-        Self::new_with_clock(steps, Arc::new(SystemClock))
-    }
-
-    pub fn new_with_clock(steps: Vec<(Duration, f64)>, clock: Arc<dyn Clock>) -> Self {
-        assert!(
-            !steps.is_empty(),
-            "step controller requires at least one step"
-        );
-        let initial_rps = steps[0].1;
-        let start_time = clock.now();
-        Self {
-            steps,
-            current_rps: initial_rps,
-            start_time,
-            clock,
-        }
-    }
-
-    /// Create with an explicit start time (for testing).
-    pub fn with_start_time(steps: Vec<(Duration, f64)>, start_time: Instant) -> Self {
-        Self::with_start_time_and_clock(steps, start_time, Arc::new(SystemClock))
-    }
-
-    /// Create with an explicit start time and custom clock.
-    pub fn with_start_time_and_clock(
+    /// Create a controller whose schedule began at `start_time`. Returns an
+    /// error if `steps` is empty or not in increasing time order.
+    pub fn new(
         steps: Vec<(Duration, f64)>,
         start_time: Instant,
         clock: Arc<dyn Clock>,
-    ) -> Self {
-        assert!(
-            !steps.is_empty(),
-            "step controller requires at least one step"
-        );
-        let initial_rps = steps[0].1;
-        Self {
+    ) -> netanvil_types::Result<Self> {
+        let config = netanvil_types::RateConfig::Step { steps };
+        config.validate()?;
+        let netanvil_types::RateConfig::Step { steps } = config else {
+            unreachable!("constructed as Step above");
+        };
+        Ok(Self {
+            current_rps: steps[0].1,
             steps,
-            current_rps: initial_rps,
-            start_time,
+            reference: (start_time, Duration::ZERO),
             clock,
-        }
+        })
     }
 
     /// Jump to the given step index, adjusting the internal time reference
     /// so the step plays out from its full duration.
-    pub fn jump_to_step(&mut self, index: usize) -> Result<f64, String> {
-        if index >= self.steps.len() {
-            return Err(format!(
-                "step_index {} out of range (0..{})",
-                index,
-                self.steps.len()
-            ));
-        }
+    fn jump_to_step(&mut self, index: usize) -> Result<f64, String> {
+        self.check_index(index)?;
+        self.reference = (self.clock.now(), self.steps[index].0);
         self.current_rps = self.steps[index].1;
-        self.start_time = self.clock.now() - self.steps[index].0;
         Ok(self.current_rps)
     }
 
-    fn current_step_index(&self) -> usize {
-        let elapsed = self.clock.elapsed_since(self.start_time);
-        let mut idx = 0;
-        for (i, &(offset, _)) in self.steps.iter().enumerate() {
-            if elapsed >= offset {
-                idx = i;
-            } else {
-                break;
-            }
+    fn check_index(&self, index: usize) -> Result<(), String> {
+        if index < self.steps.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "step_index {index} out of range (0..{})",
+                self.steps.len()
+            ))
         }
-        idx
     }
 
-    fn update_from_time(&mut self) {
-        let elapsed = self.clock.elapsed_since(self.start_time);
-        let mut rps = self.steps[0].1;
-        for &(offset, step_rps) in &self.steps {
-            if elapsed >= offset {
-                rps = step_rps;
-            } else {
-                break;
-            }
-        }
-        self.current_rps = rps;
+    fn current_step_index(&self) -> usize {
+        let position = self.reference.1 + self.clock.elapsed_since(self.reference.0);
+        self.steps
+            .partition_point(|(offset, _)| *offset <= position)
+            .saturating_sub(1)
+    }
+}
+
+/// Read the `step_index` parameter, if present.
+fn step_index(params: &serde_json::Value) -> Result<Option<usize>, String> {
+    match params.get("step_index") {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(|i| Some(i as usize))
+            .ok_or_else(|| "'step_index' must be a non-negative integer".into()),
     }
 }
 
 impl RateController for StepRateController {
     fn update(&mut self, _summary: &MetricsSummary) -> RateDecision {
-        self.update_from_time();
+        self.current_rps = self.steps[self.current_step_index()].1;
         RateDecision {
             target_rps: self.current_rps,
         }
@@ -114,11 +89,6 @@ impl RateController for StepRateController {
 
     fn current_rate(&self) -> f64 {
         self.current_rps
-    }
-
-    fn set_rate(&mut self, rps: f64) {
-        // Override the current step; next time-based update will reclaim
-        self.current_rps = rps;
     }
 
     fn controller_info(&self) -> ControllerInfo {
@@ -136,11 +106,7 @@ impl RateController for StepRateController {
         ControllerInfo {
             controller_type: ControllerType::Step,
             current_rps: self.current_rps,
-            editable_actions: vec![
-                "jump_to_step".into(),
-                "set_step_rps".into(),
-                "set_max_rps".into(),
-            ],
+            editable_actions: vec!["jump_to_step".into(), "set_step_rps".into()],
             params: serde_json::json!({
                 "current_step_index": self.current_step_index(),
                 "steps": steps_json,
@@ -155,10 +121,7 @@ impl RateController for StepRateController {
     ) -> Result<serde_json::Value, String> {
         match action {
             "jump_to_step" => {
-                let index = params
-                    .get("step_index")
-                    .and_then(|v| v.as_u64())
-                    .ok_or("missing 'step_index' field")? as usize;
+                let index = step_index(params)?.ok_or("missing 'step_index' field")?;
                 let rps = self.jump_to_step(index)?;
                 Ok(serde_json::json!({
                     "ok": true,
@@ -166,26 +129,18 @@ impl RateController for StepRateController {
                     "step_rps": rps,
                 }))
             }
+            // Edits the schedule, so the new rate lasts as long as the step.
             "set_step_rps" => {
-                let rps = params
-                    .get("rps")
-                    .and_then(|v| v.as_f64())
-                    .ok_or("missing 'rps' field")?;
-                self.set_rate(rps);
+                let rps = super::non_negative_number(params, "rps")?;
+                let index = step_index(params)?.unwrap_or_else(|| self.current_step_index());
+                self.check_index(index)?;
+                let previous = std::mem::replace(&mut self.steps[index].1, rps);
+                self.current_rps = self.steps[self.current_step_index()].1;
                 Ok(serde_json::json!({
                     "ok": true,
-                    "note": "overrides current step until next time boundary",
-                }))
-            }
-            "set_max_rps" => {
-                let max = params
-                    .get("max_rps")
-                    .and_then(|v| v.as_f64())
-                    .ok_or("missing 'max_rps' field")?;
-                self.set_max_rps(max);
-                Ok(serde_json::json!({
-                    "ok": true,
-                    "new_max_rps": max,
+                    "step_index": index,
+                    "previous_rps": previous,
+                    "new_rps": rps,
                 }))
             }
             _ => Err(format!(

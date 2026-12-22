@@ -21,7 +21,7 @@ use std::io::{BufWriter, Write};
 
 use serde::{Deserialize, Serialize};
 
-use super::constraints::ConstraintClass;
+use super::constraint::ConstraintClass;
 
 // ---------------------------------------------------------------------------
 // Per-constraint evaluation record
@@ -30,51 +30,30 @@ use super::constraints::ConstraintClass;
 /// What a constraint did this tick.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Participation {
-    /// Constraint evaluated, no rate opinion (`NoObjection`).
+    /// The constraint did not limit the rate.
     Abstained { severity: f64 },
-    /// Constraint expressed a rate opinion (`Hold` or `DesireRate`).
+    /// The constraint asked for no more than `desired_rate`.
     Active {
         severity: f64,
         desired_rate: f64,
         is_binding: bool,
     },
-    /// Constraint returned `None` (inactive — e.g., smoother warming up,
-    /// awaiting exploration gains).
+    /// The constraint took no part: not active during warmup, or without data
+    /// and configured to be ignored then.
     Inactive,
 }
 
 /// One constraint's evaluation and state for a single tick.
 ///
-/// Generic over constraint type: the `state` vec carries whatever the
-/// constraint exports via `constraint_state()`. A threshold constraint
-/// exports `severity, smoothed, streak, recovery_ema`. A PID exports
-/// `severity, integral, smoothed, target, desired_rate`. The trace
-/// infrastructure doesn't know or care which.
+/// Generic over constraint type: `state` carries whatever the constraint exports.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluationRecord {
     pub id: String,
-    pub class: ConstraintClassLabel,
+    pub class: ConstraintClass,
     pub participation: Participation,
-    /// Dynamic key-value state from `Constraint::constraint_state()`.
+    /// Dynamic key-value state from `Constraint::state()`.
     /// Contents depend on the constraint type — the trace is agnostic.
     pub state: Vec<(String, f64)>,
-}
-
-/// Serializable mirror of `ConstraintClass`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConstraintClassLabel {
-    OperatingPoint,
-    Catastrophic,
-}
-
-impl From<ConstraintClass> for ConstraintClassLabel {
-    fn from(c: ConstraintClass) -> Self {
-        match c {
-            ConstraintClass::OperatingPoint => Self::OperatingPoint,
-            ConstraintClass::Catastrophic => Self::Catastrophic,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -87,25 +66,25 @@ impl From<ConstraintClass> for ConstraintClassLabel {
 /// cooldown), not metric-domain concepts — safe to name explicitly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArbiterRecord {
-    /// Rate selected by the composition strategy (before policies).
+    /// `"warmup"` or `"active"`.
+    pub phase: String,
+    /// Rate selected from the constraints, before rate-of-change limits and
+    /// bounds.
     pub composition_rate: f64,
-    /// Which constraint was binding (`None` if no constraints had an opinion).
+    /// What limited the rate (`None` if it grew freely). A constraint id, or
+    /// `no-completions` when the target has stopped answering.
     pub binding: Option<String>,
     /// Current progressive ceiling.
     pub ceiling: f64,
-    /// Current known-good floor.
-    pub floor: f64,
-    /// Whether post-backoff cooldown is suppressing increases.
-    pub cooldown_active: bool,
-    /// Ticks remaining in cooldown.
-    pub cooldown_remaining: u32,
-    /// Whether this tick triggered a new backoff + cooldown engagement.
+    /// Current known-good floor; `None` while no rate is proven.
+    pub floor: Option<f64>,
+    /// Time until increases are allowed again after a backoff.
+    pub cooldown_remaining_secs: f64,
+    /// Whether a new backoff began in this tick.
     pub backoff_engaged: bool,
-    /// Ticks since the last rate increase.
-    pub ticks_since_increase: u32,
-    /// EMA of backoff frequency (failure rate).
-    pub failure_rate_ema: f64,
-    /// Total backoff count since test start.
+    /// Rate at which the target tends to fail, if it has failed.
+    pub failure_rate: Option<f64>,
+    /// Number of backoffs since test start.
     pub backoff_count: u32,
 }
 

@@ -8,6 +8,15 @@ fn default_true() -> bool {
     true
 }
 
+/// The time that one "tick" stands for wherever a rate-control setting counts
+/// ticks (`persistence`, `stale_after_ticks`, `min_ticks`, per-tick growth
+/// factors and change limits, smoother windows).
+///
+/// It equals the default [`TestConfig::control_interval`]. The controller
+/// converts these settings to time with it, so they mean the same whatever
+/// interval the controller actually runs at.
+pub const POLICY_TICK: Duration = Duration::from_secs(3);
+
 /// Top-level test configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestConfig {
@@ -28,7 +37,7 @@ pub struct TestConfig {
     /// Connection settings
     pub connections: ConnectionConfig,
     /// How often the coordinator runs its control loop.
-    /// Minimum 1 second. Default 3 seconds.
+    /// Minimum 1 second. Default 3 seconds ([`POLICY_TICK`]).
     /// `metrics_interval` is derived internally as `control_interval / 2`.
     pub control_interval: Duration,
     /// HTTP status codes >= this threshold count as errors in metrics.
@@ -231,7 +240,14 @@ pub enum HttpVersion {
 impl TestConfig {
     /// Get the initial RPS from the rate config.
     pub fn initial_rps(&self) -> f64 {
-        match &self.rate {
+        self.rate.initial_rps()
+    }
+}
+
+impl RateConfig {
+    /// The rate a test starts at.
+    pub fn initial_rps(&self) -> f64 {
+        match self {
             RateConfig::Static { rps } => *rps,
             RateConfig::Step { steps } => steps.first().map(|(_, rps)| *rps).unwrap_or(100.0),
             RateConfig::Adaptive {
@@ -239,8 +255,12 @@ impl TestConfig {
                 initial_rps,
                 bounds,
                 ..
-            } => initial_rps
-                .unwrap_or_else(|| warmup.as_ref().map(|w| w.rps).unwrap_or(bounds.min_rps)),
+            } => warmup
+                .as_ref()
+                .map(|w| w.rps)
+                .or(*initial_rps)
+                .unwrap_or(0.0)
+                .max(bounds.lowest_rate()),
         }
     }
 }
@@ -256,7 +276,7 @@ impl Default for TestConfig {
             headers: Vec::new(),
             num_cores: 0,
             connections: ConnectionConfig::default(),
-            control_interval: Duration::from_secs(3),
+            control_interval: POLICY_TICK,
             error_status_threshold: 400,
             external_metrics_url: None,
             external_metrics_field: None,
@@ -296,7 +316,11 @@ pub enum SchedulerConfig {
 }
 
 /// How request rate is controlled.
+///
+/// Deserializing checks the shape only; call [`RateConfig::validate`] to check
+/// the values. `netanvil_core::build_rate_controller` does so.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RateConfig {
     /// Constant request rate.
     Static { rps: f64 },
@@ -312,17 +336,25 @@ pub enum RateConfig {
         #[serde(default)]
         initial_rps: Option<f64>,
         constraints: Vec<ConstraintConfig>,
-        /// How rate increases when no constraints object.
+        /// How rate increases when no constraints object. `None` means +10% per
+        /// [`POLICY_TICK`] with default congestion avoidance.
         #[serde(default)]
         increase: Option<IncreasePolicyConfig>,
         /// Post-backoff increase suppression.
         #[serde(default)]
         cooldown: Option<CooldownPolicyConfig>,
         /// Known-good rate floor (prevents deep drops on transient spikes).
-        #[serde(default)]
+        /// `None` (field omitted) uses the default floor. In JSON,
+        /// `"floor": null` disables it and reads back as
+        /// [`FloorPolicyConfig::disabled`].
+        #[serde(
+            default,
+            deserialize_with = "floor_or_disabled",
+            skip_serializing_if = "Option::is_none"
+        )]
         floor: Option<FloorPolicyConfig>,
-        /// Per-tick rate-of-change limits (asymmetric: increases bounded
-        /// more tightly than decreases).
+        /// Rate-of-change limits (asymmetric: increases bounded more tightly
+        /// than decreases).
         #[serde(default)]
         rate_change_limits: Option<RateChangeLimitsConfig>,
     },
@@ -472,7 +504,7 @@ pub struct TlsClientConfig {
 ///
 /// The value is parsed as f64 per-request and aggregated per metrics window.
 /// The aggregated value is injected into `MetricsSummary::external_signals`
-/// and can be targeted by `TargetMetric::External { name }` for PID control.
+/// and can be the metric of a constraint through [`ExternalMetricRef`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseSignalConfig {
     /// Response header name to extract (case-insensitive match).
@@ -506,41 +538,11 @@ pub enum SignalAggregation {
 }
 
 // ---------------------------------------------------------------------------
-// External signal constraints (for ramp controller)
+// External signals
 // ---------------------------------------------------------------------------
-
-/// Configuration for an external signal constraint in the ramp controller.
-///
-/// Maps a named signal from `MetricsSummary::external_signals` to a
-/// backoff constraint. The ramp controller backs off when the signal
-/// exceeds (or falls below, depending on `direction`) the threshold.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExternalConstraintConfig {
-    /// Signal name matching a key in `MetricsSummary::external_signals`.
-    pub signal_name: String,
-    /// Threshold at which severity = 1.0 (violation begins).
-    pub threshold: f64,
-    /// Whether higher or lower signal values indicate worse conditions.
-    #[serde(default)]
-    pub direction: SignalDirection,
-    /// What to do when the signal is absent or stale.
-    #[serde(default)]
-    pub on_missing: MissingSignalBehavior,
-    /// Number of ticks without a signal update before it's considered stale.
-    #[serde(default = "default_stale_ticks")]
-    pub stale_after_ticks: u32,
-    /// Consecutive ticks of violation required before triggering backoff.
-    /// Higher values filter noise at the cost of slower response.
-    #[serde(default = "default_constraint_persistence")]
-    pub persistence: u32,
-}
 
 fn default_stale_ticks() -> u32 {
     3
-}
-
-fn default_constraint_persistence() -> u32 {
-    1
 }
 
 /// Whether higher or lower signal values indicate worse conditions.
@@ -555,28 +557,26 @@ pub enum SignalDirection {
     LowerIsWorse,
 }
 
-/// Behavior when an expected signal is not present in `MetricsSummary`.
+/// Behavior once a signal has been missing for longer than
+/// `stale_after_ticks`. Shorter gaps always hold the rate.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub enum MissingSignalBehavior {
-    /// Act as if the constraint doesn't exist (no restriction).
+    /// Leave the decision to the other constraints. If none of them has data
+    /// either, the rate is held: it never rises without evidence.
     #[default]
     Ignore,
     /// Suppress rate increases but don't back off.
     Hold,
-    /// Treat as worst-case violation (hard backoff).
+    /// Treat as worst-case violation (repeated hard backoff).
     Backoff,
 }
 
 // ---------------------------------------------------------------------------
-// Adaptive controller config types (Step 1 of API rationalization)
+// Adaptive controller config types
 // ---------------------------------------------------------------------------
 
 fn default_persistence() -> u32 {
     1
-}
-
-fn default_tracking_gain() -> f64 {
-    0.5
 }
 
 fn default_autotune_duration() -> Duration {
@@ -611,10 +611,13 @@ pub enum InternalMetric {
 
 /// Reference to an external metric signal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalMetricRef {
     pub name: String,
     #[serde(default)]
     pub direction: SignalDirection,
+    /// How long the signal may be absent before `on_missing` applies, in ticks
+    /// of [`POLICY_TICK`] (default 3, i.e. 9 s). The rate is held meanwhile.
     #[serde(default = "default_stale_ticks")]
     pub stale_after_ticks: u32,
     #[serde(default)]
@@ -630,7 +633,14 @@ pub enum ConstraintConfig {
 }
 
 /// Configuration for a threshold-based (AIMD) constraint.
+///
+/// The threshold is the limit that is enforced, in the metric's own unit:
+/// milliseconds for latency, percent for `ErrorRate`, a fraction (0-1) for
+/// `TimeoutFraction` and `InFlightDropFraction`, the signal's unit for external
+/// signals. Growth slows down as the metric approaches the limit, stops at 95%
+/// of it, and the rate is cut once the metric reaches it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawThreshold")]
 pub struct ThresholdConstraintConfig {
     pub id: String,
     pub metric: MetricRef,
@@ -643,12 +653,65 @@ pub struct ThresholdConstraintConfig {
     pub class_override: Option<ConstraintClassConfig>,
     #[serde(flatten)]
     pub threshold_source: ThresholdSource,
+    /// How long a violation must last before the rate is cut: `n` means it is
+    /// seen over `n - 1` ticks of [`POLICY_TICK`] after it first appears. A
+    /// value above three times the threshold is acted on at once.
     #[serde(default = "default_persistence")]
     pub persistence: u32,
+    /// Extra patience for mild violations that we did not cause. When set, a
+    /// violation below `threshold * self_caused_cap` that does not follow a
+    /// recent rate increase must last 3 ticks longer before the rate is cut.
     #[serde(default)]
     pub self_caused_cap: Option<f64>,
     #[serde(default)]
     pub backoff: Option<BackoffConfig>,
+}
+
+/// Flat wire form of [`ThresholdConstraintConfig`]. `ThresholdSource` is
+/// flattened into it, which rules out `deny_unknown_fields` on the real type.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawThreshold {
+    id: String,
+    metric: MetricRef,
+    smoother: Option<SmootherConfig>,
+    class_override: Option<ConstraintClassConfig>,
+    threshold: Option<f64>,
+    threshold_from_baseline: Option<BaselineMultiplier>,
+    #[serde(default = "default_persistence")]
+    persistence: u32,
+    self_caused_cap: Option<f64>,
+    backoff: Option<BackoffConfig>,
+}
+
+impl TryFrom<RawThreshold> for ThresholdConstraintConfig {
+    type Error = String;
+
+    fn try_from(raw: RawThreshold) -> Result<Self, String> {
+        let threshold_source = match (raw.threshold, raw.threshold_from_baseline) {
+            (Some(threshold), None) => ThresholdSource::Absolute { threshold },
+            (None, Some(threshold_from_baseline)) => ThresholdSource::FromBaseline {
+                threshold_from_baseline,
+            },
+            _ => {
+                return Err(format!(
+                    "constraint '{}': set exactly one of `threshold` and \
+                     `threshold_from_baseline`",
+                    raw.id
+                ))
+            }
+        };
+        Ok(Self {
+            id: raw.id,
+            metric: raw.metric,
+            smoother: raw.smoother,
+            class_override: raw.class_override,
+            threshold_source,
+            persistence: raw.persistence,
+            self_caused_cap: raw.self_caused_cap,
+            backoff: raw.backoff,
+        })
+    }
 }
 
 /// How the threshold value is determined.
@@ -669,6 +732,7 @@ pub enum ThresholdSource {
 /// which prevents sub-millisecond services from getting thresholds too tight
 /// to absorb normal OS scheduling jitter (timer ticks, softirq deferral, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BaselineMultiplier {
     pub multiplier: f64,
     /// Floor applied to the observed baseline before multiplying.
@@ -686,7 +750,11 @@ fn default_baseline_floor_ms() -> f64 {
 }
 
 /// Configuration for a setpoint-tracking (PID) constraint.
+///
+/// `target` is in the metric's own unit: milliseconds for latency, percent for
+/// `ErrorRate`, Mbps for throughput, the signal's unit for external signals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetpointConstraintConfig {
     pub id: String,
     pub metric: MetricRef,
@@ -695,25 +763,83 @@ pub struct SetpointConstraintConfig {
     pub target: f64,
     #[serde(default)]
     pub gains: GainsConfig,
-    #[serde(default = "default_tracking_gain")]
-    pub tracking_gain: f64,
 }
 
 /// How PID gains are determined for a setpoint constraint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+///
+/// The controller works on the logarithm of the rate and on the relative error
+/// `e = (target - value) / target` (sign flipped for signals where lower is
+/// worse), so gains depend neither on the metric's unit nor on the rate:
+///
+/// ```text
+/// change of ln(rate) = kp * (change of e) + ki * e * dt + kd * (change of de/dt)
+/// ```
+///
+/// In JSON, `{"kp": .., "ki": .., "kd": ..}` selects `Manual` (`kd` may be
+/// omitted) and `{"autotune_duration": .., "smoothing": ..}` or `{}` selects
+/// `Auto`. Any other field, or a mix of the two, is an error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "RawGains")]
 pub enum GainsConfig {
+    /// Measure the target's response near the setpoint and derive the gains.
     Auto {
-        #[serde(default = "default_autotune_duration")]
+        /// How long one step-response measurement may wait for the target to
+        /// respond; it ends earlier when the response is complete. Raised to
+        /// 12 control intervals and to 36 s if shorter, because less data
+        /// cannot identify the target.
         autotune_duration: Duration,
-        #[serde(default = "default_smoothing")]
+        /// EMA weight of a new sample over one [`POLICY_TICK`], in (0, 1].
+        /// Used unless the constraint sets a `smoother`.
         smoothing: f64,
     },
     Manual {
+        /// Dimensionless: change in ln(rate) per unit of relative error. With
+        /// 0.3, a metric that moves 10% of the target away changes the rate 3%.
         kp: f64,
+        /// Per second: with 0.02, a metric 10% below target raises the rate by
+        /// 0.2% every second. Must be positive, or the target is never reached.
         ki: f64,
+        /// Seconds: change in ln(rate) per unit of relative error per second.
+        /// 0 is a good default; the metrics are noisy.
         kd: f64,
     },
+}
+
+/// Flat wire form of [`GainsConfig`]. Decoding the union of all fields first
+/// is what lets a wrong or mixed field be reported instead of being dropped.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGains {
+    kp: Option<f64>,
+    ki: Option<f64>,
+    kd: Option<f64>,
+    autotune_duration: Option<Duration>,
+    smoothing: Option<f64>,
+}
+
+impl TryFrom<RawGains> for GainsConfig {
+    type Error = String;
+
+    fn try_from(raw: RawGains) -> Result<Self, String> {
+        let manual = raw.kp.is_some() || raw.ki.is_some() || raw.kd.is_some();
+        let auto = raw.autotune_duration.is_some() || raw.smoothing.is_some();
+        match (manual, auto) {
+            (true, true) => Err("gains: use either kp/ki/kd or \
+                                 autotune_duration/smoothing, not both"
+                .into()),
+            (true, false) => Ok(GainsConfig::Manual {
+                kp: raw.kp.ok_or("gains: missing field `kp`")?,
+                ki: raw.ki.ok_or("gains: missing field `ki`")?,
+                kd: raw.kd.unwrap_or(0.0),
+            }),
+            (false, _) => Ok(GainsConfig::Auto {
+                autotune_duration: raw
+                    .autotune_duration
+                    .unwrap_or_else(default_autotune_duration),
+                smoothing: raw.smoothing.unwrap_or_else(default_smoothing),
+            }),
+        }
+    }
 }
 
 impl Default for GainsConfig {
@@ -727,19 +853,39 @@ impl Default for GainsConfig {
 
 /// Rate bounds for the Adaptive controller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoundsConfig {
     pub min_rps: f64,
     pub max_rps: f64,
 }
 
+impl BoundsConfig {
+    /// The lowest rate the controller will go to: `min_rps`, or a probe of
+    /// 1 rps when that is 0. A feedback controller that stops sending also stops
+    /// measuring, so it could never find out that the target has recovered.
+    pub fn lowest_rate(&self) -> f64 {
+        if self.min_rps > 0.0 {
+            self.min_rps
+        } else {
+            self.max_rps.min(1.0)
+        }
+    }
+}
+
 /// Warmup phase configuration for the Adaptive controller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WarmupConfig {
     pub rps: f64,
     pub duration: Duration,
 }
 
 /// Signal smoother configuration.
+///
+/// Both filters are defined per [`POLICY_TICK`] and rescaled to the control
+/// interval, so they delay the signal by the same time at any interval: an EMA
+/// weight `alpha` applies per 3 s, and a median of `size` spans `size - 1`
+/// ticks of 3 s (never fewer than `size` samples).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum SmootherConfig {
@@ -750,6 +896,7 @@ pub enum SmootherConfig {
 
 /// Backoff factor overrides for threshold constraints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackoffConfig {
     #[serde(default = "default_gentle")]
     pub gentle: f64,
@@ -757,6 +904,16 @@ pub struct BackoffConfig {
     pub moderate: f64,
     #[serde(default = "default_hard")]
     pub hard: f64,
+}
+
+impl Default for BackoffConfig {
+    fn default() -> Self {
+        Self {
+            gentle: default_gentle(),
+            moderate: default_moderate(),
+            hard: default_hard(),
+        }
+    }
 }
 
 fn default_gentle() -> f64 {
@@ -789,17 +946,28 @@ pub enum ConstraintClassConfig {
 /// Omit or set to `null` in JSON to disable congestion avoidance entirely
 /// (the controller will always use multiplicative increase).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CongestionAvoidanceConfig {
     /// Switch from multiplicative to additive increase when `current_rate`
     /// exceeds this fraction of the last failure rate. Default: 0.85.
     #[serde(default = "default_ca_trigger_threshold")]
     pub trigger_threshold: f64,
-    /// Additive increase = `failure_rate × this`. Default: 0.01.
+    /// Additive increase per [`POLICY_TICK`] = `failure_rate × this`. Default: 0.01.
     #[serde(default = "default_ca_additive_fraction")]
     pub additive_fraction: f64,
     /// EMA smoothing on the failure-rate estimate. Default: 0.3.
     #[serde(default = "default_ca_failure_rate_alpha")]
     pub failure_rate_alpha: f64,
+}
+
+impl Default for CongestionAvoidanceConfig {
+    fn default() -> Self {
+        Self {
+            trigger_threshold: default_ca_trigger_threshold(),
+            additive_fraction: default_ca_additive_fraction(),
+            failure_rate_alpha: default_ca_failure_rate_alpha(),
+        }
+    }
 }
 
 fn default_ca_trigger_threshold() -> f64 {
@@ -813,10 +981,13 @@ fn default_ca_failure_rate_alpha() -> f64 {
 }
 
 /// How rate increases when no constraints object.
+///
+/// Growth is also subject to [`RateChangeLimitsConfig`], so an additive
+/// increment above the relative limit is spread over several ticks at low rates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum IncreasePolicyConfig {
-    /// Rate grows by `factor` per clean tick (e.g., 1.10 = +10%/tick).
+    /// Rate grows by `factor` per clean [`POLICY_TICK`] (1.10 = +10% per 3 s).
     /// Optionally, near a known failure rate, switches to additive increase
     /// when congestion avoidance is configured.
     Multiplicative {
@@ -827,7 +998,7 @@ pub enum IncreasePolicyConfig {
         #[serde(default)]
         congestion_avoidance: Option<CongestionAvoidanceConfig>,
     },
-    /// Fixed increment per clean tick.
+    /// Fixed increment (requests per second) per clean [`POLICY_TICK`].
     Additive { increment: f64 },
 }
 
@@ -846,13 +1017,20 @@ fn default_increase_factor() -> f64 {
 
 /// Post-backoff increase suppression.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CooldownPolicyConfig {
-    /// Minimum cooldown ticks after a backoff.
+    /// Minimum cooldown after a backoff, in ticks of [`POLICY_TICK`].
     #[serde(default = "default_cooldown_min_ticks")]
     pub min_ticks: u32,
     /// Cooldown duration = recovery_estimate × this multiplier.
     #[serde(default = "default_cooldown_multiplier")]
     pub recovery_multiplier: f64,
+    /// Time from a rate change until the metrics fully show its effect. The
+    /// rate is cut at most once per delay. By default it is measured: one
+    /// control interval, plus the p99 latency, plus the smoother's lag. Set it
+    /// when a signal lags for other reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_delay: Option<Duration>,
 }
 
 impl Default for CooldownPolicyConfig {
@@ -860,6 +1038,7 @@ impl Default for CooldownPolicyConfig {
         Self {
             min_ticks: default_cooldown_min_ticks(),
             recovery_multiplier: default_cooldown_multiplier(),
+            feedback_delay: None,
         }
     }
 }
@@ -872,15 +1051,33 @@ fn default_cooldown_multiplier() -> f64 {
 }
 
 /// Known-good rate floor. Prevents deep rate drops on transient spikes.
-/// Set to `None` (via `"floor": null`) to disable.
+///
+/// A rate counts as good once every constraint has been satisfied at it for
+/// several consecutive windows (at least 3 and at least 9 s). The floor limits
+/// how far one operating-point backoff may go. It never raises the rate, never
+/// limits a catastrophic backoff, and is discarded when a violation persists at
+/// the floor for a feedback delay. Set `"floor": null` in JSON, or use
+/// [`FloorPolicyConfig::disabled`], to turn it off.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FloorPolicyConfig {
-    /// Floor = best_rate_in_window × fraction (e.g., 0.80 = 80%).
+    /// Floor = known-good rate × fraction (e.g., 0.80 = 80%). 0 disables it.
     #[serde(default = "default_floor_fraction")]
     pub fraction: f64,
-    /// Window for geometric decay of the known-good rate.
+    /// The known-good rate decays by 5% each time this passes without the
+    /// controller having proven a rate at least as high.
     #[serde(default = "default_floor_window")]
     pub window: Duration,
+}
+
+impl FloorPolicyConfig {
+    /// A policy that applies no floor.
+    pub fn disabled() -> Self {
+        Self {
+            fraction: 0.0,
+            window: default_floor_window(),
+        }
+    }
 }
 
 impl Default for FloorPolicyConfig {
@@ -892,6 +1089,15 @@ impl Default for FloorPolicyConfig {
     }
 }
 
+/// Only called when the field is present, so `None` here is an explicit `null`.
+fn floor_or_disabled<'de, D>(de: D) -> Result<Option<FloorPolicyConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let floor = Option::<FloorPolicyConfig>::deserialize(de)?;
+    Ok(Some(floor.unwrap_or_else(FloorPolicyConfig::disabled)))
+}
+
 fn default_floor_fraction() -> f64 {
     0.80
 }
@@ -899,15 +1105,16 @@ fn default_floor_window() -> Duration {
     Duration::from_secs(60)
 }
 
-/// Per-tick rate-of-change limits. Asymmetric: increases are bounded
+/// Rate-of-change limits per [`POLICY_TICK`] (3 s). Asymmetric: increases are bounded
 /// more tightly than decreases to prevent overshoot while allowing
-/// aggressive backoff.
+/// aggressive backoff. Both compound over longer control intervals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RateChangeLimitsConfig {
-    /// Maximum increase per tick as a fraction (e.g., 0.20 = +20%).
+    /// Maximum increase as a fraction (e.g., 0.20 = +20% per 3 s).
     #[serde(default = "default_max_increase")]
     pub max_increase_pct: f64,
-    /// Maximum decrease per tick as a fraction (e.g., 0.50 = -50%).
+    /// Maximum decrease as a fraction (e.g., 0.50 = at most half in 3 s).
     #[serde(default = "default_max_decrease")]
     pub max_decrease_pct: f64,
 }

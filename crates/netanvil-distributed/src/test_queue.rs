@@ -520,7 +520,8 @@ impl TestQueue {
             test_config.duration,
             netanvil_core::clock::system_clock(),
             test_config.control_trace.as_deref(),
-        );
+        )
+        .map_err(|e| e.to_string())?;
 
         let result = if let Some(ref tls) = config.tls {
             let discovery = crate::MtlsStaticDiscovery::new(config.workers.clone(), tls)

@@ -1,44 +1,91 @@
 //! Rate controller implementations.
 //!
-//! The primary controller is the [`Arbiter`], which holds N constraints and
-//! composes them via a [`composition::CompositionStrategy`] (default:
-//! min-selector — lowest desired rate wins). After composition, arbiter-level
-//! policies are applied: progressive ceiling, known-good floor, post-backoff
-//! cooldown, and rate-of-change limits.
+//! [`builder::build_rate_controller`] maps a [`netanvil_types::RateConfig`] to a
+//! `Box<dyn RateController>`: `Static` and `Step` follow a fixed plan, `Adaptive`
+//! is the feedback controller, [`Arbiter`].
 //!
-//! ## Constraint types
+//! The arbiter evaluates a set of [`constraint::Constraint`]s every control
+//! interval and applies the lowest rate that any of them asks for:
 //!
-//! - [`threshold::ThresholdConstraint`] — AIMD control law. Compares a
-//!   smoothed metric against a threshold, produces graduated hold/backoff
-//!   actions based on severity.
-//! - [`pid_constraint::PidConstraint`] — Setpoint PID in log-rate space.
-//!   Drives a metric toward a target value with back-calculation tracking
-//!   for bumpless transfer when non-binding.
+//! - [`threshold::ThresholdConstraint`] enforces a limit (AIMD): it lets the
+//!   rate grow while its metric is below the limit and cuts it when not.
+//! - [`setpoint::SetpointConstraint`] tracks a target with a PID law on the
+//!   logarithm of the rate; [`autotune`] can measure its gains.
 //!
-//! ## Entry point
+//! What concerns the rate as a whole lives in the arbiter: growth, cooldown,
+//! rate-of-change limits, one cut per feedback delay, the known-good floor, the
+//! ceiling ramp, warmup, and the response to a target that stops answering.
 //!
-//! [`builder::build_rate_controller`] maps [`netanvil_types::RateConfig`] to
-//! a `Box<dyn RateController>`. `Static` and `Step` are constructed directly;
-//! `Adaptive` builds constraints and wraps them in an `Arbiter`.
+//! All time-dependent behaviour is computed from the clock, not by counting
+//! updates, so it does not depend on the control interval.
 
 pub(crate) mod arbiter;
 pub mod autotune;
 pub mod builder;
 mod ceiling;
 pub mod clock;
-pub mod composition;
 pub mod constraint;
-pub(crate) mod constraints;
-pub mod pid_constraint;
-pub mod pid_math;
+mod floor;
+mod growth;
+mod metric;
+pub mod setpoint;
 pub mod smoothing;
 mod static_rate;
 mod step_rate;
 pub mod threshold;
 pub mod trace;
 
-pub use arbiter::{
-    Arbiter, ArbiterConfig, CongestionAvoidanceConfig, IncreasePolicyConfig, RateChangeLimits,
-};
+pub use arbiter::Arbiter;
 pub use static_rate::StaticRateController;
 pub use step_rate::StepRateController;
+
+/// Read a required numeric parameter of a control action.
+fn number(params: &serde_json::Value, name: &str) -> Result<f64, String> {
+    params
+        .get(name)
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| format!("'{name}' must be given as a number"))
+}
+
+fn positive_number(params: &serde_json::Value, name: &str) -> Result<f64, String> {
+    match number(params, name)? {
+        v if v > 0.0 && v.is_finite() => Ok(v),
+        v => Err(format!("'{name}' must be a positive number, got {v}")),
+    }
+}
+
+fn non_negative_number(params: &serde_json::Value, name: &str) -> Result<f64, String> {
+    match number(params, name)? {
+        v if v >= 0.0 && v.is_finite() => Ok(v),
+        v => Err(format!(
+            "'{name}' must be zero or a positive number, got {v}"
+        )),
+    }
+}
+
+/// How many [`netanvil_types::POLICY_TICK`]s `dt` seconds are.
+fn policy_ticks(dt: f64) -> f64 {
+    dt / netanvil_types::POLICY_TICK.as_secs_f64()
+}
+
+/// What a constraint asks for when its signal is gone for good.
+fn lost_signal(
+    behavior: netanvil_types::MissingSignalBehavior,
+    hard_backoff: f64,
+) -> constraint::Evaluation {
+    use constraint::RateRequest;
+    use netanvil_types::MissingSignalBehavior;
+    let (request, severity) = match behavior {
+        MissingSignalBehavior::Ignore => (RateRequest::Absent, 0.0),
+        MissingSignalBehavior::Hold => (RateRequest::Hold, 1.0),
+        MissingSignalBehavior::Backoff => {
+            (RateRequest::Cut(hard_backoff), threshold::EXTREME_SEVERITY)
+        }
+    };
+    constraint::Evaluation {
+        request,
+        severity,
+        violated: behavior == MissingSignalBehavior::Backoff,
+        healthy: false,
+    }
+}

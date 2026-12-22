@@ -602,7 +602,7 @@ where
                 eprint!("\r{}", ProgressLine::new(update));
             })
             .external_commands(ext_cmd_rx)
-            .pushed_signal_source(move || signal_state.drain_pushed_signals());
+            .pushed_signal_source(move || signal_state.pushed_signals());
 
         if let Some(factory) = plugin_factory {
             builder = builder.generator_factory(factory);

@@ -14,20 +14,22 @@ pub mod metrics;
 pub mod node;
 pub mod redis_spec;
 pub mod request;
+pub mod signal;
 pub mod tcp_spec;
 pub mod traits;
 pub mod udp_spec;
+mod validate;
 
 pub use command::{ScheduledRequest, TimerCommand, WorkerCommand};
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
-    EventLogOutput, ExternalConstraintConfig, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
-    HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef, MissingSignalBehavior,
-    PluginConfig, PluginType, ProtocolConfig, RateChangeLimitsConfig, RateConfig,
-    ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
-    SignalDirection, SmootherConfig, TargetMetric, TestConfig, ThresholdConstraintConfig,
-    ThresholdSource, TlsConfig, WarmupConfig,
+    EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig, HttpVersion,
+    IncreasePolicyConfig, InternalMetric, MetricRef, MissingSignalBehavior, PluginConfig,
+    PluginType, ProtocolConfig, RateChangeLimitsConfig, RateConfig, ResponseSignalConfig,
+    SchedulerConfig, SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig,
+    TargetMetric, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsConfig, WarmupConfig,
+    POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use distributed::{MetricsFetcher, NodeCommander, NodeDiscovery, RemoteMetrics};
@@ -43,6 +45,7 @@ pub use redis_spec::RedisRequestSpec;
 pub use request::{
     ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,
 };
+pub use signal::{SignalStore, SIGNAL_LIFETIME};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
     EventRecorder, HttpGenerator, HttpTransformer, MetricsCollector, NoopEventRecorder,

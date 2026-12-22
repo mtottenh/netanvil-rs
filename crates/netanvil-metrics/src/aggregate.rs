@@ -259,6 +259,9 @@ impl AggregateMetrics {
         };
 
         let secs = window_duration.as_secs_f64().max(0.001);
+        // An empty histogram reports 0, which would read as an instant response.
+        let quantile =
+            |q| (!self.histogram.is_empty()).then(|| self.histogram.value_at_quantile(q));
 
         MetricsSummary {
             total_requests: self.total_requests,
@@ -269,17 +272,19 @@ impl AggregateMetrics {
                 0.0
             },
             request_rate: self.total_requests as f64 / secs,
-            latency_p50_ns: self.histogram.value_at_quantile(0.50),
-            latency_p90_ns: self.histogram.value_at_quantile(0.90),
-            latency_p99_ns: self.histogram.value_at_quantile(0.99),
+            latency_p50_ns: quantile(0.50),
+            latency_p90_ns: quantile(0.90),
+            latency_p99_ns: quantile(0.99),
             window_duration,
             bytes_sent: self.bytes_sent,
             bytes_received: self.bytes_received,
-            throughput_send_bps: self.bytes_sent as f64 / secs,
-            throughput_recv_bps: self.bytes_received as f64 / secs,
+            throughput_send_bps: Some(self.bytes_sent as f64 / secs),
+            throughput_recv_bps: Some(self.bytes_received as f64 / secs),
             external_signals: self.compute_response_signals(),
             timeout_count: self.timeout_count,
             in_flight_drops: self.in_flight_drops,
+            // Without a snapshot nothing is known about outstanding requests.
+            in_flight: (self.source_count > 0).then_some(self.in_flight_count),
         }
     }
 
@@ -525,10 +530,9 @@ mod tests {
         assert_eq!(summary.total_errors, 5);
         assert!((summary.error_rate - 0.05).abs() < 0.001);
         // p50 should be around 50ms = 50_000_000 ns
-        assert!(summary.latency_p50_ns > 40_000_000);
-        assert!(summary.latency_p50_ns < 60_000_000);
+        assert!((40_000_001..60_000_000).contains(&summary.latency_p50_ns.unwrap()));
         // p99 should be around 99ms
-        assert!(summary.latency_p99_ns > 90_000_000);
+        assert!(summary.latency_p99_ns.unwrap() > 90_000_000);
     }
 
     #[test]

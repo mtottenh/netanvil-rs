@@ -155,7 +155,7 @@ impl fmt::Display for ProgressLine<'_> {
                 errors = u.total_errors,
             )?;
         } else {
-            let p99_ms = u.window.latency_p99_ns as f64 / 1_000_000.0;
+            let p99_ms = u.window.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0;
             write!(
                 f,
                 "[{remaining:>6} remaining]  {rps:>8.1} req/s  |  p99 {p99:>7.1}ms  |  total {total:>8}  errors {errors}",

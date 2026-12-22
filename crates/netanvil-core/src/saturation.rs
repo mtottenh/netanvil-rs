@@ -354,4 +354,22 @@ mod tests {
         let arrivals: Vec<_> = (0..30_000).step_by(5).collect();
         assert_eq!(stalled_ticks(&arrivals, 20_000, u64::MAX), [0; 0]);
     }
+
+    #[test]
+    fn a_single_slow_request_is_not_a_stall() {
+        let start = Instant::now();
+        let mut detector = StallDetector::default();
+        let (answers, silence) = (metrics(1, MS, MS, 0), metrics(0, MS, MS, 0));
+        let mut stalled = |secs, in_flight, tick| {
+            let load = Load {
+                in_flight,
+                ..Default::default()
+            };
+            let now = start + Duration::from_secs(secs);
+            detector.is_stalled(now, &load, tick, MS, 500 * MS)
+        };
+        assert!(!stalled(1, 1, &answers));
+        assert!(!stalled(5, 1, &silence));
+        assert!(stalled(6, 2, &silence));
+    }
 }

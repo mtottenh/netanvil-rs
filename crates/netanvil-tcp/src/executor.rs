@@ -289,7 +289,7 @@ impl TcpExecutor {
             ConnectionPolicy::Mixed {
                 persistent_ratio, ..
             } => {
-                conn.lifetime.map_or(true, |max| conn.completed < max)
+                !conn.lifetime.is_some_and(|max| conn.completed >= max)
                     && self.rng.borrow_mut().gen::<f64>() < *persistent_ratio
             }
         }

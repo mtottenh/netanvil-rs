@@ -119,9 +119,9 @@ impl Attempt {
         match self.queue.get() {
             Some(queue)
                 if self.sent_at.get().is_none()
-                    && queue
+                    && !queue
                         .left
-                        .map_or(true, |left| left - queue.since > timeout / 2) =>
+                        .is_some_and(|left| left - queue.since <= timeout / 2) =>
             {
                 ClientError::PoolExhausted { limit: queue.limit }.into()
             }

@@ -1,5 +1,7 @@
 //! WASM plugins that misbehave, and what they can reach.
 
+mod common;
+
 use std::time::{Duration, Instant};
 
 use netanvil_plugin::{compile_wasm_module, PluginError, PluginSetup, WasmGenerator};
@@ -90,6 +92,7 @@ const LOOP: &str = "(loop $l (br $l)) unreachable";
 type Generator = WasmGenerator<HttpRequestSpec>;
 
 fn load(source: &str) -> Result<Generator, PluginError> {
+    common::cap_memory();
     let (engine, module) = compile_wasm_module(source.as_bytes())?;
     let setup = PluginSetup::new(&["http://target/".into()], ())?.with_limits(LIMITS);
     WasmGenerator::with_setup(&engine, &module, setup)

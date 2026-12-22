@@ -1,5 +1,8 @@
 //! Scripts that misbehave, and what they can reach.
 
+#[path = "../../netanvil-plugin/tests/common/mod.rs"]
+mod common;
+
 use std::time::{Duration, Instant};
 
 use netanvil_plugin::{PluginError, PluginSetup};
@@ -60,6 +63,7 @@ fn response() -> ExecutionResult {
 type Generator = LuaJitGenerator<HttpRequestSpec>;
 
 fn load_with(script: &str, limits: PluginLimits) -> Result<Generator, PluginError> {
+    common::cap_memory();
     let setup = PluginSetup::new(&["http://target/".into()], ())?.with_limits(limits);
     LuaJitGenerator::with_setup(script, setup)
 }

@@ -34,6 +34,9 @@ const RESPONSE_MAX_BYTES: usize = 65536;
 /// generating names cannot grow the cache without limit.
 const MAX_CACHED_NAMES: usize = 4096;
 
+/// Upper bound on the length of a target. A host name has at most 253 bytes.
+const MAX_TARGET_BYTES: usize = 300;
+
 /// Upper bound on unfinished lookups per generator.
 const MAX_WAITING_LOOKUPS: usize = 16;
 
@@ -324,6 +327,11 @@ impl NameCache {
     fn lookup(&mut self, target: String) -> Result<SocketAddr> {
         if let Some(result) = self.known.get(&target) {
             return result.clone().map_err(PluginError::InvalidResponse);
+        }
+        if target.len() > MAX_TARGET_BYTES {
+            return Err(PluginError::InvalidResponse(
+                "the target is too long".into(),
+            ));
         }
         check_target(&target, self.protocol)
             .map_err(|e| PluginError::InvalidResponse(e.to_string()))?;
@@ -920,6 +928,23 @@ mod tests {
         let headers = |n: usize| encode(&("PUT", "http://a/", vec![("", ""); n]));
         assert!(web.from_postcard(&headers(10_000)).is_ok());
         assert!(web.from_postcard(&headers(100_000)).is_err());
+    }
+
+    /// The cache is on the host's side, where the plugin's memory limit does
+    /// not count.
+    #[test]
+    fn long_names_are_not_remembered() {
+        fn resolve(_: &str, _: Protocol) -> netanvil_types::Result<SocketAddr> {
+            Ok("127.0.0.1:1".parse().unwrap())
+        }
+        let mut names = NameCache::new(Protocol::Udp, Duration::from_secs(60), resolve);
+        let longest = "x".repeat(MAX_TARGET_BYTES - 2) + ":1";
+        assert!(names.lookup(longest.clone()).is_ok());
+        for i in 0..10 {
+            let error = names.lookup(format!("{i}{longest}")).unwrap_err();
+            assert!(error.to_string().contains("too long"), "{error}");
+        }
+        assert_eq!((names.known.len(), names.waiting.len()), (1, 0));
     }
 
     #[test]

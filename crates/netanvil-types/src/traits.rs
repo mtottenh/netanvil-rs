@@ -310,7 +310,6 @@ pub trait RateController {
     }
 
     /// Return the name of the binding constraint from the last tick.
-    /// Used by shadow validation to diagnose divergences between controllers.
     /// Default: None (controller doesn't track binding constraints).
     fn last_binding(&self) -> Option<&str> {
         None

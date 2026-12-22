@@ -211,10 +211,16 @@ injection.
 that accepts test commands from a distributed leader or manual operator. Same
 endpoints, plus `POST /test/start` and `POST /stop` for lifecycle management.
 `POST /test/start` answers once the test is running: 400 with the reason if the
-configuration cannot run on this node, 409 if a test is already running.
+configuration cannot run on this node, 409 if a test is already running. A test
+that is not running after 30 seconds, or whose client goes away before that, is
+abandoned: it generates no load and the node is free for the next one. A panic
+ends the test, not the agent. After a failure `GET /test/result` returns 404 with
+the reason.
 
 Key endpoints: `GET /metrics`, `GET /metrics/prometheus`, `PUT /rate`,
 `PUT /targets`, `PUT /headers`, `PUT /signal`, `GET /info`, `GET /status`.
+Rates sent to `PUT /rate` and `PUT /hold` must be 0, which pauses the load, or
+within the limits that apply to a test configuration.
 TLS with client certificate verification is supported for distributed
 deployments.
 
@@ -227,6 +233,16 @@ handlers read from it. Push signals flow the other direction.
 The leader validates a test when it is submitted and rejects it with a precise
 error instead of queueing it. What only an agent can check, such as loading the
 plugin, is reported by the agent when the leader starts the test.
+
+Every agent has to take part. If one cannot be reached or does not start the
+test, the leader stops it on the others and the test fails with an error that
+names those agents and their reasons. Running on fewer nodes than asked for would
+give results that look valid but are not comparable. The leader waits longer for
+an answer (40 seconds) than an agent takes to give up on a start, so an agent
+never generates load for a leader that no longer listens.
+
+An agent's share of a very low rate can be too small to schedule. It then gets a
+rate of 0 and waits until its share is large enough.
 
 Multiple nodes can coordinate as a test cluster without modifying any core
 types. The pattern is recursive: a `DistributedCoordinator` wraps remote agent

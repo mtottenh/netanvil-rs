@@ -68,7 +68,7 @@ fn distributed_tcp_test_with_two_agents() {
     let mut coordinator =
         DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
 
-    let result = rt.block_on(coordinator.run());
+    let result = rt.block_on(coordinator.run()).unwrap();
 
     let total = result.total_requests;
     let duration_secs = result.duration.as_secs_f64();
@@ -139,7 +139,7 @@ fn distributed_udp_test_with_two_agents() {
     let mut coordinator =
         DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
 
-    let result = rt.block_on(coordinator.run());
+    let result = rt.block_on(coordinator.run()).unwrap();
 
     let total = result.total_requests;
     eprintln!(
@@ -185,7 +185,7 @@ fn distributed_tcp_test_completes_within_duration() {
         DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
 
     let before = std::time::Instant::now();
-    let result = rt.block_on(coordinator.run());
+    let result = rt.block_on(coordinator.run()).unwrap();
     let elapsed = before.elapsed();
 
     // Should complete in roughly 3 seconds (not much longer)

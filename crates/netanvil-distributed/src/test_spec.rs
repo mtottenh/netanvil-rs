@@ -490,6 +490,9 @@ pub struct TestInfo {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
     pub config_summary: String,
+    /// Why the test failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// ISO 8601 timestamp from SystemTime (no chrono dependency).

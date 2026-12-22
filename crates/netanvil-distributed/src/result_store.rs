@@ -253,6 +253,7 @@ mod tests {
             started_at: None,
             completed_at: None,
             config_summary: "test".into(),
+            error: None,
         }
     }
 

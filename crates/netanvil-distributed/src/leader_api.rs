@@ -14,11 +14,12 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use netanvil_types::NodeInfo;
+use netanvil_types::{check_rps, NodeInfo};
 use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::leader_server;
+use crate::result_store::StoredTestEntry;
 use crate::test_queue::{CancelResult, TestQueue};
 use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
@@ -209,16 +210,19 @@ async fn get_result(
         }
     };
 
-    match entry.result {
-        Some(result) => Json(serde_json::json!({
-            "id": entry.info.id,
-            "status": entry.info.status,
-            "started_at": entry.info.started_at,
-            "completed_at": entry.info.completed_at,
-            "result": result,
-        }))
-        .into_response(),
-        None => (
+    match entry {
+        StoredTestEntry { info, result, .. } if result.is_some() || info.error.is_some() => {
+            Json(serde_json::json!({
+                "id": info.id,
+                "status": info.status,
+                "started_at": info.started_at,
+                "completed_at": info.completed_at,
+                "result": result,
+                "error": info.error,
+            }))
+            .into_response()
+        }
+        _ => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"ok": false, "error": "test not yet complete"})),
         )
@@ -249,24 +253,33 @@ async fn get_metrics(
     }
 }
 
+/// The `rps` of a rate or hold request.
+fn requested_rps(
+    body: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Result<f64, (StatusCode, Json<serde_json::Value>)> {
+    let body = json_or_error(body)?;
+    let rps = match body.get("rps").and_then(|v| v.as_f64()) {
+        Some(rps) => check_rps("rps", rps)
+            .map(|()| rps)
+            .map_err(|e| e.to_string()),
+        None => Err("missing 'rps' field".into()),
+    };
+    rps.map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": error})),
+        )
+    })
+}
+
 async fn put_rate(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = match json_or_error(body) {
-        Ok(v) => v,
+    let rps = match requested_rps(body) {
+        Ok(rps) => rps,
         Err(e) => return e.into_response(),
-    };
-    let rps = match body.get("rps").and_then(|v| v.as_f64()) {
-        Some(r) => r,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok": false, "error": "missing 'rps' field"})),
-            )
-                .into_response()
-        }
     };
 
     let id = TestId(id);
@@ -287,19 +300,9 @@ async fn put_hold(
     Path(id): Path<String>,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = match json_or_error(body) {
-        Ok(v) => v,
+    let rps = match requested_rps(body) {
+        Ok(rps) => rps,
         Err(e) => return e.into_response(),
-    };
-    let rps = match body.get("rps").and_then(|v| v.as_f64()) {
-        Some(r) => r,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok": false, "error": "missing 'rps' field"})),
-            )
-                .into_response()
-        }
     };
 
     let id = TestId(id);

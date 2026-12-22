@@ -201,6 +201,18 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
 }
 
 #[test]
+fn unusable_rates_are_rejected_before_the_test_is_looked_up() {
+    let (addr, _) = start_server();
+    for path in ["/tests/none/rate", "/tests/none/hold"] {
+        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 409), ("500", 409)] {
+            let body = format!(r#"{{"rps": {rps}}}"#);
+            let (status, reply) = http_request(&addr, "PUT", path, Some(&body));
+            assert_eq!(status, expected, "{path} {rps}: {reply}");
+        }
+    }
+}
+
+#[test]
 fn list_tests_includes_created_test() {
     let (addr, _) = start_server();
     let (_, create_resp) = post(&addr, "/tests", &valid_spec_json());

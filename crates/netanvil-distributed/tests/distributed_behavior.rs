@@ -99,7 +99,7 @@ fn distributed_test_with_two_agents() {
         DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
 
     // Run the test
-    let result = rt.block_on(coordinator.run());
+    let result = rt.block_on(coordinator.run()).unwrap();
 
     // Verify results
     let total = result.total_requests;
@@ -162,7 +162,7 @@ fn distributed_stop_terminates_all_agents() {
         DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
 
     let before = std::time::Instant::now();
-    let result = rt.block_on(coordinator.run());
+    let result = rt.block_on(coordinator.run()).unwrap();
     let elapsed = before.elapsed();
 
     // Should complete in roughly 3 seconds (not 60)
@@ -216,7 +216,7 @@ fn distributed_dns_test_with_two_agents() {
     let mut coordinator =
         DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
 
-    let result = rt.block_on(coordinator.run());
+    let result = rt.block_on(coordinator.run()).unwrap();
 
     eprintln!(
         "Distributed DNS test: {} requests in {:.1}s",

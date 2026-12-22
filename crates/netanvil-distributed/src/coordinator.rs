@@ -14,8 +14,9 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    ControllerView, HoldCommand, HoldState, MetricsFetcher, MetricsSummary, NodeCommander,
-    NodeDiscovery, NodeId, NodeInfo, RateController, RateDecision, RemoteMetrics, TestConfig,
+    ControllerView, HoldCommand, HoldState, MetricsFetcher, MetricsSummary, NetAnvilError,
+    NodeCommander, NodeDiscovery, NodeId, NodeInfo, RateConfig, RateController, RateDecision,
+    RemoteMetrics, Result, TestConfig, MIN_RPS,
 };
 
 /// Async signal source: called each tick to get external signals.
@@ -26,7 +27,7 @@ pub type AsyncSignalSource =
 pub struct ControllerUpdateCommand {
     pub action: String,
     pub params: serde_json::Value,
-    pub response_tx: flume::Sender<Result<serde_json::Value, String>>,
+    pub response_tx: flume::Sender<std::result::Result<serde_json::Value, String>>,
 }
 
 /// Progress update emitted each tick of the distributed coordinator.
@@ -149,54 +150,24 @@ where
     }
 
     /// Run the distributed test. Async — call from a tokio runtime.
-    pub async fn run(&mut self) -> DistributedTestResult {
+    ///
+    /// Every agent has to take part. If one cannot be reached or rejects the
+    /// test, the others are stopped and the error names each agent that failed
+    /// and why: a test at a fraction of the intended capacity, or one spread
+    /// over fewer nodes than asked for, would give misleading results.
+    pub async fn run(&mut self) -> Result<DistributedTestResult> {
         let start = Instant::now();
 
         // Discover nodes and compute initial weights
         let nodes = self.discovery.discover().await;
         if nodes.is_empty() {
-            tracing::error!("no agent nodes available");
-            return DistributedTestResult {
-                total_requests: 0,
-                total_errors: 0,
-                generator_errors: 0,
-                duration: Duration::ZERO,
-                nodes: vec![],
-            };
+            return Err(NetAnvilError::Other("no agent nodes available".into()));
         }
 
         self.compute_weights(&nodes);
 
-        // Start test on all nodes, each with its weighted share of the
-        // initial rate baked into the config.
         let initial_rps = self.rate_controller.current_rate();
-        for node in &nodes {
-            let weight = self.node_weights.get(&node.id).copied().unwrap_or(0.0);
-            let node_rps = initial_rps * weight;
-
-            let mut agent_config = self.config.clone();
-            agent_config.rate = netanvil_types::RateConfig::Static { rps: node_rps };
-
-            if let Err(e) = self.commander.start_test(node, &agent_config).await {
-                tracing::error!(node = %node.id, "failed to start test: {e}");
-                self.discovery.mark_failed(&node.id);
-            }
-        }
-
-        // Re-discover after startup to exclude any agents that failed,
-        // then recompute weights for the tick loop.
-        let nodes = self.discovery.discover().await;
-        if nodes.is_empty() {
-            tracing::error!("all nodes failed during startup");
-            return DistributedTestResult {
-                total_requests: 0,
-                total_errors: 0,
-                generator_errors: 0,
-                duration: Duration::ZERO,
-                nodes: vec![],
-            };
-        }
-        self.compute_weights(&nodes);
+        self.start_all(&nodes, initial_rps).await?;
         self.distribute_rate(&nodes, initial_rps).await;
 
         // Tick loop
@@ -268,7 +239,7 @@ where
         let total_requests: u64 = self.node_metrics.values().map(|m| m.total_requests).sum();
         let total_errors: u64 = self.node_metrics.values().map(|m| m.total_errors).sum();
 
-        DistributedTestResult {
+        Ok(DistributedTestResult {
             total_requests,
             total_errors,
             generator_errors: self.node_metrics.values().map(|m| m.generator_errors).sum(),
@@ -278,6 +249,59 @@ where
                 .iter()
                 .map(|(id, m)| (id.clone(), m.clone()))
                 .collect(),
+        })
+    }
+
+    /// Start the test on every node, each with its share of the initial rate.
+    /// All or nothing: on an error no node is left running the test.
+    async fn start_all(&self, nodes: &[NodeInfo], initial_rps: f64) -> Result<()> {
+        let attempts = futures::future::join_all(nodes.iter().map(|node| {
+            let config = TestConfig {
+                rate: RateConfig::Static {
+                    rps: self.share(node, initial_rps),
+                },
+                ..self.config.clone()
+            };
+            async move { self.commander.start_test(node, &config).await }
+        }))
+        .await;
+
+        let mut failures = Vec::new();
+        let mut started = Vec::new();
+        for (node, attempt) in nodes.iter().zip(attempts) {
+            match attempt {
+                Ok(()) => started.push(node),
+                Err(e) => {
+                    tracing::error!(node = %node.id, "failed to start test: {e}");
+                    failures.push(e.to_string());
+                }
+            }
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        // Only these: another agent may be busy with somebody else's test.
+        for node in started {
+            if let Err(e) = self.commander.stop_test(node).await {
+                tracing::warn!(node = %node.id, "failed to stop: {e}");
+            }
+        }
+        Err(NetAnvilError::Other(format!(
+            "{} of {} agents did not start the test: {}",
+            failures.len(),
+            nodes.len(),
+            failures.join("; ")
+        )))
+    }
+
+    /// The part of `total_rps` that `node` generates. A share below the lowest
+    /// rate that an agent can keep is a pause.
+    fn share(&self, node: &NodeInfo, total_rps: f64) -> f64 {
+        let rps = total_rps * self.node_weights.get(&node.id).copied().unwrap_or(0.0);
+        if rps < MIN_RPS {
+            0.0
+        } else {
+            rps
         }
     }
 
@@ -497,8 +521,7 @@ where
 
     async fn distribute_rate(&self, nodes: &[NodeInfo], total_rps: f64) {
         for node in nodes {
-            let weight = self.node_weights.get(&node.id).copied().unwrap_or(0.0);
-            let node_rps = total_rps * weight;
+            let node_rps = self.share(node, total_rps);
             if let Err(e) = self.commander.set_rate(node, node_rps).await {
                 tracing::warn!(node = %node.id, rps = node_rps, "failed to set rate: {e}");
             }

@@ -19,6 +19,10 @@ Rate control decisions are made centrally by the leader and broadcast to
 agents each tick, so *adaptive* and *pid* modes operate on the aggregate
 system response rather than per-agent.
 
+Every agent has to take part. If an agent cannot be reached or rejects the
+test, the test is stopped on the others and the command fails with an error that
+names the agent and the reason.
+
 For a long-running daemon with an HTTP API and test queue, see
 *netanvil-cli-leader-server*(1).
 

@@ -286,11 +286,14 @@ pub fn run(
         eprintln!(); // newline after progress
     }
 
-    // Fetch and print results.
-    if let Some(entry) = result_queue.get_entry(&result_test_id) {
-        if let Some(ref result) = entry.result {
-            crate::output::print_stored_results(result, output_format);
-        }
+    if let Some(error) = result_queue
+        .get_info(&result_test_id)
+        .and_then(|info| info.error)
+    {
+        anyhow::bail!("the test failed: {error}");
+    }
+    if let Some(result) = result_queue.get_result(&result_test_id) {
+        crate::output::print_stored_results(&result, output_format);
     }
 
     Ok(())

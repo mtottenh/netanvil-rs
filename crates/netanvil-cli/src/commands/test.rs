@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use netanvil_api::{ControlServer, SharedState};
-use netanvil_core::{report::ProgressLine, GenericTestBuilder, TestBuilder};
+use netanvil_core::{report::ProgressLine, GenericTestBuilder};
 use netanvil_http::{HttpExecutor, Observe, ObserveConfig, SendObserveConfig};
 use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
 
@@ -585,6 +585,13 @@ where
     E: netanvil_types::RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
     F: Fn(Option<netanvil_core::HealthCounters>) -> E + Send + 'static,
 {
+    let method = config.method.parse().context("invalid --method")?;
+    let generators = plugin_factory
+        .unwrap_or_else(|| netanvil_http::generator_factory(config.targets.clone(), method));
+    let transformers = netanvil_http::transformer_factory(
+        config.headers.clone(),
+        config.connections.connection_policy.clone(),
+    );
     if let Some(port) = api_port {
         let shared_state = SharedState::new();
         let (ext_cmd_tx, ext_cmd_rx) = flume::unbounded();
@@ -596,7 +603,7 @@ where
 
         let progress_state = shared_state.clone();
         let signal_state = shared_state.clone();
-        let mut builder = TestBuilder::new(config, make_executor)
+        let mut builder = GenericTestBuilder::new(config, make_executor, generators, transformers)
             .on_progress(move |update| {
                 progress_state.update_from_progress(update);
                 eprint!("\r{}", ProgressLine::new(update));
@@ -604,22 +611,17 @@ where
             .external_commands(ext_cmd_rx)
             .pushed_signal_source(move || signal_state.drain_pushed_signals());
 
-        if let Some(factory) = plugin_factory {
-            builder = builder.generator_factory(factory);
-        }
         if let Some(factory) = event_recorder_factory {
             builder = builder.event_recorder_factory(factory);
         }
 
         builder.run().context("load test failed")
     } else {
-        let mut builder = TestBuilder::new(config, make_executor).on_progress(|update| {
-            eprint!("\r{}", ProgressLine::new(update));
-        });
+        let mut builder = GenericTestBuilder::new(config, make_executor, generators, transformers)
+            .on_progress(|update| {
+                eprint!("\r{}", ProgressLine::new(update));
+            });
 
-        if let Some(factory) = plugin_factory {
-            builder = builder.generator_factory(factory);
-        }
         if let Some(factory) = event_recorder_factory {
             builder = builder.event_recorder_factory(factory);
         }

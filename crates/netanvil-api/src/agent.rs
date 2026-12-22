@@ -19,7 +19,7 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use netanvil_core::{TestBuilder, TestResult, WorkerCommand};
+use netanvil_core::{GenericTestBuilder, TestResult, WorkerCommand};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
     ControllerView, HoldCommand, NodeId, NodeInfo, NodeState, PluginType, RequestGenerator,
@@ -689,7 +689,7 @@ fn run_http_test(
     cmd_rx: flume::Receiver<WorkerCommand>,
     ready_tx: flume::Sender<()>,
     progress_state: SharedState,
-    plugin_factory: Option<netanvil_core::GeneratorFactory>,
+    plugin_factory: Option<netanvil_http::HttpGeneratorFactory>,
 ) -> netanvil_types::Result<TestResult> {
     let tls_client = config.tls_client.clone();
     let bandwidth_bps = config.bandwidth_limit_bps;
@@ -706,18 +706,23 @@ fn run_http_test(
             None => HttpExecutor::with_http_version(http_version, bandwidth_bps, request_timeout),
         }
     };
-    let mut builder = TestBuilder::new(config, make_executor)
+    let method = config
+        .method
+        .parse()
+        .map_err(|_| netanvil_types::NetAnvilError::Config("invalid HTTP method".into()))?;
+    let generators = plugin_factory
+        .unwrap_or_else(|| netanvil_http::generator_factory(config.targets.clone(), method));
+    let transformers = netanvil_http::transformer_factory(
+        config.headers.clone(),
+        config.connections.connection_policy.clone(),
+    );
+    GenericTestBuilder::new(config, make_executor, generators, transformers)
         .on_progress(move |update| {
             progress_state.update_from_progress(update);
         })
         .external_commands(cmd_rx)
-        .ready_signal(ready_tx);
-
-    if let Some(factory) = plugin_factory {
-        builder = builder.generator_factory(factory);
-    }
-
-    builder.run()
+        .ready_signal(ready_tx)
+        .run()
 }
 
 /// Run a TCP test with connection pooling.
@@ -951,7 +956,7 @@ fn decode_hex_bytes(hex: &str) -> Vec<u8> {
 fn build_http_plugin_factory(
     pc: &netanvil_types::PluginConfig,
     targets: &[String],
-) -> Result<netanvil_core::GeneratorFactory, String> {
+) -> Result<netanvil_http::HttpGeneratorFactory, String> {
     match pc.plugin_type {
         PluginType::Hybrid => {
             let script = String::from_utf8(pc.source.clone())

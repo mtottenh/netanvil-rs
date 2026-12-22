@@ -2,262 +2,26 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::coordinator::Coordinator;
-use crate::generator::SimpleGenerator;
 use crate::handle::IoWorkerHandle;
 use crate::io_worker::io_worker_loop;
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::timer_thread::{self, TimerThreadHandle, FIRE_CHANNEL_CAPACITY};
-use crate::transformer::{ConnectionPolicyTransformer, HeaderTransformer, NoopTransformer};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
-    ConnectionPolicy, EventRecorder, NoopEventRecorder, RequestExecutor, RequestGenerator,
-    RequestScheduler, RequestTransformer, SchedulerConfig, TestConfig,
+    EventRecorder, NoopEventRecorder, RequestExecutor, RequestScheduler, SchedulerConfig,
+    TestConfig,
 };
 
 // ---------------------------------------------------------------------------
-// Convenience entry points (use defaults from TestConfig for everything)
-// ---------------------------------------------------------------------------
-
-/// Run a load test with the given configuration and executor factory.
-///
-/// Uses `SimpleGenerator` (round-robin URLs) and `HeaderTransformer` from config.
-/// For custom generators or transformers, use [`TestBuilder`].
-pub fn run_test<E, F>(config: TestConfig, executor_factory: F) -> netanvil_types::Result<TestResult>
-where
-    E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
-{
-    TestBuilder::new(config, executor_factory).run()
-}
-
-/// Like `run_test`, but with a progress callback invoked each coordinator tick.
-pub fn run_test_with_progress<E, F, P>(
-    config: TestConfig,
-    executor_factory: F,
-    on_progress: P,
-) -> netanvil_types::Result<TestResult>
-where
-    E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
-    P: FnMut(&crate::coordinator::ProgressUpdate) + 'static,
-{
-    TestBuilder::new(config, executor_factory)
-        .on_progress(on_progress)
-        .run()
-}
-
-/// Full-featured entry point: progress callback + external command channel.
-///
-/// The `external_command_rx` allows injecting `WorkerCommand`s into the
-/// coordinator from outside (HTTP API, distributed leader, etc.).
-pub fn run_test_with_api<E, F, P>(
-    config: TestConfig,
-    executor_factory: F,
-    on_progress: P,
-    external_command_rx: flume::Receiver<crate::WorkerCommand>,
-) -> netanvil_types::Result<TestResult>
-where
-    E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
-    P: FnMut(&crate::coordinator::ProgressUpdate) + 'static,
-{
-    TestBuilder::new(config, executor_factory)
-        .on_progress(on_progress)
-        .external_commands(external_command_rx)
-        .run()
-}
-
-// ---------------------------------------------------------------------------
-// TestBuilder: full control over all components
-// ---------------------------------------------------------------------------
-
-/// Builder for configuring and running a load test with custom components.
-///
-/// Provides full control over the request generation pipeline. Each factory
-/// is called once per I/O worker core to create a core-local instance
-/// (the shared-nothing, thread-per-core design).
-///
-/// # Quick start
-///
-/// ```ignore
-/// use netanvil_core::TestBuilder;
-/// use netanvil_http::HttpExecutor;
-/// use netanvil_types::TestConfig;
-/// use std::time::Duration;
-///
-/// let result = TestBuilder::new(TestConfig::default())
-///     .executor_factory(|| HttpExecutor::with_timeout(Duration::from_secs(30)))
-///     .run()
-///     .unwrap();
-/// ```
-///
-/// # Custom generator
-///
-/// ```ignore
-/// use netanvil_core::TestBuilder;
-/// use netanvil_http::HttpExecutor;
-/// use netanvil_types::*;
-///
-/// struct CacheBustGenerator { base_url: String, counter: u64 }
-///
-/// impl RequestGenerator for CacheBustGenerator {
-///     fn generate(&mut self, _ctx: &RequestContext) -> HttpRequestSpec {
-///         self.counter += 1;
-///         HttpRequestSpec {
-///             method: http::Method::GET,
-///             url: format!("{}?_cb={}", self.base_url, self.counter),
-///             headers: vec![],
-///             body: None,
-///         }
-///     }
-/// }
-///
-/// let config = TestConfig::default();
-/// let url = config.targets[0].clone();
-/// let result = TestBuilder::new(config)
-///     .generator_factory(move |core_id| {
-///         Box::new(CacheBustGenerator {
-///             base_url: url.clone(),
-///             counter: core_id as u64 * 1_000_000,
-///         }) as Box<dyn RequestGenerator>
-///     })
-///     .executor_factory(|| HttpExecutor::with_timeout(std::time::Duration::from_secs(30)))
-///     .run()
-///     .unwrap();
-/// ```
-pub struct TestBuilder<E, F>
-where
-    E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
-{
-    config: TestConfig,
-    executor_factory: F,
-    generator_factory: Option<crate::GeneratorFactory>,
-    transformer_factory: Option<crate::TransformerFactory>,
-    on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
-    pushed_signal_source: Option<crate::SignalSourceFn>,
-    event_recorder_factory: Option<crate::EventRecorderFactory>,
-    ready_tx: Option<flume::Sender<()>>,
-}
-
-impl<E, F> TestBuilder<E, F>
-where
-    E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
-{
-    /// Create a new test builder with the given configuration and executor factory.
-    ///
-    /// The factory receives an `Option<Rc<CpuAffinityCounters>>`: `Some` when
-    /// `config.health_sample_rate > 0`, `None` otherwise. The executor should
-    /// pass these counters to its connection health observation layer.
-    pub fn new(config: TestConfig, executor_factory: F) -> Self {
-        Self {
-            config,
-            executor_factory,
-            generator_factory: None,
-            transformer_factory: None,
-            on_progress: None,
-            external_command_rx: None,
-            pushed_signal_source: None,
-            event_recorder_factory: None,
-            ready_tx: None,
-        }
-    }
-
-    /// Set a custom generator factory. Called once per I/O worker core.
-    ///
-    /// The closure receives the `core_id` (0-based) so generators can
-    /// partition their state space (e.g., different URL ranges per core,
-    /// disjoint user ID pools, etc.).
-    ///
-    /// If not set, uses `SimpleGenerator` from the config's `targets` and `method`.
-    pub fn generator_factory(
-        mut self,
-        factory: impl Fn(usize) -> Box<dyn RequestGenerator<Spec = netanvil_types::HttpRequestSpec>>
-            + Send
-            + 'static,
-    ) -> Self {
-        self.generator_factory = Some(Box::new(factory));
-        self
-    }
-
-    /// Set a custom transformer factory. Called once per I/O worker core.
-    ///
-    /// If not set, uses `HeaderTransformer` from config's `headers`,
-    /// wrapped with `ConnectionPolicyTransformer` if the connection policy
-    /// is not `KeepAlive`.
-    pub fn transformer_factory(
-        mut self,
-        factory: impl Fn(usize) -> Box<dyn RequestTransformer<Spec = netanvil_types::HttpRequestSpec>>
-            + Send
-            + 'static,
-    ) -> Self {
-        self.transformer_factory = Some(Box::new(factory));
-        self
-    }
-
-    /// Set a progress callback invoked each coordinator tick (~10-100Hz).
-    pub fn on_progress(
-        mut self,
-        callback: impl FnMut(&crate::coordinator::ProgressUpdate) + 'static,
-    ) -> Self {
-        self.on_progress = Some(Box::new(callback));
-        self
-    }
-
-    /// Set an external command channel for mid-test control (HTTP API, etc.).
-    pub fn external_commands(mut self, rx: flume::Receiver<crate::WorkerCommand>) -> Self {
-        self.external_command_rx = Some(rx);
-        self
-    }
-
-    /// Set a push-based signal source. Read each coordinator tick.
-    /// Pushed signals override polled signals (from config) with the same key.
-    /// Typically wired to `SharedState::drain_pushed_signals()` for `PUT /signal`.
-    pub fn pushed_signal_source(mut self, f: impl FnMut() -> Vec<(String, f64)> + 'static) -> Self {
-        self.pushed_signal_source = Some(Box::new(f));
-        self
-    }
-
-    /// Set a per-request event recorder factory. Called once per I/O worker core.
-    pub fn event_recorder_factory(mut self, factory: crate::EventRecorderFactory) -> Self {
-        self.event_recorder_factory = Some(factory);
-        self
-    }
-
-    /// Set a readiness signal. Fired when the coordinator is ready to process commands.
-    pub fn ready_signal(mut self, tx: flume::Sender<()>) -> Self {
-        self.ready_tx = Some(tx);
-        self
-    }
-
-    /// Build and run the test. Blocks until completion.
-    pub fn run(self) -> netanvil_types::Result<TestResult> {
-        run_test_impl(
-            self.config,
-            self.executor_factory,
-            self.generator_factory,
-            self.transformer_factory,
-            self.on_progress,
-            self.external_command_rx,
-            self.pushed_signal_source,
-            self.event_recorder_factory,
-            self.ready_tx,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GenericTestBuilder: for non-HTTP protocols (TCP, UDP, QUIC, etc.)
+// GenericTestBuilder
 // ---------------------------------------------------------------------------
 
 /// Builder for configuring and running a load test with any protocol.
 ///
-/// Unlike [`TestBuilder`] (which provides HTTP-specific defaults), this builder
-/// **requires** generator and transformer factories in the constructor.
-/// Use this for non-HTTP protocols where no default generator exists.
+/// The engine knows nothing about protocols, so the executor, generator and
+/// transformer factories are all required. `netanvil-runner` chooses them from
+/// a `TestConfig`; use this builder directly to supply custom components.
 ///
 /// # Example
 ///
@@ -371,76 +135,8 @@ where
 // Internal implementation
 // ---------------------------------------------------------------------------
 
-/// HTTP-specific entry point — fills in default generator/transformer, then delegates.
-fn run_test_impl<E, F>(
-    config: TestConfig,
-    executor_factory: F,
-    generator_factory: Option<crate::GeneratorFactory>,
-    transformer_factory: Option<crate::TransformerFactory>,
-    on_progress: Option<crate::ProgressCallback>,
-    external_command_rx: Option<flume::Receiver<crate::WorkerCommand>>,
-    pushed_signal_source: Option<crate::SignalSourceFn>,
-    event_recorder_factory: Option<crate::EventRecorderFactory>,
-    ready_tx: Option<flume::Sender<()>>,
-) -> netanvil_types::Result<TestResult>
-where
-    E: RequestExecutor<Spec = netanvil_types::HttpRequestSpec> + 'static,
-    F: Fn(Option<netanvil_metrics::HealthCounters>) -> E + Send + 'static,
-{
-    // Fill in HTTP-specific defaults for generator
-    let gen_factory: crate::GeneratorFactory = match generator_factory {
-        Some(f) => f,
-        None => {
-            let targets = config.targets.clone();
-            let method_str = config.method.clone();
-            Box::new(move |_core_id| {
-                let method: http::Method = method_str.parse().unwrap_or(http::Method::GET);
-                Box::new(SimpleGenerator::new(targets.clone(), method))
-                    as Box<dyn RequestGenerator<Spec = netanvil_types::HttpRequestSpec>>
-            })
-        }
-    };
-
-    // Fill in HTTP-specific defaults for transformer
-    let trans_factory: crate::TransformerFactory = match transformer_factory {
-        Some(f) => f,
-        None => {
-            let headers = config.headers.clone();
-            let conn_policy = config.connections.connection_policy.clone();
-            Box::new(move |_core_id| {
-                let base: Box<dyn RequestTransformer<Spec = netanvil_types::HttpRequestSpec>> =
-                    if headers.is_empty() {
-                        Box::new(NoopTransformer)
-                    } else {
-                        Box::new(HeaderTransformer::new(headers.clone()))
-                    };
-
-                match &conn_policy {
-                    ConnectionPolicy::KeepAlive => base,
-                    policy => Box::new(ConnectionPolicyTransformer::new(base, policy.clone())),
-                }
-            })
-        }
-    };
-
-    run_test_core(
-        config,
-        executor_factory,
-        gen_factory,
-        trans_factory,
-        on_progress,
-        external_command_rx,
-        pushed_signal_source,
-        event_recorder_factory,
-        ready_tx,
-    )
-}
-
 /// Protocol-agnostic engine core. Orchestrates workers, timer, and coordinator.
 ///
-/// All factories are required (non-optional). The HTTP-specific `run_test_impl`
-/// fills in defaults before calling this. Non-HTTP protocols (TCP, UDP, QUIC)
-/// call this directly via `GenericTestBuilder`.
 fn run_test_core<E, F>(
     config: TestConfig,
     executor_factory: F,

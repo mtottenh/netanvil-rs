@@ -12,12 +12,14 @@
 //! Run with: cargo test -p netanvil-core --test scale_test --release -- --nocapture
 //! (release mode is important for realistic numbers)
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::run_test;
+use common::run_test;
 use netanvil_http::HttpExecutor;
 use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
 

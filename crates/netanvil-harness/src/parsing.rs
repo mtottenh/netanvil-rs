@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use netanvil_core::{GeneratorFactory, GenericGeneratorFactory};
+use netanvil_core::GenericGeneratorFactory;
+use netanvil_http::HttpGeneratorFactory;
 use netanvil_types::{
     BaselineMultiplier, BoundsConfig, ConnectionPolicy, ConstraintClassConfig, ConstraintConfig,
     CountDistribution, GainsConfig, HttpVersion, InternalMetric, MetricRef, PluginType, RateConfig,
@@ -484,7 +485,7 @@ pub fn build_plugin_factory(
     plugin_path: &str,
     plugin_type: PluginType,
     targets: &[String],
-) -> Result<GeneratorFactory> {
+) -> Result<HttpGeneratorFactory> {
     match plugin_type {
         PluginType::Hybrid => {
             let script = std::fs::read_to_string(plugin_path)

@@ -8,9 +8,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use netanvil_api::{ControlServer, SharedState};
-use netanvil_core::run_test_with_api;
+use netanvil_core::{GenericTestBuilder, HealthCounters};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
 
 // ---------------------------------------------------------------------------
 // Test HTTP server (target for load test)
@@ -139,16 +139,27 @@ fn with_api_test(
     };
 
     let progress_state = shared_state.clone();
-    let _ = run_test_with_api(
-        config,
-        |_| HttpExecutor::with_timeout(Duration::from_secs(5)),
-        move |update| {
-            progress_state.update_from_progress(update);
-        },
-        ext_cmd_rx,
-    );
+    let _ = http_test(config)
+        .on_progress(move |update| progress_state.update_from_progress(update))
+        .external_commands(ext_cmd_rx)
+        .run();
 
     verify_handle.join().unwrap();
+}
+
+/// A test with the built-in HTTP components.
+fn http_test(
+    config: TestConfig,
+) -> GenericTestBuilder<HttpExecutor, impl Fn(Option<HealthCounters>) -> HttpExecutor + Send> {
+    let method = config.method.parse().unwrap();
+    let generators = netanvil_http::generator_factory(config.targets.clone(), method);
+    let transformers = netanvil_http::transformer_factory(vec![], ConnectionPolicy::KeepAlive);
+    GenericTestBuilder::new(
+        config,
+        |_| HttpExecutor::with_timeout(Duration::from_secs(5)),
+        generators,
+        transformers,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -239,15 +250,11 @@ fn post_stop_terminates_test_early() {
 
     let progress_state = shared_state.clone();
     let start = std::time::Instant::now();
-    let result = run_test_with_api(
-        config,
-        |_| HttpExecutor::with_timeout(Duration::from_secs(5)),
-        move |update| {
-            progress_state.update_from_progress(update);
-        },
-        ext_cmd_rx,
-    )
-    .unwrap();
+    let result = http_test(config)
+        .on_progress(move |update| progress_state.update_from_progress(update))
+        .external_commands(ext_cmd_rx)
+        .run()
+        .unwrap();
 
     let elapsed = start.elapsed();
     assert!(

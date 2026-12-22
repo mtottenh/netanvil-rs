@@ -29,8 +29,8 @@
 
 use std::time::Duration;
 
-use netanvil_core::TestBuilder;
-use netanvil_http::HttpExecutor;
+use netanvil_core::GenericTestBuilder;
+use netanvil_http::{transformer_factory, HttpExecutor};
 use netanvil_types::{HttpRequestSpec, RateConfig, RequestContext, RequestGenerator, TestConfig};
 
 // ---------------------------------------------------------------------------
@@ -105,7 +105,7 @@ impl RequestGenerator for ApiWorkloadGenerator {
 }
 
 // ---------------------------------------------------------------------------
-// Main: wire everything together using TestBuilder
+// Main: wire everything together using GenericTestBuilder
 // ---------------------------------------------------------------------------
 
 fn main() {
@@ -139,19 +139,22 @@ fn main() {
         "starting custom generator load test"
     );
 
-    // Use TestBuilder with a custom generator factory.
-    //
-    // The factory is called once per core. Each core gets its own
+    // The generator factory is called once per core. Each core gets its own
     // ApiWorkloadGenerator with a disjoint user ID range.
-    let result = TestBuilder::new(
+    let transformers = transformer_factory(
+        config.headers.clone(),
+        config.connections.connection_policy.clone(),
+    );
+    let result = GenericTestBuilder::new(
         config,
         // Executor factory: one HTTP client per core
         |_| HttpExecutor::with_timeout(Duration::from_secs(30)),
+        Box::new(move |core_id| {
+            Box::new(ApiWorkloadGenerator::new(target_url.clone(), core_id))
+                as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
+        }),
+        transformers,
     )
-    .generator_factory(move |core_id| {
-        Box::new(ApiWorkloadGenerator::new(target_url.clone(), core_id))
-            as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
-    })
     .on_progress(|update| {
         eprint!(
             "\r  [{:.1}s] {:.0}/{:.0} RPS | {} requests | {} errors | p99={:.1}ms",

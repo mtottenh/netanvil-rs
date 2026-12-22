@@ -1,3 +1,5 @@
+//! Built-in HTTP request generator.
+
 use netanvil_types::{HttpRequestSpec, RequestContext, RequestGenerator};
 
 /// Simple request generator that round-robins through configured URLs.
@@ -42,4 +44,17 @@ impl RequestGenerator for SimpleGenerator {
             self.index = 0;
         }
     }
+}
+
+/// Per-core factory for [`RequestGenerator`]s over HTTP requests.
+pub type HttpGeneratorFactory =
+    Box<dyn Fn(usize) -> Box<dyn RequestGenerator<Spec = HttpRequestSpec>> + Send>;
+
+/// Factory for generators that round-robin `method` requests over `targets`.
+///
+/// # Panics
+///
+/// The returned factory panics if `targets` is empty.
+pub fn generator_factory(targets: Vec<String>, method: http::Method) -> HttpGeneratorFactory {
+    Box::new(move |_core_id| Box::new(SimpleGenerator::new(targets.clone(), method.clone())))
 }

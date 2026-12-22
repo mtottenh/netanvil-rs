@@ -589,11 +589,47 @@ fn default_smoothing() -> f64 {
 
 /// Reference to a metric source — either a built-in internal metric or an
 /// external signal endpoint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// In JSON, an internal metric is its name (`"LatencyP99"`) and an external one
+/// an object (`{"name": "load"}`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum MetricRef {
     Internal(InternalMetric),
     External(ExternalMetricRef),
+}
+
+// Derived `untagged` decoding would replace the reason for an error with
+// "data did not match any variant". The JSON type tells the variants apart.
+impl<'de> Deserialize<'de> for MetricRef {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        use serde::de::{value, MapAccess, Visitor};
+
+        struct MetricVisitor;
+
+        impl<'de> Visitor<'de> for MetricVisitor {
+            type Value = MetricRef;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "the name of an internal metric or an object with the `name` of an \
+                     external signal",
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<MetricRef, E> {
+                InternalMetric::deserialize(value::StrDeserializer::new(name))
+                    .map(MetricRef::Internal)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<MetricRef, A::Error> {
+                ExternalMetricRef::deserialize(value::MapAccessDeserializer::new(map))
+                    .map(MetricRef::External)
+            }
+        }
+
+        de.deserialize_any(MetricVisitor)
+    }
 }
 
 /// Built-in metrics available from the metrics collector.
@@ -785,8 +821,10 @@ pub enum GainsConfig {
     Auto {
         /// How long one step-response measurement may wait for the target to
         /// respond; it ends earlier when the response is complete. Raised to
-        /// 12 control intervals and to 36 s if shorter, because less data
-        /// cannot identify the target.
+        /// 12 control intervals, to 36 s and to three feedback delays if
+        /// shorter, because less data cannot identify the target. A response
+        /// that is visible but still incomplete is followed for up to four
+        /// times as long.
         autotune_duration: Duration,
         /// EMA weight of a new sample over one [`POLICY_TICK`], in (0, 1].
         /// Used unless the constraint sets a `smoother`.
@@ -887,7 +925,7 @@ pub struct WarmupConfig {
 /// weight `alpha` applies per 3 s, and a median of `size` spans `size - 1`
 /// ticks of 3 s (never fewer than `size` samples).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum SmootherConfig {
     None,
     Ema { alpha: f64 },
@@ -982,10 +1020,14 @@ fn default_ca_failure_rate_alpha() -> f64 {
 
 /// How rate increases when no constraints object.
 ///
+/// Growth is proportional to time, but one update never grows the rate by more
+/// than one [`POLICY_TICK`] worth: with a longer control interval, the rate
+/// would otherwise leap past the limit between two measurements.
+///
 /// Growth is also subject to [`RateChangeLimitsConfig`], so an additive
 /// increment above the relative limit is spread over several ticks at low rates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum IncreasePolicyConfig {
     /// Rate grows by `factor` per clean [`POLICY_TICK`] (1.10 = +10% per 3 s).
     /// Optionally, near a known failure rate, switches to additive increase
@@ -1107,7 +1149,9 @@ fn default_floor_window() -> Duration {
 
 /// Rate-of-change limits per [`POLICY_TICK`] (3 s). Asymmetric: increases are bounded
 /// more tightly than decreases to prevent overshoot while allowing
-/// aggressive backoff. Both compound over longer control intervals.
+/// aggressive backoff. At control intervals above 3 s, the limit for decreases
+/// compounds; the one for increases applies to each update, because nothing is
+/// measured in between.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateChangeLimitsConfig {

@@ -1,6 +1,6 @@
 //! JSON format and validation of the rate-control configuration.
 
-use netanvil_types::{ConstraintConfig, GainsConfig, RateConfig};
+use netanvil_types::{ConstraintConfig, GainsConfig, MetricRef, RateConfig};
 use serde_json::{json, Value};
 
 fn adaptive(constraints: Value, extra: Value) -> Value {
@@ -105,6 +105,20 @@ fn unknown_fields_are_an_error() {
         adaptive(json!([ok]), json!({ "cooldwon": null })),
         adaptive(json!([ok]), json!({ "cooldown": { "ticks": 4 } })),
         adaptive(json!([ok]), json!({ "floor": { "percent": 0.5 } })),
+        adaptive(
+            json!([ok]),
+            json!({ "increase": { "type": "Multiplicative", "facotr": 1.5 } }),
+        ),
+        adaptive(
+            json!([ok]),
+            json!({ "increase": { "type": "Additive", "increment": 5.0, "step": 1 } }),
+        ),
+        adaptive(
+            json!([threshold(json!({
+                "threshold": 5.0, "smoother": { "type": "Ema", "alpha": 0.3, "size": 5 },
+            }))]),
+            NO_MORE(),
+        ),
         adaptive(json!([threshold(json!({}))]), NO_MORE()),
         adaptive(
             json!([threshold(json!({
@@ -281,4 +295,164 @@ fn nan_is_rejected() {
     };
     bounds.min_rps = nan;
     assert!(config.validate().is_err());
+}
+
+#[test]
+fn every_setting_has_its_own_check() {
+    let secs = |s: u64| json!({ "secs": s, "nanos": 0 });
+    let forever = secs(u64::MAX);
+    let warmup = |rps: f64| json!({ "warmup": { "rps": rps, "duration": secs(5) } });
+    let t = |extra: Value| {
+        let mut c = threshold(json!({ "threshold": 5.0 }));
+        for (key, value) in extra.as_object().unwrap() {
+            c[key] = value.clone();
+        }
+        adaptive(json!([c]), NO_MORE())
+    };
+    let s = |extra| adaptive(json!([setpoint(extra)]), NO_MORE());
+    let top = |extra| adaptive(json!([]), extra);
+    let growth = |ca: Value| {
+        top(json!({ "increase": {
+            "type": "Multiplicative", "factor": 1.1, "congestion_avoidance": ca,
+        } }))
+    };
+    for (config, message) in [
+        // Time
+        (
+            top(json!({ "warmup": { "rps": 100.0, "duration": forever } })),
+            "warmup.duration",
+        ),
+        (
+            top(json!({ "cooldown": { "feedback_delay": forever } })),
+            "cooldown.feedback_delay",
+        ),
+        (
+            top(json!({ "cooldown": { "min_ticks": u32::MAX } })),
+            "cooldown.min_ticks",
+        ),
+        (
+            top(json!({ "floor": { "window": forever } })),
+            "floor.window",
+        ),
+        (
+            top(json!({ "floor": { "window": secs(0) } })),
+            "floor.window",
+        ),
+        (
+            s(json!({ "gains": { "autotune_duration": forever } })),
+            "gains.autotune_duration",
+        ),
+        (
+            json!({ "Step": { "steps": [[secs(0), 1.0], [forever, 2.0]] } }),
+            "steps[1] offset",
+        ),
+        (t(json!({ "persistence": u32::MAX })), "persistence"),
+        (t(json!({ "persistence": 0 })), "persistence"),
+        (
+            t(json!({ "metric": { "name": "x", "stale_after_ticks": u32::MAX } })),
+            "metric.stale_after_ticks",
+        ),
+        // Rates
+        (top(warmup(0.0)), "warmup.rps must be a positive"),
+        (top(warmup(5.0)), "warmup.rps (5) must be within"),
+        (top(warmup(2000.0)), "warmup.rps (2000) must be within"),
+        (
+            top(json!({ "bounds": { "min_rps": 1.0, "max_rps": 1e300 } })),
+            "bounds.max_rps must not exceed",
+        ),
+        // Policies
+        (
+            top(json!({ "cooldown": { "recovery_multiplier": -1.0 } })),
+            "cooldown.recovery_multiplier",
+        ),
+        (
+            top(json!({ "floor": { "fraction": 1.5 } })),
+            "floor.fraction",
+        ),
+        (
+            top(json!({ "floor": { "fraction": -0.5 } })),
+            "floor.fraction",
+        ),
+        (
+            top(json!({ "rate_change_limits": { "max_increase_pct": 0.0 } })),
+            "rate_change_limits.max_increase_pct",
+        ),
+        (
+            growth(json!({ "additive_fraction": 0.0 })),
+            "additive_fraction",
+        ),
+        (
+            growth(json!({ "trigger_threshold": 1.5 })),
+            "trigger_threshold",
+        ),
+        (
+            growth(json!({ "failure_rate_alpha": 1e-17 })),
+            "failure_rate_alpha",
+        ),
+        // Constraints
+        (
+            t(json!({ "smoother": { "type": "Ema", "alpha": 1e-17 } })),
+            "constraint 't': smoother.alpha",
+        ),
+        (
+            t(json!({ "smoother": { "type": "Median", "size": 0 } })),
+            "constraint 't': smoother.size",
+        ),
+        (
+            t(json!({ "smoother": { "type": "Median", "size": u64::MAX } })),
+            "constraint 't': smoother.size",
+        ),
+        (
+            s(json!({ "smoother": { "type": "Ema", "alpha": 1.5 } })),
+            "constraint 's': smoother.alpha",
+        ),
+        (
+            s(json!({ "gains": { "smoothing": 1e-17 } })),
+            "gains.smoothing",
+        ),
+        (s(json!({ "gains": { "kp": -1.0, "ki": 0.1 } })), "gains.kp"),
+        (
+            s(json!({ "gains": { "kp": 1.0, "ki": 0.1, "kd": -1.0 } })),
+            "gains.kd",
+        ),
+        (t(json!({ "self_caused_cap": 0.0 })), "self_caused_cap"),
+        (t(json!({ "backoff": { "gentle": 1.0 } })), "backoff.gentle"),
+        (
+            t(json!({ "backoff": { "gentle": 0.5, "moderate": 0.6 } })),
+            "must not increase with severity",
+        ),
+    ] {
+        let error = parse(&config).validate().expect_err(&config.to_string());
+        assert!(error.to_string().contains(message), "{config}: {error}");
+    }
+}
+
+#[test]
+fn a_wrong_metric_is_explained() {
+    for (metric, message) in [
+        (
+            json!("Latency"),
+            "unknown variant `Latency`, expected one of `LatencyP50`",
+        ),
+        (json!({ "nam": "load" }), "unknown field `nam`"),
+        (
+            json!({ "direction": "HigherIsWorse" }),
+            "missing field `name`",
+        ),
+        (json!(5), "the name of an internal metric"),
+    ] {
+        let error = serde_json::from_value::<MetricRef>(metric.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(message), "{metric}: {error}");
+        // Also through the layers above it.
+        let config = adaptive(
+            json!([threshold(json!({ "metric": metric, "threshold": 1.0 }))]),
+            NO_MORE(),
+        );
+        let error = serde_json::from_value::<RateConfig>(config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(message), "{metric}: {error}");
+    }
 }

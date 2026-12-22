@@ -1,10 +1,24 @@
 //! Semantic checks for rate-control configuration.
 
+use std::time::Duration;
+
 use crate::config::{
     ConstraintConfig, GainsConfig, IncreasePolicyConfig, InternalMetric, MetricRef, RateConfig,
     SetpointConstraintConfig, SmootherConfig, ThresholdConstraintConfig, ThresholdSource,
 };
 use crate::error::NetAnvilError;
+use crate::POLICY_TICK;
+
+/// Longest duration accepted anywhere in a rate configuration. Adding a few of
+/// these to an `Instant` cannot overflow.
+const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+/// Largest number accepted. Products of a few of these are still finite.
+const MAX_NUMBER: f64 = 1e15;
+/// Smallest weight of a new sample in a moving average. The average then takes
+/// about an hour to follow; anything slower does not control a load test.
+const MIN_WEIGHT: f64 = 0.001;
+/// Largest median window, for the same reason.
+const MAX_MEDIAN: usize = 1001;
 
 type Check = std::result::Result<(), String>;
 
@@ -19,12 +33,39 @@ fn ensure(ok: bool, message: impl FnOnce() -> String) -> Check {
 fn positive(name: &str, v: f64) -> Check {
     ensure(v.is_finite() && v > 0.0, || {
         format!("{name} must be a positive number, got {v}")
-    })
+    })?;
+    not_huge(name, v)
 }
 
 fn non_negative(name: &str, v: f64) -> Check {
     ensure(v.is_finite() && v >= 0.0, || {
         format!("{name} must be zero or a positive number, got {v}")
+    })?;
+    not_huge(name, v)
+}
+
+fn not_huge(name: &str, v: f64) -> Check {
+    ensure(v <= MAX_NUMBER, || {
+        format!("{name} must not exceed {MAX_NUMBER:e}, got {v:e}")
+    })
+}
+
+fn duration(name: &str, d: Duration) -> Check {
+    ensure(d <= MAX_DURATION, || {
+        format!("{name} must not be longer than 365 days, got {d:?}")
+    })
+}
+
+fn ticks(name: &str, n: u32) -> Check {
+    ensure(POLICY_TICK.saturating_mul(n) <= MAX_DURATION, || {
+        format!("{name} must not stand for more than 365 days, got {n} ticks of {POLICY_TICK:?}")
+    })
+}
+
+/// Weight of a new sample in a moving average.
+fn weight(name: &str, v: f64) -> Check {
+    ensure((MIN_WEIGHT..=1.0).contains(&v), || {
+        format!("{name} must be between {MIN_WEIGHT} and 1, got {v}")
     })
 }
 
@@ -49,7 +90,8 @@ impl RateConfig {
             RateConfig::Static { rps } => non_negative("rps", *rps),
             RateConfig::Step { steps } => {
                 ensure(!steps.is_empty(), || "steps must not be empty".into())?;
-                for (i, (_, rps)) in steps.iter().enumerate() {
+                for (i, (offset, rps)) in steps.iter().enumerate() {
+                    duration(&format!("steps[{i}] offset"), *offset)?;
                     non_negative(&format!("steps[{i}] rps"), *rps)?;
                 }
                 for (i, pair) in steps.windows(2).enumerate() {
@@ -94,6 +136,7 @@ impl RateConfig {
                 if let Some(w) = warmup {
                     positive("warmup.rps", w.rps)?;
                     in_bounds("warmup.rps", w.rps)?;
+                    duration("warmup.duration", w.duration)?;
                 }
                 if let Some(rps) = initial_rps {
                     in_bounds("initial_rps", *rps)?;
@@ -126,6 +169,7 @@ impl RateConfig {
                         ensure(factor.is_finite() && *factor > 1.0, || {
                             format!("increase.factor must be greater than 1, got {factor}")
                         })?;
+                        not_huge("increase.factor", *factor)?;
                         if let Some(ca) = congestion_avoidance {
                             let name = "increase.congestion_avoidance";
                             fraction(
@@ -134,22 +178,23 @@ impl RateConfig {
                                 false,
                             )?;
                             positive(&format!("{name}.additive_fraction"), ca.additive_fraction)?;
-                            fraction(
-                                &format!("{name}.failure_rate_alpha"),
-                                ca.failure_rate_alpha,
-                                false,
-                            )?;
+                            weight(&format!("{name}.failure_rate_alpha"), ca.failure_rate_alpha)?;
                         }
                     }
                 }
                 if let Some(c) = cooldown {
+                    ticks("cooldown.min_ticks", c.min_ticks)?;
                     non_negative("cooldown.recovery_multiplier", c.recovery_multiplier)?;
+                    if let Some(delay) = c.feedback_delay {
+                        duration("cooldown.feedback_delay", delay)?;
+                    }
                 }
                 if let Some(f) = floor {
                     fraction("floor.fraction", f.fraction, true)?;
                     ensure(!f.window.is_zero(), || {
                         "floor.window must be longer than zero".into()
                     })?;
+                    duration("floor.window", f.window)?;
                 }
                 if let Some(l) = rate_change_limits {
                     positive("rate_change_limits.max_increase_pct", l.max_increase_pct)?;
@@ -171,6 +216,15 @@ impl ConstraintConfig {
         match self {
             ConstraintConfig::Threshold(t) => &t.id,
             ConstraintConfig::Setpoint(s) => &s.id,
+        }
+    }
+}
+
+impl MetricRef {
+    fn check(&self) -> Check {
+        match self {
+            MetricRef::Internal(_) => Ok(()),
+            MetricRef::External(ext) => ticks("metric.stale_after_ticks", ext.stale_after_ticks),
         }
     }
 }
@@ -207,7 +261,8 @@ impl ThresholdConstraintConfig {
                      add a warmup block or use an absolute threshold"
                         .into()
                 })?;
-                ensure(b.multiplier.is_finite() && b.multiplier > 1.0, || {
+                positive("threshold_from_baseline.multiplier", b.multiplier)?;
+                ensure(b.multiplier > 1.0, || {
                     format!(
                         "threshold_from_baseline.multiplier must be greater than 1, got {}",
                         b.multiplier
@@ -219,10 +274,12 @@ impl ThresholdConstraintConfig {
                 )?;
             }
         }
+        self.metric.check()?;
         check_smoother(self.smoother.as_ref())?;
         ensure(self.persistence >= 1, || {
             "persistence must be at least 1".into()
         })?;
+        ticks("persistence", self.persistence)?;
         if let Some(cap) = self.self_caused_cap {
             positive("self_caused_cap", cap)?;
         }
@@ -256,10 +313,17 @@ impl SetpointConstraintConfig {
                 "a Setpoint on {m:?} is not supported; use a Threshold constraint"
             ));
         }
+        self.metric.check()?;
         positive("target", self.target)?;
         check_smoother(self.smoother.as_ref())?;
         match self.gains {
-            GainsConfig::Auto { smoothing, .. } => fraction("gains.smoothing", smoothing, false),
+            GainsConfig::Auto {
+                autotune_duration,
+                smoothing,
+            } => {
+                duration("gains.autotune_duration", autotune_duration)?;
+                weight("gains.smoothing", smoothing)
+            }
             GainsConfig::Manual { kp, ki, kd } => {
                 non_negative("gains.kp", kp)?;
                 positive("gains.ki", ki).map_err(|e| {
@@ -274,9 +338,9 @@ impl SetpointConstraintConfig {
 fn check_smoother(smoother: Option<&SmootherConfig>) -> Check {
     match smoother {
         None | Some(SmootherConfig::None) => Ok(()),
-        Some(SmootherConfig::Ema { alpha }) => fraction("smoother.alpha", *alpha, false),
-        Some(SmootherConfig::Median { size }) => {
-            ensure(*size >= 1, || "smoother.size must be at least 1".into())
-        }
+        Some(SmootherConfig::Ema { alpha }) => weight("smoother.alpha", *alpha),
+        Some(SmootherConfig::Median { size }) => ensure((1..=MAX_MEDIAN).contains(size), || {
+            format!("smoother.size must be between 1 and {MAX_MEDIAN}, got {size}")
+        }),
     }
 }

@@ -104,26 +104,32 @@ pub fn run(
         },
     )?;
 
-    // Build plugin config: read the file locally and embed it for agents
-    let plugin_config = if let Some(ref plugin_path) = plugin {
-        let ptype = detect_plugin_type(plugin_path, &plugin_type)?;
-        let source =
-            std::fs::read(plugin_path).context(format!("failed to read plugin: {plugin_path}"))?;
-        tracing::info!(
-            plugin = %plugin_path,
-            plugin_type = ?ptype,
-            size = source.len(),
-            "embedding plugin for distribution to agents"
-        );
-        Some(netanvil_types::PluginConfig {
-            plugin_type: ptype,
-            source,
-        })
-    } else {
-        None
-    };
+    // Embedded in the configuration so that agents can load it.
+    let plugin_config = plugin
+        .as_deref()
+        .map(|path| load_plugin(path, &plugin_type))
+        .transpose()?;
 
-    let mut config = TestConfig {
+    let protocol = build_protocol_config(
+        &url,
+        &ProtocolArgs {
+            payload: payload.as_deref(),
+            payload_hex: payload_hex.as_deref(),
+            payload_file: payload_file.as_deref(),
+            framing: &framing,
+            delimiter: None,
+            no_response,
+            mode: &mode,
+            request_size: request_size.as_deref(),
+            response_size: response_size.as_deref(),
+            latency_us: None,
+            error_rate: None,
+            dns_domains: dns_domains.as_deref(),
+            dns_query_type: &dns_query_type,
+        },
+    )?;
+
+    let config = TestConfig {
         targets: url,
         method,
         duration,
@@ -142,70 +148,12 @@ pub fn run(
         bandwidth_limit_bps: None,
         http_version,
         plugin: plugin_config,
+        protocol,
         response_signal_headers: parse_response_signals(&response_signals)?,
         health_sample_rate,
         control_trace,
         ..Default::default()
     };
-
-    // Detect protocol from URLs and populate config.protocol for TCP/UDP
-    let protocol = detect_protocol(&config.targets);
-    match protocol {
-        DetectedProtocol::Tcp => {
-            let tcp_payload = resolve_payload(&payload, &payload_hex, &payload_file)
-                .context("invalid TCP payload")?;
-            let _tcp_mode = parse_tcp_mode(&mode).context("invalid --mode")?;
-            let req_size_dist = match &request_size {
-                Some(s) => parse_u16_distribution(s).context("invalid --request-size")?,
-                None => netanvil_types::ValueDistribution::Fixed(tcp_payload.len() as u16),
-            };
-            let resp_size_dist = match &response_size {
-                Some(s) => parse_u32_distribution(s).context("invalid --response-size")?,
-                None => match &req_size_dist {
-                    netanvil_types::ValueDistribution::Fixed(n) => {
-                        netanvil_types::ValueDistribution::Fixed(*n as u32)
-                    }
-                    _ => netanvil_types::ValueDistribution::Fixed(tcp_payload.len() as u32),
-                },
-            };
-            config.protocol = Some(netanvil_types::ProtocolConfig::Tcp {
-                mode: mode.clone(),
-                payload_hex: encode_hex(&tcp_payload),
-                framing: framing.clone(),
-                request_size: req_size_dist,
-                response_size: resp_size_dist,
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Udp => {
-            let udp_payload = resolve_payload(&payload, &payload_hex, &payload_file)
-                .context("invalid UDP payload")?;
-            config.protocol = Some(netanvil_types::ProtocolConfig::Udp {
-                payload_hex: encode_hex(&udp_payload),
-                expect_response: !no_response,
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Dns => {
-            let domains = dns_domains.as_deref().unwrap_or("example.com");
-            config.protocol = Some(netanvil_types::ProtocolConfig::Dns {
-                domains: domains.to_string(),
-                query_type: dns_query_type.clone(),
-                recursion: true,
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Redis => {
-            config.protocol = Some(netanvil_types::ProtocolConfig::Redis {
-                password: None,
-                db: None,
-                command: "PING".into(),
-                args: vec![],
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Http => {}
-    }
 
     let tls_config = match (&tls_ca, &tls_cert, &tls_key) {
         (Some(ca), Some(cert), Some(key)) => Some(netanvil_types::TlsConfig {
@@ -243,7 +191,9 @@ pub fn run(
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
 
     let queue = TestQueue::new(store);
-    let test_id = queue.enqueue_config(config, summary);
+    let test_id = queue
+        .enqueue_config(config, summary)
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {

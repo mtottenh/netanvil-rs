@@ -2700,39 +2700,51 @@ dependencies = [
 ]
 
 [[package]]
-name = "netanvil-api"
+name = "netanvil-agent"
 version = "0.1.36"
 dependencies = [
  "axum",
  "axum-server",
- "compio",
  "flume 0.11.1",
  "hostname",
- "http",
+ "netanvil-api",
  "netanvil-core",
- "netanvil-dns",
- "netanvil-http",
- "netanvil-metrics",
- "netanvil-plugin",
- "netanvil-plugin-luajit",
- "netanvil-plugin-v8",
  "netanvil-proto",
- "netanvil-redis",
- "netanvil-tcp",
+ "netanvil-runner",
  "netanvil-test-servers",
  "netanvil-types",
- "netanvil-udp",
  "pin-project-lite",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tower",
  "tracing",
+ "x509-parser",
+]
+
+[[package]]
+name = "netanvil-api"
+version = "0.1.36"
+dependencies = [
+ "axum",
+ "compio",
+ "flume 0.11.1",
+ "netanvil-core",
+ "netanvil-http",
+ "netanvil-metrics",
+ "netanvil-proto",
+ "netanvil-test-servers",
+ "netanvil-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "utoipa",
  "utoipa-scalar",
- "x509-parser",
 ]
 
 [[package]]
@@ -2743,20 +2755,12 @@ dependencies = [
  "clap",
  "flume 0.11.1",
  "mlua",
+ "netanvil-agent",
  "netanvil-api",
  "netanvil-core",
  "netanvil-distributed",
- "netanvil-dns",
- "netanvil-events",
- "netanvil-harness",
- "netanvil-http",
- "netanvil-metrics",
- "netanvil-plugin",
- "netanvil-plugin-luajit",
- "netanvil-redis",
- "netanvil-tcp",
+ "netanvil-runner",
  "netanvil-types",
- "netanvil-udp",
  "rustls",
  "serde",
  "serde_json",
@@ -2796,7 +2800,7 @@ dependencies = [
  "axum",
  "flume 0.11.1",
  "futures",
- "netanvil-api",
+ "netanvil-agent",
  "netanvil-core",
  "netanvil-dns",
  "netanvil-http",
@@ -2839,27 +2843,6 @@ dependencies = [
  "netanvil-types",
  "rand 0.8.8",
  "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "netanvil-harness"
-version = "0.1.36"
-dependencies = [
- "anyhow",
- "flume 0.11.1",
- "netanvil-api",
- "netanvil-core",
- "netanvil-distributed",
- "netanvil-dns",
- "netanvil-http",
- "netanvil-plugin",
- "netanvil-plugin-luajit",
- "netanvil-plugin-v8",
- "netanvil-tcp",
- "netanvil-types",
- "netanvil-udp",
- "serde_json",
  "tracing",
 ]
 
@@ -2914,8 +2897,10 @@ dependencies = [
  "criterion",
  "http",
  "netanvil-plugin-luajit",
+ "netanvil-sampling",
  "netanvil-types",
  "postcard",
+ "rand 0.8.8",
  "rhai",
  "serde",
  "serde_json",
@@ -2975,6 +2960,29 @@ dependencies = [
  "compio",
  "netanvil-types",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "netanvil-runner"
+version = "0.1.36"
+dependencies = [
+ "flume 0.11.1",
+ "netanvil-core",
+ "netanvil-dns",
+ "netanvil-events",
+ "netanvil-http",
+ "netanvil-plugin",
+ "netanvil-plugin-luajit",
+ "netanvil-plugin-v8",
+ "netanvil-redis",
+ "netanvil-tcp",
+ "netanvil-test-servers",
+ "netanvil-types",
+ "netanvil-udp",
+ "postcard",
+ "serde_json",
+ "tempfile",
  "tracing",
 ]
 
@@ -3705,7 +3713,9 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",

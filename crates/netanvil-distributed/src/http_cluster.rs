@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use netanvil_proto::AgentMetrics;
+use netanvil_proto::{AgentMetrics, ApiResponse};
 use netanvil_types::{
     MetricsFetcher, NetAnvilError, NodeCommander, NodeDiscovery, NodeId, NodeInfo, NodeState,
     RemoteMetrics, TestConfig, TlsConfig,
@@ -121,13 +121,14 @@ impl HttpNodeCommander {
 impl NodeCommander for HttpNodeCommander {
     async fn start_test(&self, node: &NodeInfo, config: &TestConfig) -> Result<(), NetAnvilError> {
         let url = format!("http://{}/test/start", node.addr);
-        self.client
+        let response = self
+            .client
             .post(&url)
             .json(config)
             .send()
             .await
             .map_err(|e| NetAnvilError::Other(format!("start_test {}: {e}", node.id)))?;
-        Ok(())
+        check_started(node, response).await
     }
 
     async fn set_rate(&self, node: &NodeInfo, rps: f64) -> Result<(), NetAnvilError> {
@@ -152,6 +153,22 @@ impl NodeCommander for HttpNodeCommander {
     }
 }
 
+/// An agent answers a test it will not run with an error status and the reason.
+async fn check_started(node: &NodeInfo, response: reqwest::Response) -> Result<(), NetAnvilError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let reason = match response.json::<ApiResponse>().await {
+        Ok(ApiResponse { error: Some(e), .. }) => e,
+        _ => "no reason given".into(),
+    };
+    Err(NetAnvilError::Other(format!(
+        "agent {} did not start the test ({status}): {reason}",
+        node.id
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // mTLS implementations
 // ---------------------------------------------------------------------------
@@ -171,13 +188,14 @@ impl MtlsNodeCommander {
 impl NodeCommander for MtlsNodeCommander {
     async fn start_test(&self, node: &NodeInfo, config: &TestConfig) -> Result<(), NetAnvilError> {
         let url = format!("https://{}/test/start", node.addr);
-        self.client
+        let response = self
+            .client
             .post(&url)
             .json(config)
             .send()
             .await
             .map_err(|e| NetAnvilError::Other(format!("mTLS start_test {}: {e}", node.id)))?;
-        Ok(())
+        check_started(node, response).await
     }
 
     async fn set_rate(&self, node: &NodeInfo, rps: f64) -> Result<(), NetAnvilError> {

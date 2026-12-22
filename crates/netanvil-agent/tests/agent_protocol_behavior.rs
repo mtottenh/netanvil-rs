@@ -8,8 +8,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use netanvil_api::AgentServer;
-use netanvil_types::{ConnectionConfig, ProtocolConfig, RateConfig, TestConfig};
+use netanvil_agent::AgentServer;
+use netanvil_types::{
+    ConnectionConfig, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpProtocolConfig,
+};
 
 // ---------------------------------------------------------------------------
 // Simple HTTP client helpers (same pattern as api_behavior.rs)
@@ -89,20 +91,13 @@ fn parse_http_response(raw: &str) -> (u16, String) {
     (status_code, body)
 }
 
-// ---------------------------------------------------------------------------
-// Helper: start an agent on a given port, returning a join handle.
-// The agent thread exits when the server is stopped.
-// ---------------------------------------------------------------------------
-
-fn start_agent(port: u16) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name(format!("agent-{port}"))
-        .spawn(move || {
-            let server =
-                AgentServer::new(&format!("127.0.0.1:{port}"), 1, None).expect("start agent");
-            server.run();
-        })
-        .unwrap()
+/// Start an agent on a free port and return its address. It serves until the
+/// process exits.
+fn start_agent() -> String {
+    let server = AgentServer::new("127.0.0.1:0", 1, None).expect("start agent");
+    let addr = server.local_addr().unwrap().to_string();
+    std::thread::spawn(move || server.run());
+    addr
 }
 
 // ---------------------------------------------------------------------------
@@ -114,7 +109,7 @@ fn make_tcp_config(
     mode: &str,
     rps: f64,
     duration_secs: u64,
-    payload_hex: &str,
+    payload: &[u8],
     request_size: u16,
     response_size: u32,
 ) -> TestConfig {
@@ -129,13 +124,13 @@ fn make_tcp_config(
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp {
-            mode: mode.to_string(),
-            payload_hex: payload_hex.to_string(),
-            framing: "raw".to_string(),
+        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+            mode: mode.parse().unwrap(),
+            payload: payload.to_vec(),
             request_size: netanvil_types::ValueDistribution::Fixed(request_size),
             response_size: netanvil_types::ValueDistribution::Fixed(response_size),
-        }),
+            ..Default::default()
+        })),
         ..Default::default()
     }
 }
@@ -169,22 +164,11 @@ fn poll_metrics_until_requests(api_addr: &str, timeout: Duration) -> serde_json:
 #[test]
 fn agent_runs_tcp_rr_test() {
     let tcp_server = netanvil_test_servers::tcp::start_tcp_echo();
-    let agent_port = 18090;
-    let _agent = start_agent(agent_port);
-    std::thread::sleep(Duration::from_millis(300));
+    let api_addr = start_agent();
 
-    let config = make_tcp_config(
-        tcp_server.addr,
-        "rr",
-        50.0,
-        3,
-        "48454c4c4f", // "HELLO"
-        5,
-        5,
-    );
+    let config = make_tcp_config(tcp_server.addr, "rr", 50.0, 3, b"HELLO", 5, 5);
 
     let config_json = serde_json::to_string(&config).unwrap();
-    let api_addr = format!("127.0.0.1:{agent_port}");
 
     let (status, _body) = http_post_json(&api_addr, "/test/start", &config_json);
     assert_eq!(status, 200, "expected 200 from /test/start");
@@ -208,9 +192,7 @@ fn agent_runs_tcp_rr_test() {
 #[test]
 fn agent_runs_tcp_sink_test() {
     let tcp_server = netanvil_test_servers::tcp::start_tcp_echo();
-    let agent_port = 18091;
-    let _agent = start_agent(agent_port);
-    std::thread::sleep(Duration::from_millis(300));
+    let api_addr = start_agent();
 
     let config = TestConfig {
         targets: vec![format!("tcp://{}", tcp_server.addr)],
@@ -223,18 +205,17 @@ fn agent_runs_tcp_sink_test() {
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp {
-            mode: "sink".to_string(),
-            payload_hex: "AABBCCDD".to_string(),
-            framing: "raw".to_string(),
+        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+            mode: "sink".parse().unwrap(),
+            payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
             request_size: netanvil_types::ValueDistribution::Fixed(1024),
             response_size: netanvil_types::ValueDistribution::Fixed(0),
-        }),
+            ..Default::default()
+        })),
         ..Default::default()
     };
 
     let config_json = serde_json::to_string(&config).unwrap();
-    let api_addr = format!("127.0.0.1:{agent_port}");
 
     let (status, _body) = http_post_json(&api_addr, "/test/start", &config_json);
     assert_eq!(status, 200, "expected 200 from /test/start for sink mode");
@@ -253,9 +234,7 @@ fn agent_runs_tcp_sink_test() {
 #[test]
 fn agent_runs_tcp_source_test() {
     let tcp_server = netanvil_test_servers::tcp::start_tcp_echo();
-    let agent_port = 18092;
-    let _agent = start_agent(agent_port);
-    std::thread::sleep(Duration::from_millis(300));
+    let api_addr = start_agent();
 
     let config = TestConfig {
         targets: vec![format!("tcp://{}", tcp_server.addr)],
@@ -268,18 +247,16 @@ fn agent_runs_tcp_source_test() {
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp {
-            mode: "source".to_string(),
-            payload_hex: "".to_string(),
-            framing: "raw".to_string(),
+        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+            mode: "source".parse().unwrap(),
             request_size: netanvil_types::ValueDistribution::Fixed(0),
             response_size: netanvil_types::ValueDistribution::Fixed(1024),
-        }),
+            ..Default::default()
+        })),
         ..Default::default()
     };
 
     let config_json = serde_json::to_string(&config).unwrap();
-    let api_addr = format!("127.0.0.1:{agent_port}");
 
     let (status, _body) = http_post_json(&api_addr, "/test/start", &config_json);
     assert_eq!(status, 200, "expected 200 from /test/start for source mode");
@@ -298,9 +275,7 @@ fn agent_runs_tcp_source_test() {
 #[test]
 fn agent_runs_udp_test() {
     let udp_server = netanvil_test_servers::udp::start_udp_echo();
-    let agent_port = 18093;
-    let _agent = start_agent(agent_port);
-    std::thread::sleep(Duration::from_millis(300));
+    let api_addr = start_agent();
 
     let config = TestConfig {
         targets: vec![format!("udp://{}", udp_server.addr)],
@@ -313,15 +288,14 @@ fn agent_runs_udp_test() {
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Udp {
-            payload_hex: "48454c4c4f".to_string(), // "HELLO"
+        protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
+            payload: b"HELLO".to_vec(),
             expect_response: true,
-        }),
+        })),
         ..Default::default()
     };
 
     let config_json = serde_json::to_string(&config).unwrap();
-    let api_addr = format!("127.0.0.1:{agent_port}");
 
     let (status, _body) = http_post_json(&api_addr, "/test/start", &config_json);
     assert_eq!(status, 200, "expected 200 from /test/start for UDP test");
@@ -340,22 +314,11 @@ fn agent_runs_udp_test() {
 #[test]
 fn agent_tcp_rate_control() {
     let tcp_server = netanvil_test_servers::tcp::start_tcp_echo();
-    let agent_port = 18094;
-    let _agent = start_agent(agent_port);
-    std::thread::sleep(Duration::from_millis(300));
+    let api_addr = start_agent();
 
-    let config = make_tcp_config(
-        tcp_server.addr,
-        "rr",
-        50.0,
-        6,
-        "50494e47", // "PING"
-        4,
-        4,
-    );
+    let config = make_tcp_config(tcp_server.addr, "rr", 50.0, 6, b"PING", 4, 4);
 
     let config_json = serde_json::to_string(&config).unwrap();
-    let api_addr = format!("127.0.0.1:{agent_port}");
 
     let (status, _body) = http_post_json(&api_addr, "/test/start", &config_json);
     assert_eq!(status, 200, "expected 200 from /test/start");

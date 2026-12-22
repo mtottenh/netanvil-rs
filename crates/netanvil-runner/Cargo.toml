@@ -1,10 +1,10 @@
 [package]
-name = "netanvil-harness"
+name = "netanvil-runner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Test orchestration library for netanvil-rs load testing"
+description = "Turns a TestConfig into a running netanvil-rs load test"
 
 [dependencies]
 netanvil-types = { workspace = true }
@@ -13,15 +13,20 @@ netanvil-http = { workspace = true }
 netanvil-tcp = { workspace = true }
 netanvil-udp = { workspace = true }
 netanvil-dns = { workspace = true }
-netanvil-api = { workspace = true }
-netanvil-distributed = { workspace = true }
+netanvil-redis = { workspace = true }
+netanvil-events = { workspace = true }
 netanvil-plugin = { workspace = true }
 netanvil-plugin-luajit = { workspace = true }
 netanvil-plugin-v8 = { workspace = true, optional = true }
-anyhow = { workspace = true }
-tracing = { workspace = true }
 flume = { workspace = true }
-serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [features]
-v8 = ["netanvil-plugin-v8"]
+# JavaScript plugins. Off by default because V8 is large and slow to build.
+v8 = ["dep:netanvil-plugin-v8"]
+
+[dev-dependencies]
+netanvil-test-servers = { workspace = true }
+postcard = { version = "1", features = ["use-std"] }
+serde_json = { workspace = true }
+tempfile = "3"

@@ -1,0 +1,32 @@
+[package]
+name = "netanvil-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Remotely controllable netanvil-rs load test node"
+
+[dependencies]
+netanvil-types = { workspace = true }
+netanvil-core = { workspace = true }
+netanvil-proto = { workspace = true }
+netanvil-api = { workspace = true }
+netanvil-runner = { workspace = true }
+axum = { workspace = true }
+axum-server = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+flume = { workspace = true }
+tracing = { workspace = true }
+hostname = "0.4"
+rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
+x509-parser = "0.16"
+tower = "0.5"
+pin-project-lite = "0.2"
+
+[dev-dependencies]
+netanvil-test-servers = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+tempfile = "3"

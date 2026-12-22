@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_api::AgentServer;
+use netanvil_agent::AgentServer;
 use netanvil_distributed::{
     DistributedCoordinator, HttpMetricsFetcher, HttpNodeCommander, StaticDiscovery,
 };
-use netanvil_types::{ConnectionConfig, ProtocolConfig, RateConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, DnsProtocolConfig, ProtocolConfig, RateConfig, TestConfig};
 
 fn start_target_server() -> (SocketAddr, Arc<AtomicU64>) {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -51,15 +51,13 @@ fn start_target_server() -> (SocketAddr, Arc<AtomicU64>) {
     (addr, count)
 }
 
-fn start_agent(port: u16) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name(format!("agent-{port}"))
-        .spawn(move || {
-            let server =
-                AgentServer::new(&format!("127.0.0.1:{port}"), 1, None).expect("start agent");
-            server.run();
-        })
-        .unwrap()
+/// Start an agent on a free port and return its address. It serves until the
+/// process exits.
+fn start_agent() -> String {
+    let server = AgentServer::new("127.0.0.1:0", 1, None).expect("start agent");
+    let addr = server.local_addr().unwrap().to_string();
+    std::thread::spawn(move || server.run());
+    addr
 }
 
 fn make_test_config(target_addr: SocketAddr, rps: f64, duration_secs: u64) -> TestConfig {
@@ -82,15 +80,8 @@ fn distributed_test_with_two_agents() {
     // Start target server
     let (target_addr, server_count) = start_target_server();
 
-    // Start two agents on ephemeral ports
-    // Use high ports to avoid conflicts
-    let port1 = 19090;
-    let port2 = 19091;
-    let _agent1 = start_agent(port1);
-    let _agent2 = start_agent(port2);
-
-    // Give agents time to start
-    std::thread::sleep(Duration::from_millis(500));
+    let agent1 = start_agent();
+    let agent2 = start_agent();
 
     // Build config — duration must be long enough for agents to start generating
     // requests and for the distributed coordinator to fetch metrics (control_interval=1s).
@@ -98,10 +89,7 @@ fn distributed_test_with_two_agents() {
 
     // Build distributed coordinator
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![
-        format!("127.0.0.1:{port1}"),
-        format!("127.0.0.1:{port2}"),
-    ]));
+    let discovery = rt.block_on(StaticDiscovery::new(vec![agent1, agent2]));
     let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
     let commander = HttpNodeCommander::new(Duration::from_secs(10));
 
@@ -159,15 +147,13 @@ fn distributed_test_with_two_agents() {
 fn distributed_stop_terminates_all_agents() {
     let (target_addr, _server_count) = start_target_server();
 
-    let port = 19092;
-    let _agent = start_agent(port);
-    std::thread::sleep(Duration::from_millis(500));
+    let agent = start_agent();
 
     // Short test — verify the coordinator stops within the duration
     let config = make_test_config(target_addr, 100.0, 8);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![format!("127.0.0.1:{port}")]));
+    let discovery = rt.block_on(StaticDiscovery::new(vec![agent]));
     let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
     let commander = HttpNodeCommander::new(Duration::from_secs(10));
     let rate_controller = Box::new(netanvil_core::StaticRateController::new(100.0));
@@ -199,11 +185,8 @@ fn distributed_dns_test_with_two_agents() {
     let dns_server = netanvil_test_servers::dns::start_dns_echo();
 
     // Start two agents
-    let port1 = 19093;
-    let port2 = 19094;
-    let _agent1 = start_agent(port1);
-    let _agent2 = start_agent(port2);
-    std::thread::sleep(Duration::from_millis(500));
+    let agent1 = start_agent();
+    let agent2 = start_agent();
 
     // Build DNS test config
     let config = TestConfig {
@@ -217,19 +200,15 @@ fn distributed_dns_test_with_two_agents() {
         },
         control_interval: Duration::from_secs(1),
         error_status_threshold: 0,
-        protocol: Some(ProtocolConfig::Dns {
-            domains: "example.com,test.com,foo.bar".to_string(),
-            query_type: "A".to_string(),
-            recursion: true,
-        }),
+        protocol: Some(ProtocolConfig::Dns(DnsProtocolConfig {
+            domains: vec!["example.com".into(), "test.com".into(), "foo.bar".into()],
+            ..Default::default()
+        })),
         ..Default::default()
     };
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![
-        format!("127.0.0.1:{port1}"),
-        format!("127.0.0.1:{port2}"),
-    ]));
+    let discovery = rt.block_on(StaticDiscovery::new(vec![agent1, agent2]));
     let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
     let commander = HttpNodeCommander::new(Duration::from_secs(10));
     let rate_controller = Box::new(netanvil_core::StaticRateController::new(200.0));
@@ -273,4 +252,28 @@ fn distributed_dns_test_with_two_agents() {
             m.total_requests
         );
     }
+}
+
+#[test]
+fn an_agent_that_refuses_a_test_is_a_failed_start() {
+    use netanvil_types::{NodeCommander, NodeDiscovery};
+
+    let agent = start_agent();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let error = rt.block_on(async {
+        let nodes = StaticDiscovery::new(vec![agent]).await.discover().await;
+        let config = TestConfig {
+            plugin: Some(netanvil_types::PluginConfig {
+                plugin_type: netanvil_types::PluginType::Lua,
+                source: b"function generate(".to_vec(),
+            }),
+            ..make_test_config(([127, 0, 0, 1], 9).into(), 1.0, 1)
+        };
+        HttpNodeCommander::new(Duration::from_secs(10))
+            .start_test(&nodes[0], &config)
+            .await
+            .unwrap_err()
+            .to_string()
+    });
+    assert!(error.contains("400") && error.contains("Lua"), "{error}");
 }

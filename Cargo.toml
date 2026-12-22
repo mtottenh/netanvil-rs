@@ -8,6 +8,7 @@ members = [
     "crates/netanvil-core",
     "crates/netanvil-http",
     "crates/netanvil-api",
+    "crates/netanvil-agent",
     "crates/netanvil-distributed",
     "crates/netanvil-plugin",
     "crates/netanvil-plugin-luajit",
@@ -19,7 +20,7 @@ members = [
     "crates/netanvil-redis",
     "crates/netanvil-events",
     "crates/netanvil-test-servers",
-    "crates/netanvil-harness",
+    "crates/netanvil-runner",
     "crates/netanvil-cli",
 ]
 
@@ -39,10 +40,11 @@ default-members = [
     "crates/netanvil-events",
     "crates/netanvil-test-servers",
     "crates/netanvil-api",
+    "crates/netanvil-agent",
     "crates/netanvil-distributed",
     "crates/netanvil-plugin",
     "crates/netanvil-plugin-luajit",
-    "crates/netanvil-harness",
+    "crates/netanvil-runner",
     "crates/netanvil-cli",
 ]
 
@@ -120,6 +122,7 @@ netanvil-sampling = { path = "crates/netanvil-sampling" }
 netanvil-metrics = { path = "crates/netanvil-metrics" }
 netanvil-core = { path = "crates/netanvil-core" }
 netanvil-http = { path = "crates/netanvil-http" }
+netanvil-agent = { path = "crates/netanvil-agent" }
 netanvil-api = { path = "crates/netanvil-api" }
 netanvil-distributed = { path = "crates/netanvil-distributed" }
 netanvil-plugin = { path = "crates/netanvil-plugin" }
@@ -132,7 +135,7 @@ netanvil-udp = { path = "crates/netanvil-udp" }
 netanvil-dns = { path = "crates/netanvil-dns" }
 netanvil-redis = { path = "crates/netanvil-redis" }
 netanvil-test-servers = { path = "crates/netanvil-test-servers" }
-netanvil-harness = { path = "crates/netanvil-harness" }
+netanvil-runner = { path = "crates/netanvil-runner" }
 netanvil-cli = { path = "crates/netanvil-cli" }
 
 [profile.release]

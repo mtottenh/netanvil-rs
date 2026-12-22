@@ -101,7 +101,6 @@ fn parse_http_response(raw: &str) -> (u16, String) {
 
 fn with_api_test(
     target_addr: SocketAddr,
-    api_port: u16,
     duration: Duration,
     rps: f64,
     verify: impl FnOnce(&str) + Send + 'static,
@@ -109,13 +108,9 @@ fn with_api_test(
     let shared_state = SharedState::new();
     let (ext_cmd_tx, ext_cmd_rx) = flume::unbounded();
 
-    let server = ControlServer::new(api_port, shared_state.clone(), ext_cmd_tx).unwrap();
+    let server = ControlServer::new(0, shared_state.clone(), ext_cmd_tx).unwrap();
+    let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();
-
-    // Give the server a moment to start
-    std::thread::sleep(Duration::from_millis(100));
-
-    let api_addr = format!("127.0.0.1:{api_port}");
 
     // Run verification in a background thread (the test body runs while the load test is active)
     let verify_handle = std::thread::spawn(move || {
@@ -169,7 +164,7 @@ fn http_test(
 #[test]
 fn get_status_returns_running() {
     let target = start_target_server();
-    with_api_test(target, 19001, Duration::from_secs(8), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(8), 50.0, |api_addr| {
         let (status, body) = http_get(api_addr, "/status");
         assert_eq!(status, 200);
 
@@ -183,7 +178,7 @@ fn get_status_returns_running() {
 #[test]
 fn get_metrics_returns_latency_data() {
     let target = start_target_server();
-    with_api_test(target, 19002, Duration::from_secs(8), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(8), 50.0, |api_addr| {
         let (status, body) = http_get(api_addr, "/metrics");
         assert_eq!(status, 200);
 
@@ -197,7 +192,7 @@ fn get_metrics_returns_latency_data() {
 #[test]
 fn put_rate_changes_target_rps() {
     let target = start_target_server();
-    with_api_test(target, 19003, Duration::from_secs(8), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(8), 50.0, |api_addr| {
         // Update rate
         let (status, body) = http_put(api_addr, "/rate", r#"{"rps": 200.0}"#);
         assert_eq!(status, 200);
@@ -224,10 +219,9 @@ fn post_stop_terminates_test_early() {
     let shared_state = SharedState::new();
     let (ext_cmd_tx, ext_cmd_rx) = flume::unbounded();
 
-    let api_port = 19004;
-    let server = ControlServer::new(api_port, shared_state.clone(), ext_cmd_tx).unwrap();
+    let server = ControlServer::new(0, shared_state.clone(), ext_cmd_tx).unwrap();
+    let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();
-    std::thread::sleep(Duration::from_millis(100));
 
     let config = TestConfig {
         targets: vec![format!("http://{}/", target)],
@@ -245,7 +239,7 @@ fn post_stop_terminates_test_early() {
     // Send stop after 2 seconds (must be > control_interval for coordinator to process)
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(2));
-        let _ = http_post(&format!("127.0.0.1:{api_port}"), "/stop");
+        let _ = http_post(&api_addr, "/stop");
     });
 
     let progress_state = shared_state.clone();
@@ -268,7 +262,7 @@ fn post_stop_terminates_test_early() {
 #[test]
 fn put_targets_accepted() {
     let target = start_target_server();
-    with_api_test(target, 19005, Duration::from_secs(5), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
         let (status, body) = http_put(
             api_addr,
             "/targets",
@@ -283,7 +277,7 @@ fn put_targets_accepted() {
 #[test]
 fn put_headers_accepted() {
     let target = start_target_server();
-    with_api_test(target, 19006, Duration::from_secs(5), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
         let (status, body) = http_put(
             api_addr,
             "/headers",
@@ -298,7 +292,7 @@ fn put_headers_accepted() {
 #[test]
 fn not_found_for_unknown_path() {
     let target = start_target_server();
-    with_api_test(target, 19007, Duration::from_secs(5), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
         let (status, body) = http_get(api_addr, "/nonexistent");
         assert_eq!(status, 404);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -309,7 +303,7 @@ fn not_found_for_unknown_path() {
 #[test]
 fn put_rate_rejects_invalid_json() {
     let target = start_target_server();
-    with_api_test(target, 19008, Duration::from_secs(5), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
         let (status, body) = http_put(api_addr, "/rate", "not json");
         assert_eq!(status, 400);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();

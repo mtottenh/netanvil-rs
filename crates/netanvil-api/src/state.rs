@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use netanvil_core::ProgressUpdate;
 use netanvil_proto::{MetricsView, TestStatus};
+use netanvil_types::Protocol;
 
 /// Shared state between the coordinator and HTTP server.
 /// Written by the coordinator's on_progress callback, read by GET endpoints.
@@ -20,6 +21,8 @@ struct SharedStateInner {
     pub pushed_signals: Vec<(String, f64)>,
     /// Node identifier, included as a label in Prometheus metrics.
     pub node_id: Option<String>,
+    /// Protocol of the running test, which decides what a target looks like.
+    pub protocol: Option<Protocol>,
 }
 
 impl Default for SharedState {
@@ -38,6 +41,20 @@ impl SharedState {
     /// Set the node identifier for Prometheus metric labels.
     pub fn set_node_id(&self, id: String) {
         self.inner.lock().unwrap().node_id = Some(id);
+    }
+
+    /// Set the protocol of the test that is about to run.
+    pub fn set_protocol(&self, protocol: Protocol) {
+        self.inner.lock().unwrap().protocol = Some(protocol);
+    }
+
+    /// The protocol of the running test. HTTP unless set.
+    pub fn protocol(&self) -> Protocol {
+        self.inner
+            .lock()
+            .unwrap()
+            .protocol
+            .unwrap_or(Protocol::Http)
     }
 
     /// Get the node identifier (if set).

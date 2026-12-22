@@ -5,21 +5,22 @@
 
 use std::time::Duration;
 
-use netanvil_api::AgentServer;
+use netanvil_agent::AgentServer;
 use netanvil_distributed::{
     DistributedCoordinator, HttpMetricsFetcher, HttpNodeCommander, StaticDiscovery,
 };
-use netanvil_types::{ConnectionConfig, ProtocolConfig, RateConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, ProtocolConfig, RateConfig, TcpProtocolConfig, TcpTestMode, TestConfig,
+    UdpProtocolConfig,
+};
 
-fn start_agent(port: u16) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name(format!("agent-{port}"))
-        .spawn(move || {
-            let server =
-                AgentServer::new(&format!("127.0.0.1:{port}"), 1, None).expect("start agent");
-            server.run();
-        })
-        .unwrap()
+/// Start an agent on a free port and return its address. It serves until the
+/// process exits.
+fn start_agent() -> String {
+    let server = AgentServer::new("127.0.0.1:0", 1, None).expect("start agent");
+    let addr = server.local_addr().unwrap().to_string();
+    std::thread::spawn(move || server.run());
+    addr
 }
 
 fn make_tcp_test_config(
@@ -38,13 +39,13 @@ fn make_tcp_test_config(
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp {
-            mode: "rr".to_string(),
-            payload_hex: "50494e47".to_string(), // "PING"
-            framing: "raw".to_string(),
+        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+            mode: TcpTestMode::RR,
+            payload: b"PING".to_vec(),
             request_size: netanvil_types::ValueDistribution::Fixed(4),
             response_size: netanvil_types::ValueDistribution::Fixed(4),
-        }),
+            ..Default::default()
+        })),
         ..Default::default()
     }
 }
@@ -53,21 +54,13 @@ fn make_tcp_test_config(
 fn distributed_tcp_test_with_two_agents() {
     let tcp_server = netanvil_test_servers::tcp::start_tcp_echo();
 
-    let port1 = 19190;
-    let port2 = 19191;
-    let _agent1 = start_agent(port1);
-    let _agent2 = start_agent(port2);
-
-    // Give agents time to start
-    std::thread::sleep(Duration::from_millis(500));
+    let agent1 = start_agent();
+    let agent2 = start_agent();
 
     let config = make_tcp_test_config(tcp_server.addr, 100.0, 8);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![
-        format!("127.0.0.1:{port1}"),
-        format!("127.0.0.1:{port2}"),
-    ]));
+    let discovery = rt.block_on(StaticDiscovery::new(vec![agent1, agent2]));
     let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
     let commander = HttpNodeCommander::new(Duration::from_secs(10));
     let rate_controller = Box::new(netanvil_core::StaticRateController::new(100.0));
@@ -114,10 +107,8 @@ fn distributed_tcp_test_with_two_agents() {
 fn distributed_udp_test_with_two_agents() {
     let udp_server = netanvil_test_servers::udp::start_udp_echo();
 
-    let port1 = 19192;
-    let port2 = 19193;
-    let _agent1 = start_agent(port1);
-    let _agent2 = start_agent(port2);
+    let agent1 = start_agent();
+    let agent2 = start_agent();
 
     std::thread::sleep(Duration::from_millis(500));
 
@@ -132,18 +123,15 @@ fn distributed_udp_test_with_two_agents() {
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Udp {
-            payload_hex: "48454c4c4f".to_string(), // "HELLO"
+        protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
+            payload: b"HELLO".to_vec(),
             expect_response: true,
-        }),
+        })),
         ..Default::default()
     };
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![
-        format!("127.0.0.1:{port1}"),
-        format!("127.0.0.1:{port2}"),
-    ]));
+    let discovery = rt.block_on(StaticDiscovery::new(vec![agent1, agent2]));
     let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
     let commander = HttpNodeCommander::new(Duration::from_secs(10));
     let rate_controller = Box::new(netanvil_core::StaticRateController::new(80.0));
@@ -183,14 +171,12 @@ fn distributed_udp_test_with_two_agents() {
 fn distributed_tcp_test_completes_within_duration() {
     let tcp_server = netanvil_test_servers::tcp::start_tcp_echo();
 
-    let port = 19194;
-    let _agent = start_agent(port);
-    std::thread::sleep(Duration::from_millis(500));
+    let agent = start_agent();
 
     let config = make_tcp_test_config(tcp_server.addr, 50.0, 3);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![format!("127.0.0.1:{port}")]));
+    let discovery = rt.block_on(StaticDiscovery::new(vec![agent]));
     let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
     let commander = HttpNodeCommander::new(Duration::from_secs(10));
     let rate_controller = Box::new(netanvil_core::StaticRateController::new(50.0));

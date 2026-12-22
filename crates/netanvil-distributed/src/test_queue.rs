@@ -102,16 +102,19 @@ impl TestQueue {
     }
 
     /// Enqueue a test from a `TestSpec` (API path).
-    /// Converts to `TestConfig` immediately so validation happens at enqueue time.
+    /// Fails without queueing anything when the spec is not a valid test.
     pub fn enqueue(&self, spec: TestSpec) -> Result<TestId, String> {
         let config = spec.clone().into_config().map_err(|e| e.to_string())?;
         let summary = spec.summary();
+        config.validate().map_err(|e| e.to_string())?;
         Ok(self.enqueue_inner(config, Some(spec), summary))
     }
 
     /// Enqueue a test from a pre-built `TestConfig` (one-shot CLI path).
-    pub fn enqueue_config(&self, config: TestConfig, summary: String) -> TestId {
-        self.enqueue_inner(config, None, summary)
+    /// Fails without queueing anything when the configuration is not valid.
+    pub fn enqueue_config(&self, config: TestConfig, summary: String) -> Result<TestId, String> {
+        config.validate().map_err(|e| e.to_string())?;
+        Ok(self.enqueue_inner(config, None, summary))
     }
 
     fn enqueue_inner(&self, config: TestConfig, spec: Option<TestSpec>, summary: String) -> TestId {

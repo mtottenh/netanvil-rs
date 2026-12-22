@@ -162,6 +162,37 @@ fn create_test_with_invalid_duration_returns_400() {
 }
 
 #[test]
+fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
+    let (addr, _) = start_server();
+    for (body, expected) in [
+        (
+            r#"{"targets": [], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
+            "target",
+        ),
+        (
+            r#"{"targets": ["ftp://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
+            "ftp://x",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": -1}}"#,
+            "rps",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "method": "GE T",
+                "rate": {"type": "Static", "rps": 1}}"#,
+            "GE T",
+        ),
+    ] {
+        let (status, reply) = post(&addr, "/tests", body);
+        assert_eq!(status, 400, "{body}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{error:?} vs {expected:?}");
+    }
+    let (_, list) = get(&addr, "/tests");
+    assert_eq!(list["tests"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn list_tests_includes_created_test() {
     let (addr, _) = start_server();
     let (_, create_resp) = post(&addr, "/tests", &valid_spec_json());

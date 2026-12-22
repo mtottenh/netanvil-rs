@@ -1,3 +1,4 @@
+use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
@@ -34,23 +35,32 @@ pub struct ControlState {
 /// - `flume::Sender<WorkerCommand>` for injecting commands
 /// - `SharedState` (Arc<Mutex>) for reading live metrics
 pub struct ControlServer {
-    port: u16,
+    listener: TcpListener,
     shared_state: SharedState,
     command_tx: flume::Sender<WorkerCommand>,
 }
 
 impl ControlServer {
-    /// Create a new control server that will listen on the given port.
+    /// Listen on the given port, or on a free one if it is 0.
+    ///
+    /// Requests are answered once the server is spawned.
     pub fn new(
         port: u16,
         shared_state: SharedState,
         command_tx: flume::Sender<WorkerCommand>,
     ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        listener.set_nonblocking(true)?;
         Ok(Self {
-            port,
+            listener,
             shared_state,
             command_tx,
         })
+    }
+
+    /// The address that the server listens on.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
     }
 
     /// Spawn the server on a background thread.
@@ -76,11 +86,8 @@ impl ControlServer {
 
             let app = control_router(state);
 
-            let addr = format!("0.0.0.0:{}", self.port);
-            let listener = tokio::net::TcpListener::bind(&addr)
-                .await
-                .expect("bind control API");
-            tracing::info!("Control API listening on {addr}");
+            let listener = tokio::net::TcpListener::from_std(self.listener)
+                .expect("register control API listener");
             axum::serve(listener, app).await.expect("control API serve");
         });
     }
@@ -302,16 +309,12 @@ async fn put_targets(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    if body.targets.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiResponse::error("targets must not be empty")),
-        )
-            .into_response();
-    }
-    let _ = state
-        .command_tx
-        .send(WorkerCommand::UpdateTargets(body.targets));
+    let targets = match handlers::accept_targets(state.shared_state.protocol(), body.targets).await
+    {
+        Ok(targets) => targets,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ApiResponse::error(e))).into_response(),
+    };
+    let _ = state.command_tx.send(WorkerCommand::UpdateTargets(targets));
     Json(ApiResponse::success()).into_response()
 }
 

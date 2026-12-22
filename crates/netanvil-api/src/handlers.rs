@@ -1,4 +1,31 @@
+use netanvil_types::target::{check_target, resolve_targets};
+use netanvil_types::Protocol;
+
 use crate::state::SharedState;
+
+/// Check the targets of an update request for the running protocol.
+///
+/// Host names of the socket protocols are resolved here, off the request
+/// path, because a lookup would stall an I/O worker.
+pub async fn accept_targets(
+    protocol: Protocol,
+    targets: Vec<String>,
+) -> Result<Vec<String>, String> {
+    if targets.is_empty() {
+        return Err("targets must not be empty".into());
+    }
+    if protocol == Protocol::Http {
+        for target in &targets {
+            check_target(target, protocol).map_err(|e| e.to_string())?;
+        }
+        return Ok(targets);
+    }
+    let resolved = tokio::task::spawn_blocking(move || resolve_targets(&targets, protocol))
+        .await
+        .map_err(|e| format!("target lookup failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    Ok(resolved.iter().map(|addr| addr.to_string()).collect())
+}
 
 /// Build Prometheus text exposition body from shared state.
 pub fn build_prometheus_body(state: &SharedState) -> String {
@@ -272,4 +299,29 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn targets_are_checked_for_the_running_protocol() {
+        let accept = |protocol, target: &str| accept_targets(protocol, vec![target.into()]);
+
+        assert_eq!(
+            accept(Protocol::Http, "http://example.com/a").await,
+            Ok(vec!["http://example.com/a".into()])
+        );
+        assert_eq!(
+            accept(Protocol::Tcp, "tcp://127.0.0.1:80").await,
+            Ok(vec!["127.0.0.1:80".into()])
+        );
+        let resolved = accept(Protocol::Udp, "localhost:80").await.unwrap();
+        assert!(resolved[0].parse::<std::net::SocketAddr>().is_ok());
+
+        assert!(accept(Protocol::Http, "tcp://127.0.0.1:80").await.is_err());
+        assert!(accept(Protocol::Tcp, "127.0.0.1").await.is_err());
+        assert!(accept_targets(Protocol::Http, vec![]).await.is_err());
+    }
 }

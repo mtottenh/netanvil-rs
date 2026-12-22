@@ -98,6 +98,46 @@ pub enum ExecutionError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    /// The load generator itself could not issue the request. Says nothing
+    /// about the target.
+    #[error("client-side failure: {0}")]
+    Client(#[from] ClientError),
+
     #[error("{0}")]
     Other(String),
+}
+
+impl ExecutionError {
+    /// Whether the request failed before any of it reached the target.
+    ///
+    /// Such a request has no response latency. `timing.total` only says how
+    /// long the failure took to detect, so recording it in a latency histogram
+    /// would make an overloaded client or a dead target look fast.
+    ///
+    /// `Timeout` is not included because it can also strike after the request
+    /// was sent; consumers already have to keep timeouts out of histograms.
+    pub fn failed_before_send(&self) -> bool {
+        matches!(self, Self::Connect(_) | Self::Tls(_) | Self::Client(_))
+    }
+}
+
+/// Reasons the load generator could not issue a request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClientError {
+    /// Every connection the pool may open stayed busy for the whole request
+    /// timeout.
+    #[error("connection pool exhausted (limit of {limit} per core)")]
+    PoolExhausted { limit: usize },
+
+    /// No free local port (or local address) for a new connection.
+    #[error("local ports exhausted: {0}")]
+    PortsExhausted(String),
+
+    /// The process or system file descriptor limit was reached.
+    #[error("file descriptors exhausted: {0}")]
+    FdsExhausted(String),
+
+    /// The request cannot be expressed in the selected protocol.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
 }

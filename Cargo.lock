@@ -2908,6 +2908,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "netanvil-net"
+version = "0.1.36"
+dependencies = [
+ "compio",
+ "libc",
+ "netanvil-types",
+ "socket2",
+]
+
+[[package]]
 name = "netanvil-plugin"
 version = "0.1.36"
 dependencies = [
@@ -2980,13 +2990,16 @@ name = "netanvil-tcp"
 version = "0.1.36"
 dependencies = [
  "compio",
+ "futures",
+ "libc",
  "netanvil-core",
  "netanvil-metrics",
+ "netanvil-net",
  "netanvil-sampling",
  "netanvil-test-servers",
  "netanvil-types",
  "rand 0.8.8",
- "tracing",
+ "socket2",
 ]
 
 [[package]]

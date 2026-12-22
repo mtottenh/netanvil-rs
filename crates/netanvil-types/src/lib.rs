@@ -41,7 +41,8 @@ pub use metrics::{
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,
+    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext,
+    TimingBreakdown,
 };
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{

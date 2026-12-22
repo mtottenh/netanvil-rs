@@ -269,15 +269,12 @@ pub trait RateController {
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision;
     fn current_rate(&self) -> f64;
 
-    /// Override the target rate externally (e.g. from the control API).
-    /// The controller should adopt this as its new baseline.
-    /// Default: no-op (controller ignores external overrides).
-    fn set_rate(&mut self, _rps: f64) {}
-
-    /// Dynamically adjust the upper RPS bound.
-    /// Used by the Arbiter's progressive ceiling.
-    /// Default: no-op (controllers without max_rps ignore this).
-    fn set_max_rps(&mut self, _max_rps: f64) {}
+    /// Called when the coordinator stops holding the rate and hands control
+    /// back. `rps` is the rate the workers were actually running at.
+    /// Feedback controllers must continue from it instead of from the rate they
+    /// last chose. Default: no-op, for controllers whose schedule or fixed rate
+    /// stays authoritative.
+    fn resume_from(&mut self, _rps: f64) {}
 
     /// Return controller-specific state as key-value pairs for Prometheus.
     /// The distributed coordinator includes these in progress updates so

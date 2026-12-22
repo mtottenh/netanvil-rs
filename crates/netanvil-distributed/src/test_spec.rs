@@ -11,8 +11,9 @@ use std::time::{Duration, SystemTime};
 
 use netanvil_types::parse::parse_duration;
 use netanvil_types::{
-    BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig, GainsConfig, HttpVersion,
-    PluginConfig, ProtocolConfig, RateConfig, SchedulerConfig, SetpointConstraintConfig,
+    BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig, CooldownPolicyConfig,
+    FloorPolicyConfig, GainsConfig, HttpVersion, IncreasePolicyConfig, PluginConfig,
+    ProtocolConfig, RateChangeLimitsConfig, RateConfig, SchedulerConfig, SetpointConstraintConfig,
     TestConfig, WarmupConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -194,7 +195,9 @@ fn default_error_threshold() -> u16 {
 ///
 /// Mirrors `RateConfig` but uses `String` for durations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
+// One exists per submitted test, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum RateSpecConfig {
     Static {
         rps: f64,
@@ -210,24 +213,71 @@ pub enum RateSpecConfig {
         #[serde(default)]
         initial_rps: Option<f64>,
         constraints: Vec<ConstraintSpecConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        increase: Option<IncreasePolicyConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cooldown: Option<CooldownSpecConfig>,
+        /// Omitted: the default floor. `null`: no floor.
+        #[serde(
+            default,
+            deserialize_with = "floor_or_disabled",
+            skip_serializing_if = "Option::is_none"
+        )]
+        floor: Option<FloorSpecConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate_change_limits: Option<RateChangeLimitsConfig>,
     },
+}
+
+/// [`CooldownPolicyConfig`] with a human-readable duration string.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CooldownSpecConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ticks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_delay: Option<String>,
+}
+
+/// [`FloorPolicyConfig`] with a human-readable duration string.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorSpecConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+/// Only called when the field is present, so `None` here is an explicit `null`.
+fn floor_or_disabled<'de, D>(de: D) -> Result<Option<FloorSpecConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let floor = Option::<FloorSpecConfig>::deserialize(de)?;
+    Ok(Some(floor.unwrap_or(FloorSpecConfig {
+        fraction: Some(FloorPolicyConfig::disabled().fraction),
+        window: None,
+    })))
 }
 
 /// Warmup configuration with human-readable duration string.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WarmupSpecConfig {
     pub rps: f64,
     pub duration: String,
 }
 
 /// Gains configuration with human-readable duration string for auto-tune.
+/// Meaning, units and JSON rules are those of [`GainsConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, try_from = "RawGainsSpec")]
 pub enum GainsSpecConfig {
     Auto {
-        #[serde(default = "default_autotune_duration_str")]
         autotune_duration: String,
-        #[serde(default = "default_smoothing")]
         smoothing: f64,
     },
     Manual {
@@ -235,6 +285,41 @@ pub enum GainsSpecConfig {
         ki: f64,
         kd: f64,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGainsSpec {
+    kp: Option<f64>,
+    ki: Option<f64>,
+    kd: Option<f64>,
+    autotune_duration: Option<String>,
+    smoothing: Option<f64>,
+}
+
+impl TryFrom<RawGainsSpec> for GainsSpecConfig {
+    type Error = String;
+
+    fn try_from(raw: RawGainsSpec) -> Result<Self, String> {
+        let manual = raw.kp.is_some() || raw.ki.is_some() || raw.kd.is_some();
+        let auto = raw.autotune_duration.is_some() || raw.smoothing.is_some();
+        match (manual, auto) {
+            (true, true) => Err("gains: use either kp/ki/kd or \
+                                 autotune_duration/smoothing, not both"
+                .into()),
+            (true, false) => Ok(GainsSpecConfig::Manual {
+                kp: raw.kp.ok_or("gains: missing field `kp`")?,
+                ki: raw.ki.ok_or("gains: missing field `ki`")?,
+                kd: raw.kd.unwrap_or(0.0),
+            }),
+            (false, _) => Ok(GainsSpecConfig::Auto {
+                autotune_duration: raw
+                    .autotune_duration
+                    .unwrap_or_else(default_autotune_duration_str),
+                smoothing: raw.smoothing.unwrap_or_else(default_smoothing),
+            }),
+        }
+    }
 }
 
 impl Default for GainsSpecConfig {
@@ -254,12 +339,9 @@ fn default_smoothing() -> f64 {
     0.3
 }
 
-fn default_tracking_gain() -> f64 {
-    0.5
-}
-
 /// Setpoint constraint config with string-based durations for the spec layer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetpointSpecConstraintConfig {
     pub id: String,
     pub metric: netanvil_types::MetricRef,
@@ -268,8 +350,6 @@ pub struct SetpointSpecConstraintConfig {
     pub target: f64,
     #[serde(default)]
     pub gains: GainsSpecConfig,
-    #[serde(default = "default_tracking_gain")]
-    pub tracking_gain: f64,
 }
 
 /// Constraint config for the spec layer, with string-based durations.
@@ -307,6 +387,7 @@ impl TestSpec {
             .map_err(|e| SpecError(format!("invalid timeout: {e}")))?;
 
         let rate = convert_rate(self.rate)?;
+        rate.validate().map_err(|e| SpecError(e.to_string()))?;
 
         let mut connections = ConnectionConfig::default();
         connections.request_timeout = timeout;
@@ -386,7 +467,41 @@ fn convert_rate(spec: RateSpecConfig) -> Result<RateConfig, SpecError> {
             warmup,
             initial_rps,
             constraints,
+            increase,
+            cooldown,
+            floor,
+            rate_change_limits,
         } => {
+            let duration = |name: &str, s: &str| {
+                parse_duration(s).map_err(|e| SpecError(format!("invalid {name} '{s}': {e}")))
+            };
+            let cooldown = cooldown
+                .map(|c| -> Result<_, SpecError> {
+                    let default = CooldownPolicyConfig::default();
+                    Ok(CooldownPolicyConfig {
+                        min_ticks: c.min_ticks.unwrap_or(default.min_ticks),
+                        recovery_multiplier: c
+                            .recovery_multiplier
+                            .unwrap_or(default.recovery_multiplier),
+                        feedback_delay: c
+                            .feedback_delay
+                            .map(|d| duration("cooldown feedback_delay", &d))
+                            .transpose()?,
+                    })
+                })
+                .transpose()?;
+            let floor = floor
+                .map(|f| -> Result<_, SpecError> {
+                    let default = FloorPolicyConfig::default();
+                    Ok(FloorPolicyConfig {
+                        fraction: f.fraction.unwrap_or(default.fraction),
+                        window: match f.window {
+                            Some(w) => duration("floor window", &w)?,
+                            None => default.window,
+                        },
+                    })
+                })
+                .transpose()?;
             let warmup = match warmup {
                 Some(w) => {
                     let d = parse_duration(&w.duration)
@@ -407,10 +522,10 @@ fn convert_rate(spec: RateSpecConfig) -> Result<RateConfig, SpecError> {
                 warmup,
                 initial_rps,
                 constraints,
-                increase: None,
-                cooldown: None,
-                floor: None,
-                rate_change_limits: None,
+                increase,
+                cooldown,
+                floor,
+                rate_change_limits,
             })
         }
     }
@@ -429,7 +544,6 @@ fn convert_constraint_spec(spec: ConstraintSpecConfig) -> Result<ConstraintConfi
                 smoother: sc.smoother,
                 target: sc.target,
                 gains,
-                tracking_gain: sc.tracking_gain,
             }))
         }
     }
@@ -534,6 +648,10 @@ mod tests {
                 }),
                 initial_rps: None,
                 constraints: vec![],
+                increase: None,
+                cooldown: None,
+                floor: None,
+                rate_change_limits: None,
             },
             headers: vec![],
             num_cores: 0,
@@ -554,6 +672,127 @@ mod tests {
         let summary = spec.summary();
         assert!(summary.contains("Adaptive"), "got: {summary}");
         assert!(summary.contains("50000"), "got: {summary}");
+    }
+
+    #[test]
+    fn gains_spec_keeps_manual_gains_and_rejects_mixtures() {
+        let parse = |json: &str| serde_json::from_str::<GainsSpecConfig>(json);
+        let manual = parse(r#"{"kp": 0.3, "ki": 0.02}"#).unwrap();
+        assert!(matches!(
+            manual,
+            GainsSpecConfig::Manual { kp, ki, kd } if (kp, ki, kd) == (0.3, 0.02, 0.0)
+        ));
+        let again = parse(&serde_json::to_string(&manual).unwrap()).unwrap();
+        assert!(matches!(again, GainsSpecConfig::Manual { .. }));
+        assert!(matches!(parse("{}").unwrap(), GainsSpecConfig::Auto { .. }));
+        for bad in [
+            r#"{"kp": 0.3}"#,
+            r#"{"kp": 0.3, "ki": 0.02, "smoothing": 0.3}"#,
+            r#"{"kP": 0.3}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_rate_is_rejected_when_the_spec_is_converted() {
+        let spec: TestSpec = serde_json::from_value(serde_json::json!({
+            "targets": ["http://localhost"],
+            "duration": "60s",
+            "rate": { "type": "Adaptive",
+                      "bounds": { "min_rps": 100.0, "max_rps": 10.0 }, "constraints": [] },
+        }))
+        .unwrap();
+        let error = spec.into_config().unwrap_err().to_string();
+        assert!(error.contains("min_rps"), "{error}");
+    }
+
+    fn adaptive_spec(extra: serde_json::Value) -> Result<TestSpec, serde_json::Error> {
+        let mut rate = serde_json::json!({
+            "type": "Adaptive",
+            "bounds": { "min_rps": 1.0, "max_rps": 10.0 },
+            "constraints": [],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            rate[key] = value.clone();
+        }
+        serde_json::from_value(serde_json::json!({
+            "targets": ["http://localhost"], "duration": "60s", "rate": rate,
+        }))
+    }
+
+    #[test]
+    fn rate_policies_reach_the_controller_configuration() {
+        let policies = |extra| {
+            let spec = adaptive_spec(extra).unwrap();
+            // Queued specs are stored as JSON.
+            let json = serde_json::to_string(&spec).unwrap();
+            let spec: TestSpec = serde_json::from_str(&json).unwrap();
+            match spec.into_config().unwrap().rate {
+                RateConfig::Adaptive {
+                    increase,
+                    cooldown,
+                    floor,
+                    rate_change_limits,
+                    ..
+                } => (increase, cooldown, floor, rate_change_limits),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (increase, cooldown, floor, limits) = policies(serde_json::json!({
+            "increase": { "type": "Additive", "increment": 5.0 },
+            "cooldown": { "min_ticks": 4, "feedback_delay": "12s" },
+            "floor": { "window": "2m" },
+            "rate_change_limits": { "max_increase_pct": 0.1 },
+        }));
+        assert!(matches!(
+            increase,
+            Some(IncreasePolicyConfig::Additive { increment }) if increment == 5.0
+        ));
+        let cooldown = cooldown.unwrap();
+        assert_eq!(cooldown.min_ticks, 4);
+        assert_eq!(cooldown.feedback_delay, Some(Duration::from_secs(12)));
+        assert_eq!(cooldown.recovery_multiplier, 1.5);
+        let floor = floor.unwrap();
+        assert_eq!(floor.window, Duration::from_secs(120));
+        assert_eq!(floor.fraction, 0.8);
+        assert_eq!(limits.unwrap().max_increase_pct, 0.1);
+
+        let (increase, cooldown, floor, limits) = policies(serde_json::json!({}));
+        assert!(increase.is_none() && cooldown.is_none() && limits.is_none());
+        assert!(floor.is_none(), "omitted means default");
+        let (_, _, floor, _) = policies(serde_json::json!({ "floor": null }));
+        assert_eq!(floor.unwrap().fraction, 0.0, "null means disabled");
+    }
+
+    #[test]
+    fn mistakes_in_a_rate_spec_are_errors() {
+        for (extra, message) in [
+            (serde_json::json!({ "cooldwon": {} }), "cooldwon"),
+            (serde_json::json!({ "cooldown": { "ticks": 1 } }), "ticks"),
+            (serde_json::json!({ "floor": { "percent": 1 } }), "percent"),
+            (
+                serde_json::json!({ "warmup": { "rps": 5.0, "duration": "5s", "rate": 1 } }),
+                "rate",
+            ),
+        ] {
+            let error = adaptive_spec(extra.clone()).unwrap_err().to_string();
+            assert!(error.contains(message), "{extra}: {error}");
+        }
+        for (extra, message) in [
+            (
+                serde_json::json!({ "cooldown": { "feedback_delay": "soon" } }),
+                "feedback_delay 'soon'",
+            ),
+            (
+                serde_json::json!({ "floor": { "window": "soon" } }),
+                "floor window 'soon'",
+            ),
+        ] {
+            let spec = adaptive_spec(extra.clone()).unwrap();
+            let error = spec.into_config().unwrap_err().to_string();
+            assert!(error.contains(message), "{extra}: {error}");
+        }
     }
 
     #[test]

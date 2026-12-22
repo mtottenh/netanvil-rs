@@ -37,13 +37,10 @@ pub type GenericTransformerFactory<S> =
     Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send + Sync>;
 
 pub use command::{ScheduledRequest, TimerCommand, WorkerCommand, WorkerControl};
-pub use controller::builder::{build_arbiter, build_rate_controller};
+pub use controller::builder::{build_rate_controller, ControlTiming};
 pub use controller::clock::{self, Clock, SystemClock, TestClock};
 pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
-pub use controller::{
-    Arbiter, ArbiterConfig, CongestionAvoidanceConfig, IncreasePolicyConfig, RateChangeLimits,
-    StaticRateController, StepRateController,
-};
+pub use controller::{Arbiter, StaticRateController, StepRateController};
 pub use coordinator::Coordinator;
 pub use coordinator::ProgressUpdate;
 pub use engine::{GenericTestBuilder, TestOptions};

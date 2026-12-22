@@ -337,10 +337,9 @@ fn pushed_signals_reach_the_rate_controller() {
         target: 10.0,
         gains: GainsConfig::Manual {
             kp: 0.3,
-            ki: 0.01,
+            ki: 0.1,
             kd: 0.1,
         },
-        tracking_gain: 0.5,
     };
     let test = TestConfig {
         duration: Duration::from_secs(300),

@@ -8,6 +8,7 @@ pub mod coordinator;
 pub mod http_cluster;
 pub mod leader_api;
 pub mod leader_server;
+pub mod node_window;
 pub mod result_store;
 pub mod signal;
 pub mod test_queue;

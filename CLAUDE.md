@@ -32,7 +32,7 @@ cargo run --bin netanvil-cli -- [args] # Run CLI
 
 ```
 Coordinator (main thread, synchronous ~10-100Hz loop)
-  ├── Box<dyn RateController> (static, PID, step, composite PID)
+  ├── Box<dyn RateController> (static, step, adaptive arbiter)
   ├── AggregateMetrics (merged from per-core snapshots)
   ├── SaturationDetection (backpressure, scheduling delays)
   └── TimerThreadHandle + IoWorkerHandles
@@ -93,7 +93,7 @@ Control-plane trait:
 ### Extension Pattern
 
 Every advanced feature is a new trait implementation or a decorator:
-- PID/composite PID control → `impl RateController`
+- Rate control on a new kind of rule → `impl Constraint` (threshold and setpoint/PID constraints under the `Arbiter`)
 - Plugin generators → `impl RequestGenerator` (WASM, Lua, Hybrid, Rhai)
 - Connection policies → `impl RequestTransformer` (`ConnectionPolicyTransformer`)
 - eBPF profiling → decorator wrapping `RequestExecutor`

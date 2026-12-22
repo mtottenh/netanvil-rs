@@ -13,7 +13,7 @@ netanvil-cli - high-performance network load testing
 *netanvil-cli* is a high-performance network load generator built on a
 thread-per-core architecture backed by io_uring via the compio async runtime.
 It supports HTTP/1.1, HTTP/2, TCP, UDP, DNS, and Redis targets, with pluggable
-rate control (static, step, PID, ramp, adaptive constraint arbitration), plugin
+rate control (static, step, adaptive constraint arbitration), plugin
 runtimes (Lua, WASM, JavaScript), and distributed execution across multiple
 agent nodes.
 
@@ -73,7 +73,7 @@ The rate control system and protocol-specific flags are documented separately
 since they are shared across *test*, *leader*, and (for rate control) the
 *leader-server* HTTP API:
 
-- *netanvil-rate-control*(7) covers static, step, PID, ramp, and adaptive
+- *netanvil-rate-control*(7) covers static, step, and adaptive
   rate modes, constraint arbitration, and PID autotuning.
 - *netanvil-protocols*(7) covers URL scheme dispatch (http://, tcp://, udp://,
   dns://, redis://), payload and framing flags, and protocol-specific modes.

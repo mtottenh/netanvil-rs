@@ -23,7 +23,7 @@ use crate::in_flight::InFlightLimit;
 use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
 use crate::isolation::{self, AffinityGuard, CoreLayout};
 use crate::result::TestResult;
-use crate::scheduler::{is_valid_rate, ConstantRateScheduler, PoissonScheduler};
+use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::timer_thread::{
     timer_loop, TimerStats, TimerThreadHandle, WorkerLink, FIRE_CHANNEL_CAPACITY,
 };
@@ -136,7 +136,7 @@ where
 
     /// Set a push-based signal source. Read each coordinator tick.
     /// Pushed signals override polled signals (from config) with the same key.
-    /// Typically wired to `SharedState::drain_pushed_signals()` for `PUT /signal`.
+    /// Typically wired to `SharedState::pushed_signals()` for `PUT /signal`.
     pub fn pushed_signal_source(mut self, f: impl FnMut() -> Vec<(String, f64)> + 'static) -> Self {
         self.options.pushed_signal_source = Some(Box::new(f));
         self
@@ -176,12 +176,16 @@ where
         let clock = Arc::new(ScheduleClock::new());
         let rate_controller = crate::build_rate_controller(
             &config.rate,
-            plan.control_interval,
+            &crate::ControlTiming {
+                control_interval: plan.control_interval,
+                metrics_delay: Duration::ZERO,
+                request_timeout: config.connections.request_timeout,
+                test_duration: config.duration,
+            },
             clock.epoch,
-            config.duration,
             clock.clone(),
             config.control_trace.as_deref(),
-        );
+        )?;
         let initial_rps = rate_controller.current_rate();
 
         // The coordinator runs on this thread. Pin it before spawning anything,
@@ -283,8 +287,6 @@ struct Plan {
 
 impl Plan {
     fn new(config: &TestConfig, rate_can_be_overridden: bool) -> Result<Self> {
-        validate_rates(&config.rate)?;
-
         let control_interval = config.control_interval.max(MIN_CONTROL_INTERVAL);
         if control_interval != config.control_interval {
             tracing::warn!(
@@ -324,47 +326,6 @@ impl Plan {
     }
 }
 
-/// Reject rates that no schedule can follow. Zero is allowed: it means paused.
-fn validate_rates(rate: &RateConfig) -> Result<()> {
-    let check = |what: &str, rps: f64| {
-        if is_valid_rate(rps) {
-            Ok(())
-        } else {
-            Err(NetAnvilError::Config(format!(
-                "{what} must be a finite, non-negative number, got {rps}"
-            )))
-        }
-    };
-    match rate {
-        RateConfig::Static { rps } => check("request rate", *rps),
-        RateConfig::Step { steps } if steps.is_empty() => Err(NetAnvilError::Config(
-            "step rate needs at least one step".into(),
-        )),
-        RateConfig::Step { steps } => steps
-            .iter()
-            .try_for_each(|(_, rps)| check("step rate", *rps)),
-        RateConfig::Adaptive {
-            bounds,
-            warmup,
-            initial_rps,
-            ..
-        } => {
-            check("minimum rate", bounds.min_rps)?;
-            check("maximum rate", bounds.max_rps)?;
-            if bounds.min_rps > bounds.max_rps {
-                return Err(NetAnvilError::Config(format!(
-                    "minimum rate {} exceeds maximum rate {}",
-                    bounds.min_rps, bounds.max_rps
-                )));
-            }
-            if let Some(warmup) = warmup {
-                check("warmup rate", warmup.rps)?;
-            }
-            initial_rps.map_or(Ok(()), |rps| check("initial rate", rps))
-        }
-    }
-}
-
 fn planned_warmup(config: &TestConfig) -> Result<Duration> {
     let warmup = config.warmup_duration.unwrap_or_default();
     if !warmup.is_zero() && warmup >= config.duration {
@@ -384,13 +345,15 @@ fn planned_warmup(config: &TestConfig) -> Result<Duration> {
     Ok(warmup)
 }
 
-/// Slow-start consumes about half the test, exploration about 8 ticks.
+/// Slow-start consumes about half the test. Autotuning looks at the starting
+/// point and at the response for 12 s each, or for at least 5 ticks.
 fn warn_if_too_short_for_adaptive(config: &TestConfig, control_interval: Duration) {
     if !matches!(config.rate, RateConfig::Adaptive { .. }) {
         return;
     }
     let duration = config.duration.as_secs_f64();
-    let steady_state = duration / 2.0 - 8.0 * control_interval.as_secs_f64();
+    let exploration = (10.0 * control_interval.as_secs_f64()).max(24.0);
+    let steady_state = duration / 2.0 - exploration;
     if steady_state < duration * 0.25 {
         tracing::warn!(
             duration_secs = duration,
@@ -763,41 +726,7 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::{BoundsConfig, NextRequest};
-
-    #[test]
-    fn invalid_rates_are_config_errors() {
-        for rps in [f64::NAN, f64::INFINITY, -1.0] {
-            for rate in [
-                RateConfig::Static { rps },
-                RateConfig::Step {
-                    steps: vec![(Duration::ZERO, 10.0), (Duration::from_secs(1), rps)],
-                },
-            ] {
-                let error = validate_rates(&rate).unwrap_err();
-                assert!(matches!(error, NetAnvilError::Config(_)), "{error}");
-            }
-        }
-        assert!(validate_rates(&RateConfig::Step { steps: vec![] }).is_err());
-        assert!(validate_rates(&RateConfig::Static { rps: 0.0 }).is_ok());
-    }
-
-    #[test]
-    fn a_minimum_rate_above_the_maximum_is_a_config_error() {
-        let rate = |min_rps, max_rps| RateConfig::Adaptive {
-            bounds: BoundsConfig { min_rps, max_rps },
-            warmup: None,
-            initial_rps: None,
-            constraints: vec![],
-            increase: None,
-            cooldown: None,
-            floor: None,
-            rate_change_limits: None,
-        };
-        assert!(validate_rates(&rate(1.0, 1.0)).is_ok());
-        let error = validate_rates(&rate(2.0, 1.0)).unwrap_err();
-        assert!(matches!(error, NetAnvilError::Config(_)), "{error}");
-    }
+    use netanvil_types::NextRequest;
 
     #[test]
     fn a_rate_that_can_be_overridden_does_not_lower_the_in_flight_limit() {

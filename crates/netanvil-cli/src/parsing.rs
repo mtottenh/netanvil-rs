@@ -300,7 +300,8 @@ pub fn build_rate_config(
             }
 
             // Build from shortcut flags + defaults.
-            let warmup_rps = rps.clamp(1.0, 100.0);
+            // The bounds win over `--rps`, which also has a default.
+            let warmup_rps = rps.clamp(1.0, 100.0).max(pid.min_rps).min(pid.max_rps);
             let mut constraints: Vec<ConstraintConfig> = Vec::new();
 
             // Safety constraints (always present).
@@ -369,7 +370,6 @@ pub fn build_rate_config(
                         autotune_duration: pid.autotune_duration,
                         smoothing: 0.3,
                     },
-                    tracking_gain: 0.5,
                 }));
             }
 
@@ -721,6 +721,43 @@ mod tests {
             &AdaptiveShortcutArgs::default(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn adaptive_shortcuts_give_a_valid_config_within_the_bounds() {
+        for (rps, min_rps, max_rps, warmup) in [
+            (100.0, 10.0, 10_000.0, 100.0),
+            (5.0, 10.0, 10_000.0, 10.0),
+            (100.0, 10.0, 50.0, 50.0),
+            (100.0, 0.0, 1000.0, 100.0),
+        ] {
+            let config = build_rate_config(
+                "adaptive",
+                rps,
+                None,
+                &PidArgs {
+                    metric: "latency-p99",
+                    target: 200.0,
+                    kp: None,
+                    ki: None,
+                    kd: None,
+                    min_rps,
+                    max_rps,
+                    constraints: &[],
+                    autotune_duration: Duration::from_secs(3),
+                },
+                &RampArgs {
+                    warmup_duration: Duration::from_secs(10),
+                    latency_multiplier: 3.0,
+                    max_error_rate: 5.0,
+                    baseline_floor_ms: 4.0,
+                },
+                &AdaptiveShortcutArgs::default(),
+            )
+            .unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.initial_rps(), warmup);
+        }
     }
 
     #[test]

@@ -76,7 +76,7 @@ netanvil-cli leader \
 
 The leader discovers agents, pushes the test configuration, and prints
 aggregated results when the test finishes. All rate-control modes (static,
-step, pid, ramp, adaptive) work the same as in single-node mode — the leader
+step, adaptive) work the same as in single-node mode — the leader
 runs the controller and distributes the resulting rate across agents each tick.
 
 ### Running as a daemon (server mode)

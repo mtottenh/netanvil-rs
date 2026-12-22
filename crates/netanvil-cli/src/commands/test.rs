@@ -256,7 +256,7 @@ pub fn run(
         let signals = state.clone();
         hooks = hooks
             .commands(command_rx)
-            .pushed_signals(move || signals.drain_pushed_signals());
+            .pushed_signals(move || signals.pushed_signals());
     }
     let hooks = hooks.on_progress(move |update| {
         state.update_from_progress(update);

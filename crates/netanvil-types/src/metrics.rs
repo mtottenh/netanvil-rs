@@ -143,7 +143,10 @@ pub struct TcpHealthSnapshot {
     pub lost: u64,
 }
 
-/// Derived metrics summary for the RateController.
+/// Derived metrics summary for the RateController, for one control window.
+///
+/// Values that a window may not contain are `Option`s: `None` means "not
+/// measured", which a controller must never read as zero.
 ///
 /// This type lives in netanvil-types so RateController doesn't depend on
 /// hdrhistogram. The coordinator computes this from AggregateMetrics
@@ -157,17 +160,22 @@ pub struct TcpHealthSnapshot {
 /// causes apart, and `service_time_*` shows the target on its own.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MetricsSummary {
+    /// Requests that completed (successfully or not) in this window. This is
+    /// the sample count behind `error_rate` and `timeout_count`: when it is 0
+    /// they carry no information.
     pub total_requests: u64,
     pub total_errors: u64,
+    /// Fraction of completed requests that failed.
     pub error_rate: f64,
     pub request_rate: f64,
-    pub latency_p50_ns: u64,
-    pub latency_p90_ns: u64,
-    pub latency_p99_ns: u64,
+    /// Latency percentiles. `None` if no latency was recorded in the window.
+    pub latency_p50_ns: Option<u64>,
+    pub latency_p90_ns: Option<u64>,
+    pub latency_p99_ns: Option<u64>,
     /// Service time percentiles: latency without client-side delay.
-    pub service_time_p50_ns: u64,
-    pub service_time_p90_ns: u64,
-    pub service_time_p99_ns: u64,
+    pub service_time_p50_ns: Option<u64>,
+    pub service_time_p90_ns: Option<u64>,
+    pub service_time_p99_ns: Option<u64>,
     /// Window duration in milliseconds (serialized from `Duration`).
     #[serde(serialize_with = "serialize_duration_ms")]
     pub window_duration: Duration,
@@ -175,10 +183,10 @@ pub struct MetricsSummary {
     pub bytes_sent: u64,
     /// Total bytes received during this window.
     pub bytes_received: u64,
-    /// Send throughput in bytes per second.
-    pub throughput_send_bps: f64,
-    /// Receive throughput in bytes per second.
-    pub throughput_recv_bps: f64,
+    /// Send throughput in bytes per second. `None` if it is not measured.
+    pub throughput_send_bps: Option<f64>,
+    /// Receive throughput in bytes per second. `None` if it is not measured.
+    pub throughput_recv_bps: Option<f64>,
     /// External signals from the system under test.
     /// E.g. `[("load", 82.5)]` from a server-reported load metric.
     /// Injected by the coordinator from an external source (HTTP poll, push, etc.).
@@ -188,6 +196,9 @@ pub struct MetricsSummary {
     pub timeout_count: u64,
     /// Requests declined by the per-core in-flight limit this window.
     pub in_flight_drops: u64,
+    /// Requests outstanding at the end of the window, `None` if unknown.
+    /// Tells an idle target from one that has stopped answering.
+    pub in_flight: Option<u64>,
 }
 
 fn serialize_duration_ms<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {

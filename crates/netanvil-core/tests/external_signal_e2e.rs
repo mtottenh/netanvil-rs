@@ -15,7 +15,7 @@ use common::run_test;
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConstraintConfig, ExternalMetricRef, GainsConfig,
-    InternalMetric, MetricRef, RateConfig, SetpointConstraintConfig, TestConfig, WarmupConfig,
+    InternalMetric, MetricRef, RateConfig, SetpointConstraintConfig, TestConfig,
 };
 
 /// Test server that:
@@ -123,10 +123,9 @@ fn pid_controller_adapts_rate_based_on_external_server_load() {
                 target: 70.0,
                 gains: GainsConfig::Manual {
                     kp: 0.3,
-                    ki: 0.01,
+                    ki: 0.1,
                     kd: 0.1,
                 },
-                tracking_gain: 0.5,
             })],
             increase: None,
             cooldown: None,
@@ -195,10 +194,9 @@ fn pid_without_external_signal_generates_requests() {
                 target: 100.0,
                 gains: GainsConfig::Manual {
                     kp: 0.1,
-                    ki: 0.01,
+                    ki: 0.05,
                     kd: 0.05,
                 },
-                tracking_gain: 0.5,
             })],
             increase: None,
             cooldown: None,

@@ -545,6 +545,7 @@ impl Coordinator {
 
         // Collect metrics from all I/O workers
         self.tick_aggregate.reset();
+        let mut reported = false;
         for (worker, in_flight) in self.io_workers.iter().zip(&mut self.in_flight) {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
                 self.tick_aggregate.merge(&snapshot);
@@ -552,12 +553,14 @@ impl Coordinator {
                     self.total_aggregate.merge(&snapshot);
                 }
                 *in_flight = (snapshot.in_flight_count, snapshot.in_flight_capacity);
+                reported = true;
                 recycle(worker, snapshot);
             }
         }
 
         // Rate controller computes new target from the recent window
         let mut summary = self.tick_aggregate.to_summary();
+        summary.in_flight = reported.then(|| self.in_flight.iter().map(|(count, _)| count).sum());
 
         // Inject external signals from pull, push, and response header sources.
         // Response signals are already in summary.external_signals from to_summary().
@@ -609,7 +612,10 @@ impl Coordinator {
             smoothed_rps,
             target_rps = decision.target_rps,
             error_rate = format!("{:.4}", summary.error_rate),
-            p99_ms = format!("{:.2}", summary.latency_p99_ns as f64 / 1_000_000.0),
+            p99_ms = format!(
+                "{:.2}",
+                summary.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0
+            ),
             "coordinator tick"
         );
 
@@ -681,10 +687,10 @@ impl Coordinator {
                         self.hold_state = netanvil_types::HoldState::Held { rps };
                     }
                     netanvil_types::HoldCommand::Release => {
-                        tracing::info!(
-                            controller_rps = self.rate_controller.current_rate(),
-                            "rate hold released, resuming controller"
-                        );
+                        if let netanvil_types::HoldState::Held { rps } = self.hold_state {
+                            tracing::info!(rps, "rate hold released, resuming controller");
+                            self.rate_controller.resume_from(rps);
+                        }
                         self.hold_state = netanvil_types::HoldState::Released;
                     }
                 }

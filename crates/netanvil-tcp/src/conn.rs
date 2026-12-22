@@ -8,13 +8,13 @@ use compio::buf::BufResult;
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use compio::runtime::JoinHandle;
-use netanvil_net::{probe, Reusable, SocketState, StreamReader};
+use netanvil_net::{probe, Key, Reusable, SocketState, StreamReader};
 
 use crate::spec::TcpTestMode;
 
 /// Everything that is fixed for the lifetime of a connection. A request may
 /// only use a connection opened with the same agreement.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Agreement {
     pub target: SocketAddr,
     pub mode: TcpTestMode,
@@ -25,8 +25,16 @@ pub(crate) struct Agreement {
     pub error_rate: Option<u32>,
 }
 
+impl Key for Agreement {
+    type Scope = SocketAddr;
+
+    fn scope(&self) -> SocketAddr {
+        self.target
+    }
+}
+
 /// How the server learns the sizes of an RR transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RrSizes {
     /// Not an RR connection.
     NotApplicable,

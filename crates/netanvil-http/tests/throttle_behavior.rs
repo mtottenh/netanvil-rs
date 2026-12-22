@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use compio::io::AsyncRead;
 use netanvil_http::throttle::{compute_socket_opts, MaybeThrottled, ThrottledStream};
-use netanvil_http::HttpExecutor;
+use netanvil_http::{HttpConfig, HttpExecutor};
 use netanvil_types::{HttpRequestSpec, RequestContext, RequestExecutor};
 
 // ---------------------------------------------------------------------------
@@ -211,6 +211,14 @@ fn start_test_server() -> (SocketAddr, std::thread::JoinHandle<()>) {
     (addr, handle)
 }
 
+fn throttled(bandwidth_bps: u64, request_timeout: Duration) -> HttpExecutor {
+    HttpExecutor::with_config(HttpConfig {
+        request_timeout,
+        bandwidth_bps: Some(bandwidth_bps),
+        ..Default::default()
+    })
+}
+
 fn make_context() -> RequestContext {
     let now = Instant::now();
     RequestContext {
@@ -233,7 +241,7 @@ fn bandwidth_limited_request_succeeds() {
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
 
     rt.block_on(async {
-        let executor = HttpExecutor::with_bandwidth_limit(1_000_000, Duration::from_secs(10));
+        let executor = throttled(1_000_000, Duration::from_secs(10));
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/payload-small", addr),
@@ -279,7 +287,7 @@ fn bandwidth_limited_transfer_is_slower_than_unlimited() {
         let unlimited_total = r1.timing.total;
 
         // Limited to 80 kbps (10 KB/s)
-        let limited = HttpExecutor::with_bandwidth_limit(80_000, Duration::from_secs(30));
+        let limited = throttled(80_000, Duration::from_secs(30));
         let r2 = limited.execute(&spec, &make_context()).await;
         assert_eq!(r2.status, Some(200));
         assert_eq!(r2.response_size, 64 * 1024);

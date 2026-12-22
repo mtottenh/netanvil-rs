@@ -152,9 +152,6 @@ impl<S: AsyncWrite> AsyncWrite for ThrottledStream<S> {
     }
 }
 
-// ThrottledStream is Unpin if S is Unpin (needed for MaybeTlsStream bounds)
-impl<S: Unpin> Unpin for ThrottledStream<S> {}
-
 // ---------------------------------------------------------------------------
 // MaybeThrottled — zero-overhead enum dispatch
 // ---------------------------------------------------------------------------
@@ -168,6 +165,16 @@ pub enum MaybeThrottled<S> {
     Direct(S),
     /// Throttled via token bucket.
     Throttled(ThrottledStream<S>),
+}
+
+impl<S> MaybeThrottled<S> {
+    /// The stream without the throttle.
+    pub fn get_ref(&self) -> &S {
+        match self {
+            Self::Direct(s) => s,
+            Self::Throttled(s) => s.inner(),
+        }
+    }
 }
 
 impl<S: AsyncRead> AsyncRead for MaybeThrottled<S> {
@@ -208,8 +215,6 @@ impl<S: AsyncWrite> AsyncWrite for MaybeThrottled<S> {
         }
     }
 }
-
-impl<S: Unpin> Unpin for MaybeThrottled<S> {}
 
 // ---------------------------------------------------------------------------
 // OS-level socket tuning (per-socket, NOT global sysctls)

@@ -23,14 +23,14 @@ mod validation;
 
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
-    ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
+    ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
     DnsProtocolConfig, EventLogOutput, ExternalConstraintConfig, ExternalMetricRef,
     FloorPolicyConfig, GainsConfig, HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef,
     MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
     RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
     SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
-    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsConfig,
-    UdpProtocolConfig, WarmupConfig,
+    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
+    TlsConfig, UdpProtocolConfig, WarmupConfig,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use distributed::{MetricsFetcher, NodeCommander, NodeDiscovery, RemoteMetrics};

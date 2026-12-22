@@ -204,6 +204,12 @@ impl TestConfig {
         if self.method.parse::<http::Method>().is_err() {
             return fail(format!("invalid HTTP method '{}'", self.method));
         }
+        let signals = self.response_signal_headers.iter().map(|s| &s.header);
+        for name in self.tracked_response_headers.iter().chain(signals) {
+            if name.parse::<http::HeaderName>().is_err() {
+                return fail(format!("invalid response header name '{name}'"));
+            }
+        }
         for (name, value) in &self.headers {
             if name.parse::<http::HeaderName>().is_err() {
                 return fail(format!("invalid header name '{name}'"));
@@ -224,6 +230,13 @@ impl TestConfig {
     }
 
     fn validate_protocol(&self, options: &ProtocolConfig) -> Result<()> {
+        // Ignoring these would test something else than was asked for.
+        if self.tls_client.is_some() {
+            return fail("tls_client is only supported for HTTP");
+        }
+        if self.connections.dns_mode.is_some() {
+            return fail("connections.dns_mode is only supported for HTTP");
+        }
         // A plugin replaces the generated request, so the options describing
         // that request are only required without one.
         let has_plugin = self.plugin.is_some();
@@ -320,6 +333,43 @@ mod tests {
             err.contains(expected),
             "{err:?} should mention {expected:?}"
         );
+    }
+
+    #[test]
+    fn http_only_options_are_rejected_elsewhere() {
+        let udp = |edit: fn(&mut TestConfig)| {
+            with(|c| {
+                c.targets = vec!["udp://127.0.0.1:9".into()];
+                c.protocol = Some(ProtocolConfig::Udp(Default::default()));
+                edit(c);
+            })
+        };
+        udp(|_| {}).unwrap();
+        rejects(
+            udp(|c| c.tls_client = Some(Default::default())),
+            "tls_client",
+        );
+        let v4 = |c: &mut TestConfig| c.connections.dns_mode = Some(DnsMode::V4);
+        rejects(udp(v4), "dns_mode");
+        with(v4).unwrap();
+    }
+
+    #[test]
+    fn response_header_names_are_checked() {
+        let track = |name: &str| with(|c| c.tracked_response_headers = vec![name.into()]);
+        track("X-Cache").unwrap();
+        rejects(track("X Cache"), "'X Cache'");
+        let signal = |header: &str| {
+            with(|c| {
+                c.response_signal_headers = vec![ResponseSignalConfig {
+                    header: header.into(),
+                    signal_name: None,
+                    aggregation: Default::default(),
+                }]
+            })
+        };
+        signal("X-Load").unwrap();
+        rejects(signal(""), "response header name");
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
 
+use base64::prelude::{Engine, BASE64_STANDARD as BASE64};
 use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
 use netanvil_types::metrics::ResponseSignalAccumulator;
@@ -51,10 +52,10 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     response_signal_configs: Vec<ResponseSignalConfig>,
     /// Per-signal accumulators for the current window.
     response_signal_accumulators: RefCell<HashMap<String, ResponseSignalAccumulator>>,
-    /// Shared CPU affinity counters. Written by ObservedTcpStream, drained
+    /// Shared CPU affinity counters. Written by the HTTP executor, drained
     /// by snapshot(). None when health sampling is disabled.
     affinity_counters: Option<std::rc::Rc<crate::health::CpuAffinityCounters>>,
-    /// Shared TCP health counters. Written by ObservedTcpStream, drained
+    /// Shared TCP health counters. Written by the HTTP executor, drained
     /// by snapshot(). None when health sampling is disabled.
     tcp_health_counters: Option<std::rc::Rc<crate::health::TcpHealthCounters>>,
     /// Protocol-level packet counter source (UDP loss, TCP_INFO, etc.).
@@ -151,7 +152,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
 }
 
 impl<P: PacketCounterSource> HdrMetricsCollector<P> {
-    /// Set the shared CPU affinity counters (written by ObservedTcpStream,
+    /// Set the shared CPU affinity counters (written by the HTTP executor,
     /// drained by snapshot()). Call once during per-core setup.
     pub fn set_affinity_counters(
         &mut self,
@@ -274,9 +275,8 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             if let Some(ref headers) = result.response_headers {
                 let mut counts = self.header_counts.borrow_mut();
                 for tracked in &self.tracked_headers {
-                    let tracked_lower = tracked.to_lowercase();
                     for (name, value) in headers {
-                        if name.to_lowercase() == tracked_lower {
+                        if name.eq_ignore_ascii_case(tracked) {
                             let entry = counts.entry(tracked.clone()).or_default();
                             *entry.entry(value.clone()).or_insert(0) += 1;
                         }
@@ -290,9 +290,8 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             if let Some(ref headers) = result.response_headers {
                 let mut accumulators = self.response_signal_accumulators.borrow_mut();
                 for config in &self.response_signal_configs {
-                    let header_lower = config.header.to_lowercase();
                     for (name, value) in headers {
-                        if name.to_lowercase() == header_lower {
+                        if name.eq_ignore_ascii_case(&config.header) {
                             if let Ok(v) = value.parse::<f64>() {
                                 let acc = accumulators
                                     .entry(config.signal_name().to_string())
@@ -323,10 +322,10 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
                         }
                     });
                     if let Some(expected) = expected_md5 {
-                        let computed = format!("{:x}", md5::compute(body));
-                        // Content-MD5 can be hex or base64; try both
-                        let matches =
-                            computed == expected || computed.eq_ignore_ascii_case(expected);
+                        let digest = md5::compute(body);
+                        // Base64 by the standard, but some servers send hex.
+                        let matches = BASE64.encode(*digest) == expected
+                            || format!("{digest:x}").eq_ignore_ascii_case(expected);
                         if !matches {
                             self.md5_mismatches.set(self.md5_mismatches.get() + 1);
                         }
@@ -510,6 +509,24 @@ mod tests {
         let snapshot = collector.snapshot();
         assert_eq!(snapshot.total_requests, 3);
         assert_eq!(snapshot.total_errors, 1);
+    }
+
+    #[test]
+    fn md5_check_accepts_base64_and_hex() {
+        for (md5, expected) in [
+            ("XUFAKrxLKna5cZ2REBfFkg==", 0),
+            ("5d41402abc4b2a76b9719d911017c592", 0),
+            ("5D41402ABC4B2A76B9719D911017C592", 0),
+            ("1B2M2Y8AsgTpgAmY7PhCfg==", 1),
+        ] {
+            let collector = HdrMetricsCollector::new(0, vec![], true);
+            collector.record(&ExecutionResult {
+                response_headers: Some(vec![("content-md5".into(), md5.into())]),
+                response_body: Some("hello".into()),
+                ..make_result(Duration::from_millis(1), None)
+            });
+            assert_eq!(collector.snapshot().md5_mismatches, expected, "{md5}");
+        }
     }
 
     #[test]

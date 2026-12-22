@@ -5,9 +5,8 @@ use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGene
 
 /// Simple request generator that round-robins through configured URLs.
 ///
-/// The URLs are normalized up front, for example to encode a non-ASCII host.
-/// One of the HTTP clients does that for every request, but the other one only
-/// takes URLs that are already in that form.
+/// The URLs are normalized up front, for example to encode a non-ASCII host, so
+/// that the client does not have to.
 pub struct SimpleGenerator {
     targets: Vec<String>,
     method: http::Method,

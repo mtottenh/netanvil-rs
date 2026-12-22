@@ -498,16 +498,21 @@ pub enum TargetMetric {
 /// Connection pool and timeout settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
-    /// Maximum concurrent connections per core
-    pub max_connections_per_core: usize,
-    /// TCP connect timeout
+    /// Maximum concurrent connections per core and target. Requests beyond it
+    /// wait for a connection, and the wait is part of their latency.
+    /// `Some(0)` = unlimited. By default HTTP is not limited, so that a slow
+    /// target cannot hold back the load; TCP is limited to 100.
+    #[serde(default)]
+    pub max_connections_per_core: Option<usize>,
+    /// Limit on opening an HTTP connection: name resolution, TCP connect and
+    /// TLS handshake together. The request timeout applies as well.
     pub connect_timeout: Duration,
     /// Per-request timeout
     pub request_timeout: Duration,
     /// Connection lifecycle policy
     pub connection_policy: ConnectionPolicy,
-    /// DNS resolution preference. When set, the connector resolves hostnames
-    /// manually and filters by address family before connecting.
+    /// Which addresses of an HTTP target to connect to, and in which order.
+    /// When unset, all of them, in the order of the resolver.
     #[serde(default)]
     pub dns_mode: Option<DnsMode>,
     /// Maximum concurrent in-flight requests per I/O core. When at capacity,
@@ -520,7 +525,7 @@ pub struct ConnectionConfig {
 impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
-            max_connections_per_core: 100,
+            max_connections_per_core: None,
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
             connection_policy: ConnectionPolicy::KeepAlive,
@@ -543,12 +548,27 @@ pub enum DnsMode {
     PreferV6,
 }
 
+impl std::str::FromStr for DnsMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "v4" => Ok(Self::V4),
+            "v6" => Ok(Self::V6),
+            "prefer-v4" => Ok(Self::PreferV4),
+            "prefer-v6" => Ok(Self::PreferV6),
+            _ => Err(format!(
+                "unknown DNS mode '{s}': expected v4, v6, prefer-v4 or prefer-v6"
+            )),
+        }
+    }
+}
+
 /// How connections to the target are managed.
 ///
-/// Controls connection lifecycle via the `Connection: close` HTTP header.
-/// The actual TCP connections are managed by the HTTP client (cyper); this
-/// policy influences client behavior by requesting connection closure on
-/// selected requests.
+/// Connections are closed by sending `Connection: close` with a request. Over
+/// HTTP/2, which has no such header, the client closes the connection itself
+/// once the response is complete.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ConnectionPolicy {
     /// Always reuse connections via HTTP keep-alive.
@@ -592,28 +612,96 @@ pub enum ConnectionPolicy {
 /// Controls client certificates, server verification, SNI, and cipher
 /// selection for load traffic connections. Separate from [`TlsConfig`]
 /// (which is for leader↔agent mTLS).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Certificates and keys are given as the path of a PEM file or as the PEM
+/// text itself. The text travels with the test to agents; a path has to exist
+/// on each of them.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TlsClientConfig {
-    /// Path to client certificate PEM file (leaf + optional chain).
+    /// Client certificate (leaf + optional chain).
+    #[serde(default)]
     pub client_cert: Option<String>,
-    /// Path to client private key PEM file (PKCS#1 or PKCS#8).
+    /// Client private key (PKCS#1, PKCS#8 or SEC1).
+    #[serde(default)]
     pub client_key: Option<String>,
-    /// Path to CA certificate PEM file for server verification.
-    /// When set with `verify_server: true`, only this CA is trusted.
+    /// CA certificate for server verification. When set with
+    /// `verify_server: true`, only this CA is trusted.
+    #[serde(default)]
     pub ca_cert: Option<String>,
     /// Whether to verify the server's certificate. Default: true.
     #[serde(default = "default_true")]
     pub verify_server: bool,
-    /// Override the TLS SNI server name (independent of Host header).
+    /// Name to send as SNI and to expect in the server's certificate,
+    /// instead of the host of the URL. The Host header is not affected.
+    #[serde(default)]
     pub sni_override: Option<String>,
     /// OpenSSL-style cipher string. Filters rustls cipher suites to
     /// only those matching. Only modern AEAD suites are available;
     /// legacy ciphers (RC4, DES, CBC) will produce an error.
+    #[serde(default)]
     pub cipher_list: Option<String>,
     /// Disable TLS session resumption. When true, every connection
     /// performs a full handshake (equivalent to legacy `-ctxreset 0`).
     #[serde(default)]
     pub disable_session_resumption: bool,
+}
+
+impl Default for TlsClientConfig {
+    /// Verify servers against the system's trusted roots.
+    fn default() -> Self {
+        Self {
+            client_cert: None,
+            client_key: None,
+            ca_cert: None,
+            verify_server: true,
+            sni_override: None,
+            cipher_list: None,
+            disable_session_resumption: false,
+        }
+    }
+}
+
+impl TlsClientConfig {
+    /// Whether a certificate or key setting is PEM text rather than a path.
+    pub fn is_inline_pem(source: &str) -> bool {
+        source.contains("-----BEGIN ")
+    }
+
+    /// Replace the paths of certificates and keys by the contents of the
+    /// files, so that the settings work on another machine.
+    pub fn embed_files(&mut self) -> std::io::Result<()> {
+        for source in [
+            &mut self.client_cert,
+            &mut self.client_key,
+            &mut self.ca_cert,
+        ] {
+            let Some(source) = source else { continue };
+            if !Self::is_inline_pem(source) {
+                *source = std::fs::read_to_string(&*source).map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("cannot read '{source}': {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Leaves out the private key.
+impl std::fmt::Debug for TlsClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsClientConfig")
+            .field("client_cert", &self.client_cert)
+            .field("client_key", &self.client_key.as_ref().map(|_| "[hidden]"))
+            .field("ca_cert", &self.ca_cert)
+            .field("verify_server", &self.verify_server)
+            .field("sni_override", &self.sni_override)
+            .field("cipher_list", &self.cipher_list)
+            .field(
+                "disable_session_resumption",
+                &self.disable_session_resumption,
+            )
+            .finish()
+    }
 }
 
 /// Configuration for extracting a numeric signal from response headers.
@@ -1091,4 +1179,49 @@ pub struct TlsConfig {
     pub cert: String,
     /// Path to this node's private key PEM file.
     pub key: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_modes() {
+        for (text, expected) in [
+            ("v4", "V4"),
+            ("v6", "V6"),
+            ("prefer-v4", "PreferV4"),
+            ("prefer-v6", "PreferV6"),
+        ] {
+            assert_eq!(format!("{:?}", text.parse::<DnsMode>().unwrap()), expected);
+        }
+        assert!("v5".parse::<DnsMode>().is_err());
+    }
+
+    #[test]
+    fn connection_limit_is_optional_in_json() {
+        let mut json = serde_json::to_value(ConnectionConfig::default()).unwrap();
+        let limit = |json: &serde_json::Value| {
+            let config: ConnectionConfig = serde_json::from_value(json.clone()).unwrap();
+            config.max_connections_per_core
+        };
+        assert_eq!(limit(&json), None);
+        json["max_connections_per_core"] = 100.into();
+        assert_eq!(limit(&json), Some(100));
+        json.as_object_mut()
+            .unwrap()
+            .remove("max_connections_per_core");
+        assert_eq!(limit(&json), None);
+    }
+
+    #[test]
+    fn tls_settings_verify_by_default_and_hide_the_key() {
+        let tls: TlsClientConfig = serde_json::from_str("{}").unwrap();
+        assert!(tls.verify_server && TlsClientConfig::default().verify_server);
+        let tls = TlsClientConfig {
+            client_key: Some("-----BEGIN PRIVATE KEY-----\nsecret".into()),
+            ..tls
+        };
+        assert!(!format!("{tls:?}").contains("secret"));
+    }
 }

@@ -1,0 +1,131 @@
+//! What happens on TLS connections: protocol negotiation, names, trust and
+//! session resumption.
+
+mod common;
+
+use common::*;
+use netanvil_http::{HttpConfig, HttpExecutor, HttpExecutorFactory};
+use netanvil_types::{ExecutionError, ExecutionResult, HttpVersion, TlsClientConfig};
+
+fn config(tls: TlsClientConfig, http_version: HttpVersion) -> HttpConfig {
+    HttpConfig {
+        tls,
+        http_version,
+        ..Default::default()
+    }
+}
+
+fn request_once(config: HttpConfig, url: &str) -> ExecutionResult {
+    block_on(async { send(&HttpExecutor::with_config(config), get(url)).await })
+}
+
+#[test]
+fn alpn_selects_the_protocol() {
+    use HttpVersion::*;
+    let certs = Certs::new();
+    let (both, only_1, none) = (&["h2", "http/1.1"][..], &["http/1.1"][..], &[][..]);
+    for (offered, wanted, expected) in [
+        (both, Http1, Some("http/1.1")),
+        (both, Http2, Some("h2")),
+        (both, Http2c, Some("h2")),
+        (both, Auto, Some("h2")),
+        (only_1, Auto, Some("http/1.1")),
+        (none, Auto, None),
+        (none, Http1, None),
+    ] {
+        let server = hello_server(Some(certs.server(offered)));
+        // Not only the first connection, which might be a special case.
+        block_on(async {
+            let executor = HttpExecutor::with_config(config(certs.client(), wanted));
+            for _ in 0..3 {
+                let spec = with_header(get(server.url("https")), "connection", "close");
+                assert_ok(&send(&executor, spec).await);
+            }
+        });
+        let handshakes = server.seen.handshakes.lock().unwrap();
+        assert_eq!(handshakes.len(), 3);
+        for (_, protocol, _) in handshakes.iter() {
+            assert_eq!(protocol.as_deref(), expected, "{wanted:?} with {offered:?}");
+        }
+    }
+    // HTTP/2 was asked for, so HTTP/1.1 is no substitute.
+    let server = hello_server(Some(certs.server(none)));
+    let result = request_once(config(certs.client(), Http2), &server.url("https"));
+    match result.error {
+        Some(ExecutionError::Tls(e)) => assert!(e.contains("HTTP/2"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    let server = hello_server(Some(certs.server(only_1)));
+    let result = request_once(config(certs.client(), Http2), &server.url("https"));
+    assert!(matches!(result.error, Some(ExecutionError::Tls(_))));
+}
+
+#[test]
+fn server_name_is_sent_and_verified() {
+    let certs = Certs::for_names(&["example.com"]);
+    let server = hello_server(Some(certs.server(&[])));
+    let run = |sni_override: Option<&str>, verify_server| {
+        let tls = TlsClientConfig {
+            sni_override: sni_override.map(Into::into),
+            verify_server,
+            ..certs.client()
+        };
+        let result = request_once(config(tls, HttpVersion::Http1), &server.url("https"));
+        let handshake = server.seen.handshakes.lock().unwrap().pop();
+        (result, handshake.and_then(|(name, ..)| name))
+    };
+    let (result, _) = run(None, true);
+    assert!(matches!(result.error, Some(ExecutionError::Tls(_))));
+    let (result, name) = run(Some("example.com"), true);
+    assert_ok(&result);
+    assert_eq!(name.as_deref(), Some("example.com"));
+    let (result, name) = run(None, false);
+    assert_ok(&result);
+    assert_eq!(name.as_deref(), Some("localhost"));
+}
+
+#[test]
+fn unknown_issuers_are_only_accepted_without_verification() {
+    let certs = Certs::new();
+    let server = hello_server(Some(certs.server(&[])));
+    let run = |verify_server| {
+        let tls = TlsClientConfig {
+            verify_server,
+            ..Certs::for_names(&["other"]).client()
+        };
+        request_once(config(tls, HttpVersion::Http1), &server.url("https"))
+    };
+    match run(true).error {
+        Some(ExecutionError::Tls(e)) => assert!(e.contains("UnknownIssuer"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert_ok(&run(false));
+}
+
+#[test]
+fn sessions_are_resumed_unless_disabled() {
+    let certs = Certs::new();
+    for disable_session_resumption in [false, true] {
+        let server = hello_server(Some(certs.server(&[])));
+        let factory = HttpExecutorFactory::new(config(
+            TlsClientConfig {
+                disable_session_resumption,
+                ..certs.client()
+            },
+            HttpVersion::Http1,
+        ));
+        block_on(async {
+            let executor = factory.executor(None);
+            for _ in 0..3 {
+                let spec = with_header(get(server.url("https")), "connection", "close");
+                assert_ok(&send(&executor, spec).await);
+            }
+        });
+        let resumed: Vec<bool> = {
+            let handshakes = server.seen.handshakes.lock().unwrap();
+            handshakes.iter().map(|(.., resumed)| *resumed).collect()
+        };
+        let again = !disable_session_resumption;
+        assert_eq!(resumed, [false, again, again]);
+    }
+}

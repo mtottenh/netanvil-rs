@@ -18,6 +18,7 @@ netanvil-events = { workspace = true }
 netanvil-plugin = { workspace = true }
 netanvil-plugin-luajit = { workspace = true }
 netanvil-plugin-v8 = { workspace = true, optional = true }
+http = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
 

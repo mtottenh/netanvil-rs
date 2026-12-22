@@ -1,0 +1,807 @@
+//! The HTTP client against servers that do unusual things.
+
+mod common;
+
+use std::io::Write;
+use std::net::{Shutdown, TcpListener};
+use std::os::fd::AsRawFd;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use futures_util::future::join_all;
+use http::{Method, Response};
+use http_body_util::BodyExt;
+use netanvil_http::ObserveConfig;
+use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutor, HttpExecutorFactory};
+use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
+use netanvil_types::{DnsMode, ExecutionError, HttpRequestSpec, HttpVersion};
+
+fn capture_all(config: HttpConfig) -> HttpConfig {
+    HttpConfig {
+        capture: Capture {
+            headers: CaptureHeaders::All,
+            body: true,
+        },
+        ..config
+    }
+}
+
+fn timeout(ms: u64) -> HttpConfig {
+    HttpConfig {
+        request_timeout: Duration::from_millis(ms),
+        ..Default::default()
+    }
+}
+
+fn version(http_version: HttpVersion) -> HttpConfig {
+    HttpConfig {
+        http_version,
+        ..Default::default()
+    }
+}
+
+/// Answer every request on a connection with `response`.
+fn canned(response: &'static [u8]) -> RawServer {
+    raw_server(move |_, mut stream| {
+        while read_request(&stream).is_some() {
+            if stream.write_all(response).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+// --- Responses ---
+
+#[test]
+fn responses_of_every_shape_leave_the_connection_usable() {
+    let cases: [(&str, &[u8], u16, Option<&str>); 7] = [
+        ("GET", b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello", 200, Some("hello")),
+        ("GET", b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", 200, Some("")),
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n",
+            200,
+            Some("hello"),
+        ),
+        (
+            "GET",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+            200,
+            Some(""),
+        ),
+        // These have no body, whatever the headers say.
+        ("HEAD", b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n", 200, None),
+        ("GET", b"HTTP/1.1 204 No Content\r\n\r\n", 204, None),
+        ("GET", b"HTTP/1.1 304 Not Modified\r\ncontent-length: 9\r\n\r\n", 304, None),
+    ];
+    for (method, response, status, body) in cases {
+        let server = canned(response);
+        block_on(async {
+            let executor = HttpExecutor::with_config(capture_all(timeout(2000)));
+            for _ in 0..3 {
+                let mut spec = get(server.url());
+                spec.method = method.parse().unwrap();
+                let result = send(&executor, spec).await;
+                let case = String::from_utf8_lossy(response);
+                assert!(result.error.is_none(), "{case}: {:?}", result.error);
+                assert_eq!(result.status, Some(status), "{case}");
+                assert_eq!(result.response_body.as_deref(), body.map(str::as_bytes));
+                let size = body.map_or(0, str::len) as u64;
+                assert_eq!(result.response_size, size, "{case}");
+            }
+        });
+        assert_eq!(server.accepted(), 1);
+    }
+}
+
+#[test]
+fn large_bodies_arrive_complete_in_both_directions() {
+    let certs = Certs::new();
+    for (tls, alpn) in [(None, HttpVersion::Http1), (None, HttpVersion::Http2c)]
+        .into_iter()
+        .chain([HttpVersion::Http1, HttpVersion::Http2].map(|v| {
+            let tls = certs.server(&["h2", "http/1.1"]);
+            (Some(tls), v)
+        }))
+    {
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let server = hyper_server(tls, |request| async {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            Response::new(full(body))
+        });
+        let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                tls: certs.client(),
+                ..capture_all(version(alpn))
+            });
+            let result = send(
+                &executor,
+                HttpRequestSpec {
+                    method: Method::POST,
+                    body: Some(body.clone()),
+                    ..get(server.url(scheme))
+                },
+            )
+            .await;
+            assert_ok(&result);
+            assert!(result.response_body.unwrap() == body, "body differs");
+            assert_eq!(result.response_size, body.len() as u64);
+            let overhead = result.bytes_sent - body.len() as u64;
+            assert!((30..20_000).contains(&overhead), "{overhead}");
+        });
+    }
+}
+
+#[test]
+fn only_the_named_headers_are_captured() {
+    let server = canned(
+        b"HTTP/1.1 200 OK\r\nX-Load: 7\r\nX-Other: 1\r\nx-load: 8\r\nX-Name: J\xf6rg\r\ncontent-length: 1\r\n\r\nx",
+    );
+    let run = |capture| {
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                capture,
+                ..Default::default()
+            });
+            send(&executor, get(server.url())).await
+        })
+    };
+    let result = run(Capture::default());
+    assert_eq!(
+        (result.response_headers, result.response_body),
+        (None, None)
+    );
+
+    let names = ["x-load", "x-name", "x-absent"].map(http::HeaderName::from_static);
+    let result = run(Capture {
+        headers: CaptureHeaders::Named(names.to_vec()),
+        body: false,
+    });
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    assert_eq!(
+        result.response_headers.unwrap(),
+        [
+            pair("x-load", "7"),
+            pair("x-load", "8"),
+            pair("x-name", "J\u{fffd}rg")
+        ]
+    );
+    assert_eq!(result.response_body, None);
+    // The body counts whether it is kept or not.
+    assert_eq!(result.response_size, 1);
+}
+
+// --- Requests ---
+
+#[test]
+fn requests_are_written_as_specified() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = raw_server(move |_, mut stream| {
+        while let Some(head) = read_request(&stream) {
+            log.lock().unwrap().push(head.to_ascii_lowercase());
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    block_on(async {
+        let executor = HttpExecutor::new();
+        let url = format!("{}a/b?q=1&r=%20#fragment", server.url());
+        let sent = send(&executor, with_header(get(url), "X-Id", "9")).await;
+        assert_ok(&sent);
+        let host = with_header(get(server.url()), "Host", "example.com");
+        assert_ok(&send(&executor, host).await);
+        let spec = HttpRequestSpec {
+            method: Method::POST,
+            body: Some(b"12345".to_vec()),
+            ..get(server.url())
+        };
+        let post = send(&executor, spec).await;
+        assert_ok(&post);
+
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("get /a/b?q=1&r=%20 http/1.1\r\n"));
+        assert!(seen[0].contains(&format!("host: {}\r\n", server.addr)));
+        assert!(seen[0].contains("x-id: 9\r\n"));
+        assert!(seen[1].contains("host: example.com\r\n"));
+        assert_eq!(seen[1].matches("host:").count(), 1);
+        // Everything that was written counts, not only the body.
+        assert_eq!(sent.bytes_sent, seen[0].len() as u64 + 2);
+        assert_eq!(post.bytes_sent, seen[2].len() as u64 + 2 + 5);
+    });
+}
+
+#[test]
+fn unusable_requests_fail_without_connecting() {
+    let server = canned(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+    let url = server.url();
+    block_on(async {
+        let executor = HttpExecutor::new();
+        for (spec, expected) in [
+            (get("no url"), "URL"),
+            (get("ftp://localhost/"), "expected http://"),
+            (get("http://localhost:99999/"), "port"),
+            (
+                get(url.replace("http://", "http://user:pw@")),
+                "Authorization",
+            ),
+            (with_header(get(&url), "bad name", "x"), "header 'bad name'"),
+            (with_header(get(&url), "x", "a\r\nb: c"), "header 'x'"),
+        ] {
+            let what = format!("{spec:?}");
+            let result = send(&executor, spec).await;
+            let error = result.error.expect(&what).to_string();
+            assert!(error.contains("invalid request"), "{error}");
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(result.bytes_sent, 0);
+        }
+    });
+    assert_eq!(server.accepted(), 0);
+}
+
+#[test]
+fn urls_are_encoded_only_where_necessary() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = raw_server(move |_, mut stream| {
+        while let Some(head) = read_request(&stream) {
+            let line = head.lines().next().unwrap();
+            log.lock().unwrap().push(line.to_owned());
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    let base = format!("http://{}", server.addr);
+    block_on(async {
+        let executor = HttpExecutor::new();
+        for path in ["", "?a", "/a b", "/a%2fb"] {
+            assert_ok(&send(&executor, get(format!("{base}{path}"))).await);
+        }
+    });
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "GET / HTTP/1.1",
+            "GET /?a HTTP/1.1",
+            "GET /a%20b HTTP/1.1",
+            "GET /a%2fb HTTP/1.1"
+        ]
+    );
+}
+
+// --- Connection reuse ---
+
+#[test]
+fn a_connection_closed_while_idle_is_replaced_without_an_error() {
+    // Closes after every response, without announcing it.
+    let server = raw_server(|_, mut stream| {
+        read_request(&stream);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+    });
+    block_on(async {
+        let executor = HttpExecutor::new();
+        for _ in 0..50 {
+            assert_ok(&send(&executor, get(server.url())).await);
+            // Time for the news to arrive. A request that crosses it on the
+            // way fails, since the server may have acted on it.
+            sleep_ms(5).await;
+        }
+    });
+}
+
+#[test]
+fn an_unfinished_response_is_an_error_and_its_connection_is_not_reused() {
+    let server = raw_server(|_, mut stream| {
+        read_request(&stream);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello");
+    });
+    block_on(async {
+        let executor = HttpExecutor::new();
+        for _ in 0..2 {
+            let result = send(&executor, get(server.url())).await;
+            let error = result.error.unwrap();
+            assert!(matches!(&error, ExecutionError::Http(_)), "{error:?}");
+            assert_eq!((result.status, result.response_size), (Some(200), 5));
+        }
+    });
+    assert_eq!(server.accepted(), 2);
+}
+
+#[test]
+fn garbage_is_an_error_with_a_reason() {
+    let server = canned(b"SSH-2.0-OpenSSH\r\n");
+    block_on(async {
+        let executor = HttpExecutor::new();
+        let result = send(&executor, get(server.url())).await;
+        match result.error {
+            Some(ExecutionError::Http(e)) => assert!(e.contains("invalid HTTP version"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+#[test]
+fn a_timeout_in_the_middle_of_a_body_reports_what_arrived() {
+    let server = raw_server(|_, mut stream| {
+        while read_request(&stream).is_some() {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello");
+        }
+    });
+    block_on(async {
+        let executor = HttpExecutor::with_config(timeout(300));
+        for _ in 0..2 {
+            let result = send(&executor, get(server.url())).await;
+            assert!(matches!(result.error, Some(ExecutionError::Timeout)));
+            assert_eq!((result.status, result.response_size), (Some(200), 5));
+            assert!(result.bytes_sent > 0);
+            let timing = &result.timing;
+            assert!(timing.tcp_connect > Duration::ZERO);
+            assert!(timing.time_to_first_byte > Duration::ZERO);
+            assert!(timing.content_transfer > Duration::from_millis(200));
+            assert!(timing.total >= Duration::from_millis(300));
+        }
+        sleep_ms(50).await;
+    });
+    // The second request cannot use a connection that is still busy.
+    assert_eq!(server.accepted(), 2);
+}
+
+#[test]
+fn connection_limit_queues_requests() {
+    let server = hyper_server(None, |_| async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Response::new(full("hello"))
+    });
+    let run = |max_connections| {
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                max_connections,
+                ..Default::default()
+            });
+            let url = server.url("http");
+            let start = Instant::now();
+            let results = join_all((0..6).map(|_| send(&executor, get(&url)))).await;
+            results.iter().for_each(assert_ok);
+            // The wait is part of the service time.
+            let longest = results.iter().map(|r| r.timing.total).max().unwrap();
+            (
+                server.seen.accepted.swap(0, Ordering::SeqCst),
+                longest,
+                start.elapsed(),
+            )
+        })
+    };
+    let (connections, longest, elapsed) = run(2);
+    assert_eq!(connections, 2);
+    assert!(longest >= Duration::from_millis(300), "{longest:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert_eq!(run(0).0, 6);
+}
+
+/// Slots come back however a connection ends.
+#[test]
+fn connection_limit_survives_failures() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let shared = mode.clone();
+    let server = raw_server(move |_, mut stream| {
+        read_request(&stream);
+        match shared.load(Ordering::SeqCst) {
+            // Hang up.
+            0 => {}
+            // Never answer.
+            1 => while read_request(&stream).is_some() {},
+            // Announce the end.
+            2 => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                );
+            }
+            // Behave.
+            _ => loop {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+                if read_request(&stream).is_none() {
+                    break;
+                }
+            },
+        }
+    });
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            max_connections: 2,
+            ..timeout(400)
+        });
+        let url = server.url();
+        for (kind, is_ok) in [(0, false), (1, false), (2, true), (3, true)] {
+            mode.store(kind, Ordering::SeqCst);
+            for _ in 0..3 {
+                let results = join_all((0..4).map(|_| send(&executor, get(&url)))).await;
+                if is_ok {
+                    results.iter().for_each(assert_ok);
+                } else {
+                    assert!(results.iter().all(|r| r.error.is_some()));
+                }
+            }
+        }
+        // A request that asks for the connection to close frees it as well.
+        for _ in 0..6 {
+            assert_ok(&send(&executor, with_header(get(&url), "connection", "close")).await);
+        }
+        let results = join_all((0..4).map(|_| send(&executor, get(&url)))).await;
+        results.iter().for_each(assert_ok);
+    });
+}
+
+#[test]
+fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
+    let server = hyper_server(None, |_| async {
+        std::future::pending::<()>().await;
+        unreachable!()
+    });
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            max_connections: 1,
+            ..timeout(300)
+        });
+        let url = server.url("http");
+        let results = join_all((0..2).map(|_| send(&executor, get(&url)))).await;
+        assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
+        let error = results[1].error.as_ref().unwrap().to_string();
+        assert!(error.contains("limit of 1 per core"), "{error}");
+        assert_eq!(results[1].bytes_sent, 0);
+    });
+}
+
+#[test]
+fn abandoned_connections_stay_open_until_the_end() {
+    for http_version in [HttpVersion::Http1, HttpVersion::Http2c] {
+        let server = hello_server(None);
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                abandon_connections: true,
+                ..version(http_version)
+            });
+            for _ in 0..10 {
+                assert_ok(&send(&executor, get(server.url("http"))).await);
+            }
+            sleep_ms(100).await;
+            assert_eq!((server.accepted(), server.open()), (10, 10));
+            drop(executor);
+            sleep_ms(200).await;
+            assert_eq!(server.open(), 0);
+        });
+    }
+}
+
+// --- HTTP/2 ---
+
+#[test]
+fn http2_requests_share_one_connection_from_the_start() {
+    let certs = Certs::new();
+    for (scheme, http_version) in [
+        ("http", HttpVersion::Http2c),
+        ("https", HttpVersion::Http2),
+        ("https", HttpVersion::Auto),
+    ] {
+        let tls = (scheme == "https").then(|| certs.server(&["h2", "http/1.1"]));
+        let server = hyper_server(tls, |request| async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Response::new(full(format!("{:?}", request.version())))
+        });
+        block_on(async {
+            let executor = HttpExecutor::with_config(capture_all(HttpConfig {
+                tls: certs.client(),
+                ..version(http_version)
+            }));
+            let url = server.url(scheme);
+            let mut opened = 0;
+            for _ in 0..3 {
+                let results = join_all((0..20).map(|_| send(&executor, get(&url)))).await;
+                for result in &results {
+                    assert_ok(result);
+                    assert_eq!(result.response_body.as_deref(), Some(&b"HTTP/2.0"[..]));
+                    assert!(result.timing.time_to_first_byte >= Duration::from_millis(50));
+                }
+                // Until the first answer, "auto" does not know that it can share.
+                if opened == 0 {
+                    opened = server.accepted();
+                }
+            }
+            if http_version != HttpVersion::Auto {
+                assert_eq!(opened, 1);
+            }
+            assert_eq!(server.accepted(), opened);
+        });
+    }
+}
+
+#[test]
+fn http2_reports_the_failure_to_connect_to_everyone_who_waits() {
+    let addr = unused_addr();
+    block_on(async {
+        let executor = HttpExecutor::with_config(version(HttpVersion::Http2c));
+        let url = format!("http://{addr}/");
+        let results = join_all((0..5).map(|_| send(&executor, get(&url)))).await;
+        for result in results {
+            let error = result.error.unwrap();
+            assert!(matches!(&error, ExecutionError::Connect(e) if e.contains("refused")));
+        }
+    });
+}
+
+/// The request that opens the connection goes away; the others must not wait
+/// for it forever.
+#[test]
+fn http2_another_request_takes_over_when_the_first_is_cancelled() {
+    let server = hello_server(None);
+    block_on(async {
+        let executor = Rc::new(HttpExecutor::with_config(version(HttpVersion::Http2c)));
+        let url = server.url("http");
+        let first = Box::pin(send(&executor, get(&url)));
+        // One poll is enough to make it the one that connects.
+        let first = match futures_util::future::select(first, std::future::ready(())).await {
+            futures_util::future::Either::Right(((), first)) => first,
+            futures_util::future::Either::Left(_) => panic!("cannot be done yet"),
+        };
+        let second = send(&executor, get(&url));
+        let third = send(&executor, get(&url));
+        let cancel = async move { drop(first) };
+        let (second, third, ()) = futures_util::join!(second, third, cancel);
+        assert_ok(&second);
+        assert_ok(&third);
+    });
+}
+
+#[test]
+fn http2_connection_that_ends_is_replaced() {
+    let server = hello_server(None);
+    block_on(async {
+        let executor = HttpExecutor::with_config(version(HttpVersion::Http2c));
+        let url = server.url("http");
+        assert_ok(&send(&executor, get(&url)).await);
+        // Ours is closed after this one, and not used by those that follow.
+        let last = with_header(get(&url), "Connection", "close");
+        assert_ok(&send(&executor, last).await);
+        sleep_ms(100).await;
+        assert_eq!((server.accepted(), server.open()), (1, 0));
+        assert_ok(&send(&executor, get(&url)).await);
+        assert_eq!(server.accepted(), 2);
+    });
+}
+
+// --- Connecting ---
+
+/// An address where nothing listens.
+fn unused_addr() -> std::net::SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+#[test]
+fn timing_covers_every_phase_of_a_new_connection_and_none_of_a_reused_one() {
+    let certs = Certs::new();
+    let server = hyper_server(Some(certs.server(&["http/1.1"])), |_| async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        Response::new(full("hello"))
+    });
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            tls: certs.client(),
+            ..Default::default()
+        });
+        let first = send(&executor, get(server.url("https"))).await;
+        assert_ok(&first);
+        let t = &first.timing;
+        for phase in [t.dns_lookup, t.tcp_connect, t.tls_handshake] {
+            assert!(phase > Duration::ZERO, "{t:?}");
+        }
+        assert!(t.time_to_first_byte >= Duration::from_millis(30), "{t:?}");
+        let sum = t.dns_lookup
+            + t.tcp_connect
+            + t.tls_handshake
+            + t.time_to_first_byte
+            + t.content_transfer;
+        assert!(sum <= t.total, "{t:?}");
+        // The rest is overhead of this process.
+        assert!(t.total - sum < Duration::from_millis(500), "{t:?}");
+
+        let second = send(&executor, get(server.url("https"))).await;
+        assert_ok(&second);
+        let t = &second.timing;
+        assert_eq!(
+            t.dns_lookup + t.tcp_connect + t.tls_handshake,
+            Duration::ZERO
+        );
+    });
+}
+
+#[test]
+fn failures_to_connect_say_what_failed() {
+    let certs = Certs::new();
+    let wrong_name = Certs::for_names(&["example.com"]);
+    let tls = |certs: &Certs| hello_server(Some(certs.server(&["http/1.1"]))).url("https");
+    let plain = canned(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+    let hangs_up = raw_server(|_, stream| drop(stream));
+    let (connect, handshake) = ("Connect", "Tls");
+    let cases = [
+        (
+            format!("http://{}/", unused_addr()),
+            &certs,
+            connect,
+            "refused",
+        ),
+        (
+            "http://does-not-exist.invalid/".into(),
+            &certs,
+            connect,
+            "cannot resolve host 'does-not-exist.invalid'",
+        ),
+        // Issued by a CA that the client does not know.
+        (tls(&certs), &wrong_name, handshake, "UnknownIssuer"),
+        (
+            tls(&wrong_name),
+            &wrong_name,
+            handshake,
+            "not valid for name",
+        ),
+        (format!("https://{}/", plain.addr), &certs, handshake, ""),
+        (
+            format!("https://{}/", hangs_up.addr),
+            &certs,
+            handshake,
+            "during the handshake",
+        ),
+    ];
+    for (url, trusted, kind, expected) in cases {
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                tls: trusted.client(),
+                ..timeout(10_000)
+            });
+            let result = send(&executor, get(&url)).await;
+            let error = format!("{:?}", result.error.unwrap());
+            assert!(error.starts_with(kind), "{url}: {error}");
+            assert!(error.contains(expected), "{url}: {error}");
+            assert_eq!(result.bytes_sent, 0);
+        });
+    }
+}
+
+#[test]
+fn connect_timeout_applies_to_tcp() {
+    // With the queue of the listener full, the kernel ignores new connections.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // SAFETY: plain system call on a descriptor that is open.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let addr = listener.local_addr().unwrap();
+    let fill = |_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+    let _queued: Vec<_> = (0..4).map(fill).collect();
+    check_connect_timeout(
+        &format!("http://{addr}/"),
+        "TCP connect not finished",
+        |e| matches!(e, ExecutionError::Connect(_)),
+    );
+}
+
+#[test]
+fn connect_timeout_applies_to_the_tls_handshake() {
+    let server = raw_server(|_, mut stream| {
+        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+    });
+    let url = format!("https://{}/", server.addr);
+    check_connect_timeout(&url, "TLS handshake not finished", |e| {
+        matches!(e, ExecutionError::Tls(_))
+    });
+}
+
+fn check_connect_timeout(url: &str, expected: &str, is_kind: impl Fn(&ExecutionError) -> bool) {
+    block_on(async {
+        let config = HttpConfig {
+            connect_timeout: Duration::from_millis(300),
+            tls: Certs::new().client(),
+            ..timeout(10_000)
+        };
+        let result = send(&HttpExecutor::with_config(config), get(url)).await;
+        let error = result.error.unwrap();
+        assert!(is_kind(&error), "{error:?}");
+        assert!(error.to_string().contains(expected), "{error}");
+        let total = result.timing.total;
+        assert!(
+            (Duration::from_millis(300)..Duration::from_secs(5)).contains(&total),
+            "{total:?}"
+        );
+        // Not lost, although the phase never ended.
+        let timing = &result.timing;
+        assert!(timing.tcp_connect + timing.tls_handshake > Duration::from_millis(250));
+    });
+}
+
+/// A slow response is not a slow connection.
+#[test]
+fn connect_timeout_does_not_apply_to_the_response() {
+    let server = hyper_server(None, |_| async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        Response::new(full("hello"))
+    });
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            connect_timeout: Duration::from_millis(200),
+            ..Default::default()
+        });
+        assert_ok(&send(&executor, get(server.url("http"))).await);
+    });
+}
+
+#[test]
+fn dns_mode_restricts_the_addresses() {
+    let server = hello_server(None);
+    let v4 = server.addr;
+    let run = |dns_mode| {
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                dns_mode: Some(dns_mode),
+                ..Default::default()
+            });
+            send(&executor, get(format!("http://{v4}/"))).await
+        })
+    };
+    assert_ok(&run(DnsMode::V4));
+    assert_ok(&run(DnsMode::PreferV6));
+    match run(DnsMode::V6).error {
+        Some(ExecutionError::Connect(e)) => assert!(e.contains("no IPv6 address"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+// --- Health sampling ---
+
+#[test]
+fn sampling_observes_every_socket_without_disturbing_it() {
+    let certs = Certs::new();
+    for bandwidth_bps in [None, Some(100_000_000)] {
+        let server = hello_server(Some(certs.server(&["http/1.1"])));
+        block_on(async {
+            let counters = HealthCounters {
+                affinity: Rc::new(CpuAffinityCounters::new()),
+                tcp_health: Rc::new(TcpHealthCounters::new()),
+            };
+            let factory = HttpExecutorFactory::new(HttpConfig {
+                bandwidth_bps,
+                tls: certs.client(),
+                ..Default::default()
+            });
+            let executor = factory.executor(Some(ObserveConfig {
+                sample_rate: 1.0,
+                counters: counters.clone(),
+            }));
+            for _ in 0..50 {
+                assert_ok(&send(&executor, get(server.url("https"))).await);
+            }
+            let (hits, misses, _) = counters.affinity.drain();
+            assert!(hits + misses >= 50, "{hits} + {misses}");
+            let health = counters.tcp_health.drain();
+            assert!(health.rtt_count >= 50, "{health:?}");
+        });
+    }
+}
+
+/// Both sides of the last connection in this process are still known.
+#[test]
+fn half_closed_server_still_delivers_the_response() {
+    let server = raw_server(|_, mut stream| {
+        read_request(&stream);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello");
+        let _ = stream.shutdown(Shutdown::Write);
+        assert!(read_request(&stream).is_none());
+    });
+    block_on(async {
+        let executor = HttpExecutor::new();
+        for _ in 0..5 {
+            assert_ok(&send(&executor, get(server.url())).await);
+        }
+    });
+}

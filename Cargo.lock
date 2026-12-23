@@ -2653,6 +2653,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "io-uring",
  "libc",
  "netanvil-metrics",
  "netanvil-net",

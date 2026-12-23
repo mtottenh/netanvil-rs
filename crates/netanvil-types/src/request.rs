@@ -58,6 +58,9 @@ pub struct ExecutionResult {
     pub actual_time: Instant,
     pub dispatch_time: Instant,
     pub timing: TimingBreakdown,
+    /// The target's own verdict in terms of its protocol: an HTTP status, a DNS
+    /// response code, 0 to 2 for Redis. Only for scripts and the event log;
+    /// everything else uses the [`outcome`](Self::outcome).
     pub status: Option<u16>,
     /// Bytes sent to the target (request payload size).
     pub bytes_sent: u64,
@@ -94,6 +97,11 @@ pub enum ExecutionError {
     #[error("request timed out")]
     Timeout,
 
+    /// The request timed out, and there is a likelier cause than a slow
+    /// target, for instance a reply whose end was never recognised.
+    #[error("request timed out: {0}")]
+    TimedOut(String),
+
     #[error("HTTP error: {0}")]
     Http(String),
 
@@ -103,6 +111,149 @@ pub enum ExecutionError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    /// The load generator itself could not issue the request. Says nothing
+    /// about the target.
+    #[error("client-side failure: {0}")]
+    Client(#[from] ClientError),
+
+    /// Anything else. If the result has a status, this is what the target
+    /// answered.
     #[error("{0}")]
     Other(String),
+}
+
+impl ExecutionError {
+    /// Whether the request ran into its time limit, whatever is known about the
+    /// cause.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout | Self::TimedOut(_))
+    }
+}
+
+/// Reasons the load generator could not issue a request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClientError {
+    /// The request timed out while every connection the pool may open was busy,
+    /// or shortly after it finally got one.
+    #[error("connection pool exhausted (all {limit} in use)")]
+    PoolExhausted { limit: usize },
+
+    /// The request was sent, but its socket was needed for another request
+    /// before the reply arrived. The reply may well have been on its way.
+    #[error("no socket to spare, gave up waiting for the reply after {after:.1?}")]
+    GaveUp { after: Duration },
+
+    /// No free local port (or local address) for a new connection.
+    #[error("local ports exhausted: {0}")]
+    PortsExhausted(String),
+
+    /// The process or system file descriptor limit was reached.
+    #[error("file descriptors exhausted: {0}")]
+    FdsExhausted(String),
+
+    /// The request cannot be expressed in the selected protocol.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
+    /// The code that executes requests panicked.
+    #[error("request task panicked: {0}")]
+    Panicked(String),
+}
+
+/// What became of a request, in the same terms for every protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The target answered as it should. The only outcome with a latency.
+    Success,
+    /// The target answered with an error.
+    Rejected,
+    /// There was no connection to the target, for example because it refused.
+    NotConnected,
+    /// There was no complete answer in time.
+    TimedOut,
+    /// The exchange failed, for example because the connection was reset.
+    Broken,
+    /// The load generator could not issue the request.
+    ClientError,
+}
+
+impl ExecutionResult {
+    /// Classify the result. A `status` of at least `error_status_threshold` is
+    /// an error, unless the threshold is 0.
+    pub fn outcome(&self, error_status_threshold: u16) -> Outcome {
+        match &self.error {
+            None => match self.status {
+                Some(s) if error_status_threshold > 0 && s >= error_status_threshold => {
+                    Outcome::Rejected
+                }
+                _ => Outcome::Success,
+            },
+            Some(ExecutionError::Connect(_)) => Outcome::NotConnected,
+            Some(ExecutionError::Timeout | ExecutionError::TimedOut(_)) => Outcome::TimedOut,
+            Some(ExecutionError::Client(_)) => Outcome::ClientError,
+            Some(ExecutionError::Other(_)) if self.status.is_some() => Outcome::Rejected,
+            Some(
+                ExecutionError::Http(_)
+                | ExecutionError::Tls(_)
+                | ExecutionError::Protocol(_)
+                | ExecutionError::Other(_),
+            ) => Outcome::Broken,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(status: Option<u16>, error: Option<ExecutionError>, threshold: u16) -> Outcome {
+        let now = Instant::now();
+        let result = ExecutionResult {
+            request_id: 0,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            timing: TimingBreakdown::default(),
+            status,
+            bytes_sent: 0,
+            response_size: 0,
+            error,
+            response_headers: None,
+            response_body: None,
+        };
+        result.outcome(threshold)
+    }
+
+    #[test]
+    fn outcomes_mean_the_same_for_every_protocol() {
+        assert_eq!(outcome(Some(200), None, 400), Outcome::Success);
+        assert_eq!(outcome(Some(400), None, 400), Outcome::Rejected);
+        assert_eq!(outcome(Some(500), None, 0), Outcome::Success);
+        // An HTTP response that breaks off is not an answer.
+        let reset = ExecutionError::Http("reset".into());
+        assert_eq!(outcome(Some(200), Some(reset), 400), Outcome::Broken);
+
+        // A Redis or DNS error has a code below any threshold.
+        let answer = ExecutionError::Other("ERR unknown command".into());
+        assert_eq!(outcome(Some(2), Some(answer.clone()), 0), Outcome::Rejected);
+        assert_eq!(outcome(None, Some(answer), 0), Outcome::Broken);
+
+        for (error, expected) in [
+            (
+                ExecutionError::Connect("refused".into()),
+                Outcome::NotConnected,
+            ),
+            (ExecutionError::Timeout, Outcome::TimedOut),
+            (ExecutionError::TimedOut("why".into()), Outcome::TimedOut),
+            (
+                ClientError::PoolExhausted { limit: 1 }.into(),
+                Outcome::ClientError,
+            ),
+            (ExecutionError::Tls("bad".into()), Outcome::Broken),
+            (ExecutionError::Protocol("bad".into()), Outcome::Broken),
+        ] {
+            assert_eq!(outcome(None, Some(error), 400), expected);
+        }
+    }
 }

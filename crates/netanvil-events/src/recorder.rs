@@ -15,7 +15,7 @@ use arrow_schema::Schema;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
-use netanvil_types::{EventRecorder, ExecutionError, ExecutionResult};
+use netanvil_types::{ClientError, EventRecorder, ExecutionError, ExecutionResult, Outcome};
 
 use crate::anchor::TimeAnchor;
 use crate::schema::{ConstantValue, EventSchema};
@@ -382,9 +382,7 @@ impl EventRecorder for ArrowEventRecorder {
             }
 
             if self.include_errors {
-                let is_error = result.error.is_some()
-                    || (self.error_status_threshold > 0
-                        && result.status.unwrap_or(0) >= self.error_status_threshold);
+                let is_error = result.outcome(self.error_status_threshold) != Outcome::Success;
                 o.is_error.as_mut().unwrap().append_value(is_error);
                 o.error_kind
                     .as_mut()
@@ -455,10 +453,18 @@ fn error_kind_str(err: &Option<ExecutionError>) -> &'static str {
     match err {
         None => "",
         Some(ExecutionError::Connect(_)) => "connect",
-        Some(ExecutionError::Timeout) => "timeout",
+        Some(ExecutionError::Timeout | ExecutionError::TimedOut(_)) => "timeout",
         Some(ExecutionError::Http(_)) => "http",
         Some(ExecutionError::Tls(_)) => "tls",
         Some(ExecutionError::Protocol(_)) => "protocol",
+        Some(ExecutionError::Client(e)) => match e {
+            ClientError::PoolExhausted { .. } => "pool_exhausted",
+            ClientError::GaveUp { .. } => "gave_up",
+            ClientError::PortsExhausted(_) => "ports_exhausted",
+            ClientError::FdsExhausted(_) => "fds_exhausted",
+            ClientError::InvalidRequest(_) => "invalid_request",
+            ClientError::Panicked(_) => "panicked",
+        },
         Some(ExecutionError::Other(_)) => "other",
     }
 }

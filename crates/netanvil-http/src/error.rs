@@ -5,18 +5,16 @@ use std::error::Error;
 use std::fmt::Write;
 use std::io;
 
-use netanvil_types::ExecutionError;
+use netanvil_types::{ClientError, ExecutionError};
 
 /// The request cannot be sent as specified.
 pub(crate) fn invalid_request(why: impl std::fmt::Display) -> ExecutionError {
-    ExecutionError::Other(format!("client-side failure: invalid request: {why}"))
+    ClientError::InvalidRequest(why.to_string()).into()
 }
 
 /// Every connection the limit allows was busy.
 pub(crate) fn pool_exhausted(limit: usize) -> ExecutionError {
-    ExecutionError::Other(format!(
-        "client-side failure: connection pool exhausted (limit of {limit} per core and target)"
-    ))
+    ClientError::PoolExhausted { limit }.into()
 }
 
 /// Opening a socket or connecting it failed.

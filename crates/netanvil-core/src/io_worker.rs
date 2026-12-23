@@ -22,8 +22,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    EventRecorder, ExecutionError, ExecutionResult, MetricsCollector, MetricsSnapshot,
-    RequestContext, RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
+    ClientError, EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot, RequestContext,
+    RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
 };
 
 use crate::command::{ScheduledRequest, WorkerControl};
@@ -595,9 +595,7 @@ fn panicked_result(context: &RequestContext, payload: &(dyn Any + Send)) -> Exec
         status: None,
         bytes_sent: 0,
         response_size: 0,
-        error: Some(ExecutionError::Other(format!(
-            "request task panicked: {message}"
-        ))),
+        error: Some(ClientError::Panicked(message.into()).into()),
         response_headers: None,
         response_body: None,
     }

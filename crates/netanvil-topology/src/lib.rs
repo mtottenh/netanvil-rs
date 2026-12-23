@@ -1,81 +1,94 @@
-//! What this machine looks like, and which of its CPUs a thread may use.
+//! What the hardware of this machine looks like, and which of its CPUs a thread
+//! may use.
 //!
-//! - [`Topology`]: which CPUs are threads of one physical core, and which cores
-//!   share an L3 cache, a memory node and a socket.
-//! - [`usable_cpus`], [`affinity`] and [`set_affinity`]: the CPUs on which a
-//!   thread may run. [`CpuSet`] has no fixed size, unlike `cpu_set_t`, which
-//!   ends at CPU 1023.
+//! These are two questions with independent answers:
+//!
+//! - [`Topology`] describes the **whole machine**: its physical cores, and the
+//!   caches, NUMA domains, packages and kinds of cores that they belong to.
+//! - [`affinity`] is the set of CPUs that **a thread may use**. [`set_affinity`]
+//!   changes it.
+//!
+//! Both are in terms of [`CpuSet`]s, which can be combined:
+//!
+//! ```
+//! use netanvil_topology::{affinity, Thread, Topology};
+//!
+//! let topology = Topology::detect();
+//! let usable = affinity(Thread::Current)?;
+//!
+//! for core in topology.cores() {
+//!     let ours = &core.cpus & &usable;
+//!     let foreign = &core.cpus - &usable;
+//!     if !ours.is_empty() && !foreign.is_empty() {
+//!         println!("what others run on CPUs {foreign} slows down {ours}");
+//!     }
+//! }
+//! for cache in topology.last_level_caches() {
+//!     let ours = &cache.cpus & &usable;
+//!     if !ours.is_empty() {
+//!         println!("threads on CPUs {ours} share an L{} cache", cache.level);
+//!     }
+//! }
+//! # Ok::<(), std::io::Error>(())
+//! ```
 //!
 //! This crate only states facts. What to run where is up to its users.
 //!
-//! ```
-//! use netanvil_topology::{pin_current_thread, usable_cpus, L3, Topology};
+//! # Not a tree
 //!
-//! let topology = Topology::of_this_machine(&usable_cpus());
-//! for domain in topology.domains() {
-//!     let cache = match domain.l3 {
-//!         L3::SharedFrom(first) => format!("L3 cache of CPU {first}"),
-//!         L3::Absent => "no L3 cache".into(),
-//!         L3::Unknown => "nobody knows about an L3 cache".into(),
-//!     };
-//!     println!("{cache}: {} physical cores", domain.cores.len());
-//! }
-//! for problem in topology.problems() {
-//!     println!("not everything is known: {problem}");
-//! }
-//!
-//! // On which memory node is a CPU?
-//! let cpu = topology.cpus().next().unwrap();
-//! println!("CPU {} is on node {:?}", cpu.id, cpu.node);
-//!
-//! let id = cpu.id;
-//! std::thread::spawn(move || pin_current_thread(id)).join().unwrap()?;
-//! # Ok::<(), std::io::Error>(())
-//! ```
+//! A physical core has one last-level cache, is in one NUMA domain and one
+//! package, and is of one kind. There is no order between these four. Some servers
+//! have several L3 caches in a NUMA domain, others have several NUMA domains on one
+//! L3 cache, and laptops have fast and slow cores on the same cache. So ask for
+//! what matters, for example a common cache, and do not conclude it from something
+//! else.
 //!
 //! # What is not known
 //!
 //! Firmware, hypervisors and containers do not always tell everything, and other
-//! systems than Linux tell nothing. Such a fact is `None` or [`L3::Unknown`],
-//! never a guess. If a source is unreadable or contradicts itself, the fact is
-//! unknown for all CPUs, and [`Topology::problems`] says why. In a virtual
-//! machine, all facts are only as good as what the hypervisor makes up.
-//!
-//! A process often may not use all CPUs of a core, for example after `taskset -c
-//! 0-7` on a machine where CPU 8 is the second thread of CPU 0. Then
-//! [`Core::outside`] names the others. Whether something runs on them is not
-//! known, and neither is who else uses an L3 cache or a node.
+//! systems than Linux tell nothing. Such a fact is `None`, or it is missing in the
+//! list of caches, NUMA domains and so on. It is never a guess.
+//! [`Topology::problems`] says why, if there is more to say. In a virtual machine,
+//! all facts are only as good as what the hypervisor makes up.
 //!
 //! # Tests
 //!
-//! [`Sysfs`] reads any directory. With the feature `testing`, the module
-//! `testing` makes such directories for machines that do not exist.
+//! The feature `testing` adds a module of that name with machines to test with.
+//! Some are recordings of real ones.
 
 mod affinity;
 mod cpu_set;
+mod kinds;
 mod sysfs;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod topology;
 
-pub use affinity::{affinity, current_cpu, pin_current_thread, set_affinity, usable_cpus, Thread};
+pub use affinity::{affinity, current_cpu, pin_current_thread, set_affinity, Thread};
 pub use cpu_set::{format_cpu_list, parse_cpu_list, CpuSet, ParseCpuListError};
-pub use sysfs::Sysfs;
-pub use topology::{Core, Cpu, Domain, Topology, L3};
+pub use topology::{Cache, Core, CoreKind, NumaDomain, Package, Topology};
 
 /// A CPU as the operating system counts them: one hardware thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CpuId(pub usize);
 
-/// A physical core, by the first of its CPUs, whether usable or not.
+/// A physical core, by the first of its CPUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CoreId(pub CpuId);
 
-/// A NUMA node: CPUs and the memory that is close to them.
+/// A kind of core. 0 is the fastest of the machine: a smaller one is faster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NumaNodeId(pub usize);
+pub struct CoreKindId(pub usize);
 
-/// A socket.
+/// A last-level cache, by the first of its CPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CacheId(pub CpuId);
+
+/// A NUMA domain, by the number that Linux gives to what it calls a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NumaDomainId(pub usize);
+
+/// A package, by the number that Linux has for it. Can be any number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageId(pub usize);
 
@@ -88,4 +101,4 @@ macro_rules! display_as_number {
         }
     )*};
 }
-display_as_number!(CpuId, CoreId, NumaNodeId, PackageId);
+display_as_number!(CpuId, CoreId, CoreKindId, CacheId, NumaDomainId, PackageId);

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
 use netanvil_core::{Report, WorkerCommand};
+use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
     ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
@@ -421,26 +422,24 @@ fn threads_end_if_the_calling_thread_panics() {
 
 #[test]
 fn the_calling_thread_keeps_its_cpu_affinity() {
-    let before = netanvil_topology::usable_cpus();
+    let before = affinity(Thread::Current).unwrap();
     let config = TestConfig {
         num_cores: 1,
         ..one_second_at(10.0)
     };
     run_test(config, |_| MockExecutor::instant()).unwrap();
-    assert_eq!(netanvil_topology::usable_cpus(), before);
+    assert_eq!(affinity(Thread::Current).unwrap(), before);
 }
 
 #[test]
 fn all_threads_stay_on_the_allowed_cpus() {
     // Affinity is per thread; do not disturb the test runner's.
     std::thread::spawn(|| {
-        let cpu = netanvil_topology::usable_cpus().iter().last().unwrap();
-        netanvil_topology::pin_current_thread(cpu).unwrap();
+        let cpu = affinity(Thread::Current).unwrap().iter().last().unwrap();
+        let only = CpuSet::from_iter([cpu]);
+        set_affinity(Thread::Current, &only).unwrap();
         run_test(one_second_at(10.0), move |_| {
-            assert_eq!(
-                netanvil_topology::usable_cpus().to_string(),
-                cpu.to_string()
-            );
+            assert_eq!(affinity(Thread::Current).unwrap(), only);
             MockExecutor::instant()
         })
         .unwrap();
@@ -933,7 +932,7 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
                 let (tx, rx) = flume::unbounded();
                 run_test(one_second_at(10.0), move |_| {
                     all_have_started.wait();
-                    tx.send(netanvil_topology::usable_cpus()).unwrap();
+                    tx.send(affinity(Thread::Current).unwrap()).unwrap();
                     MockExecutor::instant()
                 })
                 .unwrap();
@@ -941,7 +940,7 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
             })
         })
         .collect();
-    if netanvil_topology::usable_cpus().len() == 1 {
+    if affinity(Thread::Current).unwrap().len() == 1 {
         return;
     }
     let mut pinned = HashSet::new();

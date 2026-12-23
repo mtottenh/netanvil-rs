@@ -22,22 +22,14 @@ impl Thread {
     }
 }
 
-/// The CPUs that the current thread may use: its affinity mask, which reflects
-/// `taskset` and the CPU sets of containers.
+/// The CPUs that a thread may use: its affinity mask, which reflects `taskset` and
+/// the CPU sets of containers. Only on Linux.
 ///
-/// **For a pinned thread, that is the one CPU it is pinned to**, and new threads
-/// inherit it. To find out what the process may use, ask before pinning.
+/// **For a pinned thread, that is the one CPU that it is pinned to**, and the
+/// threads that it starts inherit it. To find out what a process may use, ask
+/// before pinning.
 ///
-/// A CPU quota is something else and does not show here. If the system does not
-/// tell, the result is as many CPUs as the standard library counts.
-pub fn usable_cpus() -> CpuSet {
-    affinity(Thread::Current).unwrap_or_else(|_| {
-        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-        (0..n).map(CpuId).collect()
-    })
-}
-
-/// The affinity mask of a thread. Only on Linux.
+/// Limits on the CPU time, like those of containers, do not show here.
 pub fn affinity(thread: Thread) -> io::Result<CpuSet> {
     #[cfg(target_os = "linux")]
     return CpuSet::read_words(|words| {
@@ -114,11 +106,12 @@ mod tests {
     fn a_pinned_thread_stays_on_its_cpu() {
         // Affinity is per thread; do not disturb the test runner's.
         std::thread::spawn(|| {
-            let before = usable_cpus();
+            let before = affinity(Thread::Current).unwrap();
             let cpu = before.iter().last().unwrap();
             pin_current_thread(cpu).unwrap();
             assert_eq!(current_cpu(), Some(cpu));
-            assert_eq!(usable_cpus(), CpuSet::from_iter([cpu]));
+            let pinned = affinity(Thread::Current).unwrap();
+            assert_eq!(pinned, CpuSet::from_iter([cpu]));
 
             // Another thread can undo it, by the ID of this one.
             // SAFETY: the call takes no arguments.
@@ -137,7 +130,7 @@ mod tests {
     #[test]
     fn impossible_requests_fail() {
         std::thread::spawn(|| {
-            assert!(set_affinity(Thread::Current, &CpuSet::default()).is_err());
+            assert!(set_affinity(Thread::Current, &CpuSet::new()).is_err());
             assert!(pin_current_thread(CpuId(500_000)).is_err());
             assert!(affinity(Thread::Id(i32::MAX)).is_err());
         })

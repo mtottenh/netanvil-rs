@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use common::run_test;
 use netanvil_core::placement::{choose_layout, worker_count};
-use netanvil_topology::{usable_cpus, CpuId};
+use netanvil_topology::{affinity, CpuId, Thread};
 use netanvil_types::{
     ExecutionResult, HttpRequestSpec, NoopPacketSource, RequestContext, RequestExecutor, TestConfig,
 };
@@ -24,7 +24,7 @@ impl RequestExecutor for NoRequests {
 
 #[test]
 fn threads_run_where_the_chosen_layout_says() {
-    let allowed: Vec<_> = usable_cpus().iter().collect();
+    let allowed: Vec<_> = affinity(Thread::Current).unwrap().iter().collect();
     let unknown = CpuId(allowed.last().unwrap().0 + 1);
     let error = choose_layout(format!("timer={unknown}:workers=0").parse().unwrap());
     let error = error.unwrap_err().to_string();
@@ -46,7 +46,7 @@ fn threads_run_where_the_chosen_layout_says() {
     };
     let (tx, rx) = flume::unbounded();
     let result = run_test(config(1), move |_| {
-        tx.send(usable_cpus()).unwrap();
+        tx.send(affinity(Thread::Current).unwrap()).unwrap();
         NoRequests
     });
     result.unwrap();

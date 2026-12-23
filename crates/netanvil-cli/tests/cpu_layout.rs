@@ -3,7 +3,7 @@
 use std::process::{Command, Output};
 
 use netanvil_test_servers::recording;
-use netanvil_topology::usable_cpus;
+use netanvil_topology::{affinity, CpuId, Thread};
 
 fn cli(args: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
@@ -14,6 +14,10 @@ fn cli(args: &str) -> Output {
         .unwrap()
 }
 
+fn usable_cpus() -> Vec<CpuId> {
+    affinity(Thread::Current).unwrap().iter().collect()
+}
+
 /// The log, wherever it goes, and messages.
 fn text(output: &Output) -> String {
     let all = [&output.stdout[..], &output.stderr[..]].concat();
@@ -22,8 +26,7 @@ fn text(output: &Output) -> String {
 
 #[test]
 fn a_test_uses_and_logs_the_layout() {
-    let usable: Vec<_> = usable_cpus().iter().collect();
-    let [timer, worker, ..] = usable[..] else {
+    let [timer, worker, ..] = usable_cpus()[..] else {
         return; // one CPU cannot have a layout
     };
     let server = recording::http();
@@ -46,7 +49,7 @@ fn a_test_uses_and_logs_the_layout() {
 
 #[test]
 fn impossible_layouts_are_errors() {
-    let missing = usable_cpus().iter().last().unwrap().0 + 1;
+    let missing = usable_cpus().last().unwrap().0 + 1;
     for command in [
         "test --url http://127.0.0.1:9/",
         "agent --listen 127.0.0.1:0",

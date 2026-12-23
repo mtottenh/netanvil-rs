@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_topology::{pin_current_thread, usable_cpus};
+use netanvil_topology::{affinity, pin_current_thread, Thread, Topology};
 
 use crate::metrics::{ServerMetricsSummary, WorkerMetrics, WorkerSnapshot};
 use crate::reporter::ReportMode;
@@ -287,7 +287,10 @@ impl TestServerBuilder {
             .dns_port
             .map(|p| if p == 0 { allocate_udp_port() } else { p });
 
-        let usable: Vec<_> = usable_cpus().iter().collect();
+        // Without affinity on this system, any CPU can be used.
+        let usable = affinity(Thread::Current);
+        let usable = usable.unwrap_or_else(|_| Topology::detect().cpus().clone());
+        let usable: Vec<_> = usable.iter().collect();
         let num_workers = if self.config.num_workers == 0 {
             usable.len()
         } else {

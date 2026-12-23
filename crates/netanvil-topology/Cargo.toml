@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "CPUs, caches and memory nodes of this machine, and which CPUs a thread may use"
+description = "Cores, caches and NUMA domains of this machine, and which CPUs a thread may use"
 
 [features]
-# Made-up machines, for tests of other crates. Enable it in dev-dependencies only.
+# Machines to test with, for other crates. Enable it in dev-dependencies only.
 testing = ["dep:tempfile"]
 
 [dependencies]

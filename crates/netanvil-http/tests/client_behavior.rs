@@ -18,6 +18,7 @@ use http_body_util::BodyExt;
 use netanvil_http::ObserveConfig;
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutor, HttpExecutorFactory};
 use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
+use netanvil_topology::{affinity, pin_current_thread, Thread};
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ClientError, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion, Protocol, RequestExecutor,
@@ -862,8 +863,9 @@ fn sampling_observes_every_socket_without_disturbing_it() {
 #[test]
 fn sampling_compares_with_the_cpu_of_the_worker() {
     // The highest CPU we may use. Only a machine with one has to be CPU 0.
-    let cpu = netanvil_topology::usable_cpus().iter().last().unwrap();
-    let pin = move || netanvil_topology::pin_current_thread(cpu).unwrap();
+    let usable = affinity(Thread::Current).unwrap();
+    let cpu = usable.iter().last().unwrap();
+    let pin = move || pin_current_thread(cpu).unwrap();
     // Data on loopback arrives on the CPU it was sent from.
     let server = raw_server(move |_, mut stream| {
         pin();

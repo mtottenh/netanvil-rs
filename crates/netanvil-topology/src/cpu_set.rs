@@ -133,12 +133,6 @@ impl Sub for &CpuSet {
     }
 }
 
-impl Extend<CpuId> for CpuSet {
-    fn extend<T: IntoIterator<Item = CpuId>>(&mut self, cpus: T) {
-        *self = &*self | &cpus.into_iter().collect();
-    }
-}
-
 impl FromIterator<CpuId> for CpuSet {
     fn from_iter<T: IntoIterator<Item = CpuId>>(cpus: T) -> Self {
         let mut words = Vec::new();

@@ -3,7 +3,6 @@ use anyhow::{Context, Result};
 use netanvil_agent::AgentServer;
 use netanvil_core::isolation;
 use netanvil_core::placement::{self, CpuClaim};
-use netanvil_topology::format_cpu_list;
 
 use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
 use crate::cpu_args::CpuArgs;
@@ -74,7 +73,7 @@ pub fn run(
                 migrated = shield.migrated,
                 skipped = shield.skipped,
                 failed = shield.failed,
-                hot_cores = format_cpu_list(&hot_cores),
+                %hot_cores,
                 %misc_core,
                 "shielded hot cores from system threads"
             );

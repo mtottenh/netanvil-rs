@@ -11,19 +11,19 @@
 
 use std::sync::Mutex;
 
-use netanvil_topology::{affinity, set_affinity, CpuId, CpuSet, Sysfs, Thread};
+use netanvil_topology::{affinity, set_affinity, CpuId, CpuSet, Thread, Topology};
 
 /// CPUs this process claimed with [`shield_hot_cores`]. Shielding moves the
 /// process's own threads away as well, so their affinity no longer tells that
 /// these CPUs are available to the engine.
-static SHIELDED: Mutex<Vec<CpuId>> = Mutex::new(Vec::new());
+static SHIELDED: Mutex<CpuSet> = Mutex::new(CpuSet::new());
 
 /// The CPUs the engine may use: those of the calling thread, plus CPUs claimed
 /// by [`shield_hot_cores`].
 pub fn allowed_cpus() -> CpuSet {
-    let mut cpus = netanvil_topology::usable_cpus();
-    cpus.extend(SHIELDED.lock().unwrap().iter().copied());
-    cpus
+    // Without affinity on this system, any CPU can be used.
+    let own = affinity(Thread::Current).unwrap_or_else(|_| Topology::detect().cpus().clone());
+    &own | &SHIELDED.lock().unwrap()
 }
 
 /// Whether [`shield_hot_cores`] has moved this process away from its CPUs.
@@ -77,10 +77,10 @@ impl Drop for AffinityGuard {
 /// should already be pinned to `housekeeping_core` so that any children
 /// it spawns afterwards inherit the restricted affinity.
 #[cfg(target_os = "linux")]
-pub fn shield_hot_cores(hot_cores: &[CpuId], housekeeping_core: CpuId) -> ShieldResult {
+pub fn shield_hot_cores(hot_cores: &CpuSet, housekeeping_core: CpuId) -> ShieldResult {
     use std::fs;
 
-    *SHIELDED.lock().unwrap() = hot_cores.to_vec();
+    *SHIELDED.lock().unwrap() = hot_cores.clone();
 
     // Build the target CPU set (just the housekeeping core).
     let housekeeping = CpuSet::from_iter([housekeeping_core]);
@@ -134,8 +134,7 @@ pub fn shield_hot_cores(hot_cores: &[CpuId], housekeeping_core: CpuId) -> Shield
             let Ok(current) = affinity(Thread::Id(tid)) else {
                 continue; // EPERM or thread exited
             };
-            let on_hot = hot_cores.iter().any(|&core| current.contains(core));
-            if !on_hot {
+            if (&current & hot_cores).is_empty() {
                 continue; // already off hot cores
             }
 
@@ -154,7 +153,7 @@ pub fn shield_hot_cores(hot_cores: &[CpuId], housekeeping_core: CpuId) -> Shield
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn shield_hot_cores(_hot_cores: &[CpuId], _housekeeping_core: CpuId) -> ShieldResult {
+pub fn shield_hot_cores(_hot_cores: &CpuSet, _housekeeping_core: CpuId) -> ShieldResult {
     ShieldResult::default()
 }
 
@@ -188,14 +187,9 @@ fn is_inherited_shield(own_cpus: &CpuSet, init_cpus: &CpuSet) -> bool {
 /// Reset the calling thread's CPU affinity to all online CPUs.
 #[cfg(target_os = "linux")]
 fn reset_affinity() {
-    let online = match Sysfs::default().online_cpus() {
-        Ok(cpus) => cpus,
-        Err(e) => {
-            tracing::warn!("cannot find out which CPUs are online: {e}");
-            return;
-        }
-    };
-    match set_affinity(Thread::Current, &online) {
+    let topology = Topology::detect();
+    let online = topology.cpus();
+    match set_affinity(Thread::Current, online) {
         Ok(()) => tracing::info!(
             online_cpus = online.len(),
             "reset process CPU affinity to all online CPUs"
@@ -252,20 +246,20 @@ fn should_skip(comm: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use netanvil_topology::pin_current_thread;
-    use netanvil_topology::testing::set;
+    use netanvil_topology::testing::cpus;
 
     use super::*;
 
     #[test]
     fn only_a_mask_shared_with_init_is_an_inherited_shield() {
-        let inherited = |own: &[usize], init: &[usize]| is_inherited_shield(&set(own), &set(init));
-        assert!(inherited(&[3], &[3]));
+        let inherited = |own, init| is_inherited_shield(&cpus(own), &cpus(init));
+        assert!(inherited("3", "3"));
         // Chosen for this process alone.
-        assert!(!inherited(&[3], &[0, 1, 2, 3]));
-        assert!(!inherited(&[0, 1], &[3]));
+        assert!(!inherited("3", "0-3"));
+        assert!(!inherited("0-1", "3"));
         // Restricted, but not by a shield, which leaves a single CPU.
-        assert!(!inherited(&[0, 1], &[0, 1]));
-        assert!(!inherited(&[], &[]));
+        assert!(!inherited("0-1", "0-1"));
+        assert!(!inherited("", ""));
     }
 
     #[cfg(target_os = "linux")]

@@ -16,6 +16,7 @@ local native_unpack, concat, floor = unpack, table.concat, math.floor
 local native_find, native_match, native_gmatch, native_gsub =
     string.find, string.match, string.gmatch, string.gsub
 local native_format, native_insert, sub = string.format, table.insert, string.sub
+local rawget, rawset, native_date = rawget, rawset, os.date
 local create, native_resume, running = coroutine.create, coroutine.resume, coroutine.running
 
 ---------------------------------------------------------------------------
@@ -317,15 +318,34 @@ function table.sort(list, less)
     end
 end
 
--- A position below one would move elements for a very long time.
+-- The native function moves elements in C. It also converts the position to 32
+-- bits without a check, which turns large ones into negative ones. And the
+-- length of a list with holes can be far larger than its number of elements.
 function table.insert(list, ...)
-    if select("#", ...) == 2 then
-        local position = tonumber((...))
-        if position and not (position >= 1) then
-            error("bad argument #2 to 'insert' (position out of bounds)", 2)
-        end
+    local position = select("#", ...) == 2 and type(list) == "table" and tonumber((...))
+    if not position then return native_insert(list, ...) end
+    local n = #list
+    if not (position >= 1 and position <= n + 1) then
+        error("bad argument #2 to 'insert' (position out of bounds)", 2)
     end
-    return native_insert(list, ...)
+    if n - position < 1000 then return native_insert(list, ...) end
+    position = floor(position)
+    for i = n, position, -1 do rawset(list, i + 1, rawget(list, i)) end
+    rawset(list, position, (select(2, ...)))
+end
+
+---------------------------------------------------------------------------
+-- Dates
+---------------------------------------------------------------------------
+
+local MAX_DATE_FORMAT = 1000
+
+function os.date(format, time)
+    local str = text(format)
+    if str and #str > MAX_DATE_FORMAT then
+        error("bad argument #1 to 'date' (format too long)", 2)
+    end
+    return native_date(format, time)
 end
 
 ---------------------------------------------------------------------------

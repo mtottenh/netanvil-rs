@@ -159,7 +159,7 @@ impl Engine {
 
         if self.is_exhausted() {
             return Err(PluginError::V8(format!(
-                "{name}: the memory limit of {} MiB is exceeded",
+                "{name}: the memory limit of {} MiB is exceeded, see --plugin-memory",
                 self.limits.memory_mb
             )));
         }

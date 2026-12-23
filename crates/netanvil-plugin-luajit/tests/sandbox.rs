@@ -193,6 +193,18 @@ const ENDLESS: &[(&str, &str)] = &[
         "string.find(string.rep('a', 3000), string.rep('a*', 30) .. 'b', '1')",
     ),
     ("move", "table.move({}, 1, 2^52, 2)"),
+    // The length of this list is found by doubling the index: 5 * 2^27 or more.
+    (
+        "insertion into a list with holes",
+        "local list = { 1, 2, 3, 4 }
+        for i = 27, 0, -1 do list[5 * 2 ^ i] = i end
+        assert(#list > 2 ^ 29)
+        table.insert(list, 1, 0)",
+    ),
+    (
+        "dates",
+        "while true do pcall(os.date, string.rep('%c', 500000)) end",
+    ),
     (
         "tostring",
         "tostring(setmetatable({}, {__tostring = function() while true do end end}))",
@@ -360,7 +372,12 @@ fn memory_is_limited() {
             );
         }
     }
-    assert!(load_error("x = string.rep('x', 1e9)").contains("not enough memory"));
+    let error = load_error("x = string.rep('x', 1e9)");
+    assert!(error.contains("not enough memory"), "{error}");
+    assert!(
+        error.contains("limit is 16 MiB, see --plugin-memory"),
+        "{error}"
+    );
 }
 
 /// The same string in every element takes little memory in Lua.
@@ -641,4 +658,127 @@ fn the_examples_run() {
         }
     }
     assert!(count >= 8, "{count}");
+}
+
+/// Every library function with every combination of odd arguments. They run in
+/// C, where the time limit cannot interrupt them, so none may take long.
+#[test]
+fn no_library_function_takes_long() {
+    let script = r#"
+        local long, sparse = { "", "", "", "" }, {}
+        for i = 27, 0, -1 do long[5 * 2 ^ i] = "" end
+        assert(#long > 2 ^ 29)
+        for i = 1, 10 do sparse[i * 1e8] = i end
+        local numbers = { -2^63, -2^31, -1, 0, 1, 2, 2^29, 2^31 - 1, 2^31, 2^32 + 1, 2^53,
+            1e308, 0/0, 1/0, "4294967297" }
+        local values = { "", "x", ("x"):rep(5000), "%s%99.99f", long, sparse,
+            { 1, 2, 3 }, function() end, false }
+        for _, n in ipairs(numbers) do values[#values + 1] = n end
+
+        local slowest, name = 0, "?"
+        local function try(label, f, ...)
+            local start = os.clock()
+            pcall(f, ...)
+            local took = os.clock() - start
+            if took > slowest then
+                slowest, name = took, label .. " " .. table.concat({ tostring((...)),
+                    tostring((select(2, ...))), tostring((select(3, ...))) }, ", "):sub(1, 200)
+            end
+        end
+        local libraries = { base = { next = next, rawget = rawget, select = select,
+            tonumber = tonumber, tostring = tostring, unpack = unpack } }
+        for _, library in ipairs { "bit", "math", "os", "string", "table" } do
+            libraries[library] = _G[library]
+        end
+        function generate()
+            for library, functions in pairs(libraries) do
+                for f, call in pairs(functions) do
+                    -- These can be interrupted: they are Lua code or check the time.
+                    local limited = f == "move" or f == "remove" or f == "foreachi"
+                        or f == "foreach" or f == "insert" or f == "sort" or f == "gsub"
+                        or f == "gmatch" or f == "match" or f == "find"
+                    if type(call) == "function" and not limited then
+                        for _, a in ipairs(values) do
+                            for _, b in ipairs(values) do
+                                try(f, call, a, b)
+                                for _, c in ipairs(numbers) do try(f, call, a, b, c) end
+                            end
+                        end
+                    end
+                end
+            end
+            return { url = slowest .. " " .. name }
+        end"#;
+    let limits = PluginLimits {
+        load_timeout_ms: 60_000,
+        call_timeout_ms: 10_000,
+        memory_mb: 64,
+    };
+    let slowest = url(&mut load_with(script, limits).unwrap()).unwrap();
+    let seconds: f64 = slowest.split(' ').next().unwrap().parse().unwrap();
+    assert!(seconds < 0.1, "{slowest}");
+}
+
+/// Whether LuaJIT compiled a loop shows in the time it takes. The calls in it
+/// keep interpreted code far behind.
+#[test]
+fn scripts_are_compiled_only_on_request() {
+    let script = "
+        local function step(x) return bit.band(x + 7, 1023) end
+        function generate()
+            local x = 0
+            for i = 1, 3e6 do x = step(x) end
+            return { url = x .. ' ' .. tostring(jit) }
+        end";
+    let fastest = |jit| {
+        let setup = PluginSetup::new(&["http://target/".into()], ()).unwrap();
+        let setup = setup.with_limits(PATIENT).with_lua_jit(jit);
+        let mut generator = Generator::with_setup(script, setup).unwrap();
+        let time = |_| {
+            let start = Instant::now();
+            // The library itself stays out of reach.
+            assert!(url(&mut generator).unwrap().ends_with(" nil"));
+            start.elapsed()
+        };
+        (0..5).map(time).min().unwrap()
+    };
+    let (interpreted, compiled) = (fastest(false), fastest(true));
+    assert!(
+        compiled * 3 < interpreted,
+        "{interpreted:?} interpreted, {compiled:?} compiled"
+    );
+}
+
+#[test]
+fn insertion_works_for_all_positions() {
+    for (expression, expected) in [
+        ("insert({ 1, 2 }, 1, 0)", "0 1 2"),
+        ("insert({ 1, 2 }, 2, 0)", "1 0 2"),
+        ("insert({ 1, 2 }, '3', 0)", "1 2 0"),
+        ("insert({ 1, 2 }, 0)", "1 2 0"),
+        ("insert({}, 1, 0)", "0"),
+        ("insert({ 1, 2 }, 2.5, 0)", "1 0 2"),
+        // Far enough from the end to be moved by other code.
+        ("insert(numbers(3000), 2, 0, 4)", "1 0 2 3"),
+        ("insert(numbers(3000), 2999, 0, 4)", "1 2 3 4"),
+    ] {
+        let script = format!(
+            "local function numbers(n) local t = {{}}; for i = 1, n do t[i] = i end; return t end
+            local function insert(t, a, b, keep)
+                local n = #t
+                if b then table.insert(t, a, b) else table.insert(t, a) end
+                assert(#t == n + 1 and (n < 3000 or t[3001] == 3000))
+                return table.concat(t, ' ', 1, keep)
+            end
+            function generate() return {{ url = {expression} }} end"
+        );
+        let mut generator = load_with(&script, PATIENT).unwrap();
+        assert_eq!(url(&mut generator).as_deref(), Ok(expected), "{expression}");
+    }
+    for position in [
+        "0", "-1", "4", "2^31", "2^32 + 1", "2^53", "1/0", "0/0", "nil",
+    ] {
+        let expression = format!("pcall(table.insert, {{ 1, 2 }}, {position}, 0)");
+        assert_eq!(eval(&expression), "false", "{position}");
+    }
 }

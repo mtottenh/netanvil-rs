@@ -314,10 +314,11 @@ fn a_plugin_that_ran_out_of_memory_starts_afresh() {
             hoard.push(1);
             return { method: 'GET', url: target };
         }";
-    let mut generator = load(script).unwrap();
+    let mut generator = load_with(script, PATIENT).unwrap();
     generator.update_targets(vec!["http://new/".to_string()].into());
     assert_eq!(url(&mut generator).unwrap(), "http://target/");
-    assert!(url(&mut generator).is_err());
+    let error = url(&mut generator).unwrap_err();
+    assert!(error.contains("see --plugin-memory"), "{error}");
     // init() gets the current targets.
     assert_eq!(url(&mut generator).unwrap(), "http://new/");
 }

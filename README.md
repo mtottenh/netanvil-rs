@@ -190,7 +190,7 @@ example, three agents with 4, 8, and 4 cores receiving a total target of
 1000 RPS would get 250, 500, and 250 RPS respectively.
 
 An agent that cannot keep up gets less, and the others more. If an agent stops
-answering for about three control intervals, the remaining agents absorb its
+answering for about 10 seconds, the remaining agents absorb its
 share of the load, and the test is reported as failed together with its result.
 
 ## Documentation

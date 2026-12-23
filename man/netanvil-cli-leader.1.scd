@@ -211,17 +211,20 @@ Every agent has to take part. If one cannot be reached, runs another release
 with a different protocol, has the same *--node-id* as another or rejects the
 test, no load is generated and the command names each such agent.
 
-An agent that fails during the test, or that does not answer for three and a
-half control intervals (10.5 seconds), is replaced by the others, which take
-over its load. The test then counts as failed: the command prints the result,
+An agent that fails during the test is replaced by the others, which take over
+its load. So is one that does not answer for 10.5 seconds, at the next attempt to
+reach it, up to 4 seconds later. With a *--control-interval* other than the default of
+3 seconds, the time without an answer is between 5 and 10.5 seconds: 5 with an
+interval of 1 second. Agents may be far away: an answer can take almost a
+second, whatever the interval. The test then counts as failed: the command prints the result,
 with the state of each agent, and exits with status 1.
 
 When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
 outstanding requests until *--drain-timeout*, prints the result and exits with
 status 1. A second time, it exits at once.
 
-Agents stop by themselves if the leader disappears: after three and a half control
-intervals (10.5 seconds), and then they wait for outstanding requests as well.
+Agents stop by themselves if the leader disappears: after the same time
+without contact (10.5 seconds by default), and then they wait for outstanding requests as well.
 
 # EXAMPLES
 

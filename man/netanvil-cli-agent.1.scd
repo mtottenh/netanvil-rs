@@ -19,8 +19,8 @@ A single agent binary can host any number of tests sequentially. When running
 in distributed mode, agents typically span multiple machines and the leader
 fans out identical test configurations to each. An agent runs one test at a
 time and refuses commands of anybody but the leader that started it, except for
-*POST /stop*. If it hears nothing from that leader for a few control intervals,
-it ends the test.
+*POST /stop*. If it hears nothing from that leader for 10.5 seconds, or for
+5 with a control interval of 1 second, it ends the test.
 
 Whoever controls an agent can run code and generate load on its machine. An
 agent without credentials therefore only accepts connections from its own

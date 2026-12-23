@@ -1379,6 +1379,43 @@ async fn the_total_rate_holds_when_only_answers_are_lost_or_late() {
     assert_eq!(seen.highest_rate(), 100.0);
 }
 
+/// How long an answer may take does not depend on the control interval.
+#[tokio::test(start_paused = true)]
+async fn agents_on_a_slow_link_take_part_with_a_short_control_interval() {
+    let short = |secs| TestConfig {
+        control_interval: Duration::from_secs(1),
+        ..config(secs)
+    };
+    // While one of them does not answer, there is less time for the others. The
+    // slower the link, the sooner its lease ends.
+    for (delay, mute) in [(0.4, 10.0..13.0), (0.9, 0.0..0.0)] {
+        let distant = |id| Fake { delay, ..agent(id) };
+        let hiccup = Fake {
+            mute,
+            ..distant("c")
+        };
+        let cluster = Cluster::of(&[distant("a"), distant("b"), hiccup]);
+        let seen = run(&cluster, coordinator(&cluster, short(30))).await;
+        let result = seen.result();
+        assert_eq!(result.error, None, "{delay}");
+        assert_eq!(result.counts.requests, 3000, "{delay}");
+    }
+
+    // One that is gone is still replaced soon: after its lease of 5 seconds, the
+    // two rounds that had begun and the one that finds out.
+    let gone = Fake {
+        silent: 10.0..1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), gone]);
+    run(&cluster, coordinator(&cluster, short(30))).await;
+    let a = cluster.get("a");
+    let since = |at: Instant| (at - a.started.unwrap()).as_secs_f64();
+    let (took_over, _) = a.rates.iter().find(|(_, rps)| *rps == 100.0).unwrap();
+    let took_over = since(*took_over);
+    assert!((15.0..18.5).contains(&took_over), "{took_over}");
+}
+
 /// Nobody is without supervision for minutes because the controller is slow.
 #[tokio::test(start_paused = true)]
 async fn agents_are_watched_more_often_than_the_rate_is_controlled() {

@@ -37,6 +37,10 @@ use crate::node_window::NodeWindows;
 
 /// Length of the agents' measurement windows.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the leader waits for answers while the test runs. Long enough for
+/// agents on a slow link, whatever the control interval. The load of an agent
+/// that does not answer is redistributed later by this much at most, per round.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Limit for requests before and after an agent has a lease.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long agents may take to finish an earlier test of this leader.
@@ -740,11 +744,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 _ = tokio::time::sleep_until(change.unwrap_or(end)), if change.is_some() => {
                     let previous = self.control.rate();
                     self.control.update(None);
-                    self.send_rates(previous, length / 3).await;
+                    self.send_rates(previous).await;
                 }
                 _ = ticker.tick() => {
                     count += 1;
-                    self.tick(length, count % heartbeats == 0).await;
+                    self.tick(count % heartbeats == 0).await;
                     self.report_progress(started.elapsed());
                     if !self.nodes.iter().any(Node::is_running) {
                         tracing::warn!("no agent is generating load any more");
@@ -759,15 +763,13 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 
     /// See how the agents are doing and what each has to do until the next
-    /// tick, in `length`. The total rate only changes if `control` says so.
-    async fn tick(&mut self, length: Duration, control: bool) {
-        // There are two rounds of requests, so this always fits.
-        let limit = length / 3;
+    /// tick. The total rate only changes if `control` says so.
+    async fn tick(&mut self, control: bool) {
         let source = self.signal_source.as_mut().filter(|_| control);
         let polled = source.map(|source| source());
         let polled = async move {
             match polled {
-                Some(signals) => tokio::time::timeout(limit, signals)
+                Some(signals) => tokio::time::timeout(ANSWER_TIMEOUT, signals)
                     .await
                     .unwrap_or_else(|_| {
                         tracing::warn!("the source of external signals is too slow");
@@ -777,7 +779,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
         };
         let running = self.which(Node::is_running);
-        let reports = self.report_requests(limit, &running);
+        let reports = self.report_requests(ANSWER_TIMEOUT, &running);
         let (answers, polled) = self.while_obeying(join(reports, polled)).await;
         self.take_reports(answers);
 
@@ -806,12 +808,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         } else {
             self.control.update(None);
         }
-        self.send_rates(previous, limit).await;
+        self.send_rates(previous).await;
     }
 
     /// Tell every agent its share of the rate, which was `previous` until now.
-    /// Waits for the answers for up to `limit`.
-    async fn send_rates(&mut self, previous: f64, limit: Duration) {
+    async fn send_rates(&mut self, previous: f64) {
         let rps = self.control.rate();
         if (rps - previous).abs() > 0.01 {
             tracing::info!(
@@ -828,7 +829,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.share_out(&running);
         self.allow_requests(&running);
         let seq = self.next_seq();
-        let requests = self.requests(limit, &running, |client, node| {
+        let requests = self.requests(ANSWER_TIMEOUT, &running, |client, node| {
             let (addr, request) = (node.addr.clone(), self.rate_request(node, seq));
             Box::pin(async move { client.set_rate(&addr, &request).await })
         });
@@ -896,9 +897,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 false => node.counts().requests,
             });
         let available = limit.saturating_sub(given.sum());
-        // What is known about an agent is up to one report and one heartbeat
-        // old, and it takes as long until the next request arrives.
-        let ahead = 2 * (REPORT_INTERVAL + self.heartbeat()) + REPORT_INTERVAL;
+        // What is known about an agent is up to one report and one tick old, and
+        // it takes as long until the next request arrives. A tick has two rounds
+        // of requests, which can take longer than a short interval.
+        let tick = self.heartbeat().max(2 * ANSWER_TIMEOUT);
+        let ahead = 2 * (REPORT_INTERVAL + tick) + REPORT_INTERVAL;
         let mut wanted = Vec::with_capacity(among.len());
         for &i in among {
             let node = &self.nodes[i];

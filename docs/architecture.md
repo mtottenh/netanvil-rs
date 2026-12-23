@@ -712,8 +712,8 @@ arrives. How late that is depends on:
 - the latency of the network, for every change. Agents differ by as much as their
   latencies do.
 - agents that do not answer. The leader handles one round of requests at a time,
-  and waits at most a third of the time between two reports for the answers. So
-  a change can be late by that, at most a second, for all agents.
+  and waits at most a second for the answers. So a change can be late by that
+  for all agents.
 - lost requests. The rate is sent again after each report, so an agent that has
   missed a change gets it with the next one, normally within 3 seconds.
 
@@ -731,8 +731,10 @@ then, and the report carries the reason. A finished test does not occupy the age
 its result stays available until the next one is prepared.
 
 **Deadlines.** The leader talks to all agents at once and gives each exchange at
-most a third of the time between two reports. A slow agent costs the others that long per
-tick and no more. How long agents may load (30 seconds) and drain (the drain
+most a second while the test runs. It does not depend on the control interval, since the
+network does not either. An agent that does not answer costs the others two of
+them per tick and no more: with an interval below two seconds, ticks are then further apart
+until its lease ends. How long agents may load (30 seconds) and drain (the drain
 timeout, about 10 seconds by default) bounds the waits before and after the
 load. The leader starts the next queued test only when every agent that it
 started has finished or can no longer be reached.

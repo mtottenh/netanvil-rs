@@ -137,7 +137,9 @@ mod tests {
         let ended = std::sync::Arc::new(std::sync::Mutex::new(ended));
         let mut spawn = |due: Instant| {
             let ended = ended.clone();
-            let thread = std::thread::spawn(move || drop(ended.lock().unwrap().recv()));
+            let thread = std::thread::spawn(move || {
+                let _ = ended.lock().unwrap().recv();
+            });
             tests.0.push(Abandoned { thread, due });
             tests.stuck()
         };

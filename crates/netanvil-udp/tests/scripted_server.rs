@@ -1192,3 +1192,47 @@ async fn a_socket_that_comes_too_late_is_kept() {
     // The one in the middle was not sent.
     assert_eq!((server.datagrams(), server.clients()), (2, 1));
 }
+
+/// Requests come faster than the sockets allow, and all have to queue. Then the
+/// server takes much longer for one in five, or never answers it. As they have
+/// little time left when they are sent, both look the same.
+#[compio::test]
+async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
+    for (delay, is_lost) in [(Some(300), false), (None, true)] {
+        // How many are slow or get no reply.
+        let special = Arc::new(AtomicUsize::new(0));
+        let (count, start) = (special.clone(), Instant::now());
+        let server = delayed_server(move |index| {
+            if index % 5 != 0 || start.elapsed() < Duration::from_secs(2) {
+                return Some(20);
+            }
+            count.fetch_add(1, SeqCst);
+            delay
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_millis(800),
+            loss_timeout: Duration::from_secs(10),
+            max_sockets: 16,
+            ..Default::default()
+        });
+        let spec = spec(server.addr, b"ping");
+        let requests = join_all((0..9000).map(|i| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_micros(667) * i).await;
+                run(executor, spec).await
+            }
+        }));
+        requests.await;
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        let special = special.load(SeqCst) as u64;
+        assert!(special > 20, "{special}, {packets:?}");
+        if is_lost {
+            assert!(packets.lost > special / 2, "{special}, {packets:?}");
+        } else {
+            // Until the first of them shows how long it can take.
+            assert!(packets.lost < special / 2, "{special}, {packets:?}");
+        }
+    }
+}

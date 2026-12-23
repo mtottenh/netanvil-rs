@@ -549,3 +549,47 @@ async fn a_query_that_is_refused_is_lost_even_if_it_had_to_wait_before() {
     assert_eq!((packets.sent, packets.received), (4, 3));
     assert_eq!((packets.lost, packets.given_up), (1, 0));
 }
+
+/// Queries come faster than the sockets allow, and all have to queue. Then the
+/// server takes much longer for one in five, or never answers it. As they have
+/// little time left when they are sent, both look the same.
+#[compio::test]
+async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
+    for (delay, is_lost) in [(Some(300), false), (None, true)] {
+        // How many are slow or get no reply.
+        let special = Arc::new(AtomicUsize::new(0));
+        let (count, start) = (special.clone(), Instant::now());
+        let server = delayed_server(usize::MAX, move |index| {
+            if index % 5 != 0 || start.elapsed() < Duration::from_secs(2) {
+                return Some(20);
+            }
+            count.fetch_add(1, SeqCst);
+            delay
+        });
+        let executor = DnsExecutor::with_config(DnsConfig {
+            request_timeout: Duration::from_millis(800),
+            loss_timeout: Duration::from_secs(10),
+            max_sockets: 16,
+            ..Default::default()
+        });
+        let spec = spec(server);
+        let requests = futures::future::join_all((0..9000).map(|i| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_micros(667) * i).await;
+                run_with(executor, spec).await
+            }
+        }));
+        requests.await;
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        let special = special.load(SeqCst) as u64;
+        assert!(special > 20, "{special}, {packets:?}");
+        if is_lost {
+            assert!(packets.lost > special / 2, "{special}, {packets:?}");
+        } else {
+            // Until the first of them shows how long it can take.
+            assert!(packets.lost < special / 2, "{special}, {packets:?}");
+        }
+    }
+}

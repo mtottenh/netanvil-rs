@@ -246,6 +246,13 @@ its socket before all others, and has nearly all of its timeout left
 (`Waiting::gets_more_time()`). Until that is answered or has failed, requests
 without a reply are not counted as lost.
 
+A target can also become slower for some requests only. Then others are answered,
+but the slow replies never arrive in time, and look like losses. So after every few
+requests without a reply, the next one that has to queue gets more time as well,
+and once such a reply is slow, many do for a while. A request only counts as lost
+if it had as much time as the slowest of the latest replies took. As long as every
+request is answered, none of this has an effect.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:

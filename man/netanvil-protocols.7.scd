@@ -266,6 +266,12 @@ less than that, the target must have answered later ones when the reply was
 overdue, or nothing at all for longer than *--timeout*. Otherwise the datagram was
 given up, because the target may have paused or become slower.
 
+To notice when a server answers some requests much more slowly than others, a few
+of those that waited get nearly all of *--timeout* when others got no reply. Until
+one of them shows it, slow replies are taken for lost ones. If they are rare, that
+can last, and the lower end of the packet loss is too high: at most by the share of
+the slow replies. This only happens while requests have to wait for a socket.
+
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit
 of at most 4096 per core, at more than about 4000 lost datagrams per second and

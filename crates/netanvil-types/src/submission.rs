@@ -19,6 +19,8 @@ pub struct SubmissionPolicy {
     /// Whether event logs are written here, and not by agents, which have rules
     /// of their own.
     logs_events: bool,
+    /// Whether results are compared with the criteria of the test.
+    judges: bool,
 }
 
 fn refuse<T>(message: String) -> Result<T> {
@@ -32,6 +34,7 @@ impl SubmissionPolicy {
             artifact_dir,
             metrics_url_schemes: &["http"],
             logs_events: true,
+            judges: false,
         }
     }
 
@@ -44,6 +47,7 @@ impl SubmissionPolicy {
                 false => &[],
             },
             logs_events: false,
+            judges: true,
         }
     }
 
@@ -89,8 +93,16 @@ impl SubmissionPolicy {
             target_bytes: _,
             md5_check_enabled: _,
             health_sample_rate: _,
-            criteria: _,
+            criteria,
         } = config;
+
+        if !self.judges && !criteria.is_empty() {
+            return refuse(
+                "an agent does not check criteria; submit the test to a leader, or compare the \
+                 result yourself"
+                    .into(),
+            );
+        }
 
         if let Some(url) = external_metrics_url {
             self.check_metrics_url(url)?;
@@ -230,6 +242,20 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// Nobody would tell whether the test has passed.
+    #[test]
+    fn agents_refuse_criteria() {
+        let config = TestConfig {
+            criteria: vec!["rps > 5".parse().unwrap()],
+            ..Default::default()
+        };
+        let refused = SubmissionPolicy::for_agent(None).check(&config);
+        assert!(refused.unwrap_err().to_string().contains("criteria"));
+        SubmissionPolicy::for_leader(None, true)
+            .check(&config)
+            .unwrap();
     }
 
     #[test]

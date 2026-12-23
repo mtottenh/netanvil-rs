@@ -8,12 +8,12 @@
 use std::time::Duration;
 
 use crate::config::{
-    ConnectionConfig, ConnectionPolicy, HttpVersion, PluginType, Protocol, ProtocolConfig,
-    RateConfig, TcpProtocolConfig, TestConfig,
+    ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginType,
+    Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig,
 };
 use crate::error::{NetAnvilError, Result};
-use crate::target::check_target;
-use crate::tcp_spec::TcpFraming;
+use crate::target::{check_target, without_credentials};
+use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 /// Upper bound on configured durations. Far beyond any real test, and small
 /// enough that adding it to an `Instant` cannot overflow.
@@ -152,6 +152,32 @@ impl TestConfig {
         }
     }
 
+    /// The names of the external signals that the test measures itself. Others
+    /// can only come from the control API.
+    pub fn measured_signals(&self) -> Vec<&str> {
+        let headers = self.response_signal_headers.iter().map(|s| s.signal_name());
+        headers
+            .chain(self.external_metrics_field.as_deref())
+            .collect()
+    }
+
+    /// The names of the external signals that the rate depends on.
+    pub fn used_signals(&self) -> Vec<&str> {
+        let RateConfig::Adaptive { constraints, .. } = &self.rate else {
+            return Vec::new();
+        };
+        let metrics = constraints.iter().map(|constraint| match constraint {
+            ConstraintConfig::Threshold(c) => &c.metric,
+            ConstraintConfig::Setpoint(c) => &c.metric,
+        });
+        metrics
+            .filter_map(|metric| match metric {
+                MetricRef::External(signal) => Some(signal.name.as_str()),
+                MetricRef::Internal(_) => None,
+            })
+            .collect()
+    }
+
     /// The limits on every rate in the configuration. Whether they make sense
     /// together is for `RateConfig::validate` to judge.
     fn validate_rates(&self) -> Result<()> {
@@ -186,7 +212,8 @@ impl TestConfig {
             let implied = Protocol::from_target(target);
             if protocol == Protocol::Http && implied != Protocol::Http {
                 return fail(format!(
-                    "target '{target}' needs a '{implied}' protocol section, but none is configured"
+                    "target '{}' needs a '{implied}' protocol section, but none is configured",
+                    without_credentials(target)
                 ));
             }
             check_target(target, protocol)?;
@@ -295,7 +322,7 @@ impl TestConfig {
         // that request are only required without one.
         let has_plugin = self.plugin.is_some();
         match options {
-            ProtocolConfig::Tcp(tcp) => validate_tcp(tcp),
+            ProtocolConfig::Tcp(tcp) => validate_tcp(tcp, has_plugin),
             ProtocolConfig::Udp(udp) if udp.payload.len() > MAX_UDP_PAYLOAD => fail(format!(
                 "udp: payload is {} bytes, the maximum is {MAX_UDP_PAYLOAD}",
                 udp.payload.len()
@@ -341,7 +368,7 @@ fn check_method(method: &str) -> Result<()> {
     }
 }
 
-fn validate_tcp(tcp: &TcpProtocolConfig) -> Result<()> {
+fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
     let config = |e: String| NetAnvilError::Config(format!("tcp: {e}"));
     tcp.framing.validate().map_err(config)?;
     tcp.request_size
@@ -358,6 +385,41 @@ fn validate_tcp(tcp: &TcpProtocolConfig) -> Result<()> {
                 tcp.payload.len()
             ));
         }
+    }
+    // Other modes have no single responses that a server could delay or cut.
+    let answers = matches!(tcp.mode, TcpTestMode::RR | TcpTestMode::CRR);
+    let ignored = [
+        (
+            "latency_us",
+            tcp.latency_us.is_some() && !answers && tcp.mode != TcpTestMode::Source,
+        ),
+        ("error_rate", tcp.error_rate.is_some() && !answers),
+    ];
+    if let Some((name, _)) = ignored.iter().find(|(_, ignored)| *ignored) {
+        return fail(format!("tcp: {name} has no effect in mode {}", tcp.mode));
+    }
+    // Such a test would pass without having tested anything.
+    let sends_nothing = tcp.request_size.is_zero() && tcp.payload.is_empty() && !has_plugin;
+    let missing = match tcp.mode {
+        // Other framings send at least a length or a delimiter.
+        TcpTestMode::Echo if tcp.payload.is_empty() && !has_plugin => {
+            matches!(tcp.framing, TcpFraming::Raw).then_some("a payload")
+        }
+        TcpTestMode::Echo => None,
+        TcpTestMode::RR | TcpTestMode::CRR => {
+            (tcp.request_size.is_zero() && tcp.response_size.is_zero() && !has_plugin)
+                .then_some("a request size or a response size")
+        }
+        TcpTestMode::Sink | TcpTestMode::Bidir => {
+            sends_nothing.then_some("a request size or a payload")
+        }
+        TcpTestMode::Source => tcp.response_size.is_zero().then_some("a response size"),
+    };
+    if let Some(missing) = missing {
+        return fail(format!(
+            "tcp: the test would not transfer anything: mode {} needs {missing}",
+            tcp.mode
+        ));
     }
     match tcp.error_rate {
         Some(rate) if rate > 10_000 => fail(format!(
@@ -398,7 +460,10 @@ mod tests {
     }
 
     fn tcp(edit: impl FnOnce(&mut TcpProtocolConfig)) -> Result<()> {
-        let mut options = TcpProtocolConfig::default();
+        let mut options = TcpProtocolConfig {
+            payload: b"ping".to_vec(),
+            ..Default::default()
+        };
         edit(&mut options);
         with(|c| {
             c.targets = vec!["tcp://127.0.0.1:9".into()];
@@ -443,7 +508,14 @@ mod tests {
         let no_reuse: Edit = |c| c.connections.connection_policy = ConnectionPolicy::AlwaysNew;
         let limited: Edit = |c| c.connections.max_connections_per_core = Some(1);
         let protocols = [
-            (ProtocolConfig::Tcp(Default::default()), None, None),
+            (
+                ProtocolConfig::Tcp(TcpProtocolConfig {
+                    payload: b"ping".to_vec(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+            ),
             (
                 ProtocolConfig::Redis(Default::default()),
                 Some("connection_policy"),
@@ -708,6 +780,81 @@ mod tests {
     }
 
     #[test]
+    fn tcp_tests_that_would_not_transfer_anything_are_refused() {
+        let zero = || ValueDistribution::Uniform { min: 0, max: 0 };
+        for (mode, edit, needs) in [
+            ("echo", None, Some("a payload")),
+            ("rr", None, Some("a request size or a response size")),
+            ("crr", None, Some("a request size or a response size")),
+            ("stream", None, Some("a request size or a payload")),
+            ("bidir", None, Some("a request size or a payload")),
+            ("maerts", None, Some("a response size")),
+            (
+                "rr",
+                Some("payload"),
+                Some("a request size or a response size"),
+            ),
+            ("maerts", Some("payload"), Some("a response size")),
+            ("maerts", Some("request"), Some("a response size")),
+            ("echo", Some("request"), Some("a payload")),
+            ("echo", Some("framing"), None),
+            ("echo", Some("payload"), None),
+            ("rr", Some("request"), None),
+            ("crr", Some("response"), None),
+            ("stream", Some("request"), None),
+            ("bidir", Some("payload"), None),
+            ("maerts", Some("response"), None),
+        ] {
+            let result = tcp(|t| {
+                t.mode = mode.parse().unwrap();
+                t.payload.clear();
+                t.request_size = zero();
+                t.response_size = ValueDistribution::Fixed(0);
+                match edit {
+                    Some("payload") => t.payload = vec![1],
+                    Some("request") => {
+                        t.request_size = ValueDistribution::Normal {
+                            mean: 0.0,
+                            stddev: 1.0,
+                        }
+                    }
+                    Some("response") => t.response_size = ValueDistribution::Fixed(1),
+                    Some("framing") => t.framing = TcpFraming::LengthPrefixed { width: 2 },
+                    _ => {}
+                }
+            });
+            match needs {
+                Some(needs) => rejects(result, needs),
+                None => result.unwrap(),
+            }
+        }
+    }
+
+    #[test]
+    fn latency_and_errors_are_only_injected_into_responses() {
+        for (mode, latency, errors) in [
+            ("echo", false, false),
+            ("rr", true, true),
+            ("crr", true, true),
+            ("stream", false, false),
+            ("bidir", false, false),
+            ("maerts", true, false),
+        ] {
+            let with = |latency_us, error_rate| {
+                tcp(|t| {
+                    t.mode = mode.parse().unwrap();
+                    t.request_size = ValueDistribution::Fixed(1);
+                    t.response_size = ValueDistribution::Fixed(1);
+                    t.latency_us = latency_us;
+                    t.error_rate = error_rate;
+                })
+            };
+            assert_eq!(with(Some(5), None).is_ok(), latency, "{mode}");
+            assert_eq!(with(None, Some(5)).is_ok(), errors, "{mode}");
+        }
+    }
+
+    #[test]
     fn tcp_options() {
         rejects(
             tcp(|t| {
@@ -725,7 +872,12 @@ mod tests {
             tcp(|t| t.request_size = ValueDistribution::Uniform { min: 9, max: 1 }),
             "request_size",
         );
-        rejects(tcp(|t| t.error_rate = Some(10_001)), "error_rate");
+        let too_many = |t: &mut TcpProtocolConfig| {
+            t.mode = TcpTestMode::RR;
+            t.request_size = ValueDistribution::Fixed(1);
+            t.error_rate = Some(10_001);
+        };
+        rejects(tcp(too_many), "must not exceed 10000");
         rejects(tcp(|t| t.framing = TcpFraming::FixedSize(0)), "fixed size");
     }
 

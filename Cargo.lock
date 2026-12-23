@@ -3010,6 +3010,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "netanvil-serve"
+version = "0.1.36"
+dependencies = [
+ "axum",
+ "hostname",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tracing",
+ "x509-parser",
+]
+
+[[package]]
 name = "netanvil-tcp"
 version = "0.1.36"
 dependencies = [

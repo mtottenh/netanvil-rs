@@ -144,7 +144,7 @@ mentioned. *netanvil-cli* never changes any of these settings.
 *Open files*
 	Every connection is an open file, and each worker needs two more. The
 	soft limit is raised to the hard limit at startup. Raise that one with
-	_LimitNOFILE=_ for a systemd service, *--ulimit nofile=1048576* for a
+	_LimitNOFILE=_ for a systemd service, the ulimit _nofile_ of a
 	container, or in _/etc/security/limits.conf_.
 
 *CPU quota*
@@ -176,7 +176,7 @@ Two more things can matter, but are not checked:
 	the one of the network card is in
 	_/sys/class/net/DEV/device/numa_node_. If it has enough cores for all
 	workers and two more, start the test there with
-	*numactl --cpunodebind=N --membind=N*.
+	*numactl -N N -m N*, where _N_ is its number.
 
 *Idle CPUs*
 	A CPU that sleeps deeply between two requests takes up to some hundred

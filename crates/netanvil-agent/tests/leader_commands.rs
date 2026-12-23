@@ -11,7 +11,7 @@ use netanvil_types::{RateConfig, TestConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-/// Timer threads with real-time priority may all be pinned to one core.
+/// Timer threads spin at real-time priority, and there may be few CPUs.
 fn alone() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())

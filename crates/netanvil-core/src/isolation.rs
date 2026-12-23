@@ -33,6 +33,44 @@ pub fn allowed_cpus() -> Vec<usize> {
     cpus
 }
 
+/// CPUs of all tests that are running in this process.
+static CLAIMED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The CPUs of one test. No other test of this process gets them until this is
+/// dropped: two timer threads on the same CPU would starve each other.
+pub struct CpuClaim {
+    layout: CoreLayout,
+    claimed: &'static Mutex<Vec<usize>>,
+}
+
+impl CpuClaim {
+    /// Claim CPUs that the calling thread may use for a test with this many
+    /// workers. Threads for which none are left are not pinned.
+    pub fn new(num_workers: usize) -> Self {
+        Self::among(&allowed_cpus(), num_workers, &CLAIMED)
+    }
+
+    fn among(allowed: &[usize], num_workers: usize, claimed: &'static Mutex<Vec<usize>>) -> Self {
+        let mut taken = claimed.lock().unwrap();
+        let mut free = allowed.to_vec();
+        free.retain(|cpu| !taken.contains(cpu));
+        let layout = CoreLayout::new(&free, num_workers);
+        taken.extend(layout.cpus());
+        Self { layout, claimed }
+    }
+
+    pub fn layout(&self) -> &CoreLayout {
+        &self.layout
+    }
+}
+
+impl Drop for CpuClaim {
+    fn drop(&mut self) {
+        let mut claimed = self.claimed.lock().unwrap();
+        claimed.retain(|&cpu| !self.layout.cpus().any(|own| own == cpu));
+    }
+}
+
 /// How many I/O workers to run by default: one per available CPU, minus one
 /// each for the timer thread and the coordinator.
 pub fn default_worker_count() -> usize {
@@ -64,6 +102,14 @@ impl CoreLayout {
             workers: (0..num_workers).map(|_| cpus.next()).collect(),
             coordinator: cpus.next(),
         }
+    }
+
+    fn cpus(&self) -> impl Iterator<Item = usize> + '_ {
+        let workers = self.workers.iter().copied();
+        [self.timer, self.coordinator]
+            .into_iter()
+            .chain(workers)
+            .flatten()
     }
 
     /// CPUs of the threads that must not be disturbed.
@@ -499,6 +545,23 @@ mod tests {
     fn skip_migration_and_watchdog() {
         assert!(should_skip("migration/1"));
         assert!(should_skip("watchdog/0"));
+    }
+
+    #[test]
+    fn tests_that_run_at_the_same_time_do_not_share_cpus() {
+        static CLAIMED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let claim = |workers| CpuClaim::among(&[0, 1, 2, 3, 4], workers, &CLAIMED);
+        let first = claim(1);
+        assert_eq!(first.layout(), &CoreLayout::new(&[0, 1, 2], 1));
+        let second = claim(2);
+        assert_eq!(second.layout(), &CoreLayout::new(&[3, 4], 2));
+        let third = claim(1);
+        assert_eq!(third.layout(), &CoreLayout::new(&[], 1));
+        drop(third);
+        drop(first);
+        assert_eq!(claim(1).layout(), &CoreLayout::new(&[0, 1, 2], 1));
+        drop(second);
+        assert!(CLAIMED.lock().unwrap().is_empty());
     }
 
     #[test]

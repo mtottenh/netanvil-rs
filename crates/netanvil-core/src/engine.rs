@@ -21,7 +21,7 @@ use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::in_flight::InFlightLimit;
 use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
-use crate::isolation::{self, AffinityGuard, CoreLayout};
+use crate::isolation::{self, AffinityGuard, CoreLayout, CpuClaim};
 use crate::limits::Limits;
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
@@ -238,7 +238,7 @@ where
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.
         let _restore_affinity = AffinityGuard::save();
-        if let Some(cpu) = plan.layout.coordinator {
+        if let Some(cpu) = plan.layout().coordinator {
             if !isolation::pin_current_thread(cpu) {
                 tracing::debug!(cpu, "failed to pin coordinator");
             }
@@ -303,7 +303,7 @@ where
         let timer_handle = spawn_timer(
             schedulers,
             links,
-            plan.layout.timer,
+            plan.cpus.clone(),
             events_tx,
             permit.clone(),
         )
@@ -354,7 +354,8 @@ where
 
 /// Everything derived from the config before any thread is started.
 struct Plan {
-    layout: CoreLayout,
+    /// Held by the threads as well: one that is stuck keeps its CPU busy.
+    cpus: Arc<CpuClaim>,
     control_interval: Duration,
     /// At most half the control interval, so that every coordinator tick sees
     /// fresh data from every worker.
@@ -381,9 +382,8 @@ impl Plan {
             0 => isolation::default_worker_count(),
             n => n,
         };
-        let allowed = isolation::allowed_cpus();
-        let layout = CoreLayout::new(&allowed, num_workers);
-        tracing::info!(allowed_cpus = ?allowed, ?layout, "thread pinning layout");
+        let cpus = Arc::new(CpuClaim::new(num_workers));
+        tracing::info!(layout = ?cpus.layout(), "thread pinning layout");
 
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
         let in_flight_limit = config.connections.max_in_flight_per_core.resolve(
@@ -393,7 +393,7 @@ impl Plan {
         );
 
         Ok(Self {
-            layout,
+            cpus,
             control_interval,
             metrics_interval: match Limits::from_config(config).is_empty() {
                 true => control_interval / 2,
@@ -406,7 +406,11 @@ impl Plan {
     }
 
     fn num_workers(&self) -> usize {
-        self.layout.workers.len()
+        self.layout().workers.len()
+    }
+
+    fn layout(&self) -> &CoreLayout {
+        self.cpus.layout()
     }
 }
 
@@ -552,7 +556,7 @@ where
 {
     let mut handles = Vec::with_capacity(plan.num_workers());
     let mut links = Vec::with_capacity(plan.num_workers());
-    for (core_id, &cpu) in plan.layout.workers.iter().enumerate() {
+    for (core_id, &cpu) in plan.layout().workers.iter().enumerate() {
         let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(FIRE_CHANNEL_CAPACITY);
         let (control_tx, control_rx) = flume::unbounded();
         let (metrics_tx, metrics_rx) = flume::unbounded();
@@ -568,12 +572,14 @@ where
             drain_timeout: plan.drain_timeout,
         };
         let pipeline = pipeline.clone();
+        let cpus = plan.cpus.clone();
         let in_flight_limit = plan.in_flight_limit;
         let ready_tx = events_tx.clone();
         let thread = spawn_reporting(
             format!("netanvil-io-{core_id}"),
             events_tx.clone(),
             move || {
+                let _cpus = cpus;
                 prepare_worker_thread(core_id, cpu);
                 run_worker(&pipeline, worker, in_flight_limit, ready_tx)
             },
@@ -602,7 +608,7 @@ fn prepare_worker_thread(core_id: usize, cpu: Option<usize>) {
             tracing::warn!(core_id, cpu, "failed to pin I/O worker");
         }
         Some(_) => {}
-        None => tracing::warn!(core_id, "more I/O workers than CPUs, not pinning"),
+        None => tracing::warn!(core_id, "not enough free CPUs, not pinning I/O worker"),
     }
 
     // Elevate I/O worker priority (nice -10)
@@ -778,7 +784,7 @@ fn abort_workers(workers: &[IoWorkerHandle]) {
 fn spawn_timer(
     schedulers: Vec<Box<dyn RequestScheduler>>,
     links: Vec<WorkerLink>,
-    cpu: Option<usize>,
+    cpus: Arc<CpuClaim>,
     events_tx: flume::Sender<ThreadEvent>,
     permit: Option<SendPermit>,
 ) -> Result<TimerThreadHandle> {
@@ -786,7 +792,7 @@ fn spawn_timer(
     let stats = TimerStats::new();
     let thread_stats = stats.clone();
     let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
-        prepare_timer_thread(cpu);
+        prepare_timer_thread(cpus.layout().timer);
         timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit);
         Ok(())
     })?;

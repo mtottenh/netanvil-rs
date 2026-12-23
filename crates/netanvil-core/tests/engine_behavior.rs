@@ -816,6 +816,36 @@ fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
 }
 
 #[test]
+fn tests_that_run_at_the_same_time_use_different_cpus() {
+    let all_have_started = Arc::new(std::sync::Barrier::new(3));
+    let tests: Vec<_> = (0..3)
+        .map(|_| {
+            let all_have_started = all_have_started.clone();
+            std::thread::spawn(|| {
+                let (tx, rx) = flume::unbounded();
+                run_test(one_second_at(10.0), move |_| {
+                    all_have_started.wait();
+                    tx.send(netanvil_core::isolation::allowed_cpus()).unwrap();
+                    MockExecutor::instant()
+                })
+                .unwrap();
+                rx.recv().unwrap()
+            })
+        })
+        .collect();
+    if netanvil_core::isolation::allowed_cpus().len() == 1 {
+        return;
+    }
+    let mut pinned = HashSet::new();
+    for test in tests {
+        // Those without a CPU of their own may use all.
+        if let [cpu] = test.join().unwrap()[..] {
+            assert!(pinned.insert(cpu), "two tests on CPU {cpu}");
+        }
+    }
+}
+
+#[test]
 fn request_ids_are_unique_across_the_workers_of_a_test() {
     // More workers than CPUs, so that some of them share one.
     let num_cores = std::thread::available_parallelism().unwrap().get() + 2;

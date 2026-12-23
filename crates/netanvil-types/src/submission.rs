@@ -16,6 +16,11 @@ pub struct SubmissionPolicy {
     artifact_dir: Option<PathBuf>,
     /// Allowed for `external_metrics_url`. Empty: tests cannot have one.
     metrics_url_schemes: &'static [&'static str],
+    /// Whether event logs are written here, and not by agents, which have rules
+    /// of their own.
+    logs_events: bool,
+    /// Whether results are compared with the criteria of the test.
+    judges: bool,
 }
 
 fn refuse<T>(message: String) -> Result<T> {
@@ -28,6 +33,8 @@ impl SubmissionPolicy {
         Self {
             artifact_dir,
             metrics_url_schemes: &["http"],
+            logs_events: true,
+            judges: false,
         }
     }
 
@@ -39,6 +46,8 @@ impl SubmissionPolicy {
                 true => &["http", "https"],
                 false => &[],
             },
+            logs_events: false,
+            judges: true,
         }
     }
 
@@ -57,6 +66,7 @@ impl SubmissionPolicy {
             // Sent as they are.
             method: _,
             headers: _,
+            body: _,
             // What to send, and numbers and switches for sending it. None is a
             // name of something on this machine.
             protocol: _,
@@ -85,7 +95,16 @@ impl SubmissionPolicy {
             target_bytes: _,
             md5_check_enabled: _,
             health_sample_rate: _,
+            criteria,
         } = config;
+
+        if !self.judges && !criteria.is_empty() {
+            return refuse(
+                "an agent does not check criteria; submit the test to a leader, or compare the \
+                 result yourself"
+                    .into(),
+            );
+        }
 
         if let Some(url) = external_metrics_url {
             self.check_metrics_url(url)?;
@@ -98,7 +117,10 @@ impl SubmissionPolicy {
             sample_rate: _,
         }) = event_log
         {
-            self.artifact("event_log.output_dir", output_dir)?;
+            match self.logs_events {
+                true => drop(self.artifact("event_log.output_dir", output_dir)?),
+                false => check_name("event_log.output_dir", output_dir)?,
+            }
         }
         if let Some(TlsClientConfig {
             client_cert,
@@ -129,7 +151,7 @@ impl SubmissionPolicy {
             let created = new.write(true).create_new(true).open(&path).map(drop);
             *name = created_path("control_trace", name, &path, created)?;
         }
-        if let Some(log) = &mut config.event_log {
+        if let Some(log) = config.event_log.as_mut().filter(|_| self.logs_events) {
             let name = &mut log.output_dir;
             let path = self.artifact("event_log.output_dir", name)?;
             let created = std::fs::create_dir(&path);
@@ -146,16 +168,7 @@ impl SubmissionPolicy {
                  because this service was started without --artifact-dir"
             ));
         };
-        let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-        let is_name = name.starts_with(|c: char| c != '.' && allowed(c))
-            && name.chars().all(allowed)
-            && name.len() <= 200;
-        if !is_name {
-            return refuse(format!(
-                "{field} has to be the name of a new file in the directory for such files, \
-                 with only letters, digits, '.', '_' and '-', but is {name:?}"
-            ));
-        }
+        check_name(field, name)?;
         Ok(dir.join(name))
     }
 
@@ -173,6 +186,20 @@ impl SubmissionPolicy {
             Err(e) => refuse(format!("external_metrics_url: {e}")),
         }
     }
+}
+
+fn check_name(field: &str, name: &str) -> Result<()> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let is_name = name.starts_with(|c: char| c != '.' && allowed(c))
+        && name.chars().all(allowed)
+        && name.len() <= 200;
+    if !is_name {
+        return refuse(format!(
+            "{field} has to be the name of a new file in the directory for such files, \
+             with only letters, digits, '.', '_' and '-', but is {name:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn created_path(
@@ -217,6 +244,20 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// Nobody would tell whether the test has passed.
+    #[test]
+    fn agents_refuse_criteria() {
+        let config = TestConfig {
+            criteria: vec!["rps > 5".parse().unwrap()],
+            ..Default::default()
+        };
+        let refused = SubmissionPolicy::for_agent(None).check(&config);
+        assert!(refused.unwrap_err().to_string().contains("criteria"));
+        SubmissionPolicy::for_leader(None, true)
+            .check(&config)
+            .unwrap();
     }
 
     #[test]
@@ -273,6 +314,21 @@ mod tests {
         let log = config.event_log.unwrap().output_dir;
         assert!(dir.join("trace").is_file() && Path::new(&log).is_dir());
         assert!(policy.create_artifacts(&mut trace("trace")).is_err());
+    }
+
+    /// The agents create it, each in its own directory.
+    #[test]
+    fn a_leader_passes_the_name_of_an_event_log_on() {
+        let dir = tempfile::tempdir().unwrap();
+        for own in [None, Some(dir.path().to_path_buf())] {
+            let leader = SubmissionPolicy::for_leader(own, true);
+            assert!(leader.check(&event_log("../up")).is_err());
+            let mut config = event_log("events");
+            leader.check(&config).unwrap();
+            leader.create_artifacts(&mut config).unwrap();
+            assert_eq!(config.event_log.unwrap().output_dir, "events");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

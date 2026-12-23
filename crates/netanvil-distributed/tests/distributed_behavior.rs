@@ -80,7 +80,7 @@ fn make_test_config(target_addr: SocketAddr, rps: f64, duration_secs: u64) -> Te
         rate: RateConfig::Static { rps },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -191,7 +191,7 @@ fn distributed_dns_test_with_two_agents() {
         rate: RateConfig::Static { rps: 200.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),

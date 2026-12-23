@@ -53,6 +53,20 @@ impl fmt::Display for TcpTestMode {
     }
 }
 
+impl TcpTestMode {
+    /// All names, for messages. The user may only know one of them.
+    pub fn names(self) -> &'static str {
+        match self {
+            Self::Echo => "echo",
+            Self::RR => "rr",
+            Self::Sink => "stream/sink",
+            Self::Source => "maerts/source",
+            Self::Bidir => "bidir",
+            Self::CRR => "crr",
+        }
+    }
+}
+
 impl FromStr for TcpTestMode {
     type Err = ParseError;
 

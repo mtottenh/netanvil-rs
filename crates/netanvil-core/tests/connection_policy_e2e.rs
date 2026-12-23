@@ -69,7 +69,7 @@ fn always_new_policy_creates_many_connections() {
         rate: RateConfig::Static { rps: 100.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             connection_policy: ConnectionPolicy::AlwaysNew,
             ..Default::default()
         },
@@ -105,7 +105,7 @@ fn keepalive_policy_reuses_connections() {
         rate: RateConfig::Static { rps: 100.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             connection_policy: ConnectionPolicy::KeepAlive,
             ..Default::default()
         },
@@ -140,7 +140,7 @@ fn mixed_policy_produces_both_new_and_reused_connections() {
         rate: RateConfig::Static { rps: 100.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             connection_policy: ConnectionPolicy::Mixed {
                 persistent_ratio: 0.5,
                 connection_lifetime: None,

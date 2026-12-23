@@ -93,7 +93,7 @@ fn test_udp_no_server_timeout() {
         num_cores: 1,
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
-            request_timeout: Duration::from_millis(200),
+            request_timeout: Some(Duration::from_millis(200)),
             ..Default::default()
         },
         ..Default::default()

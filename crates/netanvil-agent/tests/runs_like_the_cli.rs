@@ -167,13 +167,17 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     let agent = Agent::start();
     let server = recording::http();
     let good = config("http", &server, None);
-    let tcp = Some(ProtocolConfig::Tcp(Default::default()));
-    for (bad, expected) in [
+    let tcp = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+        payload: b"ping".to_vec(),
+        ..Default::default()
+    }));
+    for (bad, status, expected) in [
         (
             TestConfig {
                 targets: vec![],
                 ..good.clone()
             },
+            400,
             "target",
         ),
         (
@@ -182,6 +186,8 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
                 protocol: tcp,
                 ..good.clone()
             },
+            // Another time, the name may be known.
+            500,
             "no-such-host.invalid",
         ),
         (
@@ -189,11 +195,12 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
                 plugin: lua("function generate("),
                 ..good.clone()
             },
+            400,
             "Lua",
         ),
     ] {
-        let (status, error) = agent.start_test(&bad);
-        assert_eq!(status, 400, "{error}");
+        let (actual, error) = agent.start_test(&bad);
+        assert_eq!(actual, status, "{error}");
         assert!(error.contains(expected), "{error:?} vs {expected:?}");
         assert!(agent.is_idle());
     }
@@ -206,6 +213,28 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     assert_eq!(agent.start_test(&good).0, 200);
     agent.finish();
     assert!(!server.requests().is_empty());
+}
+
+/// The default of the protocol, not the 30 seconds of others: with those, the
+/// requests would be abandoned after the longest default drain of 10 seconds.
+#[test]
+fn lost_datagrams_time_out_without_a_configured_timeout() {
+    let agent = Agent::start();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let test = TestConfig {
+        targets: vec![format!("udp://{}", silent.local_addr().unwrap())],
+        rate: RateConfig::Static { rps: 10.0 },
+        duration: Duration::from_millis(500),
+        num_cores: 1,
+        protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
+            payload: b"ping".to_vec(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    let result = agent.finish();
+    assert_eq!(result["timeouts"], 5, "{result}");
 }
 
 /// A test whose plugin takes `seconds` of CPU time to load.

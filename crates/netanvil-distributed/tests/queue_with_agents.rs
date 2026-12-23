@@ -404,7 +404,11 @@ fn a_cancelled_test_keeps_its_result() {
     let info = wait_for(&leader, &id);
     assert_eq!((info.status, info.error), (TestStatus::Cancelled, None));
     let sent = server.requests().len() as u64;
-    assert_eq!(leader.get_result(&id).unwrap().total_requests, sent);
+    let result = leader.get_result(&id).unwrap();
+    assert_eq!(result.total_requests, sent);
+    // This was not the test that somebody wanted to know about.
+    let verdict = result.verdict.unwrap();
+    assert!(verdict.criteria[0].met && !verdict.passed, "{verdict:?}");
     assert_eq!((state_of(&a), state_of(&b)), ("idle".into(), "idle".into()));
 }
 
@@ -512,15 +516,86 @@ fn a_restarted_leader_checks_queued_tests_again() {
     assert_eq!(info.status, TestStatus::Queued, "{:?}", info.error);
 }
 
+/// They are nowhere on the disk, so the test cannot survive a restart.
+#[test]
+fn passwords_are_used_but_not_stored() {
+    let _alone = alone();
+    let server = recording::redis();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = || TestSpec {
+        targets: vec![format!("redis://{}", server.addr)],
+        protocol: Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "Redis", "password": "correct-horse", "command": "GET", "args": ["k"],
+            }))
+            .unwrap(),
+        ),
+        ..spec(&server)
+    };
+    let queue = open_queue(dir.path());
+    let ids = [spec(), spec()].map(|spec| queue.enqueue(spec).unwrap());
+    let stored = std::fs::read_dir(dir.path()).unwrap();
+    let stored: Vec<_> = stored
+        .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+        .collect();
+    assert!(stored.len() >= 2);
+    assert!(!stored.iter().any(|text| text.contains("correct-horse")));
+    drop(queue);
+
+    let queue = open_queue(dir.path());
+    let info = queue.get_info(&ids[0]).unwrap();
+    assert_eq!(info.status, TestStatus::Failed);
+    assert!(info.error.unwrap().contains("submit the test again"));
+
+    // The answer of the API can be submitted by mistake.
+    let returned = queue.get_entry(&ids[0]).unwrap().spec;
+    assert!(queue.enqueue(returned).is_err());
+
+    let id = queue.enqueue(spec()).unwrap();
+    run_scheduler(&queue, &[&start_agent(1)]);
+    let info = wait_for(&queue, &id);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let sent = server.distinct().join("\n");
+    assert!(sent.contains("correct-horse"), "{sent}");
+    let path = dir.path().join(format!("{id}.json"));
+    let entry = std::fs::read_to_string(path).unwrap();
+    assert!(entry.contains("[not stored]") && !entry.contains("correct-horse"));
+}
+
+#[test]
+fn the_leader_judges_the_result_of_all_agents() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let queue = open_queue(dir.path());
+    run_scheduler(&queue, &[&start_agent(1), &start_agent(1)]);
+    // Each agent alone sends about 25.
+    for (criterion, passed) in [("requests >= 40", true), ("requests < 40", false)] {
+        let id = queue
+            .enqueue(TestSpec {
+                criteria: vec![criterion.parse().unwrap()],
+                ..spec(&server)
+            })
+            .unwrap();
+        let info = wait_for(&queue, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let result = queue.get_result(&id).unwrap();
+        let verdict = result.verdict.unwrap();
+        assert_eq!(verdict.passed, passed, "{verdict:?}");
+        let actual = verdict.criteria[1].actual;
+        assert_eq!(actual, Some(result.total_requests as f64));
+    }
+}
+
 #[test]
 fn a_leader_does_not_send_private_keys_unencrypted() {
-    let server = recording::http();
     let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     agent.set_nonblocking(true).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let mut test = config(&server, RateConfig::Static { rps: 1.0 });
+    let mut test = config(&recording::http(), RateConfig::Static { rps: 1.0 });
+    test.targets = vec!["https://127.0.0.1:1/".into()];
     let key = "-----BEGIN PRIVATE KEY-----\nexample";
     let cert = "-----BEGIN CERTIFICATE-----\nexample";
     test.tls_client = Some(TlsClientConfig {

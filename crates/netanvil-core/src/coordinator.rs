@@ -240,10 +240,14 @@ impl Coordinator {
             self.tick();
 
             if limit_reached
-                || self.stopped
                 || self.start_time.elapsed() >= self.test_duration
                 || self.limits.reached(&self.total_aggregate.counts())
             {
+                // Too late to have cut anything off.
+                self.stopped = false;
+                break;
+            }
+            if self.stopped {
                 break;
             }
         }
@@ -271,7 +275,9 @@ impl Coordinator {
         self.collect();
         let stats = &self.timer_handle.stats;
         let saturation = self.saturation.finish(&self.total_aggregate, stats);
-        let result = TestResult::new(&self.total_aggregate, measured_time, saturation);
+        let incomplete = self.what_is_missing();
+        let total = &self.total_aggregate;
+        let result = TestResult::new(total, measured_time, saturation, incomplete);
         if result.generated_nothing() {
             return Err(NetAnvilError::Engine(format!(
                 "no request was sent: the generator failed all {} times",
@@ -279,6 +285,19 @@ impl Coordinator {
             )));
         }
         Ok(result)
+    }
+
+    fn what_is_missing(&mut self) -> Option<String> {
+        let mut missing = Vec::new();
+        if self.stopped {
+            missing.push("the test was stopped before its end".into());
+        }
+        let lost = self.total_aggregate.counts().event_log_drops;
+        if lost > 0 {
+            missing.push(format!("{lost} requests are missing in the event log"));
+        }
+        missing.extend(self.control.finish().err());
+        (!missing.is_empty()).then(|| missing.join("; "))
     }
 
     /// Wait for the next tick, or fail as soon as a thread does. Returns early

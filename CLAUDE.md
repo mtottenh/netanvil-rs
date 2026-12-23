@@ -37,7 +37,7 @@ Coordinator (main thread, synchronous ~10-100Hz loop)
   ├── SaturationDetection (backpressure, scheduling delays)
   └── TimerThreadHandle + IoWorkerHandles
 
-Timer Thread (a physical core of its own, synchronous spin-loop, ~1us precision)
+Timer Thread (core 0, synchronous spin-loop, ~1us precision)
   ├── Scheduler[0..N] (one per I/O worker, min-heap dispatch)
   └── Bounded fire channels → I/O workers
 

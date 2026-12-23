@@ -14,6 +14,8 @@ use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     ClientError, ExecutionError, ExecutionResult, MetricsCollector, MetricsSummary, TimingBreakdown,
 };
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -457,6 +459,27 @@ fn a_target_that_stops_answering_does_not_look_fast() {
         assert!(outage[5].1 < 500.0, "{what}: {outage:?}");
         assert!(outage[19].1 < 100.0, "{what}: {outage:?}");
         assert!(sim.rate() > 500.0, "{what}: recovered to {}", sim.rate());
+    }
+}
+
+/// At a low rate, more than half of a window can fail by chance. That is not
+/// enough to conclude that most requests do.
+#[test]
+fn an_unlucky_window_is_not_an_outage() {
+    let refused = failure(0, None, Some(ExecutionError::Connect("refused".into())));
+    for seed in 0..20 {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let constraints = json!([threshold("latency", json!("LatencyP99"), 100.0, json!({}))]);
+        let mut sim = Loop::new(adaptive(1.0, 10.0, 5.0, constraints, json!({})), 3.0, 600.0);
+        let run = sim.run(600.0, |t, rate, dt| {
+            let n = (rate * dt).round() as u64;
+            let chance = if t < 540.0 { 0.4 } else { 1.0 };
+            let failing = (0..n).filter(|_| rng.gen_bool(chance)).count();
+            measure(n, failing as u64, &refused, dt)
+        });
+        assert_eq!(lowest(&run[..180]), 5.0, "seed {seed}: {run:?}");
+        // A real outage is noticed after three windows, like at any rate.
+        assert!(run[182].1 < 10.0, "seed {seed}: {:?}", &run[178..]);
     }
 }
 

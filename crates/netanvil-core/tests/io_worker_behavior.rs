@@ -802,6 +802,51 @@ fn the_first_window_does_not_include_the_setup_time() {
     assert!(snapshots[0].window_start >= start);
 }
 
+/// The whole test has passed by the time the worker gets its first turn.
+#[test]
+fn a_worker_that_comes_late_loses_nothing() {
+    let ms = Duration::from_millis;
+    let start = Instant::now() - ms(1000);
+    let (control_tx, control_rx) = flume::unbounded();
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let measure_from = start + ms(300);
+    let begin = WorkerControl::Start {
+        at: start,
+        measure_from,
+    };
+    control_tx.send(begin).unwrap();
+    for i in 0..100 {
+        let due = start + ms(10 * i);
+        let request = ScheduledRequest {
+            intended_time: due,
+            sent_time: due,
+        };
+        fire_tx.send(request).unwrap();
+    }
+    control_tx.send(WorkerControl::Stop).unwrap();
+
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, ms(200));
+    config.control_rx = control_rx;
+    let collector = || Rc::new(HdrMetricsCollector::new(0, vec![], false));
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://original.test/".into()]),
+        Rc::new(NoopTransformer),
+        Rc::new(FnExecutor(|_, _| std::future::ready(()))),
+        WorkerMetrics {
+            measured: collector(),
+            warmup: Some(collector()),
+        },
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    let (warmup, measured): (Vec<_>, Vec<_>) = metrics_rx.drain().partition(|s| s.warmup);
+    assert_eq!(outcomes(&warmup), (30, 0, 0, 0));
+    assert_eq!(outcomes(&measured), (70, 0, 0, 0));
+}
+
 /// Sends an update of the targets whenever a request was made.
 struct UpdatingTransformer(flume::Sender<WorkerControl>);
 

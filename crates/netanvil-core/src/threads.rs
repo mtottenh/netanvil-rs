@@ -68,7 +68,7 @@ impl Threads {
     fn next_exit(&mut self, deadline: Instant) -> Option<ThreadExit> {
         loop {
             match self.events.recv_deadline(deadline) {
-                Ok(ThreadEvent::WorkerReady) => {}
+                Ok(ThreadEvent::Ready) => {}
                 Ok(ThreadEvent::Exited(exit)) => {
                     self.running = self.running.saturating_sub(1);
                     return Some(exit);

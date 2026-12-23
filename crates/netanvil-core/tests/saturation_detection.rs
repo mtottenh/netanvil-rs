@@ -242,6 +242,7 @@ fn aggregate_merges_scheduling_delay_fields() {
         total_delay_sum_ns: 5_000_000, // 5ms total
         total_delay_max_ns: 2_000_000, // 2ms max
         total_delay_count_over_1ms: 3,
+        last_start: None,
         header_counts: Default::default(),
         response_size_histogram: empty_size_hist(),
         response_signals: std::collections::HashMap::new(),
@@ -282,6 +283,7 @@ fn aggregate_merges_scheduling_delay_fields() {
         total_delay_sum_ns: 10_000_000, // 10ms total
         total_delay_max_ns: 8_000_000,  // 8ms max
         total_delay_count_over_1ms: 7,
+        last_start: None,
         header_counts: Default::default(),
         response_size_histogram: empty_size_hist(),
         response_signals: std::collections::HashMap::new(),

@@ -33,6 +33,7 @@ pub struct AggregateMetrics {
     total_delay_sum_ns: u64,
     total_delay_max_ns: u64,
     total_delay_count_over_1ms: u64,
+    last_start: Option<Instant>,
     header_counts: HeaderCounts,
     response_signals: HashMap<String, SignalValues<Instant>>,
     // Signal aggregation configs (set once, used in to_summary)
@@ -72,6 +73,7 @@ impl AggregateMetrics {
             total_delay_sum_ns: 0,
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,
+            last_start: None,
             header_counts: HeaderCounts::new(),
             response_signals: HashMap::new(),
             signal_configs: Vec::new(),
@@ -141,6 +143,7 @@ impl AggregateMetrics {
         self.total_delay_sum_ns += snapshot.total_delay_sum_ns;
         self.total_delay_max_ns = self.total_delay_max_ns.max(snapshot.total_delay_max_ns);
         self.total_delay_count_over_1ms += snapshot.total_delay_count_over_1ms;
+        self.last_start = self.last_start.max(snapshot.last_start);
 
         // Merge response size histogram
         merge_saturating(&mut self.size_histogram, &snapshot.response_size_histogram);
@@ -196,6 +199,7 @@ impl AggregateMetrics {
         self.total_delay_sum_ns = 0;
         self.total_delay_max_ns = 0;
         self.total_delay_count_over_1ms = 0;
+        self.last_start = None;
         self.header_counts.clear();
         self.response_signals.clear();
         self.cpu_affinity_hits = 0;
@@ -266,6 +270,11 @@ impl AggregateMetrics {
     /// Samples recorded as the largest trackable latency because they exceed it.
     pub fn latency_overflow_count(&self) -> u64 {
         self.latency_overflow_count
+    }
+
+    /// When a worker last started a request.
+    pub fn last_start(&self) -> Option<Instant> {
+        self.last_start
     }
 
     /// Dispatched requests that had no outcome when their worker exited.
@@ -400,6 +409,7 @@ mod tests {
             total_delay_sum_ns: 0,
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,
+            last_start: None,
             header_counts: HeaderCounts::new(),
             response_size_histogram: new_size_histogram(),
             response_signals: std::collections::HashMap::new(),

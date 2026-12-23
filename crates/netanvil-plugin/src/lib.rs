@@ -12,8 +12,8 @@
 //! - **Rhai** (`rhai_runtime`): Scripts in a language written in Rust. Slower
 //!   than Lua.
 //!
-//! Lua and JavaScript are in the crates `netanvil-plugin-luajit` and
-//! `netanvil-plugin-v8`.
+//! Lua and JavaScript are in the crates `netanvil-plugin-luajit` (or
+//! `netanvil-plugin-lua54`) and `netanvil-plugin-v8`.
 //!
 //! # Limits
 //!

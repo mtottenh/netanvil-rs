@@ -14,7 +14,7 @@ netanvil-cli - high-performance network load testing
 thread-per-core architecture backed by io_uring via the compio async runtime.
 It supports HTTP/1.1, HTTP/2, TCP, UDP, DNS, and Redis targets, with pluggable
 rate control (static, step, adaptive constraint arbitration), plugin
-runtimes (Lua, WASM, JavaScript), and distributed execution across multiple
+runtimes (Lua, Rhai, WASM, JavaScript), and distributed execution across multiple
 agent nodes.
 
 Four operational modes are exposed as subcommands:

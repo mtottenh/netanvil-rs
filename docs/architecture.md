@@ -184,7 +184,7 @@ Each I/O worker runs the same pipeline per request:
 
 1. **Generate** — `RequestGenerator::generate()` produces a protocol-specific
    request spec (HTTP, TCP, UDP, DNS, or Redis). Generators may be native Rust
-   or a plugin runtime (Lua, WASM, V8). When a generator returns an error,
+   or a plugin runtime (Lua, Rhai, WASM, V8). When a generator returns an error,
    the worker counts it with `MetricsCollector::record_generator_error()` and
    sends nothing; the remaining steps are skipped.
 
@@ -310,8 +310,10 @@ runtime supports all protocols at once.
 
 | Runtime | Crate | Notes |
 |---------|-------|-------|
-| Hybrid Lua | `netanvil-plugin-luajit` runs the script, `netanvil-plugin` generates | Lua `configure()` runs once, native Rust hot path |
-| LuaJIT | `netanvil-plugin-luajit` | Per-request scripting via `generate(ctx)` |
+| Hybrid Lua | The Lua crate runs the script, `netanvil-plugin` generates | Lua `configure()` runs once, native Rust hot path |
+| LuaJIT | `netanvil-plugin-luajit` | Per-request scripting via `generate(ctx)`, compiled to machine code |
+| Lua 5.4 | `netanvil-plugin-lua54` | In place of LuaJIT (`--no-default-features --features lua54`): both define the same C functions, so a program can only contain one. Shares the implementation of `netanvil-plugin-luajit` |
+| Rhai | `netanvil-plugin` | Per-request scripting, interpreted |
 | WASM | `netanvil-plugin` | Compiled module via wasmtime |
 | V8 JavaScript | `netanvil-plugin-v8` | Feature-gated (`--features v8`) due to binary size |
 
@@ -323,7 +325,9 @@ that take too long, so the hot path only pays for two stores:
 | Runtime | How a call is interrupted | Afterwards | Memory limit |
 |---------|---------------------------|------------|--------------|
 | WASM | The engine's epoch advances; compiled code checks it in every loop | New instance | `ResourceLimiter` |
-| LuaJIT | A hook that raises an error is set in the state from outside. Compiled code ignores hooks, so the JIT compiler is never loaded. Library functions that run long in C are replaced | State stays usable | Allocator of the state |
+| LuaJIT | A hook that raises an error is set in the state from outside. Compiled code normally ignores hooks. LuaJIT is therefore built with `LUAJIT_ENABLE_CHECKHOOK` (`third_party/luajit-src`), which makes it look for them in every loop and trace. Library functions that run long in C are replaced | State stays usable | Allocator of the state |
+| Lua 5.4 | A hook runs every 1,000 instructions, because it cannot be set from another thread | State stays usable | Allocator of the state |
+| Rhai | The interpreter asks before every operation | State stays usable; loaded again if its variables fill the memory | The global allocator counts what each thread allocates; checked before every operation |
 | V8 | `TerminateExecution` | Isolate stays usable; new one if it was out of memory | Heap limit and array buffer allocator |
 
 V8 does not enforce this against a determined script. The runner refuses
@@ -536,8 +540,9 @@ netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
-netanvil-plugin         Plugin system core (WASM, hybrid generator, limits).
-netanvil-plugin-luajit  LuaJIT per-request generator.
+netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits).
+netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
+netanvil-plugin-lua54   The same with Lua 5.4, in builds without LuaJIT.
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
 netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
 netanvil-runner         Turns a TestConfig into a running test.

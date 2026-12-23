@@ -48,8 +48,8 @@ SANs match *--trusted-san* are authorized to issue commands.
 	if you trust everybody who can submit tests to it.
 
 	The other plugins cannot exceed their memory limit or reach anything
-	outside of their own data. WASM plugins cannot exceed their time limit
-	either, but a Lua plugin that was built for it can block its cores. The
+	outside of their own data. WASM and Rhai plugins cannot exceed their time
+	limit either, but a Lua plugin that was built for it can block its cores. The
 	agent then keeps the result of the test, reports the state _Failed_, and
 	refuses new tests until the plugin has stopped or the agent is
 	restarted.

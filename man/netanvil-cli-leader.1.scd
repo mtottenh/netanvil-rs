@@ -39,11 +39,11 @@ For a long-running daemon with an HTTP API and test queue, see
 # PLUGIN OPTIONS
 
 *--plugin* _PATH_
-	Path to a plugin script (_.lua_, _.js_, _.wasm_). The plugin is read
+	Path to a plugin script (_.lua_, _.rhai_, _.js_, _.wasm_). The plugin is read
 	locally and pushed to every agent before the test starts.
 
 *--plugin-type* _TYPE_
-	_hybrid_, _lua_, _wasm_, _js_, or _auto_. Default: _auto_. Agents only
+	_hybrid_, _lua_, _rhai_, _wasm_, _js_, or _auto_. Default: _auto_. Agents only
 	accept _js_ if they were started with *--allow-js-plugins*.
 
 *--plugin-load-timeout* _DURATION_

@@ -17,7 +17,7 @@ Rate control ranges from a fixed RPS to an adaptive feedback controller that
 adjusts load based on observed latency and error rates. A PID controller, AIMD
 back-off, and constraint-based policies can be composed to find the maximum
 sustainable throughput for a given latency or error budget. Tests can also be
-scripted with Lua, JavaScript (V8), or compiled WASM modules for
+scripted with Lua (compiled by LuaJIT), Rhai, JavaScript (V8), or compiled WASM modules for
 per-request generation logic.
 
 Multiple nodes can coordinate as a distributed test cluster, with a leader
@@ -146,7 +146,7 @@ share of the load, and the test is reported as failed together with its result.
 
 - [Architecture](docs/architecture.md) — system design, crate structure, and
   extension points
-- [Plugins](docs/plugins.md) — Lua, WASM and JavaScript plugin system
+- [Plugins](docs/plugins.md) — Lua, Rhai, WASM and JavaScript plugin system
 
 ## License
 

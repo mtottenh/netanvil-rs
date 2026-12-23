@@ -27,14 +27,14 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	protocol executor -- see *netanvil-protocols*(7).
 
 *--plugin* _PATH_
-	Path to a plugin script (_.lua_, _.js_) or WASM module (_.wasm_). The
+	Path to a plugin script (_.lua_, _.rhai_, _.js_) or WASM module (_.wasm_). The
 	plugin generates the requests. It is given the *--url* targets, which
 	also select the protocol. Without *--url*, the plugin has to return
 	complete HTTP URLs of its own.
 
 *--plugin-type* _TYPE_
-	_hybrid_ (Lua config -> native hot path), _lua_ (Lua per-request),
-	_wasm_ (WASM per-request), _js_ (V8 JavaScript; requires *v8* feature),
+	_hybrid_ (Lua config -> native hot path), _lua_ (Lua per-request,
+	compiled by LuaJIT), _rhai_ (Rhai per-request), _wasm_ (WASM per-request), _js_ (V8 JavaScript; requires *v8* feature),
 	or _auto_ (detect from extension). Default: _auto_.
 
 *--plugin-load-timeout* _DURATION_
@@ -49,12 +49,6 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 *--plugin-memory* _MIB_
 	Memory for each instance of the plugin, of which there is one per core:
 	_16_ to _2048_. Default: _128_.
-
-*--plugin-jit*
-	Compile a Lua plugin instead of interpreting it. Scripts that compute a
-	lot run up to 14 times as fast, but the time limit no longer applies: an
-	endless loop blocks its core for good, and the test ends with an
-	incomplete result.
 
 # TEST DURATION AND RATE
 

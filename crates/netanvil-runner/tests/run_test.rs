@@ -471,7 +471,12 @@ fn generator_errors_count_towards_the_error_limit() {
 
 #[test]
 fn unusable_configurations_are_rejected_before_the_start() {
-    let tcp = || Some(ProtocolConfig::Tcp(Default::default()));
+    let tcp = || {
+        Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+            payload: b"ping".to_vec(),
+            ..Default::default()
+        }))
+    };
     let target = || vec!["tcp://127.0.0.1:9".to_string()];
 
     rejects(

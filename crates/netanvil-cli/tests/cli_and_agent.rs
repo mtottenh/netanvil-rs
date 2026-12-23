@@ -470,7 +470,7 @@ fn a_distributed_test_that_agents_reject_fails_the_command() {
     let _alone = alone();
     let workers = format!("{},{}", start_agent(), start_agent());
     let mut args = vec!["leader", "--workers", &workers, "--duration", "5s"];
-    args.extend(["--url", "tcp://no-such-host.invalid:80"]);
+    args.extend(["--url", "tcp://no-such-host.invalid:80", "--payload", "x"]);
     let output = cli(&args);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);

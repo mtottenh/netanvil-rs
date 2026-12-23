@@ -354,7 +354,7 @@ fn a_test_that_is_stopped_does_not_pass() {
     let _alone = alone();
     let server = recording::http();
     let args = format!(
-        "test --url http://{}/ --rps 50 --duration 1h --cores 1 --api-port 0 --output json",
+        "test --url http://{}/ --rps 50 --duration 1m --cores 1 --api-port 0 --output json",
         server.addr
     );
     let mut child = cli(&args)
@@ -370,7 +370,7 @@ fn a_test_that_is_stopped_does_not_pass() {
     });
     let addr = addr.expect("the address of the API");
     // Until a request has succeeded, that would be a reason not to pass.
-    let progress = log.find(|line| line.as_ref().unwrap().contains("RPS"));
+    let progress = log.find(|line| line.as_ref().unwrap().contains(" req/s "));
     assert!(progress.is_some());
     let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
     let client = reqwest::blocking::Client::builder().no_proxy().build();

@@ -18,8 +18,9 @@ pub(crate) fn pool_exhausted(limit: usize) -> ExecutionError {
 }
 
 /// Opening a socket or connecting it failed.
-pub(crate) fn connect(e: &io::Error) -> ExecutionError {
-    ExecutionError::Connect(e.to_string())
+pub(crate) fn connect(e: io::Error) -> ExecutionError {
+    // This machine may have run out of ports or file descriptors.
+    netanvil_net::classify_connect(e)
 }
 
 /// An established connection failed, or the response made no sense.

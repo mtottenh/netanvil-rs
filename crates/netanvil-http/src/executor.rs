@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use hyper::Response;
 use netanvil_types::config::HttpVersion;
+use netanvil_types::target::Targets;
 use netanvil_types::{
     ExecutionError, ExecutionResult, HttpRequestSpec, RequestContext, RequestExecutor,
 };
@@ -351,6 +352,22 @@ impl RequestExecutor for HttpExecutor {
             Err(_elapsed) => Some(progress.timed_out(timeout)),
         };
         progress.into_result(context, error)
+    }
+
+    fn update_targets(&self, targets: &Targets) {
+        let current = targets.names().iter().filter_map(|t| self.target(t).ok());
+        let current: HashSet<_> = current.map(|t| Rc::as_ptr(&t.origin)).collect();
+        let is_current = |origin: &Rc<Origin>| current.contains(&Rc::as_ptr(origin));
+        // A generator may still send to another URL, which then opens a
+        // connection again.
+        self.urls.borrow_mut().retain(|_, t| is_current(&t.origin));
+        self.origins.borrow_mut().retain(|_, origin| {
+            let keep = is_current(origin);
+            if !keep {
+                origin.close();
+            }
+            keep
+        });
     }
 }
 

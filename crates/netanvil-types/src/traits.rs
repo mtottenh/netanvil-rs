@@ -98,7 +98,7 @@ pub trait RequestGenerator {
 /// Uses `&self` for `transform` (called from Rc-shared context).
 /// Uses `&self` for `update_metadata` (interior mutability via RefCell).
 ///
-/// Implementations: NoopTransformer, HeaderTransformer, ConnectionPolicyTransformer
+/// Implementations: NoopTransformer, HeaderTransformer
 pub trait RequestTransformer {
     type Spec: ProtocolSpec;
 

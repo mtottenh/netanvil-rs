@@ -10,9 +10,9 @@ use netanvil_core::{EventRecorderFactory, WorkerCommand};
 use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording;
 use netanvil_types::{
-    ClientError, ConnectionConfig, ConnectionPolicy, DnsMode, EventRecorder, ExecutionError,
-    ExecutionResult, PluginConfig, PluginType, RateConfig, ResponseSignalConfig, TestConfig,
-    TlsClientConfig,
+    ClientError, ConnectionConfig, ConnectionPolicy, CountDistribution, DnsMode, EventRecorder,
+    ExecutionError, ExecutionResult, PluginConfig, PluginType, RateConfig, ResponseSignalConfig,
+    TestConfig, TlsClientConfig,
 };
 
 fn config(target: impl Into<String>) -> TestConfig {
@@ -181,6 +181,22 @@ fn connection_options_take_effect() {
         },
     ));
     assert_eq!(server.connections(), sent.len());
+
+    let server = recording::http();
+    let sent = results(with(
+        &format!("http://{}/", server.addr),
+        ConnectionConfig {
+            connection_policy: ConnectionPolicy::Mixed {
+                persistent_ratio: 1.0,
+                connection_lifetime: Some(CountDistribution::Fixed(3)),
+            },
+            // One at a time, so that only the last can carry fewer.
+            max_connections_per_core: Some(1),
+            ..Default::default()
+        },
+    ));
+    assert!(sent.len() > 3, "{}", sent.len());
+    assert_eq!(server.connections(), sent.len().div_ceil(3));
 
     // All requests queue for the only connection, which is never answered.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -4,6 +4,10 @@
 //! one request at a time and go back to the pool afterwards. An HTTP/2
 //! connection is shared, and requests that arrive while it is being opened
 //! wait for it.
+//!
+//! The connection policy limits how many requests a connection carries. They
+//! are counted when they get the connection, because the last one has to tell
+//! an HTTP/1 server that nothing follows it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -19,6 +23,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2, TrySendError};
 use hyper::rt::Executor;
 use hyper::{Request, Response};
+use netanvil_net::{ReusePolicy, Uses};
 use netanvil_types::ExecutionError;
 
 use crate::connect::Endpoint;
@@ -52,9 +57,33 @@ impl Sender {
     }
 }
 
+/// The requests that one connection may carry.
+struct Allowance {
+    uses: Cell<Uses>,
+    is_used_up: Cell<bool>,
+}
+
+impl Allowance {
+    fn new(policy: &ReusePolicy) -> Rc<Self> {
+        Rc::new(Self {
+            uses: Cell::new(policy.start()),
+            is_used_up: Cell::default(),
+        })
+    }
+
+    /// Count a request. Returns whether it is the last.
+    fn claim(&self, policy: &ReusePolicy, asks_to_close: bool) -> bool {
+        let mut uses = self.uses.get();
+        let is_last = !policy.completed(&mut uses) || asks_to_close;
+        self.uses.set(uses);
+        self.is_used_up.set(is_last);
+        is_last
+    }
+}
+
 /// What the users of a connection and its tasks know about it.
-#[derive(Default)]
 struct Shared {
+    allowance: Rc<Allowance>,
     written: Rc<Cell<u64>>,
     /// Why the connection ended, if no request was told.
     failure: RefCell<Option<ExecutionError>>,
@@ -79,6 +108,8 @@ impl Drop for Users {
 pub(crate) struct Conn {
     sender: Sender,
     users: Rc<Users>,
+    /// The connection is not used again after this request.
+    is_last: bool,
     /// A request was sent and its response has not arrived completely.
     is_busy: Cell<bool>,
 }
@@ -108,8 +139,8 @@ pub(crate) struct SendFailure {
 /// acts on it twice.
 pub(crate) enum Retry {
     No,
-    /// It never left; here it is.
-    Unsent(Box<HttpRequest>),
+    /// It never left.
+    Unsent,
     /// The connection ended, and the server said that it did not process it.
     Declined,
     /// The server refused this request, but not the connection.
@@ -119,14 +150,19 @@ pub(crate) enum Retry {
 impl Conn {
     /// Start HTTP on `stream`. The connection gives up `slot` once its socket
     /// is closed.
-    pub(crate) async fn start(
+    async fn start(
         stream: HttpStream,
         is_h2: bool,
         slot: Slot,
+        allowance: Rc<Allowance>,
     ) -> Result<Self, ExecutionError> {
         let shared = Rc::new(Shared {
+            allowance,
             written: stream.written(),
-            ..Default::default()
+            failure: RefCell::default(),
+            lifetime: Rc::default(),
+            is_leaving: Cell::default(),
+            unanswered: Cell::default(),
         });
         let tasks = slot.0.tasks.clone();
         let executor = LocalExecutor {
@@ -161,12 +197,22 @@ impl Conn {
         Ok(Self {
             sender,
             users: Rc::new(Users(shared)),
+            is_last: false,
             is_busy: Cell::new(false),
         })
     }
 
     pub(crate) fn is_h2(&self) -> bool {
         matches!(self.sender, Sender::H2(_))
+    }
+
+    /// Whether the connection is not used again after this request.
+    pub(crate) fn is_last(&self) -> bool {
+        self.is_last
+    }
+
+    fn allowance(&self) -> &Rc<Allowance> {
+        &self.users.0.allowance
     }
 
     /// Whether a request can be sent right now.
@@ -189,6 +235,7 @@ impl Conn {
             Sender::H2(sender) => Some(Self {
                 sender: Sender::H2(sender.clone()),
                 users: self.users.clone(),
+                is_last: false,
                 is_busy: Cell::new(false),
             }),
         }
@@ -224,7 +271,7 @@ impl Conn {
             shared.is_leaving.set(true);
         }
         let retry = match request {
-            Some(request) => Retry::Unsent(Box::new(request)),
+            Some(_) => Retry::Unsent,
             // hyper cancels requests whose stream was never opened.
             None if declined == Some(Declined::Stream) => Retry::Refused,
             None if declined.is_some() || (is_h2 && e.is_canceled()) => Retry::Declined,
@@ -283,6 +330,8 @@ pub(crate) enum Checkout {
 pub(crate) struct Permit {
     slot: Slot,
     lead: Option<Lead>,
+    allowance: Rc<Allowance>,
+    is_last: bool,
 }
 
 /// The connections to one target.
@@ -292,6 +341,7 @@ pub(crate) struct Origin {
     tasks: Rc<Tasks>,
     /// 0 = unlimited.
     limit: usize,
+    policy: Rc<ReusePolicy>,
     /// Connections that exist or are being opened.
     open: Cell<usize>,
     /// Most recently used last.
@@ -300,16 +350,21 @@ pub(crate) struct Origin {
     queue: Waiters,
     /// The target is known to speak HTTP/2.
     is_h2: Cell<bool>,
-    /// The HTTP/2 connection for all requests.
+    /// The HTTP/2 connection for all requests, until it is used up.
     h2: RefCell<Option<Conn>>,
-    /// A request is opening the HTTP/2 connection.
-    h2_opening: Cell<bool>,
-    /// Requests waiting for it.
-    h2_waiters: Waiters,
+    /// The one that a request is opening. More requests may join it.
+    h2_opening: RefCell<Option<Rc<Opening>>>,
     /// Connections that stay open but are not used again.
     abandoned: RefCell<Vec<Conn>>,
     /// The executor is gone, so connections must not be kept.
     closed: Cell<bool>,
+}
+
+/// An HTTP/2 connection to come.
+struct Opening {
+    allowance: Rc<Allowance>,
+    /// Requests that have a place on it.
+    waiters: Waiters,
 }
 
 struct Idle {
@@ -318,18 +373,24 @@ struct Idle {
 }
 
 impl Origin {
-    pub(crate) fn new(endpoint: Endpoint, limit: usize, is_h2: bool, tasks: Rc<Tasks>) -> Rc<Self> {
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        limit: usize,
+        policy: Rc<ReusePolicy>,
+        is_h2: bool,
+        tasks: Rc<Tasks>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             endpoint,
             tasks,
             limit,
+            policy,
             open: Cell::default(),
             idle: RefCell::default(),
             queue: Waiters::default(),
             is_h2: Cell::new(is_h2),
             h2: RefCell::default(),
-            h2_opening: Cell::default(),
-            h2_waiters: Waiters::default(),
+            h2_opening: RefCell::default(),
             abandoned: RefCell::default(),
             closed: Cell::default(),
         })
@@ -343,32 +404,81 @@ impl Origin {
         self.abandoned.take();
     }
 
-    /// Get a connection for one request, waiting for it if necessary.
+    /// Count a request on a connection. Returns whether it is the last. If so,
+    /// no other request finds the connection from now on.
+    fn claim(&self, allowance: &Rc<Allowance>, asks_to_close: bool) -> bool {
+        let is_last = allowance.claim(&self.policy, asks_to_close);
+        if is_last {
+            let is_this = |other: &Rc<Allowance>| Rc::ptr_eq(allowance, other);
+            let mut h2 = self.h2.borrow_mut();
+            if h2.as_ref().is_some_and(|conn| is_this(conn.allowance())) {
+                *h2 = None;
+            }
+            let mut opening = self.h2_opening.borrow_mut();
+            if opening.as_ref().is_some_and(|o| is_this(&o.allowance)) {
+                *opening = None;
+            }
+        }
+        is_last
+    }
+
+    fn reuse(&self, mut conn: Conn, asks_to_close: bool) -> Checkout {
+        conn.is_last = self.claim(conn.allowance(), asks_to_close);
+        Checkout::Reused(conn)
+    }
+
+    fn permit(&self, slot: Slot, asks_to_close: bool) -> Checkout {
+        let allowance = Allowance::new(&self.policy);
+        let is_last = self.claim(&allowance, asks_to_close);
+        Checkout::Open(Permit {
+            slot,
+            lead: None,
+            allowance,
+            is_last,
+        })
+    }
+
+    /// Get a connection for one request, waiting for it if necessary. If the
+    /// request `asks_to_close` the connection, no other will use it afterwards.
     pub(crate) async fn acquire(
         self: &Rc<Self>,
         progress: &Progress,
+        asks_to_close: bool,
     ) -> Result<Checkout, ExecutionError> {
         loop {
             if self.is_h2.get() {
                 if let Some(conn) = self.shared_h2() {
-                    return Ok(Checkout::Reused(conn));
+                    return Ok(self.reuse(conn, asks_to_close));
                 }
-                if !self.h2_opening.get() {
-                    let lead = Some(Lead::new(self));
+                let opening = self.h2_opening.borrow().clone();
+                let Some(opening) = opening else {
+                    let allowance = Allowance::new(&self.policy);
+                    let is_last = self.claim(&allowance, asks_to_close);
+                    // Nobody has to wait for a connection that is not shared.
+                    let lead = (!is_last).then(|| Lead::new(self, allowance.clone()));
                     let slot = self.slot(progress).await;
-                    return Ok(Checkout::Open(Permit { slot, lead }));
-                }
-                match self.wait(&self.h2_waiters).await {
-                    Grant::Conn(conn) => return Ok(Checkout::Reused(conn)),
+                    return Ok(Checkout::Open(Permit {
+                        slot,
+                        lead,
+                        allowance,
+                        is_last,
+                    }));
+                };
+                let is_last = self.claim(&opening.allowance, asks_to_close);
+                match self.wait(&opening.waiters).await {
+                    Grant::Conn(mut conn) => {
+                        conn.is_last = is_last;
+                        return Ok(Checkout::Reused(conn));
+                    }
                     Grant::Failed(e) => return Err(e),
                     Grant::Slot(_) | Grant::Retry => continue,
                 }
             }
             if let Some(conn) = self.take_idle() {
-                return Ok(Checkout::Reused(conn));
+                return Ok(self.reuse(conn, asks_to_close));
             }
             if let Some(slot) = Slot::try_new(self) {
-                return Ok(Checkout::Open(Permit { slot, lead: None }));
+                return Ok(self.permit(slot, asks_to_close));
             }
             progress.queued(self.limit);
             let grant = self.wait(&self.queue).await;
@@ -376,31 +486,14 @@ impl Origin {
             match grant {
                 // It was idle for no time at all, but may have closed before
                 // this request got to run.
-                Grant::Conn(conn) if conn.is_ready() => return Ok(Checkout::Reused(conn)),
-                Grant::Slot(slot) => return Ok(Checkout::Open(Permit { slot, lead: None })),
+                Grant::Conn(conn) if conn.is_ready() => return Ok(self.reuse(conn, asks_to_close)),
+                Grant::Slot(slot) => return Ok(self.permit(slot, asks_to_close)),
                 Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => continue,
             }
         }
     }
 
-    /// Get a connection that no other request will use afterwards. Takes one
-    /// from the pool if there is one.
-    pub(crate) async fn acquire_last_use(self: &Rc<Self>, progress: &Progress) -> Checkout {
-        let shared = self.h2.take().filter(Conn::is_ready);
-        match shared.or_else(|| self.take_idle()) {
-            Some(conn) => Checkout::Reused(conn),
-            None => self.acquire_new(progress).await,
-        }
-    }
-
     /// Get permission to open a connection, whatever is in the pool.
-    pub(crate) async fn acquire_new(self: &Rc<Self>, progress: &Progress) -> Checkout {
-        Checkout::Open(Permit {
-            slot: self.slot(progress).await,
-            lead: None,
-        })
-    }
-
     async fn slot(self: &Rc<Self>, progress: &Progress) -> Slot {
         loop {
             if let Some(slot) = Slot::try_new(self) {
@@ -455,8 +548,10 @@ impl Origin {
         self.is_h2.set(conn.is_h2());
         let Some(ours) = conn.share() else {
             // HTTP/1 after all. Dropping the lead sends everyone back to look
-            // for a connection of their own.
-            drop(lead);
+            // for a connection of their own, so they do not count here.
+            if let Some(lead) = lead {
+                conn.allowance().uses.set(lead.uses);
+            }
             return conn;
         };
         if self.closed.get() {
@@ -464,10 +559,13 @@ impl Origin {
         }
         // Several connections may have been opened before the protocol was
         // known. One is enough.
-        if let Some(existing) = self.shared_h2() {
+        if let Some(mut existing) = self.shared_h2() {
+            existing.is_last = self.claim(existing.allowance(), false);
             return existing;
         }
-        self.h2.replace(Some(conn));
+        if !conn.allowance().is_used_up.get() {
+            self.h2.replace(Some(conn));
+        }
         if let Some(lead) = lead {
             lead.finish(|| Grant::Conn(ours.share().expect("HTTP/2")));
         }
@@ -479,7 +577,7 @@ impl Origin {
     /// connections are shared, so there is nothing more to do.
     pub(crate) fn finished(self: &Rc<Self>, conn: Conn) {
         conn.complete();
-        if conn.is_h2() || conn.sender.is_closed() {
+        if conn.is_h2() || conn.is_last || conn.sender.is_closed() {
             return;
         }
         if conn.is_ready() {
@@ -538,16 +636,23 @@ impl Permit {
     pub(crate) async fn open(
         self,
         origin: &Rc<Origin>,
-        exclusive: bool,
         connect: impl Future<Output = Result<(HttpStream, bool), ExecutionError>>,
     ) -> Result<Conn, ExecutionError> {
-        let Permit { slot, lead } = self;
+        let Permit {
+            slot,
+            lead,
+            allowance,
+            is_last,
+        } = self;
         let opened = async {
             let (stream, is_h2) = connect.await?;
-            Conn::start(stream, is_h2, slot).await
+            Conn::start(stream, is_h2, slot, allowance).await
         };
         match opened.await {
-            Ok(conn) if exclusive => Ok(conn),
+            Ok(mut conn) if is_last => {
+                conn.is_last = true;
+                Ok(conn)
+            }
             Ok(conn) => Ok(origin.opened(conn, lead)),
             Err(e) => {
                 if let Some(lead) = lead {
@@ -585,24 +690,48 @@ impl Drop for Slot {
 
 /// Held by the request that opens the HTTP/2 connection others wait for. If
 /// that request is cancelled, one of the others takes over.
-pub(crate) struct Lead(Rc<Origin>);
+pub(crate) struct Lead {
+    origin: Rc<Origin>,
+    opening: Rc<Opening>,
+    /// Without those who wait.
+    uses: Uses,
+}
 
 impl Lead {
-    fn new(origin: &Rc<Origin>) -> Self {
-        origin.h2_opening.set(true);
-        Self(origin.clone())
+    fn new(origin: &Rc<Origin>, allowance: Rc<Allowance>) -> Self {
+        let uses = allowance.uses.get();
+        let opening = Rc::new(Opening {
+            allowance,
+            waiters: Waiters::default(),
+        });
+        origin.h2_opening.replace(Some(opening.clone()));
+        Self {
+            origin: origin.clone(),
+            opening,
+            uses,
+        }
     }
 
     fn finish(self, grant: impl Fn() -> Grant) {
-        self.0.h2_opening.set(false);
-        self.0.h2_waiters.wake_all(grant);
+        self.end(grant);
+    }
+
+    fn end(&self, grant: impl Fn() -> Grant) {
+        let mut opening = self.origin.h2_opening.borrow_mut();
+        // Another request may be opening the next one already.
+        if opening
+            .as_ref()
+            .is_some_and(|o| Rc::ptr_eq(o, &self.opening))
+        {
+            *opening = None;
+        }
+        self.opening.waiters.wake_all(grant);
     }
 }
 
 impl Drop for Lead {
     fn drop(&mut self) {
-        self.0.h2_opening.set(false);
-        self.0.h2_waiters.wake_all(|| Grant::Retry);
+        self.end(|| Grant::Retry);
     }
 }
 
@@ -695,6 +824,7 @@ mod tests {
     use super::*;
     use crate::connect::Connector;
     use crate::HttpConfig;
+    use netanvil_types::{ConnectionPolicy, CountDistribution};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{channel, Sender as Hangup};
@@ -739,6 +869,11 @@ mod tests {
 
     impl Pool {
         fn new(port: u16, limit: usize) -> Self {
+            Self::with_policy(port, limit, ConnectionPolicy::KeepAlive)
+        }
+
+        fn with_policy(port: u16, limit: usize, policy: ConnectionPolicy) -> Self {
+            let policy = Rc::new(ReusePolicy::new(policy));
             let tasks = Rc::<Tasks>::default();
             let endpoint = Endpoint {
                 https: false,
@@ -747,19 +882,27 @@ mod tests {
             };
             Self {
                 connector: Connector::new(Arc::default(), None, None, tasks.clone()),
-                origin: Origin::new(endpoint, limit, false, tasks),
+                origin: Origin::new(endpoint, limit, policy, false, tasks),
+            }
+        }
+
+        fn permit(&self) -> Permit {
+            let slot = Slot::try_new(&self.origin).unwrap();
+            match self.origin.permit(slot, false) {
+                Checkout::Open(permit) => permit,
+                Checkout::Reused(_) => unreachable!(),
             }
         }
 
         async fn open(&self, permit: Permit) -> Conn {
             let progress = Progress::new();
             let connect = self.connector.connect(&self.origin.endpoint, &progress);
-            permit.open(&self.origin, false, connect).await.unwrap()
+            permit.open(&self.origin, connect).await.unwrap()
         }
 
         /// Whether a new request would get an open connection.
         async fn acquire(&self) -> (Conn, bool) {
-            match self.origin.acquire(&Progress::new()).await.unwrap() {
+            match self.origin.acquire(&Progress::new(), false).await.unwrap() {
                 Checkout::Reused(conn) => (conn, true),
                 Checkout::Open(permit) => (self.open(permit).await, false),
             }
@@ -825,7 +968,7 @@ mod tests {
         let pool = Pool::new(first.port, 1);
         let (conn, _) = pool.acquire().await;
         let progress = Progress::new();
-        let mut waiting = std::pin::pin!(pool.origin.acquire(&progress));
+        let mut waiting = std::pin::pin!(pool.origin.acquire(&progress, false));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         pool.origin.release(conn);
         first.hang_up.send(()).unwrap();
@@ -842,9 +985,11 @@ mod tests {
         let (conn, _) = pool.acquire().await;
         pool.put_back(conn).await;
         let progress = Progress::new();
-        let acquire = pool.origin.acquire_new(&progress);
+        // It is of no use if the server turns out to speak HTTP/2.
+        pool.origin.is_h2.set(true);
+        let acquire = pool.origin.acquire(&progress, false);
         let result = compio::time::timeout(Duration::from_secs(5), acquire).await;
-        assert!(matches!(result, Ok(Checkout::Open(_))));
+        assert!(matches!(result, Ok(Ok(Checkout::Open(_)))));
         assert_eq!(pool.origin.open.get(), 1);
     }
 
@@ -853,11 +998,7 @@ mod tests {
         let server = server();
         let pool = Pool::new(server.port, 0);
         for _ in 0..4 {
-            let permit = Permit {
-                slot: Slot::try_new(&pool.origin).unwrap(),
-                lead: None,
-            };
-            let conn = pool.open(permit).await;
+            let conn = pool.open(pool.permit()).await;
             pool.origin.abandon(conn);
         }
         let abandoned = || pool.origin.abandoned.borrow().len();
@@ -886,12 +1027,9 @@ mod tests {
         let mut pool = Pool::new(server.port, 0);
         let tasks = pool.origin.tasks.clone();
         pool.connector = Connector::new(Arc::new(config), None, None, tasks);
-        let permit = || Permit {
-            slot: Slot::try_new(&pool.origin).unwrap(),
-            lead: None,
-        };
-        let first = pool.open(permit()).await;
-        let second = pool.open(permit()).await;
+        let (first, second) = (pool.permit(), pool.permit());
+        let first = pool.open(first).await;
+        let second = pool.open(second).await;
         assert!(Rc::ptr_eq(&first.users, &second.users));
         drop((first, second));
         for _ in 0..200 {
@@ -902,5 +1040,60 @@ mod tests {
         }
         assert_eq!(pool.origin.open.get(), 1);
         assert!(pool.origin.shared_h2().is_some());
+    }
+
+    /// A request that moves to the connection of another counts there.
+    #[compio::test]
+    async fn an_http2_connection_is_used_up_by_all_its_requests() {
+        let server = server();
+        let config = HttpConfig {
+            http_version: netanvil_types::HttpVersion::Http2c,
+            ..Default::default()
+        };
+        let policy = ConnectionPolicy::Mixed {
+            persistent_ratio: 1.0,
+            connection_lifetime: Some(CountDistribution::Fixed(2)),
+        };
+        let mut pool = Pool::with_policy(server.port, 0, policy);
+        let tasks = pool.origin.tasks.clone();
+        pool.connector = Connector::new(Arc::new(config), None, None, tasks);
+        // The protocol is not known yet, so each opens a connection.
+        let permits = [pool.permit(), pool.permit(), pool.permit()];
+        let mut conns = vec![];
+        for permit in permits {
+            conns.push(pool.open(permit).await);
+        }
+        assert!(Rc::ptr_eq(&conns[0].users, &conns[1].users));
+        assert!(!Rc::ptr_eq(&conns[1].users, &conns[2].users));
+        let is_last: Vec<_> = conns.iter().map(Conn::is_last).collect();
+        assert_eq!(is_last, [false, true, false]);
+    }
+
+    /// Those that wait for an HTTP/2 connection go elsewhere if it turns out
+    /// to be HTTP/1, and must not use up its requests.
+    #[compio::test]
+    async fn only_requests_on_the_connection_count() {
+        let server = server();
+        let policy = ConnectionPolicy::Mixed {
+            persistent_ratio: 1.0,
+            connection_lifetime: Some(CountDistribution::Fixed(3)),
+        };
+        let pool = Pool::with_policy(server.port, 0, policy);
+        pool.origin.is_h2.set(true);
+        let progress = Progress::new();
+        let Checkout::Open(permit) = pool.origin.acquire(&progress, false).await.unwrap() else {
+            panic!("there is no connection yet");
+        };
+        let mut waiting = std::pin::pin!(pool.origin.acquire(&progress, false));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        let conn = pool.open(permit).await;
+        assert!(!conn.is_last());
+        assert!(matches!(waiting.await.unwrap(), Checkout::Open(_)));
+        pool.put_back(conn).await;
+        let (conn, is_reused) = pool.acquire().await;
+        assert!(is_reused && !conn.is_last());
+        pool.put_back(conn).await;
+        let (conn, is_reused) = pool.acquire().await;
+        assert!(is_reused && conn.is_last());
     }
 }

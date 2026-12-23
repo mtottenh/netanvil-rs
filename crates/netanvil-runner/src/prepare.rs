@@ -254,17 +254,14 @@ fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
             netanvil_http::generator_factory(config.targets.clone(), method, body)
         }
     };
-    let transformers = netanvil_http::transformer_factory(
-        config.headers.clone(),
-        config.connections.connection_policy.clone(),
-    );
+    let transformers = netanvil_http::transformer_factory(config.headers.clone());
 
     let connections = &config.connections;
     let executors = HttpExecutorFactory::new(HttpConfig {
         request_timeout: config.request_timeout(),
         connect_timeout: connections.connect_timeout,
         max_connections: connections.max_connections_per_core.unwrap_or(0),
-        abandon_connections: matches!(connections.connection_policy, ConnectionPolicy::NoReuse),
+        connection_policy: connections.connection_policy.clone(),
         dns_mode: connections.dns_mode.clone(),
         http_version: config.http_version,
         bandwidth_bps: config.bandwidth_limit_bps,

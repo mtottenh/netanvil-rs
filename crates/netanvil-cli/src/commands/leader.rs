@@ -8,7 +8,8 @@ use anyhow::{anyhow, Context};
 use netanvil_distributed::{
     LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
-use netanvil_types::TestSpec;
+use netanvil_serve::Token;
+use netanvil_types::{TestConfig, TestSpec, TlsConfig};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::access::{AgentCredentials, MetricsAccess};
@@ -24,27 +25,20 @@ pub fn run(
     metrics_access: MetricsAccess,
 ) -> Result<ExitCode, Failure> {
     let summary = spec.summary();
-    let config = spec.into_config().map_err(Failure::usage)?;
-    config.validate().map_err(Failure::usage)?;
-    super::check_signals(&config, false).map_err(Failure::usage)?;
-
-    metrics_access
-        .check_used(metrics_port)
-        .map_err(Failure::usage)?;
-    let metrics_token = metrics_access.load().map_err(Failure::usage)?;
-    let (tls, token) = agents
-        .load(&workers, metrics_token.as_ref())
-        .map_err(Failure::usage)?;
+    let Checked {
+        config,
+        tls,
+        token,
+        metrics_token,
+    } = check(
+        spec,
+        &workers,
+        agents,
+        allow_unencrypted_target_key,
+        metrics_port,
+        metrics_access,
+    )?;
     let is_open = tls.is_none() && token.is_none();
-    if !allow_unencrypted_target_key {
-        netanvil_distributed::check_secrets(&config, tls.is_some()).map_err(|e| {
-            Failure::usage(anyhow!(
-                "{e}, where anyone on the network can read it. Encrypt the connections to the \
-                 agents with --tls-ca, --tls-cert and --tls-key, or accept the risk with \
-                 --allow-unencrypted-target-key"
-            ))
-        })?;
-    }
 
     tracing::info!(
         agents = workers.len(),
@@ -198,6 +192,51 @@ pub fn run(
         .clone()
         .context("the result was not judged")?;
     output::finish(&result, &verdict, error, output.format)
+}
+
+/// A test that can be handed to the agents.
+pub(crate) struct Checked {
+    pub config: TestConfig,
+    pub tls: Option<TlsConfig>,
+    pub token: Option<Token>,
+    pub metrics_token: Option<Token>,
+}
+
+/// What can be checked before any agent is contacted.
+pub(crate) fn check(
+    spec: TestSpec,
+    workers: &[String],
+    agents: AgentCredentials,
+    allow_unencrypted_target_key: bool,
+    metrics_port: Option<u16>,
+    metrics_access: MetricsAccess,
+) -> Result<Checked, Failure> {
+    let config = spec.into_config().map_err(Failure::usage)?;
+    config.validate().map_err(Failure::usage)?;
+    super::check_signals(&config, false).map_err(Failure::usage)?;
+
+    metrics_access
+        .check_used(metrics_port)
+        .map_err(Failure::usage)?;
+    let metrics_token = metrics_access.load().map_err(Failure::usage)?;
+    let (tls, token) = agents
+        .load(workers, metrics_token.as_ref())
+        .map_err(Failure::usage)?;
+    if !allow_unencrypted_target_key {
+        netanvil_distributed::check_secrets(&config, tls.is_some()).map_err(|e| {
+            Failure::usage(anyhow!(
+                "{e}, where anyone on the network can read it. Encrypt the connections to the \
+                 agents with --tls-ca, --tls-cert and --tls-key, or accept the risk with \
+                 --allow-unencrypted-target-key"
+            ))
+        })?;
+    }
+    Ok(Checked {
+        config,
+        tls,
+        token,
+        metrics_token,
+    })
 }
 
 /// What asks this program to end: Ctrl-C and `kill`.

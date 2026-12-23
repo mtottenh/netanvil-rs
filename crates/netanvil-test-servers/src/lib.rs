@@ -13,6 +13,7 @@ use crate::metrics::{ServerMetricsSummary, WorkerMetrics, WorkerSnapshot};
 use crate::reporter::ReportMode;
 
 pub mod bufpool;
+pub mod cli;
 pub mod dns;
 pub mod metrics;
 pub mod protocol;

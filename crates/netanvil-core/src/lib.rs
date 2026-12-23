@@ -1,6 +1,7 @@
 //! Load test engine: worker, coordinator, schedulers, rate controllers.
 
 pub mod command;
+pub mod control_loop;
 pub mod controller;
 pub mod coordinator;
 pub mod engine;
@@ -8,12 +9,15 @@ pub mod handle;
 pub mod in_flight;
 pub mod io_worker;
 pub mod isolation;
+pub mod limits;
+mod progress;
 pub mod report;
 mod request_tasks;
 pub mod result;
 mod saturation;
 pub mod scheduler;
 pub mod signal;
+mod threads;
 pub mod timer_thread;
 
 /// A closure that produces `(signal_name, value)` pairs when polled.
@@ -39,15 +43,16 @@ pub type GenericTransformerFactory<S> =
     Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send + Sync>;
 
 pub use command::{ScheduledRequest, TimerCommand, WorkerCommand, WorkerControl};
+pub use control_loop::ControlLoop;
 pub use controller::builder::{build_rate_controller, ControlTiming};
 pub use controller::clock::{self, Clock, SystemClock, TestClock};
 pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
 pub use controller::{Arbiter, StaticRateController, StepRateController};
-pub use coordinator::Coordinator;
-pub use coordinator::ProgressUpdate;
+pub use coordinator::{Coordinator, ProgressUpdate};
 pub use engine::{GenericTestBuilder, TestOptions};
 pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
+pub use limits::Limits;
 pub use netanvil_metrics::{AggregateMetrics, HealthCounters, LatencyHistograms};
 pub use report::{ProgressLine, Report};
 pub use result::TestResult;

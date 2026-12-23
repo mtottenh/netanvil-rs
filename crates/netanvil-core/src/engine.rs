@@ -17,11 +17,12 @@ use netanvil_types::{
 
 use crate::clock::Clock;
 use crate::command::{ScheduledRequest, WorkerCommand, WorkerControl};
-use crate::coordinator::{Coordinator, ProgressUpdate};
+use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::in_flight::InFlightLimit;
 use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
 use crate::isolation::{self, AffinityGuard, CoreLayout};
+use crate::limits::Limits;
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::timer_thread::{
@@ -339,8 +340,8 @@ where
 struct Plan {
     layout: CoreLayout,
     control_interval: Duration,
-    /// Half the control interval, so that every coordinator tick sees fresh
-    /// data from every worker.
+    /// At most half the control interval, so that every coordinator tick sees
+    /// fresh data from every worker.
     metrics_interval: Duration,
     drain_timeout: Duration,
     /// Requests due during this time are not part of the results.
@@ -378,7 +379,10 @@ impl Plan {
         Ok(Self {
             layout,
             control_interval,
-            metrics_interval: control_interval / 2,
+            metrics_interval: match Limits::from_config(config).is_empty() {
+                true => control_interval / 2,
+                false => LIMIT_CHECK_INTERVAL.min(control_interval / 2),
+            },
             drain_timeout: config.effective_drain_timeout(),
             warmup: planned_warmup(config)?,
             in_flight_limit,
@@ -812,18 +816,7 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
         coordinator.set_response_signal_configs(config.response_signal_headers.clone());
     }
     coordinator.set_drain_timeout(config.effective_drain_timeout());
-    if let Some(n) = config.max_requests {
-        coordinator.max_requests(n);
-    }
-    if let Some(n) = config.autostop_threshold {
-        coordinator.autostop_threshold(n);
-    }
-    if let Some(n) = config.refusestop_threshold {
-        coordinator.refusestop_threshold(n);
-    }
-    if let Some(n) = config.target_bytes {
-        coordinator.target_bytes(n);
-    }
+    coordinator.set_limits(Limits::from_config(config));
 }
 
 #[cfg(test)]

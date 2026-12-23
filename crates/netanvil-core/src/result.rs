@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use netanvil_metrics::LatencyHistograms;
+use netanvil_metrics::histogram::quantile_ns;
+use netanvil_metrics::{AggregateMetrics, LatencyHistograms};
 use netanvil_types::{Counts, HeaderCounts, SaturationInfo};
 use serde::Serialize;
 
@@ -88,6 +89,54 @@ pub struct TestResult {
 }
 
 impl TestResult {
+    /// `duration` is the time during which the requests of `total` were due.
+    pub(crate) fn new(
+        total: &AggregateMetrics,
+        duration: Duration,
+        saturation: SaturationInfo,
+    ) -> Self {
+        let counts = total.counts();
+        let secs = duration.as_secs_f64().max(0.001);
+        let histograms = total.histograms();
+        let nanos = |ns: Option<u64>| ns.map(Duration::from_nanos);
+        let response = |q| nanos(quantile_ns(&histograms.response_time, q));
+        let service = |q| nanos(quantile_ns(&histograms.service_time, q));
+
+        TestResult {
+            total_requests: counts.requests,
+            total_errors: counts.errors,
+            generator_errors: counts.generator_errors,
+            duration: duration,
+            latency_p50: response(0.50),
+            latency_p90: response(0.90),
+            latency_p99: response(0.99),
+            latency_max: response(1.0),
+            latency_overflow_count: total.latency_overflow_count(),
+            service_time_p50: service(0.50),
+            service_time_p90: service(0.90),
+            service_time_p99: service(0.99),
+            service_time_max: service(1.0),
+            timeouts: counts.timeouts,
+            rejected: counts.rejected,
+            not_connected: counts.not_connected,
+            broken: counts.broken(),
+            client_errors: counts.client_errors,
+            abandoned_requests: total.abandoned_requests(),
+            request_rate: counts.requests as f64 / secs,
+            error_rate: counts.error_rate(),
+            total_bytes_sent: counts.bytes_sent,
+            total_bytes_received: counts.bytes_received,
+            throughput_send_mbps: counts.bytes_sent as f64 * 8.0 / secs / 1e6,
+            throughput_recv_mbps: counts.bytes_received as f64 * 8.0 / secs / 1e6,
+            response_header_values: total.header_counts().clone(),
+            md5_mismatches: counts.md5_mismatches,
+            event_log_drops: counts.event_log_drops,
+            saturation,
+            counts,
+            histograms: histograms.clone(),
+        }
+    }
+
     /// The generator failed every time, so the target was never involved.
     pub(crate) fn generated_nothing(&self) -> bool {
         self.generator_errors > 0

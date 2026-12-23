@@ -10,6 +10,7 @@ use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGene
 pub struct SimpleGenerator {
     targets: Vec<String>,
     method: http::Method,
+    body: Option<Vec<u8>>,
     index: usize,
 }
 
@@ -19,8 +20,15 @@ impl SimpleGenerator {
         Self {
             targets: normalize(targets),
             method,
+            body: None,
             index: 0,
         }
+    }
+
+    /// Send this body with every request.
+    pub fn with_body(mut self, body: Option<Vec<u8>>) -> Self {
+        self.body = body;
+        self
     }
 
     pub fn get(targets: Vec<String>) -> Self {
@@ -38,7 +46,7 @@ impl RequestGenerator for SimpleGenerator {
             method: self.method.clone(),
             url,
             headers: Vec::new(),
-            body: None,
+            body: self.body.clone(),
         })
     }
 
@@ -67,13 +75,21 @@ fn normalize(mut targets: Vec<String>) -> Vec<String> {
 pub type HttpGeneratorFactory =
     Box<dyn Fn(usize) -> Box<dyn RequestGenerator<Spec = HttpRequestSpec>> + Send + Sync>;
 
-/// Factory for generators that round-robin `method` requests over `targets`.
+/// Factory for generators that round-robin `method` requests over `targets`,
+/// each with this body if there is one.
 ///
 /// # Panics
 ///
 /// The returned factory panics if `targets` is empty.
-pub fn generator_factory(targets: Vec<String>, method: http::Method) -> HttpGeneratorFactory {
-    Box::new(move |_core_id| Box::new(SimpleGenerator::new(targets.clone(), method.clone())))
+pub fn generator_factory(
+    targets: Vec<String>,
+    method: http::Method,
+    body: Option<Vec<u8>>,
+) -> HttpGeneratorFactory {
+    Box::new(move |_core_id| {
+        let generator = SimpleGenerator::new(targets.clone(), method.clone());
+        Box::new(generator.with_body(body.clone()))
+    })
 }
 
 #[cfg(test)]

@@ -1,14 +1,13 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use base64::prelude::{Engine, BASE64_STANDARD as BASE64};
 use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
-use netanvil_types::metrics::ResponseSignalAccumulator;
 use netanvil_types::{
-    ExecutionError, ExecutionResult, GenerateError, MetricsCollector, MetricsSnapshot,
-    NoopPacketSource, PacketCounterSource,
+    Counts, ExecutionResult, GenerateError, HeaderCounts, MetricsCollector, MetricsSnapshot,
+    NoopPacketSource, Outcome, PacketCounterSource, SignalValues,
 };
 
 use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
@@ -35,6 +34,13 @@ impl WindowHistograms {
 /// the consumer of the snapshots has fallen behind.
 const MAX_SPARES: usize = 4;
 
+/// How many different values of a tracked response header each core counts
+/// separately. A header with an ID in it has a new one in every response.
+const MAX_HEADER_VALUES: usize = 100;
+
+/// Longer header values are cut off.
+const MAX_HEADER_VALUE_LEN: usize = 256;
+
 /// HDR histogram-based metrics collector for a single core.
 ///
 /// Uses `RefCell`/`Cell` for interior mutability — this is `!Send` by design.
@@ -49,10 +55,7 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     spares: RefCell<Vec<WindowHistograms>>,
     /// Response times beyond the histogram range in this window.
     latency_overflow_count: Cell<u64>,
-    total_requests: Cell<u64>,
-    total_errors: Cell<u64>,
-    bytes_sent: Cell<u64>,
-    bytes_received: Cell<u64>,
+    counts: Cell<Counts>,
     window_start: Cell<Instant>,
     /// HTTP status codes >= this threshold count as errors.
     /// 0 means only transport errors count (error field set).
@@ -69,16 +72,16 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     total_delay_count_over_1ms: Cell<u64>,
     /// Response header names to track value distributions for.
     tracked_headers: Vec<String>,
-    /// Per-header value counts: header_name -> (header_value -> count).
-    header_counts: RefCell<HashMap<String, HashMap<String, u64>>>,
+    header_counts: RefCell<HeaderCounts>,
+    /// The values that are counted separately, for each tracked header.
+    /// They stay the same in all windows, so that a result cannot get too
+    /// large either.
+    known_header_values: RefCell<Vec<HashSet<String>>>,
     /// Whether MD5 body checking is enabled.
     md5_check_enabled: bool,
-    /// Number of MD5 mismatches in this window.
-    md5_mismatches: Cell<u64>,
     /// Response signal extraction configs.
     response_signal_configs: Vec<ResponseSignalConfig>,
-    /// Per-signal accumulators for the current window.
-    response_signal_accumulators: RefCell<HashMap<String, ResponseSignalAccumulator>>,
+    response_signals: RefCell<HashMap<String, SignalValues<Instant>>>,
     /// Shared CPU affinity counters. Written by the HTTP executor, drained
     /// by snapshot(). None when health sampling is disabled.
     affinity_counters: Option<std::rc::Rc<crate::health::CpuAffinityCounters>>,
@@ -87,12 +90,6 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     tcp_health_counters: Option<std::rc::Rc<crate::health::TcpHealthCounters>>,
     /// Protocol-level packet counter source (UDP loss, TCP_INFO, etc.).
     packet_source: P,
-    /// Requests that completed due to timeout. Tracked separately because
-    /// timeout "latency" (= timeout duration) is not real server response
-    /// time and should not contaminate the latency histogram.
-    timeout_count: Cell<u64>,
-    /// Generator failures in this window.
-    generator_errors: Cell<u64>,
     /// Generator failures since the start, which paces their logging.
     generator_errors_total: Cell<u64>,
 }
@@ -142,10 +139,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             window: RefCell::new(WindowHistograms::new()),
             spares: RefCell::new(vec![WindowHistograms::new()]),
             latency_overflow_count: Cell::new(0),
-            total_requests: Cell::new(0),
-            total_errors: Cell::new(0),
-            bytes_sent: Cell::new(0),
-            bytes_received: Cell::new(0),
+            counts: Cell::default(),
             window_start: Cell::new(Instant::now()),
             error_status_threshold,
             timer_lag_sum_ns: Cell::new(0),
@@ -157,17 +151,15 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             total_delay_sum_ns: Cell::new(0),
             total_delay_max_ns: Cell::new(0),
             total_delay_count_over_1ms: Cell::new(0),
+            known_header_values: RefCell::new(vec![HashSet::new(); tracked_headers.len()]),
             tracked_headers,
-            header_counts: RefCell::new(HashMap::new()),
+            header_counts: RefCell::default(),
             md5_check_enabled,
-            md5_mismatches: Cell::new(0),
             response_signal_configs,
-            response_signal_accumulators: RefCell::new(HashMap::new()),
+            response_signals: RefCell::default(),
             affinity_counters: None,
             tcp_health_counters: None,
             packet_source,
-            timeout_count: Cell::new(0),
-            generator_errors: Cell::new(0),
             generator_errors_total: Cell::new(0),
         }
     }
@@ -243,137 +235,140 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     }
 }
 
-/// Errors that are counted, but whose duration says nothing about the target.
-///
-/// The "latency" of a timeout is the configured limit. Recording it would
-/// corrupt p99 with 30-second sentinel values. A request that failed before it
-/// was sent tends to fail within microseconds, which would make a target that
-/// refuses connections look fast.
-fn has_no_latency(error: &ExecutionError) -> bool {
-    error.is_timeout() || error.failed_before_send()
-}
+impl<P: PacketCounterSource> HdrMetricsCollector<P> {
+    fn update_counts(&self, f: impl FnOnce(&mut Counts)) {
+        let mut counts = self.counts.get();
+        f(&mut counts);
+        self.counts.set(counts);
+    }
 
-impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
-    fn record(&self, result: &ExecutionResult) {
-        self.total_requests.set(self.total_requests.get() + 1);
-        let total_delay_ns = self.record_scheduling_delay(result);
-
-        // Traffic counts whatever came of the request, e.g. the part of a
-        // response that arrived before a timeout.
-        self.bytes_sent
-            .set(self.bytes_sent.get() + result.bytes_sent);
-        self.bytes_received
-            .set(self.bytes_received.get() + result.response_size);
-
-        if result
-            .error
-            .as_ref()
-            .is_some_and(ExecutionError::is_timeout)
-        {
-            self.timeout_count.set(self.timeout_count.get() + 1);
-        }
-        if result.error.as_ref().is_some_and(has_no_latency) {
-            self.total_errors.set(self.total_errors.get() + 1);
-            // Skip the histograms.
-            return;
-        }
-
-        // Count as error if: transport error, OR HTTP status >= threshold
-        let is_error = result.error.is_some()
-            || (self.error_status_threshold > 0
-                && result
-                    .status
-                    .is_some_and(|s| s >= self.error_status_threshold));
-
-        if is_error {
-            self.total_errors.set(self.total_errors.get() + 1);
-        }
-
-        // One sample per request in each histogram. The response time starts at
-        // the intended send time, so a request that had to wait in the client
-        // counts with that wait, exactly once.
+    /// One sample in each histogram. The response time starts at the intended
+    /// send time, so a request that had to wait in the client counts with that
+    /// wait, exactly once.
+    fn record_latency(&self, result: &ExecutionResult, total_delay_ns: u64) {
         let service_ns = result.timing.total.as_nanos().min(u64::MAX as u128) as u64;
         let response_ns = total_delay_ns.saturating_add(service_ns);
         if response_ns > MAX_LATENCY_NS {
             self.latency_overflow_count
                 .set(self.latency_overflow_count.get() + 1);
         }
-        {
+        let mut window = self.window.borrow_mut();
+        window.response_time.saturating_record(response_ns.max(1));
+        window.service_time.saturating_record(service_ns.max(1));
+    }
+
+    fn count_header_values(&self, headers: &[(String, String)]) {
+        let mut counts = self.header_counts.borrow_mut();
+        let mut known = self.known_header_values.borrow_mut();
+        for (tracked, known) in self.tracked_headers.iter().zip(known.iter_mut()) {
+            for (name, value) in headers {
+                if !name.eq_ignore_ascii_case(tracked) {
+                    continue;
+                }
+                let value = truncate(value, MAX_HEADER_VALUE_LEN);
+                if !counts.contains_key(tracked) {
+                    counts.insert(tracked.clone(), Default::default());
+                }
+                let seen = counts.get_mut(tracked).expect("just inserted");
+                if let Some(count) = seen.values.get_mut(value) {
+                    *count += 1;
+                } else if known.contains(value) {
+                    seen.values.insert(value.to_string(), 1);
+                } else if known.len() < MAX_HEADER_VALUES {
+                    known.insert(value.to_string());
+                    seen.values.insert(value.to_string(), 1);
+                } else {
+                    seen.other += 1;
+                }
+            }
+        }
+    }
+
+    fn extract_signals(&self, headers: &[(String, String)], received: Instant) {
+        let mut signals = self.response_signals.borrow_mut();
+        for config in &self.response_signal_configs {
+            for (name, value) in headers {
+                if !name.eq_ignore_ascii_case(&config.header) {
+                    continue;
+                }
+                // "NaN" and "inf" are numbers to the parser.
+                let Some(value) = value.parse::<f64>().ok().filter(|v| v.is_finite()) else {
+                    continue;
+                };
+                let new = SignalValues::new(value, received);
+                match signals.get_mut(config.signal_name()) {
+                    Some(values) => values.merge(&new),
+                    None => {
+                        signals.insert(config.signal_name().to_string(), new);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn truncate(value: &str, max: usize) -> &str {
+    if value.len() <= max {
+        return value;
+    }
+    let end = (0..=max).rev().find(|&i| value.is_char_boundary(i));
+    &value[..end.unwrap_or(0)]
+}
+
+/// Whether the body has the MD5 that the headers claim. True if they do not
+/// claim any.
+fn md5_matches(headers: &[(String, String)], body: &[u8]) -> bool {
+    let claimed = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-md5"));
+    let Some((_, claimed)) = claimed else {
+        return true;
+    };
+    let digest = md5::compute(body);
+    // Base64 by the standard, but some servers send hex.
+    BASE64.encode(*digest) == *claimed || format!("{digest:x}").eq_ignore_ascii_case(claimed)
+}
+
+impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
+    fn record(&self, result: &ExecutionResult) {
+        let total_delay_ns = self.record_scheduling_delay(result);
+        let outcome = result.outcome(self.error_status_threshold);
+        self.update_counts(|counts| {
+            counts.add_outcome(outcome);
+            // Traffic counts whatever came of the request, e.g. the part of a
+            // response that arrived before a timeout.
+            counts.bytes_sent += result.bytes_sent;
+            counts.bytes_received += result.response_size;
+        });
+
+        // How long a failure takes says nothing about how fast the target
+        // answers. A refused connection takes microseconds, a timeout as long
+        // as the client is willing to wait.
+        if outcome == Outcome::Success {
+            self.record_latency(result, total_delay_ns);
+        }
+
+        let answered = matches!(outcome, Outcome::Success | Outcome::Rejected);
+        if answered && result.response_size > 0 {
             let mut window = self.window.borrow_mut();
-            window.response_time.saturating_record(response_ns.max(1));
-            window.service_time.saturating_record(service_ns.max(1));
-            if result.response_size > 0 {
-                window.size.saturating_record(result.response_size);
-            }
+            window.size.saturating_record(result.response_size);
         }
-
-        // Track response header value distributions
-        if !self.tracked_headers.is_empty() {
-            if let Some(ref headers) = result.response_headers {
-                let mut counts = self.header_counts.borrow_mut();
-                for tracked in &self.tracked_headers {
-                    for (name, value) in headers {
-                        if name.eq_ignore_ascii_case(tracked) {
-                            let entry = counts.entry(tracked.clone()).or_default();
-                            *entry.entry(value.clone()).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Extract numeric signals from response headers
-        if !self.response_signal_configs.is_empty() {
-            if let Some(ref headers) = result.response_headers {
-                let mut accumulators = self.response_signal_accumulators.borrow_mut();
-                for config in &self.response_signal_configs {
-                    for (name, value) in headers {
-                        if name.eq_ignore_ascii_case(&config.header) {
-                            if let Ok(v) = value.parse::<f64>() {
-                                let acc = accumulators
-                                    .entry(config.signal_name().to_string())
-                                    .or_default();
-                                acc.sum += v;
-                                acc.count += 1;
-                                if v > acc.max {
-                                    acc.max = v;
-                                }
-                                acc.last = v;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // MD5 body verification
-        if self.md5_check_enabled {
-            if let Some(ref body) = result.response_body {
-                if let Some(ref headers) = result.response_headers {
-                    // Look for Content-MD5 header
-                    let expected_md5 = headers.iter().find_map(|(k, v)| {
-                        if k.eq_ignore_ascii_case("content-md5") {
-                            Some(v.as_str())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(expected) = expected_md5 {
-                        let digest = md5::compute(body);
-                        // Base64 by the standard, but some servers send hex.
-                        let matches = BASE64.encode(*digest) == expected
-                            || format!("{digest:x}").eq_ignore_ascii_case(expected);
-                        if !matches {
-                            self.md5_mismatches.set(self.md5_mismatches.get() + 1);
-                        }
-                    }
+        let Some(headers) = &result.response_headers else {
+            return;
+        };
+        self.count_header_values(headers);
+        self.extract_signals(headers, result.dispatch_time + result.timing.total);
+        if self.md5_check_enabled && answered {
+            if let Some(body) = &result.response_body {
+                if !md5_matches(headers, body) {
+                    self.update_counts(|counts| counts.md5_mismatches += 1);
                 }
             }
         }
     }
 
     fn record_generator_error(&self, error: &GenerateError) {
-        self.generator_errors.set(self.generator_errors.get() + 1);
+        self.update_counts(|counts| counts.generator_errors += 1);
         let total = self.generator_errors_total.get() + 1;
         self.generator_errors_total.set(total);
         // A broken generator tends to fail on every request, so log at
@@ -418,10 +413,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             latency_histogram: window.response_time,
             service_time_histogram: window.service_time,
             latency_overflow_count: self.latency_overflow_count.take(),
-            total_requests: self.total_requests.get(),
-            total_errors: self.total_errors.get(),
-            bytes_sent: self.bytes_sent.get(),
-            bytes_received: self.bytes_received.get(),
+            counts: self.counts.take(),
             window_start: self.window_start.get(),
             window_end: now,
             timer_lag_sum_ns: self.timer_lag_sum_ns.get(),
@@ -433,26 +425,22 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             total_delay_sum_ns: self.total_delay_sum_ns.get(),
             total_delay_max_ns: self.total_delay_max_ns.get(),
             total_delay_count_over_1ms: self.total_delay_count_over_1ms.get(),
-            header_value_counts: self.header_counts.take(),
+            header_counts: self.header_counts.take(),
             response_size_histogram: window.size,
-            md5_mismatches: self.md5_mismatches.get(),
-            response_signals: self.response_signal_accumulators.take(),
+            response_signals: self.response_signals.take(),
             cpu_affinity_hits: aff_hits,
             cpu_affinity_misses: aff_misses,
             cpu_affinity_unknown: aff_unknown,
             tcp_rtt_sum_us: tcp_snap.rtt_sum_us,
             tcp_rtt_count: tcp_snap.rtt_count,
             tcp_rtt_max_us: tcp_snap.rtt_max_us,
+            tcp_segments_sent: tcp_snap.segments_sent,
             tcp_retransmits: tcp_snap.retransmits,
-            tcp_lost: tcp_snap.lost,
             packets_sent: pkt_deltas.sent,
             packets_received: pkt_deltas.received,
             packets_lost: pkt_deltas.lost,
             packets_given_up: pkt_deltas.given_up,
-            timeout_count: self.timeout_count.get(),
-            generator_errors: self.generator_errors.take(),
-            // Stamped by the I/O worker before sending
-            in_flight_drops: 0,
+            // Stamped by the I/O worker before sending, like some of the counts.
             in_flight_count: 0,
             in_flight_capacity: 0,
             abandoned_requests: 0,
@@ -460,10 +448,6 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         };
 
         // Reset for next window
-        self.total_requests.set(0);
-        self.total_errors.set(0);
-        self.bytes_sent.set(0);
-        self.bytes_received.set(0);
         self.window_start.set(now);
         self.timer_lag_sum_ns.set(0);
         self.timer_lag_max_ns.set(0);
@@ -474,8 +458,6 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         self.total_delay_sum_ns.set(0);
         self.total_delay_max_ns.set(0);
         self.total_delay_count_over_1ms.set(0);
-        self.md5_mismatches.set(0);
-        self.timeout_count.set(0);
 
         snapshot
     }
@@ -502,7 +484,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::TimingBreakdown;
+    use netanvil_types::{ClientError, ExecutionError, TimingBreakdown};
     use std::time::Duration;
 
     fn make_result(latency: Duration, error: Option<ExecutionError>) -> ExecutionResult {
@@ -540,13 +522,13 @@ mod tests {
         }
 
         let snapshot = collector.snapshot();
-        assert_eq!(snapshot.total_requests, 100);
-        assert_eq!(snapshot.total_errors, 0);
-        assert_eq!(snapshot.bytes_received, 100 * 1024);
+        assert_eq!(snapshot.counts.requests, 100);
+        assert_eq!(snapshot.counts.errors, 0);
+        assert_eq!(snapshot.counts.bytes_received, 100 * 1024);
 
         // After snapshot, counters are reset
         let snapshot2 = collector.snapshot();
-        assert_eq!(snapshot2.total_requests, 0);
+        assert_eq!(snapshot2.counts.requests, 0);
     }
 
     #[test]
@@ -563,17 +545,17 @@ mod tests {
             collector.record(&make_result(Duration::from_micros(10), Some(error)));
         }
         let snapshot = collector.snapshot();
-        assert_eq!((snapshot.total_requests, snapshot.total_errors), (4, 4));
-        assert_eq!(snapshot.timeout_count, 1);
+        assert_eq!((snapshot.counts.requests, snapshot.counts.errors), (4, 4));
+        assert_eq!(snapshot.counts.timeouts, 1);
         assert!(snapshot.latency_histogram.is_empty());
         assert!(snapshot.service_time_histogram.is_empty());
         // Bytes that did arrive are traffic all the same.
-        assert_eq!(snapshot.bytes_received, 4 * 1024);
+        assert_eq!(snapshot.counts.bytes_received, 4 * 1024);
 
-        // It was sent, and the time to the broken response is real.
+        // Nor does it have one if it was sent, but the response was broken.
         let broken = ExecutionError::Protocol("not a response".into());
         collector.record(&make_result(Duration::from_millis(10), Some(broken)));
-        assert_eq!(collector.snapshot().latency_histogram.len(), 1);
+        assert!(collector.snapshot().latency_histogram.is_empty());
     }
 
     #[test]
@@ -588,8 +570,8 @@ mod tests {
         collector.record(&make_result(Duration::from_millis(10), None));
 
         let snapshot = collector.snapshot();
-        assert_eq!(snapshot.total_requests, 3);
-        assert_eq!(snapshot.total_errors, 1);
+        assert_eq!(snapshot.counts.requests, 3);
+        assert_eq!(snapshot.counts.errors, 1);
     }
 
     /// A result that started `delay` after its intended time.
@@ -621,7 +603,11 @@ mod tests {
                 response_body: Some("hello".into()),
                 ..make_result(Duration::from_millis(1), None)
             });
-            assert_eq!(collector.snapshot().md5_mismatches, expected, "{md5}");
+            assert_eq!(
+                collector.snapshot().counts.md5_mismatches,
+                expected,
+                "{md5}"
+            );
         }
     }
 
@@ -664,6 +650,85 @@ mod tests {
     }
 
     #[test]
+    fn failures_have_no_latency() {
+        let collector = HdrMetricsCollector::new(400, vec![], false);
+        // It takes no time to be refused.
+        for error in [
+            ExecutionError::Connect("refused".into()),
+            ExecutionError::Protocol("connection reset".into()),
+            ClientError::PoolExhausted { limit: 1 }.into(),
+        ] {
+            collector.record(&make_result(Duration::from_micros(10), Some(error)));
+        }
+        collector.record(&ExecutionResult {
+            status: Some(503),
+            ..make_result(Duration::from_micros(10), None)
+        });
+        collector.record(&make_result(Duration::from_millis(100), None));
+
+        let snapshot = collector.snapshot();
+        let counts = snapshot.counts;
+        assert_eq!((counts.requests, counts.errors), (5, 4));
+        assert_eq!((counts.not_connected, counts.client_errors), (1, 1));
+        assert_eq!((counts.rejected, counts.broken()), (1, 1));
+        assert_eq!(snapshot.latency_histogram.len(), 1);
+        assert_eq!(snapshot.service_time_histogram.len(), 1);
+        assert_close(snapshot.latency_histogram.min(), Duration::from_millis(100));
+        // What arrived is traffic all the same.
+        assert_eq!(counts.bytes_received, 5 * 1024);
+    }
+
+    #[test]
+    fn signals_can_be_negative_and_must_be_finite() {
+        let signal = ResponseSignalConfig {
+            header: "x-load".into(),
+            signal_name: None,
+            aggregation: Default::default(),
+        };
+        let collector = HdrMetricsCollector::with_signal_configs(0, vec![], false, vec![signal]);
+        for load in ["-3", "NaN", "inf", "-5"] {
+            collector.record(&ExecutionResult {
+                response_headers: Some(vec![("X-Load".into(), load.into())]),
+                ..make_result(Duration::from_millis(1), None)
+            });
+        }
+        let signals = collector.snapshot().response_signals;
+        let load = signals["x-load"];
+        assert_eq!((load.sum, load.count), (-8.0, 2));
+        assert_eq!((load.max, load.last), (-3.0, -5.0));
+    }
+
+    #[test]
+    fn the_number_of_different_header_values_is_limited() {
+        let collector = HdrMetricsCollector::new(0, vec!["x-id".into()], false);
+        let record = |value: String| {
+            collector.record(&ExecutionResult {
+                response_headers: Some(vec![("X-Id".into(), value)]),
+                ..make_result(Duration::from_millis(1), None)
+            });
+        };
+        (0..2 * MAX_HEADER_VALUES).for_each(|i| record(i.to_string()));
+        let first = collector.snapshot().header_counts.remove("x-id").unwrap();
+        assert_eq!(first.values.len(), MAX_HEADER_VALUES);
+        assert_eq!(first.other, MAX_HEADER_VALUES as u64);
+
+        // The same ones are counted in the next window.
+        record("0".into());
+        record("0".into());
+        record("new".into());
+        let second = collector.snapshot().header_counts.remove("x-id").unwrap();
+        assert_eq!(second.values, [("0".to_string(), 2)].into());
+        assert_eq!(second.other, 1);
+    }
+
+    #[test]
+    fn long_header_values_are_cut_off() {
+        assert_eq!(truncate("abc", 3), "abc");
+        assert_eq!(truncate("abcd", 3), "abc");
+        assert_eq!(truncate("ab\u{e9}", 3), "ab");
+    }
+
+    #[test]
     fn timeouts_count_towards_scheduling_delay_but_not_latency() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
         let mut result = delayed(Duration::from_millis(50), Duration::from_secs(1));
@@ -671,7 +736,7 @@ mod tests {
         collector.record(&result);
 
         let snapshot = collector.snapshot();
-        assert_eq!(snapshot.timeout_count, 1);
+        assert_eq!(snapshot.counts.timeouts, 1);
         assert!(snapshot.latency_histogram.is_empty());
         assert_eq!(snapshot.total_delay_sum_ns, 50_000_000);
     }

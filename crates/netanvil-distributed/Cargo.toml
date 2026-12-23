@@ -28,6 +28,7 @@ netanvil-serve = { workspace = true }
 netanvil-agent = { workspace = true, features = ["luajit"] }
 netanvil-http = { workspace = true }
 netanvil-dns = { workspace = true }
+netanvil-runner = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-test-servers = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }

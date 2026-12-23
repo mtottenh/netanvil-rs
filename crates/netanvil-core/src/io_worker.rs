@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    EventRecorder, ExecutionError, ExecutionResult, MetricsCollector, MetricsSnapshot,
-    RequestContext, RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
+    ClientError, EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot, RequestContext,
+    RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
 };
 
 use crate::command::{ScheduledRequest, WorkerControl};
 use crate::in_flight::InFlightLimit;
 use crate::request_tasks::RequestTasks;
+use crate::timer_thread::SendPermit;
 
 /// Limits on one batch of requests started without giving way to the runtime.
 /// The time keeps running requests responsive. The count matches how many tasks
@@ -68,6 +69,8 @@ pub struct IoWorkerConfig {
     /// How long to wait for outstanding requests after dispatch has stopped.
     /// Zero abandons them immediately.
     pub drain_timeout: Duration,
+    /// The permit that the timer thread follows, to return what is not sent.
+    pub permit: Option<SendPermit>,
 }
 
 /// Where a worker records its requests.
@@ -95,9 +98,9 @@ impl<M> WorkerMetrics<M> {
 ///
 /// When dispatch stops, already dispatched requests are completed within the
 /// drain timeout, except for those that are still queued when
-/// [`WorkerControl::AbandonQueued`] arrives. Whatever is unfinished then is reported as abandoned in the
-/// final snapshot: every dispatched request ends up as completed, as an
-/// in-flight drop, or as abandoned.
+/// [`WorkerControl::AbandonQueued`] arrives. Whatever is unfinished then is
+/// reported as abandoned in the final snapshot: every dispatched request ends
+/// up as completed, as an in-flight drop, or as abandoned.
 ///
 /// A panic in the executor is recorded as an error of that request. A panic in
 /// the generator, transformer, metrics collector or event recorder unwinds out
@@ -137,6 +140,7 @@ pub async fn io_worker_loop<G, T, E, M>(
         limit: in_flight_limit.clone(),
         responses,
         tasks: tasks.clone(),
+        send_permit: config.permit.clone(),
         request_seq: 0,
     };
     tracing::info!(core_id, "io worker starting");
@@ -277,6 +281,7 @@ struct Worker<G: RequestGenerator, T, E, M> {
         flume::Receiver<ExecutionResult>,
     )>,
     tasks: Rc<RequestTasks>,
+    send_permit: Option<SendPermit>,
     request_seq: u64,
 }
 
@@ -347,8 +352,8 @@ where
                 while let Ok(spent) = config.recycle_rx.try_recv() {
                     self.recycle(spent);
                 }
-                self.report(&config.metrics_tx, [0, 0]);
                 self.event_recorder.flush();
+                self.report(&config.metrics_tx, [0, 0]);
                 if warmup_ends {
                     // Shared by both collectors.
                     self.measured.metrics.forget_outstanding();
@@ -407,7 +412,8 @@ where
 
         // Last chance for the generator to see the results of the final requests.
         self.deliver_responses();
-        self.event_recorder.flush();
+        // Nothing else has to run on this thread any more, so it may wait.
+        self.event_recorder.finish();
 
         self.abandon_queued(&mut inbox, &mut unstarted);
         let abandoned = [
@@ -464,6 +470,7 @@ where
         };
         let Some(permit) = self.limit.try_acquire() else {
             phase.drops += 1;
+            self.not_sent(&request);
             return;
         };
         let metrics = phase.metrics.clone();
@@ -490,6 +497,7 @@ where
             Err(error) => {
                 // Nothing to send; dropping the permit frees the slot.
                 metrics.record_generator_error(&error);
+                self.not_sent(&request);
                 return;
             }
         };
@@ -525,6 +533,12 @@ where
             }
             drop(permit);
         });
+    }
+
+    fn not_sent(&self, request: &ScheduledRequest) {
+        if let Some(permit) = &self.send_permit {
+            permit.give_back(request.intended_time);
+        }
     }
 
     /// Hand completed responses to the generator.
@@ -571,11 +585,15 @@ where
             };
             let Some(phase) = phase else { continue };
             let mut snapshot = phase.metrics.snapshot();
-            snapshot.in_flight_drops = std::mem::take(&mut phase.drops);
+            snapshot.counts.in_flight_drops = std::mem::take(&mut phase.drops);
             snapshot.in_flight_count = self.limit.in_flight() as u64;
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];
             snapshot.warmup = warmup;
+            if !warmup {
+                // The event log covers the warmup, too.
+                snapshot.counts.event_log_drops = self.event_recorder.take_lost();
+            }
             // Fails only if nobody is interested in the results any more.
             let _ = tx.send(snapshot);
         }
@@ -634,9 +652,7 @@ fn panicked_result(context: &RequestContext, payload: &(dyn Any + Send)) -> Exec
         status: None,
         bytes_sent: 0,
         response_size: 0,
-        error: Some(ExecutionError::Other(format!(
-            "request task panicked: {message}"
-        ))),
+        error: Some(ClientError::Panicked(message.into()).into()),
         response_headers: None,
         response_body: None,
     }

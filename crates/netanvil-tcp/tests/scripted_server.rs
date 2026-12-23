@@ -15,8 +15,8 @@ use netanvil_tcp::{
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ConnectionPolicy, CountDistribution, ExecutionError, ExecutionResult, Protocol,
-    RequestContext, RequestExecutor, RequestGenerator, ValueDistribution,
+    ClientError, ConnectionPolicy, CountDistribution, ExecutionError, ExecutionResult, Outcome,
+    Protocol, RequestContext, RequestExecutor, RequestGenerator, ValueDistribution,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -347,7 +347,7 @@ async fn never_getting_a_connection_is_a_client_error() {
         ),
         "{error:?}"
     );
-    assert!(error.failed_before_send());
+    assert_eq!(exhausted.outcome(0), Outcome::GaveUp);
     assert_eq!(exhausted.response_size, 0);
     assert!(exhausted.timing.total >= Duration::from_millis(50));
 }
@@ -865,7 +865,7 @@ async fn unusable_source_address_is_reported() {
         ..Default::default()
     });
     let r = run(&executor, &echo_spec(server.addr, b"ping")).await;
-    assert!(r.error.unwrap().failed_before_send());
+    assert_eq!(r.outcome(0), Outcome::NotConnected, "{:?}", r.error);
 }
 
 #[compio::test]

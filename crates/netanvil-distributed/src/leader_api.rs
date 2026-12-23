@@ -20,8 +20,8 @@ use utoipa_scalar::Scalar;
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
+use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 use crate::test_queue::{CancelResult, EnqueueError, TestQueue};
-use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the leader API server.
 pub struct LeaderApiState {
@@ -241,6 +241,10 @@ fn live_metrics(p: &DistributedProgressUpdate) -> serde_json::Value {
         "total_requests": p.counts.requests,
         "total_errors": p.counts.errors,
         "timeouts": p.counts.timeouts,
+        "rejected": p.counts.rejected,
+        "not_connected": p.counts.not_connected,
+        "broken": p.counts.broken(),
+        "client_errors": p.counts.client_errors,
         "generator_errors": p.counts.generator_errors,
         "in_flight_drops": p.counts.in_flight_drops,
         "active_nodes": p.active_nodes,

@@ -52,7 +52,7 @@ Hybrid mode is HTTP-only. All other plugins work with all protocols.
 
 ### WASM
 
-See [`guest-wasm`](../../guest-wasm/) for a Rust-based WASM guest module implementing the binary RequestGenerator protocol.
+See [`examples/wasm-plugin/`](../../../../examples/wasm-plugin/) for a Rust-based WASM guest module implementing the binary RequestGenerator protocol.
 
 ## Plugin API
 

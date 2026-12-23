@@ -55,6 +55,22 @@ pub fn allocate(total: f64, agents: &[Capacity]) -> Vec<f64> {
     shares
 }
 
+/// Divide `available` requests between agents that could each use the `wanted`
+/// number. If there are not enough, everyone gets its proportion.
+pub fn divide(available: u64, wanted: &[u64]) -> Vec<u64> {
+    let mut rest_wanted: u128 = wanted.iter().map(|&n| u128::from(n)).sum();
+    let mut rest = u128::from(available).min(rest_wanted);
+    let mut parts = Vec::with_capacity(wanted.len());
+    for &n in wanted {
+        // Of what is left, so that nothing is lost by rounding.
+        let part = (rest * u128::from(n)).div_ceil(rest_wanted.max(1));
+        rest -= part;
+        rest_wanted -= u128::from(n);
+        parts.push(part as u64);
+    }
+    parts
+}
+
 /// Proportional parts of `total`.
 fn split(total: f64, workers: impl Iterator<Item = usize> + Clone) -> Vec<f64> {
     let all: usize = workers.clone().sum();
@@ -99,6 +115,17 @@ mod tests {
     fn the_total_does_not_shrink_when_all_are_saturated() {
         let shares = allocate(100.0, &agents(&[(1, Some(10.0)), (1, Some(30.0))]));
         assert_eq!(shares, [40.0, 60.0]);
+    }
+
+    #[test]
+    fn requests_are_divided_without_a_rest() {
+        assert_eq!(divide(100, &[10, 20]), [10, 20]);
+        assert_eq!(divide(10, &[100, 100, 100]).iter().sum::<u64>(), 10);
+        assert_eq!(divide(50, &[300, 100]), [38, 12]);
+        assert_eq!(divide(1, &[0, 5, 5]), [0, 1, 0]);
+        assert_eq!(divide(5, &[0, 0]), [0, 0]);
+        let parts = divide(u64::MAX, &[u64::MAX, u64::MAX]);
+        assert_eq!(parts[0] + parts[1], u64::MAX);
     }
 
     #[test]

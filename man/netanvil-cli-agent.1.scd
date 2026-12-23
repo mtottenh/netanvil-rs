@@ -45,7 +45,7 @@ see *AUTHENTICATION*.
 	Default: _0_.
 
 *--allow-js-plugins*
-	Accept JavaScript plugins (only in builds with the *v8* feature). A
+	Accept JavaScript plugins. An error in builds without the *v8* feature. A
 	malicious JavaScript plugin can block or crash the agent. Use this only
 	if you trust everybody who can submit tests to it.
 
@@ -63,10 +63,11 @@ see *AUTHENTICATION*.
 	_2048_.
 
 *--max-plugin-load-timeout* _DURATION_
-	Longest *--plugin-load-timeout* that a test may ask for. Default: _30s_.
+	Longest time that a test may allow its plugin for loading. Default: _30s_.
 
 *--max-plugin-call-timeout* _DURATION_
-	Longest *--plugin-call-timeout* that a test may ask for. Default: _5s_.
+	Longest time that a test may allow a single call of its plugin. Default:
+	_5s_.
 
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before

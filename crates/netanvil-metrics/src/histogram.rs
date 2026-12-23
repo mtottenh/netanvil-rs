@@ -3,8 +3,6 @@
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 
-use crate::AggregateMetrics;
-
 /// Largest trackable latency: one hour in nanoseconds.
 ///
 /// Response times include client-side queueing, so under overload they can grow
@@ -46,10 +44,10 @@ impl LatencyHistograms {
         merge_saturating(&mut self.service_time, &other.service_time);
     }
 
-    /// Add everything measured in a window.
-    pub fn add_window(&mut self, window: &AggregateMetrics) {
-        merge_saturating(&mut self.response_time, window.histogram());
-        merge_saturating(&mut self.service_time, window.service_time_histogram());
+    /// Remove all samples.
+    pub fn reset(&mut self) {
+        self.response_time.reset();
+        self.service_time.reset();
     }
 
     /// The samples added since `earlier`, a previous state of the same totals.

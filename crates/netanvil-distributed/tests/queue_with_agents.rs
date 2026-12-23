@@ -16,8 +16,8 @@ use netanvil_types::{
     TlsClientConfig,
 };
 
-/// Every test pins its timer thread to the same CPU at real-time priority, so
-/// tests that ran at the same time would starve each other.
+/// Every test has a spinning timer thread at real-time priority. If there are few
+/// CPUs, tests that ran at the same time would starve each other.
 fn alone() -> MutexGuard<'static, ()> {
     static RUNNING: Mutex<()> = Mutex::new(());
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
@@ -300,7 +300,7 @@ fn queued_tests_run_one_after_another() {
         let info = wait_for(&leader, id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = leader.get_result(id).unwrap();
-        assert!(result.abandoned_requests > 20, "{result:?}");
+        assert!(result.abandoned_requests.unwrap() > 20, "{result:?}");
         assert!(result.nodes.iter().all(|n| n.status == "completed"));
     }
 }
@@ -380,7 +380,7 @@ fn a_test_that_generates_nothing_has_failed_and_can_be_stopped_early() {
         let error = info.error.unwrap();
         assert!(error.contains("no request was sent"), "{error}");
         let result = leader.get_result(&id).unwrap();
-        assert!(result.generator_errors > 50, "{result:?}");
+        assert!(result.generator_errors.unwrap() > 50, "{result:?}");
     }
 }
 
@@ -405,7 +405,11 @@ fn a_cancelled_test_keeps_its_result() {
     let info = wait_for(&leader, &id);
     assert_eq!((info.status, info.error), (TestStatus::Cancelled, None));
     let sent = server.requests().len() as u64;
-    assert_eq!(leader.get_result(&id).unwrap().total_requests, sent);
+    let result = leader.get_result(&id).unwrap();
+    assert_eq!(result.total_requests, sent);
+    // This was not the test that somebody wanted to know about.
+    let verdict = result.verdict.unwrap();
+    assert!(verdict.criteria[0].met && !verdict.passed, "{verdict:?}");
     assert_eq!((state_of(&a), state_of(&b)), ("idle".into(), "idle".into()));
 }
 
@@ -513,15 +517,86 @@ fn a_restarted_leader_checks_queued_tests_again() {
     assert_eq!(info.status, TestStatus::Queued, "{:?}", info.error);
 }
 
+/// They are nowhere on the disk, so the test cannot survive a restart.
+#[test]
+fn passwords_are_used_but_not_stored() {
+    let _alone = alone();
+    let server = recording::redis();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = || TestSpec {
+        targets: vec![format!("redis://{}", server.addr)],
+        protocol: Some(
+            serde_json::from_value(serde_json::json!({
+                "type": "Redis", "password": "correct-horse", "command": "GET", "args": ["k"],
+            }))
+            .unwrap(),
+        ),
+        ..spec(&server)
+    };
+    let queue = open_queue(dir.path());
+    let ids = [spec(), spec()].map(|spec| queue.enqueue(spec).unwrap());
+    let stored = std::fs::read_dir(dir.path()).unwrap();
+    let stored: Vec<_> = stored
+        .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+        .collect();
+    assert!(stored.len() >= 2);
+    assert!(!stored.iter().any(|text| text.contains("correct-horse")));
+    drop(queue);
+
+    let queue = open_queue(dir.path());
+    let info = queue.get_info(&ids[0]).unwrap();
+    assert_eq!(info.status, TestStatus::Failed);
+    assert!(info.error.unwrap().contains("submit the test again"));
+
+    // The answer of the API can be submitted by mistake.
+    let returned = queue.get_entry(&ids[0]).unwrap().spec;
+    assert!(queue.enqueue(returned).is_err());
+
+    let id = queue.enqueue(spec()).unwrap();
+    run_scheduler(&queue, &[&start_agent(1)]);
+    let info = wait_for(&queue, &id);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let sent = server.distinct().join("\n");
+    assert!(sent.contains("correct-horse"), "{sent}");
+    let path = dir.path().join(format!("{id}.json"));
+    let entry = std::fs::read_to_string(path).unwrap();
+    assert!(entry.contains("[not stored]") && !entry.contains("correct-horse"));
+}
+
+#[test]
+fn the_leader_judges_the_result_of_all_agents() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let queue = open_queue(dir.path());
+    run_scheduler(&queue, &[&start_agent(1), &start_agent(1)]);
+    // Each agent alone sends about 25.
+    for (criterion, passed) in [("requests >= 40", true), ("requests < 40", false)] {
+        let id = queue
+            .enqueue(TestSpec {
+                criteria: vec![criterion.parse().unwrap()],
+                ..spec(&server)
+            })
+            .unwrap();
+        let info = wait_for(&queue, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let result = queue.get_result(&id).unwrap();
+        let verdict = result.verdict.unwrap();
+        assert_eq!(verdict.passed, passed, "{verdict:?}");
+        let actual = verdict.criteria[1].actual;
+        assert_eq!(actual, Some(result.total_requests as f64));
+    }
+}
+
 #[test]
 fn a_leader_does_not_send_private_keys_unencrypted() {
-    let server = recording::http();
     let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     agent.set_nonblocking(true).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let mut test = config(&server, RateConfig::Static { rps: 1.0 });
+    let mut test = config(&recording::http(), RateConfig::Static { rps: 1.0 });
+    test.targets = vec!["https://127.0.0.1:1/".into()];
     let key = "-----BEGIN PRIVATE KEY-----\nexample";
     let cert = "-----BEGIN CERTIFICATE-----\nexample";
     test.tls_client = Some(TlsClientConfig {
@@ -671,7 +746,7 @@ fn response_signals_and_throughput_reach_the_leader() {
     leader.cancel(&id);
     wait_for(&leader, &id);
     let result = leader.get_result(&id).unwrap();
-    assert!(result.throughput_recv_mbps > 0.0);
-    assert!(result.service_time_p99_ms > 0.0);
+    assert!(result.throughput_recv_mbps.unwrap() > 0.0);
+    assert!(result.service_time_p99_ms > Some(0.0));
     assert!(result.latency_p99_ms >= result.latency_p50_ms);
 }

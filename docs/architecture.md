@@ -66,7 +66,7 @@ graph TB
     subgraph coord["Coordinator (main thread, one tick per control interval)"]
         RC["RateController"]
         AM["AggregateMetrics"]
-        SD["SaturationDetection"]
+        SD["SaturationDetector"]
     end
 
     subgraph timer["Timer Thread (own core, spin-loop)"]
@@ -99,7 +99,8 @@ The **timer thread** runs without an async runtime. It owns one
 `RequestScheduler` per I/O worker and keeps a min-heap of the next request time
 of each. It sleeps on its command channel until shortly before the next request
 is due and spins for the rest, so dispatch is precise and commands still take
-effect immediately at low rates. When a request is due, it sends a
+effect immediately at low rates. All commands that are waiting are taken
+together, and of several rates only the last one counts. When a request is due, it sends a
 `ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
 buffering at 100K RPS). If the channel is full, the request is dropped and an
 atomic counter is incremented — the coordinator reads this counter each tick
@@ -120,10 +121,38 @@ An overloaded worker therefore keeps completing requests, and the excess stays
 in the bounded channel, where it is dropped and counted. Metrics snapshots go out
 on a fixed cadence, whether requests arrive or not.
 
+### Coordinator
+
+`Coordinator::tick` only determines the order of things. Each concern has a type
+of its own:
+
+| Type | Concern | Also used by the leader |
+|------|---------|-------------------------|
+| `ControlLoop` | Rate controller, hold and release, controller updates | yes |
+| `Limits` | Whether `max_requests`, an error threshold or `target_bytes` ends the test | yes |
+| `Signals` | Merging polled, pushed and response header signals | `override_signals` |
+| `summarize` (`netanvil-metrics`) | From counts and histograms to a `MetricsSummary` | yes |
+| `SaturationDetector` | Load since the last tick, stalls, unresponsive workers | |
+| `Threads` | Waiting for threads and noticing their failures | |
+
+In a test on one node, `Limits` are checked every 100 ms, not once per tick, and
+workers report as often if there are any. A leader checks them when its agents
+have reported, see [Distributed mode](#distributed-mode). Requests that are in flight then still complete, so the error
+and byte counts can end up above their limits. `max_requests` is exact: the timer
+thread has a permit (`SendPermit`) for a number of requests that count for the
+result. When they are used up, the schedule goes on without sending. A worker
+that does not send a request after all (dropped at the in-flight limit or not
+generated) gives its permission back at once, so that another one replaces it.
+The test ends when the last request is complete. Its duration and rates refer to
+the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
+
 ### Threads and CPUs
 
 The CPUs the process may use (its affinity mask) are assigned in order: the
 first to the timer thread, then one per I/O worker, then one to the coordinator.
+CPUs in use by another test in the same process are left out. Processes do not
+know of each other: to run two at the same time, for example two agents, give
+each its own CPUs with `taskset` or a container.
 Threads that do not get a CPU of their own are not pinned. The calling thread
 gets its original affinity back when the test ends.
 
@@ -158,7 +187,15 @@ reported duration and rates cover only the time after the warmup.
 Each tick, and once for the whole test, the load is assessed:
 
 - **Client**: requests are not dispatched at the target rate, are dropped before
-  a worker takes them, or start late. More CPUs or nodes help.
+  a worker takes them or still wait for one at the end, start late (more than just
+  a few), or fail inside the client, for example because a plugin fails. Or there are too
+  few connections for all requests that wait for an answer, which can also be the
+  fault of a server that does not answer. Or a worker does not report any more,
+  because a plugin call does not return. `client_signals` tells which. Except for
+  the last three, more CPUs or nodes help. While a worker
+  does not report, and for two ticks after, the server is not judged: requests
+  time out and answers look slow because of the worker. For the whole test, only
+  what was also seen at other times is held against the server.
 - **Server**: errors, a high service time, drops at the in-flight limit, no
   answers for much longer than usual while requests pile up, or (for the whole
   test) more than 5% of the requests unfinished at the end. `server_signals`
@@ -205,10 +242,49 @@ Each I/O worker runs the same pipeline per request:
    response. Returns an `ExecutionResult` with timing breakdown, status, and
    any error.
 
-4. **Record** — `MetricsCollector::record()` logs the result into two HDR
-   histograms, one sample each, and increments counters.
+4. **Record** — `MetricsCollector::record()` classifies the result, counts it,
+   and logs the latency of a success into two HDR histograms, one sample each.
 
-The histograms answer different questions:
+### Outcomes
+
+Protocols report in their own terms: an HTTP status, a DNS response code, a Redis
+error. Everything behind the executors only looks at the `Outcome` of a request,
+which `ExecutionResult::outcome()` derives in one place:
+
+| Outcome | Meaning | Latency |
+|---------|---------|---------|
+| `Success` | The target answered as it should | Recorded |
+| `Rejected` | The target answered with an error, e.g. a status at or above `error_status_threshold`, or SERVFAIL | None |
+| `NotConnected` | No usable connection to the target: refused, unknown host, or a failed TLS handshake | None |
+| `TimedOut` | No connection within the connect timeout, or no complete answer within the request timeout | None |
+| `Broken` | The exchange failed: connection reset or protocol error | None |
+| `GaveUp` | No connection or socket to spare in the client, although the request waited | None |
+| `NotIssued` | The load generator could not issue the request: invalid, no ports or file descriptors | None |
+
+All but `Success` are errors, and the last two are client errors.
+Each has a counter in `Counts`, which is what workers, nodes and results add up.
+`status` in an `ExecutionResult` is only passed on to scripts and the event log.
+
+### Latency
+
+A failure has no latency. How long it took says when the client gave up or how
+quickly a connection was refused, not how fast the target answers. If failures
+were recorded, a target that starts to refuse connections would seem to get
+faster. So:
+
+- **Reports** show the percentiles of the *successful* requests, next to the
+  number of failures of each kind. They are missing, not 0, if none succeeded.
+- **Rate controllers** treat every request that waited or was sent and got no
+  answer (`TimedOut`, `Broken`, `GaveUp`) as slower than any limit. When more
+  than 1% are like that, the p99 lies among them, and a p99 constraint is
+  violated however fast the others are. Requests that were turned down
+  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
+  many are acceptable is up to error rate constraints. But when more than half of
+  all requests fail, no latency limit is met: otherwise the few that are served
+  quickly would let the rate grow without end. `NotIssued` says nothing about the target.
+  `Outcome::latency_evidence()` decides this for each outcome.
+
+The two histograms answer different questions:
 
 - **Response time** runs from the intended send time to completion. This is what
   is reported as "latency". It includes delays inside the client, so it is free
@@ -220,10 +296,7 @@ The histograms answer different questions:
 Rate controllers use the response time. If the client cannot keep up, a further
 increase would not reach the target, so backing off is the safe reaction; the
 service time would look healthy and invite an increase. Values above one hour
-are recorded as one hour and counted. Timeouts and requests that failed before
-they were sent, for example because the target refused the connection, are
-counted, but are in neither histogram: their duration says nothing about how fast
-the target answers.
+are recorded as one hour and counted.
 
 All four traits are defined in `netanvil-types`. They are `!Send` (except
 `RequestScheduler`, which must be `Send` because schedulers are created on the
@@ -284,8 +357,8 @@ constraints with an external metric. A pushed value stays current for 9 seconds
 Each coordinator tick, the system classifies the test state as `Healthy`,
 `ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
 detected from backpressure drops (fire channel full), scheduling delay
-(from the intended time to the start of execution), and too few dispatched
-requests. Server saturation is detected from failed, slow, withheld and
+(from the intended time to the start of execution), too few dispatched
+requests, failures inside the client, and workers that do not report. Server saturation is detected from failed, slow, withheld and
 unanswered requests, see [Saturation](#saturation).
 
 ## Protocols
@@ -346,6 +419,21 @@ JavaScript unless the process has called `allow_js_plugins()`, which the CLI doe
 for its own tests and an agent only with `--allow-js-plugins`.
 
 See [plugins.md](plugins.md) for the user-facing plugin guide.
+
+## Event log
+
+With an event log, each worker collects one row per request and hands full
+batches to a writer thread, which is shared by all workers of the test. File I/O
+therefore never blocks a worker. The queue is bounded: if the disk cannot keep
+up, whole batches are dropped, and the result says how many rows are missing. At
+the end the worker waits until its file is complete.
+
+A batch is written as a whole. If that fails, for example because the disk is
+full, the file is cut off after the last complete batch, and nothing more is
+written to it. It then lacks the end marker of an Arrow stream, but can be read
+like any other. Only if cutting it off fails as well, or if the process is killed
+or the machine crashes during a write, the file can end in the middle of a batch.
+Readers then return all batches before that and report an error at the end.
 
 ## Control API
 
@@ -509,12 +597,12 @@ which does not compile if one is added without a decision.
 
 | Field | On an agent | On a leader |
 |-------|-------------|-------------|
-| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Not in `TestSpec` |
+| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Only a name; the agents create it |
 | `control_trace` | Name of a new file in `--artifact-dir`, likewise | The same |
-| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | Not in `TestSpec`, which is stored |
+| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
 | `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |
-| `targets`, `method`, `headers`, `protocol` | Sent to the target, never opened as a file | Passed on |
+| `targets`, `method`, `headers`, `body`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
 
 Fields that do not exist are errors, in a `TestSpec` as well as in a `TestConfig`.
@@ -525,6 +613,12 @@ target unless the connection to its agents is encrypted. Other credentials,
 because most tests with such a header would otherwise not run in a private
 network. Without TLS, whoever can listen there can read them. A token does not
 change that.
+
+**Secrets on the disk of the leader.** Redis passwords, private keys and an
+`external_metrics_url` with a password are only in the memory of the daemon. The
+stored test, which the API also returns, has `[not stored]` in their place.
+Headers and bodies are stored, since they usually are what makes a test
+understandable later. The files are only readable for the user of the daemon.
 
 A name has only letters, digits, `.`, `_` and `-`, and does not begin with a dot.
 The file or directory must not exist, not even as a symbolic link, and is created
@@ -619,6 +713,14 @@ The leader asks for a report once per control interval, or every 3 seconds or
 less if that is longer. The lease is three and a half times as long, but at least
 5 seconds. So an agent may miss some requests.
 
+This is also how long an agent goes on if its leader is gone: 10.5 seconds with the
+default interval, and after that it waits for outstanding requests until the drain
+timeout. `netanvil-cli leader` therefore does not leave at once when it is
+interrupted. It cancels the test, waits for the agents and prints the result. A
+second signal ends it without waiting, and the agents by their lease. The leader
+daemon does not wait: the agents are free again after the same time, or when the
+daemon is back and stops them before its next test.
+
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
@@ -652,12 +754,24 @@ one second, whatever the control interval of the test.
 
 Response header signals are extracted by the agents and combined by the leader
 according to their aggregation; a maximum is that of the latest one-second
-window. Signals from outside (`--external-metrics-url`,
+window. The last value is the one that was received the latest after the start of
+the test, whichever order the reports arrive in. Signals from outside (`--external-metrics-url`,
 `PUT /tests/{id}/signal`) go to the leader only.
 
 `max_requests`, the error thresholds and `target_bytes` apply to the whole
-cluster. The leader enforces them, once per control interval like a local test,
-and does not pass them on.
+cluster. The leader enforces them whenever the agents have reported. For
+`max_requests` it divides the permission: every `start` and `rate` says how many
+requests the agent may send in total. The leader never grants more than the
+limit altogether, and grants each agent only what it needs until the next
+requests, so that a slow agent does not keep much of it. What a lost agent has
+not used as of its last report is given to the others. It may have sent more
+since then, at most what it was allowed to, so the limit is exact only as long
+as no agent is lost. A lost agent whose result can be fetched at the end counts
+with all its requests.
+
+The other limits are checked once per control interval, and at least every 3
+seconds. Until then the load goes on: at 1000 failures per second, a test with
+an `autostop_threshold` of 10 can end with several thousand.
 
 ### Sharing the load
 
@@ -697,6 +811,100 @@ so there is no index that could disagree with them.
 single agent by hand or from a script. Such a test has no lease. While an agent
 belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
 the leader would overwrite the change. `POST /stop` always works.
+
+## Test options
+
+A test can be started in four ways: `netanvil-cli test`, `netanvil-cli leader`,
+`POST /tests` on a leader daemon, and `POST /test/start` on an agent. An option
+must not exist in one and be missing or ignored in another, so there is one path:
+
+```
+arguments of `test`   ─┐
+arguments of `leader` ─┴─ TestArgs ──► TestSpec ──► TestConfig ──► runner, or
+JSON of POST /tests   ───────────────►    │             ▲          leader and agents
+                                          ▼             │
+                                    stored on disk   JSON of POST /test/start
+```
+
+- `TestConfig` is what the runner executes. It is complete: every option is a
+  field of it.
+- `TestSpec` describes the same options for people, with durations as text. It is
+  converted by naming every field on both sides, so a new field does not compile
+  until it is dealt with. What `TestSpec` cannot express does not exist for the
+  command line either.
+- `TestArgs` in the CLI is the only definition of arguments that describe a test.
+  Both commands include it. What else they have is about where to run the test
+  and how to report it. Files are read here, because neither the leader daemon
+  nor an agent opens a file that a test names.
+
+Tests enforce what the compiler cannot. They go through all arguments and all
+fields, and fail for an argument that changes nothing, and for a field that no
+argument reaches and that is not on a short list of exceptions with the reason.
+
+**Options without effect are errors.** An option that does not apply to the
+protocol, the rate mode or the connection policy of the test is refused, since
+the test would otherwise not be the one that was asked for. What the
+configuration alone shows is checked by `TestConfig::validate` for everybody.
+An explicit default value is accepted, as scripts write them out and it is what
+happens anyway.
+
+**Secrets.** The password for Redis comes from a file or the environment, not from
+an argument, which other users of the machine could see. A leader daemon keeps
+passwords and private keys only in memory: the stored spec says `[not stored]` in
+their place. If the leader ends while such a test is queued, the test fails
+instead of running without its credentials.
+
+### Pass or fail
+
+A test has criteria such as `latency-p99 < 200`. They are part of the
+configuration, but unlike the constraints of the rate controller they do not
+influence the load. They are evaluated once, on the final result without the
+warmup: by the CLI for a local test and by the leader, over all nodes, for a
+distributed one. The verdict is part of the result. Every test has the additional
+criterion that at least one request succeeded.
+
+A target that hangs must not pass for a fast one. So requests without an answer
+are failures, whether they timed out, were given up, or were still waiting when
+the drain timeout expired. They are also slower than any percentile. This is the
+rule that the rate controller uses, `Outcome::latency_evidence`: a percentile that
+lies among them has no value, and a criterion without a value is not met.
+Requests that the target turned down only matter if more than half of all requests
+failed, as no latency limit is met then, and those that the client did not issue
+never do.
+
+Requests that were due but never sent all count as failed, because the test did
+not show that the target can handle them. Whether they are also slow depends on
+whose fault it is:
+
+- *At the in-flight limit*: slow. As many requests as the limit allows had no
+  answer, and this one would have waited behind them. Otherwise a target that
+  hangs would only fail the few requests that fill the limit.
+- *A worker was behind (backpressure), or the generator failed*: not slow. Nothing
+  is known about the target.
+
+The verdict has the numbers of each kind and says what can be done, since a limit
+that was set too low for a healthy target has the same effect as one that hangs.
+A worker that is too busy to process the answers it has got also reaches its
+limit. That cannot be told from the requests, but such a test has client signals
+in its saturation assessment.
+
+Whether a test ran and whether it passed are different questions. A test that
+lost an agent, was stopped, has a thread that did not stop, or lost records of its
+event log or control trace is
+not the one that was asked for. Its result has an `error`, and it has not passed,
+whatever the criteria say. The exit codes of `test` and
+`leader` are:
+
+| Code | Meaning |
+|---|---|
+| 0 | The test ran as configured and met all criteria |
+| 1 | The test could not be started or completed. There may be a result, but it is not that of the whole test |
+| 2 | The arguments or the configuration are wrong, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
+| 3 | The test was completed, but did not meet all criteria |
+
+Only the result goes to stdout: a report, or with `--output json` one JSON
+document. The latter is there in all four cases, with an `error` if there was one.
+Everything else goes to stderr.
 
 ## Crate structure
 

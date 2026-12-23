@@ -34,7 +34,6 @@ use netanvil_core::{
 pub use netanvil_net::raise_descriptor_limit;
 use netanvil_types::{Result, TestConfig};
 
-#[cfg(feature = "v8")]
 pub use plugin::allow_js_plugins;
 pub use prepare::{prepare, PreparedTest};
 
@@ -92,7 +91,8 @@ impl Hooks {
         self
     }
 
-    /// Send no request after this has expired. That alone does not end the test.
+    /// Send no more requests than this allows, and none after it has expired.
+    /// That alone does not end the test.
     pub fn send_permit(mut self, permit: SendPermit) -> Self {
         self.send_permit = Some(permit);
         self

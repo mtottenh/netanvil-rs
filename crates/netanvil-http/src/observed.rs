@@ -2,7 +2,7 @@
 
 use std::os::fd::{AsRawFd, RawFd};
 
-use netanvil_metrics::HealthCounters;
+use netanvil_metrics::{HealthCounters, TcpTotals};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
@@ -15,7 +15,7 @@ pub struct ObserveConfig {
     pub counters: HealthCounters,
 }
 
-/// Looks at one socket after some of its reads.
+/// Looks at one socket after some of its reads. Every connection has its own.
 ///
 /// An observation is two `getsockopt` calls that take well under a
 /// microsecond together. io_uring can only do the first of them: the kernel
@@ -24,6 +24,7 @@ pub struct ObserveConfig {
 pub(crate) struct Observer {
     config: ObserveConfig,
     rng: SmallRng,
+    totals: TcpTotals,
 }
 
 impl Observer {
@@ -31,6 +32,7 @@ impl Observer {
         Self {
             config,
             rng: SmallRng::from_entropy(),
+            totals: TcpTotals::default(),
         }
     }
 
@@ -49,7 +51,7 @@ impl Observer {
             _ => counters.affinity.record(-1, 0),
         }
         match getsockopt::<libc::tcp_info>(fd, libc::IPPROTO_TCP, libc::TCP_INFO) {
-            Ok(info) => counters.tcp_health.record(&info),
+            Ok(info) => counters.tcp_health.record(&info, &mut self.totals),
             Err(e) => tracing::debug!("cannot read TCP_INFO: {e}"),
         }
     }

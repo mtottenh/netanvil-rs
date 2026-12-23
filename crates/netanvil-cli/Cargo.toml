@@ -19,7 +19,7 @@ netanvil-serve = { workspace = true }
 netanvil-distributed = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-agent = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 flume = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,6 +27,7 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+libc = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3"
 
@@ -38,6 +39,7 @@ lua54 = ["netanvil-runner/lua54"]
 v8 = ["netanvil-runner/v8"]
 
 [dev-dependencies]
+netanvil-plugin = { workspace = true }
 netanvil-test-servers = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 tempfile = "3"

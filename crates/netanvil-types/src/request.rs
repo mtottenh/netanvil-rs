@@ -58,6 +58,9 @@ pub struct ExecutionResult {
     pub actual_time: Instant,
     pub dispatch_time: Instant,
     pub timing: TimingBreakdown,
+    /// The target's own verdict in terms of its protocol: an HTTP status, a DNS
+    /// response code, 0 to 2 for Redis. Only for scripts and the event log;
+    /// everything else uses the [`outcome`](Self::outcome).
     pub status: Option<u16>,
     /// Bytes sent to the target (request payload size).
     pub bytes_sent: u64,
@@ -113,6 +116,8 @@ pub enum ExecutionError {
     #[error("client-side failure: {0}")]
     Client(#[from] ClientError),
 
+    /// Anything else. If the result has a status, this is what the target
+    /// answered.
     #[error("{0}")]
     Other(String),
 }
@@ -122,20 +127,6 @@ impl ExecutionError {
     /// cause.
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout | Self::TimedOut(_))
-    }
-
-    /// Whether the client is to blame: the request failed before any of it
-    /// reached the target, spent most of its time not getting there
-    /// (`PoolExhausted`), or was not given the time to be answered (`GaveUp`).
-    ///
-    /// Such a request has no response latency. `timing.total` only says how
-    /// long the failure took to detect, so recording it in a latency histogram
-    /// would make an overloaded client or a dead target look fast.
-    ///
-    /// [Timeouts](Self::is_timeout) are not included because they can also
-    /// strike after the request was sent; consumers already have to keep timeouts out of histograms.
-    pub fn failed_before_send(&self) -> bool {
-        matches!(self, Self::Connect(_) | Self::Tls(_) | Self::Client(_))
     }
 }
 
@@ -163,4 +154,156 @@ pub enum ClientError {
     /// The request cannot be expressed in the selected protocol.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    /// The code that executes requests panicked.
+    #[error("request task panicked: {0}")]
+    Panicked(String),
+}
+
+/// What became of a request, in the same terms for every protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The target answered as it should. The only outcome with a latency.
+    Success,
+    /// The target answered with an error.
+    Rejected,
+    /// There was no usable connection to the target, for example because it
+    /// refused or the TLS handshake failed.
+    NotConnected,
+    /// There was no complete answer in time.
+    TimedOut,
+    /// The exchange failed, for example because the connection was reset.
+    Broken,
+    /// The load generator had too few connections or sockets, so the request
+    /// waited in vain for one, or could not wait for its answer any longer.
+    GaveUp,
+    /// The load generator could not issue the request.
+    NotIssued,
+}
+
+/// What is known about the latency of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyEvidence {
+    /// It was answered, after the time that was measured.
+    Measured,
+    /// It waited, or was sent, and there was no answer. Whatever its latency
+    /// would have been, it is longer than those that were measured.
+    Unbounded,
+    /// The target turned it down. That says nothing about how long the others
+    /// take, unless there are no others.
+    TurnedDown,
+    /// The target was not involved.
+    None,
+}
+
+impl Outcome {
+    /// Every outcome has to be listed: one that is missing would make a target
+    /// look fast that is not.
+    pub fn latency_evidence(self) -> LatencyEvidence {
+        match self {
+            Self::Success => LatencyEvidence::Measured,
+            Self::TimedOut | Self::Broken | Self::GaveUp => LatencyEvidence::Unbounded,
+            Self::Rejected | Self::NotConnected => LatencyEvidence::TurnedDown,
+            Self::NotIssued => LatencyEvidence::None,
+        }
+    }
+}
+
+impl ExecutionResult {
+    /// Classify the result. A `status` of at least `error_status_threshold` is
+    /// an error, unless the threshold is 0.
+    pub fn outcome(&self, error_status_threshold: u16) -> Outcome {
+        match &self.error {
+            None => match self.status {
+                Some(s) if error_status_threshold > 0 && s >= error_status_threshold => {
+                    Outcome::Rejected
+                }
+                _ => Outcome::Success,
+            },
+            Some(ExecutionError::Connect(_) | ExecutionError::Tls(_)) => Outcome::NotConnected,
+            Some(ExecutionError::Timeout | ExecutionError::TimedOut(_)) => Outcome::TimedOut,
+            Some(ExecutionError::Client(error)) => match error {
+                ClientError::PoolExhausted { .. } | ClientError::GaveUp { .. } => Outcome::GaveUp,
+                ClientError::PortsExhausted(_)
+                | ClientError::FdsExhausted(_)
+                | ClientError::InvalidRequest(_)
+                | ClientError::Panicked(_) => Outcome::NotIssued,
+            },
+            Some(ExecutionError::Other(_)) if self.status.is_some() => Outcome::Rejected,
+            Some(
+                ExecutionError::Http(_) | ExecutionError::Protocol(_) | ExecutionError::Other(_),
+            ) => Outcome::Broken,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(status: Option<u16>, error: Option<ExecutionError>, threshold: u16) -> Outcome {
+        let now = Instant::now();
+        let result = ExecutionResult {
+            request_id: 0,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            timing: TimingBreakdown::default(),
+            status,
+            bytes_sent: 0,
+            response_size: 0,
+            error,
+            response_headers: None,
+            response_body: None,
+        };
+        result.outcome(threshold)
+    }
+
+    #[test]
+    fn outcomes_mean_the_same_for_every_protocol() {
+        assert_eq!(outcome(Some(200), None, 400), Outcome::Success);
+        assert_eq!(outcome(Some(400), None, 400), Outcome::Rejected);
+        assert_eq!(outcome(Some(500), None, 0), Outcome::Success);
+        // An HTTP response that breaks off is not an answer.
+        let reset = ExecutionError::Http("reset".into());
+        assert_eq!(outcome(Some(200), Some(reset), 400), Outcome::Broken);
+
+        // A Redis or DNS error has a code below any threshold.
+        let answer = ExecutionError::Other("ERR unknown command".into());
+        assert_eq!(outcome(Some(2), Some(answer.clone()), 0), Outcome::Rejected);
+        assert_eq!(outcome(None, Some(answer), 0), Outcome::Broken);
+
+        for (error, expected) in [
+            (
+                ExecutionError::Connect("refused".into()),
+                Outcome::NotConnected,
+            ),
+            (ExecutionError::Timeout, Outcome::TimedOut),
+            (ExecutionError::TimedOut("why".into()), Outcome::TimedOut),
+            (
+                ClientError::PoolExhausted { limit: 1 }.into(),
+                Outcome::GaveUp,
+            ),
+            (
+                ClientError::GaveUp {
+                    after: Duration::from_secs(1),
+                }
+                .into(),
+                Outcome::GaveUp,
+            ),
+            (
+                ClientError::InvalidRequest("no host".into()).into(),
+                Outcome::NotIssued,
+            ),
+            (
+                ClientError::PortsExhausted("none".into()).into(),
+                Outcome::NotIssued,
+            ),
+            (ExecutionError::Tls("bad".into()), Outcome::NotConnected),
+            (ExecutionError::Protocol("bad".into()), Outcome::Broken),
+        ] {
+            assert_eq!(outcome(None, Some(error), 400), expected);
+        }
+    }
 }

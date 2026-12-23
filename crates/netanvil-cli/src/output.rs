@@ -1,116 +1,369 @@
+//! What the commands `test` and `leader` leave behind: a report or a JSON
+//! document on stdout, and an exit code. Nothing else goes to stdout.
+
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::Context;
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::StoredTestResult;
-use netanvil_types::SaturationAssessment;
+use netanvil_types::{ClientSignal, SaturationAssessment, Verdict};
+
+/// The arguments or the configuration are wrong. The same as clap's.
+pub const USAGE: u8 = 2;
+/// The test was completed, but did not meet all criteria.
+const NOT_PASSED: u8 = 3;
+
+/// Why a command does not succeed, and its exit code. The codes are documented
+/// in netanvil-cli(1), and scripts depend on them.
+pub struct Failure {
+    pub error: anyhow::Error,
+    pub code: u8,
+    /// A document with the error was written to stdout already.
+    pub reported: bool,
+}
+
+impl Failure {
+    pub fn usage(error: impl Into<anyhow::Error>) -> Self {
+        Self {
+            code: USAGE,
+            ..error.into().into()
+        }
+    }
+}
+
+/// Anything but the arguments: the test could not be started or completed.
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            code: 1,
+            reported: false,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct OutputArgs {
+    /// Output format: "text" (human-readable) or "json" (machine-readable).
+    /// Both go to stdout, everything else to stderr
+    #[arg(id = "output", long, default_value = "text", value_parser = OutputFormat::parse)]
+    pub format: OutputFormat,
+}
 
 /// Output format for test results.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     /// Human-readable table (default)
     Text,
-    /// Machine-readable JSON to stdout
+    /// One JSON document
     Json,
 }
 
 impl OutputFormat {
-    pub fn parse(s: &str) -> Result<Self, String> {
+    fn parse(s: &str) -> Result<Self, String> {
         match s.to_lowercase().as_str() {
             "text" | "table" => Ok(Self::Text),
             "json" => Ok(Self::Json),
-            other => Err(format!(
-                "unknown output format: {other} (use 'text' or 'json')"
-            )),
+            _ => Err("use text or json".into()),
+        }
+    }
+
+    /// The format that arguments ask for, even if others of them are wrong.
+    pub fn of(arguments: &[std::ffi::OsString]) -> Self {
+        let mut format = Self::Text;
+        let mut arguments = arguments.iter().map(|a| a.to_string_lossy());
+        while let Some(argument) = arguments.next() {
+            let value = match argument.strip_prefix("--output") {
+                Some("") => arguments.next(),
+                Some(value) => value.strip_prefix('=').map(|v| v.to_owned().into()),
+                None => None,
+            };
+            if let Some(Ok(given)) = value.map(|v| Self::parse(&v)) {
+                format = given;
+            }
+        }
+        format
+    }
+
+    /// Print what is left to print if there is no result. The error itself has
+    /// to go to stderr.
+    pub fn failure(self, error: &str) {
+        if self == Self::Json {
+            // Nothing more can be done if this fails as well.
+            let _ = print_json(serde_json::json!({ "error": error }));
         }
     }
 }
 
-pub fn print_results(result: &TestResult, format: OutputFormat) {
+/// Print the result of a test and turn it into an exit code. `error` says why it
+/// is not the result of the whole test.
+pub fn finish(
+    result: &impl Printable,
+    verdict: &Verdict,
+    error: Option<anyhow::Error>,
+    format: OutputFormat,
+) -> Result<ExitCode, Failure> {
     match format {
         OutputFormat::Text => {
-            eprint!("{}", Report::new(result));
+            let mut text = result.report().context("cannot format the result")?;
+            judge(&mut text, verdict, error.as_ref()).context("cannot format the result")?;
+            print(&text)?;
         }
         OutputFormat::Json => {
-            // JSON goes to stdout (pipeable), not stderr
-            let json = serde_json::to_string_pretty(result).expect("serialize TestResult");
-            println!("{json}");
+            let mut document = result.json().context("cannot serialize the result")?;
+            document["verdict"] =
+                serde_json::to_value(verdict).context("cannot serialize the verdict")?;
+            if let Some(error) = &error {
+                document["error"] = format!("{error:#}").into();
+            }
+            print_json(document)?;
+        }
+    }
+    if let Some(error) = error {
+        return Err(Failure {
+            reported: true,
+            ..error.into()
+        });
+    }
+    if !verdict.passed {
+        for failure in verdict.not_met() {
+            note(format_args!("Not met: {failure}\n"));
+        }
+        return Ok(NOT_PASSED.into());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn judge(out: &mut String, verdict: &Verdict, error: Option<&anyhow::Error>) -> std::fmt::Result {
+    writeln!(out)?;
+    writeln!(out, "{}", if verdict.passed { "PASSED" } else { "FAILED" })?;
+    for criterion in &verdict.criteria {
+        let state = if criterion.met { "met    " } else { "not met" };
+        writeln!(out, "  {state}  {criterion}")?;
+    }
+    for note in &verdict.notes {
+        writeln!(out, "  Note: {note}")?;
+    }
+    if let Some(error) = error {
+        writeln!(out, "  Not the complete result: {error:#}")?;
+    }
+    Ok(())
+}
+
+fn print_json(document: serde_json::Value) -> anyhow::Result<()> {
+    print(&format!("{document:#}\n"))
+}
+
+/// Unlike `print!`, this does not panic if nobody reads it.
+fn print(text: &str) -> anyhow::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    let written = stdout.write_all(text.as_bytes());
+    written
+        .and_then(|()| stdout.flush())
+        .context("cannot write the result to stdout")
+}
+
+/// Print to stderr. Unlike `eprint!`, this does not panic if stderr is closed or
+/// full: that must not cost anybody the result.
+pub fn note(text: std::fmt::Arguments) {
+    let _ = std::io::stderr().write_fmt(text);
+}
+
+/// Shows on stderr how a test is going: in one line on a terminal, and otherwise
+/// in the log.
+pub struct Progress {
+    is_terminal: bool,
+    last_logged: Duration,
+}
+
+impl Progress {
+    pub fn new() -> Self {
+        Self {
+            is_terminal: std::io::stderr().is_terminal(),
+            last_logged: Duration::ZERO,
+        }
+    }
+
+    pub fn show(&mut self, elapsed: Duration, line: impl std::fmt::Display) {
+        const LOG_INTERVAL: Duration = Duration::from_secs(1);
+        if self.is_terminal {
+            note(format_args!("\r{line}"));
+        } else if elapsed.saturating_sub(self.last_logged) >= LOG_INTERVAL {
+            self.last_logged = elapsed;
+            tracing::info!("{}", line.to_string().trim());
+        }
+    }
+
+    /// Leave the line on a terminal.
+    pub fn end(&self) {
+        if self.is_terminal {
+            note(format_args!("\n"));
         }
     }
 }
 
-/// Print distributed test results. Text goes to stderr, JSON to stdout.
-///
-/// Used by both one-shot leader mode (via TestQueue) and the daemon's
-/// result API. Both paths produce `StoredTestResult` from the same
-/// `DistributedTestResult::from_distributed()` conversion.
-pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
-    match format {
-        OutputFormat::Text => {
-            eprintln!();
-            eprintln!("─── Distributed Test Results ───");
-            eprintln!("  Duration:       {:.1}s", result.duration_secs);
-            eprintln!("  Total requests: {}", result.total_requests);
-            eprintln!(
-                "  Total errors:   {} ({} timeouts)",
-                result.total_errors, result.timeouts
-            );
-            if result.generator_errors > 0 {
-                eprintln!(
-                    "  Not generated:  {} (generate() failed, nothing sent)",
-                    result.generator_errors
-                );
-            }
-            if result.in_flight_drops > 0 {
-                eprintln!(
-                    "  Dropped:        {} (in-flight limit reached, not sent)",
-                    result.in_flight_drops
-                );
-            }
-            if result.abandoned_requests > 0 {
-                eprintln!(
-                    "  Abandoned:      {} (no answer when the drain timeout expired)",
-                    result.abandoned_requests
-                );
-            }
-            if let Some(loss) = result.packets.describe_loss() {
-                eprintln!("  Packet loss:    {loss}");
-            }
-            eprintln!("  Avg RPS:        {:.1}", result.request_rate);
-            eprintln!("  Error rate:     {:.4}%", result.error_rate * 100.0);
-            eprintln!("  Latency p50:    {:.2}ms", result.latency_p50_ms);
-            eprintln!("  Latency p90:    {:.2}ms", result.latency_p90_ms);
-            eprintln!("  Latency p99:    {:.2}ms", result.latency_p99_ms);
-            eprintln!(
-                "  Service time:   p50 {:.2}ms, p90 {:.2}ms, p99 {:.2}ms",
-                result.service_time_p50_ms, result.service_time_p90_ms, result.service_time_p99_ms
-            );
-            eprintln!(
-                "  Throughput:     {:.1} Mbps sent, {:.1} Mbps received",
-                result.throughput_send_mbps, result.throughput_recv_mbps
-            );
-            eprintln!("  Saturation:     {}", saturation(result.saturation));
-            eprintln!("  Nodes:          {}", result.nodes.len());
-            for node in &result.nodes {
-                eprintln!(
-                    "    {}: {} reqs, {:.1} RPS, p99={:.2}ms",
-                    node.node_id, node.total_requests, node.current_rps, node.latency_p99_ms,
-                );
-                if let Some(error) = &node.error {
-                    eprintln!("      {}: {error}", node.status);
-                }
-            }
-            eprintln!("────────────────────────────────");
-        }
-        OutputFormat::Json => {
-            let json = serde_json::to_string_pretty(result).expect("serialize StoredTestResult");
-            println!("{json}");
-        }
+/// The result of a local or a distributed test.
+pub trait Printable {
+    fn report(&self) -> Result<String, std::fmt::Error>;
+    fn json(&self) -> serde_json::Result<serde_json::Value>;
+}
+
+impl Printable for TestResult {
+    fn report(&self) -> Result<String, std::fmt::Error> {
+        Ok(Report::new(self).to_string())
+    }
+
+    fn json(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::to_value(self)
     }
 }
 
-fn saturation(assessment: SaturationAssessment) -> &'static str {
-    match assessment {
-        SaturationAssessment::Healthy => "none",
-        SaturationAssessment::ClientSaturated => "client (add cores or agents)",
-        SaturationAssessment::ServerSaturated => "server",
-        SaturationAssessment::BothSaturated => "client and server",
+impl Printable for StoredTestResult {
+    fn report(&self) -> Result<String, std::fmt::Error> {
+        let result = self;
+        let mut out = String::new();
+        writeln!(out)?;
+        writeln!(out, "─── Distributed Test Results ───")?;
+        writeln!(out, "  Duration:       {:.1}s", result.duration_secs)?;
+        writeln!(out, "  Total requests: {}", result.total_requests)?;
+        writeln!(out, "  Total errors:   {}", result.total_errors)?;
+        for (count, what) in [
+            (result.rejected, "answered with an error"),
+            (result.not_connected, "no connection"),
+            (result.timeouts, "timed out"),
+            (result.broken, "exchange failed"),
+            (result.client_errors, "client-side failure"),
+        ] {
+            if let Some(count) = some(count) {
+                writeln!(out, "                    {count} {what}")?;
+            }
+        }
+        for (count, what, why) in [
+            (
+                result.generator_errors,
+                "Not generated:  ",
+                "generate() failed, nothing sent",
+            ),
+            (
+                result.in_flight_drops,
+                "Dropped:        ",
+                "in-flight limit reached, not sent",
+            ),
+            (
+                result.abandoned_requests,
+                "Abandoned:      ",
+                "no answer when the drain timeout expired",
+            ),
+        ] {
+            if let Some(count) = some(count) {
+                writeln!(out, "  {what}{count} ({why})")?;
+            }
+        }
+        if let Some(loss) = result.packets.and_then(|p| p.describe_loss()) {
+            writeln!(out, "  Packet loss:    {loss}")?;
+        }
+        writeln!(out, "  Avg RPS:        {:.1}", result.request_rate)?;
+        if let Some(error_rate) = result.error_rate {
+            writeln!(
+                out,
+                "  Error rate:     {:.4}% of the requests with an outcome",
+                error_rate * 100.0
+            )?;
+        }
+        writeln!(out, "  Latency p50:    {}", latency(result.latency_p50_ms))?;
+        writeln!(out, "  Latency p90:    {}", latency(result.latency_p90_ms))?;
+        writeln!(out, "  Latency p99:    {}", latency(result.latency_p99_ms))?;
+        writeln!(
+            out,
+            "  Service time:   p50 {}, p90 {}, p99 {}",
+            latency(result.service_time_p50_ms),
+            latency(result.service_time_p90_ms),
+            latency(result.service_time_p99_ms)
+        )?;
+        if let (Some(sent), Some(received)) =
+            (result.throughput_send_mbps, result.throughput_recv_mbps)
+        {
+            writeln!(
+                out,
+                "  Throughput:     {sent:.1} Mbps sent, {received:.1} Mbps received"
+            )?;
+        }
+        writeln!(out, "  Saturation:     {}", saturation(result))?;
+        for (header, counts) in &result.response_header_values {
+            writeln!(out, "  Values of {header}:")?;
+            for (value, count) in counts.most_common(10) {
+                writeln!(out, "    {count:>10} {value}")?;
+            }
+        }
+        if let Some(count) = some(result.md5_mismatches) {
+            writeln!(out, "  MD5 mismatches: {count}")?;
+        }
+        if let Some(count) = some(result.event_log_drops) {
+            writeln!(out, "  Event logs:     {count} requests are missing")?;
+        }
+        writeln!(out, "  Nodes:          {}", result.nodes.len())?;
+        for node in &result.nodes {
+            writeln!(
+                out,
+                "    {}: {} reqs, {:.1} RPS, p99={}",
+                node.node_id,
+                node.total_requests,
+                node.current_rps,
+                latency(node.latency_p99_ms),
+            )?;
+            if let Some(error) = &node.error {
+                writeln!(out, "      {}: {error}", node.status)?;
+            }
+        }
+        writeln!(out, "────────────────────────────────")?;
+        Ok(out)
+    }
+
+    fn json(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::to_value(self)
+    }
+}
+
+/// The count, if there is something to tell.
+fn some(count: Option<u64>) -> Option<u64> {
+    count.filter(|&count| count > 0)
+}
+
+fn latency(ms: Option<f64>) -> String {
+    ms.map_or("n/a".into(), |ms| format!("{ms:.2}ms"))
+}
+
+fn saturation(result: &StoredTestResult) -> String {
+    let client = || ClientSignal::describe_all(&result.client_signals);
+    match result.saturation {
+        None => "unknown".into(),
+        Some(SaturationAssessment::Healthy) => "none".into(),
+        Some(SaturationAssessment::ClientSaturated) => format!("client ({})", client()),
+        Some(SaturationAssessment::ServerSaturated) => "server".into(),
+        Some(SaturationAssessment::BothSaturated) => format!("client ({}) and server", client()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_format_is_known_even_if_other_arguments_are_wrong() {
+        for (arguments, expected) in [
+            ("test --ouput json", OutputFormat::Text),
+            ("test --output json --what", OutputFormat::Json),
+            ("leader --output=JSON", OutputFormat::Json),
+            ("test --output", OutputFormat::Text),
+            ("test --output text", OutputFormat::Text),
+            ("test --output=xml", OutputFormat::Text),
+            ("test --output-dir json", OutputFormat::Text),
+        ] {
+            let arguments: Vec<_> = arguments.split(' ').map(Into::into).collect();
+            assert_eq!(OutputFormat::of(&arguments), expected, "{arguments:?}");
+        }
     }
 }

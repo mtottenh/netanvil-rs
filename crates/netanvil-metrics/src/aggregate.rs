@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
-use netanvil_types::config::SignalAggregation;
-use netanvil_types::metrics::ResponseSignalAccumulator;
-use netanvil_types::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas};
+use netanvil_types::counts::merge_header_counts;
+use netanvil_types::{
+    Counts, HeaderCounts, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, SignalValues,
+};
 
-use crate::histogram::{merge_saturating, new_latency_histogram, new_size_histogram, quantile_ns};
+use crate::histogram::{merge_saturating, new_size_histogram, LatencyHistograms};
+use crate::summary::{aggregate_signals, summarize};
 
 /// Aggregated metrics from multiple sources (cores or nodes).
 ///
@@ -14,15 +16,10 @@ use crate::histogram::{merge_saturating, new_latency_histogram, new_size_histogr
 /// merge is also commutative. This property is what makes the coordinator
 /// pattern work at both local and distributed levels.
 pub struct AggregateMetrics {
-    /// Response times, see [`MetricsSnapshot::latency_histogram`].
-    histogram: Histogram<u64>,
-    service_time_histogram: Histogram<u64>,
+    histograms: LatencyHistograms,
     latency_overflow_count: u64,
     size_histogram: Histogram<u64>,
-    total_requests: u64,
-    total_errors: u64,
-    bytes_sent: u64,
-    bytes_received: u64,
+    counts: Counts,
     window_start: Option<Instant>,
     window_end: Option<Instant>,
     source_count: usize,
@@ -36,12 +33,8 @@ pub struct AggregateMetrics {
     total_delay_sum_ns: u64,
     total_delay_max_ns: u64,
     total_delay_count_over_1ms: u64,
-    // Response header value distribution (composable: sum per key/value pair)
-    header_value_counts: HashMap<String, HashMap<String, u64>>,
-    // MD5 mismatch count (composable: sum)
-    md5_mismatches: u64,
-    // Response signal accumulators (composable: sum sums, max maxes, last = last seen)
-    response_signals: HashMap<String, ResponseSignalAccumulator>,
+    header_counts: HeaderCounts,
+    response_signals: HashMap<String, SignalValues<Instant>>,
     // Signal aggregation configs (set once, used in to_summary)
     signal_configs: Vec<netanvil_types::config::ResponseSignalConfig>,
     // CPU affinity tracking (composable: sum)
@@ -52,29 +45,21 @@ pub struct AggregateMetrics {
     tcp_rtt_sum_us: u64,
     tcp_rtt_count: u64,
     tcp_rtt_max_us: u64,
+    tcp_segments_sent: u64,
     tcp_retransmits: u64,
-    tcp_lost: u64,
     // Protocol-level packet tracking (composable: sum)
     packets: PacketCounterDeltas,
-    // Timeout tracking (composable: sum)
-    timeout_count: u64,
-    generator_errors: u64,
     // Requests without an outcome (composable: sum)
-    in_flight_drops: u64,
     abandoned_requests: u64,
 }
 
 impl AggregateMetrics {
     pub fn new() -> Self {
         Self {
-            histogram: new_latency_histogram(),
-            service_time_histogram: new_latency_histogram(),
+            histograms: LatencyHistograms::default(),
             latency_overflow_count: 0,
             size_histogram: new_size_histogram(),
-            total_requests: 0,
-            total_errors: 0,
-            bytes_sent: 0,
-            bytes_received: 0,
+            counts: Counts::default(),
             window_start: None,
             window_end: None,
             source_count: 0,
@@ -87,8 +72,7 @@ impl AggregateMetrics {
             total_delay_sum_ns: 0,
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,
-            header_value_counts: HashMap::new(),
-            md5_mismatches: 0,
+            header_counts: HeaderCounts::new(),
             response_signals: HashMap::new(),
             signal_configs: Vec::new(),
             cpu_affinity_hits: 0,
@@ -97,12 +81,9 @@ impl AggregateMetrics {
             tcp_rtt_sum_us: 0,
             tcp_rtt_count: 0,
             tcp_rtt_max_us: 0,
+            tcp_segments_sent: 0,
             tcp_retransmits: 0,
-            tcp_lost: 0,
             packets: PacketCounterDeltas::default(),
-            timeout_count: 0,
-            generator_errors: 0,
-            in_flight_drops: 0,
             abandoned_requests: 0,
         }
     }
@@ -126,16 +107,16 @@ impl AggregateMetrics {
     /// Merge a per-core snapshot into this aggregate.
     pub fn merge(&mut self, snapshot: &MetricsSnapshot) {
         self.latency_overflow_count += snapshot.latency_overflow_count
-            + merge_saturating(&mut self.histogram, &snapshot.latency_histogram);
+            + merge_saturating(
+                &mut self.histograms.response_time,
+                &snapshot.latency_histogram,
+            );
         merge_saturating(
-            &mut self.service_time_histogram,
+            &mut self.histograms.service_time,
             &snapshot.service_time_histogram,
         );
 
-        self.total_requests += snapshot.total_requests;
-        self.total_errors += snapshot.total_errors;
-        self.bytes_sent += snapshot.bytes_sent;
-        self.bytes_received += snapshot.bytes_received;
+        self.counts += snapshot.counts;
 
         self.window_start = Some(match self.window_start {
             Some(existing) => existing.min(snapshot.window_start),
@@ -164,26 +145,14 @@ impl AggregateMetrics {
         // Merge response size histogram
         merge_saturating(&mut self.size_histogram, &snapshot.response_size_histogram);
 
-        // Merge header value counts by summing
-        for (header, values) in &snapshot.header_value_counts {
-            let entry = self.header_value_counts.entry(header.clone()).or_default();
-            for (value, count) in values {
-                *entry.entry(value.clone()).or_insert(0) += count;
+        merge_header_counts(&mut self.header_counts, &snapshot.header_counts);
+        for (name, values) in &snapshot.response_signals {
+            match self.response_signals.get_mut(name) {
+                Some(known) => known.merge(values),
+                None => {
+                    self.response_signals.insert(name.clone(), *values);
+                }
             }
-        }
-
-        // Merge MD5 mismatches by summing
-        self.md5_mismatches += snapshot.md5_mismatches;
-
-        // Merge response signal accumulators
-        for (name, acc) in &snapshot.response_signals {
-            let entry = self.response_signals.entry(name.clone()).or_default();
-            entry.sum += acc.sum;
-            entry.count += acc.count;
-            if acc.max > entry.max {
-                entry.max = acc.max;
-            }
-            entry.last = acc.last;
         }
 
         // Merge CPU affinity counters
@@ -195,8 +164,8 @@ impl AggregateMetrics {
         self.tcp_rtt_sum_us += snapshot.tcp_rtt_sum_us;
         self.tcp_rtt_count += snapshot.tcp_rtt_count;
         self.tcp_rtt_max_us = self.tcp_rtt_max_us.max(snapshot.tcp_rtt_max_us);
+        self.tcp_segments_sent += snapshot.tcp_segments_sent;
         self.tcp_retransmits += snapshot.tcp_retransmits;
-        self.tcp_lost += snapshot.tcp_lost;
 
         // Merge protocol-level packet counters
         self.packets += PacketCounterDeltas {
@@ -206,25 +175,15 @@ impl AggregateMetrics {
             given_up: snapshot.packets_given_up,
         };
 
-        // Merge timeout counter
-        self.timeout_count += snapshot.timeout_count;
-        self.generator_errors += snapshot.generator_errors;
-
-        // Merge in-flight tracking
-        self.in_flight_drops += snapshot.in_flight_drops;
         self.abandoned_requests += snapshot.abandoned_requests;
     }
 
     /// Reset for the next aggregation window.
     pub fn reset(&mut self) {
-        self.histogram.reset();
-        self.service_time_histogram.reset();
+        self.histograms.reset();
         self.latency_overflow_count = 0;
         self.size_histogram.reset();
-        self.total_requests = 0;
-        self.total_errors = 0;
-        self.bytes_sent = 0;
-        self.bytes_received = 0;
+        self.counts = Counts::default();
         self.window_start = None;
         self.window_end = None;
         self.source_count = 0;
@@ -237,8 +196,7 @@ impl AggregateMetrics {
         self.total_delay_sum_ns = 0;
         self.total_delay_max_ns = 0;
         self.total_delay_count_over_1ms = 0;
-        self.header_value_counts.clear();
-        self.md5_mismatches = 0;
+        self.header_counts.clear();
         self.response_signals.clear();
         self.cpu_affinity_hits = 0;
         self.cpu_affinity_misses = 0;
@@ -246,12 +204,9 @@ impl AggregateMetrics {
         self.tcp_rtt_sum_us = 0;
         self.tcp_rtt_count = 0;
         self.tcp_rtt_max_us = 0;
+        self.tcp_segments_sent = 0;
         self.tcp_retransmits = 0;
-        self.tcp_lost = 0;
         self.packets = PacketCounterDeltas::default();
-        self.timeout_count = 0;
-        self.generator_errors = 0;
-        self.in_flight_drops = 0;
         self.abandoned_requests = 0;
     }
 
@@ -267,74 +222,45 @@ impl AggregateMetrics {
             _ => Duration::from_secs(1),
         };
 
-        let secs = window_duration.as_secs_f64().max(0.001);
-
         MetricsSummary {
-            total_requests: self.total_requests,
-            total_errors: self.total_errors,
-            error_rate: if self.total_requests > 0 {
-                self.total_errors as f64 / self.total_requests as f64
-            } else {
-                0.0
-            },
-            request_rate: self.total_requests as f64 / secs,
-            latency_p50_ns: quantile_ns(&self.histogram, 0.50),
-            latency_p90_ns: quantile_ns(&self.histogram, 0.90),
-            latency_p99_ns: quantile_ns(&self.histogram, 0.99),
-            service_time_p50_ns: quantile_ns(&self.service_time_histogram, 0.50),
-            service_time_p90_ns: quantile_ns(&self.service_time_histogram, 0.90),
-            service_time_p99_ns: quantile_ns(&self.service_time_histogram, 0.99),
-            window_duration,
-            bytes_sent: self.bytes_sent,
-            bytes_received: self.bytes_received,
-            throughput_send_bps: Some(self.bytes_sent as f64 / secs),
-            throughput_recv_bps: Some(self.bytes_received as f64 / secs),
-            external_signals: self.compute_response_signals(),
-            timeout_count: self.timeout_count,
-            generator_errors: self.generator_errors,
-            in_flight_drops: self.in_flight_drops,
-            // A gauge, which cannot be aggregated over time. Set by the caller.
-            in_flight: None,
+            external_signals: aggregate_signals(&self.signal_configs, |name| {
+                self.response_signals.get(name)
+            }),
+            ..summarize(&self.counts, &self.histograms, window_duration)
         }
     }
 
-    /// Compute aggregated response signal values from per-window accumulators.
-    fn compute_response_signals(&self) -> Vec<(String, f64)> {
-        let mut signals = Vec::new();
-        for config in &self.signal_configs {
-            let name = config.signal_name();
-            if let Some(acc) = self.response_signals.get(name) {
-                if acc.count == 0 {
-                    continue;
-                }
-                let value = match config.aggregation {
-                    SignalAggregation::Mean => acc.sum / acc.count as f64,
-                    SignalAggregation::Max => acc.max,
-                    SignalAggregation::Last => acc.last,
-                };
-                signals.push((name.to_string(), value));
-            }
-        }
-        signals
+    /// What became of the requests.
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    pub fn histograms(&self) -> &LatencyHistograms {
+        &self.histograms
+    }
+
+    /// When the latest snapshot ended.
+    pub fn window_end(&self) -> Option<Instant> {
+        self.window_end
     }
 
     /// Accessors for final reporting.
     pub fn total_requests(&self) -> u64 {
-        self.total_requests
+        self.counts.requests
     }
 
     pub fn total_errors(&self) -> u64 {
-        self.total_errors
+        self.counts.errors
     }
 
     /// Response times: intended send time to completion.
     pub fn histogram(&self) -> &Histogram<u64> {
-        &self.histogram
+        &self.histograms.response_time
     }
 
     /// Service times: start of execution to completion.
     pub fn service_time_histogram(&self) -> &Histogram<u64> {
-        &self.service_time_histogram
+        &self.histograms.service_time
     }
 
     /// Samples recorded as the largest trackable latency because they exceed it.
@@ -345,6 +271,11 @@ impl AggregateMetrics {
     /// Dispatched requests that had no outcome when their worker exited.
     pub fn abandoned_requests(&self) -> u64 {
         self.abandoned_requests
+    }
+
+    /// Requests that have no outcome, although no worker says so.
+    pub fn add_abandoned(&mut self, requests: u64) {
+        self.abandoned_requests += requests;
     }
 
     pub fn source_count(&self) -> usize {
@@ -387,27 +318,15 @@ impl AggregateMetrics {
         self.total_delay_count_over_1ms
     }
 
-    pub fn bytes_sent(&self) -> u64 {
-        self.bytes_sent
-    }
-
-    pub fn bytes_received(&self) -> u64 {
-        self.bytes_received
-    }
-
     pub fn size_histogram(&self) -> &Histogram<u64> {
         &self.size_histogram
     }
 
-    pub fn header_value_counts(&self) -> &HashMap<String, HashMap<String, u64>> {
-        &self.header_value_counts
+    pub fn header_counts(&self) -> &HeaderCounts {
+        &self.header_counts
     }
 
-    pub fn md5_mismatches(&self) -> u64 {
-        self.md5_mismatches
-    }
-
-    pub fn response_signals(&self) -> &HashMap<String, ResponseSignalAccumulator> {
+    pub fn response_signals(&self) -> &HashMap<String, SignalValues<Instant>> {
         &self.response_signals
     }
 
@@ -445,31 +364,18 @@ impl AggregateMetrics {
     }
 
     pub fn tcp_retransmit_ratio(&self) -> f64 {
-        let total = self.tcp_rtt_count; // one observation per sampled read
-        if total > 0 {
-            self.tcp_retransmits as f64 / total as f64
+        if self.tcp_segments_sent > 0 {
+            self.tcp_retransmits as f64 / self.tcp_segments_sent as f64
         } else {
             0.0
         }
-    }
-
-    /// Requests that were never sent because the generator failed.
-    pub fn generator_errors(&self) -> u64 {
-        self.generator_errors
-    }
-
-    pub fn timeout_count(&self) -> u64 {
-        self.timeout_count
-    }
-
-    pub fn in_flight_drops(&self) -> u64 {
-        self.in_flight_drops
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::histogram::new_latency_histogram;
 
     fn make_snapshot(latencies_ms: &[u64], errors: u64) -> MetricsSnapshot {
         let mut hist = new_latency_histogram();
@@ -482,10 +388,12 @@ mod tests {
             service_time_histogram: hist.clone(),
             latency_histogram: hist,
             latency_overflow_count: 0,
-            total_requests: latencies_ms.len() as u64,
-            total_errors: errors,
-            bytes_sent: 0,
-            bytes_received: latencies_ms.len() as u64 * 1024,
+            counts: Counts {
+                requests: latencies_ms.len() as u64,
+                errors,
+                bytes_received: latencies_ms.len() as u64 * 1024,
+                ..Default::default()
+            },
             window_start: now,
             window_end: now + Duration::from_secs(1),
             timer_lag_sum_ns: 0,
@@ -497,9 +405,8 @@ mod tests {
             total_delay_sum_ns: 0,
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,
-            header_value_counts: std::collections::HashMap::new(),
+            header_counts: HeaderCounts::new(),
             response_size_histogram: new_size_histogram(),
-            md5_mismatches: 0,
             response_signals: std::collections::HashMap::new(),
             cpu_affinity_hits: 0,
             cpu_affinity_misses: 0,
@@ -507,15 +414,12 @@ mod tests {
             tcp_rtt_sum_us: 0,
             tcp_rtt_count: 0,
             tcp_rtt_max_us: 0,
+            tcp_segments_sent: 0,
             tcp_retransmits: 0,
-            tcp_lost: 0,
             packets_sent: 0,
             packets_received: 0,
             packets_lost: 0,
             packets_given_up: 0,
-            timeout_count: 0,
-            generator_errors: 0,
-            in_flight_drops: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,
             abandoned_requests: 0,
@@ -545,6 +449,7 @@ mod tests {
     fn what_was_not_measured_is_none_and_not_zero() {
         let mut agg = AggregateMetrics::new();
         assert_eq!(agg.to_summary().latency_p99_ns, None);
+        assert_eq!(agg.to_summary().error_rate, None);
 
         // No request completed, though some may be in flight.
         for in_flight in [0, 7] {
@@ -576,7 +481,7 @@ mod tests {
         let summary = agg.to_summary();
         assert_eq!(summary.total_requests, 100);
         assert_eq!(summary.total_errors, 5);
-        assert!((summary.error_rate - 0.05).abs() < 0.001);
+        assert_eq!(summary.error_rate, Some(0.05));
         // p50 should be around 50ms = 50_000_000 ns
         assert!((40_000_001..60_000_000).contains(&summary.latency_p50_ns.unwrap()));
         // p99 should be around 99ms

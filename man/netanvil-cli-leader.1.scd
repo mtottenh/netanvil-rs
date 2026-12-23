@@ -46,7 +46,7 @@ For a long-running daemon with an HTTP API and test queue, see
 
 *--plugin-type* _TYPE_
 	_hybrid_, _lua_, _rhai_, _wasm_, _js_, or _auto_. Default: _auto_. Agents only
-	accept _js_ if they were started with *--allow-js-plugins*.
+	accept _js_ if their operator allows it, see *netanvil-cli-agent*(1).
 
 *--plugin-load-timeout* _DURATION_
 	Time that loading the plugin, including its *init* function, may take, at
@@ -55,14 +55,15 @@ For a long-running daemon with an HTTP API and test queue, see
 *--plugin-call-timeout* _DURATION_
 	Time that a single call of a plugin function may take, at most _10s_. If
 	generating a request takes longer, the request is not sent and counts as
-	a generator error. Default: _1s_.
+	a generator error. Default: _1s_. Not for _hybrid_ plugins, which are only
+	called when they are loaded.
 
 *--plugin-memory* _MIB_
 	Memory for each instance of the plugin, of which there is one per core:
 	_16_ to _2048_. Default: _128_.
 
 Agents refuse tests that ask for more than their operator allows, by default
-_30s_, _5s_ and a share of the memory. See *netanvil-cli-agent*(1). An agent
+_30s_, _5s_ and a share of the memory, see *netanvil-cli-agent*(1). An agent
 loads the plugin twice, to check it and then on its cores, and has 30 seconds
 for both together.
 
@@ -79,14 +80,18 @@ for both together.
 	_static_, _step_, _adaptive_. See
 	*netanvil-rate-control*(7).
 
+*--scheduler* _DISCIPLINE_
+	_constant_ (default), _poisson_ or _poisson:SEED_. See
+	*netanvil-rate-control*(7).
+
 Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 
-	*--steps*, *--pid-metric*, *--pid-target*, *--pid-kp*, *--pid-ki*,
-	*--pid-kd*, *--pid-min-rps*, *--pid-max-rps*, *--pid-constraint*,
-	*--pid-autotune-duration*, *--ramp-warmup*, *--ramp-multiplier*,
-	*--ramp-max-errors*, *--baseline-floor*, *--latency-limit*,
-	*--error-rate-limit*, *--latency-setpoint*, *--rate-config*,
-	*--response-signal*, *--control-trace*
+	*--steps*, *--min-rps*, *--max-rps*, *--limit*, *--latency-limit*,
+	*--error-rate-limit*, *--setpoint*, *--latency-setpoint*, *--gains*,
+	*--autotune-duration*, *--additive-increase*, *--ramp-warmup*,
+	*--ramp-multiplier*, *--ramp-max-errors*, *--baseline-floor*,
+	*--rate-config*, *--control-interval*, *--response-signal*,
+	*--external-metrics-url*, *--external-metrics-field*, *--control-trace*
 
 # WORKER AND TIMEOUT OPTIONS
 
@@ -97,32 +102,48 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 
-*--drain-timeout* _DURATION_
-	How long each agent waits for in-flight requests at the end of the
-	test. Requests that are still unfinished then are reported as abandoned.
-	Default: slightly more than *--timeout*, at most _10s_.
-
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core of each agent: _auto_, _unlimited_
-	or a number. Requests beyond the limit are dropped and counted in the
-	results. _auto_ allows for as many as the rate and *--timeout* can
+	or a number. Requests beyond the limit are not sent. They count as failed
+	and as slow for *--require*. _auto_ allows for as many as the rate and *--timeout* can
 	produce, between 1024 and 4096. Default: _auto_.
+
+# END AND RESULT OF THE TEST
+
+*--require*, *--warmup*, *--max-requests*, *--max-errors*, *--max-refused*,
+*--max-bytes* and *--drain-timeout* are documented in *netanvil-cli-test*(1).
+They are about the result and the load of all agents together, except that each
+agent waits for its own in-flight requests.
 
 # PROTOCOL OPTIONS
 
 Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 
-	*HTTP*: *--method*, *-H*/*--header*, *--http-version*, *--error-threshold*,
+	*HTTP*: *--method*, *-H*/*--header*, *--http-version*, *--bandwidth*,
+	*--error-threshold*, *--track-header*, *--check-md5*,
 	*--connect-timeout*, *--dns-mode*, *--target-ca*, *--target-cert*,
-	*--target-key*, *--target-sni*, *--target-insecure*
+	*--target-key*, *--target-sni*, *--target-insecure*,
+	*--target-ciphers*, *--target-no-resumption*
 
-	*HTTP, TCP and Redis*: *--max-connections*
+	*HTTP, TCP and Redis*: *--max-connections*, *--connection-policy*,
+	*--persistent-ratio*, *--conn-lifetime*
 
-	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
-	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
-	*--response-size*, *--chunk-size*
+	*HTTP, TCP and UDP*: *--payload*, *--payload-hex*, *--payload-file*
 
-	*DNS*: *--dns-domains*, *--dns-query-type*
+	*TCP and UDP*: *--no-response*
+
+	*TCP*: *--mode*, *--framing*, *--delimiter*, *--request-size*,
+	*--response-size*, *--latency-us*, *--error-rate*
+
+	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
+
+	*DNS*: *--dns-domains*, *--dns-query-type*, *--dns-no-recursion*
+
+	*Redis*: *--redis-command*, *--redis-arg*, *--redis-db*,
+	*--redis-password-file*
+
+An option that has no effect on the test is an error, for example one for another
+protocol than that of the target, unless it is given with its default value.
 
 # EXTERNAL METRICS
 
@@ -134,8 +155,8 @@ the target and feed a JSON field into the controller as a constraint input.
 	coordinator tick.
 
 *--external-metrics-field* _FIELD_
-	JSON field to extract from the response. A constraint in
-	*--rate-config* uses it as _"metric": { "name": "FIELD" }_.
+	JSON field to extract from the response, for example for
+	*--limit* _"external:FIELD < 80"_.
 
 # AUTHENTICATION OPTIONS
 
@@ -174,7 +195,16 @@ the address in *--workers*.
 # OBSERVABILITY OPTIONS
 
 *--output* _FORMAT_
-	_text_ (default) or _json_.
+	_text_ (default) or _json_. Both go to stdout. See *netanvil-cli*(1).
+
+*--event-log-dir* _NAME_
+	Log every request (Arrow IPC) on the agents. This is the name of a new
+	directory, which each agent creates in its *--artifact-dir*. An agent
+	without that option refuses the test.
+
+*--event-sample-rate* _FRACTION_
+	Fraction (0.0-1.0) of requests to include in the event log. Default:
+	_1.0_.
 
 *--metrics-port* _PORT_
 	Port for the leader's aggregated Prometheus metrics endpoint. Serves
@@ -206,9 +236,14 @@ test, no load is generated and the command names each such agent.
 An agent that fails during the test, or that does not answer for three and a
 half control intervals (10.5 seconds), is replaced by the others, which take
 over its load. The test then counts as failed: the command prints the result,
-with the state of each agent, and exits with a non-zero status.
+with the state of each agent, and exits with status 1.
 
-Agents stop by themselves if the leader disappears.
+When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
+outstanding requests until *--drain-timeout*, prints the result and exits with
+status 1. A second time, it exits at once.
+
+Agents stop by themselves if the leader disappears: after three and a half control
+intervals (10.5 seconds), and then they wait for outstanding requests as well.
 
 # EXAMPLES
 
@@ -220,9 +255,9 @@ Distributed adaptive test with latency ceiling, TLS enabled:
 
 	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rate-mode adaptive --latency-limit 300 --tls-ca /etc/netanvil/ca.pem --tls-cert /etc/netanvil/leader.pem --tls-key /etc/netanvil/leader.key --duration 10m
 
-Constraint on an external signal exposed by the target, defined in cpu.json:
+Constraint on an external signal exposed by the target:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rate-mode adaptive --rate-config cpu.json --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rate-mode adaptive --limit 'external:cpu < 80' --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
 
 Leader aggregated metrics for Prometheus:
 

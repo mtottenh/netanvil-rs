@@ -27,6 +27,6 @@ fn js_plugins_need_permission() {
     let error = test(PluginType::Js).unwrap_err();
     assert!(error.contains("--allow-js-plugins"), "{error}");
     assert_eq!(test(PluginType::Lua), Ok(()));
-    allow_js_plugins();
+    allow_js_plugins().unwrap();
     assert_eq!(test(PluginType::Js), Ok(()));
 }

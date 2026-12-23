@@ -5,6 +5,8 @@
 
 pub mod config;
 pub mod controller;
+pub mod counts;
+pub mod criteria;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
@@ -14,6 +16,7 @@ pub mod parse;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
+pub mod spec;
 pub mod submission;
 pub mod target;
 pub mod tcp_spec;
@@ -28,27 +31,30 @@ pub use config::{
     DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
     HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
     MissingSignalBehavior, PluginConfig, PluginLimits, PluginType, Protocol, ProtocolConfig,
-    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
-    SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
-    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
-    TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
+    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
+    SchedulerConfig, SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig,
+    TargetMetric, TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource,
+    TlsClientConfig, TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
+pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
+pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
-    LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
+    ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
     SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext,
-    TimingBreakdown,
+    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence, Outcome,
+    ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use spec::{RateSpecConfig, SpecError, TestSpec};
 pub use submission::SubmissionPolicy;
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
@@ -57,7 +63,7 @@ pub use traits::{
     RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
-pub use validation::{check_rps, MAX_RPS, MIN_RPS};
+pub use validation::{check_metrics_url, check_rps, MAX_RPS, MIN_RPS};
 
 #[cfg(test)]
 mod tests {
@@ -129,7 +135,7 @@ mod tests {
     fn metrics_summary_default() {
         let s = MetricsSummary::default();
         assert_eq!(s.total_requests, 0);
-        assert_eq!(s.error_rate, 0.0);
+        assert_eq!(s.error_rate, None);
     }
 
     // Compile test: RequestScheduler requires Send (for timer thread architecture).

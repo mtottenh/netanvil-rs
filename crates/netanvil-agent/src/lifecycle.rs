@@ -83,7 +83,7 @@ pub(crate) struct Owner {
     pub lease: Duration,
     /// When this node accepted the test. Its reports count from then.
     pub accepted: Instant,
-    /// Lasts until the lease ends.
+    /// Lasts until the lease ends. Also limits the number of requests.
     permit: SendPermit,
 }
 
@@ -104,6 +104,8 @@ impl Owner {
 pub(crate) struct Outcome {
     pub result: Option<TestResult>,
     pub error: Option<String>,
+    /// The error is one of the configuration.
+    pub invalid: bool,
 }
 
 impl Node {
@@ -154,6 +156,13 @@ impl Test {
         }
     }
 
+    /// Takes effect at once, unlike a rate.
+    pub fn allow_requests(&self, total: Option<u64>) {
+        if let (Some(owner), Some(total)) = (&self.owner, total) {
+            owner.permit.allow_requests(total);
+        }
+    }
+
     /// The leader has received the report from this time after the test was
     /// accepted. Has no effect once the lease has ended.
     pub fn renew_lease(&mut self, heard: Duration) {
@@ -190,8 +199,10 @@ impl Test {
     fn finish(&mut self, outcome: Outcome) {
         self.phase = TestPhase::Finished;
         self.gate = None;
+        let abandoned = self.abandoned_because.take();
         self.outcome = Some(Outcome {
-            error: self.abandoned_because.take().or(outcome.error),
+            invalid: outcome.invalid && abandoned.is_none(),
+            error: abandoned.or(outcome.error),
             ..outcome
         });
     }
@@ -210,8 +221,8 @@ impl Test {
                 None => Some("stopped before the test started".into()),
             };
             self.finish(Outcome {
-                result: None,
                 error,
+                ..Default::default()
             });
         } else {
             let _ = self.commands.send(WorkerCommand::Stop);
@@ -499,6 +510,9 @@ impl Agent {
             let Some(result) = run_unless_abandoned(config, hooks, begin_run) else {
                 return;
             };
+            if let Ok(result) = &result {
+                shared_state.complete(result);
+            }
             if !agent.record_outcome(number, result, &error_tx) {
                 return;
             }
@@ -521,8 +535,8 @@ impl Agent {
                 let error = format!("spawn test thread: {e}");
                 if let Some(test) = self.lock().unfinished(number) {
                     test.finish(Outcome {
-                        result: None,
                         error: Some(error.clone()),
+                        ..Default::default()
                     });
                 }
                 return Err(StartError::Failed(error));
@@ -560,6 +574,7 @@ impl Agent {
                         )
                     }),
                     result: Some(result),
+                    ..Default::default()
                 },
                 None,
             ),
@@ -567,6 +582,7 @@ impl Agent {
                 Outcome {
                     result: None,
                     error: Some(e.to_string()),
+                    invalid: matches!(e, NetAnvilError::Config(_)),
                 },
                 Some(e),
             ),

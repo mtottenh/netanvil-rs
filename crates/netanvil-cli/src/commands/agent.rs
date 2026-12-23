@@ -1,10 +1,11 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 
 use netanvil_agent::AgentServer;
 use netanvil_core::isolation::{self, CoreLayout};
 
 use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
-use crate::parsing::parse_millis;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -17,8 +18,8 @@ pub fn run(
     exposure: Exposure,
     isolate_cpus: bool,
     max_plugin_memory: Option<u32>,
-    max_plugin_load_timeout: &str,
-    max_plugin_call_timeout: &str,
+    max_plugin_load_timeout: Duration,
+    max_plugin_call_timeout: Duration,
 ) -> Result<()> {
     let artifact_dir = exposure.artifact_dir()?;
     let metrics_token = metrics_access.load()?;
@@ -62,8 +63,8 @@ pub fn run(
 
     let mut max = server.max_plugin_limits();
     max.memory_mb = max_plugin_memory.unwrap_or(max.memory_mb);
-    max.load_timeout_ms = parse_millis("--max-plugin-load-timeout", max_plugin_load_timeout)?;
-    max.call_timeout_ms = parse_millis("--max-plugin-call-timeout", max_plugin_call_timeout)?;
+    max.load_timeout_ms = max_plugin_load_timeout.as_millis().try_into()?;
+    max.call_timeout_ms = max_plugin_call_timeout.as_millis().try_into()?;
     tracing::info!(?max, "limits for plugins");
     server.set_max_plugin_limits(max);
 

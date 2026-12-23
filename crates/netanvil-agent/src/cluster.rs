@@ -146,6 +146,7 @@ async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Va
         return Err(wrong_phase("start", test));
     }
     // Before the go-ahead, so that the first request already has this rate.
+    test.allow_requests(request.max_requests);
     let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
     if test.commands.send(rate).is_err() || !test.begin() {
         return Err(wrong_phase("start", test));
@@ -163,6 +164,7 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     if !running || test.commands.send(rate).is_err() {
         return Err(wrong_phase("change the rate", test));
     }
+    test.allow_requests(request.max_requests);
     test.last_seq = request.seq;
     Ok(done())
 }
@@ -182,6 +184,7 @@ async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
             false => test.phase,
         },
         error: test.outcome.as_ref().and_then(|o| o.error.clone()),
+        invalid: test.outcome.as_ref().is_some_and(|o| o.invalid),
         workers: test.workers,
         window: test.progress.latest(),
     }))
@@ -210,18 +213,11 @@ async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> 
 fn node_result(r: &TestResult) -> NodeResult {
     NodeResult {
         duration_secs: r.duration.as_secs_f64(),
-        counts: Counts {
-            requests: r.total_requests,
-            errors: r.total_errors,
-            timeouts: r.timeouts,
-            generator_errors: r.generator_errors,
-            in_flight_drops: r.saturation.in_flight_drops,
-            bytes_sent: r.total_bytes_sent,
-            bytes_received: r.total_bytes_received,
-        },
+        counts: r.counts,
         abandoned_requests: r.abandoned_requests,
         packets: r.packets(),
         histograms: r.histograms.clone(),
+        header_counts: r.response_header_values.clone(),
         saturation: r.saturation.clone(),
     }
 }

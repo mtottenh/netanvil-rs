@@ -154,7 +154,7 @@ fn make_config(server: &TestServer, rps: f64, duration: Duration, cores: usize) 
         rate: RateConfig::Static { rps },
         num_cores: cores,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -242,7 +242,7 @@ fn step_rate_changes_throughput() {
         },
         num_cores: 2,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -276,7 +276,7 @@ fn error_endpoint_tracks_errors() {
         rate: RateConfig::Static { rps: 100.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -295,9 +295,9 @@ fn error_endpoint_tracks_errors() {
         "all requests to /error should be counted as errors"
     );
     assert!(
-        result.error_rate > 0.9,
-        "error rate should be ~100%, got {:.1}%",
-        result.error_rate * 100.0
+        result.error_rate > Some(0.9),
+        "error rate should be ~100%, got {:?}",
+        result.error_rate
     );
     let server_count = server.request_count();
     assert!(server_count > 100, "server should have received requests");
@@ -313,7 +313,7 @@ fn latency_reflects_server_delay() {
         rate: RateConfig::Static { rps: 50.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -328,7 +328,7 @@ fn latency_reflects_server_delay() {
     assert!(result.total_requests > 50);
     // Server adds 50ms delay — p50 should be at least 30ms
     assert!(
-        result.latency_p50 >= Duration::from_millis(30),
+        result.latency_p50 >= Some(Duration::from_millis(30)),
         "p50 should reflect server delay: {:?}",
         result.latency_p50
     );
@@ -348,7 +348,7 @@ fn coordinated_omission_detected_with_intermittent_delays() {
         rate: RateConfig::Static { rps: 200.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -363,13 +363,13 @@ fn coordinated_omission_detected_with_intermittent_delays() {
     assert!(result.total_requests > 300);
     // p50 should be fast (most requests are instant)
     assert!(
-        result.latency_p50 < Duration::from_millis(50),
+        result.latency_p50.unwrap() < Duration::from_millis(50),
         "p50 should be fast for non-delayed requests: {:?}",
         result.latency_p50
     );
     // p99 should reflect the periodic delays + queue buildup
     assert!(
-        result.latency_p99 > Duration::from_millis(10),
+        result.latency_p99 > Some(Duration::from_millis(10)),
         "p99 should show impact of periodic delays: {:?}",
         result.latency_p99
     );
@@ -390,7 +390,7 @@ fn poisson_scheduler_generates_load_at_target_rate() {
         scheduler: SchedulerConfig::Poisson { seed: Some(42) },
         num_cores: 2,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -428,7 +428,7 @@ fn custom_headers_reach_the_server() {
         ],
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -476,7 +476,7 @@ fn http_method_is_configurable() {
         rate: RateConfig::Static { rps: 50.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -510,7 +510,7 @@ fn error_threshold_zero_ignores_http_errors() {
         num_cores: 1,
         error_status_threshold: 0, // only transport errors count
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -542,7 +542,7 @@ fn error_threshold_500_only_counts_server_errors() {
         num_cores: 1,
         error_status_threshold: 500, // only 5xx count
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -575,7 +575,7 @@ fn error_threshold_default_counts_4xx_and_5xx() {
         num_cores: 1,
         // error_status_threshold defaults to 400
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),

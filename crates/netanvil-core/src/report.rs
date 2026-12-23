@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::coordinator::ProgressUpdate;
 use crate::result::TestResult;
-use netanvil_types::{SaturationAssessment, SaturationInfo, ServerSignal};
+use netanvil_types::{ClientSignal, SaturationAssessment, SaturationInfo, ServerSignal};
 
 /// A formatted report of test results.
 ///
@@ -26,16 +26,20 @@ impl fmt::Display for Report<'_> {
 
         writeln!(f)?;
         writeln!(f, "\u{2501}\u{2501}\u{2501} Results \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}")?;
-        if r.stuck_threads > 0 {
-            writeln!(
-                f,
-                "  INCOMPLETE: {} threads did not stop, their last requests are missing",
-                r.stuck_threads
-            )?;
-        }
         writeln!(f, "  Duration:        {:>10.2?}", r.duration)?;
         writeln!(f, "  Total requests:  {:>10}", r.total_requests)?;
         writeln!(f, "  Total errors:    {:>10}", r.total_errors)?;
+        for (count, what) in [
+            (r.rejected, "answered with an error"),
+            (r.not_connected, "no connection"),
+            (r.timeouts, "timed out"),
+            (r.broken, "exchange failed"),
+            (r.client_errors, "client-side failure"),
+        ] {
+            if count > 0 {
+                writeln!(f, "    {count:>23}  {what}")?;
+            }
+        }
         if r.generator_errors > 0 {
             writeln!(
                 f,
@@ -44,13 +48,33 @@ impl fmt::Display for Report<'_> {
             )?;
         }
         writeln!(f, "  Request rate:    {:>10.1} req/s", r.request_rate)?;
-        writeln!(f, "  Error rate:      {:>10.2}%", r.error_rate * 100.0)?;
+        let error_rate = match r.error_rate {
+            Some(rate) => format!("{:>10.2}% of the requests with an outcome", rate * 100.0),
+            None => format!("{:>11}", "n/a"),
+        };
+        writeln!(f, "  Error rate:      {error_rate}")?;
         writeln!(f)?;
-        writeln!(f, "  Latency:")?;
-        writeln!(f, "    p50:           {:>10.2?}", r.latency_p50)?;
-        writeln!(f, "    p90:           {:>10.2?}", r.latency_p90)?;
-        writeln!(f, "    p99:           {:>10.2?}", r.latency_p99)?;
-        writeln!(f, "    max:           {:>10.2?}", r.latency_max)?;
+        writeln!(f, "  Latency of successful requests:")?;
+        writeln!(
+            f,
+            "    p50:           {:>10}",
+            format_latency(r.latency_p50)
+        )?;
+        writeln!(
+            f,
+            "    p90:           {:>10}",
+            format_latency(r.latency_p90)
+        )?;
+        writeln!(
+            f,
+            "    p99:           {:>10}",
+            format_latency(r.latency_p99)
+        )?;
+        writeln!(
+            f,
+            "    max:           {:>10}",
+            format_latency(r.latency_max)
+        )?;
         if r.latency_overflow_count > 0 {
             writeln!(
                 f,
@@ -60,10 +84,26 @@ impl fmt::Display for Report<'_> {
         }
         writeln!(f)?;
         writeln!(f, "  Service time (without client-side delay):")?;
-        writeln!(f, "    p50:           {:>10.2?}", r.service_time_p50)?;
-        writeln!(f, "    p90:           {:>10.2?}", r.service_time_p90)?;
-        writeln!(f, "    p99:           {:>10.2?}", r.service_time_p99)?;
-        writeln!(f, "    max:           {:>10.2?}", r.service_time_max)?;
+        writeln!(
+            f,
+            "    p50:           {:>10}",
+            format_latency(r.service_time_p50)
+        )?;
+        writeln!(
+            f,
+            "    p90:           {:>10}",
+            format_latency(r.service_time_p90)
+        )?;
+        writeln!(
+            f,
+            "    p99:           {:>10}",
+            format_latency(r.service_time_p99)
+        )?;
+        writeln!(
+            f,
+            "    max:           {:>10}",
+            format_latency(r.service_time_max)
+        )?;
 
         let in_flight_drops = r.saturation.in_flight_drops;
         if in_flight_drops > 0 || r.abandoned_requests > 0 {
@@ -82,6 +122,26 @@ impl fmt::Display for Report<'_> {
                     r.abandoned_requests
                 )?;
             }
+        }
+
+        for (header, counts) in &r.response_header_values {
+            writeln!(f)?;
+            writeln!(f, "  Values of {header}:")?;
+            for (value, count) in counts.most_common(10) {
+                writeln!(f, "    {count:>23}  {value}")?;
+            }
+        }
+        if r.md5_mismatches > 0 {
+            writeln!(f)?;
+            writeln!(f, "  MD5 mismatches:  {:>10}", r.md5_mismatches)?;
+        }
+        if r.event_log_drops > 0 {
+            writeln!(f)?;
+            writeln!(
+                f,
+                "  Event log:       {:>10} requests are missing",
+                r.event_log_drops
+            )?;
         }
 
         if let Some(loss) = r.packets().describe_loss() {
@@ -169,6 +229,10 @@ impl fmt::Display for Report<'_> {
     }
 }
 
+fn format_latency(latency: Option<Duration>) -> String {
+    latency.map_or("n/a".into(), |latency| format!("{latency:.2?}"))
+}
+
 /// Formats a single line of live progress for display during a test.
 pub struct ProgressLine<'a> {
     pub update: &'a ProgressUpdate,
@@ -187,8 +251,8 @@ impl fmt::Display for ProgressLine<'_> {
 
         // If significant bytes are flowing, show throughput alongside RPS
         let secs = u.elapsed.as_secs_f64().max(0.001);
-        let send_mbps = u.total_bytes_sent as f64 * 8.0 / secs / 1_000_000.0;
-        let recv_mbps = u.total_bytes_received as f64 * 8.0 / secs / 1_000_000.0;
+        let send_mbps = u.counts.bytes_sent as f64 * 8.0 / secs / 1_000_000.0;
+        let recv_mbps = u.counts.bytes_received as f64 * 8.0 / secs / 1_000_000.0;
         let has_throughput = send_mbps > 0.1 || recv_mbps > 0.1;
 
         if has_throughput {
@@ -197,18 +261,18 @@ impl fmt::Display for ProgressLine<'_> {
                 "[{remaining:>6} remaining]  {rps:>8.1} ops/s  |  {send:>7.1} Mbps send  |  total {total:>8}  errors {errors}",
                 rps = u.current_rps,
                 send = send_mbps,
-                total = u.total_requests,
-                errors = u.total_errors,
+                total = u.counts.requests,
+                errors = u.counts.errors,
             )?;
         } else {
-            let p99_ms = u.window.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0;
+            let p99_ms = u.window.latency_p99_ns.map(|ns| ns as f64 / 1e6);
+            let p99 = p99_ms.map_or("n/a".into(), |ms| format!("{ms:.1}ms"));
             write!(
                 f,
-                "[{remaining:>6} remaining]  {rps:>8.1} req/s  |  p99 {p99:>7.1}ms  |  total {total:>8}  errors {errors}",
+                "[{remaining:>6} remaining]  {rps:>8.1} req/s  |  p99 {p99:>9}  |  total {total:>8}  errors {errors}",
                 rps = u.current_rps,
-                p99 = p99_ms,
-                total = u.total_requests,
-                errors = u.total_errors,
+                total = u.counts.requests,
+                errors = u.counts.errors,
             )?;
         }
 
@@ -228,7 +292,10 @@ impl fmt::Display for ProgressLine<'_> {
 
 /// `None` if there is nothing to complain about.
 fn describe_assessment(s: &SaturationInfo) -> Option<String> {
-    const CLIENT: &str = "CLIENT SATURATED — add more cores or nodes";
+    let client = format!(
+        "CLIENT SATURATED — {}",
+        ClientSignal::describe_all(&s.client_signals)
+    );
     let server = if s.only_in_flight_limit() {
         "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
          were unanswered; if the server is just slow, raise --max-in-flight"
@@ -239,9 +306,9 @@ fn describe_assessment(s: &SaturationInfo) -> Option<String> {
     };
     match s.assessment {
         SaturationAssessment::Healthy => None,
-        SaturationAssessment::ClientSaturated => Some(CLIENT.to_string()),
+        SaturationAssessment::ClientSaturated => Some(client),
         SaturationAssessment::ServerSaturated => Some(server),
-        SaturationAssessment::BothSaturated => Some(format!("{CLIENT}\n{:19}{server}", "")),
+        SaturationAssessment::BothSaturated => Some(format!("{client}\n{:19}{server}", "")),
     }
 }
 

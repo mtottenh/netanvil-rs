@@ -1,0 +1,119 @@
+# Migration
+
+What has to be changed when upgrading, newest first. Changes that only add
+something are not listed.
+
+## Unreleased
+
+**Agents, leader daemons and control APIs need a token or certificates to listen on
+a network.** Without either, they only accept connections from the same machine, so
+a cluster that was started without these does not find its agents any more. Give
+agents and leader the same `--agent-token-file`, or use mTLS. The leader daemon
+and control API have `--api-token-file`. To go on without either, start agents with
+`--allow-unauthenticated-remote-control`.
+
+### Scripts that use `test` or `leader`
+
+- **Text results go to stdout.** They used to go to stderr. JSON results stay on
+  stdout.
+- **The log goes to stderr.** It used to go to stdout, where it was mixed with
+  JSON results. This also applies to `agent` and `leader-server`. The progress is
+  only shown as one changing line on a terminal, and otherwise as log messages.
+- **There are more exit codes**: 2 for wrong arguments or a wrong configuration,
+  which used to be 1, and 3 for a test that did not meet its criteria.
+- **A test in which no request succeeded ends with 3.** It used to end with 0.
+- **A test that was stopped through its control API ends with 1**, and so does one
+  whose event log or control trace could not be written completely.
+- The time limit for UDP and DNS requests is 5 seconds unless `--timeout` or
+  `request_timeout` says something else. It was 30 seconds.
+- With `--output json`, there is a document even if the test could not run. It
+  then only has an `error`. All results have a new field `verdict`, and those of
+  tests that failed have an `error`.
+- **Latencies are those of successful requests only.** They used to include
+  requests that failed, for example after waiting for the whole timeout, or at once
+  because a connection was refused. So they can be lower or higher than before for
+  the same target. Latency fields and `error_rate` in JSON are `null` if there is
+  nothing to calculate them from. They used to be 0.
+- **Requests that run into the connect timeout count as timeouts**, no longer as
+  failed connections, so `refusestop_threshold` does not include them.
+- **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as
+  the query was not answered. Only NOERROR and NXDOMAIN are not. They used to count
+  as successful.
+- **`leader` stops its agents when it is interrupted** with Ctrl-C or `kill`, prints
+  the result so far, and ends with 1. It used to end at once, and the agents went on
+  without it. Interrupt it twice for that.
+
+### Arguments
+
+| Before | Now |
+|---|---|
+| `--rate-mode pid` with `--pid-metric M --pid-target V` | `--rate-mode adaptive --setpoint M=V`. The old form has been an error for a while |
+| `--pid-kp`, `--pid-ki`, `--pid-kd` | `--gains KP,KI,KD`. The units have changed, see netanvil-rate-control(7), so the old values must not be used again |
+| `--rate-mode ramp` | `--rate-mode adaptive`, which takes the same `--ramp-*` options |
+| `--pid-min-rps`, `--pid-max-rps`, `--pid-autotune-duration` | `--min-rps`, `--max-rps`, `--autotune-duration`. The old names still work |
+| `--pid-constraint` | `--limit`. The old name still works, and now has an effect |
+| `--rate-config FILE` without `--rate-mode` | The same with `--rate-mode adaptive`. The file was ignored. It has to contain an `Adaptive` configuration |
+| `--url host:port`, without a scheme | Add `http://`. Other protocols always needed a scheme |
+| `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. The name and password were not sent, without a message. Redis takes `--redis-password-file` |
+| `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
+
+These were ignored and are errors now:
+
+- Options for another protocol than that of the target, such as `--method` with
+  `tcp://` or `--payload` with `dns://`. With their default value, they are
+  accepted.
+- Options for another rate mode, such as `--latency-limit` without `--rate-mode
+  adaptive`, `--rps` with `--rate-mode step`, or any of them with `--rate-config`.
+- `--persistent-ratio` and `--conn-lifetime` without `--connection-policy mixed`,
+  `--delimiter` without `--framing delimiter`, and options that describe requests
+  together with a plugin that generates them.
+- `--plugin-type` without `--plugin`, and `--event-sample-rate` without
+  `--event-log-dir`.
+- Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
+  other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
+  `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
+  `maerts`, and `--error-rate` other than with `rr` and `crr`.
+- `--target-*` without an `https://` target or a plugin.
+- `--api-token-file` without `--api-port`, and `--metrics-token-file` of `leader`
+  without `--metrics-port`.
+- `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
+  limit of one's own that takes their place.
+- A limit or setpoint for an `external:` signal that nothing provides.
+- More than one of `--payload`, `--payload-hex` and `--payload-file`.
+
+These were ignored and have an effect now:
+
+- `--payload`, `--payload-hex` and `--payload-file` for HTTP targets are the body.
+- `--delimiter` of `leader`.
+
+`--mode stream`, `maerts` and `bidir` without a size and payload transfer 65,535
+bytes per request instead of none. The modes `echo`, `rr` and `crr` without a
+payload and size are errors, as such a test would transfer nothing.
+
+HTTP methods in lower case, such as `--method get`, are errors. They were sent as
+they are, and `get` is not `GET` for a server.
+
+### Configurations and submitted tests
+
+- The errors above also apply to JSON: `TestConfig` and `TestSpec` with options that
+  have no effect are refused. That is `tls_client` without an `https://` target or a
+  plugin, `control_trace` without an adaptive rate, `method` with a plugin, everything
+  that is only for another protocol, such as `method` and `error_status_threshold` for
+  a `udp://` target, and in the section of the protocol:
+  - TCP: `framing` other than `raw` and `expect_response: false` except in mode
+    `echo`, `request_size` in `echo` and `maerts`, `response_size` in `echo` and
+    `stream`, `payload_hex` in `maerts`, `latency_us` and `error_rate` as on the
+    command line. The size of the messages in `echo` is that of the payload, so
+    leave the sizes at 0. In `rr` and `crr`, `payload_hex` needs a `request_size`:
+    without one, nothing of the payload would be sent.
+  - UDP: `max_sockets`, and a `loss_timeout` other than 1 second, with `sequenced`
+    matching or without `expect_response`.
+- Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
+  leader and `netanvil-cli test` do.
+- The leader daemon removes passwords and private keys from the tests that older
+  releases have stored.
+- Queued tests that contain a password or a private key fail if the leader daemon
+  is restarted, as those are no longer stored.
+- Leader and agents have to be of the same release.
+- In Rust, `TestSpec` and the types for its rate are in `netanvil_types::spec`,
+  and `generator_factory` of `netanvil-http` takes the body as another argument.

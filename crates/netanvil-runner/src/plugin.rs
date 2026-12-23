@@ -32,9 +32,22 @@ static JS_ALLOWED: AtomicBool = AtomicBool::new(false);
 /// interrupt some of its functions, and ends the process when others need too
 /// much memory. So this is for processes where whoever starts the tests also
 /// owns the process. The other plugin runtimes need no such permission.
+///
+/// Fails if this build does not support JavaScript.
 #[cfg(feature = "v8")]
-pub fn allow_js_plugins() {
+pub fn allow_js_plugins() -> Result<()> {
     JS_ALLOWED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(not(feature = "v8"))]
+pub fn allow_js_plugins() -> Result<()> {
+    Err(load_error(PluginType::Js, no_javascript()))
+}
+
+#[cfg(not(feature = "v8"))]
+fn no_javascript() -> PluginError {
+    PluginError::Init("JavaScript support is not built in; rebuild with `--features v8`".into())
 }
 
 /// Build the generator factory for a plugin, for any protocol.
@@ -76,9 +89,7 @@ pub(crate) fn factory<S: PluginSpec>(
             per_core(move || netanvil_plugin_v8::V8Generator::with_setup(&script, setup.clone()))
         }
         #[cfg(not(feature = "v8"))]
-        PluginType::Js => Err(PluginError::Init(
-            "JavaScript support is not built in; rebuild with `--features v8`".into(),
-        )),
+        PluginType::Js => Err(no_javascript()),
         PluginType::Hybrid => Err(PluginError::Init("hybrid plugins only support HTTP".into())),
     }
     .map_err(load_error)

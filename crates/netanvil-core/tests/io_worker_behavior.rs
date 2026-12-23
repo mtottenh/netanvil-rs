@@ -152,9 +152,9 @@ fn queued(n: usize) -> flume::Receiver<ScheduledRequest> {
 fn outcomes(snapshots: &[MetricsSnapshot]) -> (u64, u64, u64, u64) {
     snapshots.iter().fold((0, 0, 0, 0), |t, s| {
         (
-            t.0 + s.total_requests,
-            t.1 + s.total_errors,
-            t.2 + s.in_flight_drops,
+            t.0 + s.counts.requests,
+            t.1 + s.counts.errors,
+            t.2 + s.counts.in_flight_drops,
             t.3 + s.abandoned_requests,
         )
     })
@@ -241,7 +241,7 @@ fn io_worker_fires_requests_from_channel() {
     // Collect all metrics
     let mut total = 0u64;
     while let Ok(snap) = metrics_rx.try_recv() {
-        total += snap.total_requests;
+        total += snap.counts.requests;
     }
 
     assert_eq!(total, n, "every request must be executed");
@@ -454,7 +454,7 @@ fn io_worker_sends_periodic_metrics_snapshots() {
     let mut total_requests = 0u64;
     while let Ok(snap) = metrics_rx.try_recv() {
         snapshot_count += 1;
-        total_requests += snap.total_requests;
+        total_requests += snap.counts.requests;
     }
 
     assert!(
@@ -587,7 +587,7 @@ fn an_overloaded_worker_still_completes_requests_and_reports() {
     );
     for report in driver.join().unwrap() {
         let report = report.expect("report while overloaded");
-        assert!(report.total_requests > 0, "requests must keep completing");
+        assert!(report.counts.requests > 0, "requests must keep completing");
         // Work that cannot be done stays in the channel.
         assert!(report.in_flight_count < 100, "{}", report.in_flight_count);
     }
@@ -869,7 +869,7 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     let (mut finished, mut abandoned) = ([0, 0], [0, 0]);
     for report in metrics_rx.drain() {
         let phase = usize::from(!report.warmup);
-        finished[phase] += report.total_requests;
+        finished[phase] += report.counts.requests;
         abandoned[phase] += report.abandoned_requests;
     }
     assert!(finished[0] >= 1, "{finished:?}");

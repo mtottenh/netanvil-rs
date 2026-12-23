@@ -67,26 +67,10 @@ impl Destinations {
     pub(crate) fn servers(&self) -> Option<Vec<Server>> {
         let this = self.clone();
         within(LOOKUP_TIME, move || {
-            let mut servers: BTreeMap<Vec<SocketAddr>, Server> = BTreeMap::new();
-            for (target, share) in &this.targets {
+            by_server(this.targets.iter().map(|(target, share)| {
                 let addrs = this.addrs(target).unwrap_or_default();
-                if addrs.is_empty() {
-                    continue;
-                }
-                // Name servers often change the order with every answer.
-                let mut any_order = addrs.clone();
-                any_order.sort_unstable();
-                let server = servers.entry(any_order).or_insert_with(|| Server {
-                    targets: Vec::new(),
-                    addrs,
-                    share: 0.0,
-                });
-                server.targets.push(target.clone());
-                server.share += share;
-            }
-            let mut servers: Vec<_> = servers.into_values().collect();
-            servers.sort_by(|a, b| b.share.total_cmp(&a.share));
-            servers
+                (target.clone(), *share, addrs)
+            }))
         })
     }
 
@@ -113,6 +97,29 @@ impl Destinations {
         }
         Some(addrs)
     }
+}
+
+/// Join the targets that have the same addresses.
+fn by_server(targets: impl Iterator<Item = (Target, f64, Vec<SocketAddr>)>) -> Vec<Server> {
+    let mut servers: BTreeMap<Vec<SocketAddr>, Server> = BTreeMap::new();
+    for (target, share, addrs) in targets {
+        if addrs.is_empty() {
+            continue;
+        }
+        // Name servers often change the order with every answer.
+        let mut any_order = addrs.clone();
+        any_order.sort_unstable();
+        let server = servers.entry(any_order).or_insert_with(|| Server {
+            targets: Vec::new(),
+            addrs,
+            share: 0.0,
+        });
+        server.targets.push(target);
+        server.share += share;
+    }
+    let mut servers: Vec<_> = servers.into_values().collect();
+    servers.sort_by(|a, b| b.share.total_cmp(&a.share));
+    servers
 }
 
 impl Target {
@@ -217,6 +224,27 @@ mod tests {
         // It has no address of the other kind.
         config.connections.dns_mode = Some(DnsMode::V6);
         assert_eq!(servers(&config), []);
+        config.targets = vec!["http://[2001:db8::1]/".into()];
+        assert_eq!(servers(&config).len(), 1);
+        config.connections.dns_mode = Some(DnsMode::V4);
+        assert_eq!(servers(&config), []);
+    }
+
+    #[test]
+    fn the_order_of_addresses_does_not_make_another_server() {
+        let target = |url, addrs: [&str; 2]| {
+            let target = Target::parse(url, Protocol::Http).unwrap();
+            (target, 0.5, addrs.map(|a| a.parse().unwrap()).to_vec())
+        };
+        let (one, two) = ("192.0.2.1:80", "192.0.2.2:80");
+        let targets = [
+            target("http://a.example/", [two, one]),
+            target("http://b.example/", [one, two]),
+        ];
+        let servers = by_server(targets.into_iter());
+        assert_eq!((servers.len(), servers[0].share), (1, 1.0));
+        // Connections go to the first one that the first name has.
+        assert_eq!(servers[0].addrs[0].to_string(), two);
     }
 
     #[test]

@@ -57,7 +57,9 @@ pub(crate) fn check(
         }
         warnings.extend(match config.protocol_kind() {
             Protocol::Udp | Protocol::Dns => udp_ports(&needs, &ports),
-            Protocol::Http | Protocol::Tcp | Protocol::Redis => tcp_ports(&needs, &ports, machine),
+            Protocol::Http | Protocol::Tcp | Protocol::Redis => {
+                tcp_ports(&needs, &ports, machine, Destinations::servers)
+            }
         });
     }
     if let Some(quota) = machine.cpu_quota() {
@@ -242,7 +244,13 @@ fn udp_ports(needs: &Needs, ports: &LocalPorts) -> Option<String> {
     })
 }
 
-fn tcp_ports(needs: &Needs, ports: &LocalPorts, machine: &Machine) -> Option<String> {
+/// `servers` can take a while, and is only called if the answer matters.
+fn tcp_ports(
+    needs: &Needs,
+    ports: &LocalPorts,
+    machine: &Machine,
+    servers: impl FnOnce(&Destinations) -> Option<Vec<Server>>,
+) -> Option<String> {
     let destinations = needs.destinations?;
     let abandoned = match needs.abandons_connections() {
         true => needs.load.requests,
@@ -255,7 +263,7 @@ fn tcp_ports(needs: &Needs, ports: &LocalPorts, machine: &Machine) -> Option<Str
     if abandoned.max(closed).max(allowed) <= ports.available() as f64 {
         return None;
     }
-    let servers = destinations.servers()?;
+    let servers = servers(destinations)?;
     servers.iter().find_map(|server| {
         let ports = PortsFor { server, ports };
         abandoned_connections(needs, &ports)
@@ -510,6 +518,47 @@ mod tests {
         assert!(warning.contains("may have 32000 connections"), "{warning}");
         config.targets.pop();
         assert!(about_ports(&config, 80).is_none());
+    }
+
+    #[test]
+    fn names_are_only_looked_up_if_the_ports_could_run_out() {
+        let fixture = Fixture::new(PORTS);
+        let machine = fixture.machine();
+        let looked_up = |policy, limit, rps| {
+            let mut config = config(FAR, policy, rps, 60);
+            config.connections.max_connections_per_core = limit;
+            let destinations = Destinations::of(&config);
+            let mut needs = needs(&config, 100, (0, 0));
+            needs.destinations = destinations.as_ref();
+            let asked = std::cell::Cell::new(false);
+            let ports = machine.local_ports().unwrap();
+            tcp_ports(&needs, &ports, &machine, |_| {
+                asked.set(true);
+                None
+            });
+            asked.get()
+        };
+        assert!(!looked_up(ConnectionPolicy::KeepAlive, None, 1e6));
+        assert!(!looked_up(ConnectionPolicy::KeepAlive, Some(282), 1e6));
+        assert!(looked_up(ConnectionPolicy::KeepAlive, Some(283), 1e6));
+        for policy in [ConnectionPolicy::AlwaysNew, ConnectionPolicy::NoReuse] {
+            assert!(!looked_up(policy.clone(), None, 470.0));
+            assert!(looked_up(policy, None, 471.0));
+        }
+    }
+
+    #[test]
+    fn a_short_peak_does_not_last_a_minute() {
+        let mut config = config(FAR, ConnectionPolicy::AlwaysNew, 1.0, 60);
+        config.targets.push(ALSO_FAR.into());
+        // 20,000 connections to each of the two.
+        let step = |at, rps| (Duration::from_secs(at), rps);
+        config.rate = RateConfig::Step {
+            steps: vec![step(0, 2_000.0), step(20, 1.0)],
+        };
+        assert_eq!(about_ports(&config, 2), None);
+        config.targets.pop();
+        assert!(about_ports(&config, 2).is_some());
     }
 
     #[test]

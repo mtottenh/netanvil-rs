@@ -1,0 +1,19 @@
+[package]
+name = "netanvil-topology"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CPUs, caches and memory nodes of this machine, and which CPUs a thread may use"
+
+[features]
+# Made-up machines, for tests of other crates. Enable it in dev-dependencies only.
+testing = ["dep:tempfile"]
+
+[dependencies]
+libc = { workspace = true }
+tempfile = { version = "3", optional = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

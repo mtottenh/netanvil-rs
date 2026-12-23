@@ -2870,6 +2870,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "netanvil-topology"
+version = "0.1.36"
+dependencies = [
+ "libc",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "netanvil-types"
 version = "0.1.36"
 dependencies = [

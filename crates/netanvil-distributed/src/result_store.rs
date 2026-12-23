@@ -509,6 +509,7 @@ mod tests {
             completed_at: None,
             config_summary: "test".into(),
             error: None,
+            invalid: false,
         }
     }
 

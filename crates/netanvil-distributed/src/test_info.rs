@@ -132,6 +132,10 @@ pub struct TestInfo {
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether that is a mistake in the test itself, which the agents noticed
+    /// before they sent anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid: bool,
 }
 
 /// ISO 8601 timestamp from SystemTime (no chrono dependency).

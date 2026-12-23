@@ -4,8 +4,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 
-use netanvil_distributed::{LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue};
+use netanvil_distributed::{
+    LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
+};
 use netanvil_types::TestSpec;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::access::{AgentCredentials, MetricsAccess};
 use crate::output::{self, Failure, OutputArgs, Progress};
@@ -24,6 +27,9 @@ pub fn run(
     config.validate().map_err(Failure::usage)?;
     super::check_signals(&config, false).map_err(Failure::usage)?;
 
+    metrics_access
+        .check_used(metrics_port)
+        .map_err(Failure::usage)?;
     let metrics_token = metrics_access.load().map_err(Failure::usage)?;
     let (tls, token) = agents
         .load(&workers, metrics_token.as_ref())
@@ -76,6 +82,8 @@ pub fn run(
         leader_metrics: leader_metrics.clone(),
     };
 
+    let (cancelled_queue, cancelled_id) = (queue.clone(), test_id.clone());
+
     // Clone for use after the async block.
     let result_queue = queue.clone();
     let result_test_id = test_id.clone();
@@ -86,7 +94,8 @@ pub fn run(
         .build()
         .context("failed to create tokio runtime")?;
 
-    rt.block_on(async move {
+    let abandoned = rt.block_on(async move {
+        let mut signals = Signals::new()?;
         let scheduler = scheduler_queue.run_scheduler(queue_config);
         tokio::pin!(scheduler);
 
@@ -127,19 +136,41 @@ pub fn run(
             }
         };
 
-        // Run all concurrently; progress_poll completes when test finishes.
-        tokio::select! {
-            _ = &mut scheduler => {},
-            _ = &mut metrics_future => {},
-            _ = progress_poll => {},
-        }
-        shown.end();
-    });
+        // The test then ends like any other, with a result.
+        let interrupted = async {
+            signals.next().await;
+            tracing::warn!(
+                "stopping the agents; to leave at once, interrupt this again: the agents then \
+                 stop when they notice that this leader is gone"
+            );
+            cancelled_queue.cancel(&cancelled_id);
+            signals.next().await;
+        };
 
-    let error = result_queue
-        .get_info(&result_test_id)
-        .and_then(|info| info.error)
-        .map(|error| explain(&error, is_open));
+        // Run all concurrently; progress_poll completes when test finishes.
+        let abandoned = tokio::select! {
+            _ = &mut scheduler => false,
+            _ = &mut metrics_future => false,
+            _ = progress_poll => false,
+            _ = interrupted => true,
+        };
+        shown.end();
+        anyhow::Ok(abandoned)
+    })?;
+    if abandoned {
+        return Err(anyhow!("interrupted; the agents may still be busy for a while").into());
+    }
+
+    let info = result_queue.get_info(&result_test_id);
+    let info = info.context("the test is not known any more")?;
+    let error = match info.status {
+        TestStatus::Cancelled => Some(anyhow!("the test was stopped by a signal")),
+        _ => info.error.map(|error| explain(&error, is_open)),
+    };
+    let error = match error {
+        Some(error) if info.invalid => return Err(Failure::usage(error)),
+        error => error,
+    };
     // A test that lost an agent has a result, too.
     let Some(result) = result_queue.get_result(&result_test_id) else {
         let error = error.unwrap_or_else(|| anyhow!("the test ended without a result"));
@@ -150,6 +181,27 @@ pub fn run(
         .clone()
         .context("the result was not judged")?;
     output::finish(&result, &verdict, error, output.format)
+}
+
+/// What asks this program to end: Ctrl-C and `kill`.
+struct Signals([Signal; 2]);
+
+impl Signals {
+    fn new() -> anyhow::Result<Self> {
+        let of = |kind| signal(kind).context("cannot wait for signals");
+        Ok(Self([
+            of(SignalKind::interrupt())?,
+            of(SignalKind::terminate())?,
+        ]))
+    }
+
+    async fn next(&mut self) {
+        let [interrupt, terminate] = &mut self.0;
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    }
 }
 
 /// `is_open` is whether the agents were contacted without any credentials.

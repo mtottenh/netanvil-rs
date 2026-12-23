@@ -243,7 +243,63 @@ fn a_broken_plugin_is_a_wrong_argument() {
         let result = ended.json();
         let error = result["error"].as_str().unwrap();
         assert!(error.contains("failed to load"), "{error}");
+
+        // There, the agents are the ones who notice.
+        let _alone = alone();
+        let workers = |other: &str| format!("{}{other}", start_agent(None));
+        for (workers, code) in [
+            (workers(""), 2),
+            (workers(&format!(",{}", start_agent(None))), 2),
+            // This has nothing to do with the arguments.
+            (workers(",127.0.0.1:1"), 1),
+        ] {
+            let ended = run(&format!(
+                "leader --workers {workers} --url http://127.0.0.1:1/ --output json --plugin {}",
+                path.display()
+            ));
+            assert_eq!(ended.code, code, "{}", ended.stderr);
+            let error = ended.json()["error"].to_string();
+            assert_eq!(error.contains("failed to load"), code == 2, "{error}");
+        }
     }
+}
+
+#[test]
+fn arguments_that_would_be_ignored_or_cannot_work_are_wrong() {
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "0123456789abcdef0123456789abcdef").unwrap();
+    let token = token.display();
+    let field = "--external-metrics-field load";
+    for (command, expected) in [
+        (
+            format!("test --api-token-file {token}"),
+            "--api-token-file has no effect without --api-port",
+        ),
+        (
+            format!("leader --workers 127.0.0.1:1 --metrics-token-file {token}"),
+            "--metrics-token-file has no effect without --metrics-port",
+        ),
+        (
+            format!("test --external-metrics-url http://me:c2VjcmV0@127.0.0.1:1/ {field}"),
+            "--external-metrics-url): a user name or password is not supported",
+        ),
+        (
+            format!("test --external-metrics-url https://127.0.0.1:1/ {field}"),
+            "only http:// is supported",
+        ),
+    ] {
+        let ended = run(&format!(
+            "{command} --url http://{} --output json",
+            server.addr
+        ));
+        assert_eq!(ended.code, 2, "{command}: {}", ended.stderr);
+        let error = ended.json()["error"].to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("c2VjcmV0") && !ended.stderr.contains("c2VjcmV0"));
+    }
+    assert_eq!(server.connections(), 0);
 }
 
 #[test]
@@ -362,14 +418,18 @@ fn a_target_that_fills_the_in_flight_limit_does_not_pass() {
     let _alone = alone();
     // Those that wait are too few to fail the first two.
     let criteria = [
-        "latency-p90 < 200",
-        "error-rate <= 10",
+        "latency-p40 < 200",
+        "error-rate <= 60",
         "latency-p10 < 1000",
     ];
     for (load, answers, limit) in [
-        // The default limit is 4096 per core.
-        ("--rps 8000 --duration 6s", 40_000, 4096),
-        ("--rps 200 --duration 2s --max-in-flight 5", 200, 5),
+        // The default limit is 4096 per core. Some of these wait for a connection.
+        (
+            "--rps 1000 --duration 9s --connect-timeout 30s",
+            3_000,
+            4096,
+        ),
+        ("--rps 400 --duration 2s --max-in-flight 5", 200, 5),
     ] {
         let agent = start_agent(None);
         for command in ["test".into(), format!("leader --workers {agent}")] {
@@ -459,6 +519,74 @@ fn a_test_that_is_stopped_does_not_pass() {
     assert!(result["total_requests"].as_u64().unwrap() > 0);
     assert!(result["error"].as_str().unwrap().contains("stopped"));
     assert_eq!(result["verdict"]["passed"], false);
+}
+
+/// Ends a leader with `signal` once its test runs. Returns how it ended and the
+/// address of its agent.
+fn interrupt_leader(target: SocketAddr, signals: usize, signal: libc::c_int) -> (Ended, String) {
+    use std::io::{BufRead, BufReader};
+    let agent = start_agent(None);
+    let mut child = cli(&format!(
+        "leader --workers {agent} --url http://{target}/ --rps 50 --duration 1m --cores 1 \
+         --output json"
+    ))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut seen = String::new();
+    for i in 0..signals {
+        let expected = [" RPS target | ", "stopping the agents"][i];
+        let line = log.find(|line| line.as_ref().unwrap().contains(expected));
+        seen += &line.expect("the leader ended too early").unwrap();
+        let pid = child.id().try_into().unwrap();
+        // SAFETY: it is a child that nobody has waited for yet.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
+    let mut ended = Ended::new(child.wait_with_output().unwrap());
+    ended.stderr = seen + rest.join().unwrap().as_str();
+    (ended, agent)
+}
+
+fn state_of(agent: &str) -> String {
+    let client = reqwest::blocking::Client::builder().no_proxy().build();
+    let answer = client.unwrap().get(format!("http://{agent}/info")).send();
+    let info: Value = answer.unwrap().json().unwrap();
+    info["state"].as_str().unwrap().into()
+}
+
+/// Otherwise they would go on until they miss their leader.
+#[test]
+fn a_leader_that_is_interrupted_stops_its_agents_and_has_a_result() {
+    let _alone = alone();
+    let server = recording::http();
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let (ended, agent) = interrupt_leader(server.addr, 1, signal);
+        assert_eq!(state_of(&agent), "Idle");
+        assert_eq!(ended.code, 1, "{}", ended.stderr);
+        let result = ended.json();
+        assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
+        assert_eq!(result["error"], "the test was stopped by a signal");
+        assert_eq!(result["verdict"]["passed"], false);
+    }
+}
+
+/// The agent waits for an answer that does not come. Who is not interested in
+/// the result does not have to wait for that.
+#[test]
+fn a_second_signal_ends_the_leader_at_once() {
+    let _alone = alone();
+    let start = std::time::Instant::now();
+    let server = server_that_stops_answering(10);
+    let (ended, agent) = interrupt_leader(server, 2, libc::SIGINT);
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    let error = ended.json()["error"].to_string();
+    assert!(error.contains("agents may still be busy"), "{error}");
+    assert_eq!(state_of(&agent), "Running");
+    // The wait at the end is 10 seconds.
+    assert!(start.elapsed() < std::time::Duration::from_secs(9));
 }
 
 /// The result matters more than what is said about it.
@@ -775,7 +903,7 @@ fn agents_write_event_logs_for_the_leader() {
     }
 
     let ended = run(&format!("leader --workers {} {test}", start_agent(None)));
-    assert_eq!(ended.code, 1);
+    assert_eq!(ended.code, 2);
     assert!(ended.stderr.contains("--artifact-dir"), "{}", ended.stderr);
 }
 

@@ -81,7 +81,9 @@ the measurements it has:
 	Why the test could not be started, or why the result is not complete.
 	Missing if there is no such problem.
 
-A process that is ended by a signal writes nothing.
+*leader* stops its agents and writes the result when it is interrupted for the
+first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only an
+_error_. *test* ends at once and writes nothing.
 
 # EXIT STATUS
 
@@ -97,7 +99,8 @@ A process that is ended by a signal writes nothing.
 
 *2*
 	The arguments or the configuration are wrong. Nothing was sent to the
-	target.
+	target. This includes tests that the agents refuse, for example because
+	of an error in a plugin, unless an agent has another problem as well.
 
 *3*
 	The test was completed, but did not meet a criterion of *--require*, or not

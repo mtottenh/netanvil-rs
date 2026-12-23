@@ -36,6 +36,16 @@ impl PreparedTest {
 /// Blocks on DNS and on reading files.
 pub fn prepare(config: TestConfig) -> Result<PreparedTest> {
     config.validate()?;
+    if let (Some(url), Some(field)) = (&config.external_metrics_url, &config.external_metrics_field)
+    {
+        // Not part of the validation, as a leader does the polling itself and
+        // can do more.
+        netanvil_core::signal::HttpSignalPoller::new(url, field).map_err(|e| {
+            invalid(format!(
+                "external_metrics_url (--external-metrics-url): {e}"
+            ))
+        })?;
+    }
     tracing::debug!(
         protocol = %config.protocol_kind(),
         scheduler = ?config.scheduler,

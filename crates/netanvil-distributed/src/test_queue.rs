@@ -9,7 +9,9 @@ use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::Token;
-use netanvil_types::{ControllerView, HoldCommand, SubmissionPolicy, TestConfig, TlsConfig};
+use netanvil_types::{
+    ControllerView, HoldCommand, NetAnvilError, SubmissionPolicy, TestConfig, TlsConfig,
+};
 
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
@@ -100,7 +102,7 @@ pub enum EnqueueError {
 }
 
 /// How a test ended.
-type Outcome = Result<DistributedTestResult, String>;
+type Outcome = Result<DistributedTestResult, NetAnvilError>;
 
 impl TestQueue {
     /// Create a new test queue backed by the given result store. Continues with
@@ -197,6 +199,7 @@ impl TestQueue {
                 completed_at: None,
                 config_summary,
                 error: None,
+                invalid: false,
             },
             config,
             spec,
@@ -425,14 +428,14 @@ impl TestQueue {
                 commands: coordinator.commands(),
             });
         }
-        let outcome = coordinator.run().await.map_err(|e| e.to_string());
+        let outcome = coordinator.run().await;
         self.record_outcome(outcome);
     }
 
     /// Record how the running test ended.
     fn record_outcome(&self, outcome: Outcome) {
         let mut inner = self.inner.lock().unwrap();
-        let Some(running) = inner.running.take() else {
+        let Some(mut running) = inner.running.take() else {
             return;
         };
         let criteria = &running.entry.config.criteria;
@@ -449,7 +452,15 @@ impl TestQueue {
                     r.error,
                 )
             }
-            Err(e) => (TestStatus::Failed, None, Some(e)),
+            Err(e) => {
+                running.entry.info.invalid = matches!(e, NetAnvilError::Config(_));
+                let why = match e {
+                    // Those of the agents say so already.
+                    NetAnvilError::Config(why) => why,
+                    e => e.to_string(),
+                };
+                (TestStatus::Failed, None, Some(why))
+            }
         };
         inner.finish(running.entry, status, result, error);
     }

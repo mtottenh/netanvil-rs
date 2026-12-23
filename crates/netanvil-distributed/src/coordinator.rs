@@ -174,6 +174,8 @@ struct Node {
     /// sending.
     lost: bool,
     error: Option<String>,
+    /// The error is one of the configuration.
+    invalid: bool,
     /// When the latest report arrived. No earlier than the moment from which
     /// the agent's lease can run.
     reported: Instant,
@@ -443,6 +445,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 accepted: false,
                 lost: false,
                 error: None,
+                invalid: false,
                 reported: Instant::now(),
                 reported_at_ms: 0,
                 last_seen: SystemTime::now(),
@@ -616,8 +619,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                             node.reported = Instant::now();
                         }
                         Err(e) => {
-                            if matches!(e, NodeError::Refused { .. }) {
+                            if let NodeError::Refused { code, .. } = &e {
                                 node.phase = None;
+                                node.invalid |= *code == RefusalCode::Invalid;
                             }
                             node.fail(e.to_string());
                         }
@@ -701,9 +705,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     fn check_everyone_takes_part(&self) -> Result<()> {
         match self.failures() {
             None => Ok(()),
-            Some(failures) => Err(NetAnvilError::Other(format!(
-                "{failures} (the test was not started)"
-            ))),
+            Some(failures) => {
+                let why = format!("{failures} (the test was not started)");
+                // If an agent has another problem as well, the test may be fine.
+                let mut failed = self.nodes.iter().filter(|n| n.error.is_some());
+                Err(match failed.all(|n| n.invalid) {
+                    true => NetAnvilError::Config(why),
+                    false => NetAnvilError::Other(why),
+                })
+            }
         }
     }
 
@@ -1173,6 +1183,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         node.report = report.window;
                     }
                     if let Some(e) = report.error {
+                        node.invalid |= report.invalid && node.error.is_none();
                         node.fail(e);
                     }
                 }

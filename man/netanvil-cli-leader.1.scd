@@ -216,7 +216,12 @@ half control intervals (10.5 seconds), is replaced by the others, which take
 over its load. The test then counts as failed: the command prints the result,
 with the state of each agent, and exits with status 1.
 
-Agents stop by themselves if the leader disappears.
+When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
+outstanding requests until *--drain-timeout*, prints the result and exits with
+status 1. A second time, it exits at once.
+
+Agents stop by themselves if the leader disappears: after three and a half control
+intervals (10.5 seconds), and then they wait for outstanding requests as well.
 
 # EXAMPLES
 

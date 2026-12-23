@@ -15,9 +15,9 @@ use netanvil_distributed::{
 };
 use netanvil_proto::cluster::*;
 use netanvil_types::{
-    ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NodeId, NodeInfo, NodeState,
-    PacketCounterDeltas, RateController, RateDecision, ResponseSignalConfig, SaturationAssessment,
-    TestConfig,
+    ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeInfo,
+    NodeState, PacketCounterDeltas, RateController, RateDecision, ResponseSignalConfig,
+    SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
 
@@ -59,6 +59,8 @@ struct Fake {
     /// Another test, and how many stops it takes to end it.
     busy_with: Option<(TestRef, u32)>,
     refuses: Option<&'static str>,
+    /// Finds the configuration invalid, at once or while it loads.
+    objects: Option<Objects>,
     fails_at: Option<f64>,
     /// Loses the test at this time.
     restarts_at: Option<f64>,
@@ -104,6 +106,7 @@ fn agent(id: &str) -> Fake {
         refused: 0.0,
         busy_with: None,
         refuses: None,
+        objects: None,
         fails_at: None,
         restarts_at: None,
         generator_errors: 0.0,
@@ -122,6 +125,12 @@ fn agent(id: &str) -> Fake {
 
 fn secs(secs: f64) -> Duration {
     Duration::from_secs_f64(secs)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Objects {
+    AtOnce,
+    Later,
 }
 
 fn refused(code: RefusalCode, message: &str) -> NodeError {
@@ -389,6 +398,9 @@ impl NodeClient for Cluster {
             if a.busy_with.is_some() {
                 return Err(refused(RefusalCode::Busy, "busy"));
             }
+            if a.objects == Some(Objects::AtOnce) {
+                return Err(refused(RefusalCode::Invalid, "bad option"));
+            }
             a.config = Some(request.clone());
             a.prepared = Some(Instant::now());
             Ok(())
@@ -420,14 +432,17 @@ impl NodeClient for Cluster {
             a.hear(request.heard_ms);
             let phase = a.phase();
             let failed = a.fails_at.is_some() && phase == TestPhase::Finished;
+            let objects = a.objects.is_some();
             Ok(TestReport {
                 test: a.confuses.clone().unwrap_or(request.test.clone()),
                 at_ms: a.prepared.unwrap().elapsed().as_millis() as u64,
                 phase: match a.goes_back {
+                    _ if objects => TestPhase::Finished,
                     Some((from, earlier)) if a.elapsed() >= from => earlier,
                     _ => phase,
                 },
-                error: failed.then(|| "out of memory".into()),
+                error: (failed || objects).then(|| "out of memory".into()),
+                invalid: objects,
                 workers: a.workers,
                 window: a.window(),
             })
@@ -648,6 +663,35 @@ async fn without_every_agent_nothing_starts() {
         "{error}"
     );
     assert_eq!(cluster.get("a").phase(), TestPhase::Finished);
+}
+
+/// Whoever asked for the test has to know whether another attempt can help.
+#[tokio::test(start_paused = true)]
+async fn a_configuration_is_invalid_if_that_is_all_that_agents_object_to() {
+    let objecting = |id, how| Fake {
+        objects: Some(how),
+        ..agent(id)
+    };
+    let busy = || Fake {
+        refuses: Some("busy"),
+        ..agent("busy")
+    };
+    use Objects::*;
+    for (agents, invalid) in [
+        (vec![objecting("a", AtOnce)], true),
+        (vec![objecting("a", Later)], true),
+        (vec![objecting("a", AtOnce), agent("b")], true),
+        (vec![objecting("a", Later), objecting("b", AtOnce)], true),
+        (vec![objecting("a", AtOnce), busy()], false),
+        (vec![busy()], false),
+    ] {
+        let cluster = Cluster::of(&agents);
+        let seen = run(&cluster, coordinator(&cluster, config(5))).await;
+        let error = seen.result.as_ref().unwrap_err();
+        let is_invalid = matches!(error, NetAnvilError::Config(_));
+        assert_eq!(is_invalid, invalid, "{error}");
+        assert_eq!(seen.highest_rate(), 0.0);
+    }
 }
 
 #[tokio::test(start_paused = true)]

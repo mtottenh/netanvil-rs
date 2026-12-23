@@ -90,6 +90,8 @@ impl Owner {
 pub(crate) struct Outcome {
     pub result: Option<TestResult>,
     pub error: Option<String>,
+    /// The error is one of the configuration.
+    pub invalid: bool,
 }
 
 impl Node {
@@ -169,8 +171,10 @@ impl Test {
     fn finish(&mut self, outcome: Outcome) {
         self.phase = TestPhase::Finished;
         self.gate = None;
+        let abandoned = self.abandoned_because.take();
         self.outcome = Some(Outcome {
-            error: self.abandoned_because.take().or(outcome.error),
+            invalid: outcome.invalid && abandoned.is_none(),
+            error: abandoned.or(outcome.error),
             ..outcome
         });
     }
@@ -189,8 +193,8 @@ impl Test {
                 None => Some("stopped before the test started".into()),
             };
             self.finish(Outcome {
-                result: None,
                 error,
+                ..Default::default()
             });
         } else {
             let _ = self.commands.send(WorkerCommand::Stop);
@@ -454,8 +458,8 @@ impl Agent {
             let error = format!("spawn test thread: {e}");
             if let Some(test) = self.lock().unfinished(number) {
                 test.finish(Outcome {
-                    result: None,
                     error: Some(error.clone()),
+                    ..Default::default()
                 });
             }
             return Err(StartError::Failed(error));
@@ -485,7 +489,7 @@ impl Agent {
             Ok(result) => (
                 Outcome {
                     result: Some(result),
-                    error: None,
+                    ..Default::default()
                 },
                 None,
             ),
@@ -493,6 +497,7 @@ impl Agent {
                 Outcome {
                     result: None,
                     error: Some(e.to_string()),
+                    invalid: matches!(e, NetAnvilError::Config(_)),
                 },
                 Some(e),
             ),

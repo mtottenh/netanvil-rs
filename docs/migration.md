@@ -29,6 +29,17 @@ and control API have `--api-token-file`. To go on without either, start agents w
 - With `--output json`, there is a document even if the test could not run. It
   then only has an `error`. All results have a new field `verdict`, and those of
   tests that failed have an `error`.
+- **Latencies are those of successful requests only.** They used to include
+  requests that failed, for example after waiting for the whole timeout, or at once
+  because a connection was refused. So they can be lower or higher than before for
+  the same target. Latency fields and `error_rate` in JSON are `null` if there is
+  nothing to calculate them from. They used to be 0.
+- **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as
+  the query was not answered. Only NOERROR and NXDOMAIN are not. They used to count
+  as successful.
+- **`leader` stops its agents when it is interrupted** with Ctrl-C or `kill`, prints
+  the result so far, and ends with 1. It used to end at once, and the agents went on
+  without it. Interrupt it twice for that.
 
 ### Arguments
 
@@ -41,7 +52,7 @@ and control API have `--api-token-file`. To go on without either, start agents w
 | `--pid-constraint` | `--limit`. The old name still works, and now has an effect |
 | `--rate-config FILE` without `--rate-mode` | The same with `--rate-mode adaptive`. The file was ignored. It has to contain an `Adaptive` configuration |
 | `--url host:port`, without a scheme | Add `http://`. Other protocols always needed a scheme |
-| `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. All requests failed. Redis takes `--redis-password-file` |
+| `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. The name and password were not sent, without a message. Redis takes `--redis-password-file` |
 | `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
 
 These were ignored and are errors now:
@@ -61,6 +72,8 @@ These were ignored and are errors now:
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
   `maerts`, and `--error-rate` other than with `rr` and `crr`.
 - `--target-*` without an `https://` target or a plugin.
+- `--api-token-file` without `--api-port`, and `--metrics-token-file` of `leader`
+  without `--metrics-port`.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
 - A limit or setpoint for an `external:` signal that nothing provides.
@@ -81,7 +94,16 @@ they are, and `get` is not `GET` for a server.
 ### Configurations and submitted tests
 
 - The errors above also apply to JSON: `TestConfig` and `TestSpec` with options that
-  the protocol does not have are refused.
+  have no effect are refused. That is `tls_client` without an `https://` target or a
+  plugin, everything that is only for another protocol, and in the section of the
+  protocol:
+  - TCP: `framing` other than `raw` and `expect_response: false` except in mode
+    `echo`, `request_size` in `echo` and `maerts`, `response_size` in `echo` and
+    `stream`, `payload_hex` in `maerts`, `latency_us` and `error_rate` as on the
+    command line. The size of the messages in `echo` is that of the payload, so
+    leave the sizes at 0.
+  - UDP: `max_sockets`, and a `loss_timeout` other than 1 second, with `sequenced`
+    matching or without `expect_response`.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
   leader and `netanvil-cli test` do.
 - The leader daemon removes passwords and private keys from the tests that older

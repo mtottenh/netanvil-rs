@@ -23,6 +23,9 @@ pub fn run(
     let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
     super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
+    if api_port.is_none() {
+        api_token.check_unused().map_err(Failure::usage)?;
+    }
     describe(&config);
 
     let criteria = config.criteria.clone();

@@ -234,6 +234,11 @@ pub struct TestReport {
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether that is a mistake in the configuration, such as a plugin that
+    /// does not compile. Nothing was sent then. Like [`RefusalCode::Invalid`],
+    /// but it takes longer to find out.
+    #[serde(default)]
+    pub invalid: bool,
     /// I/O workers that run the test.
     pub workers: usize,
     /// Missing until the first measurement window has ended.

@@ -102,22 +102,18 @@ The following rate-mode flags are documented in full in
 	no answer counts as slower than any of them: with 2% of these, there is no
 	_latency-p99_, and a criterion about it is not met.
 
-[[ *Request*
-:[ *Failed*
-:[ *Slow*
-|  Got no answer until *--timeout* or the end of the test
-:  yes
-:  yes
-|  Not sent at the limit of *--max-in-flight* (_dropped-requests_)
-:  yes
-:  yes
-|  Answered with an error, or connection refused
-:  yes
-:  no
-|  Not sent because the load generator was too slow, or because the plugin did
-   not generate it
-:  yes
-:  no
+	These have failed and count as slow:
+
+	- requests without an answer until *--timeout* or the end of the test
+	- requests not sent at the limit of *--max-in-flight*
+	  (_dropped-requests_)
+
+	These have failed, but do not count as slow:
+
+	- requests that the target turned down, with an error or by refusing the
+	  connection
+	- requests not sent because the load generator was too slow, or because
+	  the plugin did not generate them
 
 	The verdict lists how many there were of each kind. The _Error rate_ of
 	the report above it, _error_rate_ in JSON, is only about requests with an

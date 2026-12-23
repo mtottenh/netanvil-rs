@@ -681,6 +681,14 @@ The leader asks for a report once per control interval, or every 3 seconds or
 less if that is longer. The lease is three and a half times as long, but at least
 5 seconds. So an agent may miss some requests.
 
+This is also how long an agent goes on if its leader is gone: 10.5 seconds with the
+default interval, and after that it waits for outstanding requests until the drain
+timeout. `netanvil-cli leader` therefore does not leave at once when it is
+interrupted. It cancels the test, waits for the agents and prints the result. A
+second signal ends it without waiting, and the agents by their lease. The leader
+daemon does not wait: the agents are free again after the same time, or when the
+daemon is back and stops them before its next test.
+
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
@@ -850,7 +858,7 @@ whatever the criteria say. The exit codes of `test` and
 |---|---|
 | 0 | The test ran as configured and met all criteria |
 | 1 | The test could not be started or completed. There may be a result, but it is not that of the whole test |
-| 2 | The arguments or the configuration are wrong. Nothing was sent |
+| 2 | The arguments or the configuration are wrong, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
 | 3 | The test was completed, but did not meet all criteria |
 
 Only the result goes to stdout: a report, or with `--output json` one JSON

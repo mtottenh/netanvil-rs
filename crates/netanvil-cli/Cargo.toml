@@ -19,7 +19,7 @@ netanvil-serve = { workspace = true }
 netanvil-distributed = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-agent = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 flume = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -38,6 +38,7 @@ netanvil-test-servers = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 mlua = { version = "0.10", features = ["luajit", "vendored", "send"] }
 tempfile = "3"
+libc = { workspace = true }
 
 [package.metadata.deb]
 maintainer = "NetAnvil-RS Contributors"

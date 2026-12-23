@@ -2,10 +2,10 @@
 //!
 //! Time: the watchdog sets a hook that raises an error at the next
 //! instruction, over and over if the script catches it. LuaJIT allows that
-//! from another thread, but compiled code does not look at hooks. The JIT
-//! compiler therefore stays off unless asked for: it only starts when the
-//! `jit` library is loaded. Library functions that take long without executing instructions
-//! are replaced in `sandbox.lua`.
+//! from another thread. Compiled code looks for hooks at the start of every
+//! trace and in every iteration of a loop, because LuaJIT is built with an
+//! option for this (see `third_party/luajit-src`). Library functions that take
+//! long without executing instructions are replaced in `sandbox.lua`.
 //!
 //! This does not stop a script that was built to evade it. Some instructions,
 //! such as those that make a table grow, can take many seconds for certain
@@ -50,15 +50,13 @@ impl Sandbox {
     pub(crate) fn load<R>(
         script: &str,
         limits: PluginLimits,
-        jit: bool,
         init: impl FnOnce(&Lua) -> Result<R>,
     ) -> Result<(Self, R)> {
         // The base library includes coroutines.
-        let mut libraries =
-            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT | StdLib::OS;
-        if jit {
-            libraries |= StdLib::JIT;
-        }
+        // Without the `jit` library, which scripts do not see, nothing would
+        // be compiled.
+        let libraries =
+            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT | StdLib::OS | StdLib::JIT;
         let lua = Lua::new_with(libraries, LuaOptions::default()).map_err(lua_error("setup"))?;
         lua.set_memory_limit(limits.memory_bytes())
             .map_err(lua_error("setup"))?;
@@ -305,7 +303,7 @@ mod tests {
             load_timeout_ms: 60_000,
             ..Default::default()
         };
-        let (sandbox, ()) = Sandbox::load("", limits, false, |_| Ok(())).unwrap();
+        let (sandbox, ()) = Sandbox::load("", limits, |_| Ok(())).unwrap();
         let replaced: LuaFunction = sandbox.lua.load(REPORT).into_function().unwrap();
         let native = Lua::new();
         let native: LuaFunction = native.load(REPORT).into_function().unwrap();

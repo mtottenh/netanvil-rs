@@ -99,8 +99,7 @@ const STUCK_LATER: &str = "local calls = 0
 
 #[test]
 fn an_agent_with_stuck_threads_says_so_and_takes_no_tests() {
-    // Compiled loops cannot be interrupted.
-    netanvil_runner::compile_lua_plugins();
+    netanvil_plugin::watchdog::stop_interrupting();
 
     // One that never finishes loading is tolerated until its time limit.
     let agent = Agent::start();

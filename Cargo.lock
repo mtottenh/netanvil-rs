@@ -2215,11 +2215,17 @@ dependencies = [
 [[package]]
 name = "luajit-src"
 version = "210.5.12+a4f56a4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3a8e7962a5368d5f264d045a5a255e90f9aa3fc1941ae15a8d2940d42cac671"
+source = "git+https://github.com/mlua-rs/luajit-src-rs.git?rev=50417b7fab5fc6f0792b06c104d5a30fdec75b81#50417b7fab5fc6f0792b06c104d5a30fdec75b81"
 dependencies = [
  "cc",
  "which 7.0.3",
+]
+
+[[package]]
+name = "luajit-src"
+version = "210.5.999"
+dependencies = [
+ "luajit-src 210.5.12+a4f56a4",
 ]
 
 [[package]]
@@ -2333,7 +2339,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "lua-src",
- "luajit-src",
+ "luajit-src 210.5.999",
  "pkg-config",
 ]
 
@@ -2363,6 +2369,7 @@ dependencies = [
  "netanvil-api",
  "netanvil-core",
  "netanvil-metrics",
+ "netanvil-plugin",
  "netanvil-proto",
  "netanvil-runner",
  "netanvil-test-servers",

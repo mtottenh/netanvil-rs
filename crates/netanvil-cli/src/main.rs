@@ -38,12 +38,6 @@ enum Commands {
         #[command(flatten)]
         plugin: parsing::PluginArgs,
 
-        /// Compile a Lua plugin instead of interpreting it, for scripts that
-        /// compute a lot. The time limit then no longer applies to it: an
-        /// endless loop blocks the test for good.
-        #[arg(long, requires = "plugin")]
-        plugin_jit: bool,
-
         /// HTTP method
         #[arg(long, default_value = "GET")]
         method: String,
@@ -699,7 +693,6 @@ fn main() -> Result<()> {
         Commands::Test {
             url,
             plugin,
-            plugin_jit,
             method,
             rps,
             duration,
@@ -759,7 +752,6 @@ fn main() -> Result<()> {
         } => commands::test::run(
             url,
             plugin,
-            plugin_jit,
             method,
             rps,
             duration,

@@ -1,5 +1,6 @@
 //! Generator factories for plugins.
 
+#[cfg(feature = "v8")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use netanvil_core::GenericGeneratorFactory;
@@ -32,18 +33,6 @@ pub fn allow_js_plugins() {
     JS_ALLOWED.store(true, Ordering::Relaxed);
 }
 
-/// Whether the Lua scripts of `Lua` plugins are compiled.
-static LUA_JIT: AtomicBool = AtomicBool::new(false);
-
-/// Compile Lua plugins from now on, which makes long computations faster.
-///
-/// Compiled code cannot be interrupted: a script with an endless loop then
-/// blocks its thread for good. So this is for processes where whoever starts
-/// the tests also owns the process, like `allow_js_plugins`.
-pub fn compile_lua_plugins() {
-    LUA_JIT.store(true, Ordering::Relaxed);
-}
-
 /// Build the generator factory for a plugin, for any protocol.
 ///
 /// One generator is created and discarded first, so that everything a script
@@ -56,8 +45,7 @@ pub(crate) fn factory<S: PluginSpec>(
     let load_error = |e| load_error(plugin.plugin_type, e);
     let setup = PluginSetup::<S>::new(targets, config)
         .map_err(load_error)?
-        .with_limits(plugin.limits)
-        .with_lua_jit(LUA_JIT.load(Ordering::Relaxed));
+        .with_limits(plugin.limits);
     match plugin.plugin_type {
         PluginType::Lua => {
             let script = script(plugin)?;

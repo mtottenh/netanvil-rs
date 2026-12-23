@@ -180,6 +180,15 @@ fn register(shared: &Arc<Shared>) {
     WATCHDOG.added.notify_one();
 }
 
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Interrupt nothing any more in this process, to test what happens when a
+/// plugin cannot be stopped.
+#[doc(hidden)]
+pub fn stop_interrupting() {
+    PAUSED.store(true, Relaxed);
+}
+
 /// What the watchdog knows about a watch.
 struct Seen {
     shared: Weak<Shared>,
@@ -226,7 +235,8 @@ impl Seen {
             self.running_for = Duration::ZERO;
         } else if call % 2 == 1 {
             self.running_for += elapsed;
-            if self.running_for.as_nanos() >= u128::from(shared.limit_ns.load(Relaxed)) {
+            let limit = u128::from(shared.limit_ns.load(Relaxed));
+            if self.running_for.as_nanos() >= limit && !PAUSED.load(Relaxed) {
                 shared.try_interrupt(call);
             }
         }

@@ -309,61 +309,6 @@ fn plugin_limits_come_from_the_command_line() {
     assert!(count("total_requests") >= 3, "{result}");
 }
 
-#[test]
-fn lua_plugins_are_compiled_only_with_plugin_jit() {
-    let _alone = alone();
-    let server = recording::http();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("compute.lua");
-    let script = format!(
-        "local function step(x) return bit.band(x + 7, 1023) end
-        function generate()
-            local start, x = os.clock(), 0
-            for i = 1, 1e6 do x = step(x) end
-            return {{ url = 'http://{}/' .. math.ceil((os.clock() - start) * 1e6) }}
-        end",
-        server.addr
-    );
-    std::fs::write(&path, script).unwrap();
-    let base = ["test", "--plugin", path.to_str().unwrap(), "--cores", "1"];
-    let load = ["--rps", "10", "--duration", "1s"];
-    let fastest = |extra: &[&str]| {
-        let earlier = server.requests().len();
-        let output = cli(&[&base[..], &load, extra].concat());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stderr}");
-        let requests = server.requests();
-        let micros = requests[earlier..].iter().map(|r| {
-            let line = String::from_utf8_lossy(r);
-            let path = line.split_whitespace().nth(1).unwrap();
-            path[1..].parse::<u64>().unwrap()
-        });
-        micros.min().unwrap()
-    };
-    let (interpreted, compiled) = (fastest(&[]), fastest(&["--plugin-jit"]));
-    assert!(
-        compiled * 3 < interpreted,
-        "{compiled} us, {interpreted} us"
-    );
-
-    // Compiled loops cannot be interrupted, but the test ends.
-    std::fs::write(&path, "function generate() while true do end end").unwrap();
-    let limits = ["--plugin-load-timeout", "1s", "--drain-timeout", "0s"];
-    let endless = ["--output", "json", "--plugin-jit"];
-    let output = cli(&[&base[..], &load, &limits, &endless].concat());
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("the result is incomplete"), "{stderr}");
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["stuck_threads"], 1, "{result}");
-
-    let hybrid = ["--plugin-jit", "--plugin-type", "hybrid"];
-    let output = cli(&[&base[..], &hybrid].concat());
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--plugin-jit only works"), "{stderr}");
-}
-
 /// Kills the process when the test is over, however it ends.
 struct Child(std::process::Child);
 

@@ -28,6 +28,7 @@ pin-project-lite = "0.2"
 
 [dev-dependencies]
 netanvil-metrics = { workspace = true }
+netanvil-plugin = { workspace = true }
 netanvil-test-servers = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 tempfile = "3"

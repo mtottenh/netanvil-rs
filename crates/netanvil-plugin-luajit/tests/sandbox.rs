@@ -101,7 +101,56 @@ const ENDLESS: &[(&str, &str)] = &[
     ("loop", "while true do end"),
     ("numeric loop", "for i = 1, math.huge do end"),
     ("goto", "::again:: goto again"),
-    // Hot enough for the JIT compiler to compile it, if there was one.
+    // These are compiled in different ways.
+    ("empty numeric loop", "for i = 1, 1e15 do end"),
+    (
+        "floating point",
+        "local x = 1.5; while x do x = x * 1.0000001 % 7 end",
+    ),
+    (
+        "nested loops",
+        "local x = 0; for i = 1, 1e15 do for j = 1, 10 do x = x + j % 3 end end",
+    ),
+    (
+        "branches",
+        "local x = 0; while true do if x % 3 == 0 then x = x + 2 else x = x - 1 end end",
+    ),
+    (
+        "recursion",
+        "local function f(n) if n == 0 then return 1 end return f(n - 1) + f(n - 1) end; f(100)",
+    ),
+    (
+        "mutual tail calls",
+        "local f, g; function f(x) return g(x + 1) end; function g(x) return f(x - 1) end; f(1)",
+    ),
+    (
+        "table reads and writes",
+        "local t = {}; for i = 1, 64 do t[i] = i end
+        local i = 0
+        while true do i = (i + 1) % 64; t[i + 1] = t[(i + 7) % 64 + 1] end",
+    ),
+    (
+        "next",
+        "local t = {}; for i = 1, 64 do t['k' .. i] = i end
+        local n = 0; while true do for k, v in pairs(t) do n = n + v end end",
+    ),
+    (
+        "short strings",
+        "local n = 0; while true do n = (n + 1) % 100; local s = 'a' .. n; n = n + #s end",
+    ),
+    (
+        "loop after it was compiled",
+        "local function spin(n) local x = 0; for i = 1, n do x = bit.bxor(x, i) end return x end
+        for i = 1, 100 do spin(1000) end
+        spin(1e15)",
+    ),
+    (
+        "compiled loop in a coroutine",
+        "local co = coroutine.wrap(function()
+            local x = 0; while true do x = x + 1; if x % 1e6 == 0 then coroutine.yield(x) end end
+        end)
+        while true do co() end",
+    ),
     (
         "arithmetic",
         "local x = 0; while true do x = bit.bxor(x + 1, 3) end",
@@ -575,6 +624,13 @@ fn library_functions_keep_their_meaning() {
         ("string.format('%5.1f|%s|%q|%d', 1.5, true, 'a\"b', 3)", "  1.5|true|\"a\\\"b\"|3"),
         ("string.format('%s %s', setmetatable({}, {__tostring = function() return 'T' end}), nil)", "T nil"),
         ("select('#', pcall(string.format, '%d', 'x'))", "2"),
+        ("string.format('100%%')", "100%"),
+        ("string.format('%s%s%s%s%s', 1, 2, 3, 4, 5)", "12345"),
+        ("string.format('%s', nil)", "nil"),
+        // Missing, which is something else than nil.
+        ("string.format('%s')", "error"),
+        ("string.format('%s%s%s%s', 1, 2, 3)", "error"),
+        ("string.format('%s%s', {}, 1):find('table') == 1", "true"),
         ("('a.b'):find('.', 1, true)", "2"),
         ("select('#', ('abc'):find('(b)()'))", "4"),
         ("('abc'):find('c', -1)", "3"),
@@ -727,7 +783,7 @@ fn date_formats_have_a_maximum_length() {
 /// Whether LuaJIT compiled a loop shows in the time it takes. The calls in it
 /// keep interpreted code far behind.
 #[test]
-fn scripts_are_compiled_only_on_request() {
+fn scripts_are_compiled() {
     let script = "
         local function step(x) return bit.band(x + 7, 1023) end
         function generate()
@@ -735,23 +791,58 @@ fn scripts_are_compiled_only_on_request() {
             for i = 1, 3e6 do x = step(x) end
             return { url = x .. ' ' .. tostring(jit) }
         end";
-    let fastest = |jit| {
-        let setup = PluginSetup::new(&["http://target/".into()], ()).unwrap();
-        let setup = setup.with_limits(PATIENT).with_lua_jit(jit);
-        let mut generator = Generator::with_setup(script, setup).unwrap();
-        let time = |_| {
+    let fastest = |run: &mut dyn FnMut()| {
+        let mut time = || {
             let start = Instant::now();
-            // The library itself stays out of reach.
-            assert!(url(&mut generator).unwrap().ends_with(" nil"));
+            run();
             start.elapsed()
         };
-        (0..5).map(time).min().unwrap()
+        (0..5).map(|_| time()).min().unwrap()
     };
-    let (interpreted, compiled) = (fastest(false), fastest(true));
+    let mut generator = load_with(script, PATIENT).unwrap();
+    let compiled = fastest(&mut || {
+        // The library itself stays out of reach.
+        assert!(url(&mut generator).unwrap().ends_with(" nil"));
+    });
+
+    // Without its library, the JIT compiler does not start.
+    let lua = mlua::Lua::new_with(mlua::StdLib::BIT, mlua::LuaOptions::default()).unwrap();
+    lua.load(script).exec().unwrap();
+    let generate: mlua::Function = lua.globals().get("generate").unwrap();
+    let interpreted = fastest(&mut || drop(generate.call::<mlua::Table>(()).unwrap()));
     assert!(
         compiled * 3 < interpreted,
         "{interpreted:?} interpreted, {compiled:?} compiled"
     );
+}
+
+/// The time runs out at every point of recording and compiling, which another
+/// thread than that of the script interrupts.
+#[test]
+fn interruptions_meet_the_compiler() {
+    let limits = PluginLimits {
+        load_timeout_ms: 60_000,
+        call_timeout_ms: 1,
+        memory_mb: 64,
+    };
+    // New code all the time, and none of it runs for long.
+    let script = "
+        local steps = {}
+        for i = 1, 200 do
+            steps[i] = function(x) for j = 1, 60 do x = bit.bxor(x + j, i) end return x end
+        end
+        function generate()
+            local i, x = 0, 0
+            while true do i = i % 200 + 1; x = steps[i](x) end
+        end";
+    for _ in 0..4 {
+        let mut generator = load_with(script, limits).unwrap();
+        for _ in 0..50 {
+            let start = Instant::now();
+            assert!(url(&mut generator).unwrap_err().contains("longer than"));
+            assert!(start.elapsed() < SOON);
+        }
+    }
 }
 
 #[test]

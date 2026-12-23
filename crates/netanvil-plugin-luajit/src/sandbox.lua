@@ -198,16 +198,8 @@ local function expand(parts, whole, ...)
     return concat(out)
 end
 
-function string.gsub(s, p, repl, max_n)
-    local str, pat, kind = text(s), text(p), type(repl)
-    local replacement = text(repl)
-    if not str or not pat or is_invalid_number(max_n)
-        or not (replacement or kind == "table" or kind == "function")
-        or (replacement and is_cheap(str, pat)) then
-        return native_gsub(s, p, repl, max_n)
-    end
-
-    max_n = tonumber(max_n)
+local function replace_all(str, pat, repl, max_n)
+    local kind, replacement = type(repl), text(repl)
     local parts = replacement and parse_replacement(replacement)
     local anchored = sub(pat, 1, 1) == "^"
     local out, size = {}, 0
@@ -257,21 +249,45 @@ function string.gsub(s, p, repl, max_n)
     return concat(out), count
 end
 
+-- LuaJIT does not compile functions that create closures, so the common case
+-- has its own function.
+function string.gsub(s, p, repl, max_n)
+    local str, pat, kind = text(s), text(p), type(repl)
+    local replacement = text(repl)
+    if not str or not pat or is_invalid_number(max_n)
+        or not (replacement or kind == "table" or kind == "function")
+        or (replacement and is_cheap(str, pat)) then
+        return native_gsub(s, p, repl, max_n)
+    end
+    return replace_all(str, pat, repl, tonumber(max_n))
+end
+
 -- '%s' runs __tostring, which could call string.format again.
+local function format_values(format, ...)
+    local args, count = { ... }, select("#", ...)
+    for i = 1, count do
+        local kind = type(args[i])
+        if kind == "table" or kind == "userdata" then args[i] = tostring(args[i]) end
+    end
+    return native_format(format, native_unpack(args, 1, count))
+end
+
+-- What is formatted without calling back into Lua.
+local plain = { ["string"] = true, ["number"] = true, ["boolean"] = true, ["nil"] = true }
+
+-- LuaJIT compiles neither the loop nor the table above, so it gets the common
+-- numbers of arguments one by one.
 function string.format(format, ...)
     local count = select("#", ...)
-    for i = 1, count do
-        local kind = type((select(i, ...)))
-        if kind == "table" or kind == "userdata" then
-            local args = { ... }
-            for j = i, count do
-                kind = type(args[j])
-                if kind == "table" or kind == "userdata" then args[j] = tostring(args[j]) end
-            end
-            return native_format(format, native_unpack(args, 1, count))
-        end
+    local a, b, c, d = ...
+    if count <= 4 and plain[type(a)] and plain[type(b)] and plain[type(c)]
+        and plain[type(d)] then
+        if count == 1 then return native_format(format, a) end
+        if count == 2 then return native_format(format, a, b) end
+        if count == 3 then return native_format(format, a, b, c) end
+        if count == 4 then return native_format(format, a, b, c, d) end
     end
-    return native_format(format, ...)
+    return format_values(format, ...)
 end
 
 ---------------------------------------------------------------------------

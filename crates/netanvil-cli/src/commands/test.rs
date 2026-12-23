@@ -18,7 +18,6 @@ use crate::target_args::TargetArgs;
 pub fn run(
     url: Vec<String>,
     plugin: PluginArgs,
-    plugin_jit: bool,
     method: String,
     rps: f64,
     duration: String,
@@ -153,15 +152,6 @@ pub fn run(
     // The script belongs to the user of this process.
     #[cfg(feature = "v8")]
     netanvil_runner::allow_js_plugins();
-    if plugin_jit {
-        if !plugin
-            .as_ref()
-            .is_some_and(|p| p.plugin_type == PluginType::Lua)
-        {
-            bail!("--plugin-jit only works with plugins of the type lua");
-        }
-        netanvil_runner::compile_lua_plugins();
-    }
 
     let mut config = TestConfig {
         targets: url,
@@ -282,13 +272,14 @@ pub fn run(
 
     let output_format = output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
     output::print_results(&result, output_format);
-    if result.stuck_threads > 0 {
-        bail!(
-            "{} threads did not stop, so the result is incomplete",
-            result.stuck_threads
-        );
-    }
+    check_complete(result.stuck_threads)
+}
 
+/// The result has been printed, but scripts must not take it for a good one.
+fn check_complete(stuck_threads: usize) -> Result<()> {
+    if stuck_threads > 0 {
+        bail!("{stuck_threads} threads did not stop, so the result is incomplete");
+    }
     Ok(())
 }
 
@@ -312,5 +303,17 @@ fn describe_protocol(protocol: &ProtocolConfig) -> String {
             dns.domains.len()
         ),
         ProtocolConfig::Redis(_) => "Redis".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_incomplete_result_is_a_failure() {
+        assert!(check_complete(0).is_ok());
+        let error = check_complete(2).unwrap_err().to_string();
+        assert!(error.starts_with("2 threads did not stop"), "{error}");
     }
 }

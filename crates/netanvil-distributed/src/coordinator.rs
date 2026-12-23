@@ -1455,6 +1455,7 @@ mod tests {
                     addr: "a:1".into(),
                     status: NodeStatus::Completed,
                     error: None,
+                    warnings: Vec::new(),
                     target_rps,
                     result: NodeResult {
                         duration_secs,

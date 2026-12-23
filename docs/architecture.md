@@ -137,7 +137,7 @@ of its own:
 
 In a test on one node, `Limits` are checked every 100 ms, not once per tick, and
 workers report as often if there are any. A leader checks them when its agents
-have reported, see [Distributed mode](#distributed-mode). Requests that are in flight then still complete, so the error
+have reported, see [Distributed mode](#distributed-testing). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the
 result. When they are used up, the schedule goes on without sending. A worker
@@ -821,7 +821,7 @@ A test can be started in four ways: `netanvil-cli test`, `netanvil-cli leader`,
 `POST /tests` on a leader daemon, and `POST /test/start` on an agent. An option
 must not exist in one and be missing or ignored in another, so there is one path:
 
-```
+```text
 arguments of `test`   ─┐
 arguments of `leader` ─┴─ TestArgs ──► TestSpec ──► TestConfig ──► runner, or
 JSON of POST /tests   ───────────────►    │             ▲          leader and agents
@@ -910,16 +910,16 @@ Everything else goes to stderr.
 
 ## Crate structure
 
-```
+```text
 netanvil-types          Traits, data types, TestConfig parsing and validation.
 netanvil-proto          Leader/agent messages and mTLS setup.
 netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
-netanvil-net            Connection pool, buffered reads and error classification
-                        shared by the TCP, UDP, DNS and Redis executors. HTTP
-                        only uses the last.
+netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
+                        connection pool is used by TCP and Redis; HTTP only
+                        uses its error classification.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.
@@ -940,7 +940,7 @@ netanvil-cli            CLI entry point.
 
 Dependencies flow in one direction:
 
-```
+```text
 types ── metrics ── core
            └─────── proto
 core, protocol crates, plugin crates, events ── runner
@@ -975,8 +975,8 @@ layer:
 | Async runtime | compio | Thread-per-core, io_uring |
 | Timer thread model | Dedicated spin-loop thread | Timing precision independent of I/O load |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
-| Control plane | Synchronous main-thread loop | 10–100 Hz loop does not need async |
-| Rate controller dispatch | `Box<dyn RateController>` | Runtime-selected; virtual dispatch at 10 Hz is irrelevant |
+| Control plane | Synchronous main-thread loop | A tick at most once a second does not need async |
+| Rate controller dispatch | `Box<dyn RateController>` | Runtime-selected; one virtual call per tick costs nothing |
 | Metrics pipeline | Snapshot → Aggregate → Summary | Decouples histogram dependency from rate controller trait |
 | Metrics merge | Associative + commutative | Same merge works for per-core and per-node aggregation |
 | Type erasure boundary | Channel between coordinator and workers | Coordinator does not know worker generic types |

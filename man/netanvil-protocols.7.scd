@@ -192,6 +192,9 @@ of its own and only cost throughput.
 
 ## TCP-specific flags
 
+*--mode* _MODE_
+	One of the test modes above. Default: _echo_.
+
 *--request-size* _SPEC_
 	Bytes to send per request, in all modes but *echo* and *maerts*. See
 	*SIZE DISTRIBUTIONS* below. Default: the size of the payload, or _65535_

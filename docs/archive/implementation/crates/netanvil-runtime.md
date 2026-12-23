@@ -6,8 +6,8 @@ The `netanvil-runtime` crate provides a Glommio-based runtime optimized for thre
 
 ## Related Design Documents
 
-- [Architecture Overview](../../section-1-architecture.md) - Thread-per-core principles
-- [Request Scheduler Design](../../section-2-3-request-scheduler.md) - Core affinity requirements
+- [Architecture Overview](../../design/section-1-architecture.md) - Thread-per-core principles
+- [Request Scheduler Design](../../design/section-2-3-request-scheduler.md) - Core affinity requirements
 
 ## Key Components
 

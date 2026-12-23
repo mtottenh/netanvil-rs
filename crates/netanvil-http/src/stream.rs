@@ -1,0 +1,394 @@
+//! The byte stream between hyper, which polls, and io_uring, which owns
+//! buffers until an operation completes.
+//!
+//! compio has an adapter for this, but its `poll_flush` never completes once
+//! `poll_close` has started. hyper calls both until the shutdown is done, so
+//! with that adapter a closed connection would keep its task, its socket and
+//! the runtime's ring alive forever. Here, reading, writing and shutting down
+//! are independent states, and shutting down begins with flushing.
+
+use std::cell::Cell;
+use std::future::Future;
+use std::io::{self, IoSlice};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{ready, Context, Poll};
+
+use compio::buf::BufResult;
+use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::net::TcpStream;
+use futures_rustls::client::TlsStream;
+
+use crate::observed::Observer;
+use crate::throttle::MaybeThrottled;
+
+/// First size of a connection's read buffer.
+const MIN_READ: usize = 8 * 1024;
+/// The read buffer doubles up to this size while reads fill it.
+const MAX_READ: usize = 64 * 1024;
+/// Bytes accepted from hyper before it has to wait for the socket.
+const MAX_PENDING_WRITE: usize = 64 * 1024;
+/// rustls returns at most one record per read.
+const TLS_RECORD: usize = 16 * 1024;
+
+type Op<T> = Pin<Box<dyn Future<Output = T>>>;
+
+/// The receiving side of a socket: throttled and sampled as configured.
+pub(crate) struct SocketReader {
+    stream: MaybeThrottled<TcpStream>,
+    observer: Option<Observer>,
+}
+
+impl SocketReader {
+    pub(crate) fn new(stream: MaybeThrottled<TcpStream>, observer: Option<Observer>) -> Self {
+        Self { stream, observer }
+    }
+
+    fn is_throttled(&self) -> bool {
+        matches!(self.stream, MaybeThrottled::Throttled(_))
+    }
+
+    async fn read(&mut self, buf: Vec<u8>) -> BufResult<usize, Vec<u8>> {
+        let result = self.stream.read(buf).await;
+        if let Some(observer) = &mut self.observer {
+            observer.after_read(self.stream.get_ref());
+        }
+        result
+    }
+}
+
+/// The reader comes back with the result of its operation.
+type FinishedRead = (SocketReader, BufResult<usize, Vec<u8>>);
+
+/// A TCP socket as a poll-based stream.
+///
+/// Every operation owns what it needs, so nothing here refers to itself, and
+/// dropping the stream cancels whatever is in progress.
+pub(crate) struct SocketIo {
+    reader: Option<SocketReader>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_op: Option<Op<FinishedRead>>,
+    eof: bool,
+
+    writer: TcpStream,
+    /// Accepted, but not yet given to the kernel.
+    pending: Vec<u8>,
+    write_op: Option<Op<BufResult<(), Vec<u8>>>>,
+
+    shutdown_op: Option<Op<io::Result<()>>>,
+    is_shut_down: bool,
+}
+
+impl SocketIo {
+    pub(crate) fn new(reader: SocketReader, writer: TcpStream) -> Self {
+        Self {
+            reader: Some(reader),
+            read_buf: Vec::with_capacity(MIN_READ),
+            read_pos: 0,
+            read_op: None,
+            eof: false,
+            writer,
+            pending: Vec::new(),
+            write_op: None,
+            shutdown_op: None,
+            is_shut_down: false,
+        }
+    }
+
+    /// Received bytes that were not consumed yet; empty at the end of the
+    /// stream.
+    fn poll_received(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        while self.read_pos == self.read_buf.len() && !self.eof {
+            if let Some(mut reader) = self.reader.take() {
+                let mut buf = std::mem::take(&mut self.read_buf);
+                // The last read filled the buffer, so there was probably more.
+                // A throttled connection keeps reading in small steps.
+                let capacity = buf.capacity();
+                if buf.len() == capacity && capacity < MAX_READ && !reader.is_throttled() {
+                    buf = Vec::with_capacity(MIN_READ.max(capacity * 2));
+                }
+                buf.clear();
+                self.read_pos = 0;
+                self.read_op = Some(Box::pin(async move {
+                    let result = reader.read(buf).await;
+                    (reader, result)
+                }));
+            }
+            let op = self.read_op.as_mut().expect("reader is in the operation");
+            let (reader, BufResult(result, buf)) = ready!(op.as_mut().poll(cx));
+            self.read_op = None;
+            self.reader = Some(reader);
+            self.read_buf = buf;
+            match result {
+                Ok(n) => self.eof = n == 0,
+                Err(e) => {
+                    self.read_buf.clear();
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
+        Poll::Ready(Ok(&self.read_buf[self.read_pos..]))
+    }
+
+    /// Finish the write in progress, if any.
+    fn poll_write_op(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(op) = &mut self.write_op {
+            let BufResult(result, buf) = ready!(op.as_mut().poll(cx));
+            self.write_op = None;
+            result?;
+            // Reuse the allocation.
+            if self.pending.is_empty() {
+                self.pending = buf;
+                self.pending.clear();
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Give everything accepted so far to the kernel.
+    fn start_write(&mut self) {
+        debug_assert!(self.write_op.is_none());
+        let buf = std::mem::take(&mut self.pending);
+        let mut writer = self.writer.clone();
+        self.write_op = Some(Box::pin(async move { writer.write_all(buf).await }));
+    }
+
+    /// Wait until more bytes can be accepted; returns how many.
+    fn poll_room(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        if self.pending.len() >= MAX_PENDING_WRITE {
+            ready!(self.poll_write_op(cx))?;
+            self.start_write();
+            // An operation is only submitted once it is polled.
+            if let Poll::Ready(result) = self.poll_write_op(cx) {
+                result?;
+            }
+        }
+        Poll::Ready(Ok(MAX_PENDING_WRITE - self.pending.len()))
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            ready!(self.poll_write_op(cx))?;
+            if self.pending.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            self.start_write();
+        }
+    }
+}
+
+impl futures_util::AsyncRead for SocketIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let received = ready!(self.poll_received(cx))?;
+        let n = received.len().min(buf.len());
+        buf[..n].copy_from_slice(&received[..n]);
+        self.read_pos += n;
+        Poll::Ready(Ok(n))
+    }
+}
+
+impl futures_util::AsyncWrite for SocketIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let room = ready!(self.poll_room(cx))?;
+        let n = room.min(buf.len());
+        self.pending.extend_from_slice(&buf[..n]);
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let room = ready!(self.poll_room(cx))?;
+        let mut left = room;
+        for buf in bufs {
+            let n = left.min(buf.len());
+            self.pending.extend_from_slice(&buf[..n]);
+            left -= n;
+        }
+        Poll::Ready(Ok(room - left))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_drain(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        ready!(this.poll_drain(cx))?;
+        if !this.is_shut_down {
+            let writer = &this.writer;
+            let op = this.shutdown_op.get_or_insert_with(|| {
+                let mut writer = writer.clone();
+                Box::pin(async move { writer.shutdown().await })
+            });
+            let result = ready!(op.as_mut().poll(cx));
+            this.shutdown_op = None;
+            this.is_shut_down = true;
+            result?;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+enum Transport {
+    Plain(SocketIo),
+    Tls(Box<TlsStream<SocketIo>>),
+}
+
+/// What hyper reads HTTP from and writes it to.
+pub(crate) struct HttpStream {
+    transport: Transport,
+    written: Rc<Cell<u64>>,
+}
+
+impl HttpStream {
+    pub(crate) fn plain(io: SocketIo) -> Self {
+        Self::new(Transport::Plain(io))
+    }
+
+    pub(crate) fn tls(stream: TlsStream<SocketIo>) -> Self {
+        Self::new(Transport::Tls(Box::new(stream)))
+    }
+
+    fn new(transport: Transport) -> Self {
+        Self {
+            transport,
+            written: Rc::default(),
+        }
+    }
+
+    /// Counts the bytes of HTTP written to this stream, before encryption.
+    pub(crate) fn written(&self) -> Rc<Cell<u64>> {
+        self.written.clone()
+    }
+
+    fn count(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(n)) = &result {
+            self.written.set(self.written.get() + *n as u64);
+        }
+        result
+    }
+}
+
+impl hyper::rt::Read for HttpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.transport {
+            Transport::Plain(io) => {
+                let received = ready!(io.poll_received(cx))?;
+                let n = received.len().min(buf.remaining());
+                buf.put_slice(&received[..n]);
+                io.read_pos += n;
+            }
+            Transport::Tls(stream) => {
+                let len = buf.remaining().min(TLS_RECORD);
+                // SAFETY: only initialized bytes are written through the
+                // slice: first the zeros, then what `poll_read` stores.
+                let slice = unsafe {
+                    let uninit = &mut buf.as_mut()[..len];
+                    uninit.fill(std::mem::MaybeUninit::new(0));
+                    std::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), len)
+                };
+                let read = futures_util::AsyncRead::poll_read(Pin::new(stream), cx, slice);
+                // The end without a goodbye in TLS is an error. If the response
+                // has no length, it may be a part that somebody cut off. If it
+                // has one, hyper does not read on after the last byte.
+                let n = ready!(read)?;
+                // SAFETY: the first `n` bytes were initialized above.
+                unsafe { buf.advance(n) };
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl hyper::rt::Write for HttpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = match &mut self.transport {
+            Transport::Plain(io) => futures_util::AsyncWrite::poll_write(Pin::new(io), cx, buf),
+            Transport::Tls(tls) => futures_util::AsyncWrite::poll_write(Pin::new(tls), cx, buf),
+        };
+        self.count(result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        use futures_util::AsyncWrite;
+        let result = match &mut self.transport {
+            Transport::Plain(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            Transport::Tls(tls) => Pin::new(tls).poll_write_vectored(cx, bufs),
+        };
+        self.count(result)
+    }
+
+    /// Bodies are then passed on as they are, not copied behind the head first.
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.transport {
+            Transport::Plain(io) => futures_util::AsyncWrite::poll_flush(Pin::new(io), cx),
+            Transport::Tls(tls) => futures_util::AsyncWrite::poll_flush(Pin::new(tls), cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.transport {
+            Transport::Plain(io) => futures_util::AsyncWrite::poll_close(Pin::new(io), cx),
+            Transport::Tls(tls) => futures_util::AsyncWrite::poll_close(Pin::new(tls), cx),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::AsyncWriteExt as _;
+    use std::io::Read;
+
+    /// The kernel may take less than it is offered.
+    #[compio::test]
+    async fn short_writes_are_continued() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        socket2::SockRef::from(&client)
+            .set_send_buffer_size(1)
+            .unwrap();
+        let received = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).unwrap();
+            received
+        });
+        let tcp = TcpStream::from_std(client).unwrap();
+        let reader = SocketReader::new(MaybeThrottled::Direct(tcp.clone()), None);
+        let mut io = SocketIo::new(reader, tcp);
+        let data: Vec<u8> = (0..1_000_000u32).map(|n| n as u8).collect();
+        io.write_all(&data).await.unwrap();
+        io.close().await.unwrap();
+        drop(io);
+        assert!(received.join().unwrap() == data);
+    }
+}

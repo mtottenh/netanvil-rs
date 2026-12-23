@@ -183,11 +183,9 @@ pub fn transformer_factory(
     policy: ConnectionPolicy,
 ) -> HttpTransformerFactory {
     Box::new(move |_core_id| {
-        let base: Box<dyn RequestTransformer<Spec = HttpRequestSpec>> = if headers.is_empty() {
-            Box::new(NoopTransformer)
-        } else {
-            Box::new(HeaderTransformer::new(headers.clone()))
-        };
+        // Also without headers, because they can be set while the test runs.
+        let base: Box<dyn RequestTransformer<Spec = HttpRequestSpec>> =
+            Box::new(HeaderTransformer::new(headers.clone()));
         match &policy {
             ConnectionPolicy::KeepAlive => base,
             policy => Box::new(ConnectionPolicyTransformer::new(base, policy.clone())),

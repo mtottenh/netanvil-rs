@@ -29,7 +29,9 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--http-version* _VERSION_
 	_1.1_ (default), _2_ (h2 over TLS), _2c_ (h2 cleartext), or _auto_ (ALPN
-	negotiation). Default: _1.1_.
+	negotiation). Default: _1.1_. With _2_, a server that does not agree to
+	HTTP/2 is an error. All HTTP/2 requests of a core to one target share a
+	connection.
 
 *-H*, *--header* _NAME: VALUE_ (repeatable)
 	Add a header to every request. Example:
@@ -37,8 +39,13 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--connection-policy* _POLICY_
 	_keepalive_ (default): reuse connections across requests. _always-new_:
-	open a fresh connection per request. _mixed_: reuse a fraction
-	controlled by *--persistent-ratio*.
+	open a fresh connection per request and close it afterwards. _no-reuse_:
+	open a fresh connection per request and leave the old ones open, which
+	needs a high file descriptor limit and cannot be combined with
+	*--max-connections*. _mixed_: reuse a fraction controlled by
+	*--persistent-ratio*. For https:// targets, _always-new_ and _no-reuse_ do
+	a full TLS handshake every time. To measure resumed handshakes, use
+	_mixed_ with *--persistent-ratio* _0_ instead.
 
 *--persistent-ratio* _FRACTION_
 	For *mixed* policy only: fraction (0.0-1.0) of requests that reuse
@@ -61,6 +68,45 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--timeout* _DURATION_
 	Per-request timeout. Default: _30s_.
+
+*--connect-timeout* _DURATION_
+	Limit on opening a connection: name resolution, TCP connect and TLS
+	handshake together. Default: _5s_.
+
+*--max-connections* _N_
+	Connections per core and target, for HTTP and TCP. A request that finds
+	all of them busy waits for one, and the wait is part of its latency. If
+	most of the request timeout is spent waiting, the request fails with a
+	client-side error rather than as a timeout of the target. _0_ =
+	unlimited. Default: unlimited for HTTP, _100_ for TCP.
+
+*--dns-mode* _MODE_
+	Which addresses of the target to connect to: _v4_ or _v6_ only, or
+	_prefer-v4_ or _prefer-v6_ to try those first. Default: all, in the
+	order of the resolver.
+
+*--target-ca* _PATH_
+	PEM file with the CA certificates to trust for https:// targets, instead
+	of those of the system.
+
+*--target-cert* _PATH_, *--target-key* _PATH_
+	PEM files with a client certificate and its private key.
+
+*--target-sni* _NAME_
+	Name to send as SNI and to expect in the certificate, instead of the
+	host in the URL. The Host header stays the same.
+
+*--target-insecure*
+	Do not verify certificates.
+
+The *--target-* files are read by the command that starts the test and sent to
+the agents with it. A leader refuses to send a private key to agents over
+unencrypted connections; see *netanvil-cli-leader*(1).
+
+TLS connections to targets use TLS 1.2 or 1.3 with ECDHE key exchange and
+AES-GCM or ChaCha20-Poly1305. Targets that only offer TLS 1.0 or 1.1, CBC cipher
+suites, or key exchange without ECDHE (RSA or DHE) cannot be tested: the
+handshake fails.
 
 *--error-threshold* _CODE_
 	HTTP status codes >= this value count as errors. _0_ = transport errors

@@ -1,19 +1,23 @@
 //! Choosing and checking the components of a test.
 
+use http::HeaderName;
 use netanvil_core::{
     EventRecorderFactory, GenericGeneratorFactory, GenericTestBuilder, GenericTransformerFactory,
     HealthCounters, TestResult,
 };
-use netanvil_http::{HttpExecutor, Observe, ObserveConfig, SendObserveConfig};
+use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
 use netanvil_plugin::PluginSpec;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    EventLogOutput, NetAnvilError, Protocol, ProtocolConfig, RequestExecutor, RequestGenerator,
-    RequestTransformer, Result, TestConfig,
+    ConnectionPolicy, EventLogOutput, NetAnvilError, Protocol, ProtocolConfig, RequestExecutor,
+    RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
 };
 
 use crate::plugin::{self, LoadFailure};
 use crate::Hooks;
+
+/// Limit per core and target for TCP when none is configured.
+const DEFAULT_MAX_TCP_CONNECTIONS: usize = 100;
 
 /// A test that is ready to run.
 pub struct PreparedTest {
@@ -74,6 +78,7 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 generator
             };
             let max_connections = config.connections.max_connections_per_core;
+            let max_connections = max_connections.unwrap_or(DEFAULT_MAX_TCP_CONNECTIONS);
             let policy = config.connections.connection_policy.clone();
             prepare_socket(
                 config,
@@ -163,7 +168,7 @@ where
     config.error_status_threshold = 0;
 
     let generators: GenericGeneratorFactory<S> = match &config.plugin {
-        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options, failure)?,
+        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options, failure)?.factory,
         None => {
             let targets = Targets::resolve(config.targets.clone(), S::PROTOCOL)?;
             Box::new(move |_| Box::new(native(targets.addrs().to_vec())))
@@ -177,9 +182,30 @@ where
     )
 }
 
+fn tls_settings(config: &TestConfig) -> TlsClientConfig {
+    let mut tls = config.tls_client.clone().unwrap_or_default();
+    // These policies are there to measure what a new client costs the server.
+    // Resumed handshakes skip most of that.
+    tls.disable_session_resumption |= matches!(
+        config.connections.connection_policy,
+        ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse
+    );
+    tls
+}
+
 fn prepare_http(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTest> {
+    let mut capture = capture_for_metrics(&config);
     let generators = match &config.plugin {
-        Some(plugin) => plugin::http_factory(plugin, &config.targets, failure)?,
+        Some(plugin) => {
+            let generators = plugin::http_factory(plugin, &config.targets, failure)?;
+            if generators.wants_responses {
+                capture = Capture {
+                    headers: CaptureHeaders::All,
+                    body: true,
+                };
+            }
+            generators.factory
+        }
         None => {
             let method = config
                 .method
@@ -193,58 +219,65 @@ fn prepare_http(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTes
         config.connections.connection_policy.clone(),
     );
 
-    let tls = config.tls_client.clone();
-    let version = config.http_version;
-    if let Some(tls) = &tls {
-        netanvil_http::build_tls_connector(tls, version)
-            .map_err(|e| invalid(format!("tls_client: {e}")))?;
+    let connections = &config.connections;
+    let executors = HttpExecutorFactory::new(HttpConfig {
+        request_timeout: connections.request_timeout,
+        connect_timeout: connections.connect_timeout,
+        max_connections: connections.max_connections_per_core.unwrap_or(0),
+        abandon_connections: matches!(connections.connection_policy, ConnectionPolicy::NoReuse),
+        dns_mode: connections.dns_mode.clone(),
+        http_version: config.http_version,
+        bandwidth_bps: config.bandwidth_limit_bps,
+        tls: tls_settings(&config),
+        capture,
+    });
+    // A plugin may request https:// URLs that are not among the targets. If
+    // the system has no trusted roots, only those requests fail.
+    let uses_tls = config.targets.iter().any(|t| {
+        t.get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    });
+    if uses_tls || config.tls_client.is_some() {
+        executors
+            .require_tls()
+            .map_err(|e| invalid(format!("TLS settings for the target: {e}")))?;
     }
-    let bandwidth = config.bandwidth_limit_bps;
-    let timeout = config.connections.request_timeout;
-    let dns_mode = config.connections.dns_mode.clone();
-    let sample_rate = config.health_sample_rate;
 
-    if sample_rate > 0.0 {
-        if !netanvil_http::is_health_sampling_supported() {
-            return Err(invalid(
-                "health sampling requires kernel >= 6.0 with io_uring URING_CMD support",
-            ));
-        }
-        let executor = move |health: Option<HealthCounters>| {
-            let health = health.expect("the engine provides counters when sampling is on");
-            let observe = Observe(SendObserveConfig::new(ObserveConfig {
-                sample_rate,
-                worker_cpu: 0,
-                counters: health.affinity,
-                tcp_health: health.tcp_health,
-            }));
-            HttpExecutor::with_connection_config_wrapped(
-                tls.as_ref(),
-                bandwidth,
-                timeout,
-                false,
-                dns_mode.clone(),
-                version,
-                observe,
-            )
-            .expect("the TLS configuration was checked")
-        };
-        assemble(config, executor, generators, transformers)
-    } else {
-        let executor = move |_| {
-            HttpExecutor::with_connection_config(
-                tls.as_ref(),
-                bandwidth,
-                timeout,
-                false,
-                dns_mode.clone(),
-                version,
-            )
-            .expect("the TLS configuration was checked")
-        };
-        assemble(config, executor, generators, transformers)
+    let sample_rate = config.health_sample_rate;
+    let executor = move |health: Option<HealthCounters>| {
+        executors.executor(health.map(|counters| ObserveConfig {
+            sample_rate,
+            counters,
+        }))
+    };
+    assemble(config, executor, generators, transformers)
+}
+
+/// The parts of responses that the metrics collectors look at.
+fn capture_for_metrics(config: &TestConfig) -> Capture {
+    let signals = config.response_signal_headers.iter().map(|s| &s.header);
+    let tracked = config.tracked_response_headers.iter();
+    let mut names: Vec<_> = signals
+        .chain(tracked)
+        .map(|name| name.parse().expect("checked by validate()"))
+        .collect();
+    if config.md5_check_enabled {
+        names.push(CONTENT_MD5);
+    }
+    // A header that is asked for twice must not be counted twice.
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    names.dedup();
+    Capture {
+        headers: if names.is_empty() {
+            CaptureHeaders::None
+        } else {
+            CaptureHeaders::Named(names)
+        },
+        body: config.md5_check_enabled,
     }
 }
+
+const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 
 /// The last step, common to every protocol.
 fn assemble<E, F>(
@@ -310,4 +343,28 @@ fn event_log(
 
 fn invalid(message: impl Into<String>) -> NetAnvilError {
     NetAnvilError::Config(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policies_that_open_a_connection_per_request_do_full_handshakes() {
+        let resumes = |connection_policy, disable_session_resumption| {
+            let mut config = TestConfig {
+                tls_client: Some(TlsClientConfig {
+                    disable_session_resumption,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            config.connections.connection_policy = connection_policy;
+            !tls_settings(&config).disable_session_resumption
+        };
+        assert!(resumes(ConnectionPolicy::KeepAlive, false));
+        assert!(!resumes(ConnectionPolicy::KeepAlive, true));
+        assert!(!resumes(ConnectionPolicy::AlwaysNew, false));
+        assert!(!resumes(ConnectionPolicy::NoReuse, false));
+    }
 }

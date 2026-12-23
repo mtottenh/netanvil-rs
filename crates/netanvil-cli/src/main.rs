@@ -4,6 +4,7 @@ use clap::Parser;
 mod commands;
 mod output;
 mod parsing;
+mod target_args;
 
 /// Build version string: "0.1.14 (abc1234)" or "0.1.14 (abc1234-dirty)".
 pub const VERSION: &str = concat!(
@@ -138,7 +139,8 @@ enum Commands {
         #[arg(long, default_value = "400")]
         error_threshold: u16,
 
-        /// Connection policy: "keepalive", "always-new", or "mixed"
+        /// Connection policy: "keepalive", "always-new", "no-reuse" (a new
+        /// connection per request while the old ones stay open), or "mixed"
         #[arg(long, default_value = "keepalive")]
         connection_policy: String,
 
@@ -287,9 +289,9 @@ enum Commands {
         event_sample_rate: f64,
 
         // ── Connection health flags ──
-        /// Fraction of TCP reads to sample for CPU affinity observation (0.0-1.0).
-        /// Uses io_uring linked SQEs to atomically read SO_INCOMING_CPU after recv.
-        /// Requires kernel >= 6.7. Default: 0.0 (disabled).
+        /// Fraction of HTTP socket reads after which to sample the connection
+        /// (0.0-1.0): the CPU that received the data (SO_INCOMING_CPU) and the
+        /// state of the TCP connection (TCP_INFO). Default: 0.0 (disabled).
         #[arg(long, default_value = "0.0")]
         health_sample_rate: f64,
 
@@ -310,6 +312,9 @@ enum Commands {
         /// Server truncates responses at this rate, causing client-side errors.
         #[arg(long)]
         error_rate: Option<u32>,
+
+        #[command(flatten)]
+        target: target_args::TargetArgs,
     },
 
     /// Run as a remotely controllable agent node
@@ -582,15 +587,24 @@ enum Commands {
         #[arg(long, default_value = "text")]
         output: String,
 
-        /// Fraction of TCP reads to sample for CPU affinity observation (0.0-1.0).
-        /// Uses io_uring linked SQEs to atomically read SO_INCOMING_CPU after recv.
-        /// Requires kernel >= 6.7 on agents. Default: 0.0 (disabled).
+        /// Fraction of HTTP socket reads after which to sample the connection
+        /// (0.0-1.0): the CPU that received the data (SO_INCOMING_CPU) and the
+        /// state of the TCP connection (TCP_INFO). Default: 0.0 (disabled).
         #[arg(long, default_value = "0.0")]
         health_sample_rate: f64,
 
         /// Record per-tick controller decisions to a structured JSONL file.
         #[arg(long)]
         control_trace: Option<String>,
+
+        #[command(flatten)]
+        target: target_args::TargetArgs,
+
+        /// Send the private key of --target-key to the agents even if the
+        /// connections to them are not encrypted (no --tls-ca, --tls-cert and
+        /// --tls-key), so that anyone on the network can read it
+        #[arg(long)]
+        allow_unencrypted_target_key: bool,
     },
 
     /// Run as a persistent leader daemon with HTTP API and test queue
@@ -719,6 +733,7 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            target,
         } => commands::test::run(
             url,
             plugin,
@@ -777,6 +792,7 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            target,
         )?,
 
         Commands::Agent {
@@ -855,6 +871,8 @@ fn main() -> Result<()> {
             output,
             health_sample_rate,
             control_trace,
+            target,
+            allow_unencrypted_target_key,
         } => commands::leader::run(
             workers,
             url,
@@ -907,6 +925,8 @@ fn main() -> Result<()> {
             output,
             health_sample_rate,
             control_trace,
+            target,
+            allow_unencrypted_target_key,
         )?,
 
         Commands::LeaderServer {

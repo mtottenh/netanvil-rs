@@ -64,6 +64,8 @@ struct Fake {
     restarts_at: Option<f64>,
     /// Fails to generate this many requests per second.
     generator_errors: f64,
+    /// Time until a request completes, for the reports during the test.
+    latency: f64,
 
     config: Option<PrepareRequest>,
     prepared: Option<Instant>,
@@ -105,6 +107,7 @@ fn agent(id: &str) -> Fake {
         fails_at: None,
         restarts_at: None,
         generator_errors: 0.0,
+        latency: 0.0,
         config: None,
         prepared: None,
         started: None,
@@ -192,7 +195,7 @@ impl Fake {
     }
 
     /// Requests that were sent and that could not be generated until a time, in
-    /// steps of 10 ms. Together they are never more than it is allowed to send.
+    /// steps of 10 ms. Those sent are never more than it is allowed to send.
     fn sent_until(&self, until: f64) -> (f64, f64) {
         let Some(started) = self.started else {
             return (0.0, 0.0);
@@ -203,12 +206,9 @@ impl Fake {
             let allowed = self.allowed.iter().rev().find(|(from, _)| *from <= time);
             let allowed = allowed.map_or(f64::INFINITY, |(_, n)| *n as f64);
             let more_sent = sent + self.rate_at(time) / 100.0;
-            let more_sent = more_sent.min(allowed - unsent.ceil()).max(sent);
-            let more_unsent = unsent + self.generator_errors / 100.0;
-            if more_unsent.ceil() + more_sent.ceil() > allowed {
-                return (more_sent, unsent);
-            }
-            (more_sent, more_unsent)
+            let more_sent = more_sent.min(allowed).max(sent);
+            let due = if more_sent < allowed { 1.0 } else { 0.0 };
+            (more_sent, unsent + due * self.generator_errors / 100.0)
         })
     }
 
@@ -228,7 +228,8 @@ impl Fake {
 
     fn window(&self) -> Option<WindowReport> {
         let seq = self.elapsed().floor() as u64;
-        let totals = self.counts(seq as f64);
+        let totals = self.counts((seq as f64 - self.latency).max(0.0));
+        let in_flight = self.counts(seq as f64).requests - totals.requests;
         let target_rps = self.rates.last()?.1;
         let mut window = WindowReport {
             seq,
@@ -236,7 +237,7 @@ impl Fake {
             totals,
             measured: totals,
             target_rps,
-            in_flight: 3,
+            in_flight: in_flight.max(3),
             ..Default::default()
         };
         let histogram = &mut window.histograms.response_time;
@@ -863,6 +864,26 @@ async fn a_limited_number_of_requests_is_exact_and_does_not_slow_the_load_down()
     // At 100 rps.
     let secs = before.elapsed().as_secs_f64();
     assert!((50.0..75.0).contains(&secs), "{secs}");
+}
+
+/// Requests in flight are not in the counts yet, but have been sent.
+#[tokio::test(start_paused = true)]
+async fn slow_answers_do_not_keep_an_agent_from_its_share_of_the_requests() {
+    let slow = |id| Fake {
+        latency: 20.0,
+        ..agent(id)
+    };
+    let cluster = Cluster::of(&[slow("a"), slow("b")]);
+    let config = TestConfig {
+        max_requests: Some(5000),
+        ..config(3600)
+    };
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().counts.requests, 5000);
+    // 50 to send them at 100 rps, and 20 to hear of the last one.
+    let secs = before.elapsed().as_secs_f64();
+    assert!((70.0..76.0).contains(&secs), "{secs}");
 }
 
 #[tokio::test(start_paused = true)]

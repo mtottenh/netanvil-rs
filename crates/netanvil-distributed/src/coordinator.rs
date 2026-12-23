@@ -210,9 +210,8 @@ impl Node {
     /// Requests that it has used of those it was allowed to send, as far as is
     /// known.
     fn used(&self) -> u64 {
-        let counts = self.counts();
         let in_flight = self.report.as_ref().map_or(0, |r| r.in_flight);
-        counts.requests + counts.unsent() + in_flight
+        self.counts().requests + in_flight
     }
 
     fn counts(&self) -> Counts {
@@ -863,18 +862,16 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let Some(limit) = self.limits.requests else {
             return;
         };
-        let counts = self.counts();
         // One that does not send any more has no use for the rest.
-        let given = self.nodes.iter().enumerate().map(|(i, node)| {
-            let counts = node.counts();
-            match among.contains(&i) {
+        let given = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| match among.contains(&i) {
                 true => node.allowed,
-                false => counts.requests + counts.unsent(),
-            }
-        });
-        // What was not sent after all is replaced.
-        let total = limit.saturating_add(counts.unsent());
-        let available = total.saturating_sub(given.sum());
+                false => node.counts().requests,
+            });
+        let available = limit.saturating_sub(given.sum());
         // What is known about an agent is up to one report and one heartbeat
         // old, and it takes as long until the next request arrives.
         let ahead = 2 * (REPORT_INTERVAL + self.heartbeat()) + REPORT_INTERVAL;

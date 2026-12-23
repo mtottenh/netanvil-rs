@@ -546,7 +546,7 @@ fn a_limited_number_of_requests_is_exact() {
     assert!(start.elapsed() < Duration::from_secs(2));
     // The time in which nothing was sent any more does not count.
     let rate = result.request_rate;
-    assert!((600.0..=1100.0).contains(&rate), "{rate}");
+    assert!((600.0..=1010.0).contains(&rate), "{rate}");
     assert!(result.saturation.rate_achievement > 0.8);
 
     // The warmup is not part of the 50.
@@ -558,20 +558,51 @@ fn a_limited_number_of_requests_is_exact() {
     assert_eq!(result.total_requests, 50);
 }
 
+/// The last request belongs to the time until the next one would be due.
 #[test]
-fn requests_that_were_not_sent_do_not_count_as_requests() {
+fn a_few_requests_have_the_rate_at_which_they_were_sent() {
+    let config = |duration| TestConfig {
+        max_requests: Some(3),
+        duration,
+        ..an_hour_at(4.0)
+    };
+    let result = run_test(config(Duration::from_secs(3600)), |_| {
+        MockExecutor::instant()
+    })
+    .unwrap();
+    assert_eq!(result.total_requests, 3);
+    assert_near(result.duration.as_secs_f64(), 0.75, 0.01);
+    assert_near(result.request_rate, 4.0, 0.05);
+    assert_near(result.saturation.rate_achievement, 1.0, 0.02);
+
+    // Not longer than the test could have been.
+    let duration = Duration::from_millis(600);
+    let result = run_test(config(duration), |_| MockExecutor::instant()).unwrap();
+    assert_eq!(result.duration, duration);
+}
+
+fn assert_near(value: f64, expected: f64, tolerance: f64) {
+    let near = (value - expected).abs() <= tolerance;
+    assert!(near, "{value} instead of {expected}");
+}
+
+#[test]
+fn requests_that_were_not_sent_are_replaced_at_once() {
     let config = TestConfig {
         max_requests: Some(50),
         connections: ConnectionConfig {
             max_in_flight_per_core: 2.into(),
             ..Default::default()
         },
-        ..an_hour_at(1000.0)
+        ..an_hour_at(10_000.0)
     };
-    let latency = Duration::from_millis(20);
+    // 200 per second are possible.
+    let latency = Duration::from_millis(10);
     let result = run_test(config, move |_| MockExecutor::with_latency(latency)).unwrap();
     assert!(result.saturation.in_flight_drops > 100);
     assert_eq!(result.total_requests, 50);
+    let duration = result.duration;
+    assert!(duration < Duration::from_secs(1), "{duration:?}");
 }
 
 // ---------------------------------------------------------------------------

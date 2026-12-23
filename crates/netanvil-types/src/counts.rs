@@ -58,11 +58,6 @@ impl Counts {
         }
     }
 
-    /// Requests that were due, but not sent after all.
-    pub fn unsent(&self) -> u64 {
-        self.in_flight_drops + self.generator_errors
-    }
-
     /// Requests whose exchange with the target failed: errors of no other kind.
     pub fn broken(&self) -> u64 {
         let known = self.rejected + self.not_connected + self.timeouts + self.client_errors;

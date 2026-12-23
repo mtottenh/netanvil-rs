@@ -281,6 +281,11 @@ impl SaturationDetector {
 
     /// Assess the whole test after its end.
     pub fn finish(&mut self, total: &AggregateMetrics, timer: &TimerStats) -> SaturationInfo {
+        // The last request had time until the next one would have been due,
+        // even if the test ended before.
+        if let Some(until) = self.paused_since {
+            self.expected += self.due(self.last_tick.max(self.measure_from), until);
+        }
         let counts = total.counts();
         let load = Load {
             expected: self.expected,

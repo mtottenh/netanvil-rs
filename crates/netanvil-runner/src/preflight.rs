@@ -625,38 +625,35 @@ mod tests {
 
     #[test]
     fn udp_sockets_for_all_targets_share_the_ports() {
-        let mut config = config(
-            "udp://192.0.2.1:9",
-            ConnectionPolicy::KeepAlive,
-            50_000.0,
-            60,
-        );
-        config.targets.push("udp://192.0.2.2:9".into());
-        let mut about = |max_sockets, matching| {
+        let with = |max_sockets, matching| {
+            let mut config = config(
+                "udp://192.0.2.1:9",
+                ConnectionPolicy::KeepAlive,
+                50_000.0,
+                60,
+            );
+            config.targets.push("udp://192.0.2.2:9".into());
             config.protocol = Some(ProtocolConfig::Udp(UdpProtocolConfig {
                 max_sockets,
                 matching,
                 ..Default::default()
             }));
-            about_ports(&config, 8)
+            config
         };
-        let warning = about(Some(4_000), UdpMatching::Raw).unwrap();
+        let about = |max_sockets| about_ports(&with(max_sockets, UdpMatching::Raw), 8);
+        let warning = about(Some(4_000)).unwrap();
         assert!(warning.contains("32000 sockets"), "{warning}");
-        assert!(about(Some(3_000), UdpMatching::Raw).is_none());
-        assert!(about(None, UdpMatching::Raw).is_none());
-        about(Some(4_000), UdpMatching::Raw);
+        assert_eq!(about(Some(3_000)), None);
+        assert_eq!(about(None), None);
 
         let fixture = Fixture::new(OPEN);
+        let config = with(Some(4_000), UdpMatching::Raw);
         let warnings = |files| check_on(&fixture.with_open_files(Some(files)), &config, 8).unwrap();
         assert!(warnings(40_000).is_empty());
         assert!(warnings(30_000)[0].contains("only open 29981 more files"));
 
         // One socket is enough for datagrams that have a number.
-        let mut config = config;
-        let Some(ProtocolConfig::Udp(udp)) = &mut config.protocol else {
-            panic!()
-        };
-        udp.matching = UdpMatching::Sequenced;
+        let config = with(Some(4_000), UdpMatching::Sequenced);
         assert_eq!(needs(&config, 8, (0, 0)).allowed_sockets(), None);
     }
 

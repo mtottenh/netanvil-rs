@@ -20,6 +20,7 @@ use netanvil_types::{
 use crate::machine::Machine;
 use crate::plugin;
 use crate::preflight;
+use crate::servers::Destinations;
 use crate::watch::Watch;
 use crate::Hooks;
 
@@ -33,8 +34,9 @@ pub struct PreparedTest {
     start: Start,
     /// What the machine may not be able to do.
     warnings: Vec<String>,
-    config: TestConfig,
     machine: Machine,
+    /// Missing if they are up to a plugin.
+    destinations: Option<Destinations>,
 }
 
 impl PreparedTest {
@@ -55,7 +57,7 @@ impl PreparedTest {
         let mut result = (self.start)(hooks, Box::new(on_layout))?;
         result.warnings = self.warnings;
         if let Some(watch) = watch.get() {
-            let found = watch.finish(&self.config, &result);
+            let found = watch.finish(self.destinations.as_ref(), &result);
             found.iter().for_each(|w| tracing::warn!("{w}"));
             result.warnings.extend(found);
         }
@@ -86,13 +88,15 @@ pub fn prepare_on(
         ?load,
         "preparing test"
     );
-    let warnings = preflight::check(&config, workers(&config), load, machine)?;
+    let destinations = Destinations::of(&config);
+    let workers = workers(&config);
+    let warnings = preflight::check(&config, workers, load, destinations.as_ref(), machine)?;
     warnings.iter().for_each(|w| tracing::warn!("{w}"));
     Ok(PreparedTest {
-        start: assemble_for_protocol(config.clone())?,
+        start: assemble_for_protocol(config)?,
         warnings,
-        config,
         machine: machine.clone(),
+        destinations,
     })
 }
 

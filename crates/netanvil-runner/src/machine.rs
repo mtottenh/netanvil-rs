@@ -135,15 +135,16 @@ impl Machine {
         })
     }
 
+    /// How many ports can rest at the same time, for all targets together. The
+    /// kernel lets further ones be used again at once.
+    pub(crate) fn most_resting_ports(&self) -> Option<usize> {
+        self.number("proc/sys/net/ipv4/tcp_max_tw_buckets")
+    }
+
     /// How long a port cannot be used for another connection to `target` once
-    /// this side has closed one. `None` if it is not known, or if that cannot
-    /// use up as many as `ports`.
-    pub(crate) fn port_rest(&self, target: IpAddr, ports: usize) -> Option<Duration> {
+    /// this side has closed one.
+    pub(crate) fn port_rest(&self, target: IpAddr) -> Option<Duration> {
         let sysctl = Path::new("proc/sys/net/ipv4");
-        // The kernel keeps no more than this, for all targets together.
-        if self.number::<usize>(sysctl.join("tcp_max_tw_buckets"))? < ports {
-            return None;
-        }
         let reuse = match self.number(sysctl.join("tcp_tw_reuse"))? {
             0 => false,
             1 => true,
@@ -439,7 +440,8 @@ mod tests {
         let machine = Fixture::new(&[]).machine();
         assert_eq!(machine.open_files(), None);
         assert_eq!(machine.local_ports(), None);
-        assert_eq!(machine.port_rest(ip("192.0.2.1"), 1), None);
+        assert_eq!(machine.port_rest(ip("192.0.2.1")), None);
+        assert_eq!(machine.most_resting_ports(), None);
         assert_eq!(machine.cpu_quota(), None);
         assert!(machine.throttling().is_empty());
         assert_eq!(machine.allows_real_time(), None);
@@ -467,7 +469,7 @@ mod tests {
     #[test]
     fn ports_rest_unless_they_may_be_reused() {
         let fixture = Fixture::new(PORTS);
-        let rest = |target| fixture.machine().port_rest(ip(target), 28_232);
+        let rest = |target| fixture.machine().port_rest(ip(target));
         let set = |name: &str, value| fixture.write(&format!("proc/sys/net/ipv4/{name}"), value);
         let second = Some(Duration::from_secs(1));
         assert_eq!(rest("192.0.2.1"), Some(TIME_WAIT));
@@ -482,9 +484,7 @@ mod tests {
         assert_eq!(rest("192.0.2.1"), Some(TIME_WAIT));
         set("tcp_tw_reuse", "0\n");
         assert_eq!(rest("127.0.0.1"), Some(TIME_WAIT));
-        // The others are forgotten at once.
-        set("tcp_max_tw_buckets", "28231\n");
-        assert_eq!(rest("192.0.2.1"), None);
+        assert_eq!(fixture.machine().most_resting_ports(), Some(65_536));
     }
 
     #[test]
@@ -686,7 +686,7 @@ NMI:          7          8   Non-maskable interrupts
         assert!(machine.local_ports().unwrap().available() > 0);
         assert!(machine.allows_real_time().is_some());
         assert!(!machine.cpu_groups().is_empty());
-        assert!(machine.port_rest(ip("192.0.2.77"), 1).is_some());
+        assert!(machine.port_rest(ip("192.0.2.77")).is_some());
         let cpu = netanvil_core::isolation::allowed_cpus()[0];
         assert!(machine.interrupts_on(cpu).is_some());
         assert_eq!(machine.is_own_v4(Ipv4Addr::LOCALHOST), Some(true));

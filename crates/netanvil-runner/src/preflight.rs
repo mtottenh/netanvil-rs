@@ -4,118 +4,85 @@
 //! Everything else is a warning. In particular, a limit on connections is not a
 //! number of connections that will be needed, and how many ports are in use
 //! depends on which side closes connections first, which is up to the target.
-
-use std::net::{SocketAddr, ToSocketAddrs};
+//!
+//! [`Machine`] has the facts. This decides what they mean for a test.
 
 use netanvil_core::timer_thread::timer_cpu_share;
-use netanvil_types::target::resolve_target;
 use netanvil_types::{
-    ConnectionPolicy, CountDistribution, DnsMode, HttpVersion, NetAnvilError, PlannedLoad,
-    Protocol, ProtocolConfig, Result, TcpTestMode, TestConfig, UdpMatching, ValueDistribution,
+    ConnectionPolicy, CountDistribution, HttpVersion, NetAnvilError, PlannedLoad, Protocol,
+    ProtocolConfig, Result, TcpTestMode, TestConfig, UdpMatching, ValueDistribution,
 };
 
 use crate::machine::{LocalPorts, Machine, TIME_WAIT};
 use crate::prepare::connection_limits;
+use crate::servers::{Destinations, Server};
 
 /// An I/O worker has its io_uring and an eventfd to be woken up with.
-pub(crate) const FILES_PER_WORKER: u64 = 2;
+const FILES_PER_WORKER: u64 = 2;
 
-const MORE_FILES: &str = "Raise the hard limit on open files: LimitNOFILE= for a systemd service, \
-                          --ulimit nofile= for a container, or /etc/security/limits.conf";
+const MORE_FILES: &str = "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
+                          --ulimit nofile= of a container, or /etc/security/limits.conf)";
 
-/// Something that connections lead to. Each has all local ports to itself.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Destination {
-    host: String,
-    port: u16,
-    /// The fraction of requests that go there.
-    share: f64,
-}
-
-impl Destination {
-    /// The addresses that connections can lead to. Blocks on DNS.
-    pub(crate) fn addrs(&self, config: &TestConfig) -> Option<Vec<SocketAddr>> {
-        let host = self.host.trim_matches(['[', ']']);
-        if config.protocol_kind() != Protocol::Http {
-            let target = format!("{}:{}", self.host, self.port);
-            return Some(vec![resolve_target(&target, config.protocol_kind()).ok()?]);
-        }
-        let mut addrs: Vec<_> = (host, self.port).to_socket_addrs().ok()?.collect();
-        match config.connections.dns_mode {
-            Some(DnsMode::V4) => addrs.retain(SocketAddr::is_ipv4),
-            Some(DnsMode::V6) => addrs.retain(SocketAddr::is_ipv6),
-            Some(DnsMode::PreferV4 | DnsMode::PreferV6) | None => {}
-        }
-        (!addrs.is_empty()).then_some(addrs)
-    }
-}
-
-impl std::fmt::Display for Destination {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.host, self.port)
-    }
-}
-
-/// Where requests go, busiest first. `None` if that is up to a plugin.
-pub(crate) fn destinations(config: &TestConfig) -> Option<Vec<Destination>> {
-    if config.plugin.is_some() {
-        return None;
-    }
-    let mut found: Vec<Destination> = Vec::new();
-    // The generators take turns.
-    let share = 1.0 / config.targets.len() as f64;
-    for target in &config.targets {
-        let (host, port) = match config.protocol_kind() {
-            Protocol::Http => {
-                let url = url::Url::parse(target).ok()?;
-                (url.host_str()?.to_string(), url.port_or_known_default()?)
-            }
-            _ => {
-                let address = target.split_once("://").map_or(&**target, |(_, rest)| rest);
-                let (host, port) = address.rsplit_once(':')?;
-                (host.to_string(), port.parse().ok()?)
-            }
-        };
-        match found.iter_mut().find(|d| d.host == host && d.port == port) {
-            Some(known) => known.share += share,
-            None => found.push(Destination { host, port, share }),
-        }
-    }
-    found.sort_by(|a, b| b.share.total_cmp(&a.share));
-    Some(found)
-}
+const MORE_PORTS: &str = "use more target addresses, ports or agents, or widen the range";
 
 /// Check a configuration that has been validated. Returns warnings, or an error
 /// if the test cannot send anything on this machine.
 ///
-/// `load` is what this node has to do. Blocks on DNS if the answer matters.
+/// `load` is what this machine has to do. The destinations are missing if they are
+/// up to a plugin. Blocks on DNS if the answer matters.
 pub(crate) fn check(
     config: &TestConfig,
     workers: usize,
     load: PlannedLoad,
+    destinations: Option<&Destinations>,
     machine: &Machine,
 ) -> Result<Vec<String>> {
-    let check = Check {
+    let needs = Needs {
         config,
         workers,
         load,
-        machine,
+        destinations,
+        pool: connection_limits(config),
     };
     let mut warnings = Vec::new();
-    warnings.extend(check.files()?);
-    warnings.extend(check.ports()?);
-    warnings.extend(check.quota());
+    if let Some((open, limit)) = machine.open_files() {
+        warnings.extend(files(&needs, open, limit)?);
+    }
+    if let Some(ports) = machine.local_ports() {
+        if ports.available() == 0 {
+            return Err(NetAnvilError::Config(format!(
+                "this machine cannot run the test: it has no local ports for connections \
+                 ({ports}). Widen the range, or reserve fewer ports"
+            )));
+        }
+        warnings.extend(match config.protocol_kind() {
+            Protocol::Udp | Protocol::Dns => udp_ports(&needs, &ports),
+            Protocol::Http | Protocol::Tcp | Protocol::Redis => tcp_ports(&needs, &ports, machine),
+        });
+    }
+    if let Some(quota) = machine.cpu_quota() {
+        // It does not apply to a thread with real-time priority, which the timer
+        // thread gives itself if it can.
+        if machine.allows_real_time() == Some(false) {
+            warnings.extend(timer_quota(load, quota));
+        }
+    }
     Ok(warnings)
 }
 
-struct Check<'a> {
+// --- What a test needs -----------------------------------------------------------
+
+struct Needs<'a> {
     config: &'a TestConfig,
     workers: usize,
     load: PlannedLoad,
-    machine: &'a Machine,
+    destinations: Option<&'a Destinations>,
+    /// For TCP and Redis: how many connections a worker opens to each address, and
+    /// to all of them.
+    pool: (usize, usize),
 }
 
-impl Check<'_> {
+impl Needs<'_> {
     /// Requests that can be in progress at the same time, if none is answered.
     fn concurrency(&self) -> f64 {
         let connections = &self.config.connections;
@@ -127,15 +94,8 @@ impl Check<'_> {
         limit.min(self.load.peak_rps * timeout.as_secs_f64())
     }
 
-    /// Whether requests share connections, so that there are only a few.
-    fn is_http2(&self) -> bool {
-        let version = self.config.http_version;
-        self.config.protocol_kind() == Protocol::Http
-            && matches!(version, HttpVersion::Http2 | HttpVersion::Http2c)
-    }
-
-    /// Whether every request leaves an open connection behind. The other
-    /// protocols close it.
+    /// Whether every request leaves an open connection behind. The protocols
+    /// other than HTTP close it.
     fn abandons_connections(&self) -> bool {
         self.config.protocol_kind() == Protocol::Http
             && matches!(
@@ -144,183 +104,32 @@ impl Check<'_> {
             )
     }
 
-    fn files(&self) -> Result<Option<String>> {
-        let Some((open, limit)) = self.machine.open_files() else {
-            return Ok(None);
+    /// The most connections that the configuration explicitly allows to so many
+    /// targets, which get this share of the requests. 0 if it has no limit: that
+    /// is the default, and says nothing about the test.
+    fn allowed_connections(&self, targets: usize, share: f64) -> f64 {
+        let limit = self.config.connections.max_connections_per_core;
+        let workers = self.workers as f64;
+        let allowed = limit.unwrap_or(0) as f64 * workers;
+        let allowed = match (self.config.protocol_kind(), self.config.http_version) {
+            // Requests share a few connections.
+            (Protocol::Http, HttpVersion::Http2 | HttpVersion::Http2c) => 0.0,
+            (Protocol::Http, _) => allowed * targets as f64,
+            // These count by address, and stay below the limit on open files.
+            _ => allowed.min(self.pool.1 as f64 * workers),
         };
-        let workers = self.workers as u64;
-        let engine = open + FILES_PER_WORKER * workers;
-        if engine >= limit {
-            return Err(NetAnvilError::Config(format!(
-                "this machine cannot run the test: this process may have {limit} open files. \
-                 It has {open} already, {workers} workers need {FILES_PER_WORKER} each, and that \
-                 leaves none for a connection. {MORE_FILES}; or use fewer workers (--cores)"
-            )));
-        }
-        let left = (limit - engine) as f64;
-        if self.abandons_connections() && self.load.requests > left {
-            return Ok(Some(format!(
-                "the policy no-reuse keeps the connection of every request open, and there {} \
-                 {:.0} requests, but this process can only open {left:.0} more files. Requests \
-                 fail once they are used up, unless the target closes connections before. \
-                 {MORE_FILES}; or send fewer requests",
-                match self.load.is_upper_bound {
-                    true => "can be",
-                    false => "will be",
-                },
-                self.load.requests,
-            )));
-        }
-        let per_target = self.config.connections.max_connections_per_core;
-        match self.config.protocol_kind() {
-            Protocol::Udp | Protocol::Dns => {
-                let most = self.udp_sockets().unwrap_or(0.0);
-                Ok((most > left).then(|| {
-                    format!(
-                        "the test may have {most:.0} sockets (max_sockets), but this process can \
-                         only open {left:.0} more files. If the target is so slow that more are \
-                         needed, requests fail. {MORE_FILES}; or lower max_sockets"
-                    )
-                }))
-            }
-            Protocol::Tcp | Protocol::Redis => {
-                let (per_target, total) = connection_limits(self.config);
-                let needed = self.concurrency() > (total * self.workers) as f64;
-                Ok((per_target > total && needed).then(|| {
-                    format!(
-                        "up to {per_target} connections per worker and target are allowed \
-                         (max_connections_per_core), but the limit on open files only leaves \
-                         {total} per worker. Further requests wait. {MORE_FILES}"
-                    )
-                }))
-            }
-            Protocol::Http => {
-                let targets = destinations(self.config).map_or(1, |d| d.len());
-                let allowed = per_target.unwrap_or(0) as f64 * self.workers as f64 * targets as f64;
-                let most = allowed.min(self.concurrency());
-                Ok((most > left && !self.is_http2()).then(|| {
-                    format!(
-                        "the test may have {most:.0} connections (max_connections_per_core), but \
-                         this process can only open {left:.0} more files. If the target is so \
-                         slow that more are needed, requests fail. {MORE_FILES}"
-                    )
-                }))
-            }
-        }
+        allowed.min(self.concurrency() * share)
     }
 
-    fn ports(&self) -> Result<Option<String>> {
-        let Some(ports) = self.machine.local_ports() else {
-            return Ok(None);
-        };
-        if ports.available() == 0 {
-            return Err(NetAnvilError::Config(format!(
-                "this machine cannot run the test: it has no local ports for connections ({ports}). \
-                 Widen the range, or reserve fewer ports"
-            )));
-        }
-        Ok(match self.config.protocol_kind() {
-            Protocol::Udp | Protocol::Dns => self.udp_ports(&ports),
-            Protocol::Http | Protocol::Tcp | Protocol::Redis => self.tcp_ports(&ports),
-        })
-    }
-
-    /// The most sockets that the configuration allows and that can be needed.
-    /// `None` if it leaves the limit to the executor, which knows this machine.
-    fn udp_sockets(&self) -> Option<f64> {
+    /// The same for UDP sockets. `None` if the configuration leaves the limit to
+    /// the executor, which knows this machine.
+    fn allowed_sockets(&self) -> Option<f64> {
         let Some(ProtocolConfig::Udp(udp)) = &self.config.protocol else {
             return None;
         };
         let exclusive = udp.expect_response && udp.matching == UdpMatching::Raw;
         let limit = udp.max_sockets.filter(|_| exclusive)?;
-        let allowed = limit as f64 * self.workers as f64;
-        Some(allowed.min(self.concurrency()))
-    }
-
-    /// Unlike connections, sockets for different targets cannot share a port.
-    fn udp_ports(&self, ports: &LocalPorts) -> Option<String> {
-        let most = self.udp_sockets()?;
-        let available = ports.available();
-        (most > available as f64).then(|| {
-            format!(
-                "the test may have {most:.0} sockets (max_sockets), but each needs a local port of \
-                 its own and there are {available} ({ports}). If the target is so slow that more \
-                 are needed, requests fail. Widen the range, lower max_sockets, or number the \
-                 datagrams (--udp-matching sequenced) if the target returns the number"
-            )
-        })
-    }
-
-    fn tcp_ports(&self, ports: &LocalPorts) -> Option<String> {
-        let available = ports.available() as f64;
-        let warn = |destination: &Destination| {
-            let requests = self.load.requests * destination.share;
-            // Looking up the addresses takes time, so only if one is not enough.
-            let too_many = |connections: f64| {
-                let enough = connections <= available;
-                !enough && {
-                    let addrs = destination.addrs(self.config);
-                    addrs.is_some_and(|addrs| connections > available * addrs.len() as f64)
-                }
-            };
-            if self.abandons_connections() {
-                return too_many(requests).then(|| {
-                    format!(
-                        "the policy no-reuse keeps the connection of every request open. That can \
-                         be {requests:.0} connections to {destination}, but this machine has \
-                         {available:.0} local ports for them ({ports}). Requests fail once they \
-                         are used up, unless the target closes connections before. {MORE_PORTS}"
-                    )
-                });
-            }
-            let most = self.config.connections.max_connections_per_core;
-            let most = most.unwrap_or(0) as f64 * self.workers as f64;
-            let most = most.min(self.concurrency() * destination.share);
-            let most = match self.config.protocol_kind() {
-                Protocol::Http => most,
-                _ => most.min((connection_limits(self.config).1 * self.workers) as f64),
-            };
-            if !self.is_http2() && too_many(most) {
-                return Some(format!(
-                    "the test may have {most:.0} connections to {destination} \
-                     (max_connections_per_core), but this machine has {available:.0} local ports \
-                     for them ({ports}). If the target is so slow that more are needed, requests \
-                     fail. {MORE_PORTS}"
-                ));
-            }
-            let closed = self.closed_per_request() * destination.share;
-            // Even if all of them had to rest for as long as possible.
-            if self.load.busiest_minute * closed <= available {
-                return None;
-            }
-            let addrs = destination.addrs(self.config)?;
-            let rest = self
-                .machine
-                .port_rest(addrs.first()?.ip(), ports.available())?;
-            let available = available * addrs.len() as f64;
-            let opened = match rest >= TIME_WAIT {
-                true => self.load.busiest_minute * closed,
-                false => self.load.peak_rps * closed * rest.as_secs_f64(),
-            };
-            (opened > available).then(|| {
-                let could = match self.load.is_upper_bound {
-                    true => "can open",
-                    false => "opens",
-                };
-                format!(
-                    "the test {could} {opened:.0} connections to {destination} within {rest:?}, \
-                     but this machine has {available:.0} local ports for them ({ports}). The side \
-                     that closes a connection first cannot use its port again for {rest:?} \
-                     (TIME_WAIT). If that is always this machine, the ports run out above {:.0} \
-                     new connections per second, and requests fail. Reuse connections, or lower \
-                     the rate. {MORE_PORTS}, or allow ports to be reused earlier \
-                     (net.ipv4.tcp_tw_reuse=1, which needs net.ipv4.tcp_timestamps=1)",
-                    available / rest.as_secs_f64()
-                )
-            })
-        };
-        // The one with the most requests comes first.
-        destinations(self.config)?.iter().find_map(warn)
+        Some((limit as f64 * self.workers as f64).min(self.concurrency()))
     }
 
     /// The fraction of requests after which a connection is closed, at least.
@@ -332,6 +141,7 @@ impl Check<'_> {
         }
         match &self.config.connections.connection_policy {
             ConnectionPolicy::KeepAlive => 0.0,
+            ConnectionPolicy::NoReuse if self.abandons_connections() => 0.0,
             ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse => 1.0,
             ConnectionPolicy::Mixed {
                 persistent_ratio,
@@ -342,28 +152,7 @@ impl Check<'_> {
             }
         }
     }
-
-    /// The timer thread alone uses up the quota. Whether the rest of the test
-    /// does so depends on the CPU, and shows afterwards.
-    fn quota(&self) -> Option<String> {
-        let quota = self.machine.cpu_quota()?;
-        let timer = timer_cpu_share(self.load.peak_rps);
-        let applies = !self.load.is_upper_bound && self.machine.allows_real_time() == Some(false);
-        (applies && timer >= quota).then(|| {
-            format!(
-                "this process may use {quota:.2} CPUs (a cgroup quota), and at {:.0} requests per \
-                 second the timer thread alone needs {timer:.2}. The kernel will stop all threads \
-                 again and again, for up to a tenth of a second, and the latencies will include \
-                 that. Remove the quota (such as the CPU limit of a container) and reserve CPUs \
-                 instead, or lower the rate",
-                self.load.peak_rps
-            )
-        })
-    }
 }
-
-const MORE_PORTS: &str = "Use more target addresses or ports, or more agents, widen the range \
-                          (net.ipv4.ip_local_port_range)";
 
 /// Requests per connection, if that is easy to tell.
 fn mean(lifetime: &CountDistribution) -> Option<f64> {
@@ -376,13 +165,211 @@ fn mean(lifetime: &CountDistribution) -> Option<f64> {
     Some(mean.max(1.0))
 }
 
+// --- Whether the machine has it ---------------------------------------------------
+
+/// This process may have `limit` open files and has `open` already.
+fn files(needs: &Needs, open: u64, limit: u64) -> Result<Option<String>> {
+    let workers = needs.workers as u64;
+    let engine = open + FILES_PER_WORKER * workers;
+    if engine >= limit {
+        return Err(NetAnvilError::Config(format!(
+            "this machine cannot run the test: this process may have {limit} open files. It has \
+             {open} already, {workers} workers need {FILES_PER_WORKER} each, and that leaves none \
+             for a connection. {MORE_FILES}, or use fewer workers (--cores)"
+        )));
+    }
+    let left = (limit - engine) as f64;
+    let requests = needs.load.requests;
+    if needs.abandons_connections() && requests > left {
+        let will = match needs.load.is_upper_bound {
+            true => "can",
+            false => "will",
+        };
+        return Ok(Some(format!(
+            "the policy no-reuse keeps the connection of every request open. There {will} be \
+             {requests:.0} of them, but this process can only open {left:.0} more files. Requests \
+             fail once those are used up, unless the target closes connections before. \
+             {MORE_FILES}, or send fewer requests"
+        )));
+    }
+    Ok(match needs.config.protocol_kind() {
+        Protocol::Udp | Protocol::Dns => {
+            let most = needs.allowed_sockets().filter(|most| *most > left);
+            most.map(|most| {
+                format!(
+                    "the test may have {most:.0} sockets (max_sockets), but this process can only \
+                     open {left:.0} more files. If the target is so slow that more are needed, \
+                     requests fail. {MORE_FILES}, or lower max_sockets"
+                )
+            })
+        }
+        Protocol::Tcp | Protocol::Redis => {
+            let (per_target, total) = needs.pool;
+            let needed = needs.concurrency() > (total * needs.workers) as f64;
+            (per_target > total && needed).then(|| {
+                format!(
+                    "up to {per_target} connections per worker and target are allowed \
+                     (max_connections_per_core), but the limit on open files only leaves {total} \
+                     per worker. If all are busy, requests wait. {MORE_FILES}"
+                )
+            })
+        }
+        Protocol::Http => {
+            let targets = needs.destinations.map_or(1, Destinations::count);
+            let most = needs.allowed_connections(targets, 1.0);
+            (most > left).then(|| {
+                format!(
+                    "the test may have {most:.0} connections (max_connections_per_core), but this \
+                     process can only open {left:.0} more files. If the target is so slow that \
+                     more are needed, requests fail. {MORE_FILES}"
+                )
+            })
+        }
+    })
+}
+
+/// Sockets for different targets cannot share a port, unlike connections.
+fn udp_ports(needs: &Needs, ports: &LocalPorts) -> Option<String> {
+    let most = needs.allowed_sockets()?;
+    let available = ports.available();
+    (most > available as f64).then(|| {
+        format!(
+            "the test may have {most:.0} sockets (max_sockets), but each needs a local port of its \
+             own, and this machine only has {available} ({ports}). If the target is so slow that \
+             more are needed, requests fail. Widen the range, lower max_sockets, or number the \
+             datagrams (--udp-matching sequenced) if the target returns the number"
+        )
+    })
+}
+
+fn tcp_ports(needs: &Needs, ports: &LocalPorts, machine: &Machine) -> Option<String> {
+    let destinations = needs.destinations?;
+    let abandoned = match needs.abandons_connections() {
+        true => needs.load.requests,
+        false => 0.0,
+    };
+    let closed = needs.load.busiest_minute * needs.closed_per_request();
+    let allowed = needs.allowed_connections(destinations.count(), 1.0);
+    // Most tests could do with those for a single address. Then there is no need
+    // to look any up.
+    if abandoned.max(closed).max(allowed) <= ports.available() as f64 {
+        return None;
+    }
+    let servers = destinations.servers()?;
+    servers.iter().find_map(|server| {
+        let ports = PortsFor { server, ports };
+        abandoned_connections(needs, &ports)
+            .or_else(|| allowed_connections(needs, &ports))
+            .or_else(|| closed_connections(needs, &ports, machine))
+    })
+}
+
+/// The local ports for connections to one server.
+struct PortsFor<'a> {
+    server: &'a Server,
+    ports: &'a LocalPorts,
+}
+
+impl PortsFor<'_> {
+    fn total(&self) -> f64 {
+        (self.ports.available() * self.server.addrs.len()) as f64
+    }
+}
+
+impl std::fmt::Display for PortsFor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} local ports", self.ports.available())?;
+        match self.server.addrs.len() {
+            1 => {}
+            n => write!(f, " for each of its {n} addresses")?,
+        }
+        write!(f, " ({})", self.ports)
+    }
+}
+
+fn abandoned_connections(needs: &Needs, ports: &PortsFor) -> Option<String> {
+    let server = ports.server;
+    let requests = needs.load.requests * server.share;
+    (needs.abandons_connections() && requests > ports.total()).then(|| {
+        format!(
+            "the policy no-reuse keeps the connection of every request open. That can be \
+             {requests:.0} connections to {server}, but this machine only has {ports}. Requests \
+             fail once those are used up, unless the target closes connections before. Send fewer \
+             requests, {MORE_PORTS}"
+        )
+    })
+}
+
+fn allowed_connections(needs: &Needs, ports: &PortsFor) -> Option<String> {
+    let server = ports.server;
+    let most = needs.allowed_connections(server.targets.len(), server.share);
+    (most > ports.total()).then(|| {
+        format!(
+            "the test may have {most:.0} connections to {server} (max_connections_per_core), but \
+             this machine only has {ports}. If the target is so slow that more are needed, \
+             requests fail. Lower the limit, {MORE_PORTS}"
+        )
+    })
+}
+
+/// About the ports of connections that this machine has closed.
+fn closed_connections(needs: &Needs, ports: &PortsFor, machine: &Machine) -> Option<String> {
+    let (server, total) = (ports.server, ports.total());
+    // Those of connections to other servers rest at the same time.
+    if (machine.most_resting_ports()? as f64) < total / server.share {
+        return None;
+    }
+    let rest = machine.port_rest(server.addrs[0].ip())?;
+    // A shorter test does not see any of them again.
+    let time = rest.min(needs.config.duration);
+    let requests = needs.load.peak_rps * time.as_secs_f64();
+    let requests = requests.min(needs.load.busiest_minute);
+    let opened = requests * needs.closed_per_request() * server.share;
+    (opened > total).then(|| {
+        let opens = match needs.load.is_upper_bound {
+            true => "can open",
+            false => "opens",
+        };
+        let reuse = match rest < TIME_WAIT {
+            true => "",
+            false => {
+                ". The kernel can also reuse ports after a second: net.ipv4.tcp_tw_reuse=1, with \
+                 net.ipv4.tcp_timestamps=1"
+            }
+        };
+        format!(
+            "the test {opens} {opened:.0} connections to {server} within {time:?}, but this \
+             machine only has {ports}. The side that closes a connection first cannot use its \
+             port again for {rest:?} (TIME_WAIT). If that is always this machine, requests to \
+             this target fail above {:.0} new connections per second. Reuse connections, lower \
+             the rate, {MORE_PORTS}{reuse}",
+            (total / time.as_secs_f64()).floor()
+        )
+    })
+}
+
+/// Only says something if the timer thread alone uses up the quota. Whether the
+/// rest of the test does depends on the CPU, and shows afterwards.
+fn timer_quota(load: PlannedLoad, quota: f64) -> Option<String> {
+    let timer = timer_cpu_share(load.peak_rps);
+    (!load.is_upper_bound && timer >= quota).then(|| {
+        format!(
+            "this process may use {quota:.2} CPUs (a cgroup quota), and at {:.0} requests per \
+             second the timer thread alone needs {timer:.2}. The kernel will stop all threads again \
+             and again, for up to a tenth of a second, and the latencies will include that. Remove \
+             the quota (such as the CPU limit of a container) and reserve CPUs instead, or lower \
+             the rate",
+            load.peak_rps
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::machine::fixture::{Fixture, PORTS};
-    use netanvil_types::{
-        ConnectionConfig, InFlightCap, RateConfig, TcpProtocolConfig, UdpProtocolConfig,
-    };
+    use crate::servers::Target;
+    use netanvil_types::{ConnectionConfig, RateConfig, TcpProtocolConfig, UdpProtocolConfig};
     use std::time::Duration;
 
     /// Two addresses that belong to nobody.
@@ -404,7 +391,19 @@ mod tests {
 
     fn check_on(machine: &Machine, config: &TestConfig, workers: usize) -> Result<Vec<String>> {
         config.validate().unwrap();
-        check(config, workers, config.planned_load(), machine)
+        let destinations = Destinations::of(config);
+        let load = config.planned_load();
+        check(config, workers, load, destinations.as_ref(), machine)
+    }
+
+    fn needs(config: &TestConfig, workers: usize, pool: (usize, usize)) -> Needs<'_> {
+        Needs {
+            config,
+            workers,
+            load: config.planned_load(),
+            destinations: None,
+            pool,
+        }
     }
 
     /// The warning about ports, on a machine with the defaults of the kernel.
@@ -460,18 +459,86 @@ mod tests {
         // Never more than a minute's worth of them at the same time.
         let warning = new(FAR, 471.0, 3600).unwrap();
         for part in [
-            "28260 connections to 192.0.2.1:80",
+            "28260 connections to 192.0.2.1:80 within 60s",
             "28232 local ports",
-            "above 471 new",
+            "above 470 new",
         ] {
             assert!(warning.contains(part), "{warning}");
         }
         assert!(new(FAR, 470.0, 3600).is_none());
         assert!(new(FAR, 2_800.0, 10).is_none());
-        assert!(new(FAR, 2_900.0, 10).is_some());
+        assert!(warning.contains("net.ipv4.tcp_tw_reuse=1"), "{warning}");
+        let warning = new(FAR, 2_900.0, 10).unwrap();
+        assert!(warning.contains("within 10s"), "{warning}");
+        assert!(warning.contains("above 2823 new"), "{warning}");
         // Its ports can be used again after a second.
         assert!(new("http://127.0.0.1/", 28_000.0, 3600).is_none());
-        assert!(new("http://127.0.0.1/", 29_000.0, 3600).is_some());
+        let warning = new("http://127.0.0.1/", 29_000.0, 3600).unwrap();
+        assert!(warning.contains("within 1s"), "{warning}");
+        assert!(!warning.contains("tcp_tw_reuse"), "{warning}");
+    }
+
+    #[test]
+    fn ports_only_rest_as_long_as_the_kernel_keeps_track_of_them() {
+        let fixture = Fixture::new(PORTS);
+        let mut config = config(FAR, ConnectionPolicy::AlwaysNew, 2_000.0, 60);
+        let warnings = |config: &TestConfig, most| {
+            fixture.write("proc/sys/net/ipv4/tcp_max_tw_buckets", most);
+            check_on(&fixture.machine(), config, 2).unwrap().len()
+        };
+        assert_eq!(warnings(&config, "28231"), 0);
+        assert_eq!(warnings(&config, "28232"), 1);
+        // Half of them belong to the other server, so neither gets that far.
+        config.targets.push(ALSO_FAR.into());
+        assert_eq!(warnings(&config, "56463"), 0);
+        assert_eq!(warnings(&config, "56464"), 1);
+    }
+
+    #[test]
+    fn names_of_the_same_server_share_its_ports() {
+        let mut config = config(FAR, ConnectionPolicy::AlwaysNew, 900.0, 60);
+        // Written differently, but the same address. It could as well be a name.
+        config.targets.push("http://[::ffff:192.0.2.1]/".into());
+        let warning = about_ports(&config, 2).unwrap();
+        let expected = "54000 connections to 192.0.2.1:80 and another target with this address";
+        assert!(warning.contains(expected), "{warning}");
+        // Each of them has its own limit on connections.
+        config.connections.connection_policy = ConnectionPolicy::KeepAlive;
+        config.connections.max_connections_per_core = Some(200);
+        config.rate = RateConfig::Static { rps: 10_000.0 };
+        let warning = about_ports(&config, 80).unwrap();
+        assert!(warning.contains("may have 32000 connections"), "{warning}");
+        config.targets.pop();
+        assert!(about_ports(&config, 80).is_none());
+    }
+
+    #[test]
+    fn a_server_with_two_addresses_has_all_ports_twice() {
+        let server = Server {
+            targets: vec![Target::parse("http://example/", Protocol::Http).unwrap()],
+            addrs: ["192.0.2.1:80", "192.0.2.2:80"]
+                .map(|a| a.parse().unwrap())
+                .into(),
+            share: 1.0,
+        };
+        let fixture = Fixture::new(PORTS);
+        let ports = fixture.machine().local_ports().unwrap();
+        let about = |rps| {
+            let config = config("http://example/", ConnectionPolicy::AlwaysNew, rps, 60);
+            let ports = PortsFor {
+                server: &server,
+                ports: &ports,
+            };
+            closed_connections(&needs(&config, 2, (0, 0)), &ports, &fixture.machine())
+        };
+        assert!(about(900.0).is_none());
+        let warning = about(1_000.0).unwrap();
+        for part in [
+            "28232 local ports for each of its 2 addresses",
+            "above 941 new",
+        ] {
+            assert!(warning.contains(part), "{warning}");
+        }
     }
 
     #[test]
@@ -531,7 +598,9 @@ mod tests {
             ..config.planned_load()
         };
         let fixture = Fixture::new(PORTS);
-        let warnings = check(&config, 2, load, &fixture.machine()).unwrap();
+        let destinations = Destinations::of(&config);
+        let machine = fixture.machine();
+        let warnings = check(&config, 2, load, destinations.as_ref(), &machine).unwrap();
         assert!(
             warnings[0].contains("the test can open 60000"),
             "{warnings:?}"
@@ -585,25 +654,29 @@ mod tests {
     }
 
     #[test]
-    fn tcp_connections_are_limited_by_the_open_files_of_this_process() {
-        let mut config = config("tcp://192.0.2.1:9", ConnectionPolicy::KeepAlive, 1e9, 60);
+    fn a_pool_that_cannot_grow_makes_requests_wait() {
+        let mut config = config("tcp://192.0.2.1:9", ConnectionPolicy::KeepAlive, 100.0, 60);
         config.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
             payload: b"x".to_vec(),
             ..Default::default()
         }));
-        config.num_cores = 2;
-        config.connections.max_in_flight_per_core = InFlightCap::Unlimited;
-        config.connections.max_connections_per_core = Some(usize::MAX);
-        let fixture = Fixture::new(OPEN);
-        let machine = fixture.with_open_files(Some(100_000));
-        let warnings = check_on(&machine, &config, 2).unwrap();
-        assert!(
-            warnings[0].contains("Further requests wait"),
-            "{warnings:?}"
-        );
+        // 3,000 if none is answered.
+        let about = |config: &TestConfig, pool| {
+            let needs = needs(config, 2, pool);
+            files(&needs, 3, 4_007).unwrap()
+        };
+        let warning = about(&config, (1_200, 1_000)).unwrap();
+        for part in [
+            "up to 1200 connections",
+            "only leaves 1000",
+            "requests wait",
+        ] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        assert_eq!(about(&config, (1_000, 1_000)), None);
         // Requests that never exist do not have to wait.
-        config.rate = RateConfig::Static { rps: 1.0 };
-        assert!(check_on(&machine, &config, 2).unwrap().is_empty());
+        config.connections.request_timeout = Duration::from_secs(20);
+        assert_eq!(about(&config, (1_200, 1_000)), None);
     }
 
     #[test]

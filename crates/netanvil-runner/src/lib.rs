@@ -27,6 +27,7 @@ mod machine;
 mod plugin;
 mod preflight;
 mod prepare;
+mod servers;
 mod watch;
 
 use netanvil_core::{

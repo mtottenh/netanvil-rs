@@ -9,10 +9,9 @@ use std::time::{Duration, Instant};
 
 use netanvil_core::isolation::CoreLayout;
 use netanvil_core::TestResult;
-use netanvil_types::TestConfig;
 
 use crate::machine::{Machine, Nic, Throttling};
-use crate::preflight::destinations;
+use crate::servers::Destinations;
 
 /// Requests per second for which one CPU can surely do the receive work of the
 /// kernel. A guess on the safe side: it would be a few hundred thousand packets.
@@ -53,14 +52,18 @@ impl Watch {
 
     /// Look at the machine again, and explain what the test may have suffered
     /// from.
-    pub(crate) fn finish(&self, config: &TestConfig, result: &TestResult) -> Vec<String> {
-        let rate = result.request_rate;
-        self.explain(config, rate, result.received_on_cpu, self.started.elapsed())
+    pub(crate) fn finish(
+        &self,
+        destinations: Option<&Destinations>,
+        result: &TestResult,
+    ) -> Vec<String> {
+        let (rate, received_on_cpu) = (result.request_rate, result.received_on_cpu);
+        self.explain(destinations, rate, received_on_cpu, self.started.elapsed())
     }
 
     fn explain(
         &self,
-        config: &TestConfig,
+        destinations: Option<&Destinations>,
         rate: f64,
         received_on_cpu: (u64, u64),
         time: Duration,
@@ -70,11 +73,11 @@ impl Watch {
         let interrupts = self.interrupts_since_start();
         let per_second = |count: u64| count as f64 / time.as_secs_f64().max(0.001);
         let all = per_second(interrupts.values().sum());
-        // Finding the device can take a while, because it can need DNS.
+        // Finding the device can need DNS.
         if rate < EASY_RATE && all < MANY_INTERRUPTS {
             return warnings;
         }
-        let Some(nic) = self.nic(config) else {
+        let Some(nic) = destinations.and_then(|d| self.nic(d)) else {
             return warnings;
         };
         let own = nic.interrupts.iter().filter_map(|irq| interrupts.get(irq));
@@ -116,12 +119,10 @@ impl Watch {
     }
 
     /// The device of all targets, if it is the same.
-    fn nic(&self, config: &TestConfig) -> Option<Nic> {
+    fn nic(&self, destinations: &Destinations) -> Option<Nic> {
         let mut found: Option<Nic> = None;
-        for destination in destinations(config)? {
-            // The first address is the one that is used unless it fails.
-            let addr = *destination.addrs(config)?.first()?;
-            let nic = self.machine.nic_towards(addr.ip())?;
+        for server in destinations.servers()? {
+            let nic = self.machine.nic_towards(server.addrs[0].ip())?;
             if found.as_ref().is_some_and(|other| other.name != nic.name) {
                 return None;
             }
@@ -217,6 +218,7 @@ fn wrong_cpu(nic: &Nic, workers: usize, (hits, misses): (u64, u64)) -> Option<St
 mod tests {
     use super::*;
     use crate::machine::fixture::Fixture;
+    use netanvil_types::TestConfig;
 
     /// A machine whose target is behind a device with two queues. The interrupt
     /// of one goes to CPU 0.
@@ -262,11 +264,21 @@ mod tests {
 
     /// What there is to say after 10 s.
     fn after(watch: &Watch, target: &str, rate: f64, received: (u64, u64)) -> Vec<String> {
-        let config = TestConfig {
-            targets: vec![target.into()],
+        after_test_of(watch, &[target], rate, received)
+    }
+
+    fn after_test_of(
+        watch: &Watch,
+        targets: &[&str],
+        rate: f64,
+        received: (u64, u64),
+    ) -> Vec<String> {
+        let destinations = Destinations::of(&TestConfig {
+            targets: targets.iter().map(|target| target.to_string()).collect(),
             ..Default::default()
-        };
-        watch.explain(&config, rate, received, Duration::from_secs(10))
+        });
+        let time = Duration::from_secs(10);
+        watch.explain(destinations.as_ref(), rate, received, time)
     }
 
     const FAR: &str = "http://198.51.100.1/";
@@ -392,16 +404,8 @@ mod tests {
     fn targets_behind_different_devices_are_not_judged() {
         let fixture = machine();
         let watch = start(&fixture, 16, 4);
-        let mut config = TestConfig {
-            targets: vec![FAR.into(), "http://127.0.0.1/".into()],
-            ..Default::default()
-        };
-        let mut explain = |targets: Option<Vec<String>>| {
-            config.targets = targets.unwrap_or(config.targets.clone());
-            watch.explain(&config, 200_000.0, (0, 0), Duration::from_secs(10))
-        };
-        assert!(explain(None).is_empty());
-        let same = ["http://198.51.100.1/a", "http://198.51.100.2/"];
-        assert_eq!(explain(Some(same.map(String::from).to_vec())).len(), 1);
+        let about = |targets: &[&str]| after_test_of(&watch, targets, 200_000.0, (0, 0));
+        assert!(about(&[FAR, "http://127.0.0.1/"]).is_empty());
+        assert_eq!(about(&[FAR, "http://198.51.100.2/"]).len(), 1);
     }
 }

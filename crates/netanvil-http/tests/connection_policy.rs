@@ -1,0 +1,333 @@
+//! How many requests the server gets on each connection.
+
+mod common;
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::*;
+use futures_util::future::join_all;
+use http::Response;
+use netanvil_http::{HttpConfig, HttpExecutor};
+use netanvil_types::{ConnectionPolicy, CountDistribution, HttpRequestSpec, HttpVersion};
+
+fn mixed(persistent_ratio: f64, lifetime: Option<CountDistribution>) -> ConnectionPolicy {
+    ConnectionPolicy::Mixed {
+        persistent_ratio,
+        connection_lifetime: lifetime,
+    }
+}
+
+fn fixed(requests: u32) -> ConnectionPolicy {
+    mixed(1.0, Some(CountDistribution::Fixed(requests)))
+}
+
+fn executor(connection_policy: ConnectionPolicy, max_connections: usize) -> HttpExecutor {
+    HttpExecutor::with_config(HttpConfig {
+        connection_policy,
+        max_connections,
+        request_timeout: Duration::from_secs(20),
+        ..Default::default()
+    })
+}
+
+/// The `Connection` headers of the requests on each connection.
+type Log = Arc<Mutex<Vec<Vec<String>>>>;
+
+/// Keeps connections open until the client closes them.
+fn http1_server() -> (RawServer, Log) {
+    let log = Log::default();
+    let shared = log.clone();
+    let server = raw_server(move |number, mut stream| {
+        stream.set_nodelay(true).unwrap();
+        while let Some(head) = read_request(&stream) {
+            let head = head.to_ascii_lowercase();
+            let options = head.lines().filter_map(|l| l.strip_prefix("connection: "));
+            let options = options.collect::<Vec<_>>().join(",");
+            let mut log = shared.lock().unwrap();
+            if log.len() <= number {
+                log.resize(number + 1, vec![]);
+            }
+            log[number].push(options);
+            drop(log);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    (server, log)
+}
+
+/// Requests per connection, after checking that the last one says so and no
+/// other does.
+fn counts(log: &Log, is_complete: impl Fn(usize) -> bool) -> Vec<usize> {
+    let log = log.lock().unwrap();
+    for connection in log.iter() {
+        let (last, others) = connection.split_last().unwrap();
+        assert!(others.iter().all(String::is_empty), "{connection:?}");
+        let expected = ["", "close"][usize::from(is_complete(connection.len()))];
+        assert_eq!(last, expected, "{connection:?}");
+    }
+    log.iter().map(Vec::len).collect()
+}
+
+/// `total` requests, `concurrency` at a time.
+async fn run(executor: &HttpExecutor, spec: &HttpRequestSpec, total: usize, concurrency: usize) {
+    join_all((0..concurrency).map(|_| async {
+        for _ in 0..total / concurrency {
+            assert_ok(&send(executor, spec.clone()).await);
+        }
+    }))
+    .await;
+}
+
+#[test]
+fn lifetime_counts_the_requests_of_each_connection() {
+    for concurrency in [1, 5] {
+        let (server, log) = http1_server();
+        block_on(async {
+            let executor = executor(fixed(10), 0);
+            run(&executor, &get(server.url()), 200, concurrency).await;
+        });
+        let counts = counts(&log, |n| n == 10);
+        assert_eq!(counts.iter().sum::<usize>(), 200);
+        let unfinished = counts.iter().filter(|n| **n != 10).count();
+        assert!(unfinished < concurrency, "{counts:?}");
+        assert!(counts.iter().all(|n| *n <= 10), "{counts:?}");
+    }
+}
+
+/// The lifetime is sampled for every connection.
+#[test]
+fn lifetimes_vary_as_configured() {
+    let (server, log) = http1_server();
+    block_on(async {
+        let lifetime = CountDistribution::Uniform { min: 5, max: 15 };
+        let executor = executor(mixed(1.0, Some(lifetime)), 0);
+        run(&executor, &get(server.url()), 400, 1).await;
+    });
+    let mut counts: Vec<_> = log.lock().unwrap().iter().map(Vec::len).collect();
+    counts.pop();
+    assert!(counts.iter().all(|n| (5..=15).contains(n)), "{counts:?}");
+    assert!(counts.iter().any(|n| *n != counts[0]), "{counts:?}");
+}
+
+/// Requests that wait use the connection they are given, also if they are the
+/// last on it.
+#[test]
+fn waiting_requests_do_not_waste_connections() {
+    let (server, log) = http1_server();
+    block_on(async {
+        let executor = executor(fixed(10), 9);
+        run(&executor, &get(server.url()), 1000, 50).await;
+    });
+    let counts = counts(&log, |n| n == 10);
+    assert!(counts.iter().all(|n| *n <= 10), "{counts:?}");
+    let unfinished = counts.iter().filter(|n| **n < 10).count();
+    assert!(unfinished <= 9, "{counts:?}");
+}
+
+#[test]
+fn requests_that_ask_to_close_use_the_connection_they_waited_for() {
+    let (server, _) = http1_server();
+    block_on(async {
+        let executor = executor(ConnectionPolicy::KeepAlive, 1);
+        let spec = get(server.url());
+        let last = with_header(spec.clone(), "Connection", "close");
+        let requests = [spec.clone(), last, spec.clone(), spec].map(|s| send(&executor, s));
+        join_all(requests).await.iter().for_each(assert_ok);
+    });
+    assert_eq!(server.accepted(), 2);
+}
+
+#[test]
+fn ratio_decides_how_many_requests_are_the_last() {
+    let connections = |policy| {
+        let (server, log) = http1_server();
+        block_on(async { run(&executor(policy, 0), &get(server.url()), 1000, 1).await });
+        let counts = log.lock().unwrap().iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(counts.iter().sum::<usize>(), 1000);
+        counts.len()
+    };
+    assert_eq!(connections(ConnectionPolicy::KeepAlive), 1);
+    assert_eq!(connections(ConnectionPolicy::AlwaysNew), 1000);
+    assert_eq!(connections(mixed(0.0, None)), 1000);
+    assert_eq!(connections(mixed(1.0, None)), 1);
+    let half = connections(mixed(0.5, None));
+    // 8 standard deviations.
+    assert!((375..=625).contains(&half), "{half}");
+}
+
+#[test]
+fn headers_of_plugins_and_the_policy_go_together() {
+    let (server, log) = http1_server();
+    block_on(async {
+        let executor = executor(fixed(3), 0);
+        let spec = get(server.url());
+        // Asks for less than the policy allows.
+        assert_ok(&send(&executor, spec.clone()).await);
+        let last = with_header(spec.clone(), "Connection", "close");
+        assert_ok(&send(&executor, last).await);
+        // Asks for more.
+        let keep = with_header(spec, "Connection", "keep-alive");
+        for _ in 0..4 {
+            assert_ok(&send(&executor, keep.clone()).await);
+        }
+    });
+    let seen = log.lock().unwrap();
+    let keep = "keep-alive";
+    let expected: [&[&str]; 3] = [&["", "close"], &[keep, keep, "keep-alive,close"], &[keep]];
+    assert_eq!(*seen, expected);
+}
+
+/// `NoReuse` leaves connections open, so it must not announce their end.
+#[test]
+fn abandoned_connections_look_kept_alive() {
+    let (server, log) = http1_server();
+    block_on(async {
+        let executor = executor(ConnectionPolicy::NoReuse, 0);
+        run(&executor, &get(server.url()), 5, 1).await;
+    });
+    assert_eq!(counts(&log, |_| false), [1; 5]);
+}
+
+/// A request that has to move to a new connection is no longer the last.
+#[test]
+fn a_repeated_request_is_counted_on_its_new_connection() {
+    let log = Arc::new(Mutex::new(vec![]));
+    let shared = log.clone();
+    let has_closed = Arc::new(AtomicBool::new(false));
+    let closed = has_closed.clone();
+    let server = raw_server(move |number, mut stream| {
+        while let Some(head) = read_request(&stream) {
+            let is_last = head.to_ascii_lowercase().contains("connection: close");
+            shared.lock().unwrap().push((number, is_last));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            if number == 0 {
+                break;
+            }
+        }
+        drop(stream);
+        closed.store(true, Ordering::SeqCst);
+    });
+    block_on(async {
+        let executor = executor(fixed(2), 0);
+        assert_ok(&send(&executor, get(server.url())).await);
+        // Blocks this thread, so that the client does not notice.
+        while !has_closed.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..2 {
+            assert_ok(&send(&executor, get(server.url())).await);
+        }
+    });
+    assert_eq!(*log.lock().unwrap(), [(0, false), (1, false), (1, true)]);
+}
+
+// --- HTTP/2 ---
+
+fn http2(connection_policy: ConnectionPolicy) -> HttpExecutor {
+    HttpExecutor::with_config(HttpConfig {
+        connection_policy,
+        http_version: HttpVersion::Http2c,
+        request_timeout: Duration::from_secs(10),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn http2_connections_have_a_lifetime_too() {
+    let server = hello_server(None);
+    let url = server.url("http");
+    block_on(async {
+        let executor = http2(fixed(10));
+        run(&executor, &get(&url), 30, 1).await;
+        sleep_ms(100).await;
+        // Closed as soon as the last request is done.
+        assert_eq!((server.accepted(), server.open()), (3, 0));
+        // Also if all requests come before there is any connection, and if
+        // several more are on a connection when the last one gets it.
+        for expected in [13, 23] {
+            let requests = (0..100).map(|_| send(&executor, get(&url)));
+            join_all(requests).await.iter().for_each(assert_ok);
+            assert_eq!(server.accepted(), expected);
+        }
+        sleep_ms(100).await;
+        assert_eq!(server.open(), 0);
+    });
+}
+
+/// Requests only wait for a connection that has a place for them.
+#[test]
+fn http2_connections_are_opened_at_the_same_time() {
+    let certs = Certs::new();
+    for (policy, connections) in [
+        (ConnectionPolicy::AlwaysNew, 8),
+        (fixed(4), 2),
+        (ConnectionPolicy::KeepAlive, 1),
+    ] {
+        // Never answers the TLS handshake, so no connection is ever open.
+        let server = raw_server(|_, stream| while read_request(&stream).is_some() {});
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                connection_policy: policy.clone(),
+                http_version: HttpVersion::Http2,
+                tls: certs.client(),
+                request_timeout: Duration::from_millis(500),
+                ..Default::default()
+            });
+            let url = server.url().replace("http:", "https:");
+            let requests = join_all((0..8).map(|_| send(&executor, get(&url))));
+            let (_, ()) = futures_util::join!(requests, async {
+                sleep_ms(300).await;
+                assert_eq!(server.accepted(), connections, "{policy:?}");
+            });
+        });
+    }
+}
+
+#[test]
+fn http2_requests_at_the_same_time_follow_the_policy() {
+    let started = Arc::new(tokio::sync::Barrier::new(20));
+    let server = hyper_server(None, move |_| {
+        let started = started.clone();
+        async move {
+            started.wait().await;
+            Response::new(full("hello"))
+        }
+    });
+    for (policy, connections) in [
+        (ConnectionPolicy::AlwaysNew, 20),
+        (ConnectionPolicy::NoReuse, 20),
+        (fixed(4), 5),
+        (ConnectionPolicy::KeepAlive, 1),
+    ] {
+        let before = server.accepted();
+        block_on(async {
+            let executor = http2(policy.clone());
+            run(&executor, &get(server.url("http")), 20, 20).await;
+        });
+        assert_eq!(server.accepted() - before, connections, "{policy:?}");
+    }
+}
+
+/// If the first request, which opens the connection, is given up, the others
+/// share the next one.
+#[test]
+fn http2_lifetime_survives_a_cancelled_request() {
+    let server = hello_server(None);
+    let url = server.url("http");
+    block_on(async {
+        let executor = http2(fixed(10));
+        let first = compio::time::timeout(Duration::ZERO, send(&executor, get(&url)));
+        let others = join_all((0..20).map(|_| send(&executor, get(&url))));
+        let (_, others) = futures_util::join!(first, others);
+        others.iter().for_each(assert_ok);
+        assert!(
+            (2..=4).contains(&server.accepted()),
+            "{}",
+            server.accepted()
+        );
+    });
+}

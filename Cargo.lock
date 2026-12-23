@@ -2659,7 +2659,6 @@ dependencies = [
  "libc",
  "netanvil-metrics",
  "netanvil-net",
- "netanvil-sampling",
  "netanvil-types",
  "rand 0.8.8",
  "rcgen",

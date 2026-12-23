@@ -6,9 +6,9 @@ The `netanvil-gossip` crate implements an efficient epidemic-style gossip protoc
 
 ## Related Design Documents
 
-- [Gossip Protocol Design](../../section-4-5-gossip-protocol-design.md) - Complete protocol specification
-- [Distributed Coordination](../../section-4-2-distributed-coordination-design.md) - Integration context
-- [CRDT Integration](../../section-4-4-crdt-library-integration.md) - State management
+- [Gossip Protocol Design](../../design/section-4-5-gossip-protocol-design.md) - Complete protocol specification
+- [Distributed Coordination](../../design/section-4-2-distributed-coordination-design.md) - Integration context
+- [CRDT Integration](../../design/section-4-4-crdt-library-integration.md) - State management
 
 ## Key Components
 

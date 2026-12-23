@@ -14,10 +14,12 @@ use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use hyper::Response;
+use netanvil_net::ReusePolicy;
 use netanvil_types::config::HttpVersion;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ExecutionError, ExecutionResult, HttpRequestSpec, RequestContext, RequestExecutor,
+    ConnectionPolicy, ExecutionError, ExecutionResult, HttpRequestSpec, RequestContext,
+    RequestExecutor,
 };
 
 use crate::config::{CaptureHeaders, HttpConfig};
@@ -51,6 +53,7 @@ const REFUSED_BACKOFF: [Duration; 2] = [Duration::from_millis(10), Duration::fro
 pub struct HttpExecutor {
     config: Arc<HttpConfig>,
     connector: Connector,
+    reuse: Rc<ReusePolicy>,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
     urls: RefCell<HashMap<String, Rc<Target>>>,
     deadlines: Rc<Deadlines>,
@@ -105,6 +108,7 @@ impl HttpExecutor {
         Self {
             connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
             deadlines: Deadlines::new(config.request_timeout),
+            reuse: Rc::new(ReusePolicy::new(config.connection_policy.clone())),
             config,
             origins: RefCell::default(),
             urls: RefCell::default(),
@@ -188,6 +192,7 @@ impl HttpExecutor {
             Origin::new(
                 endpoint,
                 self.config.max_connections,
+                self.reuse.clone(),
                 is_h2,
                 self.tasks.clone(),
             )
@@ -213,12 +218,17 @@ impl HttpExecutor {
         let is_head = spec.method == Method::HEAD;
         let (response, conn) = self.exchange(&target, spec, progress).await?;
         self.receive(response, is_head, progress).await?;
-        if self.config.abandon_connections {
+        if self.leaves_connections_open() {
             target.origin.abandon(conn);
         } else {
             target.origin.finished(conn);
         }
         Ok(())
+    }
+
+    /// Whether connections stay open after their only request.
+    fn leaves_connections_open(&self) -> bool {
+        matches!(self.config.connection_policy, ConnectionPolicy::NoReuse)
     }
 
     /// Send the request and wait for the head of the response.
@@ -230,27 +240,23 @@ impl HttpExecutor {
     ) -> Result<(Response<Incoming>, Conn), ExecutionError> {
         let mut request = build_request(spec)?;
         let origin = &target.origin;
-        let is_last_use = asks_to_close(request.headers());
+        let asks_to_close = asks_to_close(request.headers());
         let mut declined = 0;
         let mut backoff = REFUSED_BACKOFF.iter();
         loop {
-            let checkout = if self.config.abandon_connections {
-                origin.acquire_new(progress).await
-            } else if is_last_use {
-                origin.acquire_last_use(progress).await
-            } else {
-                origin.acquire(progress).await?
-            };
-            let (mut conn, is_reused) = match checkout {
+            let (mut conn, is_reused) = match origin.acquire(progress, asks_to_close).await? {
                 Checkout::Reused(conn) => (conn, true),
                 Checkout::Open(permit) => {
-                    let exclusive = is_last_use || self.config.abandon_connections;
                     let connect = self.connector.connect(&origin.endpoint, progress);
                     // In a box because it is large and rarely needed.
-                    let conn = Box::pin(permit.open(origin, exclusive, connect)).await?;
+                    let conn = Box::pin(permit.open(origin, connect)).await?;
                     (conn, false)
                 }
             };
+            if conn.is_last() && !asks_to_close && !self.leaves_connections_open() {
+                let close = HeaderValue::from_static("close");
+                request.headers_mut().append(CONNECTION, close);
+            }
             address(&mut request, target, conn.is_h2())?;
             progress.sending(conn.written());
             let SendFailure { error, retry } = match conn.send(request).await {
@@ -261,7 +267,7 @@ impl HttpExecutor {
                 // The server closed the idle connection just before it was
                 // picked. That is a normal part of keep-alive, not a failure
                 // of this request.
-                Retry::Unsent(unsent) if is_reused => *unsent,
+                Retry::Unsent if is_reused => build_request(spec)?,
                 // The same for HTTP/2, where the server can also say so after
                 // the request was sent.
                 Retry::Declined if declined < MAX_DECLINED => {
@@ -278,7 +284,7 @@ impl HttpExecutor {
                     compio::time::sleep(*delay).await;
                     build_request(spec)?
                 }
-                Retry::Unsent(_) | Retry::No => return Err(error),
+                Retry::Unsent | Retry::No => return Err(error),
             };
         }
     }
@@ -414,8 +420,8 @@ fn asks_to_close(headers: &HeaderMap) -> bool {
 /// Address the request the way the protocol of its connection wants it.
 fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) -> Result<(), ExecutionError> {
     if is_h2 {
-        // HTTP/2 has neither of these headers. Not reusing the connection is up
-        // to us, and the host is part of the address.
+        // HTTP/2 has neither of these headers. Closing the connection is up to
+        // us, and the host is part of the address.
         request.headers_mut().remove(CONNECTION);
         let host = request.headers_mut().remove(HOST);
         *request.uri_mut() = match host.filter(|_| request.method() != Method::CONNECT) {
@@ -458,4 +464,31 @@ fn with_authority(uri: &Uri, host: &HeaderValue) -> Result<Uri, ExecutionError> 
 fn text(name: &HeaderName, value: &HeaderValue) -> (String, String) {
     let value = String::from_utf8_lossy(value.as_bytes());
     (name.as_str().to_owned(), value.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise, the end of the executor would not wait for them.
+    #[compio::test]
+    async fn sockets_of_connections_are_known_to_the_tasks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let executor = HttpExecutor::new();
+        let target = executor.target(&url).unwrap();
+        let progress = Progress::new();
+        let connect = executor
+            .connector
+            .connect(&target.origin.endpoint, &progress);
+        let (stream, _is_h2) = connect.await.unwrap();
+        assert_eq!(executor.tasks.sockets().released_by(stream), 1);
+    }
+
+    #[test]
+    fn requests_are_limited_to_the_configured_time() {
+        let timeout = Duration::from_millis(1234);
+        let executor = HttpExecutor::with_timeout(timeout);
+        assert_eq!(executor.deadlines.duration(), timeout);
+    }
 }

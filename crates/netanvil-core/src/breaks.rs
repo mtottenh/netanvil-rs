@@ -68,6 +68,12 @@ impl Breaks {
         }
     }
 
+    /// For at most this share of the time, the thread is awake.
+    #[cfg(test)]
+    pub(crate) fn awake_share(&self) -> f64 {
+        1.0 / (1.0 + self.rate)
+    }
+
     /// Take a break if one is due.
     pub(crate) fn take_if_due(&mut self) {
         if self.rate == 0.0 || Instant::now() < self.next_check {
@@ -75,8 +81,9 @@ impl Breaks {
         }
         self.count();
         if self.owed >= BREAK {
-            // Not more than one, however long the last check was ago.
-            self.owed = BREAK;
+            // One at a time, and one more next time if this check was late. The
+            // rest is forgotten, however long the last check was ago.
+            self.owed = self.owed.min(2 * BREAK);
             std::thread::sleep(BREAK);
             self.count();
         }
@@ -217,11 +224,11 @@ mod tests {
     }
 
     #[test]
-    fn there_is_only_one_break_at_a_time() {
+    fn a_long_time_awake_leads_to_two_breaks_at_most() {
         let mut breaks = Breaks::with_awake_share(0.5);
         breaks.owed = Duration::from_secs(3600);
         breaks.counted = (Instant::now(), thread_cpu_time());
         breaks.take_if_due();
-        assert!(breaks.owed < BREAK);
+        assert!(breaks.owed < 2 * BREAK, "{:?}", breaks.owed);
     }
 }

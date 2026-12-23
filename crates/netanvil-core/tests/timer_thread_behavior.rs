@@ -869,6 +869,9 @@ fn breaks_limit_the_time_awake_at_every_rate() {
         // More than any thread can send.
         (10_000_000.0, 2, 0.9),
         (100_000.0, 1, 0.55),
+        // The least there is. It takes more than one break per request.
+        (15_000.0, 1, 0.45),
+        (20_000.0, 1, 0.45),
     ] {
         let length = Duration::from_millis(400);
         let start = Instant::now();
@@ -891,6 +894,14 @@ fn breaks_limit_the_time_awake_at_every_rate() {
             std::thread::sleep(length);
             cmd_tx.send(TimerCommand::Abort).unwrap();
         });
+        // If permitted, because breaks are longer for others, which hides
+        // that the thread takes too few. This thread ends with the test.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let param = libc::sched_param { sched_priority: 50 };
+            // SAFETY: `param` is valid.
+            libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+        }
         let breaks = Breaks::with_awake_share(share);
         let stats = TimerStats::new();
         let cpu = cpu_time();

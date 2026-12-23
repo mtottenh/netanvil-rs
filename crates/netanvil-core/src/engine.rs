@@ -861,22 +861,29 @@ fn prepare_timer_thread(cpu: Option<usize>) -> Breaks {
         }
     }
 
-    // Elevate timer priority: try SCHED_FIFO first, fall back to nice -20
     #[cfg(target_os = "linux")]
-    unsafe {
-        if let Some(share) = breaks::real_time_share() {
-            let param = libc::sched_param { sched_priority: 50 };
-            // Requires CAP_SYS_NICE
-            if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
-                tracing::info!(share, "timer thread: SCHED_FIFO priority 50");
-                return Breaks::with_awake_share(share);
-            }
-        }
-        if libc::setpriority(libc::PRIO_PROCESS, 0, -20) == 0 {
-            tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
-        } else {
-            tracing::warn!("timer thread: failed to elevate priority");
-        }
+    return prioritize_timer(breaks::real_time_share(), || {
+        let param = libc::sched_param { sched_priority: 50 };
+        // SAFETY: `param` is valid. Requires CAP_SYS_NICE.
+        unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 }
+    });
+    #[cfg(not(target_os = "linux"))]
+    Breaks::none()
+}
+
+/// Try real-time priority first, if a share of the time is allowed for it, and
+/// fall back to nice -20. Returns the breaks the thread has to take.
+#[cfg(target_os = "linux")]
+fn prioritize_timer(share: Option<f64>, set_real_time: impl FnOnce() -> bool) -> Breaks {
+    if let Some(share) = share.filter(|_| set_real_time()) {
+        tracing::info!(share, "timer thread: SCHED_FIFO priority 50");
+        return Breaks::with_awake_share(share);
+    }
+    // SAFETY: only sets the priority of this thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) } == 0 {
+        tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
+    } else {
+        tracing::warn!("timer thread: failed to elevate priority");
     }
     Breaks::none()
 }
@@ -893,6 +900,29 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without them, the kernel stops the thread for 50 ms at a time.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_real_time_timer_takes_breaks() {
+        // On a thread of its own, because this changes its priority.
+        let share = |allowed, possible: bool| {
+            let run = move || prioritize_timer(allowed, || possible).awake_share();
+            std::thread::spawn(run).join().unwrap()
+        };
+        assert!((share(Some(0.6), true) - 0.6).abs() < 1e-9);
+        assert_eq!(share(Some(0.6), false), 1.0);
+        assert_eq!(share(None, true), 1.0);
+        // The same with what this machine permits.
+        let run = || {
+            let breaks = prepare_timer_thread(None);
+            // SAFETY: only asks for the policy of this thread.
+            let policy = unsafe { libc::sched_getscheduler(0) };
+            (policy == libc::SCHED_FIFO, breaks.awake_share() < 1.0)
+        };
+        let (is_real_time, takes_breaks) = std::thread::spawn(run).join().unwrap();
+        assert_eq!(is_real_time, takes_breaks);
+    }
 
     #[test]
     fn a_kernel_that_does_not_know_an_option_gets_the_defaults() {

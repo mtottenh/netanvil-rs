@@ -23,6 +23,5 @@ pub use generator::{generator_factory, HttpGeneratorFactory, SimpleGenerator};
 pub use observed::ObserveConfig;
 pub use tls::build_tls_config;
 pub use transformer::{
-    transformer_factory, ConnectionPolicyTransformer, HeaderTransformer, HttpTransformerFactory,
-    NoopTransformer,
+    transformer_factory, HeaderTransformer, HttpTransformerFactory, NoopTransformer,
 };

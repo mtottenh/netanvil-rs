@@ -391,10 +391,20 @@ fn late_rate_commands_are_refused() {
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(agent.report("t").window.unwrap().target_rps, 30.0);
     // Somebody without a leader's authority cannot interfere, except to stop.
-    for (method, path) in [("PUT", "/rate"), ("PUT", "/hold"), ("DELETE", "/hold")] {
-        let (status, body) = agent.send(method, path, &json!({ "rps": 900.0 }));
+    let other = recording::http();
+    let targets = json!({ "targets": [format!("http://{}/", other.addr)] });
+    for (method, path, body) in [
+        ("PUT", "/rate", json!({ "rps": 900.0 })),
+        ("PUT", "/hold", json!({ "rps": 900.0 })),
+        ("DELETE", "/hold", json!({})),
+        ("PUT", "/targets", targets),
+        ("PUT", "/headers", json!({ "headers": [["x-load", "1"]] })),
+    ] {
+        let (status, body) = agent.send(method, path, &body);
         assert_eq!(status, 409, "{method} {path}: {body}");
     }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(other.requests().is_empty());
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
     let outcome = agent.result("t");
     assert!(outcome.error.unwrap().contains("own API"));

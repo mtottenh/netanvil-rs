@@ -187,12 +187,12 @@ fn commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused> {
     }
 }
 
-/// Same, for commands that change the rate. That of a leader's test is up to
-/// the leader, which would overwrite the change.
-fn rate_commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused> {
+/// Same, for commands that change the test. A leader's test is up to the leader:
+/// it would overwrite a rate, and its result would not tell about other changes.
+fn change_commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused> {
     match agent.lock().active_test() {
         Some(test) if test.owner.is_some() => Err(conflict(format!(
-            "the rate is set by the leader: this agent is running {}",
+            "only the leader can change this test: this agent is running {}",
             test.describe()
         ))),
         Some(test) => Ok(test.commands.clone()),
@@ -287,7 +287,7 @@ async fn put_rate(
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let rps = handlers::accept_rate(&json_or_error(body)?)?;
-    let tx = rate_commands(&state)?;
+    let tx = change_commands(&state)?;
     let _ = tx.send(WorkerCommand::UpdateRate(rps));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
@@ -297,7 +297,7 @@ async fn put_hold(
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let rps = handlers::accept_rate(&json_or_error(body)?)?;
-    let tx = rate_commands(&state)?;
+    let tx = change_commands(&state)?;
     let _ = tx.send(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(serde_json::json!({
         "ok": true,
@@ -307,7 +307,7 @@ async fn put_hold(
 }
 
 async fn delete_hold(State(state): State<Agent>) -> impl IntoResponse {
-    let tx = rate_commands(&state)?;
+    let tx = change_commands(&state)?;
     let _ = tx.send(WorkerCommand::Hold(HoldCommand::Release));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(serde_json::json!({"ok": true, "resumed": true})))
 }
@@ -347,7 +347,7 @@ async fn put_controller(
                 .into_response()
         }
     };
-    let tx = match rate_commands(&state) {
+    let tx = match change_commands(&state) {
         Ok(tx) => tx,
         Err(e) => return e.into_response(),
     };
@@ -380,7 +380,7 @@ async fn put_targets(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let tx = match commands(&state) {
+    let tx = match change_commands(&state) {
         Ok(tx) => tx,
         Err(e) => return e.into_response(),
     };
@@ -398,7 +398,7 @@ async fn put_headers(
     body: Result<Json<UpdateMetadataRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let body = json_or_error(body)?;
-    let tx = commands(&state)?;
+    let tx = change_commands(&state)?;
     let _ = tx.send(WorkerCommand::UpdateMetadata(body.headers));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }

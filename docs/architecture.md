@@ -803,8 +803,9 @@ if not even that works.
 
 `POST /test/start` and the other endpoints of the agent's API are for running a
 single agent by hand or from a script. Such a test has no lease. While an agent
-belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
-the leader would overwrite the change. `POST /stop` always works.
+belongs to a leader, it refuses to change the test: the leader would overwrite a
+rate, and its result would not tell that an agent had other targets or headers.
+`POST /stop` always works.
 
 ## Test options
 

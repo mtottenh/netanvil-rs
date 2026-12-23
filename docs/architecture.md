@@ -383,8 +383,9 @@ and there is one place to check them.
 | metrics | also `GET /metrics` and `/metrics/prometheus` | metrics token |
 | control | everything | client certificate, token, or both if both are configured |
 
-A route is public or for metrics only if it is registered as such. Everything
-else needs the control role, unknown paths included.
+A route can only be added together with its method and role, and each service can
+list its routes. A test compares these lists with a table and tries every route
+with every role. Unknown paths need the control role.
 
 | Service | Token of the control role | Certificates |
 |---------|---------------------------|--------------|
@@ -486,8 +487,14 @@ which does not compile if one is added without a decision.
 | `targets`, `method`, `headers`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
 
-Fields that do not exist are errors in a `TestSpec`. A leader does not send a
-private key for a target to its agents unless the connection is encrypted.
+Fields that do not exist are errors, in a `TestSpec` as well as in a `TestConfig`.
+
+**Secrets on the way to the agents.** A leader does not send a private key for a
+target unless the connection to its agents is encrypted. Other credentials,
+`Authorization` headers and Redis passwords for example, are sent in any case,
+because most tests with such a header would otherwise not run in a private
+network. Without TLS, whoever can listen there can read them. A token does not
+change that.
 
 A name has only letters, digits, `.`, `_` and `-`, and does not begin with a dot.
 The file or directory must not exist, not even as a symbolic link, and is created
@@ -557,7 +564,9 @@ Refusals have a machine-readable code besides the message.
 
 **Version.** `GET /info` states the version of this protocol, and `prepare` names
 the one that the leader speaks. If they differ, the test fails with a message
-that names both nodes' releases. All nodes should run the same release.
+that names both nodes' releases. The leader reads the version before anything else
+in the answer. A new field of `TestConfig` needs a new version too, because agents
+refuse fields that they do not know. All nodes should run the same release.
 
 **Order.** `start` and `rate` carry increasing sequence numbers, and an agent
 refuses one that is not newer than the last. Reports number the agent's

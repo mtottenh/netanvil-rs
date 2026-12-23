@@ -113,6 +113,9 @@ Everybody can read _GET /health_ and the documentation at _/docs_.
 	token is sent unencrypted unless mTLS is used, too. Each agent learns it,
 	and could use it to control the others.
 
+Without mTLS, tests are sent to the agents unencrypted, including _Authorization_
+headers and Redis passwords for the target.
+
 mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
 if only some of them are given.
 

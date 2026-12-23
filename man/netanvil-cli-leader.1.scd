@@ -128,6 +128,9 @@ Agents on other machines require a token or certificates, see
 	token is sent unencrypted unless mTLS is used, too. Each agent learns it,
 	and could use it to control the others.
 
+Without mTLS, tests are sent to the agents unencrypted, including _Authorization_
+headers and Redis passwords for the target.
+
 mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
 if only some of them are given. The certificate of an agent has to be valid for
 the address in *--workers*.

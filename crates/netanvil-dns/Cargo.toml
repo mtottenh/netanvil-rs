@@ -15,6 +15,7 @@ futures = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+libc = { workspace = true }
 socket2 = { workspace = true }
 netanvil-test-servers = { workspace = true }
 netanvil-core = { workspace = true }

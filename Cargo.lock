@@ -2615,6 +2615,7 @@ version = "0.1.36"
 dependencies = [
  "compio",
  "futures",
+ "libc",
  "netanvil-core",
  "netanvil-metrics",
  "netanvil-net",

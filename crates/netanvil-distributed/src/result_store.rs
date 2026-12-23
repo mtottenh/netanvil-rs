@@ -294,7 +294,15 @@ impl ResultStore {
                     "ignoring {path:?}: it contains a test with the ID {:?}",
                     entry.info.id.0
                 ),
-                Ok(entry) => index.push((entry.number, entry.info)),
+                Ok(mut entry) => {
+                    // Releases up to 0.1.36 stored them.
+                    if entry.spec.withhold_secrets() {
+                        if let Err(e) = write_entry(&path, &entry) {
+                            tracing::error!("cannot remove the password from {path:?}: {e}");
+                        }
+                    }
+                    index.push((entry.number, entry.info));
+                }
                 Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
             }
         }
@@ -330,9 +338,7 @@ impl ResultStore {
     /// Save a test entry (metadata + spec + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(entry)
-            .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
-        atomic_write(&self.entry_path(&entry.info.id), json.as_bytes())?;
+        write_entry(&self.entry_path(&entry.info.id), entry)?;
         match self.index.iter_mut().find(|(_, i)| i.id == entry.info.id) {
             Some((_, info)) => *info = entry.info.clone(),
             None => self.index.push((entry.number, entry.info.clone())),
@@ -449,6 +455,12 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
     Ok(serde_json::from_value(entry)?)
 }
 
+fn write_entry(path: &Path, entry: &StoredTestEntry) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(entry)
+        .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
+    atomic_write(path, json.as_bytes())
+}
+
 /// Replace a file so that it has either the old or the new content, whatever
 /// happens meanwhile.
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -527,6 +539,71 @@ mod tests {
         assert!(store.load_entry(&TestId("../t-1".into())).is_none());
     }
 
+    fn distributed() -> DistributedTestResult {
+        let mut histograms = netanvil_metrics::LatencyHistograms::default();
+        let (response, service) = (&mut histograms.response_time, &mut histograms.service_time);
+        response.record_n(20_000_000, 90).unwrap();
+        service.record_n(10_000_000, 90).unwrap();
+        DistributedTestResult {
+            duration: std::time::Duration::from_secs(10),
+            counts: netanvil_types::Counts {
+                requests: 97,
+                errors: 7,
+                timeouts: 4,
+                unanswered: 5,
+                in_flight_drops: 11,
+                generator_errors: 2,
+                ..Default::default()
+            },
+            abandoned_requests: 1,
+            histograms,
+            header_counts: HeaderCounts::new(),
+            nodes: Vec::new(),
+            cancelled: false,
+            error: None,
+        }
+    }
+
+    /// Every criterion is about the value that it names.
+    #[test]
+    fn criteria_are_compared_with_the_values_of_the_result() {
+        let criteria: Vec<Criterion> = [
+            "latency-p50 < 1",
+            "service-time-p50 < 1",
+            "rps < 1",
+            "failed-requests < 1",
+            "timeouts < 1",
+            "dropped-requests < 1",
+            "abandoned-requests < 1",
+            "generator-errors < 1",
+            "error-rate < 1",
+        ]
+        .map(|text| text.parse().unwrap())
+        .into();
+        let verdict = StoredTestResult::from_distributed(&distributed(), &criteria).verdict;
+        let verdict = verdict.unwrap();
+        let actual: Vec<_> = verdict.criteria[1..]
+            .iter()
+            .map(|c| c.actual.unwrap())
+            .collect();
+        let near = |actual: f64, expected: f64| (actual - expected).abs() < 0.1;
+        assert!(near(actual[0], 20.0) && near(actual[1], 10.0), "{actual:?}");
+        assert_eq!(actual[2..], [9.7, 10.0, 4.0, 11.0, 1.0, 2.0, 10.0]);
+    }
+
+    #[test]
+    fn only_a_complete_test_can_pass() {
+        let passed = |edit: fn(&mut DistributedTestResult)| {
+            let mut result = distributed();
+            edit(&mut result);
+            let verdict = StoredTestResult::from_distributed(&result, &[]).verdict;
+            verdict.unwrap().passed
+        };
+        assert!(passed(|_| {}));
+        assert!(!passed(|r| r.error = Some("lost an agent".into())));
+        assert!(!passed(|r| r.cancelled = true));
+    }
+
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
@@ -576,6 +653,30 @@ mod tests {
         ResultStore::open(&dir, 10).unwrap();
         assert_eq!(modes(&dir), (0o755, 0o600, 0o600));
         assert_eq!(mode(&other), 0o644);
+    }
+
+    #[test]
+    fn passwords_that_older_releases_have_stored_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(ResultStore::open(dir.path(), 10).unwrap());
+        for (number, status) in [(1, TestStatus::Completed), (2, TestStatus::Queued)] {
+            let mut entry = entry(number, status);
+            entry.spec.targets = vec!["redis://:c2VjcmV0@a:1".into()];
+            entry.result = Some(StoredTestResult {
+                total_requests: 5,
+                ..Default::default()
+            });
+            let file = dir.path().join(format!("t-{number}.json"));
+            fs::write(file, serde_json::to_string(&entry).unwrap()).unwrap();
+        }
+        let store = ResultStore::open(dir.path(), 10).unwrap();
+        for id in ["t-1", "t-2"] {
+            let text = fs::read_to_string(dir.path().join(format!("{id}.json"))).unwrap();
+            assert!(!text.contains("c2VjcmV0"), "{text}");
+            let mut entry = store.load_entry(&TestId(id.into())).unwrap();
+            assert!(entry.spec.lacks_secrets());
+            assert_eq!(entry.result.unwrap().total_requests, 5);
+        }
     }
 
     #[test]

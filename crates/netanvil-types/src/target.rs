@@ -1,5 +1,6 @@
 //! Target address syntax and resolution for the socket protocols.
 
+use std::borrow::Cow;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use crate::config::Protocol;
@@ -77,9 +78,10 @@ impl From<Vec<String>> for Targets {
 /// load over all addresses of a name, list them as separate targets.
 pub fn resolve_target(target: &str, protocol: Protocol) -> Result<SocketAddr> {
     let addr = host_port(target, protocol)?;
-    let found = addr
-        .to_socket_addrs()
-        .map_err(|e| invalid(target, protocol, format!("cannot resolve: {e}")))?;
+    // The configuration can be right all the same.
+    let found = addr.to_socket_addrs().map_err(|e| {
+        NetAnvilError::Other(format!("cannot resolve {protocol} target '{target}': {e}"))
+    })?;
     choose_address(found).ok_or_else(|| invalid(target, protocol, "host name has no addresses"))
 }
 
@@ -95,8 +97,31 @@ fn choose_address(found: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr>
 }
 
 fn invalid(target: &str, protocol: Protocol, why: impl std::fmt::Display) -> NetAnvilError {
+    let target = without_credentials(target);
     NetAnvilError::Config(format!("invalid {protocol} target '{target}': {why}"))
 }
+
+/// A target or another URL for messages. A password may contain characters that
+/// it must not, so everything up to the last `@` counts as credentials.
+pub fn without_credentials(url: &str) -> Cow<'_, str> {
+    let Some((credentials, rest)) = url.rsplit_once('@') else {
+        return url.into();
+    };
+    match credentials.split_once("://") {
+        Some((scheme, _)) => format!("{scheme}://...@{rest}").into(),
+        None => format!("...@{rest}").into(),
+    }
+}
+
+/// Whether there is something between the scheme and the host that may be a
+/// password.
+pub(crate) fn has_credentials(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next();
+    host.is_some_and(|host| host.contains('@'))
+}
+
+const CREDENTIALS: &str = "credentials in a target are not used";
 
 /// Strip an optional `scheme://` prefix and check that `host:port` remains.
 fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
@@ -111,6 +136,16 @@ fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
         }
         None => target,
     };
+    if addr.contains('@') {
+        let instead = match protocol {
+            Protocol::Redis => {
+                "; give the password with --redis-password-file, NETANVIL_REDIS_PASSWORD or \
+                 `protocol.password`"
+            }
+            _ => "",
+        };
+        return Err(invalid(target, protocol, format!("{CREDENTIALS}{instead}")));
+    }
     let (host, port) = addr
         .rsplit_once(':')
         .ok_or_else(|| invalid(target, protocol, "expected HOST:PORT"))?;
@@ -120,7 +155,7 @@ fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
             .parse::<std::net::Ipv6Addr>()
             .is_ok()
     } else {
-        !host.is_empty() && !host.contains([':', '/', '@', '[', ']', '?', '#', ' '])
+        !host.is_empty() && !host.contains([':', '/', '[', ']', '?', '#', ' '])
     };
     if !host_ok {
         return Err(invalid(target, protocol, format!("bad host '{host}'")));
@@ -140,6 +175,12 @@ fn check_http_target(target: &str) -> Result<()> {
     let Some((_, rest)) = target.split_once("://") else {
         return bad("expected an http:// or https:// URL".into());
     };
+    if has_credentials(target) {
+        return bad(format!(
+            "{CREDENTIALS}; send them in a header, for example with --header/-H or `headers`: \
+             Authorization: Basic ..."
+        ));
+    }
     let url = match url::Url::parse(target) {
         Ok(url) => url,
         Err(e) => return bad(e.to_string()),
@@ -194,6 +235,42 @@ mod tests {
         assert!(Targets::resolve(names, Protocol::Http).is_err());
     }
 
+    /// A password that is not sent is no reason to print it.
+    #[test]
+    fn credentials_are_refused_and_not_repeated() {
+        for (target, protocol, expected) in [
+            ("http://me:hunter2@a/", Protocol::Http, "--header"),
+            ("https://hunter2@a:1/?q=1", Protocol::Http, "--header"),
+            (
+                "http://me:hunt/er2@a/",
+                Protocol::Http,
+                "invalid http target",
+            ),
+            ("me:hunter2@a", Protocol::Http, "http:// or https://"),
+            (
+                "redis://:hunter2@a:1",
+                Protocol::Redis,
+                "--redis-password-file",
+            ),
+            (
+                "redis://:hunt/er2@a:1",
+                Protocol::Redis,
+                "--redis-password-file",
+            ),
+            ("tcp://me:hunter2@a:1", Protocol::Tcp, "credentials"),
+            ("udp://me:hunter2@a", Protocol::Udp, "credentials"),
+        ] {
+            let error = check_target(target, protocol).unwrap_err().to_string();
+            assert!(error.contains(expected), "{target}: {error}");
+            for part in ["hunt", "er2", "me:"] {
+                assert!(!error.contains(part), "{target}: {error}");
+            }
+        }
+        for target in ["http://a/@me", "http://a?to=me@b", "http://a#@"] {
+            check_target(target, Protocol::Http).unwrap();
+        }
+    }
+
     #[test]
     fn malformed_socket_targets_are_errors() {
         for target in [
@@ -220,7 +297,6 @@ mod tests {
             "http://localhost:8080",
             "https://example.com/a b?q=\u{e9}",
             "HTTP://[::1]:80/x",
-            "http://user:pw@host/",
             "http://b\u{fc}cher.example/",
             "http://host:/",
         ] {

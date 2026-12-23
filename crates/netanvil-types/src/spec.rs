@@ -17,6 +17,7 @@ use crate::config::{
 };
 use crate::criteria::Criterion;
 use crate::parse::parse_duration;
+use crate::target::has_credentials;
 
 // ---------------------------------------------------------------------------
 // TestSpec
@@ -549,19 +550,24 @@ impl TestSpec {
         {
             secrets.extend(password);
         }
-        let has_password = |url: &&mut String| {
-            let parsed = url::Url::parse(url);
-            **url == NOT_STORED || parsed.is_ok_and(|url| url.password().is_some())
-        };
-        secrets.extend(self.external_metrics_url.as_mut().filter(has_password));
+        // Targets with a password are refused, but older releases stored them.
+        let urls = self
+            .external_metrics_url
+            .iter_mut()
+            .chain(&mut self.targets);
+        secrets.extend(urls.filter(|url| **url == NOT_STORED || has_credentials(url)));
         secrets
     }
 
     /// Replace passwords and private keys by a note that they are missing.
-    pub fn withhold_secrets(&mut self) {
+    /// Returns whether there were any.
+    pub fn withhold_secrets(&mut self) -> bool {
+        let mut withheld = false;
         for secret in self.secrets() {
+            withheld |= *secret != NOT_STORED;
             *secret = NOT_STORED.into();
         }
+        withheld
     }
 
     /// Whether something was [withheld](Self::withhold_secrets), so that the
@@ -895,10 +901,13 @@ mod tests {
             serde_json::json!({"tls_client": {"ca_cert": key}}),
             serde_json::json!({"protocol": {"type": "Redis", "password": "c2VjcmV0"}}),
             serde_json::json!({"external_metrics_url": "http://me:c2VjcmV0@a/"}),
+            serde_json::json!({"targets": ["redis://a:1", "redis://:c2VjcmV0@b:1"]}),
+            serde_json::json!({"targets": ["http://c2VjcmV0@b/"]}),
         ] {
             let mut with_secret = spec(extra.clone());
             assert!(!with_secret.lacks_secrets());
-            with_secret.withhold_secrets();
+            assert!(with_secret.withhold_secrets());
+            assert!(!with_secret.withhold_secrets(), "again");
             let stored = serde_json::to_string(&with_secret).unwrap();
             assert!(!stored.contains("c2VjcmV0"), "{stored}");
             let mut stored: TestSpec = serde_json::from_str(&stored).unwrap();
@@ -909,10 +918,11 @@ mod tests {
             serde_json::json!({"tls_client": {"ca_cert": "public"}}),
             serde_json::json!({"protocol": {"type": "Redis"}}),
             serde_json::json!({"external_metrics_url": "http://a/"}),
+            serde_json::json!({"targets": ["http://a/@me", "http://a?to=me@b"]}),
         ] {
             let mut public = spec(extra);
             let before = serde_json::to_string(&public).unwrap();
-            public.withhold_secrets();
+            assert!(!public.withhold_secrets());
             assert_eq!(serde_json::to_string(&public).unwrap(), before);
             assert!(!public.lacks_secrets());
         }

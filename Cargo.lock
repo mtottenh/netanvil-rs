@@ -2533,6 +2533,7 @@ dependencies = [
  "hostname",
  "netanvil-api",
  "netanvil-core",
+ "netanvil-metrics",
  "netanvil-proto",
  "netanvil-runner",
  "netanvil-test-servers",
@@ -2631,13 +2632,16 @@ dependencies = [
  "netanvil-core",
  "netanvil-dns",
  "netanvil-http",
+ "netanvil-metrics",
  "netanvil-proto",
  "netanvil-test-servers",
  "netanvil-types",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2714,6 +2718,7 @@ dependencies = [
  "libc",
  "md5",
  "netanvil-types",
+ "serde",
  "tracing",
 ]
 
@@ -2772,6 +2777,7 @@ dependencies = [
 name = "netanvil-proto"
 version = "0.1.36"
 dependencies = [
+ "netanvil-metrics",
  "netanvil-types",
  "rustls",
  "rustls-pemfile",
@@ -2864,6 +2870,7 @@ dependencies = [
 name = "netanvil-types"
 version = "0.1.36"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "hdrhistogram",
  "http",

@@ -328,8 +328,9 @@ during a local test. Exposes live metrics, mid-test rate changes, target/header 
 injection.
 
 **Agent server** (`netanvil-agent`) — started with `netanvil-cli agent`. A long-lived process
-that accepts test commands from a distributed leader or manual operator. Same
-endpoints, plus `POST /test/start` and `POST /stop` for lifecycle management.
+that accepts tests from a distributed leader or a manual operator. Same
+endpoints, plus `POST /test/start` and `POST /stop` for operators and
+`POST /cluster/...` for leaders (see [Distributed testing](#distributed-testing)).
 `POST /test/start` answers once the test is running: 400 with the reason if the
 configuration cannot run on this node, 409 if a test is already running. A test
 that is not running after 30 seconds, or whose client goes away before that, is
@@ -350,55 +351,159 @@ handlers read from it. Push signals flow the other direction.
 
 ## Distributed testing
 
-The leader validates a test when it is submitted and rejects it with a precise
-error instead of queueing it. What only an agent can check, such as loading the
-plugin, is reported by the agent when the leader starts the test.
-
-Every agent has to take part. If one cannot be reached or does not start the
-test, the leader stops it on the others and the test fails with an error that
-names those agents and their reasons. Running on fewer nodes than asked for would
-give results that look valid but are not comparable. The leader waits longer for
-an answer (40 seconds) than an agent takes to give up on a start, so an agent
-never generates load for a leader that no longer listens.
-
-An agent's share of a very low rate can be too small to schedule. It then gets a
-rate of 0 and waits until its share is large enough.
-
-Multiple nodes can coordinate as a test cluster without modifying any core
-types. The pattern is recursive: a `DistributedCoordinator` wraps remote agent
-nodes the same way the local `Coordinator` wraps I/O workers.
+A leader runs one test on several agents. The pattern is recursive: the
+`DistributedCoordinator` controls agents the same way the local `Coordinator`
+controls I/O workers. It feeds the merged measurements of all agents to one rate
+controller and splits the resulting rate between them.
 
 ```mermaid
-graph TB
-    subgraph leader["Leader Node"]
-        DC["DistributedCoordinator"]
-        DRC["RateController"]
-        DC --- DRC
+sequenceDiagram
+    participant L as Leader
+    participant A as Agent (each)
+    L->>A: GET /info (protocol version, ID, cores)
+    L->>A: prepare (test, configuration, lease)
+    loop until every agent is ready
+        L->>A: report
+        A-->>L: preparing ... ready
     end
-
-    subgraph agents["Agent Nodes"]
-        A["Agent A<br/>(full local stack)"]
-        B["Agent B<br/>(full local stack)"]
-        C["Agent C<br/>(full local stack)"]
+    L->>A: start (rate)
+    loop every control interval
+        L->>A: report
+        A-->>L: running, window n, totals, histograms
+        L->>A: rate (n, rps)
     end
-
-    DC -- "POST /test/start, PUT /rate" --> A
-    DC -- "POST /test/start, PUT /rate" --> B
-    DC -- "POST /test/start, PUT /rate" --> C
-    A -- "GET /metrics" --> DC
-    B -- "GET /metrics" --> DC
-    C -- "GET /metrics" --> DC
+    L->>A: stop (unless the test ran its full time)
+    loop until every agent has finished
+        L->>A: report
+        A-->>L: draining ... finished
+    end
+    L->>A: result
+    A-->>L: exact totals, histograms, error
 ```
 
-Each tick the leader discovers nodes, fetches metrics from each agent,
-aggregates them, runs its rate controller on the aggregate, and distributes the
-resulting RPS to agents weighted by core count. Agents report cumulative
-counters. `NodeWindows` turns them into what the nodes that answered have done
-since the last tick, also when an agent restarts or was away, and takes the
-highest percentile of any node. The distributed layer is defined by three traits
-(`NodeDiscovery`, `MetricsFetcher`, `NodeCommander`) in `netanvil-types`, with
-HTTP implementations in `netanvil-distributed`. mTLS variants exist for
-secured clusters.
+### Requests
+
+The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
+`/cluster/<command>` on the agent.
+
+| Command | Carries, besides the test | Effect |
+|---------|---------------------------|--------|
+| `prepare` | protocol version, `TestConfig`, lease | Load everything the test needs. Answers at once; progress shows in reports |
+| `start` | sequence number, rps, time of the last report received | Generate load. Only accepted when ready |
+| `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
+| `report` | time of the last report received | Return phase, latest window and running totals |
+| `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
+| `result` | | Return the outcome. Only accepted when finished |
+
+**Identity.** Every request names the test and the leader that owns it. An agent
+refuses a command for a test it is not running, and refuses to prepare a second
+one. It says whose test it is busy with. So a late command of a previous test, a
+restarted agent and a second leader are all noticed instead of being mixed up.
+Refusals have a machine-readable code besides the message.
+
+**Version.** `GET /info` states the version of this protocol, and `prepare` names
+the one that the leader speaks. If they differ, the test fails with a message
+that names both nodes' releases. All nodes should run the same release.
+
+**Order.** `start` and `rate` carry increasing sequence numbers, and an agent
+refuses one that is not newer than the last. Reports number the agent's
+measurement windows, so the leader can tell a repeated or outdated report from a
+new window in which nothing happened.
+
+**Lease.** An agent only sends requests as long as it has a lease. Each report
+says when it was written, on the agent's clock. `start`, `rate` and `report` tell
+the agent which report the leader has received last, and the lease runs from the
+time of that one. The leader gives an agent up when it has received no report for
+the length of the lease, and shares its load out among the others.
+
+The agent therefore always stops first, whatever goes missing: commands, answers,
+or only one of them. That a command arrives proves nothing about the way back, so
+it does not renew the lease by itself. An agent whose lease has ended does not
+come back into the test. If its process was suspended meanwhile, it does not send
+what it has missed either; within the lease it does, like any open-loop test.
+
+The leader asks for a report once per control interval, or every 3 seconds or
+less if that is longer. The lease is three and a half times as long, but at least
+5 seconds. So an agent may miss some requests.
+
+**Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
+ready once every I/O worker has built its generator, so the time that a plugin
+takes to load is not part of the test. The leader's clock starts when all agents
+are ready and it tells them to start. If an agent does not confirm that, its
+report tells whether it has started, and otherwise it is told again. If one agent
+cannot be started, the test ends with an error, and with a result, since the
+others did generate load. An agent can end a test in any phase; it is `finished`
+then, and the report carries the reason. A finished test does not occupy the agent, but
+its result stays available until the next one is prepared.
+
+**Deadlines.** The leader talks to all agents at once and gives each exchange at
+most a third of the time between two reports. A slow agent costs the others that long per
+tick and no more. How long agents may load (30 seconds) and drain (the drain
+timeout, about 10 seconds by default) bounds the waits before and after the
+load. The leader starts the next queued test only when every agent that it
+started has finished or can no longer be reached.
+
+### Measurements
+
+Reports contain running totals since the start of the test, including the
+histograms of response and service times. The leader subtracts the previous
+report, so nothing is lost when a report is missed. `NodeWindows` does this for
+every agent and merges the results; percentiles for the rate controller, for live
+metrics and for the final result come from merged histograms. The time covered by
+a window is measured by the agent, so rates do not depend on when the leader
+asks. If no agent has a new window, the rate controller is not consulted.
+
+A histogram travels as the base64 text of the HdrHistogram V2 format, which only
+spends space on the range of values that occurred. Agents measure in windows of
+one second, whatever the control interval of the test.
+
+Response header signals are extracted by the agents and combined by the leader
+according to their aggregation; a maximum is that of the latest one-second
+window. Signals from outside (`--external-metrics-url`,
+`PUT /tests/{id}/signal`) go to the leader only.
+
+`max_requests`, the error thresholds and `target_bytes` apply to the whole
+cluster. The leader enforces them, once per control interval like a local test,
+and does not pass them on.
+
+### Sharing the load
+
+An agent's weight is the number of I/O workers it runs. An agent that reports
+itself saturated gets what it has shown it can do, and the others take the rest
+as long as they are not saturated themselves. A share that is too small to
+schedule is a rate of 0.
+
+### How a test ends
+
+Every agent has to take part. If one cannot be reached, has the wrong version,
+shares its ID with another or cannot run the configuration, the test fails before
+any load is generated, and the error names each such agent and its reason.
+Running on fewer nodes than asked for would give results that look valid but are
+not comparable.
+
+If an agent fails or is lost later, the others go on and take over its load, but
+the test counts as failed: `completed` means that every agent ran the test to its
+end. The result is kept and shows what became of each agent. For a lost agent it
+contains the totals of its last report, or its final result if it can be reached
+again by the end. When no agent is left the test ends at once.
+
+A cancelled test is `cancelled`, also with the result so far. A test in which the
+generator failed every time and nothing was sent has failed.
+
+The leader stores each change of a test's status before acting on it. After a
+restart it runs the tests that were still queued, and marks one that was running
+as failed. `GET /info` names the test that an agent is busy with. If that is an
+earlier one of the same leader, which has kept its ID, the leader ends it before
+the next test. Every test is one file in
+the results directory. The list of tests is read from these files at the start,
+so there is no index that could disagree with them.
+
+### Operating an agent without a leader
+
+`POST /test/start` and the other endpoints of the agent's API are for running a
+single agent by hand or from a script. Such a test has no lease. While an agent
+belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
+the leader would overwrite the change. `POST /stop` always works.
 
 ## Crate structure
 
@@ -429,12 +534,12 @@ netanvil-cli            CLI entry point.
 Dependencies flow in one direction:
 
 ```
-types ── proto
-  └───── metrics ── core
+types ── metrics ── core
+           └─────── proto
 core, protocol crates, plugin crates, events ── runner
 core, proto ── api
 runner, api, proto ── agent
-core, proto ── distributed
+core, metrics, proto ── distributed
 everything ── cli
 ```
 
@@ -454,7 +559,7 @@ layer:
 - New scheduling discipline → `impl RequestScheduler`
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`
-- New node discovery → `impl NodeDiscovery`
+- New transport between leader and agents → `impl NodeClient`
 
 ## Design decisions
 
@@ -470,7 +575,7 @@ layer:
 | Type erasure boundary | Channel between coordinator and workers | Coordinator does not know worker generic types |
 | Backpressure | Bounded channels + atomic drop counters | Detects saturation without adding overhead to the fire path |
 | Plugin model | Per-core instances via factory closure | Preserves shared-nothing; plugins are just `RequestGenerator` |
-| Distributed communication | HTTP + optional mTLS | Trait-abstracted; can be replaced with gRPC or gossip later |
+| Distributed communication | HTTP + optional mTLS, leader polls | Behind the `NodeClient` trait; agents need no connection back to the leader |
 
 ## Open questions
 

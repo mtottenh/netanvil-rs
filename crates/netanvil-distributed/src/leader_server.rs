@@ -11,7 +11,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
 
-use crate::coordinator::DistributedProgressUpdate;
+use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 
 /// Shared state updated by the coordinator's progress callback.
 #[derive(Clone)]
@@ -87,245 +87,254 @@ pub async fn handle_prometheus(State(state): State<LeaderMetricsState>) -> impl 
 
 /// Format aggregated distributed metrics as Prometheus text exposition.
 fn format_prometheus(p: &DistributedProgressUpdate) -> String {
-    let mut out = String::with_capacity(2048);
-    let label = "{node_id=\"leader\"}";
+    let mut out = String::with_capacity(4096);
+    let c = &p.counts;
+    let w = &p.window;
+    let secs = |ns: Option<u64>| ns.map(|ns| format!("{:.6}", ns as f64 / 1e9));
 
-    let total_requests = p.total_requests;
-    let total_errors = p.total_errors;
-    let error_rate = if total_requests > 0 {
-        total_errors as f64 / total_requests as f64
-    } else {
-        0.0
+    for (name, help, value) in [
+        (
+            "requests",
+            "Total requests sent across all agents.",
+            c.requests,
+        ),
+        ("errors", "Total errors across all agents.", c.errors),
+        (
+            "timeouts",
+            "Requests that timed out. Part of the errors.",
+            c.timeouts,
+        ),
+        (
+            "generator_errors",
+            "Requests never sent because the generator failed.",
+            c.generator_errors,
+        ),
+        (
+            "in_flight_drops",
+            "Requests not sent because too many were outstanding.",
+            c.in_flight_drops,
+        ),
+    ] {
+        let name = format!("netanvil_{name}_total");
+        family(
+            &mut out,
+            &name,
+            "counter",
+            help,
+            [("leader", Some(value.to_string()))],
+        );
+    }
+
+    let error_rate = c.errors as f64 / c.requests.max(1) as f64;
+    for (name, help, value) in [
+        (
+            "request_rate",
+            "Current aggregate requests per second.",
+            Some(format!("{:.1}", w.request_rate)),
+        ),
+        (
+            "target_rps",
+            "Target requests per second (total).",
+            Some(format!("{:.1}", p.target_rps)),
+        ),
+        (
+            "error_rate",
+            "Aggregate error rate (0-1).",
+            Some(format!("{error_rate:.6}")),
+        ),
+        (
+            "elapsed_seconds",
+            "Test elapsed time.",
+            Some(format!("{:.1}", p.elapsed.as_secs_f64())),
+        ),
+        (
+            "active_nodes",
+            "Number of active agent nodes.",
+            Some(p.active_nodes.to_string()),
+        ),
+        // Missing when nothing completed in the latest window.
+        (
+            "latency_p50_seconds",
+            "50th percentile latency of all agents together.",
+            secs(w.latency_p50_ns),
+        ),
+        (
+            "latency_p90_seconds",
+            "90th percentile latency of all agents together.",
+            secs(w.latency_p90_ns),
+        ),
+        (
+            "latency_p99_seconds",
+            "99th percentile latency of all agents together.",
+            secs(w.latency_p99_ns),
+        ),
+        (
+            "service_time_p50_seconds",
+            "50th percentile latency without the wait inside the client.",
+            secs(w.service_time_p50_ns),
+        ),
+        (
+            "service_time_p90_seconds",
+            "90th percentile latency without the wait inside the client.",
+            secs(w.service_time_p90_ns),
+        ),
+        (
+            "service_time_p99_seconds",
+            "99th percentile latency without the wait inside the client.",
+            secs(w.service_time_p99_ns),
+        ),
+    ] {
+        family(
+            &mut out,
+            &format!("netanvil_{name}"),
+            "gauge",
+            help,
+            [("leader", value)],
+        );
+    }
+
+    let nodes = |value: fn(&NodeProgress) -> Option<String>| {
+        p.per_node.iter().map(move |n| (n.id.0.as_str(), value(n)))
     };
-
-    // Sum current_rps across all nodes
-    let current_rps: f64 = p.per_node.iter().map(|(_, m)| m.current_rps).sum();
-
-    // Conservative aggregation: max of percentiles across nodes
-    let p50 = p
-        .per_node
-        .iter()
-        .map(|(_, m)| m.latency_p50_ms)
-        .fold(0.0f64, f64::max);
-    let p90 = p
-        .per_node
-        .iter()
-        .map(|(_, m)| m.latency_p90_ms)
-        .fold(0.0f64, f64::max);
-    let p99 = p
-        .per_node
-        .iter()
-        .map(|(_, m)| m.latency_p99_ms)
-        .fold(0.0f64, f64::max);
-
-    // -- Counters --
-    out.push_str("# HELP netanvil_requests_total Total requests sent across all agents.\n");
-    out.push_str("# TYPE netanvil_requests_total counter\n");
-    out.push_str(&format!(
-        "netanvil_requests_total{label} {total_requests}\n"
-    ));
-
-    out.push_str("# HELP netanvil_errors_total Total errors across all agents.\n");
-    out.push_str("# TYPE netanvil_errors_total counter\n");
-    out.push_str(&format!("netanvil_errors_total{label} {total_errors}\n"));
-
-    let generator_errors: u64 = p.per_node.iter().map(|(_, m)| m.generator_errors).sum();
-    out.push_str(
-        "# HELP netanvil_generator_errors_total Requests never sent because the generator failed.\n",
+    family(
+        &mut out,
+        "netanvil_node_requests_total",
+        "counter",
+        "Total requests per agent node.",
+        nodes(|n| Some(n.counts.requests.to_string())),
     );
-    out.push_str("# TYPE netanvil_generator_errors_total counter\n");
-    out.push_str(&format!(
-        "netanvil_generator_errors_total{label} {generator_errors}\n"
-    ));
-
-    // -- Gauges --
-    out.push_str("# HELP netanvil_request_rate Current aggregate requests per second.\n");
-    out.push_str("# TYPE netanvil_request_rate gauge\n");
-    out.push_str(&format!("netanvil_request_rate{label} {current_rps:.1}\n"));
-
-    out.push_str("# HELP netanvil_target_rps Target requests per second (total).\n");
-    out.push_str("# TYPE netanvil_target_rps gauge\n");
-    out.push_str(&format!("netanvil_target_rps{label} {:.1}\n", p.target_rps));
-
-    out.push_str("# HELP netanvil_error_rate Aggregate error rate (0-1).\n");
-    out.push_str("# TYPE netanvil_error_rate gauge\n");
-    out.push_str(&format!("netanvil_error_rate{label} {error_rate:.6}\n"));
-
-    out.push_str("# HELP netanvil_elapsed_seconds Test elapsed time.\n");
-    out.push_str("# TYPE netanvil_elapsed_seconds gauge\n");
-    out.push_str(&format!(
-        "netanvil_elapsed_seconds{label} {:.1}\n",
-        p.elapsed.as_secs_f64()
-    ));
-
-    out.push_str("# HELP netanvil_active_nodes Number of active agent nodes.\n");
-    out.push_str("# TYPE netanvil_active_nodes gauge\n");
-    out.push_str(&format!(
-        "netanvil_active_nodes{label} {}\n",
-        p.active_nodes
-    ));
-
-    // -- Latency gauges (max across nodes, conservative) --
-    out.push_str(
-        "# HELP netanvil_latency_p50_seconds 50th percentile latency (max across agents).\n",
+    family(
+        &mut out,
+        "netanvil_node_request_rate",
+        "gauge",
+        "Current RPS per agent node.",
+        nodes(|n| Some(format!("{:.1}", n.current_rps))),
     );
-    out.push_str("# TYPE netanvil_latency_p50_seconds gauge\n");
-    out.push_str(&format!(
-        "netanvil_latency_p50_seconds{label} {:.6}\n",
-        p50 / 1000.0
-    ));
-
-    out.push_str(
-        "# HELP netanvil_latency_p90_seconds 90th percentile latency (max across agents).\n",
+    family(
+        &mut out,
+        "netanvil_node_active",
+        "gauge",
+        "Whether the agent node is generating load (0 or 1).",
+        nodes(|n| Some(u8::from(n.active).to_string())),
     );
-    out.push_str("# TYPE netanvil_latency_p90_seconds gauge\n");
-    out.push_str(&format!(
-        "netanvil_latency_p90_seconds{label} {:.6}\n",
-        p90 / 1000.0
-    ));
-
-    out.push_str(
-        "# HELP netanvil_latency_p99_seconds 99th percentile latency (max across agents).\n",
+    family(
+        &mut out,
+        "netanvil_node_latency_p99_seconds",
+        "gauge",
+        "p99 latency per agent node.",
+        nodes(|n| Some(format!("{:.6}", n.latency_p99_ns? as f64 / 1e9))),
     );
-    out.push_str("# TYPE netanvil_latency_p99_seconds gauge\n");
-    out.push_str(&format!(
-        "netanvil_latency_p99_seconds{label} {:.6}\n",
-        p99 / 1000.0
-    ));
 
-    // -- Per-node breakdown --
-    out.push_str("# HELP netanvil_node_requests_total Total requests per agent node.\n");
-    out.push_str("# TYPE netanvil_node_requests_total counter\n");
-    for (id, m) in &p.per_node {
-        out.push_str(&format!(
-            "netanvil_node_requests_total{{node_id=\"{id}\"}} {}\n",
-            m.total_requests
-        ));
-    }
-
-    out.push_str("# HELP netanvil_node_request_rate Current RPS per agent node.\n");
-    out.push_str("# TYPE netanvil_node_request_rate gauge\n");
-    for (id, m) in &p.per_node {
-        out.push_str(&format!(
-            "netanvil_node_request_rate{{node_id=\"{id}\"}} {:.1}\n",
-            m.current_rps
-        ));
-    }
-
-    out.push_str("# HELP netanvil_node_latency_p99_seconds p99 latency per agent node.\n");
-    out.push_str("# TYPE netanvil_node_latency_p99_seconds gauge\n");
-    for (id, m) in &p.per_node {
-        out.push_str(&format!(
-            "netanvil_node_latency_p99_seconds{{node_id=\"{id}\"}} {:.6}\n",
-            m.latency_p99_ms / 1000.0
-        ));
-    }
-
-    // -- Controller-specific gauges (e.g., ramp ceiling state) --
+    // Controller-specific gauges (e.g., ramp ceiling state)
     for (name, value) in &p.controller_state {
-        out.push_str(&format!("# TYPE {name} gauge\n"));
-        out.push_str(&format!("{name} {value}\n"));
+        out.push_str(&format!("# TYPE {name} gauge\n{name} {value}\n"));
     }
-
     out
+}
+
+/// Append a metric with one sample per node that has a value.
+fn family<'a>(
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    samples: impl IntoIterator<Item = (&'a str, Option<String>)>,
+) {
+    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+    for (node, value) in samples {
+        if let Some(value) = value {
+            out.push_str(&format!("{name}{{node_id=\"{node}\"}} {value}\n"));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::{NodeId, RemoteMetrics};
+    use netanvil_proto::cluster::Counts;
+    use netanvil_types::{MetricsSummary, NodeId};
     use std::time::Duration;
+
+    fn node(id: &str, requests: u64, active: bool) -> NodeProgress {
+        NodeProgress {
+            id: NodeId(id.into()),
+            active,
+            counts: Counts {
+                requests,
+                ..Default::default()
+            },
+            current_rps: 450.0,
+            target_rps: 500.0,
+            latency_p99_ns: active.then_some(45_000_000),
+        }
+    }
 
     fn make_progress() -> DistributedProgressUpdate {
         DistributedProgressUpdate {
             elapsed: Duration::from_secs(5),
             remaining: Duration::from_secs(25),
             target_rps: 1000.0,
-            total_requests: 5000,
-            total_errors: 10,
-            active_nodes: 2,
-            per_node: vec![
-                (
-                    NodeId("agent-1".into()),
-                    RemoteMetrics {
-                        node_id: NodeId("agent-1".into()),
-                        current_rps: 450.0,
-                        target_rps: 500.0,
-                        total_requests: 2400,
-                        total_errors: 4,
-                        error_rate: 0.0017,
-                        latency_p50_ms: 5.0,
-                        latency_p90_ms: 15.0,
-                        latency_p99_ms: 45.0,
-                        timeout_count: 0,
-                        generator_errors: 2,
-                        in_flight_drops: 0,
-                        in_flight_count: 0,
-                        in_flight_capacity: 0,
-                    },
-                ),
-                (
-                    NodeId("agent-2".into()),
-                    RemoteMetrics {
-                        node_id: NodeId("agent-2".into()),
-                        current_rps: 480.0,
-                        target_rps: 500.0,
-                        total_requests: 2600,
-                        total_errors: 6,
-                        error_rate: 0.0023,
-                        latency_p50_ms: 4.0,
-                        latency_p90_ms: 12.0,
-                        latency_p99_ms: 50.0,
-                        timeout_count: 0,
-                        generator_errors: 2,
-                        in_flight_drops: 0,
-                        in_flight_count: 0,
-                        in_flight_capacity: 0,
-                    },
-                ),
-            ],
-            controller_state: vec![],
+            counts: Counts {
+                requests: 5000,
+                errors: 10,
+                timeouts: 3,
+                ..Default::default()
+            },
+            active_nodes: 1,
+            window: MetricsSummary {
+                request_rate: 930.0,
+                latency_p50_ns: Some(5_000_000),
+                latency_p99_ns: Some(47_000_000),
+                service_time_p99_ns: Some(40_000_000),
+                ..Default::default()
+            },
+            per_node: vec![node("agent-1", 2400, true), node("agent-2", 2600, false)],
+            controller_state: vec![("netanvil_ceiling", 7.0)],
         }
     }
 
     #[test]
-    fn test_format_prometheus_contains_aggregate_metrics() {
-        let p = make_progress();
-        let body = format_prometheus(&p);
-
-        assert!(body.contains("netanvil_requests_total{node_id=\"leader\"} 5000"));
-        assert!(body.contains("netanvil_errors_total{node_id=\"leader\"} 10"));
-        assert!(body.contains("netanvil_target_rps{node_id=\"leader\"} 1000.0"));
-        assert!(body.contains("netanvil_active_nodes{node_id=\"leader\"} 2"));
-        // current_rps = 450 + 480 = 930
-        assert!(body.contains("netanvil_request_rate{node_id=\"leader\"} 930.0"));
-        // p99 = max(45, 50) = 50ms = 0.050000s
-        assert!(body.contains("netanvil_latency_p99_seconds{node_id=\"leader\"} 0.050000"));
-        // p50 = max(5, 4) = 5ms = 0.005000s
-        assert!(body.contains("netanvil_latency_p50_seconds{node_id=\"leader\"} 0.005000"));
+    fn prometheus_has_the_values_of_the_cluster() {
+        let body = format_prometheus(&make_progress());
+        for line in [
+            "netanvil_requests_total{node_id=\"leader\"} 5000",
+            "netanvil_errors_total{node_id=\"leader\"} 10",
+            "netanvil_timeouts_total{node_id=\"leader\"} 3",
+            "netanvil_target_rps{node_id=\"leader\"} 1000.0",
+            "netanvil_active_nodes{node_id=\"leader\"} 1",
+            "netanvil_request_rate{node_id=\"leader\"} 930.0",
+            "netanvil_latency_p99_seconds{node_id=\"leader\"} 0.047000",
+            "netanvil_latency_p50_seconds{node_id=\"leader\"} 0.005000",
+            "netanvil_service_time_p99_seconds{node_id=\"leader\"} 0.040000",
+            "netanvil_ceiling 7",
+        ] {
+            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
+        }
+        assert!(!body.contains("netanvil_latency_p90_seconds{"), "unknown");
     }
 
     #[test]
-    fn test_format_prometheus_contains_per_node_metrics() {
-        let p = make_progress();
-        let body = format_prometheus(&p);
-
-        assert!(body.contains("netanvil_node_requests_total{node_id=\"agent-1\"} 2400"));
-        assert!(body.contains("netanvil_node_requests_total{node_id=\"agent-2\"} 2600"));
-        assert!(body.contains("netanvil_node_request_rate{node_id=\"agent-1\"} 450.0"));
-        assert!(body.contains("netanvil_node_request_rate{node_id=\"agent-2\"} 480.0"));
+    fn prometheus_has_the_values_of_each_node() {
+        let body = format_prometheus(&make_progress());
+        for line in [
+            "netanvil_node_requests_total{node_id=\"agent-1\"} 2400",
+            "netanvil_node_requests_total{node_id=\"agent-2\"} 2600",
+            "netanvil_node_request_rate{node_id=\"agent-1\"} 450.0",
+            "netanvil_node_active{node_id=\"agent-2\"} 0",
+            "netanvil_node_latency_p99_seconds{node_id=\"agent-1\"} 0.045000",
+        ] {
+            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
+        }
+        assert!(!body.contains("p99_seconds{node_id=\"agent-2\"}"), "lost");
     }
 
     #[test]
     fn test_leader_metrics_state_update_and_snapshot() {
         let state = LeaderMetricsState::new();
         assert!(state.snapshot().is_none());
-
-        let p = make_progress();
-        state.update(&p);
-
+        state.update(&make_progress());
         let snap = state.snapshot().unwrap();
-        assert_eq!(snap.total_requests, 5000);
-        assert_eq!(snap.active_nodes, 2);
+        assert_eq!(snap.counts.requests, 5000);
+        assert_eq!(snap.active_nodes, 1);
     }
 }

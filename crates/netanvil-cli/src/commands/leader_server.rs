@@ -43,7 +43,7 @@ pub fn run(
     let store = ResultStore::open(&results_dir, max_results)
         .context(format!("failed to open results directory: {results_dir}"))?;
 
-    let loaded = store.load_index();
+    let loaded = store.list();
     tracing::info!(stored_tests = loaded.len(), "loaded test history from disk");
 
     // Create test queue.

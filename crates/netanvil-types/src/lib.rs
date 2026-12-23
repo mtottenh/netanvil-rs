@@ -5,7 +5,6 @@
 
 pub mod config;
 pub mod controller;
-pub mod distributed;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
@@ -34,7 +33,6 @@ pub use config::{
     TlsConfig, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
-pub use distributed::{MetricsFetcher, NodeCommander, NodeDiscovery, RemoteMetrics};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
@@ -156,30 +154,6 @@ mod tests {
         assert_eq!(parsed.id, info.id);
         assert_eq!(parsed.cores, 8);
         assert_eq!(parsed.state, NodeState::Running);
-    }
-
-    #[test]
-    fn remote_metrics_serde_roundtrip() {
-        let m = RemoteMetrics {
-            node_id: NodeId("agent-1".into()),
-            current_rps: 500.0,
-            target_rps: 500.0,
-            total_requests: 10000,
-            total_errors: 5,
-            error_rate: 0.0005,
-            latency_p50_ms: 2.5,
-            latency_p90_ms: 8.0,
-            latency_p99_ms: 25.0,
-            timeout_count: 0,
-            generator_errors: 0,
-            in_flight_drops: 0,
-            in_flight_count: 0,
-            in_flight_capacity: 0,
-        };
-        let json = serde_json::to_string(&m).unwrap();
-        let parsed: RemoteMetrics = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.total_requests, 10000);
-        assert!((parsed.latency_p99_ms - 25.0).abs() < 0.01);
     }
 
     #[test]

@@ -7,19 +7,26 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use netanvil_types::{ControllerView, HoldCommand, NodeDiscovery, NodeInfo, TestConfig, TlsConfig};
+use netanvil_proto::cluster::TestRef;
+use netanvil_types::{ControllerView, HoldCommand, TestConfig, TlsConfig};
 
+use crate::client::HttpNodeClient;
 use crate::coordinator::{
-    ControllerUpdateCommand, DistributedProgressUpdate, DistributedTestResult,
+    AgentStatus, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
+    LeaderCommand,
 };
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
+use crate::signal::HttpSignalPoller;
 use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the test queue, accessible from the HTTP server
-/// and the scheduler thread.
+/// and the scheduler.
+#[derive(Clone)]
 pub struct TestQueue {
     inner: Arc<Mutex<QueueInner>>,
+    /// Tells the scheduler about a new test.
+    added: Arc<tokio::sync::Notify>,
 }
 
 struct QueueInner {
@@ -27,43 +34,37 @@ struct QueueInner {
     pending: VecDeque<QueueEntry>,
     /// Currently running test (at most one).
     running: Option<RunningTest>,
-    /// All test infos (for listing). Includes completed tests from the store.
-    all_tests: Vec<TestInfo>,
-    /// Result store for persistence.
+    /// Finished tests that are not in the store.
+    unstored: Vec<(TestInfo, Option<StoredTestResult>)>,
     store: ResultStore,
-    /// Result of the last completed test. Tests queued without a spec are not
-    /// in the store.
-    latest_result: Option<(TestId, StoredTestResult)>,
+    next_number: u64,
 }
 
+/// A test that is not finished.
 struct QueueEntry {
-    id: TestId,
+    info: TestInfo,
     config: TestConfig,
+    /// Tests without a spec are not stored.
     spec: Option<TestSpec>,
-    summary: String,
-    created_at: SystemTime,
+    number: u64,
+}
+
+impl QueueEntry {
+    fn stored(&self, result: Option<StoredTestResult>) -> Option<StoredTestEntry> {
+        Some(StoredTestEntry {
+            info: self.info.clone(),
+            spec: self.spec.clone()?,
+            result,
+            number: self.number,
+        })
+    }
 }
 
 struct RunningTest {
-    id: TestId,
-    config_summary: String,
-    spec: Option<TestSpec>,
-    created_at: SystemTime,
-    started_at: SystemTime,
+    entry: QueueEntry,
     /// Live progress from the coordinator.
     progress: Arc<Mutex<Option<DistributedProgressUpdate>>>,
-    /// Send to cancel the running test.
-    cancel_tx: flume::Sender<()>,
-    /// Command sender for rate overrides on the running test's agents.
-    rate_override_tx: flume::Sender<f64>,
-    /// Signal sender for pushing external signals during a running test.
-    signal_tx: flume::Sender<(String, f64)>,
-    /// Hold/release command sender.
-    hold_tx: flume::Sender<HoldCommand>,
-    /// Controller parameter update sender.
-    controller_update_tx: flume::Sender<ControllerUpdateCommand>,
-    /// Controller introspection request sender.
-    controller_info_tx: flume::Sender<flume::Sender<ControllerView>>,
+    commands: flume::Sender<LeaderCommand>,
 }
 
 /// Configuration for the test queue scheduler.
@@ -72,579 +73,438 @@ pub struct QueueConfig {
     pub workers: Vec<String>,
     /// Optional mTLS configuration for agent communication.
     pub tls: Option<TlsConfig>,
-    /// External metrics URL (optional).
+    /// External metrics URL for tests that do not have their own.
     pub external_metrics_url: Option<String>,
-    /// External metrics field name (optional).
+    /// External metrics field name for the same tests.
     pub external_metrics_field: Option<String>,
-    /// Shared agent list (updated after discovery, read by GET /agents).
-    pub agents: Arc<Mutex<Vec<NodeInfo>>>,
+    /// Shared agent list, updated while tests run.
+    pub agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// Leader Prometheus metrics state (updated by progress callback).
     pub leader_metrics: LeaderMetricsState,
 }
 
-impl Clone for TestQueue {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
+/// Why a test was not queued.
+#[derive(Debug, thiserror::Error)]
+pub enum EnqueueError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("cannot store the test: {0}")]
+    Storage(#[from] std::io::Error),
 }
 
+/// How a test ended.
+type Outcome = Result<DistributedTestResult, String>;
+
 impl TestQueue {
-    /// Create a new test queue backed by the given result store.
-    pub fn new(store: ResultStore) -> Self {
-        let all_tests = store.load_index();
-        Self {
-            inner: Arc::new(Mutex::new(QueueInner {
-                pending: VecDeque::new(),
-                running: None,
-                all_tests,
-                store,
-                latest_result: None,
-            })),
+    /// Create a new test queue backed by the given result store. Continues with
+    /// the tests that were queued when the leader last ended.
+    pub fn new(mut store: ResultStore) -> Self {
+        let mut pending = VecDeque::new();
+        for info in store.list().into_iter().filter(|i| !i.status.is_final()) {
+            let Some(mut entry) = store.load_entry(&info.id) else {
+                continue;
+            };
+            let error = if entry.info.status == TestStatus::Queued {
+                match checked_config(entry.spec.clone()) {
+                    Ok(config) => {
+                        tracing::info!(test_id = %info.id, "the test is still queued");
+                        pending.push_back(QueueEntry {
+                            info,
+                            config,
+                            spec: Some(entry.spec),
+                            number: entry.number,
+                        });
+                        continue;
+                    }
+                    Err(e) => e,
+                }
+            } else {
+                "the leader ended while the test was running".into()
+            };
+            tracing::warn!(test_id = %info.id, "the test has failed: {error}");
+            entry.info.status = TestStatus::Failed;
+            entry.info.completed_at = Some(format_timestamp(SystemTime::now()));
+            entry.info.error = Some(error);
+            save(&mut store, &entry);
         }
+        let queue = Self {
+            inner: Arc::new(Mutex::new(QueueInner {
+                pending,
+                running: None,
+                unstored: Vec::new(),
+                next_number: store.next_number(),
+                store,
+            })),
+            added: Arc::default(),
+        };
+        queue.added.notify_one();
+        queue
     }
 
-    /// Enqueue a test from a `TestSpec` (API path).
-    /// Fails without queueing anything when the spec is not a valid test.
-    pub fn enqueue(&self, spec: TestSpec) -> Result<TestId, String> {
-        let config = spec.clone().into_config().map_err(|e| e.to_string())?;
+    /// Enqueue a test from a `TestSpec` (API path). Fails without queueing
+    /// anything when the spec is not a valid test or cannot be stored.
+    pub fn enqueue(&self, spec: TestSpec) -> Result<TestId, EnqueueError> {
+        let config = checked_config(spec.clone()).map_err(EnqueueError::Invalid)?;
         let summary = spec.summary();
-        config.validate().map_err(|e| e.to_string())?;
-        Ok(self.enqueue_inner(config, Some(spec), summary))
+        self.enqueue_inner(config, Some(spec), summary)
     }
 
     /// Enqueue a test from a pre-built `TestConfig` (one-shot CLI path).
     /// Fails without queueing anything when the configuration is not valid.
-    pub fn enqueue_config(&self, config: TestConfig, summary: String) -> Result<TestId, String> {
-        config.validate().map_err(|e| e.to_string())?;
-        Ok(self.enqueue_inner(config, None, summary))
+    pub fn enqueue_config(
+        &self,
+        config: TestConfig,
+        summary: String,
+    ) -> Result<TestId, EnqueueError> {
+        config
+            .validate()
+            .map_err(|e| EnqueueError::Invalid(e.to_string()))?;
+        self.enqueue_inner(config, None, summary)
     }
 
-    fn enqueue_inner(&self, config: TestConfig, spec: Option<TestSpec>, summary: String) -> TestId {
-        let id = TestId::generate();
-        let now = SystemTime::now();
-
-        let info = TestInfo {
-            id: id.clone(),
-            status: TestStatus::Queued,
-            created_at: format_timestamp(now),
-            started_at: None,
-            completed_at: None,
-            config_summary: summary,
-            error: None,
-        };
-
+    fn enqueue_inner(
+        &self,
+        config: TestConfig,
+        spec: Option<TestSpec>,
+        config_summary: String,
+    ) -> Result<TestId, EnqueueError> {
         let mut inner = self.inner.lock().unwrap();
-        inner.pending.push_back(QueueEntry {
-            id: id.clone(),
+        let id = std::iter::repeat_with(TestId::generate)
+            .find(|id| inner.info(id).is_none())
+            .expect("endless");
+        let entry = QueueEntry {
+            info: TestInfo {
+                id: id.clone(),
+                status: TestStatus::Queued,
+                created_at: format_timestamp(SystemTime::now()),
+                started_at: None,
+                completed_at: None,
+                config_summary,
+                error: None,
+            },
             config,
-            spec: spec.clone(),
-            summary: info.config_summary.clone(),
-            created_at: now,
-        });
-        inner.all_tests.push(info.clone());
-
-        // Persist the queued entry (only if we have a spec for serialization).
-        if let Some(spec) = spec {
-            let entry = StoredTestEntry {
-                info,
-                spec,
-                result: None,
-            };
-            let _ = inner.store.save(&entry);
+            spec,
+            number: inner.next_number,
+        };
+        // First, so that a test which the client knows of is never forgotten.
+        if let Some(stored) = entry.stored(None) {
+            inner.store.save(&stored)?;
         }
-
-        id
+        inner.next_number += 1;
+        inner.pending.push_back(entry);
+        self.added.notify_one();
+        Ok(id)
     }
 
-    /// List all tests (queued, running, completed).
+    /// List all tests (finished, running, queued).
     pub fn list(&self) -> Vec<TestInfo> {
-        self.inner.lock().unwrap().all_tests.clone()
+        self.inner.lock().unwrap().list()
     }
 
     /// Get info for a specific test.
     pub fn get_info(&self, id: &TestId) -> Option<TestInfo> {
-        self.inner
-            .lock()
-            .unwrap()
-            .all_tests
-            .iter()
-            .find(|i| i.id == *id)
-            .cloned()
+        self.inner.lock().unwrap().info(id)
     }
 
-    /// Get the full stored entry (including result) for a test.
+    /// Get a finished test, whether it could be stored or not. `None` as long as
+    /// it has not finished.
+    pub fn get_finished(&self, id: &TestId) -> Option<(TestInfo, Option<StoredTestResult>)> {
+        let info = self.get_info(id).filter(|i| i.status.is_final())?;
+        Some((info, self.get_result(id)))
+    }
+
+    /// Get the stored entry (including result) for a test. A test that could not
+    /// be stored has none, or an outdated one.
     pub fn get_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         self.inner.lock().unwrap().store.load_entry(id)
     }
 
-    /// Get the result of a completed test.
+    /// Get the result of a finished test.
     pub fn get_result(&self, id: &TestId) -> Option<StoredTestResult> {
         let inner = self.inner.lock().unwrap();
-        match &inner.latest_result {
-            Some((latest, result)) if latest == id => Some(result.clone()),
-            _ => inner.store.load_entry(id)?.result,
+        match inner.unstored.iter().find(|(info, _)| info.id == *id) {
+            Some((_, result)) => result.clone(),
+            None => inner.store.load_entry(id)?.result,
         }
     }
 
     /// Get live progress for the currently running test.
     pub fn get_progress(&self, id: &TestId) -> Option<DistributedProgressUpdate> {
         let inner = self.inner.lock().unwrap();
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                return running.progress.lock().unwrap().clone();
-            }
-        }
-        None
+        let progress = inner.running(id)?.progress.lock().unwrap().clone();
+        progress
     }
 
-    /// Send a rate override to the currently running test.
-    /// Returns false if the test is not running or the channel is closed.
-    pub fn send_rate_override(&self, id: &TestId, rps: f64) -> bool {
+    /// Returns false if the test is not running.
+    fn send(&self, id: &TestId, command: LeaderCommand) -> bool {
         let inner = self.inner.lock().unwrap();
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                return running.rate_override_tx.try_send(rps).is_ok();
-            }
-        }
-        false
+        inner
+            .running(id)
+            .is_some_and(|test| test.commands.send(command).is_ok())
     }
 
     /// Send a hold command to the currently running test.
     pub fn send_hold(&self, id: &TestId, rps: f64) -> bool {
-        let inner = self.inner.lock().unwrap();
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                return running.hold_tx.try_send(HoldCommand::Hold(rps)).is_ok();
-            }
-        }
-        false
+        self.send(id, LeaderCommand::Hold(HoldCommand::Hold(rps)))
     }
 
     /// Send a release command to the currently running test.
     pub fn send_release(&self, id: &TestId) -> bool {
-        let inner = self.inner.lock().unwrap();
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                return running.hold_tx.try_send(HoldCommand::Release).is_ok();
-            }
-        }
-        false
+        self.send(id, LeaderCommand::Hold(HoldCommand::Release))
+    }
+
+    /// Push an external signal to the currently running test.
+    pub fn send_signal(&self, id: &TestId, name: String, value: f64) -> bool {
+        self.send(id, LeaderCommand::Signal { name, value })
     }
 
     /// Send a controller parameter update and wait for the response.
     /// Returns None if the test is not running.
-    pub fn send_controller_update(
+    pub async fn send_controller_update(
         &self,
         id: &TestId,
         action: String,
         params: serde_json::Value,
     ) -> Option<Result<serde_json::Value, String>> {
-        let inner = self.inner.lock().unwrap();
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                let (response_tx, response_rx) = flume::bounded(1);
-                let cmd = ControllerUpdateCommand {
-                    action,
-                    params,
-                    response_tx,
-                };
-                if running.controller_update_tx.try_send(cmd).is_ok() {
-                    // Drop the lock before blocking on the response.
-                    drop(inner);
-                    return match response_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                        Ok(result) => Some(result),
-                        Err(_) => Some(Err("timeout waiting for coordinator".into())),
-                    };
-                }
-            }
-        }
-        None
+        self.request(id, |reply| LeaderCommand::UpdateController {
+            action,
+            params,
+            reply,
+        })
+        .await
     }
 
     /// Request controller introspection info.
     /// Returns None if the test is not running.
-    pub fn get_controller_info(&self, id: &TestId) -> Option<ControllerView> {
-        let inner = self.inner.lock().unwrap();
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                let (response_tx, response_rx) = flume::bounded(1);
-                if running.controller_info_tx.try_send(response_tx).is_ok() {
-                    drop(inner);
-                    return response_rx
-                        .recv_timeout(std::time::Duration::from_secs(10))
-                        .ok();
-                }
-            }
-        }
-        None
+    pub async fn get_controller_info(&self, id: &TestId) -> Option<Result<ControllerView, String>> {
+        self.request(id, |reply| LeaderCommand::DescribeController { reply })
+            .await
     }
 
-    /// Push an external signal to the currently running test.
-    /// Returns false if the test is not running or the channel is closed.
-    pub fn send_signal(&self, id: &TestId, name: String, value: f64) -> bool {
-        let inner = self.inner.lock().unwrap();
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                return running.signal_tx.try_send((name, value)).is_ok();
-            }
+    async fn request<T>(
+        &self,
+        id: &TestId,
+        command: impl FnOnce(flume::Sender<Result<T, String>>) -> LeaderCommand,
+    ) -> Option<Result<T, String>> {
+        let (reply, answer) = flume::bounded(1);
+        if !self.send(id, command(reply)) {
+            return None;
         }
-        false
+        // The coordinator answers at once, unless the test has just ended.
+        answer.recv_async().await.ok()
     }
 
     /// Cancel a queued or running test.
     pub fn cancel(&self, id: &TestId) -> CancelResult {
         let mut inner = self.inner.lock().unwrap();
-
-        // Check pending queue.
-        if let Some(pos) = inner.pending.iter().position(|e| e.id == *id) {
-            let entry = inner.pending.remove(pos).unwrap();
-            let now_str = format_timestamp(SystemTime::now());
-            if let Some(info) = inner.all_tests.iter_mut().find(|i| i.id == *id) {
-                info.status = TestStatus::Cancelled;
-                info.completed_at = Some(now_str.clone());
-            }
-            // Persist the cancellation (only if we have a spec).
-            if let Some(spec) = entry.spec {
-                let info = TestInfo {
-                    id: id.clone(),
-                    status: TestStatus::Cancelled,
-                    created_at: format_timestamp(entry.created_at),
-                    started_at: None,
-                    completed_at: Some(now_str),
-                    config_summary: entry.summary,
-                    error: None,
-                };
-                let stored = StoredTestEntry {
-                    info,
-                    spec,
-                    result: None,
-                };
-                let _ = inner.store.save(&stored);
+        if let Some(pos) = inner.pending.iter().position(|e| e.info.id == *id) {
+            if let Some(entry) = inner.pending.remove(pos) {
+                inner.finish(entry, TestStatus::Cancelled, None, None);
             }
             return CancelResult::Cancelled;
         }
-
-        // Check running test.
-        if let Some(ref running) = inner.running {
-            if running.id == *id {
-                let _ = running.cancel_tx.send(());
-                return CancelResult::Stopping;
-            }
+        if let Some(running) = inner.running(id) {
+            let _ = running.commands.send(LeaderCommand::Cancel);
+            return CancelResult::Stopping;
         }
-
-        // Check if already completed.
-        if let Some(info) = inner.all_tests.iter().find(|i| i.id == *id) {
-            if matches!(
-                info.status,
-                TestStatus::Completed | TestStatus::Failed | TestStatus::Cancelled
-            ) {
-                return CancelResult::AlreadyDone;
-            }
+        match inner.info(id) {
+            Some(_) => CancelResult::AlreadyDone,
+            None => CancelResult::NotFound,
         }
-
-        CancelResult::NotFound
     }
 
-    /// Try to start the next queued test. Called by the scheduler thread.
-    /// Returns None if the queue is empty or a test is already running.
-    #[allow(clippy::type_complexity)]
-    fn try_dequeue(
-        &self,
-    ) -> Option<(
-        TestId,
-        TestConfig,
-        String, // config_summary
-        Arc<Mutex<Option<DistributedProgressUpdate>>>,
-        flume::Receiver<()>,                            // cancel
-        flume::Receiver<f64>,                           // rate override (deprecated)
-        flume::Receiver<(String, f64)>,                 // signal push
-        flume::Receiver<HoldCommand>,                   // hold/release
-        flume::Receiver<ControllerUpdateCommand>,       // controller update
-        flume::Receiver<flume::Sender<ControllerView>>, // controller info
-    )> {
-        let mut inner = self.inner.lock().unwrap();
-
-        if inner.running.is_some() {
-            return None;
+    /// Run the scheduler loop. Processes queued tests one at a time, on the same
+    /// runtime as the API server.
+    pub async fn run_scheduler(&self, config: QueueConfig) {
+        // The same after a restart, so that agents which are still busy with a
+        // test of this leader can be freed.
+        let leader_id = self.inner.lock().unwrap().store.leader_id().to_string();
+        loop {
+            let next = {
+                let inner = self.inner.lock().unwrap();
+                let next = inner.pending.front();
+                next.map(|entry| (entry.info.id.clone(), entry.config.clone()))
+            };
+            match next {
+                Some((id, test)) => self.run_test(id, test, &config, &leader_id).await,
+                None => self.added.notified().await,
+            }
         }
+    }
 
-        let entry = inner.pending.pop_front()?;
-        let (cancel_tx, cancel_rx) = flume::bounded(1);
-        let (rate_tx, rate_rx) = flume::bounded(4);
-        let (signal_tx, signal_rx) = flume::bounded(16);
-        let (hold_tx, hold_rx) = flume::bounded(4);
-        let (ctrl_update_tx, ctrl_update_rx) = flume::bounded(4);
-        let (ctrl_info_tx, ctrl_info_rx) = flume::bounded(4);
-        let progress = Arc::new(Mutex::new(None));
-
-        let now = SystemTime::now();
-        let running = RunningTest {
-            id: entry.id.clone(),
-            config_summary: entry.summary.clone(),
-            spec: entry.spec,
-            created_at: entry.created_at,
-            started_at: now,
-            progress: progress.clone(),
-            cancel_tx,
-            rate_override_tx: rate_tx,
-            signal_tx,
-            hold_tx,
-            controller_update_tx: ctrl_update_tx,
-            controller_info_tx: ctrl_info_tx,
+    /// Run the first test in the queue.
+    async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
+        tracing::info!(test_id = %id, "starting queued test");
+        tracing::debug!(test_id = %id, config = ?own, "applying test config");
+        let mut coordinator = match HttpNodeClient::new(config.tls.as_ref()) {
+            Ok(client) => {
+                let test = TestRef {
+                    test_id: id.0.clone(),
+                    leader_id: leader_id.into(),
+                };
+                let workers = config.workers.clone();
+                DistributedCoordinator::new(client, workers, own.clone(), test)
+            }
+            Err(e) => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(entry) = inner.take_first(&id) {
+                    inner.finish(entry, TestStatus::Failed, None, Some(e));
+                }
+                return;
+            }
         };
-        inner.running = Some(running);
-
-        // Update status in all_tests.
-        if let Some(info) = inner.all_tests.iter_mut().find(|i| i.id == entry.id) {
-            info.status = TestStatus::Running;
-            info.started_at = Some(format_timestamp(now));
+        let url = own.external_metrics_url.as_deref();
+        let (url, field) = match url {
+            Some(_) => (url, own.external_metrics_field.as_deref()),
+            None => (
+                config.external_metrics_url.as_deref(),
+                config.external_metrics_field.as_deref(),
+            ),
+        };
+        if let Some(poller) = HttpSignalPoller::from_config(url, field) {
+            coordinator.set_signal_source(poller.into_source());
         }
+        coordinator.set_agents(config.agents.clone());
+        let progress = Arc::new(Mutex::new(None));
+        let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
+        coordinator.on_progress(move |update| {
+            *latest.lock().unwrap() = Some(update.clone());
+            leader_metrics.update(update);
+        });
 
-        Some((
-            entry.id,
-            entry.config,
-            entry.summary,
-            progress,
-            cancel_rx,
-            rate_rx,
-            signal_rx,
-            hold_rx,
-            ctrl_update_rx,
-            ctrl_info_rx,
-        ))
+        {
+            // In one step, so that everybody always finds the test in one state.
+            let mut inner = self.inner.lock().unwrap();
+            let Some(mut entry) = inner.take_first(&id) else {
+                // Cancelled just now.
+                return;
+            };
+            entry.info.status = TestStatus::Running;
+            entry.info.started_at = Some(format_timestamp(SystemTime::now()));
+            // Before anything happens: after a crash, this test must not be
+            // mistaken for one that can still be run.
+            if let Some(stored) = entry.stored(None) {
+                save(&mut inner.store, &stored);
+            }
+            inner.running = Some(RunningTest {
+                entry,
+                progress,
+                commands: coordinator.commands(),
+            });
+        }
+        let outcome = coordinator.run().await.map_err(|e| e.to_string());
+        self.record_outcome(outcome);
     }
 
-    /// Record how a test ended. Called by the scheduler thread.
-    fn mark_finished(&self, id: &TestId, outcome: Result<DistributedTestResult, String>) {
+    /// Record how the running test ended.
+    fn record_outcome(&self, outcome: Outcome) {
         let mut inner = self.inner.lock().unwrap();
-        let now = SystemTime::now();
-
-        if inner.running.as_ref().map(|r| &r.id) != Some(id) {
-            return;
-        }
         let Some(running) = inner.running.take() else {
             return;
         };
         let (status, result, error) = match outcome {
-            Ok(r) => (
-                TestStatus::Completed,
-                Some(StoredTestResult::from_distributed(&r)),
-                None,
-            ),
+            Ok(r) => {
+                let status = match &r.error {
+                    _ if r.cancelled => TestStatus::Cancelled,
+                    Some(_) => TestStatus::Failed,
+                    None => TestStatus::Completed,
+                };
+                (
+                    status,
+                    Some(StoredTestResult::from_distributed(&r)),
+                    r.error,
+                )
+            }
             Err(e) => (TestStatus::Failed, None, Some(e)),
         };
+        inner.finish(running.entry, status, result, error);
+    }
+}
 
-        if let Some(info) = inner.all_tests.iter_mut().find(|i| i.id == *id) {
-            info.status = status;
-            info.completed_at = Some(format_timestamp(now));
-            info.error = error.clone();
-        }
-        inner.latest_result = result.clone().map(|r| (id.clone(), r));
-
-        // Persist result (only if we have a spec for serialization).
-        if let Some(spec) = running.spec {
-            let info = TestInfo {
-                id: id.clone(),
-                status,
-                created_at: format_timestamp(running.created_at),
-                started_at: Some(format_timestamp(running.started_at)),
-                completed_at: Some(format_timestamp(now)),
-                config_summary: running.config_summary,
-                error,
-            };
-            let _ = inner.store.save(&StoredTestEntry { info, spec, result });
-        }
+impl QueueInner {
+    /// Take this test from the queue if it is the first one.
+    fn take_first(&mut self, id: &TestId) -> Option<QueueEntry> {
+        let is_first = self.pending.front().is_some_and(|e| e.info.id == *id);
+        is_first.then(|| self.pending.pop_front())?
     }
 
-    /// Run the scheduler loop. Async — runs on the shared tokio runtime.
-    /// Processes queued tests one at a time, yielding between polls
-    /// so the API server can handle requests on the same runtime.
-    pub async fn run_scheduler(&self, config: QueueConfig) {
-        loop {
-            let dequeued = self.try_dequeue();
+    fn running(&self, id: &TestId) -> Option<&RunningTest> {
+        self.running.as_ref().filter(|r| r.entry.info.id == *id)
+    }
 
-            match dequeued {
-                None => {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-                Some((
-                    id,
-                    test_config,
-                    _summary,
-                    progress,
-                    cancel_rx,
-                    rate_rx,
-                    signal_rx,
-                    hold_rx,
-                    ctrl_update_rx,
-                    ctrl_info_rx,
-                )) => {
-                    tracing::info!(test_id = %id, "starting queued test");
-                    tracing::debug!(test_id = %id, config = ?test_config, "applying test config");
-
-                    let result = self
-                        .run_test(
-                            &test_config,
-                            &config,
-                            progress,
-                            cancel_rx,
-                            rate_rx,
-                            signal_rx,
-                            hold_rx,
-                            ctrl_update_rx,
-                            ctrl_info_rx,
-                        )
-                        .await;
-
-                    match &result {
-                        Ok(r) => tracing::info!(
-                            test_id = %id,
-                            total_requests = r.total_requests,
-                            total_errors = r.total_errors,
-                            "test completed"
-                        ),
-                        Err(e) => tracing::error!(test_id = %id, error = %e, "test failed"),
-                    }
-                    self.mark_finished(&id, result);
-                }
+    fn list(&self) -> Vec<TestInfo> {
+        // The state in memory is newer than the stored one.
+        let running = self.running.iter().map(|r| &r.entry.info);
+        let mut tests: Vec<TestInfo> = running
+            .chain(self.pending.iter().map(|e| &e.info))
+            .chain(self.unstored.iter().map(|(info, _)| info))
+            .cloned()
+            .collect();
+        let mut all = self.store.list();
+        for test in &mut all {
+            if let Some(pos) = tests.iter().position(|t| t.id == test.id) {
+                *test = tests.remove(pos);
             }
         }
+        all.append(&mut tests);
+        all
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_test(
-        &self,
-        test_config: &TestConfig,
-        config: &QueueConfig,
-        progress: Arc<Mutex<Option<DistributedProgressUpdate>>>,
-        cancel_rx: flume::Receiver<()>,
-        rate_rx: flume::Receiver<f64>,
-        signal_rx: flume::Receiver<(String, f64)>,
-        hold_rx: flume::Receiver<HoldCommand>,
-        ctrl_update_rx: flume::Receiver<ControllerUpdateCommand>,
-        ctrl_info_rx: flume::Receiver<flume::Sender<ControllerView>>,
-    ) -> Result<DistributedTestResult, String> {
-        let rate_controller = netanvil_core::build_rate_controller(
-            &test_config.rate,
-            &control_timing(test_config),
-            std::time::Instant::now(),
-            netanvil_core::clock::system_clock(),
-            test_config.control_trace.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-
-        let result = if let Some(ref tls) = config.tls {
-            let discovery = crate::MtlsStaticDiscovery::new(config.workers.clone(), tls)
-                .await
-                .map_err(|e| format!("mTLS discovery: {e}"))?;
-
-            // Populate agent list from discovery for GET /agents.
-            let nodes = discovery.discover().await;
-            *config.agents.lock().unwrap() = nodes;
-
-            let fetcher =
-                crate::MtlsMetricsFetcher::new(tls).map_err(|e| format!("mTLS fetcher: {e}"))?;
-            let commander =
-                crate::MtlsNodeCommander::new(tls).map_err(|e| format!("mTLS commander: {e}"))?;
-            let mut coordinator = crate::DistributedCoordinator::new(
-                discovery,
-                fetcher,
-                commander,
-                test_config.clone(),
-                rate_controller,
-            );
-            Self::configure_and_run(
-                &mut coordinator,
-                config,
-                progress,
-                cancel_rx,
-                rate_rx,
-                signal_rx,
-                hold_rx,
-                ctrl_update_rx,
-                ctrl_info_rx,
-            )
-            .await
-        } else {
-            let discovery = crate::StaticDiscovery::new(config.workers.clone()).await;
-
-            // Populate agent list from discovery for GET /agents.
-            let nodes = discovery.discover().await;
-            *config.agents.lock().unwrap() = nodes;
-
-            let fetcher = crate::HttpMetricsFetcher::new(std::time::Duration::from_secs(5));
-            let commander = crate::HttpNodeCommander::new(std::time::Duration::from_secs(10));
-            let mut coordinator = crate::DistributedCoordinator::new(
-                discovery,
-                fetcher,
-                commander,
-                test_config.clone(),
-                rate_controller,
-            );
-            Self::configure_and_run(
-                &mut coordinator,
-                config,
-                progress,
-                cancel_rx,
-                rate_rx,
-                signal_rx,
-                hold_rx,
-                ctrl_update_rx,
-                ctrl_info_rx,
-            )
-            .await
-        };
-
-        result.map_err(|e| e.to_string())
+    fn info(&self, id: &TestId) -> Option<TestInfo> {
+        self.list().into_iter().find(|i| i.id == *id)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn configure_and_run<D, M, C>(
-        coordinator: &mut crate::DistributedCoordinator<D, M, C>,
-        config: &QueueConfig,
-        progress: Arc<Mutex<Option<DistributedProgressUpdate>>>,
-        cancel_rx: flume::Receiver<()>,
-        rate_rx: flume::Receiver<f64>,
-        signal_rx: flume::Receiver<(String, f64)>,
-        hold_rx: flume::Receiver<HoldCommand>,
-        ctrl_update_rx: flume::Receiver<ControllerUpdateCommand>,
-        ctrl_info_rx: flume::Receiver<flume::Sender<ControllerView>>,
-    ) -> netanvil_types::Result<DistributedTestResult>
-    where
-        D: netanvil_types::NodeDiscovery,
-        M: netanvil_types::MetricsFetcher,
-        C: netanvil_types::NodeCommander,
-    {
-        if let Some(poller) = crate::HttpSignalPoller::from_config(
-            config.external_metrics_url.as_deref(),
-            config.external_metrics_field.as_deref(),
-        ) {
-            coordinator.set_signal_source(poller.into_source());
+    fn finish(
+        &mut self,
+        mut entry: QueueEntry,
+        status: TestStatus,
+        result: Option<StoredTestResult>,
+        error: Option<String>,
+    ) {
+        let info = &mut entry.info;
+        match (&error, &result) {
+            (Some(error), _) => tracing::error!(test_id = %info.id, %status, "test ended: {error}"),
+            (None, Some(r)) => tracing::info!(
+                test_id = %info.id,
+                %status,
+                total_requests = r.total_requests,
+                total_errors = r.total_errors,
+                "test ended"
+            ),
+            (None, None) => tracing::info!(test_id = %info.id, %status, "test ended"),
         }
-
-        coordinator.set_cancel_rx(cancel_rx);
-
-        // Wire up rate override channel (deprecated — translates to hold).
-        coordinator.set_rate_override_rx(rate_rx);
-        coordinator.set_signal_push_rx(signal_rx);
-
-        // Wire up new hold/controller channels.
-        coordinator.set_hold_command_rx(hold_rx);
-        coordinator.set_controller_update_rx(ctrl_update_rx);
-        coordinator.set_controller_info_rx(ctrl_info_rx);
-
-        // Progress callback updates both the per-test progress Arc
-        // and the leader's Prometheus metrics state.
-        let leader_metrics = config.leader_metrics.clone();
-        coordinator.on_progress(move |update| {
-            *progress.lock().unwrap() = Some(update.clone());
-            leader_metrics.update(update);
-        });
-
-        coordinator.run().await
+        info.status = status;
+        info.completed_at = Some(format_timestamp(SystemTime::now()));
+        info.error = error;
+        let stored = entry
+            .stored(result.clone())
+            .is_some_and(|stored| save(&mut self.store, &stored));
+        if !stored {
+            const KEPT: usize = 100;
+            if self.unstored.len() >= KEPT {
+                self.unstored.remove(0);
+            }
+            self.unstored.push((entry.info, result));
+        }
     }
+}
+
+/// Returns false if that failed, which is logged. The test itself is not
+/// affected by a full disk.
+fn save(store: &mut ResultStore, entry: &StoredTestEntry) -> bool {
+    match store.save(entry) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(test_id = %entry.info.id, "cannot store the test: {e}");
+            false
+        }
+    }
+}
+
+fn checked_config(spec: TestSpec) -> Result<TestConfig, String> {
+    let config = spec.into_config().map_err(|e| e.to_string())?;
+    config.validate().map_err(|e| e.to_string())?;
+    Ok(config)
 }
 
 /// Result of attempting to cancel a test.
@@ -658,39 +518,4 @@ pub enum CancelResult {
     AlreadyDone,
     /// No test with this ID.
     NotFound,
-}
-
-/// What the leader's rate controller has to expect.
-fn control_timing(test: &TestConfig) -> netanvil_core::ControlTiming {
-    netanvil_core::ControlTiming {
-        control_interval: test.control_interval,
-        // Agents measure in windows of their own. When the leader asks, the
-        // latest is up to one interval old, and the one in which the rate
-        // changed shows the old rate in part.
-        metrics_delay: test.control_interval.saturating_mul(2),
-        request_timeout: test.connections.request_timeout,
-        test_duration: test.duration,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn the_controller_is_told_how_late_metrics_of_agents_are() {
-        let mut test = TestConfig {
-            control_interval: Duration::from_secs(5),
-            duration: Duration::from_secs(600),
-            ..Default::default()
-        };
-        test.connections.request_timeout = Duration::from_secs(7);
-        let timing = control_timing(&test);
-        assert_eq!(timing.control_interval, Duration::from_secs(5));
-        assert_eq!(timing.metrics_delay, Duration::from_secs(10));
-        assert_eq!(timing.request_timeout, Duration::from_secs(7));
-        assert_eq!(timing.test_duration, Duration::from_secs(600));
-    }
 }

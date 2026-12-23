@@ -1,125 +1,293 @@
-//! Distributed coordinator: orchestrates load testing across multiple agent nodes.
+//! Runs one test on several agents.
 //!
-//! Mirrors the local `Coordinator`'s tick-based pattern but operates over the
-//! network. Each tick: discover nodes → fetch metrics → aggregate → rate control
-//! → distribute rate.
-//!
-//! The `run()` method is async, enabling concurrent agent communication
-//! (e.g., fetching metrics from N agents in parallel). It runs on a
-//! current_thread tokio runtime on the coordinator's dedicated thread.
+//! Works like the local `Coordinator`: once per control interval it merges what
+//! the agents measured, asks the rate controller for a rate and splits that
+//! between the agents. `docs/architecture.md` describes the protocol.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
+use futures::future::{join, join_all, LocalBoxFuture};
+use futures::stream::{FuturesUnordered, StreamExt};
+use netanvil_metrics::LatencyHistograms;
+use netanvil_proto::cluster::{
+    heartbeats_per_interval, lease_for, Counts, NodeDescription, NodeResult, PrepareRequest,
+    RateRequest, RefusalCode, ReportRequest, TestPhase, TestRef, TestReport, TestRequest,
+    WindowReport, PROTOCOL_VERSION, RELEASE,
+};
+use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::{
-    ControllerView, HoldCommand, HoldState, MetricsFetcher, NetAnvilError, NodeCommander,
-    NodeDiscovery, NodeId, NodeInfo, RateConfig, RateController, RateDecision, RemoteMetrics,
-    Result, TestConfig, MIN_RPS,
+    ControllerView, HoldCommand, HoldState, MetricsSummary, NetAnvilError, NodeId, NodeState,
+    RateConfig, RateController, Result, SaturationAssessment, SaturationInfo, SignalStore,
+    TestConfig, MIN_RPS,
 };
 
+use tokio::time::Instant;
+
+use crate::allocation::{allocate, Capacity};
+use crate::client::{NodeClient, NodeError};
 use crate::node_window::NodeWindows;
+
+/// Length of the agents' measurement windows.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// Limit for requests before and after an agent has a lease.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long agents may take to finish an earlier test of this leader.
+const EARLIER_TEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time between two looks at an agent that is getting ready or finishing.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the other agents may take to say that they cannot run a test either.
+const MORE_FAILURES: Duration = Duration::from_secs(1);
+/// How much later than the leader an agent may consider its time to be up.
+const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
+/// Added to the time that an agent needs to finish.
+const FINISH_MARGIN: Duration = Duration::from_secs(5);
+/// How fast the limit of an agent that was saturated is raised, per window.
+const LIMIT_GROWTH: f64 = 1.1;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
     Box<dyn FnMut() -> Pin<Box<dyn Future<Output = Vec<(String, f64)>> + Send>> + Send>;
 
-/// Command for controller parameter updates in the distributed coordinator.
-pub struct ControllerUpdateCommand {
-    pub action: String,
-    pub params: serde_json::Value,
-    pub response_tx: flume::Sender<std::result::Result<serde_json::Value, String>>,
+/// Creates the rate controller when load generation starts.
+type ControllerFactory = Box<dyn FnOnce(std::time::Instant) -> Result<Box<dyn RateController>>>;
+
+/// Something to do for a test while it runs. Carried out promptly, whatever the
+/// coordinator is waiting for.
+pub enum LeaderCommand {
+    /// End the test and keep the result so far.
+    Cancel,
+    Hold(HoldCommand),
+    Signal {
+        name: String,
+        value: f64,
+    },
+    UpdateController {
+        action: String,
+        params: serde_json::Value,
+        reply: flume::Sender<std::result::Result<serde_json::Value, String>>,
+    },
+    DescribeController {
+        reply: flume::Sender<std::result::Result<ControllerView, String>>,
+    },
 }
 
-/// Progress update emitted each tick of the distributed coordinator.
+/// An agent as the leader last saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentStatus {
+    /// The address if the agent has never answered.
+    pub id: NodeId,
+    /// Where the leader reaches the agent.
+    pub addr: String,
+    pub cores: usize,
+    /// `None` if it does not answer.
+    pub state: Option<NodeState>,
+    pub last_seen: Option<SystemTime>,
+}
+
+/// Progress of a test, sent after every tick and at the end.
 #[derive(Debug, Clone)]
 pub struct DistributedProgressUpdate {
     pub elapsed: Duration,
     pub remaining: Duration,
     pub target_rps: f64,
-    pub total_requests: u64,
-    pub total_errors: u64,
+    /// Totals of all nodes since the end of the warmup.
+    pub counts: Counts,
+    /// Nodes that are generating load.
     pub active_nodes: usize,
-    pub per_node: Vec<(NodeId, RemoteMetrics)>,
+    /// What all nodes together did most recently.
+    pub window: MetricsSummary,
+    pub per_node: Vec<NodeProgress>,
     /// Controller-specific state for Prometheus gauges (e.g., ramp ceiling).
     pub controller_state: Vec<(&'static str, f64)>,
 }
 
-/// Orchestrates a distributed load test across multiple agent nodes.
-///
-/// Generic over the three distributed traits so implementations can be
-/// swapped (HTTP for MVP, gossip/CRDT in the future).
-#[allow(clippy::type_complexity)]
-pub struct DistributedCoordinator<D, M, C>
-where
-    D: NodeDiscovery,
-    M: MetricsFetcher,
-    C: NodeCommander,
-{
-    discovery: D,
-    fetcher: M,
-    commander: C,
-    config: TestConfig,
-    rate_controller: Box<dyn RateController>,
-    /// Latest report of every node, including failed ones. For totals.
-    node_metrics: HashMap<NodeId, RemoteMetrics>,
-    /// What the rate controller sees.
-    windows: NodeWindows,
-    last_window: Option<Instant>,
-    node_weights: HashMap<NodeId, f64>,
-    signal_source: Option<AsyncSignalSource>,
-    on_progress: Option<Box<dyn FnMut(&DistributedProgressUpdate)>>,
-    cancel_rx: Option<flume::Receiver<()>>,
-    /// External rate override channel (from leader API PUT /tests/{id}/rate).
-    rate_override_rx: Option<flume::Receiver<f64>>,
-    /// External signal push channel (from leader API PUT /tests/{id}/signal).
-    signal_push_rx: Option<flume::Receiver<(String, f64)>>,
-    pushed_signals: netanvil_types::SignalStore,
-    /// Hold state: when Held, controller.update() is skipped.
-    hold_state: HoldState,
-    /// Channel for hold/release commands.
-    hold_command_rx: Option<flume::Receiver<HoldCommand>>,
-    /// Channel for controller parameter update commands.
-    controller_update_rx: Option<flume::Receiver<ControllerUpdateCommand>>,
-    /// Channel for controller introspection requests.
-    controller_info_rx: Option<flume::Receiver<flume::Sender<ControllerView>>>,
+#[derive(Debug, Clone)]
+pub struct NodeProgress {
+    pub id: NodeId,
+    pub active: bool,
+    pub counts: Counts,
+    pub current_rps: f64,
+    pub target_rps: f64,
+    /// Of the latest window, `None` without completed requests.
+    pub latency_p99_ns: Option<u64>,
 }
 
-impl<D, M, C> DistributedCoordinator<D, M, C>
-where
-    D: NodeDiscovery,
-    M: MetricsFetcher,
-    C: NodeCommander,
-{
-    pub fn new(
-        discovery: D,
-        fetcher: M,
-        commander: C,
-        config: TestConfig,
-        rate_controller: Box<dyn RateController>,
-    ) -> Self {
-        Self {
-            discovery,
-            fetcher,
-            commander,
-            config,
-            rate_controller,
-            node_metrics: HashMap::new(),
-            windows: NodeWindows::default(),
-            last_window: None,
-            node_weights: HashMap::new(),
-            signal_source: None,
-            on_progress: None,
-            cancel_rx: None,
-            rate_override_rx: None,
-            signal_push_rx: None,
-            pushed_signals: Default::default(),
-            hold_state: HoldState::Released,
-            hold_command_rx: None,
-            controller_update_rx: None,
-            controller_info_rx: None,
+/// Result of a distributed test.
+#[derive(Debug, Clone)]
+pub struct DistributedTestResult {
+    /// How long load was generated.
+    pub duration: Duration,
+    pub counts: Counts,
+    /// Requests without an outcome when the drain timeout expired.
+    pub abandoned_requests: u64,
+    pub histograms: LatencyHistograms,
+    pub nodes: Vec<NodeOutcome>,
+    pub cancelled: bool,
+    /// Why this is not the result of the test that was asked for: names each
+    /// agent that did not run it to the end.
+    pub error: Option<String>,
+}
+
+/// What became of a test on one agent.
+#[derive(Debug, Clone)]
+pub struct NodeOutcome {
+    pub id: NodeId,
+    pub addr: String,
+    pub status: NodeStatus,
+    pub error: Option<String>,
+    pub target_rps: f64,
+    /// From the agent's last report if it could not deliver its result.
+    pub result: NodeResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeStatus {
+    /// The agent ran the test for as long as the leader wanted.
+    Completed,
+    Failed,
+    /// The agent stopped answering.
+    Lost,
+}
+
+/// An agent in this test.
+struct Node {
+    id: NodeId,
+    addr: String,
+    cores: usize,
+    workers: usize,
+    /// `None` until the agent was asked to prepare the test.
+    phase: Option<TestPhase>,
+    /// Whether the agent has confirmed that it got the test.
+    accepted: bool,
+    /// Without a report for longer than its lease. By then it has stopped
+    /// sending.
+    lost: bool,
+    error: Option<String>,
+    /// When the latest report arrived. No earlier than the moment from which
+    /// the agent's lease can run.
+    reported: Instant,
+    /// `TestReport::at_ms` of that report.
+    reported_at_ms: u64,
+    last_seen: SystemTime,
+    report: Option<WindowReport>,
+    result: Option<NodeResult>,
+    stop_confirmed: bool,
+    rps: f64,
+    /// See [`Capacity::limit`].
+    limit: Option<f64>,
+}
+
+impl Node {
+    /// Whether the test may still occupy the agent.
+    fn is_open(&self) -> bool {
+        !self.lost && self.phase.is_some_and(|p| p != TestPhase::Finished)
+    }
+
+    fn is_running(&self) -> bool {
+        !self.lost && self.phase == Some(TestPhase::Running)
+    }
+
+    fn fail(&mut self, why: String) {
+        if self.error.is_none() {
+            tracing::error!(node = %self.id, "{why}");
+            self.error = Some(why);
         }
+    }
+
+    fn counts(&self) -> Counts {
+        match (&self.result, &self.report) {
+            (Some(result), _) => result.counts,
+            (None, Some(report)) => report.measured,
+            (None, None) => Counts::default(),
+        }
+    }
+}
+
+/// Why load generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The agents end by themselves, too.
+    TimeUp,
+    /// The agents have to be stopped.
+    Stop,
+}
+
+type Answers<T> = Vec<(usize, std::result::Result<T, NodeError>)>;
+
+type ProgressCallback = Box<dyn FnMut(&DistributedProgressUpdate)>;
+
+/// Orchestrates one load test across multiple agents.
+pub struct DistributedCoordinator<C> {
+    client: Rc<C>,
+    addrs: Vec<String>,
+    config: TestConfig,
+    test: TestRef,
+    lease: Duration,
+    nodes: Vec<Node>,
+    agents: Arc<Mutex<Vec<AgentStatus>>>,
+    /// Sequence number of the last rate that was sent.
+    seq: u64,
+    /// The total rate.
+    rps: f64,
+    new_controller: Option<ControllerFactory>,
+    /// Present from the start of load generation.
+    controller: Option<Box<dyn RateController>>,
+    /// Load generation has begun, but not on every agent.
+    incomplete_start: bool,
+    /// How much later than expected agents may stop by themselves.
+    straggler_grace: Duration,
+    windows: NodeWindows,
+    latest_window: MetricsSummary,
+    signal_source: Option<AsyncSignalSource>,
+    pushed_signals: SignalStore,
+    hold: HoldState,
+    commands: (flume::Sender<LeaderCommand>, flume::Receiver<LeaderCommand>),
+    cancelled: bool,
+    on_progress: Option<ProgressCallback>,
+}
+
+impl<C: NodeClient + 'static> DistributedCoordinator<C> {
+    /// A test on the agents at `addrs`, which have to be `HOST:PORT`.
+    pub fn new(client: C, addrs: Vec<String>, config: TestConfig, test: TestRef) -> Self {
+        let rate = config.rate.clone();
+        let trace = config.control_trace.clone();
+        let timing = control_timing(&config);
+        let new_controller = move |start| {
+            let clock = netanvil_core::clock::system_clock();
+            netanvil_core::build_rate_controller(&rate, &timing, start, clock, trace.as_deref())
+        };
+        Self {
+            client: Rc::new(client),
+            addrs,
+            test,
+            lease: lease_for(config.control_interval),
+            nodes: Vec::new(),
+            agents: Arc::default(),
+            seq: 0,
+            rps: 0.0,
+            new_controller: Some(Box::new(new_controller)),
+            controller: None,
+            incomplete_start: false,
+            straggler_grace: STRAGGLER_GRACE,
+            windows: NodeWindows::new(config.response_signal_headers.clone()),
+            latest_window: MetricsSummary::default(),
+            signal_source: None,
+            pushed_signals: Default::default(),
+            hold: HoldState::Released,
+            commands: flume::unbounded(),
+            cancelled: false,
+            on_progress: None,
+            config,
+        }
+    }
+
+    /// Use this rate controller instead of the configured one.
+    pub fn set_rate_controller(&mut self, controller: Box<dyn RateController>) {
+        self.new_controller = Some(Box::new(move |_| Ok(controller)));
     }
 
     /// Set an async signal source called each coordinator tick.
@@ -135,379 +303,1077 @@ where
         self.on_progress = Some(Box::new(f));
     }
 
-    pub fn set_cancel_rx(&mut self, rx: flume::Receiver<()>) {
-        self.cancel_rx = Some(rx);
+    /// Where to keep the state of the agents up to date.
+    pub fn set_agents(&mut self, agents: Arc<Mutex<Vec<AgentStatus>>>) {
+        self.agents = agents;
     }
 
-    pub fn set_rate_override_rx(&mut self, rx: flume::Receiver<f64>) {
-        self.rate_override_rx = Some(rx);
+    /// Controls the test while [`run`](Self::run) is running.
+    pub fn commands(&self) -> flume::Sender<LeaderCommand> {
+        self.commands.0.clone()
     }
 
-    pub fn set_signal_push_rx(&mut self, rx: flume::Receiver<(String, f64)>) {
-        self.signal_push_rx = Some(rx);
-    }
-
-    pub fn set_hold_command_rx(&mut self, rx: flume::Receiver<HoldCommand>) {
-        self.hold_command_rx = Some(rx);
-    }
-
-    pub fn set_controller_update_rx(&mut self, rx: flume::Receiver<ControllerUpdateCommand>) {
-        self.controller_update_rx = Some(rx);
-    }
-
-    pub fn set_controller_info_rx(&mut self, rx: flume::Receiver<flume::Sender<ControllerView>>) {
-        self.controller_info_rx = Some(rx);
-    }
-
-    /// Run the distributed test. Async — call from a tokio runtime.
+    /// Run the test. An error means that no load was generated.
     ///
     /// Every agent has to take part. If one cannot be reached or rejects the
     /// test, the others are stopped and the error names each agent that failed
     /// and why: a test at a fraction of the intended capacity, or one spread
     /// over fewer nodes than asked for, would give misleading results.
+    ///
+    /// Returns when the agents are free again or cannot be reached.
     pub async fn run(&mut self) -> Result<DistributedTestResult> {
-        let start = Instant::now();
-
-        // Discover nodes and compute initial weights
-        let nodes = self.discovery.discover().await;
-        if nodes.is_empty() {
-            return Err(NetAnvilError::Other("no agent nodes available".into()));
-        }
-
-        self.compute_weights(&nodes);
-
-        let initial_rps = self.rate_controller.current_rate();
-        self.start_all(&nodes, initial_rps).await?;
-        self.distribute_rate(&nodes, initial_rps).await;
-
-        // Tick loop
-        loop {
-            tokio::time::sleep(self.config.control_interval).await;
-
-            let nodes = self.discovery.discover().await;
-            if nodes.is_empty() {
-                tracing::error!("all nodes failed, stopping");
-                break;
-            }
-
-            let decision = self.tick(&nodes).await;
-
-            let elapsed = start.elapsed();
-            if elapsed >= self.config.duration {
-                break;
-            }
-
-            // Check for external cancellation.
-            if let Some(ref rx) = self.cancel_rx {
-                if rx.try_recv().is_ok() {
-                    tracing::info!("test cancelled via cancel channel");
-                    break;
+        self.connect().await?;
+        let started = match self.bring_up().await {
+            Ok(started) => started,
+            Err(e) => {
+                self.wind_down(End::Stop).await;
+                if self.cancelled {
+                    return Ok(self.result(Duration::ZERO));
                 }
+                return Err(e);
             }
-
-            // Progress callback
-            if let Some(ref mut callback) = self.on_progress {
-                let per_node: Vec<_> = self
-                    .node_metrics
-                    .iter()
-                    .map(|(id, m)| (id.clone(), m.clone()))
-                    .collect();
-                let update = DistributedProgressUpdate {
-                    elapsed,
-                    remaining: self.config.duration.saturating_sub(elapsed),
-                    target_rps: decision.target_rps,
-                    total_requests: self.node_metrics.values().map(|m| m.total_requests).sum(),
-                    total_errors: self.node_metrics.values().map(|m| m.total_errors).sum(),
-                    active_nodes: nodes.len(),
-                    per_node,
-                    controller_state: self.rate_controller.controller_state(),
-                };
-                callback(&update);
-            }
-        }
-
-        // Collect final metrics BEFORE stopping nodes — agents reset their
-        // metrics on test completion, so fetching after stop risks a race.
-        let nodes = self.discovery.discover().await;
-        // Fetch final metrics from all agents concurrently.
-        let metrics_futures: Vec<_> = nodes
-            .iter()
-            .map(|node| self.fetcher.fetch_metrics(node))
-            .collect();
-        let metrics_results = futures::future::join_all(metrics_futures).await;
-        for (node, metrics) in nodes.iter().zip(metrics_results) {
-            if let Some(m) = metrics {
-                self.node_metrics.insert(node.id.clone(), m);
-            }
-        }
-
-        // Stop all nodes
-        for node in &nodes {
-            let _ = self.commander.stop_test(node).await;
-        }
-
-        let total_requests: u64 = self.node_metrics.values().map(|m| m.total_requests).sum();
-        let total_errors: u64 = self.node_metrics.values().map(|m| m.total_errors).sum();
-
-        Ok(DistributedTestResult {
-            total_requests,
-            total_errors,
-            generator_errors: self.node_metrics.values().map(|m| m.generator_errors).sum(),
-            duration: start.elapsed(),
-            nodes: self
-                .node_metrics
-                .iter()
-                .map(|(id, m)| (id.clone(), m.clone()))
-                .collect(),
-        })
+        };
+        let all_started = self.start_agents().await;
+        // The last one to start is also the last one to finish.
+        self.straggler_grace = STRAGGLER_GRACE + started.elapsed();
+        let end = match all_started {
+            true => self.generate_load(started).await,
+            false => End::Stop,
+        };
+        let elapsed = started.elapsed().min(self.config.duration);
+        self.wind_down(end).await;
+        self.fetch_results().await;
+        self.rps = 0.0;
+        self.report_progress(elapsed);
+        Ok(self.result(elapsed))
     }
 
-    /// Start the test on every node, each with its share of the initial rate.
-    /// All or nothing: on an error no node is left running the test.
-    async fn start_all(&self, nodes: &[NodeInfo], initial_rps: f64) -> Result<()> {
-        let attempts = futures::future::join_all(nodes.iter().map(|node| {
-            let config = TestConfig {
-                rate: RateConfig::Static {
-                    rps: self.share(node, initial_rps),
-                },
-                ..self.config.clone()
-            };
-            async move { self.commander.start_test(node, &config).await }
-        }))
-        .await;
+    // --- Before the load -----------------------------------------------------
 
-        let mut failures = Vec::new();
-        let mut started = Vec::new();
-        for (node, attempt) in nodes.iter().zip(attempts) {
-            match attempt {
-                Ok(()) => started.push(node),
+    /// Find out who the agents are.
+    async fn connect(&mut self) -> Result<()> {
+        if self.addrs.is_empty() {
+            return Err(NetAnvilError::Other("no agents to run the test on".into()));
+        }
+        let (client, addrs) = (self.client.clone(), self.addrs.clone());
+        let answers = self
+            .while_obeying(join_all(addrs.iter().map(|addr| {
+                let client = client.clone();
+                async move { within(REQUEST_TIMEOUT, client.describe(addr)).await }
+            })))
+            .await;
+
+        let mut problems = Vec::new();
+        let mut agents = Vec::new();
+        let mut instances: Vec<(String, String)> = Vec::new();
+        let mut left_behind = Vec::new();
+        for (addr, answer) in addrs.iter().zip(answers) {
+            let description = match answer {
+                Ok(description) => description,
                 Err(e) => {
-                    tracing::error!(node = %node.id, "failed to start test: {e}");
-                    failures.push(e.to_string());
+                    problems.push(format!("{addr}: {e}"));
+                    agents.push(AgentStatus {
+                        id: NodeId(addr.clone()),
+                        addr: addr.clone(),
+                        cores: 0,
+                        state: None,
+                        last_seen: None,
+                    });
+                    continue;
+                }
+            };
+            agents.push(AgentStatus {
+                id: description.node.id.clone(),
+                addr: addr.clone(),
+                cores: description.node.cores,
+                state: Some(description.node.state),
+                last_seen: Some(SystemTime::now()),
+            });
+            if let Err(problem) = check_version(&description) {
+                problems.push(format!("{addr}: {problem}"));
+                continue;
+            }
+            let same_process = instances
+                .iter()
+                .find(|(i, _)| !i.is_empty() && *i == description.instance);
+            let same_id = self.nodes.iter().find(|n| n.id == description.node.id);
+            if let Some((_, other)) = same_process {
+                problems.push(format!("{addr}: is the same agent as {other}"));
+                continue;
+            }
+            if let Some(other) = same_id {
+                problems.push(format!(
+                    "{addr}: has the same node ID as {}, '{}'; use --node-id to change it",
+                    other.addr, other.id
+                ));
+                continue;
+            }
+            instances.push((description.instance, addr.clone()));
+            if let Some(test) = description.busy_with {
+                if test.leader_id == self.test.leader_id {
+                    left_behind.push((self.nodes.len(), test));
                 }
             }
+            let node = description.node;
+            tracing::info!(id = %node.id, cores = node.cores, "found agent at {addr}");
+            self.nodes.push(Node {
+                id: node.id,
+                addr: addr.clone(),
+                cores: node.cores,
+                workers: node.cores,
+                phase: None,
+                accepted: false,
+                lost: false,
+                error: None,
+                reported: Instant::now(),
+                reported_at_ms: 0,
+                last_seen: SystemTime::now(),
+                report: None,
+                result: None,
+                stop_confirmed: false,
+                rps: 0.0,
+                limit: None,
+            });
         }
-        if failures.is_empty() {
+        *self.agents.lock().unwrap() = agents;
+        if problems.is_empty() {
+            self.end_earlier_tests(left_behind).await;
             return Ok(());
         }
-        // Only these: another agent may be busy with somebody else's test.
-        for node in started {
-            if let Err(e) = self.commander.stop_test(node).await {
-                tracing::warn!(node = %node.id, "failed to stop: {e}");
-            }
-        }
         Err(NetAnvilError::Other(format!(
-            "{} of {} agents did not start the test: {}",
-            failures.len(),
-            nodes.len(),
-            failures.join("; ")
+            "{} of {} agents cannot take part in the test: {}",
+            problems.len(),
+            addrs.len(),
+            problems.join("; ")
         )))
     }
 
-    /// The part of `total_rps` that `node` generates. A share below the lowest
-    /// rate that an agent can keep is a pause.
-    fn share(&self, node: &NodeInfo, total_rps: f64) -> f64 {
-        let rps = total_rps * self.node_weights.get(&node.id).copied().unwrap_or(0.0);
-        if rps < MIN_RPS {
-            0.0
-        } else {
-            rps
+    /// End what is left of this leader's own earlier tests. It runs one at a
+    /// time, so an agent is only still busy with another if the leader was
+    /// restarted or had lost the agent. Agents that do not get free in time
+    /// will refuse the new test.
+    async fn end_earlier_tests(&mut self, mut left: Vec<(usize, TestRef)>) {
+        let deadline = Instant::now() + EARLIER_TEST_TIMEOUT;
+        for (i, test) in &left {
+            tracing::warn!(node = %self.nodes[*i].id, "still busy with {test}, stopping that");
+        }
+        while !left.is_empty() && !self.cancelled && Instant::now() < deadline {
+            let stops = left.iter().map(|(i, test)| {
+                let (client, addr) = (self.client.clone(), self.nodes[*i].addr.clone());
+                let request = TestRequest { test: test.clone() };
+                async move {
+                    // Whether that helped shows in the description.
+                    let _ = within(REQUEST_TIMEOUT, client.stop(&addr, &request)).await;
+                    within(REQUEST_TIMEOUT, client.describe(&addr)).await
+                }
+            });
+            let stops: Vec<_> = stops.collect();
+            let mut answers = self.while_obeying(join_all(stops)).await.into_iter();
+            left.retain(|(_, test)| match answers.next() {
+                Some(Ok(description)) => description.busy_with.as_ref() == Some(test),
+                _ => true,
+            });
+            if !left.is_empty() {
+                self.pause(POLL_INTERVAL).await;
+            }
         }
     }
 
-    async fn tick(&mut self, nodes: &[NodeInfo]) -> RateDecision {
-        // --- Phase 0: Process control commands ---
-        self.process_commands();
+    /// Get every agent ready to generate load. Returns when the test begins. On
+    /// an error, agents may be left with the test in any phase.
+    async fn bring_up(&mut self) -> Result<Instant> {
+        let deadline = Instant::now() + LEADER_START_TIMEOUT;
+        self.prepare().await?;
+        self.await_ready(deadline).await?;
 
-        // --- Phase 1: Fetch metrics from all agents concurrently ---
-        let metrics_futures: Vec<_> = nodes
-            .iter()
-            .map(|node| self.fetcher.fetch_metrics(node))
-            .collect();
-        let metrics_results = futures::future::join_all(metrics_futures).await;
-
-        let mut reports = Vec::with_capacity(nodes.len());
-        for (node, metrics) in nodes.iter().zip(metrics_results) {
-            match metrics {
-                Some(m) => {
-                    // Kept for the totals of the test, also if the node fails.
-                    self.node_metrics.insert(node.id.clone(), m.clone());
-                    reports.push(m);
-                }
-                None => {
-                    tracing::warn!(node = %node.id, "metrics fetch failed");
-                    self.discovery.mark_failed(&node.id);
-                }
-            }
-        }
-
-        let now = Instant::now();
-        let elapsed = match self.last_window.replace(now) {
-            Some(last) => now.duration_since(last),
-            None => self.config.control_interval,
+        // The time that it takes to load a plugin is not part of the test.
+        let started = Instant::now();
+        let new_controller = self.new_controller.take();
+        let controller = new_controller
+            .ok_or_else(|| NetAnvilError::Other("a coordinator runs only one test".into()))?(
+            started.into_std(),
+        )?;
+        self.rps = match self.hold {
+            HoldState::Held { rps } => rps,
+            HoldState::Released => controller.current_rate(),
         };
-        let mut summary = self.windows.advance(&reports, elapsed);
+        self.controller = Some(controller);
+        self.share_out(&(0..self.nodes.len()).collect::<Vec<_>>());
+        Ok(started)
+    }
 
-        // Inject external signals from polling source.
-        if let Some(ref mut source) = self.signal_source {
-            summary.external_signals = source().await;
-            if !summary.external_signals.is_empty() {
-                tracing::info!(signals = ?summary.external_signals, "external signals for rate controller");
+    /// Tell every agent to start. Returns false if one has not.
+    ///
+    /// Without an answer, an agent may have started or not. It is asked, and
+    /// told again if it has not.
+    async fn start_agents(&mut self) -> bool {
+        let deadline = Instant::now() + self.lease;
+        let mut waiting: Vec<usize> = (0..self.nodes.len()).collect();
+        loop {
+            let seq = self.next_seq();
+            let requests = self.requests(self.patience(), &waiting, |client, node| {
+                let (addr, request) = (node.addr.clone(), self.rate_request(node, seq));
+                Box::pin(async move { client.start(&addr, &request).await })
+            });
+            let answers = self.while_obeying(requests).await;
+            let mut reasons = Vec::new();
+            for (i, answer) in answers {
+                let node = &mut self.nodes[i];
+                match answer {
+                    Ok(()) => node.phase = node.phase.max(Some(TestPhase::Running)),
+                    // An earlier attempt may have reached it.
+                    Err(
+                        e @ (NodeError::NoAnswer(_)
+                        | NodeError::Refused {
+                            code: RefusalCode::WrongPhase | RefusalCode::OutOfOrder,
+                            ..
+                        }),
+                    ) => {
+                        tracing::warn!(node = %node.id, "start not confirmed: {e}");
+                        reasons.push((i, e));
+                    }
+                    Err(e) => node.fail(e.to_string()),
+                }
+            }
+            if !reasons.is_empty() {
+                self.ask_for_reports(self.patience(), Node::is_open).await;
+            }
+            reasons.retain(|(i, _)| {
+                let node = &self.nodes[*i];
+                node.is_open() && node.phase < Some(TestPhase::Running)
+            });
+            let give_up = self.cancelled || Instant::now() >= deadline;
+            if reasons.is_empty() || give_up {
+                if !self.cancelled {
+                    for (i, e) in reasons {
+                        self.nodes[i].fail(format!("did not confirm the start: {e}"));
+                    }
+                }
+                break;
+            }
+            waiting = reasons.into_iter().map(|(i, _)| i).collect();
+        }
+        self.publish_agents();
+        self.incomplete_start = self.nodes.iter().any(|n| n.error.is_some());
+        !self.incomplete_start
+    }
+
+    async fn prepare(&mut self) -> Result<()> {
+        let request = Rc::new(PrepareRequest {
+            protocol_version: PROTOCOL_VERSION,
+            release: RELEASE.into(),
+            test: self.test.clone(),
+            lease_ms: self.lease.as_millis() as u64,
+            config: self.config_for_agents(),
+        });
+        // The configuration can contain a large plugin.
+        let limit = LEADER_START_TIMEOUT / 2;
+        let mut answers: FuturesUnordered<_> = (0..self.nodes.len())
+            .map(|i| {
+                let (client, request) = (self.client.clone(), request.clone());
+                let addr = self.nodes[i].addr.clone();
+                async move { (i, within(limit, client.prepare(&addr, &request)).await) }
+            })
+            .collect();
+        // Until it has refused, an agent may have got the request, and has to
+        // be stopped if the test does not start.
+        for node in &mut self.nodes {
+            node.phase = Some(TestPhase::Preparing);
+        }
+        // Agents that were fast have a lease already.
+        let mut reports: Option<LocalBoxFuture<'static, Answers<TestReport>>> = None;
+        let mut ticker = tokio::time::interval(self.patience());
+        let mut deadline = None;
+        let commands = self.commands.1.clone();
+        while !self.cancelled {
+            tokio::select! {
+                biased;
+                Ok(command) = commands.recv_async() => self.obey(command),
+                answer = answers.next() => {
+                    let Some((i, answer)) = answer else { break };
+                    let node = &mut self.nodes[i];
+                    match answer {
+                        Ok(()) => {
+                            node.accepted = true;
+                            node.reported = Instant::now();
+                        }
+                        Err(e) => {
+                            if matches!(e, NodeError::Refused { .. }) {
+                                node.phase = None;
+                            }
+                            node.fail(e.to_string());
+                        }
+                    }
+                }
+                answers = async { reports.as_mut().expect("checked").await }, if reports.is_some() => {
+                    reports = None;
+                    self.take_reports(answers);
+                }
+                _ = ticker.tick(), if reports.is_none() => {
+                    let accepted = self.which(|n| n.accepted && n.is_open());
+                    reports = Some(self.report_requests(self.patience(), &accepted));
+                }
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
+                    if deadline.is_some() => break,
+            }
+            if deadline.is_none() && self.nodes.iter().any(|n| n.error.is_some()) {
+                deadline = Some(Instant::now() + MORE_FAILURES);
             }
         }
+        self.check_everyone_takes_part()
+    }
 
-        // Inject externally pushed signals (from leader API PUT /signal).
-        if let Some(ref rx) = self.signal_push_rx {
-            let now = Instant::now();
-            while let Ok((name, value)) = rx.try_recv() {
-                self.pushed_signals.push(name, value, now);
+    /// The configuration without what the leader takes care of for all agents
+    /// together: the rate, limits that apply to the whole test and signals from
+    /// outside.
+    fn config_for_agents(&self) -> TestConfig {
+        TestConfig {
+            // The rate comes with the start.
+            rate: RateConfig::Static { rps: 0.0 },
+            control_interval: REPORT_INTERVAL,
+            max_requests: None,
+            autostop_threshold: None,
+            refusestop_threshold: None,
+            target_bytes: None,
+            external_metrics_url: None,
+            external_metrics_field: None,
+            control_trace: None,
+            ..self.config.clone()
+        }
+    }
+
+    async fn await_ready(&mut self, deadline: Instant) -> Result<()> {
+        let mut deadline = deadline;
+        let mut failed = false;
+        loop {
+            if self.cancelled {
+                return Err(NetAnvilError::Other("the test was cancelled".into()));
             }
-            for (name, value) in self.pushed_signals.current(now) {
+            let waiting: Vec<usize> = (0..self.nodes.len())
+                .filter(|&i| self.nodes[i].is_open())
+                .filter(|&i| self.nodes[i].phase < Some(TestPhase::Ready))
+                .collect();
+            if !failed && self.nodes.iter().any(|n| n.error.is_some()) {
+                failed = true;
+                deadline = deadline.min(Instant::now() + MORE_FAILURES);
+            }
+            if waiting.is_empty() {
+                return self.check_everyone_takes_part();
+            }
+            if Instant::now() >= deadline {
+                if !failed {
+                    for i in waiting {
+                        self.nodes[i].fail("did not get ready in time".into());
+                    }
+                }
+                return self.check_everyone_takes_part();
+            }
+            self.pause(POLL_INTERVAL).await;
+            // Those that are ready, too: it renews their leases.
+            self.ask_for_reports(self.patience(), Node::is_open).await;
+            for node in &mut self.nodes {
+                if node.phase == Some(TestPhase::Finished) {
+                    node.fail("ended the test before it started".into());
+                }
+            }
+        }
+    }
+
+    fn check_everyone_takes_part(&self) -> Result<()> {
+        match self.failures() {
+            None => Ok(()),
+            Some(failures) => Err(NetAnvilError::Other(format!(
+                "{failures} (the test was not started)"
+            ))),
+        }
+    }
+
+    // --- Load ----------------------------------------------------------------
+
+    async fn generate_load(&mut self, started: Instant) -> End {
+        // Agents are not left alone for a whole control interval if it is long.
+        let heartbeats = heartbeats_per_interval(self.config.control_interval);
+        let length = self.config.control_interval / heartbeats;
+        let mut count = 0;
+        let end = started + self.config.duration;
+        let mut ticker = tokio::time::interval_at(started + length, length);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let commands = self.commands.1.clone();
+        loop {
+            if self.cancelled {
+                tracing::info!("test cancelled");
+                return End::Stop;
+            }
+            tokio::select! {
+                biased;
+                Ok(command) = commands.recv_async() => self.obey(command),
+                _ = tokio::time::sleep_until(end) => return End::TimeUp,
+                _ = ticker.tick() => {
+                    count += 1;
+                    self.tick(length, count % heartbeats == 0).await;
+                    self.report_progress(started.elapsed());
+                    if !self.nodes.iter().any(Node::is_running) {
+                        tracing::warn!("no agent is generating load any more");
+                        return End::Stop;
+                    }
+                    if self.limit_reached() {
+                        return End::Stop;
+                    }
+                }
+            }
+        }
+    }
+
+    /// See how the agents are doing and what each has to do until the next
+    /// tick, in `length`. The total rate only changes if `control` says so.
+    async fn tick(&mut self, length: Duration, control: bool) {
+        // There are two rounds of requests, so this always fits.
+        let limit = length / 3;
+        let source = self.signal_source.as_mut().filter(|_| control);
+        let polled = source.map(|source| source());
+        let polled = async move {
+            match polled {
+                Some(signals) => tokio::time::timeout(limit, signals)
+                    .await
+                    .unwrap_or_else(|_| {
+                        tracing::warn!("the source of external signals is too slow");
+                        Vec::new()
+                    }),
+                None => Vec::new(),
+            }
+        };
+        let running = self.which(Node::is_running);
+        let reports = self.report_requests(limit, &running);
+        let (answers, polled) = self.while_obeying(join(reports, polled)).await;
+        self.take_reports(answers);
+
+        for node in self.nodes.iter().filter(|n| !n.is_running()) {
+            self.windows.remove(&node.id);
+        }
+        let running: Vec<&Node> = self.nodes.iter().filter(|n| n.is_running()).collect();
+        let reports = running
+            .iter()
+            .filter_map(|n| Some((&n.id, n.report.as_ref()?)));
+        let summary = control.then(|| self.windows.advance(reports)).flatten();
+
+        let previous = self.rps;
+        if let Some(mut summary) = summary {
+            for (name, value) in polled
+                .into_iter()
+                .chain(self.pushed_signals.current(std::time::Instant::now()))
+            {
                 summary.external_signals.retain(|(k, _)| *k != name);
                 summary.external_signals.push((name, value));
             }
+            if !summary.external_signals.is_empty() {
+                tracing::info!(signals = ?summary.external_signals, "external signals for rate controller");
+            }
+            self.update_limits();
+            if let (HoldState::Released, Some(controller)) = (&self.hold, &mut self.controller) {
+                self.rps = controller.update(&summary).target_rps;
+            }
+            self.latest_window = summary;
         }
-
-        // --- Phase 2: Rate decision ---
-        let previous_rps = self.rate_controller.current_rate();
-        let decision = match self.hold_state {
-            HoldState::Held { rps } => RateDecision { target_rps: rps },
-            HoldState::Released => self.rate_controller.update(&summary),
-        };
-
-        if (decision.target_rps - previous_rps).abs() > 0.01 {
+        if let HoldState::Held { rps } = self.hold {
+            self.rps = rps;
+        }
+        if (self.rps - previous).abs() > 0.01 {
             tracing::info!(
-                previous_rps,
-                new_rps = decision.target_rps,
-                active_nodes = nodes.len(),
-                error_rate = format!("{:.4}", summary.error_rate),
-                latency_p99_ms = format!(
-                    "{:.1}",
-                    summary.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0
-                ),
+                previous_rps = previous,
+                new_rps = self.rps,
+                error_rate = self.latest_window.error_rate,
+                latency_p99_ms = self.latest_window.latency_p99_ns.unwrap_or(0) as f64 / 1e6,
                 "leader rate adjustment"
             );
         }
 
-        // Debug: per-agent rate breakdown for diagnosing accounting mismatches.
-        // A persistent ratio of achieved/target != 1.0 indicates a systematic bug.
-        {
-            let per_agent: Vec<_> = self
-                .node_metrics
-                .iter()
-                .map(|(id, m)| format!("{}={:.0}", id.0, m.current_rps))
-                .collect();
-            tracing::debug!(
-                total_requests = summary.total_requests,
-                summary_request_rate = format!("{:.0}", summary.request_rate),
-                controller_target = format!("{:.0}", decision.target_rps),
-                controller_current = format!("{:.0}", previous_rps),
-                active_nodes = nodes.len(),
-                per_agent = ?per_agent,
-                "distributed coordinator tick"
-            );
+        // Every time, since an agent may have missed the last one.
+        let running = self.which(Node::is_running);
+        self.share_out(&running);
+        let seq = self.next_seq();
+        let requests = self.requests(limit, &running, |client, node| {
+            let (addr, request) = (node.addr.clone(), self.rate_request(node, seq));
+            Box::pin(async move { client.set_rate(&addr, &request).await })
+        });
+        let answers = self.while_obeying(requests).await;
+        for (i, answer) in answers {
+            if let Err(e) = answer {
+                // The next report will tell if this is a problem.
+                tracing::warn!(node = %self.nodes[i].id, "rate not changed: {e}");
+            }
         }
-
-        // Recompute weights (nodes may have changed)
-        self.compute_weights(nodes);
-
-        // Distribute rate to all agents concurrently
-        self.distribute_rate(nodes, decision.target_rps).await;
-
-        decision
     }
 
-    /// Process all pending control commands (hold, controller updates, etc.).
-    /// Sync — just drains channels and updates local state.
-    fn process_commands(&mut self) {
-        // Hold/release commands.
-        if let Some(ref rx) = self.hold_command_rx {
-            while let Ok(cmd) = rx.try_recv() {
-                match cmd {
-                    HoldCommand::Hold(rps) => {
-                        tracing::info!(rps, "rate hold engaged");
-                        self.hold_state = HoldState::Held { rps };
-                    }
-                    HoldCommand::Release => {
-                        if let HoldState::Held { rps } = self.hold_state {
-                            tracing::info!(rps, "rate hold released, resuming controller");
-                            self.rate_controller.resume_from(rps);
+    /// Learn what saturated agents are capable of.
+    fn update_limits(&mut self) {
+        for node in self.nodes.iter_mut().filter(|n| n.is_running()) {
+            let (Some(report), Some(window)) = (&node.report, self.windows.of(&node.id)) else {
+                continue;
+            };
+            node.limit = match report.saturation.assessment {
+                SaturationAssessment::ClientSaturated | SaturationAssessment::BothSaturated => {
+                    // Never so low that it could not show an improvement.
+                    let achieved = window.request_rate.max(node.rps / 10.0).max(MIN_RPS);
+                    Some(node.limit.unwrap_or(f64::MAX).min(achieved))
+                }
+                // Until it does not matter any more or the agent falls behind.
+                _ => node.limit.map(|limit| limit * LIMIT_GROWTH),
+            };
+        }
+    }
+
+    /// Decide what each of the agents in `among` gets of the total rate.
+    fn share_out(&mut self, among: &[usize]) {
+        let mut capacities = Vec::with_capacity(among.len());
+        for &i in among {
+            let node = &self.nodes[i];
+            capacities.push(Capacity {
+                workers: node.workers,
+                limit: node.limit,
+            });
+        }
+        for (&i, rps) in among.iter().zip(allocate(self.rps, &capacities)) {
+            let node = &mut self.nodes[i];
+            node.rps = rps;
+            if node.limit.is_some_and(|limit| limit > rps) {
+                node.limit = None;
+            }
+        }
+    }
+
+    /// Whether a limit for the whole test has been reached. The same rules as
+    /// in the local `Coordinator`.
+    fn limit_reached(&self) -> bool {
+        let counts = self.counts();
+        let failed = counts.errors + counts.generator_errors;
+        let reached = |limit: Option<u64>, count| limit.is_some_and(|limit| count >= limit);
+        for (what, limit, count) in [
+            ("max_requests", self.config.max_requests, counts.requests),
+            ("autostop", self.config.autostop_threshold, failed),
+            (
+                "refusestop",
+                self.config.refusestop_threshold,
+                counts.errors,
+            ),
+            (
+                "target_bytes",
+                self.config.target_bytes,
+                counts.bytes_received,
+            ),
+        ] {
+            if reached(limit, count) {
+                tracing::info!(count, "ending the test: {what} reached");
+                return true;
+            }
+        }
+        false
+    }
+
+    // --- After the load ------------------------------------------------------
+
+    /// Wait until no agent is occupied by the test any more.
+    async fn wind_down(&mut self, end: End) {
+        let now = Instant::now();
+        let mut stop_at = match end {
+            End::Stop => now,
+            End::TimeUp => now + self.straggler_grace,
+        };
+        let deadline = stop_at + self.config.effective_drain_timeout() + self.lease + FINISH_MARGIN;
+        while self.nodes.iter().any(Node::is_open) {
+            let now = Instant::now();
+            if now >= deadline {
+                for node in self.nodes.iter_mut().filter(|n| n.is_open()) {
+                    node.fail("did not finish the test in time".into());
+                }
+                break;
+            }
+            if self.cancelled {
+                stop_at = stop_at.min(now);
+            }
+            if now >= stop_at {
+                // One that is draining has stopped by itself.
+                let unstopped = self.which(|n| {
+                    n.is_open() && n.phase < Some(TestPhase::Draining) && !n.stop_confirmed
+                });
+                self.stop(&unstopped).await;
+            }
+            self.ask_for_reports(self.patience(), Node::is_open).await;
+            self.publish_agents();
+            if self.nodes.iter().any(Node::is_open) {
+                self.pause(POLL_INTERVAL).await;
+            }
+        }
+    }
+
+    async fn stop(&mut self, which: &[usize]) {
+        let test = self.test.clone();
+        let answers = self
+            .ask(self.patience(), which, |client, node| {
+                let (addr, test) = (node.addr.clone(), test.clone());
+                Box::pin(async move { client.stop(&addr, &TestRequest { test }).await })
+            })
+            .await;
+        for (i, answer) in answers {
+            match answer {
+                Ok(()) => self.nodes[i].stop_confirmed = true,
+                Err(e) => tracing::warn!(node = %self.nodes[i].id, "not stopped: {e}"),
+            }
+        }
+    }
+
+    async fn fetch_results(&mut self) {
+        // One that was lost may be back.
+        let lost = self.which(|n| n.lost);
+        self.stop(&lost).await;
+        for attempt in 1..=3 {
+            let missing = self.which(|n| {
+                let finished = n.phase == Some(TestPhase::Finished);
+                n.result.is_none() && (finished || (n.lost && attempt == 1))
+            });
+            let test = self.test.clone();
+            let answers = self
+                .ask(REQUEST_TIMEOUT, &missing, |client, node| {
+                    let (addr, test) = (node.addr.clone(), test.clone());
+                    Box::pin(async move { client.result(&addr, &TestRequest { test }).await })
+                })
+                .await;
+            let mut again = false;
+            for (i, answer) in answers {
+                let node = &mut self.nodes[i];
+                match answer {
+                    Ok(outcome) => {
+                        node.last_seen = SystemTime::now();
+                        node.result = outcome.result;
+                        if let Some(e) = outcome.error {
+                            node.fail(e);
                         }
-                        self.hold_state = HoldState::Released;
                     }
+                    Err(NodeError::NoAnswer(_)) if attempt < 3 && !node.lost => again = true,
+                    Err(e) => node.fail(format!("its result is missing: {e}")),
                 }
             }
+            if !again {
+                break;
+            }
+            self.pause(POLL_INTERVAL).await;
         }
+        self.publish_agents();
+    }
 
-        // Controller parameter updates.
-        if let Some(ref rx) = self.controller_update_rx {
-            while let Ok(cmd) = rx.try_recv() {
-                let result = self.rate_controller.apply_update(&cmd.action, &cmd.params);
-                let _ = cmd.response_tx.send(result);
-            }
+    fn result(&self, elapsed: Duration) -> DistributedTestResult {
+        let warmup = self.config.warmup_duration.unwrap_or_default();
+        let nodes: Vec<NodeOutcome> = self
+            .nodes
+            .iter()
+            .map(|node| NodeOutcome {
+                id: node.id.clone(),
+                addr: node.addr.clone(),
+                status: match (&node.error, node.lost) {
+                    (_, true) => NodeStatus::Lost,
+                    (Some(_), false) => NodeStatus::Failed,
+                    (None, false) => NodeStatus::Completed,
+                },
+                error: node.error.clone(),
+                target_rps: node.rps,
+                result: match (&node.result, &node.report) {
+                    (Some(result), _) => result.clone(),
+                    (None, Some(report)) => last_known_result(report, warmup),
+                    (None, None) => NodeResult::default(),
+                },
+            })
+            .collect();
+        let mut counts = Counts::default();
+        let mut histograms = LatencyHistograms::default();
+        for node in &nodes {
+            counts += node.result.counts;
+            histograms.merge(&node.result.histograms);
         }
-
-        // Controller introspection requests.
-        if let Some(ref rx) = self.controller_info_rx {
-            while let Ok(response_tx) = rx.try_recv() {
-                let info = self.rate_controller.controller_info();
-                let view = ControllerView {
-                    info,
-                    held: matches!(self.hold_state, HoldState::Held { .. }),
-                    held_rps: match self.hold_state {
-                        HoldState::Held { rps } => Some(rps),
-                        HoldState::Released => None,
-                    },
-                };
-                let _ = response_tx.send(view);
-            }
-        }
-
-        // Legacy rate override (deprecated — translates to hold).
-        if let Some(ref rx) = self.rate_override_rx {
-            let mut latest = None;
-            while let Ok(rps) = rx.try_recv() {
-                latest = Some(rps);
-            }
-            if let Some(rps) = latest {
-                tracing::warn!(
-                    rps,
-                    "rate_override_rx is deprecated, use hold_command_rx instead"
-                );
-                self.hold_state = HoldState::Held { rps };
-            }
+        let sending = nodes.iter().map(|n| n.result.duration_secs);
+        let longest = sending.fold(0.0, f64::max);
+        DistributedTestResult {
+            duration: match Duration::try_from_secs_f64(longest) {
+                Ok(longest) if !longest.is_zero() => longest,
+                _ => elapsed,
+            },
+            counts,
+            abandoned_requests: nodes.iter().map(|n| n.result.abandoned_requests).sum(),
+            histograms,
+            nodes,
+            cancelled: self.cancelled,
+            error: self.failures().map(|failures| match self.incomplete_start {
+                true => {
+                    format!("{failures} (the test was stopped, as not every agent has started)")
+                }
+                false => failures,
+            }),
         }
     }
 
-    fn compute_weights(&mut self, nodes: &[NodeInfo]) {
-        let total_cores: usize = nodes.iter().map(|n| n.cores).sum();
-        if total_cores == 0 {
+    // --- Common --------------------------------------------------------------
+
+    /// Names each agent that failed and why.
+    fn failures(&self) -> Option<String> {
+        let failures: Vec<String> = self
+            .nodes
+            .iter()
+            .filter_map(|n| Some(format!("{} ({}): {}", n.id, n.addr, n.error.as_ref()?)))
+            .collect();
+        (!failures.is_empty()).then(|| {
+            format!(
+                "{} of {} agents failed: {}",
+                failures.len(),
+                self.nodes.len(),
+                failures.join("; ")
+            )
+        })
+    }
+
+    fn counts(&self) -> Counts {
+        let mut sum = Counts::default();
+        for node in &self.nodes {
+            sum += node.counts();
+        }
+        sum
+    }
+
+    /// How long to wait for one agent outside of the control loop. The leases of
+    /// the others go on meanwhile.
+    fn patience(&self) -> Duration {
+        self.lease / 5
+    }
+
+    fn rate_request(&self, node: &Node, seq: u64) -> RateRequest {
+        RateRequest {
+            test: self.test.clone(),
+            seq,
+            rps: node.rps,
+            heard_ms: node.reported_at_ms,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn which(&self, f: impl Fn(&Node) -> bool) -> Vec<usize> {
+        (0..self.nodes.len())
+            .filter(|&i| f(&self.nodes[i]))
+            .collect()
+    }
+
+    /// Ask some agents something, all at once, and wait at most `limit`.
+    async fn ask<T: 'static>(
+        &mut self,
+        limit: Duration,
+        whom: &[usize],
+        request: impl Fn(Rc<C>, &Node) -> LocalBoxFuture<'static, std::result::Result<T, NodeError>>,
+    ) -> Answers<T> {
+        let requests = self.requests(limit, whom, request);
+        self.while_obeying(requests).await
+    }
+
+    fn requests<T: 'static>(
+        &self,
+        limit: Duration,
+        whom: &[usize],
+        request: impl Fn(Rc<C>, &Node) -> LocalBoxFuture<'static, std::result::Result<T, NodeError>>,
+    ) -> LocalBoxFuture<'static, Answers<T>> {
+        let requests: Vec<_> = whom
+            .iter()
+            .map(|&i| {
+                let answer = request(self.client.clone(), &self.nodes[i]);
+                async move { (i, within(limit, answer).await) }
+            })
+            .collect();
+        Box::pin(join_all(requests))
+    }
+
+    fn report_requests(
+        &self,
+        limit: Duration,
+        whom: &[usize],
+    ) -> LocalBoxFuture<'static, Answers<TestReport>> {
+        self.requests(limit, whom, |client, node| {
+            let (addr, test) = (node.addr.clone(), self.test.clone());
+            let heard_ms = node.reported_at_ms;
+            Box::pin(async move {
+                let request = ReportRequest { test, heard_ms };
+                client.report(&addr, &request).await
+            })
+        })
+    }
+
+    async fn ask_for_reports(&mut self, limit: Duration, whom: impl Fn(&Node) -> bool) {
+        let requests = self.report_requests(limit, &self.which(whom));
+        let answers = self.while_obeying(requests).await;
+        self.take_reports(answers);
+    }
+
+    fn take_reports(&mut self, answers: Answers<TestReport>) {
+        for (i, answer) in answers {
+            let node = &mut self.nodes[i];
+            match answer {
+                Ok(report) if report.test != self.test => {
+                    tracing::warn!(node = %node.id, "ignoring a report about {}", report.test);
+                }
+                Ok(report) => {
+                    node.reported = Instant::now();
+                    node.last_seen = SystemTime::now();
+                    // Never back, or the agent's lease would be longer than the
+                    // leader assumes.
+                    node.reported_at_ms = node.reported_at_ms.max(report.at_ms);
+                    node.phase = node.phase.max(Some(report.phase));
+                    node.workers = report.workers;
+                    if report.window.is_some() {
+                        node.report = report.window;
+                    }
+                    if let Some(e) = report.error {
+                        node.fail(e);
+                    }
+                }
+                Err(NodeError::Refused {
+                    code: RefusalCode::WrongTest,
+                    message,
+                }) => {
+                    node.phase = Some(TestPhase::Finished);
+                    if node.accepted {
+                        node.fail(format!("does not have the test any more: {message}"));
+                    }
+                }
+                Err(e) if node.reported.elapsed() > self.lease => {
+                    node.lost = true;
+                    node.fail(format!("no answer for {:?}: {e}", self.lease));
+                }
+                Err(e) => tracing::warn!(node = %node.id, "no report: {e}"),
+            }
+        }
+        self.publish_agents();
+    }
+
+    fn publish_agents(&self) {
+        let mut agents = self.agents.lock().unwrap();
+        *agents = self
+            .nodes
+            .iter()
+            .map(|node| AgentStatus {
+                id: node.id.clone(),
+                addr: node.addr.clone(),
+                cores: node.cores,
+                state: match (node.lost, node.is_open()) {
+                    (true, _) => None,
+                    (false, true) => Some(NodeState::Running),
+                    (false, false) => Some(NodeState::Idle),
+                },
+                last_seen: Some(node.last_seen),
+            })
+            .collect();
+    }
+
+    fn report_progress(&mut self, elapsed: Duration) {
+        let Some(on_progress) = &mut self.on_progress else {
             return;
-        }
-        self.node_weights.clear();
-        for node in nodes {
-            let weight = node.cores as f64 / total_cores as f64;
-            self.node_weights.insert(node.id.clone(), weight);
+        };
+        let mut counts = Counts::default();
+        let per_node: Vec<NodeProgress> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let latest = self.windows.of(&node.id).filter(|_| node.is_running());
+                counts += node.counts();
+                NodeProgress {
+                    id: node.id.clone(),
+                    active: node.is_running(),
+                    counts: node.counts(),
+                    current_rps: latest.map_or(0.0, |w| w.request_rate),
+                    target_rps: if node.is_running() { node.rps } else { 0.0 },
+                    latency_p99_ns: latest.and_then(|w| {
+                        netanvil_metrics::histogram::quantile_ns(&w.histograms.response_time, 0.99)
+                    }),
+                }
+            })
+            .collect();
+        on_progress(&DistributedProgressUpdate {
+            elapsed,
+            remaining: self.config.duration.saturating_sub(elapsed),
+            target_rps: self.rps,
+            counts,
+            active_nodes: per_node.iter().filter(|n| n.active).count(),
+            window: self.latest_window.clone(),
+            per_node,
+            controller_state: match &self.controller {
+                Some(controller) => controller.controller_state(),
+                None => Vec::new(),
+            },
+        });
+    }
+
+    /// Wait for `work`, and carry out commands meanwhile.
+    async fn while_obeying<T>(&mut self, work: impl Future<Output = T>) -> T {
+        let commands = self.commands.1.clone();
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut work => return done,
+                Ok(command) = commands.recv_async() => self.obey(command),
+            }
         }
     }
 
-    async fn distribute_rate(&self, nodes: &[NodeInfo], total_rps: f64) {
-        for node in nodes {
-            let node_rps = self.share(node, total_rps);
-            if let Err(e) = self.commander.set_rate(node, node_rps).await {
-                tracing::warn!(node = %node.id, rps = node_rps, "failed to set rate: {e}");
+    async fn pause(&mut self, length: Duration) {
+        self.while_obeying(tokio::time::sleep(length)).await;
+    }
+
+    fn obey(&mut self, command: LeaderCommand) {
+        const NOT_YET: &str = "the test has not started yet";
+        match command {
+            LeaderCommand::Cancel => self.cancelled = true,
+            LeaderCommand::Hold(HoldCommand::Hold(rps)) => {
+                tracing::info!(rps, "rate hold engaged");
+                self.hold = HoldState::Held { rps };
+            }
+            LeaderCommand::Hold(HoldCommand::Release) => {
+                if let HoldState::Held { rps } = self.hold {
+                    tracing::info!(rps, "rate hold released, resuming controller");
+                    if let Some(controller) = &mut self.controller {
+                        controller.resume_from(rps);
+                    }
+                }
+                self.hold = HoldState::Released;
+            }
+            LeaderCommand::Signal { name, value } => {
+                self.pushed_signals
+                    .push(name, value, std::time::Instant::now());
+            }
+            LeaderCommand::UpdateController {
+                action,
+                params,
+                reply,
+            } => {
+                let _ = reply.send(match &mut self.controller {
+                    Some(controller) => controller.apply_update(&action, &params),
+                    None => Err(NOT_YET.into()),
+                });
+            }
+            LeaderCommand::DescribeController { reply } => {
+                let held_rps = match self.hold {
+                    HoldState::Held { rps } => Some(rps),
+                    HoldState::Released => None,
+                };
+                let _ = reply.send(match &self.controller {
+                    Some(controller) => Ok(ControllerView {
+                        info: controller.controller_info(),
+                        held: held_rps.is_some(),
+                        held_rps,
+                    }),
+                    None => Err(NOT_YET.into()),
+                });
             }
         }
     }
 }
 
-/// Result of a distributed test.
-#[derive(Debug, Clone)]
-pub struct DistributedTestResult {
-    pub total_requests: u64,
-    pub total_errors: u64,
-    /// Requests agents never sent because their generator failed.
-    pub generator_errors: u64,
-    pub duration: Duration,
-    pub nodes: Vec<(NodeId, RemoteMetrics)>,
+/// What is known about a node that did not deliver its result.
+fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
+    let histograms = match &report.warmup {
+        Some(warmup) => report.histograms.since(warmup).unwrap_or_default(),
+        None => report.histograms.clone(),
+    };
+    NodeResult {
+        duration_secs: (report.elapsed_secs - warmup.as_secs_f64()).max(0.0),
+        counts: report.measured,
+        abandoned_requests: 0,
+        histograms,
+        saturation: SaturationInfo {
+            assessment: report.saturation.assessment,
+            ..Default::default()
+        },
+    }
+}
+
+fn check_version(agent: &NodeDescription) -> std::result::Result<(), String> {
+    if agent.protocol_version == PROTOCOL_VERSION {
+        return Ok(());
+    }
+    let release = match agent.release.as_str() {
+        "" => "an older release",
+        release => release,
+    };
+    Err(format!(
+        "it runs {release} with version {} of the cluster protocol, this leader runs {RELEASE} \
+         with version {PROTOCOL_VERSION}; use the same release on all nodes",
+        agent.protocol_version
+    ))
+}
+
+async fn within<T>(
+    limit: Duration,
+    answer: impl Future<Output = std::result::Result<T, NodeError>>,
+) -> std::result::Result<T, NodeError> {
+    tokio::time::timeout(limit, answer)
+        .await
+        .unwrap_or_else(|_| Err(NodeError::NoAnswer(format!("no answer within {limit:?}"))))
+}
+
+/// What the leader's rate controller has to expect.
+fn control_timing(test: &TestConfig) -> netanvil_core::ControlTiming {
+    netanvil_core::ControlTiming {
+        control_interval: test.control_interval,
+        // The latest window that an agent can report ended up to one interval
+        // ago, and the one in which the rate changed shows the old rate in part.
+        metrics_delay: REPORT_INTERVAL * 2,
+        request_timeout: test.connections.request_timeout,
+        test_duration: test.duration,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_known_result_of_a_lost_agent_leaves_the_warmup_out() {
+        let mut warmup = LatencyHistograms::default();
+        warmup.response_time.record_n(1_000_000, 30).unwrap();
+        let mut histograms = warmup.clone();
+        histograms.response_time.record_n(5_000_000, 70).unwrap();
+        let requests = |requests| Counts {
+            requests,
+            ..Default::default()
+        };
+        let mut report = WindowReport {
+            elapsed_secs: 12.0,
+            totals: requests(100),
+            measured: requests(70),
+            histograms,
+            warmup: Some(warmup),
+            ..Default::default()
+        };
+        let result = last_known_result(&report, Duration::from_secs(5));
+        assert_eq!(result.duration_secs, 7.0);
+        assert_eq!(result.counts.requests, 70);
+        assert_eq!(result.histograms.response_time.len(), 70);
+        assert!(result.histograms.response_time.min() > 4_000_000);
+
+        report.warmup = None;
+        let result = last_known_result(&report, Duration::ZERO);
+        assert_eq!(result.histograms.response_time.len(), 100);
+    }
+
+    #[test]
+    fn the_controller_is_told_how_late_metrics_of_agents_are() {
+        let mut test = TestConfig {
+            control_interval: Duration::from_secs(5),
+            duration: Duration::from_secs(600),
+            ..Default::default()
+        };
+        test.connections.request_timeout = Duration::from_secs(7);
+        let timing = control_timing(&test);
+        assert_eq!(timing.control_interval, Duration::from_secs(5));
+        // Agents measure once per second, whatever the control interval.
+        assert_eq!(timing.metrics_delay, Duration::from_secs(2));
+        assert_eq!(timing.request_timeout, Duration::from_secs(7));
+        assert_eq!(timing.test_duration, Duration::from_secs(600));
+    }
 }

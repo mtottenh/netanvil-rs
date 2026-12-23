@@ -352,6 +352,8 @@ pub struct PluginConfig {
     /// Which plugin runtime to use.
     pub plugin_type: PluginType,
     /// Plugin source: script text (for Lua/hybrid) or WASM binary bytes.
+    /// Base64 text in JSON; an array of numbers is accepted as well.
+    #[serde(with = "crate::parse::base64_string")]
     pub source: Vec<u8>,
 }
 

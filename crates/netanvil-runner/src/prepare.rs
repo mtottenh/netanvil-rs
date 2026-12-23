@@ -13,7 +13,7 @@ use netanvil_types::{
     RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
 };
 
-use crate::plugin::{self, LoadFailure};
+use crate::plugin;
 use crate::Hooks;
 
 /// Limit per core and target for TCP when none is configured.
@@ -42,21 +42,13 @@ pub fn prepare(config: TestConfig) -> Result<PreparedTest> {
         connections = ?config.connections,
         "preparing test"
     );
-    let failure = LoadFailure::default();
-    let test = assemble_for_protocol(config, &failure)?;
-    Ok(PreparedTest {
-        start: Box::new(move |hooks| {
-            let result = test.run(hooks)?;
-            failure.check()?;
-            Ok(result)
-        }),
-    })
+    assemble_for_protocol(config)
 }
 
-fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTest> {
+fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
     let timeout = config.connections.request_timeout;
     match config.protocol.clone() {
-        None => prepare_http(config, failure),
+        None => prepare_http(config),
         Some(ProtocolConfig::Tcp(tcp)) => {
             let options = tcp.clone();
             let native = move |targets| {
@@ -88,7 +80,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 move || {
                     netanvil_tcp::TcpExecutor::with_pool(timeout, max_connections, policy.clone())
                 },
-                failure,
             )
         }
         Some(ProtocolConfig::Udp(udp)) => {
@@ -105,7 +96,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 },
                 || netanvil_udp::UdpNoopTransformer,
                 move || netanvil_udp::UdpExecutor::with_timeout(timeout),
-                failure,
             )
         }
         Some(ProtocolConfig::Dns(dns)) => {
@@ -123,7 +113,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 },
                 || netanvil_dns::DnsNoopTransformer,
                 move || netanvil_dns::DnsExecutor::with_timeout(timeout),
-                failure,
             )
         }
         Some(ProtocolConfig::Redis(redis)) => {
@@ -141,7 +130,6 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 },
                 || netanvil_redis::RedisNoopTransformer,
                 move || netanvil_redis::RedisExecutor::with_auth(timeout, password.clone(), db),
-                failure,
             )
         }
     }
@@ -155,7 +143,6 @@ fn prepare_socket<S, G, T, E>(
     native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
     transformer: impl Fn() -> T + Send + Sync + 'static,
     executor: impl Fn() -> E + Send + Sync + 'static,
-    failure: &LoadFailure,
 ) -> Result<PreparedTest>
 where
     S: PluginSpec,
@@ -168,7 +155,7 @@ where
     config.error_status_threshold = 0;
 
     let generators: GenericGeneratorFactory<S> = match &config.plugin {
-        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options, failure)?.factory,
+        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?.factory,
         None => {
             let targets = Targets::resolve(config.targets.clone(), S::PROTOCOL)?;
             Box::new(move |_| Box::new(native(targets.addrs().to_vec())))
@@ -193,11 +180,11 @@ fn tls_settings(config: &TestConfig) -> TlsClientConfig {
     tls
 }
 
-fn prepare_http(config: TestConfig, failure: &LoadFailure) -> Result<PreparedTest> {
+fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
     let mut capture = capture_for_metrics(&config);
     let generators = match &config.plugin {
         Some(plugin) => {
-            let generators = plugin::http_factory(plugin, &config.targets, failure)?;
+            let generators = plugin::http_factory(plugin, &config.targets)?;
             if generators.wants_responses {
                 capture = Capture {
                     headers: CaptureHeaders::All,
@@ -321,6 +308,18 @@ where
             }
             if let Some(tx) = hooks.ready {
                 builder = builder.ready_signal(tx);
+            }
+            if let Some(rx) = hooks.start_gate {
+                builder = builder.start_gate(rx);
+            }
+            if let Some(permit) = hooks.send_permit {
+                builder = builder.send_permit(permit);
+            }
+            if let Some(callback) = hooks.on_window {
+                builder = builder.on_window(callback);
+            }
+            if let Some(callback) = hooks.on_drain {
+                builder = builder.on_drain(callback);
             }
             builder.run()
         }),

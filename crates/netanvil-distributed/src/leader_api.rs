@@ -7,27 +7,28 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use netanvil_types::{check_rps, NodeInfo};
+use netanvil_proto::cluster::MAX_BODY_BYTES;
+use netanvil_types::check_rps;
 use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
 
+use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
-use crate::result_store::StoredTestEntry;
-use crate::test_queue::{CancelResult, TestQueue};
+use crate::test_queue::{CancelResult, EnqueueError, TestQueue};
 use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the leader API server.
 pub struct LeaderApiState {
     pub queue: TestQueue,
-    /// Agent discovery for the /agents endpoint.
-    pub agents: Arc<Mutex<Vec<NodeInfo>>>,
+    /// The agents as last seen, for the /agents endpoint.
+    pub agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// Prometheus metrics from the latest running test.
     pub leader_metrics: crate::LeaderMetricsState,
 }
@@ -72,6 +73,8 @@ fn leader_router(state: Arc<LeaderApiState>) -> Router {
         .route("/metrics/prometheus", get(prometheus_metrics))
         .merge(Scalar::with_url("/docs", LeaderApiDoc::openapi()))
         .fallback(handle_not_found)
+        // A test specification can contain a plugin.
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
 
@@ -125,11 +128,15 @@ async fn create_test(
     let id = match state.queue.enqueue(spec) {
         Ok(id) => id,
         Err(e) => {
+            let (status, error) = match e {
+                EnqueueError::Invalid(e) => (StatusCode::BAD_REQUEST, format!("invalid spec: {e}")),
+                EnqueueError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
             return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok": false, "error": format!("invalid spec: {e}")})),
+                status,
+                Json(serde_json::json!({"ok": false, "error": error})),
             )
-                .into_response()
+                .into_response();
         }
     };
     let info = state.queue.get_info(&id);
@@ -177,14 +184,7 @@ async fn get_test(
 
     let mut resp = serde_json::to_value(&info).unwrap_or_default();
     if let Some(p) = progress {
-        resp["progress"] = serde_json::json!({
-            "elapsed_secs": p.elapsed.as_secs_f64(),
-            "remaining_secs": p.remaining.as_secs_f64(),
-            "target_rps": p.target_rps,
-            "total_requests": p.total_requests,
-            "total_errors": p.total_errors,
-            "active_nodes": p.active_nodes,
-        });
+        resp["progress"] = live_metrics(&p);
     }
 
     if let Some(entry) = state.queue.get_entry(&id) {
@@ -199,35 +199,48 @@ async fn get_result(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let id = TestId(id);
-    let entry = match state.queue.get_entry(&id) {
-        Some(e) => e,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"ok": false, "error": "test not found"})),
-            )
-                .into_response()
-        }
+    let Some((info, result)) = state.queue.get_finished(&id) else {
+        let error = match state.queue.get_info(&id) {
+            Some(_) => "test not yet complete",
+            None => "test not found",
+        };
+        let body = serde_json::json!({"ok": false, "error": error});
+        return (StatusCode::NOT_FOUND, Json(body)).into_response();
     };
+    Json(serde_json::json!({
+        "id": info.id,
+        "status": info.status,
+        "started_at": info.started_at,
+        "completed_at": info.completed_at,
+        "result": result,
+        "error": info.error,
+    }))
+    .into_response()
+}
 
-    match entry {
-        StoredTestEntry { info, result, .. } if result.is_some() || info.error.is_some() => {
-            Json(serde_json::json!({
-                "id": info.id,
-                "status": info.status,
-                "started_at": info.started_at,
-                "completed_at": info.completed_at,
-                "result": result,
-                "error": info.error,
-            }))
-            .into_response()
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"ok": false, "error": "test not yet complete"})),
-        )
-            .into_response(),
-    }
+/// Latencies are those of the latest window, `null` if nothing completed in it.
+fn live_metrics(p: &DistributedProgressUpdate) -> serde_json::Value {
+    let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
+    let mbps = |bytes: Option<f64>| bytes.map(|bytes| bytes * 8.0 / 1e6);
+    let w = &p.window;
+    serde_json::json!({
+        "elapsed_secs": p.elapsed.as_secs_f64(),
+        "remaining_secs": p.remaining.as_secs_f64(),
+        "target_rps": p.target_rps,
+        "current_rps": w.request_rate,
+        "total_requests": p.counts.requests,
+        "total_errors": p.counts.errors,
+        "timeouts": p.counts.timeouts,
+        "generator_errors": p.counts.generator_errors,
+        "in_flight_drops": p.counts.in_flight_drops,
+        "active_nodes": p.active_nodes,
+        "latency_p50_ms": ms(w.latency_p50_ns),
+        "latency_p90_ms": ms(w.latency_p90_ns),
+        "latency_p99_ms": ms(w.latency_p99_ns),
+        "service_time_p99_ms": ms(w.service_time_p99_ns),
+        "throughput_send_mbps": mbps(w.throughput_send_bps),
+        "throughput_recv_mbps": mbps(w.throughput_recv_bps),
+    })
 }
 
 async fn get_metrics(
@@ -236,15 +249,7 @@ async fn get_metrics(
 ) -> impl IntoResponse {
     let id = TestId(id);
     match state.queue.get_progress(&id) {
-        Some(p) => Json(serde_json::json!({
-            "elapsed_secs": p.elapsed.as_secs_f64(),
-            "remaining_secs": p.remaining.as_secs_f64(),
-            "target_rps": p.target_rps,
-            "total_requests": p.total_requests,
-            "total_errors": p.total_errors,
-            "active_nodes": p.active_nodes,
-        }))
-        .into_response(),
+        Some(p) => Json(live_metrics(&p)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"ok": false, "error": "no live metrics (test not running or wrong id)"})),
@@ -343,8 +348,13 @@ async fn get_controller(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let id = TestId(id);
-    match state.queue.get_controller_info(&id) {
-        Some(view) => Json(serde_json::to_value(view).unwrap()).into_response(),
+    match state.queue.get_controller_info(&id).await {
+        Some(Ok(view)) => Json(view).into_response(),
+        Some(Err(e)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"ok": false, "error": e})),
+        )
+            .into_response(),
         None => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"ok": false, "error": "test not running"})),
@@ -374,7 +384,7 @@ async fn put_controller(
     };
 
     let id = TestId(id);
-    match state.queue.send_controller_update(&id, action, body) {
+    match state.queue.send_controller_update(&id, action, body).await {
         Some(Ok(response)) => Json(response).into_response(),
         Some(Err(e)) => (
             StatusCode::BAD_REQUEST,
@@ -458,7 +468,6 @@ async fn cancel_test(
 
 async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<serde_json::Value> {
     let agents = state.agents.lock().unwrap().clone();
-    let now = format_timestamp(std::time::SystemTime::now());
     let enriched: Vec<serde_json::Value> = agents
         .iter()
         .map(|a| {
@@ -466,8 +475,11 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<serde_jso
                 "id": a.id.0,
                 "addr": a.addr,
                 "cores": a.cores,
-                "state": format!("{:?}", a.state),
-                "last_seen": now,
+                "state": match a.state {
+                    Some(state) => format!("{state:?}"),
+                    None => "Unreachable".into(),
+                },
+                "last_seen": a.last_seen.map(format_timestamp),
             })
         })
         .collect();

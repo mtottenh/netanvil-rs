@@ -1,16 +1,21 @@
-//! Filesystem-backed result storage for test entries.
+//! Filesystem-backed storage for tests and their results.
 //!
-//! Stores test metadata and results as JSON files in a results directory.
-//! An `index.json` manifest provides fast listing without reading every file.
-//! Writes use temp-file + rename for crash safety.
+//! Every test is a JSON file in a directory. There is nothing else to keep in
+//! step with them: the list of all tests is read from these files once, when the
+//! store is opened. A file is replaced as a whole, so after a crash it has
+//! either the old or the new content.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::coordinator::DistributedTestResult;
-use crate::test_spec::{TestId, TestInfo, TestSpec, TestStatus};
-
+use netanvil_metrics::histogram::quantile_ns;
+use netanvil_proto::cluster::{random_id, Counts};
+use netanvil_types::SaturationAssessment;
 use serde::{Deserialize, Serialize};
+
+use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
+use crate::test_spec::{TestId, TestInfo, TestSpec};
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,92 +23,178 @@ pub struct StoredTestEntry {
     pub info: TestInfo,
     pub spec: TestSpec,
     pub result: Option<StoredTestResult>,
+    /// Position in the order of submission.
+    #[serde(default)]
+    pub number: u64,
 }
 
-/// Serializable form of `DistributedTestResult` for persistence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Serializable form of `DistributedTestResult`. Percentiles are those of all
+/// requests of all nodes together. Fields with a default are missing in results
+/// of older releases.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredTestResult {
     pub total_requests: u64,
     pub total_errors: u64,
+    /// Part of `total_errors`.
+    #[serde(default)]
+    pub timeouts: u64,
     /// Requests agents never sent because their generator failed.
     #[serde(default)]
     pub generator_errors: u64,
+    /// Requests not sent because too many were outstanding.
+    #[serde(default)]
+    pub in_flight_drops: u64,
+    /// Requests without an outcome when the drain timeout expired.
+    #[serde(default)]
+    pub abandoned_requests: u64,
     pub duration_secs: f64,
     pub request_rate: f64,
     pub error_rate: f64,
     pub latency_p50_ms: f64,
     pub latency_p90_ms: f64,
     pub latency_p99_ms: f64,
+    /// Latency without the wait inside the client.
+    #[serde(default)]
+    pub service_time_p50_ms: f64,
+    #[serde(default)]
+    pub service_time_p90_ms: f64,
+    #[serde(default)]
+    pub service_time_p99_ms: f64,
+    #[serde(default)]
+    pub bytes_sent: u64,
+    #[serde(default)]
+    pub bytes_received: u64,
+    #[serde(default)]
+    pub throughput_send_mbps: f64,
+    #[serde(default)]
+    pub throughput_recv_mbps: f64,
+    /// The worst of all nodes.
+    #[serde(default)]
+    pub saturation: SaturationAssessment,
     pub nodes: Vec<StoredNodeResult>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredNodeResult {
     pub node_id: String,
+    /// `completed`, `failed` or `lost`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub total_requests: u64,
     pub total_errors: u64,
+    #[serde(default)]
+    pub timeouts: u64,
+    #[serde(default)]
+    pub generator_errors: u64,
+    #[serde(default)]
+    pub in_flight_drops: u64,
+    #[serde(default)]
+    pub abandoned_requests: u64,
+    /// Average over the test.
     pub current_rps: f64,
+    /// The last rate that the leader asked for.
     pub target_rps: f64,
     pub error_rate: f64,
     pub latency_p50_ms: f64,
     pub latency_p90_ms: f64,
     pub latency_p99_ms: f64,
+    #[serde(default)]
+    pub saturation: SaturationAssessment,
 }
 
 impl StoredTestResult {
     /// Convert from a `DistributedTestResult`.
     pub fn from_distributed(r: &DistributedTestResult) -> Self {
-        let secs = r.duration.as_secs_f64().max(0.001);
-        let error_rate = if r.total_requests > 0 {
-            r.total_errors as f64 / r.total_requests as f64
-        } else {
-            0.0
-        };
-
-        let nodes: Vec<StoredNodeResult> = r
-            .nodes
-            .iter()
-            .map(|(id, m)| StoredNodeResult {
-                node_id: id.0.clone(),
-                total_requests: m.total_requests,
-                total_errors: m.total_errors,
-                current_rps: m.current_rps,
-                target_rps: m.target_rps,
-                error_rate: m.error_rate,
-                latency_p50_ms: m.latency_p50_ms,
-                latency_p90_ms: m.latency_p90_ms,
-                latency_p99_ms: m.latency_p99_ms,
-            })
-            .collect();
-
-        let p50 = r
-            .nodes
-            .iter()
-            .map(|(_, m)| m.latency_p50_ms)
-            .fold(0.0f64, f64::max);
-        let p90 = r
-            .nodes
-            .iter()
-            .map(|(_, m)| m.latency_p90_ms)
-            .fold(0.0f64, f64::max);
-        let p99 = r
-            .nodes
-            .iter()
-            .map(|(_, m)| m.latency_p99_ms)
-            .fold(0.0f64, f64::max);
-
+        let secs = r.duration.as_secs_f64();
+        let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
+        let service = |q| ms(quantile_ns(&r.histograms.service_time, q));
+        let mbps = |bytes: u64| per_second(bytes, secs) * 8.0 / 1e6;
+        let nodes: Vec<_> = r.nodes.iter().map(StoredNodeResult::new).collect();
         Self {
-            total_requests: r.total_requests,
-            total_errors: r.total_errors,
-            generator_errors: r.generator_errors,
+            total_requests: r.counts.requests,
+            total_errors: r.counts.errors,
+            timeouts: r.counts.timeouts,
+            generator_errors: r.counts.generator_errors,
+            in_flight_drops: r.counts.in_flight_drops,
+            abandoned_requests: r.abandoned_requests,
             duration_secs: secs,
-            request_rate: r.total_requests as f64 / secs,
-            error_rate,
-            latency_p50_ms: p50,
-            latency_p90_ms: p90,
-            latency_p99_ms: p99,
+            request_rate: per_second(r.counts.requests, secs),
+            error_rate: error_rate(&r.counts),
+            latency_p50_ms: response(0.5),
+            latency_p90_ms: response(0.9),
+            latency_p99_ms: response(0.99),
+            service_time_p50_ms: service(0.5),
+            service_time_p90_ms: service(0.9),
+            service_time_p99_ms: service(0.99),
+            bytes_sent: r.counts.bytes_sent,
+            bytes_received: r.counts.bytes_received,
+            throughput_send_mbps: mbps(r.counts.bytes_sent),
+            throughput_recv_mbps: mbps(r.counts.bytes_received),
+            saturation: nodes
+                .iter()
+                .fold(SaturationAssessment::Healthy, |a, n| worst(a, n.saturation)),
             nodes,
         }
+    }
+}
+
+impl StoredNodeResult {
+    fn new(node: &NodeOutcome) -> Self {
+        let r = &node.result;
+        let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
+        Self {
+            node_id: node.id.0.clone(),
+            status: match node.status {
+                NodeStatus::Completed => "completed",
+                NodeStatus::Failed => "failed",
+                NodeStatus::Lost => "lost",
+            }
+            .into(),
+            error: node.error.clone(),
+            total_requests: r.counts.requests,
+            total_errors: r.counts.errors,
+            timeouts: r.counts.timeouts,
+            generator_errors: r.counts.generator_errors,
+            in_flight_drops: r.counts.in_flight_drops,
+            abandoned_requests: r.abandoned_requests,
+            current_rps: per_second(r.counts.requests, r.duration_secs),
+            target_rps: node.target_rps,
+            error_rate: error_rate(&r.counts),
+            latency_p50_ms: response(0.5),
+            latency_p90_ms: response(0.9),
+            latency_p99_ms: response(0.99),
+            saturation: r.saturation.assessment,
+        }
+    }
+}
+
+/// 0 without samples.
+fn ms(ns: Option<u64>) -> f64 {
+    ns.unwrap_or(0) as f64 / 1e6
+}
+
+fn per_second(count: u64, secs: f64) -> f64 {
+    if secs > 0.0 {
+        count as f64 / secs
+    } else {
+        0.0
+    }
+}
+
+fn error_rate(counts: &Counts) -> f64 {
+    counts.errors as f64 / counts.requests.max(1) as f64
+}
+
+fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessment {
+    use SaturationAssessment::*;
+    let has = |x| a == x || b == x || a == BothSaturated || b == BothSaturated;
+    match (has(ClientSaturated), has(ServerSaturated)) {
+        (true, true) => BothSaturated,
+        (true, false) => ClientSaturated,
+        (false, true) => ServerSaturated,
+        (false, false) => Healthy,
     }
 }
 
@@ -111,138 +202,151 @@ impl StoredTestResult {
 pub struct ResultStore {
     dir: PathBuf,
     max_results: usize,
+    /// All tests in the order of submission. Their IDs are the names of their
+    /// files.
+    index: Vec<(u64, TestInfo)>,
+    leader_id: String,
 }
 
 impl ResultStore {
-    /// Open or create a result store at the given directory.
+    /// Open or create a result store at the given directory. A file in it that
+    /// cannot be read is reported and left alone.
     pub fn open(dir: impl Into<PathBuf>, max_results: usize) -> std::io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir, max_results })
-    }
-
-    /// Load the index from disk, returning all stored test infos.
-    pub fn load_index(&self) -> Vec<TestInfo> {
-        let path = self.index_path();
-        match fs::read_to_string(&path) {
-            Ok(data) => serde_json::from_str(&data).unwrap_or_default(),
-            Err(_) => Vec::new(),
+        let mut index = Vec::new();
+        for file in fs::read_dir(&dir)? {
+            let path = file?.path();
+            let name = path.file_name().and_then(|name| name.to_str());
+            let Some(id) = name.and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            if !id.starts_with("t-") {
+                continue;
+            }
+            match read_entry(&path) {
+                // The ID is what later becomes a path.
+                Ok(entry) if entry.info.id.0 != id => tracing::error!(
+                    "ignoring {path:?}: it contains a test with the ID {:?}",
+                    entry.info.id.0
+                ),
+                Ok(entry) => index.push((entry.number, entry.info)),
+                Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
+            }
         }
+        // Older releases did not number them, so the time comes first.
+        index.sort_by(|(m, a), (n, b)| {
+            (&a.created_at, m, &a.id.0).cmp(&(&b.created_at, n, &b.id.0))
+        });
+        let leader_id = leader_id(&dir)?;
+        Ok(Self {
+            dir,
+            max_results,
+            index,
+            leader_id,
+        })
     }
 
-    /// Save a test entry (metadata + spec + optional result) to disk.
-    /// Also updates the index.
-    pub fn save(&self, entry: &StoredTestEntry) -> std::io::Result<()> {
-        // Write the individual entry file (temp + rename).
-        let entry_path = self.entry_path(&entry.info.id);
+    /// By which agents recognize the leader that uses this directory, also after
+    /// a restart.
+    pub fn leader_id(&self) -> &str {
+        &self.leader_id
+    }
+
+    /// All stored tests in the order of submission.
+    pub fn list(&self) -> Vec<TestInfo> {
+        self.index.iter().map(|(_, info)| info.clone()).collect()
+    }
+
+    /// A number for the next test.
+    pub fn next_number(&self) -> u64 {
+        self.index.iter().map(|(n, _)| n + 1).max().unwrap_or(1)
+    }
+
+    /// Save a test entry (metadata + spec + optional result) to disk. When this
+    /// returns, it survives a crash of the machine.
+    pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(entry)
             .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
-        atomic_write(&entry_path, json.as_bytes())?;
-
-        // Update the index.
-        let mut index = self.load_index();
-
-        // Replace existing entry or append.
-        if let Some(pos) = index.iter().position(|i| i.id == entry.info.id) {
-            index[pos] = entry.info.clone();
-        } else {
-            index.push(entry.info.clone());
+        atomic_write(&self.entry_path(&entry.info.id), json.as_bytes())?;
+        match self.index.iter_mut().find(|(_, i)| i.id == entry.info.id) {
+            Some((_, info)) => *info = entry.info.clone(),
+            None => self.index.push((entry.number, entry.info.clone())),
         }
-
-        // Prune oldest completed entries if over max_results.
-        self.prune(&mut index)?;
-
-        let index_json = serde_json::to_string_pretty(&index)
-            .map_err(|e| std::io::Error::other(format!("serialize index: {e}")))?;
-        atomic_write(&self.index_path(), index_json.as_bytes())?;
-
+        self.prune();
         Ok(())
     }
 
     /// Load a single test entry by ID.
     pub fn load_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
-        let path = self.entry_path(id);
-        let data = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&data).ok()
-    }
-
-    /// Remove a test entry from disk and the index.
-    pub fn remove(&self, id: &TestId) -> std::io::Result<()> {
-        let entry_path = self.entry_path(id);
-        if entry_path.exists() {
-            fs::remove_file(&entry_path)?;
-        }
-
-        let mut index = self.load_index();
-        index.retain(|i| i.id != *id);
-        let index_json = serde_json::to_string_pretty(&index)
-            .map_err(|e| std::io::Error::other(format!("serialize index: {e}")))?;
-        atomic_write(&self.index_path(), index_json.as_bytes())?;
-
-        Ok(())
+        // An ID comes from a client. Only a known one may become a path.
+        self.index.iter().find(|(_, i)| i.id == *id)?;
+        read_entry(&self.entry_path(id))
+            .map_err(|e| tracing::error!("cannot read the stored test {id}: {e}"))
+            .ok()
     }
 
     fn entry_path(&self, id: &TestId) -> PathBuf {
         self.dir.join(format!("{}.json", id.0))
     }
 
-    fn index_path(&self) -> PathBuf {
-        self.dir.join("index.json")
-    }
-
-    fn prune(&self, index: &mut Vec<TestInfo>) -> std::io::Result<()> {
-        // Only prune completed/failed/cancelled tests.
-        let terminal: Vec<_> = index
+    /// Remove the oldest finished tests in excess of the maximum.
+    fn prune(&mut self) {
+        let finished = self.index.iter().filter(|(_, i)| i.status.is_final());
+        let excess = finished.count().saturating_sub(self.max_results);
+        let old: Vec<TestId> = self
+            .index
             .iter()
-            .filter(|i| {
-                matches!(
-                    i.status,
-                    TestStatus::Completed | TestStatus::Failed | TestStatus::Cancelled
-                )
-            })
-            .cloned()
+            .filter(|(_, i)| i.status.is_final())
+            .take(excess)
+            .map(|(_, i)| i.id.clone())
             .collect();
-
-        if terminal.len() <= self.max_results {
-            return Ok(());
-        }
-
-        // Remove oldest terminal entries (they're in insertion order).
-        let to_remove = terminal.len() - self.max_results;
-        let mut removed = 0;
-        let mut remove_ids = Vec::new();
-        for info in &terminal {
-            if removed >= to_remove {
-                break;
+        for id in old {
+            if let Err(e) = fs::remove_file(self.entry_path(&id)) {
+                tracing::warn!("cannot remove the old test {id}: {e}");
             }
-            remove_ids.push(info.id.clone());
-            removed += 1;
+            self.index.retain(|(_, i)| i.id != id);
         }
-
-        for id in &remove_ids {
-            let path = self.entry_path(id);
-            if path.exists() {
-                let _ = fs::remove_file(&path);
-            }
-        }
-
-        index.retain(|i| !remove_ids.contains(&i.id));
-        Ok(())
     }
 }
 
-/// Write data to a temp file then rename for crash safety.
+/// Read the leader's ID, or make one up when the directory is new.
+fn leader_id(dir: &Path) -> std::io::Result<String> {
+    let path = dir.join("leader-id");
+    match fs::read_to_string(&path) {
+        Ok(id) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => return Ok(id),
+        Ok(_) => tracing::warn!("{path:?} is damaged, using a new leader ID"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let id = random_id();
+    atomic_write(&path, id.as_bytes())?;
+    Ok(id)
+}
+
+fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// Replace a file so that it has either the old or the new content, whatever
+/// happens meanwhile.
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    // Otherwise the new name can reach the disk before the data.
+    file.sync_all()?;
     fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_spec::format_timestamp;
+    use crate::test_spec::{format_timestamp, TestStatus};
     use std::time::SystemTime;
 
     fn make_info(id: &str, status: TestStatus) -> TestInfo {
@@ -258,98 +362,150 @@ mod tests {
     }
 
     fn make_spec() -> TestSpec {
-        TestSpec {
-            targets: vec!["http://localhost".into()],
-            method: "GET".into(),
-            duration: "10s".into(),
-            rate: crate::test_spec::RateSpecConfig::Static { rps: 100.0 },
-            headers: vec![],
-            num_cores: 0,
-            timeout: "30s".into(),
-            error_status_threshold: 400,
-            scheduler: netanvil_types::SchedulerConfig::default(),
-            http_version: netanvil_types::HttpVersion::default(),
-            protocol: None,
-            plugin: None,
-            connection_policy: None,
-            external_metrics_url: None,
-            external_metrics_field: None,
-            max_requests: None,
-            autostop_threshold: None,
-            health_sample_rate: 0.0,
-            control_trace: None,
+        serde_json::from_value(serde_json::json!({
+            "targets": ["http://localhost"],
+            "duration": "10s",
+            "rate": { "type": "Static", "rps": 100.0 },
+        }))
+        .unwrap()
+    }
+
+    fn entry(number: u64, status: TestStatus) -> StoredTestEntry {
+        StoredTestEntry {
+            info: make_info(&format!("t-{number}"), status),
+            spec: make_spec(),
+            result: None,
+            number,
         }
+    }
+
+    fn ids(store: &ResultStore) -> Vec<String> {
+        store.list().into_iter().map(|i| i.id.0).collect()
     }
 
     #[test]
     fn round_trip_save_load() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ResultStore::open(dir.path(), 100).unwrap();
-
-        let entry = StoredTestEntry {
-            info: make_info("t-test-001", TestStatus::Completed),
-            spec: make_spec(),
-            result: Some(StoredTestResult {
-                total_requests: 1000,
-                total_errors: 5,
-                generator_errors: 0,
-                duration_secs: 10.0,
-                request_rate: 100.0,
-                error_rate: 0.005,
-                latency_p50_ms: 1.0,
-                latency_p90_ms: 5.0,
-                latency_p99_ms: 10.0,
-                nodes: vec![],
-            }),
-        };
-
-        store.save(&entry).unwrap();
-
-        let loaded = store.load_entry(&TestId("t-test-001".into())).unwrap();
-        assert_eq!(loaded.info.id.0, "t-test-001");
-        assert_eq!(loaded.result.unwrap().total_requests, 1000);
-
-        let index = store.load_index();
-        assert_eq!(index.len(), 1);
-        assert_eq!(index[0].id.0, "t-test-001");
+        let mut store = ResultStore::open(dir.path(), 100).unwrap();
+        let mut test = entry(1, TestStatus::Completed);
+        test.result = Some(StoredTestResult {
+            total_requests: 1000,
+            latency_p99_ms: 10.0,
+            ..Default::default()
+        });
+        store.save(&test).unwrap();
+        assert_eq!(ids(&store), ["t-1"]);
+        let loaded = store.load_entry(&test.info.id).unwrap();
+        assert_eq!(loaded.result, test.result);
+        assert!(store.load_entry(&TestId("../t-1".into())).is_none());
     }
 
     #[test]
-    fn prune_oldest_entries() {
+    fn the_oldest_finished_tests_are_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ResultStore::open(dir.path(), 2).unwrap();
-
-        for i in 0..4 {
-            let entry = StoredTestEntry {
-                info: make_info(&format!("t-test-{i:03}"), TestStatus::Completed),
-                spec: make_spec(),
-                result: None,
-            };
-            store.save(&entry).unwrap();
+        let mut store = ResultStore::open(dir.path(), 2).unwrap();
+        store.save(&entry(0, TestStatus::Queued)).unwrap();
+        for i in 1..5 {
+            store.save(&entry(i, TestStatus::Completed)).unwrap();
         }
-
-        let index = store.load_index();
-        assert_eq!(index.len(), 2);
-        // Oldest (000, 001) should be pruned, newest (002, 003) kept.
-        assert_eq!(index[0].id.0, "t-test-002");
-        assert_eq!(index[1].id.0, "t-test-003");
+        assert_eq!(ids(&store), ["t-0", "t-3", "t-4"]);
+        assert!(!dir.path().join("t-1.json").exists());
+        assert_eq!(ids(&ResultStore::open(dir.path(), 2).unwrap()), ids(&store));
     }
 
     #[test]
-    fn remove_entry() {
+    fn one_unreadable_file_does_not_hide_the_other_tests() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ResultStore::open(dir.path(), 100).unwrap();
+        let mut store = ResultStore::open(dir.path(), 100).unwrap();
+        // All from the same second.
+        for i in (1..12).rev() {
+            store.save(&entry(i, TestStatus::Queued)).unwrap();
+        }
+        fs::write(dir.path().join("t-5.json"), "{ \"info\":").unwrap();
+        // What releases with a separate index have left behind.
+        fs::write(dir.path().join("index.json"), "garbage").unwrap();
+        let again = ResultStore::open(dir.path(), 100).unwrap();
+        let expected: Vec<_> = (1..12)
+            .filter(|i| *i != 5)
+            .map(|i| format!("t-{i}"))
+            .collect();
+        assert_eq!(ids(&again), expected);
+        assert_eq!(again.next_number(), 12);
+        assert!(dir.path().join("t-5.json").exists(), "kept for inspection");
+    }
 
-        let entry = StoredTestEntry {
-            info: make_info("t-test-rm", TestStatus::Completed),
-            spec: make_spec(),
-            result: None,
+    /// The ID in a file is used to find it again and to remove it.
+    #[test]
+    fn a_file_is_ignored_if_it_does_not_contain_the_test_it_is_named_after() {
+        let outer = tempfile::tempdir().unwrap();
+        let victim = outer.path().join("t-victim.json");
+        fs::write(&victim, "{}").unwrap();
+        let dir = outer.path().join("results");
+        drop(ResultStore::open(&dir, 1).unwrap());
+        for (name, id) in [("t-1", "../t-victim"), ("t-2", "t-3")] {
+            let mut entry = entry(1, TestStatus::Completed);
+            entry.info.id = TestId(id.into());
+            let json = serde_json::to_string(&entry).unwrap();
+            fs::write(dir.join(format!("{name}.json")), json).unwrap();
+        }
+        let mut store = ResultStore::open(&dir, 1).unwrap();
+        assert_eq!(ids(&store), [""; 0]);
+        for i in 4..7 {
+            store.save(&entry(i, TestStatus::Completed)).unwrap();
+        }
+        assert_eq!(ids(&store), ["t-6"]);
+        assert!(victim.exists());
+        assert!(dir.join("t-1.json").exists() && dir.join("t-2.json").exists());
+    }
+
+    #[test]
+    fn a_file_is_replaced_and_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.save(&entry(1, TestStatus::Running)).unwrap();
+        // Another name for the old file. What happens to it would be visible
+        // after a crash.
+        let old = dir.path().join("old");
+        fs::hard_link(dir.path().join("t-1.json"), &old).unwrap();
+        store.save(&entry(1, TestStatus::Completed)).unwrap();
+        assert_eq!(read_entry(&old).unwrap().info.status, TestStatus::Running);
+        let new = store.load_entry(&TestId("t-1".into())).unwrap();
+        assert_eq!(new.info.status, TestStatus::Completed);
+    }
+
+    #[test]
+    fn the_leader_keeps_its_id() {
+        let open = |dir: &Path| {
+            let store = ResultStore::open(dir, 10).unwrap();
+            store.leader_id().to_string()
         };
-        store.save(&entry).unwrap();
-        assert!(store.load_entry(&TestId("t-test-rm".into())).is_some());
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let id = open(a.path());
+        assert_eq!(open(a.path()), id);
+        assert_ne!(open(b.path()), id);
+        fs::write(a.path().join("leader-id"), "").unwrap();
+        let new = open(a.path());
+        assert_eq!((new.len(), open(a.path())), (16, new));
+    }
 
-        store.remove(&TestId("t-test-rm".into())).unwrap();
-        assert!(store.load_entry(&TestId("t-test-rm".into())).is_none());
-        assert!(store.load_index().is_empty());
+    #[test]
+    fn results_of_older_releases_can_be_read() {
+        let old = r#"{"total_requests": 5, "total_errors": 0, "duration_secs": 1.0,
+            "request_rate": 5.0, "error_rate": 0.0, "latency_p50_ms": 1.0,
+            "latency_p90_ms": 1.0, "latency_p99_ms": 1.0, "nodes": [
+              {"node_id": "a", "total_requests": 5, "total_errors": 0, "current_rps": 5.0,
+               "target_rps": 5.0, "error_rate": 0.0, "latency_p50_ms": 1.0,
+               "latency_p90_ms": 1.0, "latency_p99_ms": 1.0}]}"#;
+        let old: StoredTestResult = serde_json::from_str(old).unwrap();
+        assert_eq!((old.nodes.len(), old.timeouts), (1, 0));
+    }
+
+    #[test]
+    fn the_verdict_is_the_worst_of_all_nodes() {
+        use SaturationAssessment::*;
+        assert_eq!(worst(Healthy, Healthy), Healthy);
+        assert_eq!(worst(Healthy, ClientSaturated), ClientSaturated);
+        assert_eq!(worst(ServerSaturated, ClientSaturated), BothSaturated);
+        assert_eq!(worst(BothSaturated, Healthy), BothSaturated);
     }
 }

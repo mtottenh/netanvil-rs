@@ -82,9 +82,9 @@ impl Watch {
         warnings.extend(self.timer.and_then(|cpu| interrupted_timer(&nic, cpu, own)));
         if rate >= EASY_RATE {
             warnings.extend(few_queues(&nic, self.workers.len(), rate));
-            // Nothing here knows yet which CPUs belong to a node.
-            let node_cpus = None;
-            warnings.extend(distant_workers(&nic, &self.workers, node_cpus));
+            // Nothing here knows yet which cores belong to a NUMA domain.
+            let near = None;
+            warnings.extend(distant_workers(&nic, &self.workers, near));
             warnings.extend(wrong_cpu(&nic, self.workers.len(), received_on_cpu));
         }
         warnings
@@ -172,24 +172,25 @@ fn few_queues(nic: &Nic, workers: usize, rate: f64) -> Option<String> {
     })
 }
 
-/// `node_cpus` are those of the node of the device. `None` if they are not known
-/// or if there is only one node.
+/// `near` are the physical cores in the NUMA domain of the device: of each, the
+/// CPUs that this process may use. `None` if they are not known.
 fn distant_workers(
     nic: &Nic,
     workers: &[Option<usize>],
-    node_cpus: Option<&[usize]>,
+    near: Option<&[Vec<usize>]>,
 ) -> Option<String> {
-    let (node, cpus) = (nic.node?, node_cpus?);
-    let placed = workers.iter().flatten();
-    let distant = placed.filter(|cpu| !cpus.contains(cpu)).count();
-    // Otherwise there is nothing better on one machine. The other two are
+    let (domain, near) = (nic.numa_domain?, near?);
+    let is_near = |cpu| near.iter().any(|core| core.contains(cpu));
+    let distant = workers.iter().flatten().filter(|cpu| !is_near(cpu)).count();
+    // Otherwise there is nothing better on one machine: two workers on the same
+    // core would lose more than the distance costs. The other two cores are for
     // the timer thread and the coordinator.
-    let would_fit = workers.len() + 2 <= cpus.len();
+    let would_fit = workers.len() + 2 <= near.len();
     (distant > 0 && would_fit).then(|| {
         format!(
-            "{distant} of {} workers ran on another NUMA node than {}, which is at node \
-             {node}. Every packet for them crosses between the nodes. All would fit on that \
-             node: start this program with numactl --cpunodebind={node} --membind={node}",
+            "{distant} of {} workers ran in another NUMA domain than {}, which is in domain \
+             {domain}. Every packet for them crosses between the domains. All would fit in that \
+             one: start this program with numactl --cpunodebind={domain} --membind={domain}",
             workers.len(),
             nic.name
         )
@@ -217,7 +218,8 @@ mod tests {
     use super::*;
     use crate::machine::fixture::Fixture;
 
-    /// A machine whose target is behind a device at node 1 with two queues. The interrupt of one goes to CPU 0.
+    /// A machine whose target is behind a device with two queues. The interrupt
+    /// of one goes to CPU 0.
     fn machine() -> Fixture {
         let fixture = Fixture::new(&[
             (
@@ -339,30 +341,35 @@ mod tests {
     }
 
     #[test]
-    fn workers_belong_to_the_node_of_the_device_if_they_fit() {
-        let nic = |node| Nic {
+    fn workers_belong_near_the_device_if_there_are_enough_cores() {
+        let nic = |numa_domain| Nic {
             name: "eth0".into(),
             receive_queues: 2,
             spreads_in_software: false,
-            node,
+            numa_domain,
             interrupts: Vec::new(),
         };
-        let cpus: Vec<_> = (16..32).collect();
-        let distant = |first: usize, workers| {
-            let workers: Vec<_> = (first..).take(workers).map(Some).collect();
-            distant_workers(&nic(Some(1)), &workers, Some(&cpus))
-        };
-        let warning = distant(14, 14).unwrap();
-        assert!(
-            warning.contains("2 of 14 workers ran on another NUMA node"),
-            "{warning}"
-        );
-        assert_eq!(distant(16, 14), None);
-        assert_eq!(distant(14, 15), None);
+        // 16 cores with two CPUs each.
+        let near: Vec<_> = (16..32).map(|cpu| vec![cpu, cpu + 32]).collect();
+        let distant =
+            |workers: &[Option<usize>]| distant_workers(&nic(Some(1)), workers, Some(&near));
+        let from = |first: usize, count| (first..).take(count).map(Some).collect::<Vec<_>>();
+        let warning = distant(&from(14, 14)).unwrap();
+        for part in [
+            "2 of 14 workers ran in another NUMA domain",
+            "--cpunodebind=1",
+        ] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        assert_eq!(distant(&from(16, 14)), None);
+        // The second CPUs of the cores are just as near.
+        assert_eq!(distant(&from(48, 14)), None);
+        // They are no room for further workers, though.
+        assert_eq!(distant(&from(14, 15)), None);
         // Not pinned, or not known.
-        assert_eq!(distant_workers(&nic(Some(1)), &[None], Some(&cpus)), None);
-        assert_eq!(distant_workers(&nic(Some(1)), &[Some(0)], None), None);
-        assert_eq!(distant_workers(&nic(None), &[Some(0)], Some(&cpus)), None);
+        assert_eq!(distant(&[None]), None);
+        assert_eq!(distant_workers(&nic(Some(1)), &from(0, 1), None), None);
+        assert_eq!(distant_workers(&nic(None), &from(0, 1), Some(&near)), None);
     }
 
     #[test]

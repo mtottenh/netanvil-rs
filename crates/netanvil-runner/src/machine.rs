@@ -67,8 +67,9 @@ pub(crate) struct Nic {
     pub receive_queues: usize,
     /// The kernel spreads the work of a queue over several CPUs (RPS).
     pub spreads_in_software: bool,
-    /// Its NUMA node. Firmware does not always say.
-    pub node: Option<usize>,
+    /// The number of its NUMA domain, which Linux calls a node. Firmware does not
+    /// always say.
+    pub numa_domain: Option<usize>,
     pub interrupts: Vec<u32>,
 }
 
@@ -287,7 +288,7 @@ impl Machine {
                 })
             }),
             // -1 if it is not known.
-            node: self.number(bus.join("numa_node")),
+            numa_domain: self.number(bus.join("numa_node")),
             interrupts: interrupts.collect(),
             name,
         })
@@ -648,7 +649,7 @@ Local:
             name: "eth0".into(),
             receive_queues: 2,
             spreads_in_software: false,
-            node: Some(1),
+            numa_domain: Some(1),
             interrupts: vec![51, 52],
         };
         assert_eq!(found, expected);
@@ -659,7 +660,7 @@ Local:
         fixture.write("sys/class/net/eth0/queues/rx-1/rps_cpus", "0000,0000c000\n");
         assert!(nic("198.51.100.1").unwrap().spreads_in_software);
         fixture.write("sys/devices/pci/numa_node", "-1\n");
-        assert_eq!(nic("198.51.100.1").unwrap().node, None);
+        assert_eq!(nic("198.51.100.1").unwrap().numa_domain, None);
     }
 
     #[test]

@@ -8,6 +8,9 @@ pub enum PluginError {
     #[error("Lua error: {0}")]
     Lua(String),
 
+    #[error("Rhai error: {0}")]
+    Rhai(String),
+
     #[error("V8/JS error: {0}")]
     V8(String),
 

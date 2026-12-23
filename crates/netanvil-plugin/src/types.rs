@@ -116,21 +116,12 @@ impl RawContext {
 ///
 /// This controls both what the executor captures AND what gets serialized
 /// to the plugin boundary, avoiding work for data the plugin won't use.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ResponseConfig {
     /// Whether to include response headers in the on_response callback.
     pub headers: bool,
     /// Whether to include response body in the on_response callback.
     pub body: bool,
-}
-
-impl Default for ResponseConfig {
-    fn default() -> Self {
-        Self {
-            headers: false,
-            body: false,
-        }
-    }
 }
 
 impl ResponseConfig {

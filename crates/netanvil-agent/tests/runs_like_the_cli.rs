@@ -125,6 +125,19 @@ fn an_agent_sends_what_the_cli_sends() {
         Option<ProtocolConfig>,
         &'static str,
     );
+    let rhai = |scheme: &str| {
+        let request = match scheme {
+            "http" => "url: targets[0], method: \"PATCH\"",
+            "dns" => "query_name: \"rhai\"",
+            "redis" => "command: \"RHAI\"",
+            _ => "payload: \"rhai\"",
+        };
+        Some(PluginConfig {
+            plugin_type: PluginType::Rhai,
+            source: format!("fn generate(ctx) {{ #{{ {request} }} }}").into(),
+            limits: Default::default(),
+        })
+    };
     let cases: [Case; 5] = [
         (
             "http",
@@ -144,7 +157,7 @@ fn an_agent_sends_what_the_cli_sends() {
         );
         // A UDP test without a payload would send only sequence numbers.
         let native = (scheme != "udp").then_some(None);
-        for plugin in native.into_iter().chain([lua(&script)]) {
+        for plugin in native.into_iter().chain([lua(&script), rhai(scheme)]) {
             let by_cli = start_server();
             let by_agent = start_server();
             let run = |server: &Recording| TestConfig {

@@ -424,6 +424,8 @@ pub enum PluginType {
     Lua,
     /// WASM module per-request generator.
     Wasm,
+    /// Rhai per-request generator.
+    Rhai,
     /// V8 JavaScript per-request generator. Requires the `v8` feature flag.
     Js,
 }

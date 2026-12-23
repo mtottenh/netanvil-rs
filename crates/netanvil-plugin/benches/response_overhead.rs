@@ -150,6 +150,27 @@ fn bench_on_response_percall(c: &mut Criterion) {
         })
     });
 
+    // Rhai — minimal
+    let rhai_script = r#"
+        let ok_count = 0;
+        fn response_config() { #{ headers: false, body: false } }
+        fn on_response(result) { if result.status == 200 { ok_count += 1; } }
+        fn generate(ctx) { #{ method: "GET", url: "http://localhost" } }
+    "#;
+    let mut rhai_gen: netanvil_plugin::RhaiGenerator<HttpRequestSpec> =
+        netanvil_plugin::RhaiGenerator::new(rhai_script, &targets()).expect("Rhai init");
+
+    assert!(rhai_gen.wants_responses());
+
+    group.bench_function("rhai_minimal", |b| {
+        let mut id = 0u64;
+        b.iter(|| {
+            id += 1;
+            let result = make_result(id, false);
+            black_box(rhai_gen.on_response(&result));
+        })
+    });
+
     group.finish();
 }
 

@@ -6,8 +6,7 @@ use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
 use netanvil_types::{
-    ConnectionConfig, EventLogOutput, InFlightCap, PluginType, ProtocolConfig, RateConfig,
-    TestConfig,
+    ConnectionConfig, EventLogOutput, InFlightCap, ProtocolConfig, RateConfig, TestConfig,
 };
 
 use crate::output;

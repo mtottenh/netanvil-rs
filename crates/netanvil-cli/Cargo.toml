@@ -47,8 +47,8 @@ High-performance network load testing framework built on \
 thread-per-core architecture with io_uring. Features coordinated \
 omission prevention, accurate HDR histogram percentiles, pluggable \
 rate control (PID, step, composite), and multi-protocol support \
-(HTTP/1.1, HTTP/2, TCP, UDP, DNS). Extensible via WASM and \
-Lua plugins."""
+(HTTP/1.1, HTTP/2, TCP, UDP, DNS). Extensible via Lua, WASM, \
+and Rhai plugins."""
 assets = [
     ["target/release/netanvil-cli", "usr/bin/", "755"],
     ["../../man/generated/netanvil-cli.1", "usr/share/man/man1/", "644"],

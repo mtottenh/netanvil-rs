@@ -259,6 +259,7 @@ fn plugin_limits_come_from_the_command_line() {
     };
     let endless = file("endless.lua", "while true do end");
     let memory = file("memory.lua", "s = string.rep('x', 20 * 2^20)");
+    let rhai = file("endless.rhai", "fn generate(ctx) {} loop {}");
     let url = format!("http://{}/", server.addr);
     let agent = start_agent();
 
@@ -279,6 +280,12 @@ fn plugin_limits_come_from_the_command_line() {
     fails(&[&base[..], &limit, &hybrid].concat(), "150ms");
     fails(
         &[&on_agent[..], &limit, &["--plugin", &endless]].concat(),
+        "150ms",
+    );
+    // Recognized by the name.
+    fails(&[&base[..], &limit, &["--plugin", &rhai]].concat(), "150ms");
+    fails(
+        &[&on_agent[..], &limit, &["--plugin", &rhai]].concat(),
         "150ms",
     );
     let small = ["--plugin", &memory, "--plugin-memory", "16"];

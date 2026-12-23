@@ -205,10 +205,11 @@ pub fn detect_plugin_type(path: &str, explicit: &str) -> Result<PluginType> {
             "hybrid" => Ok(PluginType::Hybrid),
             "lua" | "luajit" => Ok(PluginType::Lua),
             "wasm" => Ok(PluginType::Wasm),
+            "rhai" => Ok(PluginType::Rhai),
             "js" | "v8" | "javascript" => Ok(PluginType::Js),
             other => {
                 anyhow::bail!(
-                    "unknown --plugin-type: {other} (use 'hybrid', 'lua', 'wasm', or 'js')"
+                    "unknown --plugin-type: {other} (use 'hybrid', 'lua', 'wasm', 'rhai', or 'js')"
                 )
             }
         };
@@ -218,6 +219,8 @@ pub fn detect_plugin_type(path: &str, explicit: &str) -> Result<PluginType> {
         Ok(PluginType::Wasm)
     } else if path.ends_with(".lua") {
         Ok(PluginType::Lua)
+    } else if path.ends_with(".rhai") {
+        Ok(PluginType::Rhai)
     } else if path.ends_with(".js") {
         Ok(PluginType::Js)
     } else {
@@ -510,14 +513,14 @@ fn build_tcp_config(payload: Vec<u8>, args: &ProtocolArgs<'_>) -> Result<TcpProt
 /// The options that select a plugin and what it may use.
 #[derive(clap::Args)]
 pub struct PluginArgs {
-    /// Path to a plugin script (.lua, .js) or WASM module (.wasm).
+    /// Path to a plugin script (.lua, .rhai, .js) or WASM module (.wasm).
     /// The plugin generates the requests.
     #[arg(long)]
     pub plugin: Option<String>,
 
     /// Plugin type: "hybrid" (Lua configuration, native generator),
     /// "lua" (Lua per request), "wasm" (WASM per request),
-    /// or "js" (V8 JavaScript, requires --features v8).
+    /// "rhai" (Rhai per request), or "js" (V8 JavaScript, requires --features v8).
     /// Auto-detected from file extension if omitted.
     #[arg(long, default_value = "auto")]
     pub plugin_type: String,
@@ -623,6 +626,24 @@ pub fn parse_response_signals(signals: &[String]) -> Result<Vec<ResponseSignalCo
 mod tests {
     use super::*;
     use netanvil_types::CountDistribution;
+
+    #[test]
+    fn plugin_types() {
+        for (path, explicit, expected) in [
+            ("a.lua", "auto", PluginType::Lua),
+            ("a.lua", "hybrid", PluginType::Hybrid),
+            ("a.wasm", "auto", PluginType::Wasm),
+            ("a.rhai", "auto", PluginType::Rhai),
+            ("a.txt", "rhai", PluginType::Rhai),
+            ("a.js", "auto", PluginType::Js),
+            ("a.txt", "JS", PluginType::Js),
+        ] {
+            let detected = detect_plugin_type(path, explicit).unwrap();
+            assert_eq!(detected, expected, "{path} {explicit}");
+        }
+        assert!(detect_plugin_type("a.txt", "auto").is_err());
+        assert!(detect_plugin_type("a.lua", "ruby").is_err());
+    }
 
     #[test]
     fn parse_header_valid() {

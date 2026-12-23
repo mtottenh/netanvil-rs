@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use netanvil_core::GenericGeneratorFactory;
 use netanvil_http::HttpGeneratorFactory;
 use netanvil_plugin::{
-    compile_wasm_module, HybridGenerator, PluginError, PluginSetup, PluginSpec, WasmGenerator,
+    compile_wasm_module, HybridGenerator, PluginError, PluginSetup, PluginSpec, RhaiGenerator,
+    WasmGenerator,
 };
 use netanvil_plugin_luajit::LuaJitGenerator;
 use netanvil_types::{NetAnvilError, PluginConfig, PluginType, RequestGenerator, Result};
@@ -54,6 +55,10 @@ pub(crate) fn factory<S: PluginSpec>(
         PluginType::Wasm => {
             let (engine, module) = compile_wasm_module(&plugin.source).map_err(load_error)?;
             per_core(move || WasmGenerator::with_setup(&engine, &module, setup.clone()))
+        }
+        PluginType::Rhai => {
+            let script = script(plugin)?;
+            per_core(move || RhaiGenerator::with_setup(&script, setup.clone()))
         }
         #[cfg(feature = "v8")]
         PluginType::Js if !JS_ALLOWED.load(Ordering::Relaxed) => Err(PluginError::Init(

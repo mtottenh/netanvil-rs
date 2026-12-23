@@ -539,6 +539,7 @@ mod tests {
         let plugin = PluginConfig {
             plugin_type: PluginType::Wasm,
             source: source.clone(),
+            limits: PluginLimits::default(),
         };
         let json = serde_json::to_string(&plugin).unwrap();
         assert!(json.len() < source.len() * 3 / 2, "{}", json.len());

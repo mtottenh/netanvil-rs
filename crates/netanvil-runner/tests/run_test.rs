@@ -482,6 +482,16 @@ fn a_plugin_that_exceeds_a_limit_only_loses_that_request() {
     let mut plugins = vec![
         plugin(PluginType::Lua, endless_lua(&url)),
         plugin(PluginType::Wasm, endless_wasm(&url)),
+        plugin(
+            PluginType::Rhai,
+            format!(
+                "fn generate(ctx) {{
+                    counter += 1;
+                    while counter % 2 == 0 {{}}
+                    #{{ method: \"GET\", url: \"{url}\" }}
+                }}"
+            ),
+        ),
     ];
     #[cfg(feature = "v8")]
     plugins.push(plugin(
@@ -527,6 +537,7 @@ fn a_plugin_that_never_finishes_loading_fails_the_start() {
     for (plugin_type, source) in [
         (PluginType::Lua, "while true do end".to_string()),
         (PluginType::Hybrid, "while true do end".to_string()),
+        (PluginType::Rhai, "fn generate(ctx) {} loop {}".to_string()),
         (
             PluginType::Wasm,
             wasm_module(b"x").replace(
@@ -639,6 +650,8 @@ fn unusable_configurations_are_rejected_before_the_start() {
         ),
         (PluginType::Wasm, "not wasm", "Wasm"),
         (PluginType::Hybrid, "x = 1", "hybrid"),
+        (PluginType::Rhai, "let x = ;", "Rhai"),
+        (PluginType::Rhai, "let x = 1;", "generate"),
         #[cfg(not(feature = "v8"))]
         (PluginType::Js, "function generate() {}", "v8"),
     ] {

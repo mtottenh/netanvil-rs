@@ -9,6 +9,9 @@
 //! - **Hybrid** (`hybrid`): Script defines configuration at setup time,
 //!   native Rust executes the hot path. Zero per-request overhead.
 //!
+//! - **Rhai** (`rhai_runtime`): Scripts in a language written in Rust. Slower
+//!   than Lua.
+//!
 //! Lua and JavaScript are in the crates `netanvil-plugin-luajit` and
 //! `netanvil-plugin-v8`.
 //!
@@ -24,11 +27,14 @@
 //! runtimes in other crates can reuse them. `spec` is the only place that
 //! knows what a plugin may return for each protocol.
 
+mod allocated;
 pub mod callbacks;
 mod compile_cost;
 pub mod error;
 pub mod hybrid;
+pub mod rhai_runtime;
 pub mod spec;
+mod stack;
 pub mod types;
 mod wasi;
 pub mod wasm;
@@ -36,6 +42,7 @@ pub mod watchdog;
 
 pub use error::{PluginError, Result};
 pub use hybrid::{GeneratorConfig, HybridGenerator, WeightedPattern};
+pub use rhai_runtime::RhaiGenerator;
 pub use spec::{OutputFields, PluginSetup, PluginSpec, SpecBuilder};
 pub use types::ResponseConfig;
 pub use wasm::{compile_wasm_module, WasmGenerator};

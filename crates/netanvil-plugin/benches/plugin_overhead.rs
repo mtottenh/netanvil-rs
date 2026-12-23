@@ -4,6 +4,7 @@
 //! - Native Rust (baseline)
 //! - WASM via wasmtime (JSON marshaling through linear memory)
 //! - LuaJIT via netanvil-plugin-luajit
+//! - Rhai scripting engine
 //! - Hybrid (plugin config → native execution)
 //!
 //! Run: `cargo bench -p netanvil-plugin`
@@ -13,6 +14,7 @@ use std::time::Instant;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 
 use netanvil_plugin::hybrid::{GeneratorConfig, HybridGenerator, WeightedPattern};
+use netanvil_plugin::rhai_runtime::RhaiGenerator;
 use netanvil_plugin::wasm::{compile_wasm_module, WasmGenerator};
 use netanvil_plugin_luajit::LuaJitGenerator;
 use netanvil_types::{RequestContext, RequestGenerator};
@@ -137,6 +139,21 @@ fn bench_luajit(c: &mut Criterion) {
     });
 }
 
+fn bench_rhai(c: &mut Criterion) {
+    let script = include_str!("../examples/scripts/generator.rhai");
+    let mut gen: RhaiGenerator<netanvil_types::HttpRequestSpec> =
+        RhaiGenerator::new(script, &targets()).expect("Rhai init failed");
+    let mut id = 0u64;
+
+    c.bench_function("rhai_generate", |b| {
+        b.iter(|| {
+            id += 1;
+            let ctx = make_context(id);
+            black_box(gen.generate(&ctx).unwrap());
+        })
+    });
+}
+
 fn bench_hybrid(c: &mut Criterion) {
     let config = GeneratorConfig {
         url_patterns: vec![
@@ -204,6 +221,15 @@ fn bench_instance_creation(c: &mut Criterion) {
         })
     });
 
+    let rhai_script = include_str!("../examples/scripts/generator.rhai");
+    group.bench_function("rhai_instance", |b| {
+        b.iter(|| {
+            black_box(
+                RhaiGenerator::<netanvil_types::HttpRequestSpec>::new(rhai_script, &tgts).unwrap(),
+            );
+        })
+    });
+
     group.finish();
 }
 
@@ -250,6 +276,18 @@ fn bench_throughput(c: &mut Criterion) {
         })
     });
 
+    let rhai_script = include_str!("../examples/scripts/generator.rhai");
+    let mut rhai_gen: RhaiGenerator<netanvil_types::HttpRequestSpec> =
+        RhaiGenerator::new(rhai_script, &targets()).unwrap();
+    group.bench_function("rhai_1000", |b| {
+        b.iter(|| {
+            for i in 0..1000u64 {
+                let ctx = make_context(i);
+                black_box(rhai_gen.generate(&ctx).unwrap());
+            }
+        })
+    });
+
     let config = GeneratorConfig {
         url_patterns: TARGETS
             .iter()
@@ -285,6 +323,7 @@ criterion_group!(
     bench_native,
     bench_wasm,
     bench_luajit,
+    bench_rhai,
     bench_hybrid,
     bench_instance_creation,
     bench_throughput,

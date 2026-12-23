@@ -179,6 +179,14 @@ most 4,096 per worker. A stalled HTTP request takes about 40 KB, so that is up
 to 170 MB per worker. If the rate can be changed from outside, the upper bound
 applies. `unlimited` turns the limit off.
 
+Over UDP, a request whose datagram got lost would count towards the limit until
+it times out. Therefore UDP and DNS have a request timeout of 5 seconds by default
+instead of 30, and their executors learn the limit through
+`RequestExecutor::set_in_flight_limit()`. From three quarters of it, they give up
+on requests that are unlikely to be answered (`netanvil_net::Reclaimer`): those
+overtaken by the reply to a request sent a second later. They are counted
+separately from lost datagrams, so packet loss is a range when there are any.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:
@@ -681,7 +689,8 @@ netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection pool, buffered reads and error classification
-                        shared by the TCP, UDP, DNS and Redis executors.
+                        shared by the TCP, UDP, DNS and Redis executors. HTTP
+                        only uses the last.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.

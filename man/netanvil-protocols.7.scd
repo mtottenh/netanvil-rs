@@ -42,7 +42,7 @@ Multiple *--url* arguments select round-robin across targets.
 	open a fresh connection per request and close it afterwards. _no-reuse_:
 	open a fresh connection per request and leave the old ones open, which
 	needs a high file descriptor limit and cannot be combined with
-	*--max-connections*. _mixed_: reuse a fraction controlled by
+	*--max-connections*; for TCP and Redis the same as _always-new_. _mixed_: reuse a fraction controlled by
 	*--persistent-ratio*. For https:// targets, _always-new_ and _no-reuse_ do
 	a full TLS handshake every time. To measure resumed handshakes, use
 	_mixed_ with *--persistent-ratio* _0_ instead.
@@ -67,7 +67,8 @@ Multiple *--url* arguments select round-robin across targets.
 	(_56k_, _384k_, _1m_, _10m_) or raw bps (_56000_).
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_.
+	Per-request timeout. Default: _5s_ for UDP and DNS, where a lost
+	datagram leaves nothing else to end the request, otherwise _30s_.
 
 *--connect-timeout* _DURATION_
 	Limit on opening a connection: name resolution, TCP connect and TLS
@@ -200,14 +201,23 @@ has a socket to itself until the reply arrives. A datagram without a reply withi
 *--timeout* is counted as lost. At the end of the test, so is one without a reply
 when *--drain-timeout* expires. The summary shows the resulting packet loss.
 
-The number of sockets is limited, see *--udp-max-sockets*. When all are taken,
-further requests wait for one, and the wait is part of their latency. After twice
-the *--udp-loss-timeout* they fail with a client-side error. To free sockets, a
-request may be given up once a request sent *--udp-loss-timeout* later has been
-answered, because its own reply is then unlikely to come. This is a client-side
-error too, and does not count as packet loss. A server that is slow but answers
-in order is thus never cut off. While a server does not answer at all, one
-request is given up per *--udp-loss-timeout*, to notice when it comes back.
+The number of requests that can wait for a reply is limited by the number of
+sockets (see *--udp-max-sockets*) and by *--max-in-flight*. To make room for
+others when there are too many, a request may be given up once a request sent
+*--udp-loss-timeout* later has been answered, because its own reply is then
+unlikely to come. This is a client-side error. Whether such a datagram was lost is
+not known, so packet loss is shown as a range: from none of them to all of them. A
+server that is slow but answers in order is never cut off. While a server does
+not answer at all, one request is given up per *--udp-loss-timeout*, to notice
+when it comes back.
+
+When all sockets are taken, further requests wait for one, and the wait is part
+of their latency. After twice the *--udp-loss-timeout* they fail with a
+client-side error. When *--max-in-flight* is reached, requests are not sent. This
+still happens if more than about three quarters of that number get lost within
+the *--udp-loss-timeout*: with the default limit of at most 4096 per core, at more
+than 3000 lost datagrams per second and core. Lower *--udp-loss-timeout* or raise
+*--max-in-flight* in this case.
 
 *--udp-matching* _MODE_
 	How replies are matched to requests. Default: _raw_.
@@ -222,13 +232,15 @@ request is given up per *--udp-loss-timeout*, to notice when it comes back.
 	core's share of half the open files limit (*ulimit -n*), at most 4096.
 
 *--udp-loss-timeout* _DURATION_
-	How long a request can count on its socket when all are taken.
+	How long a request can count on getting its reply when there is no room
+	for others.
 	Default: _1s_.
 
 # DNS OPTIONS
 
 DNS targets (_dns://HOST:PORT_) issue DNS queries and measure response time.
-Queries without a response are counted as lost, as described for UDP above.
+Queries without a response are counted as lost or given up, as described for UDP
+above, with the default limits.
 
 *--dns-domains* _LIST_
 	Comma-separated list of domain names to query. Queries are issued

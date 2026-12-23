@@ -5,6 +5,7 @@ members = [
     "crates/netanvil-proto",
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
+    "crates/netanvil-topology",
     "crates/netanvil-core",
     "crates/netanvil-http",
     "crates/netanvil-net",
@@ -33,6 +34,7 @@ default-members = [
     "crates/netanvil-proto",
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
+    "crates/netanvil-topology",
     "crates/netanvil-core",
     "crates/netanvil-http",
     "crates/netanvil-net",
@@ -65,9 +67,6 @@ compio = { version = "0.18", features = ["time", "net", "runtime", "macros"] }
 
 # Cross-thread channels
 flume = "0.11"
-
-# CPU core pinning
-core_affinity = "0.8"
 
 # HTTP API framework + OpenAPI
 axum = "0.8"
@@ -121,6 +120,7 @@ netanvil-proto = { path = "crates/netanvil-proto" }
 netanvil-serve = { path = "crates/netanvil-serve" }
 netanvil-sampling = { path = "crates/netanvil-sampling" }
 netanvil-metrics = { path = "crates/netanvil-metrics" }
+netanvil-topology = { path = "crates/netanvil-topology" }
 netanvil-core = { path = "crates/netanvil-core" }
 netanvil-http = { path = "crates/netanvil-http" }
 netanvil-agent = { path = "crates/netanvil-agent" }

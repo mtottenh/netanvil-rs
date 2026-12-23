@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use http::HeaderName;
-use netanvil_core::isolation::CoreLayout;
+use netanvil_core::placement::CoreLayout;
 use netanvil_core::{
     EventRecorderFactory, GenericGeneratorFactory, GenericTestBuilder, GenericTransformerFactory,
     HealthCounters, LayoutCallback, TestResult,
@@ -235,7 +235,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
 /// The workers are pinned by the time they create their executors, and cannot
 /// tell any more how many of them share the limits of the process.
 fn workers(config: &TestConfig) -> usize {
-    netanvil_core::isolation::worker_count(config.num_cores)
+    netanvil_core::placement::worker_count(config.num_cores)
 }
 
 /// Connections per core: to each target, and in total.

@@ -9,28 +9,11 @@
 //! 3. **Multi-protocol**: `netanvil-test-server multi --tcp-port 9000 --udp-port 9001`
 
 use netanvil_test_servers::cli::{self, Command, CommonArgs, DnsArgs, MultiArgs, TcpArgs, UdpArgs};
-use netanvil_test_servers::reporter::ReportMode;
 use netanvil_test_servers::{ServerConfig, TestServer};
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn parse_report_mode(s: &str) -> ReportMode {
-    if let Some(port_str) = s.strip_prefix("prometheus:") {
-        let port: u16 = port_str.parse().unwrap_or_else(|_| {
-            eprintln!("Invalid prometheus port: '{}'", port_str);
-            std::process::exit(1);
-        });
-        ReportMode::Prometheus { port }
-    } else {
-        match s {
-            "text" => ReportMode::Text,
-            "json" => ReportMode::Json,
-            _ => ReportMode::None,
-        }
-    }
-}
 
 fn load_fill_pattern(common: &CommonArgs) -> Option<Vec<u8>> {
     common.fill_data.as_ref().map(|path| {
@@ -44,7 +27,7 @@ fn load_fill_pattern(common: &CommonArgs) -> Option<Vec<u8>> {
 fn base_config(common: &CommonArgs) -> ServerConfig {
     ServerConfig {
         fill_pattern: load_fill_pattern(common),
-        report_mode: parse_report_mode(&common.report),
+        report_mode: common.report,
         report_interval_secs: common.report_interval,
         num_workers: common.workers,
         pin_cores: common.pin_cores,
@@ -61,11 +44,6 @@ fn print_addrs_and_park(server: &TestServer, workers: usize) {
     }
     if let Some(addr) = server.dns_addr() {
         eprintln!("DNS test server listening on {}", addr);
-    }
-
-    if server.tcp_addr().is_none() && server.udp_addr().is_none() && server.dns_addr().is_none() {
-        eprintln!("No listeners configured.");
-        std::process::exit(1);
     }
 
     eprintln!(
@@ -126,11 +104,11 @@ fn run_multi(args: MultiArgs) {
     let workers = config.num_workers;
     let mut builder = TestServer::builder().config(config);
 
-    if let Some(port) = args.tcp_port {
-        builder = builder.tcp(port);
+    if !args.no_tcp {
+        builder = builder.tcp(args.tcp_port);
     }
-    if let Some(port) = args.udp_port {
-        builder = builder.udp(port);
+    if !args.no_udp {
+        builder = builder.udp(args.udp_port);
     }
     if let Some(port) = args.dns_port {
         builder = builder.dns(port);

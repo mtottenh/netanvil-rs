@@ -108,11 +108,20 @@ The binary supports three invocation patterns:
 *--tcp-port* _PORT_
 	TCP listen port. Default: _9000_.
 
+*--no-tcp*
+	Do not serve TCP. Cannot be given together with *--tcp-port*.
+
 *--udp-port* _PORT_
 	UDP listen port. Default: _9001_.
 
+*--no-udp*
+	Do not serve UDP. Cannot be given together with *--udp-port*.
+
 *--dns-port* _PORT_
-	DNS listen port. Omit to disable DNS.
+	DNS listen port. DNS is served only if this is given.
+
+Something has to be served: with both *--no-tcp* and *--no-udp*, give
+*--dns-port*.
 
 The multi subcommand also accepts *--max-connections*, *--tcp-health-sample-rate*,
 *--udp-idle-timeout*, *--udp-pacing-bps*, *--udp-latency-us*, and
@@ -146,7 +155,7 @@ These options are available in all subcommands.
 	- *prometheus:*_PORT_: Prometheus exposition format served over HTTP on
 	  the given port (e.g., *prometheus:9090*)
 
-	Default: _none_.
+	Any other value is an error. Default: _none_.
 
 *--report-interval* _SECONDS_
 	Metrics reporting interval for text and json modes. Prometheus mode
@@ -164,8 +173,7 @@ These options are available in all subcommands.
 	Normal shutdown (Ctrl+C / SIGINT).
 
 *1*
-	Invalid Prometheus port, unreadable fill-data file, or no listeners
-	configured.
+	Unreadable fill-data file.
 
 *2*
 	The arguments are wrong.

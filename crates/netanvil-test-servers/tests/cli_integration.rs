@@ -307,6 +307,25 @@ fn test_symlink_tcp_echo() {
     let _ = std::fs::remove_file(&symlink_path);
 }
 
+#[test]
+fn test_multi_with_tcp_and_udp_turned_off() {
+    let (mut child, tcp_addr, udp_addr, dns_addr) = spawn_and_wait(&[
+        "multi",
+        "--no-tcp",
+        "--no-udp",
+        "--dns-port",
+        "0",
+        "--pin-cores",
+        "false",
+    ]);
+    child.kill().ok();
+    child.wait().ok();
+
+    assert!(tcp_addr.is_none(), "TCP was turned off");
+    assert!(udp_addr.is_none(), "UDP was turned off");
+    assert!(dns_addr.is_some(), "DNS addr should be reported");
+}
+
 // ---------------------------------------------------------------------------
 // JSON reporting
 // ---------------------------------------------------------------------------

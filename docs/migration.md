@@ -12,6 +12,23 @@ agents and leader the same `--agent-token-file`, or use mTLS. The leader daemon
 and control API have `--api-token-file`. To go on without either, start agents with
 `--allow-unauthenticated-remote-control`.
 
+**Threads run on other CPUs than before**, unless all cores are alike, have one
+thread each and share one L3 cache. CPUs used to be taken in the order of their
+numbers. Now the timer thread has a physical core for itself, and workers get the
+fastest cores and those closest to the timer first. What else runs on the machine,
+for example interrupts of the network device, may have to move as well. Every test
+logs which CPUs it uses. `--cpu-layout` of `test` and `agent` asks for others, for
+example the ones before: `timer=0:workers=1-6:coordinator=7` with 8 CPUs.
+
+**By default, there can be fewer workers than before**, and with them fewer
+connections and requests in flight, as these are limited per worker. Use `--cores`
+to get the old number, which was the number of CPUs minus 2.
+
+- With two threads per core and at least 8 CPUs, there is one worker less: the CPU
+  next to the timer thread stays free.
+- Cores that are much slower than the others get no worker, such as the two
+  low-power cores of some laptops. The log says which ones.
+
 ### Scripts that use `test` or `leader`
 
 - **Text results go to stdout.** They used to go to stderr. JSON results stay on
@@ -117,3 +134,6 @@ they are, and `get` is not `GET` for a server.
 - Leader and agents have to be of the same release.
 - In Rust, `TestSpec` and the types for its rate are in `netanvil_types::spec`,
   and `generator_factory` of `netanvil-http` takes the body as another argument.
+  How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
+  `netanvil_core::placement`, and everything about the CPUs themselves to
+  `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.

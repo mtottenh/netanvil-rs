@@ -455,12 +455,13 @@ fn error_kind_str(err: &Option<ExecutionError>) -> &'static str {
     match err {
         None => "",
         Some(ExecutionError::Connect(_)) => "connect",
-        Some(ExecutionError::Timeout) => "timeout",
+        Some(ExecutionError::Timeout | ExecutionError::TimedOut(_)) => "timeout",
         Some(ExecutionError::Http(_)) => "http",
         Some(ExecutionError::Tls(_)) => "tls",
         Some(ExecutionError::Protocol(_)) => "protocol",
         Some(ExecutionError::Client(e)) => match e {
             ClientError::PoolExhausted { .. } => "pool_exhausted",
+            ClientError::GaveUp { .. } => "gave_up",
             ClientError::PortsExhausted(_) => "ports_exhausted",
             ClientError::FdsExhausted(_) => "fds_exhausted",
             ClientError::InvalidRequest(_) => "invalid_request",

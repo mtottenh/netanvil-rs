@@ -114,7 +114,7 @@ async fn response_to_another_query_is_not_accepted() {
     ] {
         let r = run(config.clone(), &spec(server)).await;
         assert!(
-            matches!(&r.error, Some(ExecutionError::Protocol(m)) if m.contains(why)),
+            matches!(&r.error, Some(ExecutionError::TimedOut(m)) if m.contains(why)),
             "{:?}",
             r.error
         );

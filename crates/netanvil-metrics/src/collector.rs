@@ -249,7 +249,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
 /// was sent tends to fail within microseconds, which would make a target that
 /// refuses connections look fast.
 fn has_no_latency(error: &ExecutionError) -> bool {
-    matches!(error, ExecutionError::Timeout) || error.failed_before_send()
+    error.is_timeout() || error.failed_before_send()
 }
 
 impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
@@ -264,7 +264,11 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         self.bytes_received
             .set(self.bytes_received.get() + result.response_size);
 
-        if matches!(result.error, Some(ExecutionError::Timeout)) {
+        if result
+            .error
+            .as_ref()
+            .is_some_and(ExecutionError::is_timeout)
+        {
             self.timeout_count.set(self.timeout_count.get() + 1);
         }
         if result.error.as_ref().is_some_and(has_no_latency) {

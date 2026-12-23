@@ -94,6 +94,11 @@ pub enum ExecutionError {
     #[error("request timed out")]
     Timeout,
 
+    /// The request timed out, and there is a likelier cause than a slow
+    /// target, for instance a reply whose end was never recognised.
+    #[error("request timed out: {0}")]
+    TimedOut(String),
+
     #[error("HTTP error: {0}")]
     Http(String),
 
@@ -113,15 +118,22 @@ pub enum ExecutionError {
 }
 
 impl ExecutionError {
-    /// Whether the request failed before any of it reached the target, or, for
-    /// `PoolExhausted`, spent most of its time not getting there.
+    /// Whether the request ran into its time limit, whatever is known about the
+    /// cause.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout | Self::TimedOut(_))
+    }
+
+    /// Whether the client is to blame: the request failed before any of it
+    /// reached the target, spent most of its time not getting there
+    /// (`PoolExhausted`), or was not given the time to be answered (`GaveUp`).
     ///
     /// Such a request has no response latency. `timing.total` only says how
     /// long the failure took to detect, so recording it in a latency histogram
     /// would make an overloaded client or a dead target look fast.
     ///
-    /// `Timeout` is not included because it can also strike after the request
-    /// was sent; consumers already have to keep timeouts out of histograms.
+    /// [Timeouts](Self::is_timeout) are not included because they can also
+    /// strike after the request was sent; consumers already have to keep timeouts out of histograms.
     pub fn failed_before_send(&self) -> bool {
         matches!(self, Self::Connect(_) | Self::Tls(_) | Self::Client(_))
     }
@@ -134,6 +146,11 @@ pub enum ClientError {
     /// or shortly after it finally got one.
     #[error("connection pool exhausted (all {limit} in use)")]
     PoolExhausted { limit: usize },
+
+    /// The request was sent, but its socket was needed for another request
+    /// before the reply arrived. The reply may well have been on its way.
+    #[error("no socket to spare, gave up waiting for the reply after {after:.1?}")]
+    GaveUp { after: Duration },
 
     /// No free local port (or local address) for a new connection.
     #[error("local ports exhausted: {0}")]

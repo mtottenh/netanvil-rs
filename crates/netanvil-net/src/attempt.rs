@@ -180,14 +180,14 @@ impl Attempt {
             }
         }
         if let Some(why) = self.ignored.take() {
-            return ExecutionError::Protocol(format!("timed out; not accepted: {why}"));
+            return ExecutionError::TimedOut(format!("not accepted: {why}"));
         }
         match self.framed_reply.get() {
             Some(reply) if self.stalled_for(REPLY_STALLED.min(timeout / 2)) => {
                 let received = self.bytes_received.get();
                 let of = reply.expected.map_or(String::new(), |n| format!(" of {n}"));
-                ExecutionError::Protocol(format!(
-                    "timed out with an incomplete reply, {received}{of} bytes: {}",
+                ExecutionError::TimedOut(format!(
+                    "incomplete reply, {received}{of} bytes: {}",
                     reply.hint
                 ))
             }
@@ -325,7 +325,7 @@ mod tests {
                 })
                 .await;
             match r.error {
-                Some(ExecutionError::Protocol(m)) if stalled => {
+                Some(ExecutionError::TimedOut(m)) if stalled => {
                     assert!(m.ends_with("3 of 64 bytes: check the framing"), "{m}")
                 }
                 Some(ExecutionError::Timeout) if !stalled => {}

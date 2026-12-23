@@ -539,7 +539,7 @@ impl CoreLayout {
     fn for_workers(mut self, num_workers: usize) -> Result<Self> {
         if num_workers > self.workers.len() {
             return Err(NetAnvilError::Config(format!(
-                "the CPU layout {self} has CPUs for {} workers, not for {num_workers}",
+                "the CPU layout {self} only has CPUs for {} of {num_workers} workers",
                 self.workers.len()
             )));
         }
@@ -1134,7 +1134,7 @@ mod tests {
         let two = layout.clone().for_workers(2).unwrap();
         assert_eq!(two.to_string(), "timer=0:workers=2-3:coordinator=6");
         let error = layout.clone().for_workers(4).unwrap_err().to_string();
-        assert!(error.contains("for 3 workers, not for 4"), "{error}");
+        assert!(error.contains("for 3 of 4 workers"), "{error}");
 
         let claimed = no_claims();
         let pool = pool(&Machine::with_siblings(8));

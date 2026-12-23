@@ -55,5 +55,5 @@ fn threads_run_where_the_chosen_layout_says() {
 
     let error = run_test(config(2), |_| NoRequests).unwrap_err();
     let error = error.to_string();
-    assert!(error.contains("for 1 workers, not for 2"), "{error}");
+    assert!(error.contains("for 1 of 2 workers"), "{error}");
 }

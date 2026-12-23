@@ -380,12 +380,12 @@ impl Agent {
         };
 
         let permit = owner.as_ref().map(|o| o.permit.clone());
-        let (number, shared_state) = {
+        let (number, shared_state, artifacts) = {
             let mut node = self.lock();
             if let Some(test) = node.active_test() {
                 return Err(StartError::Busy(test.describe()));
             }
-            self.policy.create_artifacts(&mut config)?;
+            let artifacts = self.policy.create_artifacts(&mut config)?;
             // Override auto-detect with the core count computed at startup: CPU
             // isolation may since have restricted this process to one core.
             if config.num_cores == 0 {
@@ -408,7 +408,7 @@ impl Agent {
                 abandoned_because: None,
                 outcome: None,
             });
-            (node.tests_started, node.shared_state.clone())
+            (node.tests_started, node.shared_state.clone(), artifacts)
         };
 
         let agent = self.clone();
@@ -450,6 +450,8 @@ impl Agent {
             if let Ok(result) = &result {
                 shared_state.complete(result);
             }
+            // Before anybody knows that they can try again.
+            drop(artifacts);
             agent.record_outcome(number, result, &error_tx);
             // Gone at once if the next test starts earlier.
             std::thread::sleep(METRICS_LINGER);

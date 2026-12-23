@@ -57,7 +57,7 @@ pub use request::{
 };
 pub use signal::{SignalStore, SIGNAL_LIFETIME};
 pub use spec::{RateSpecConfig, SpecError, TestSpec};
-pub use submission::SubmissionPolicy;
+pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
     EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,

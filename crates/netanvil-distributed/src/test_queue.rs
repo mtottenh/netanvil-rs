@@ -392,11 +392,11 @@ impl TestQueue {
             match next {
                 Some((id, mut test, submitted)) => {
                     let artifacts = match submitted {
-                        true => self.policy.create_artifacts(&mut test),
-                        false => Ok(()),
+                        true => self.policy.create_artifacts(&mut test).map(Some),
+                        false => Ok(None),
                     };
                     match artifacts {
-                        Ok(()) => self.run_test(id, test, &config, &leader_id).await,
+                        Ok(_artifacts) => self.run_test(id, test, &config, &leader_id).await,
                         Err(e) => self.fail_first(&id, e.to_string()),
                     }
                 }
@@ -479,6 +479,7 @@ impl TestQueue {
             });
         }
         let outcome = coordinator.run().await;
+        config.leader_metrics.test_ended();
         self.record_outcome(outcome);
     }
 

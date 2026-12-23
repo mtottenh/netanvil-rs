@@ -1572,7 +1572,7 @@ async fn agents_may_take_as_long_as_their_plugin() {
         drains_for: 30.0,
         ..agent("a")
     };
-    let cluster = Cluster::of(&[slow.clone()]);
+    let cluster = Cluster::of(std::slice::from_ref(&slow));
     let seen = run(&cluster, coordinator(&cluster, config.clone())).await;
     let error = seen.result().error.as_ref().unwrap();
     assert!(error.contains("in time"), "{error}");

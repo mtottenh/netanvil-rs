@@ -13,10 +13,9 @@ No state is shared between cores during a test. The only cross-core
 communication is periodic metrics snapshots sent to a coordinator via channels.
 
 **Separated timing and I/O.** A dedicated timer thread owns all per-worker
-request schedulers and dispatches fire events through bounded channels. The
-timer runs a synchronous spin-loop for microsecond-precision scheduling. I/O
-workers receive fire events and execute requests — they have no scheduling
-logic. This separation means an I/O worker stalling on a slow response does
+request schedulers and hands requests out through bounded channels, shortly
+before they are due. I/O workers start each request by their own clock at the
+time it is due — they have no other scheduling logic. This separation means an I/O worker stalling on a slow response does
 not affect the timing accuracy of other workers.
 
 **Coordinated omission prevention.** Every request carries an `intended_time`
@@ -69,7 +68,7 @@ graph TB
         SD["SaturationDetector"]
     end
 
-    subgraph timer["Timer Thread (own core, spin-loop)"]
+    subgraph timer["Timer Thread (own core)"]
         HEAP["Min-heap of<br/>per-worker schedulers"]
     end
 
@@ -97,31 +96,66 @@ a `Box<dyn RateController>`, selected at startup based on CLI flags or config.
 
 The **timer thread** runs without an async runtime. It owns one
 `RequestScheduler` per I/O worker and keeps a min-heap of the next request time
-of each. It sleeps on its command channel until shortly before the next request
-is due and spins for the rest, so dispatch is precise and commands still take
-effect immediately at low rates. All commands that are waiting are taken
-together, and of several rates only the last one counts.
+of each. It works in rounds, at most one every 250 us: in each, it hands out all
+requests that are due within the next millisecond, as `ScheduledRequest`s through
+a bounded channel per worker, and then sleeps on its command channel. So it can
+wake up late without making requests late, and rarely needs much CPU time. All
+commands that are waiting are taken together, and of several rates only the last
+one counts.
 
-From about 20,000 requests/s in total, the time between two requests is too short
-to sleep, and the thread would spin without pause. If it has real-time priority
-(`SCHED_FIFO`, which needs `CAP_SYS_NICE`), Linux does not allow that: per CPU,
-such threads get 95% of each second by default, and then nothing for the
-remaining 50 ms. So the timer thread takes breaks of 100 us, for a share of 10%
-of the time (twice what the kernel wants; `Breaks` in `breaks.rs`). Requests that
-become due during a break are sent up to about 120 us late, or twice that if the
-break before was overdue. This is part of their latency, like every delay between
-the intended and the actual time. The share
+A request that was handed out counts, and is not taken back. A new rate therefore
+applies from the last request that was handed out, up to a millisecond later than
+decided, and a stop does not prevent the requests of the last millisecond. All
+counts, and `max_requests`, stay exact. Only an abort drops what has not started,
+and it counts that.
+
+If the channel is full (capacity 1024, roughly 10 ms of buffering at 100K RPS),
+the worker has time until the request is due. Then the request is dropped and an
+atomic counter is incremented. The coordinator reads this counter each tick for
+backpressure detection. Target updates, header updates and stop messages use a
+separate unbounded channel per worker, so an overloaded worker cannot block the
+timer thread.
+
+With more requests than the timer thread can hand out, it does not sleep any more.
+If it has real-time priority (`SCHED_FIFO`, which needs `CAP_SYS_NICE`), Linux does
+not allow that: per CPU, such threads get 95% of each second by default, and then
+nothing for the remaining 50 ms. So the timer thread takes breaks of 100 us, for a
+share of 10% of the time (twice what the kernel wants; `Breaks` in `breaks.rs`).
+Sleep between the rounds counts as well, so there are none at usual rates. The share
 follows a lower `sched_rt_runtime_us` or control group limit. Below 50%, and
 without the right to real-time priority, the thread uses nice -20 and takes no
 breaks. Each timer thread keeps its own account.
 
-When a request is due, the timer thread sends a
-`ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
-buffering at 100K RPS). If the channel is full, the request is dropped and an
-atomic counter is incremented — the coordinator reads this counter each tick
-for backpressure detection. Target updates, header updates and stop messages use
-a separate unbounded channel per worker, so an overloaded worker cannot block
-the timer thread.
+**Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
+request by its own clock, never before it is due. To sleep until exactly then would
+make it late by the time that waking up takes, 10 to 50 us. So it wakes up
+earlier, by as much as nearly all of its recent wake-ups took, between 5 and
+100 us, and polls for the rest of the time. Responses are handled meanwhile. It only
+does this when there is nothing else to do, and only with CPU time that nobody
+else wants:
+
+- not if the worker has no CPU of its own, or if a CPU quota is not enough for all
+  workers and the timer thread, because the kernel would stop them all;
+- not for a while if threads wait for a CPU. The kernel counts for how long a
+  thread was ready to run without getting one (`/proc/thread-self/schedstat`). If
+  that is more than 5% of 10 ms, the worker sleeps until requests are due for the
+  next 0.1 s, and for up to 10 s if it is still like that afterwards. Without this
+  count, workers never poll;
+- not with `--no-spin` (`spin` in the configuration).
+
+**Delays.** What makes a request late is reported in parts that add up to
+`scheduling_delay`, for each request and for the means, but not for the maxima:
+
+| Part | From | To | If it is high |
+|---|---|---|---|
+| `timer_delay` | due | handed out, if that is later | the timer thread does not get its CPU, or has too much to do |
+| `worker_delay` | due and handed out | taken by the worker | the worker was asleep or busy |
+| `task_delay` | taken | the request task runs | generator, transformer or other tasks are slow |
+
+That a request waits in the channel until it is due is not a delay. How long it
+does is `handout_lead`, the reserve of the timer thread. `spin_ratio` is the part
+of the time in which workers polled for a due time. That is spare time, so it does
+not count as load and plays no part in the saturation assessment.
 
 Each **I/O worker** runs a compio event loop. On receiving a request, it calls
 the generator, applies the transformer, then spawns a compio task to execute the
@@ -187,9 +221,9 @@ gets its original affinity back when the test ends.
    30 seconds, if it is stopped before that, or if whoever asked for a ready
    signal is gone.
 3. The timer thread dispatches requests until the test ends or is stopped. If it
-   is behind then, it first dispatches everything that is already due. Every
-   change of the rate has the time at which it was decided, and the schedule
-   changes at that time, however late the timer thread gets to it.
+   is behind then, it first dispatches everything that was due before the end.
+   Every change of the rate has the time at which it was decided, and the schedule
+   changes at that time, unless later requests have been handed out already.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
    requests are cancelled and reported as abandoned, and connections are closed.
@@ -251,9 +285,9 @@ connection, or if there is no local port. All else is a **warning**:
 - *Ports and files, with a limit on connections.* The limit is what a slow target
   would lead to. A connection is only opened when it is needed.
 - *A CPU quota.* It delays requests but does not prevent them. The preflight check
-  only compares it with the timer thread, which spins shortly before each
-  request and sleeps otherwise (`timer_cpu_share`), and only if that has no real-time priority, as the
-  quota does not apply then. After the test, the number of throttled periods tells
+  only compares it with what the timer thread needs at the planned rate
+  (`timer_cpu_share`), and only if that has no real-time priority, as the quota
+  does not apply then. After the test, the number of throttled periods tells
   what really happened.
 - *Interrupts and queues of the network device.* These need a high rate to
   matter, so there is a threshold for each, and nothing is said about targets that
@@ -1029,7 +1063,7 @@ layer:
 | Decision | Choice | Why |
 |----------|--------|-----|
 | Async runtime | compio | Thread-per-core, io_uring |
-| Timer thread model | Dedicated spin-loop thread | Timing precision independent of I/O load |
+| Timer thread model | Dedicated thread that hands out requests up to 1 ms early; workers start them by their own clock | Requests are on time although both sleep in between |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
 | Control plane | Synchronous main-thread loop | A tick at most once a second does not need async |
 | Rate controller dispatch | `Box<dyn RateController>` | Runtime-selected; one virtual call per tick costs nothing |

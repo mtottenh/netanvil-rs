@@ -14,7 +14,7 @@
 //!
 //! Requests arrive before they are due. The worker starts each one by its own
 //! clock, so nobody has to wake it at the right moment. Until then they stay in
-//! the channel, all but the next one.
+//! the channel, all but the next one. See [`spin`](crate::spin) for how it waits.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -33,7 +33,9 @@ use netanvil_types::{
 
 use crate::command::{ScheduledRequest, WorkerControl};
 use crate::in_flight::InFlightLimit;
+use crate::poller::Poller;
 use crate::request_tasks::RequestTasks;
+use crate::spin::Spin;
 use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 
 /// Limits on one batch of requests started without giving way to the runtime.
@@ -75,6 +77,9 @@ pub struct IoWorkerConfig {
     pub drain_timeout: Duration,
     /// The permit that the timer thread follows, to return what is not sent.
     pub permit: Option<SendPermit>,
+    /// Whether the worker may poll shortly before a request is due, if it has the
+    /// time. Only right if it has a CPU of its own.
+    pub spin: bool,
 }
 
 /// Where a worker records its requests.
@@ -145,6 +150,8 @@ pub async fn io_worker_loop<G, T, E, M>(
         tasks: tasks.clone(),
         send_permit: config.permit.clone(),
         request_seq: 0,
+        spin: Spin::new(config.spin, Instant::now()),
+        poller: Poller::new(),
     };
     tracing::info!(core_id, "io worker starting");
     // Drops the worker, and with it the executor, however it ends.
@@ -234,7 +241,14 @@ impl<'a> Inbox<'a> {
     /// Sleep until a message arrives, a channel closes, the given time is
     /// reached, a task fails, or nothing is in flight in `limit` any more. While
     /// a request is waiting for its time, others do not matter.
-    async fn wait(&mut self, until: Instant, limit: Option<&InFlightLimit>, tasks: &RequestTasks) {
+    ///
+    /// Returns whether the time was the reason.
+    async fn wait(
+        &mut self,
+        until: Instant,
+        limit: Option<&InFlightLimit>,
+        tasks: &RequestTasks,
+    ) -> bool {
         let mut request = pin!(self.request_rx.recv_async());
         let mut control = pin!(self.control_rx.recv_async());
         let mut timer = pin!(compio::time::sleep_until(until));
@@ -244,21 +258,21 @@ impl<'a> Inbox<'a> {
                 if let Poll::Ready(result) = request.as_mut().poll(cx) {
                     self.requests_open = result.is_ok();
                     self.pending_request = result.ok();
-                    return Poll::Ready(());
+                    return Poll::Ready(false);
                 }
             }
             if self.control_open {
                 if let Poll::Ready(result) = control.as_mut().poll(cx) {
                     self.control_open = result.is_ok();
                     self.pending_control = result.ok();
-                    return Poll::Ready(());
+                    return Poll::Ready(false);
                 }
             }
             if tasks.poll_failed(cx).is_ready() || limit.is_some_and(|l| l.poll_idle(cx).is_ready())
             {
-                return Poll::Ready(());
+                return Poll::Ready(false);
             }
-            timer.as_mut().poll(cx)
+            timer.as_mut().poll(cx).map(|()| true)
         })
         .await
     }
@@ -308,6 +322,8 @@ struct Worker<G: RequestGenerator, T, E, M> {
     tasks: Rc<RequestTasks>,
     send_permit: Option<SendPermit>,
     request_seq: u64,
+    spin: Spin,
+    poller: Poller,
 }
 
 impl<G, T, E, M> Worker<G, T, E, M>
@@ -412,17 +428,24 @@ where
             }
 
             let next_due = inbox.next_due();
-            if new_targets.is_some() || next_due.is_some_and(|due| due <= Instant::now()) {
-                yield_now().await;
+            let now = Instant::now();
+            let get_ready_at = next_due.map(|due| self.spin.wake_for(due, now));
+            if new_targets.is_some() || next_due.is_some_and(|due| due <= now) {
+                self.poller.poll().await;
+            } else if let Some(due) = next_due.filter(|_| get_ready_at <= Some(now)) {
+                let poll = self.poller.poll();
+                self.spin.turn(due, now, poll).await;
             } else {
                 let warmup_end = self.measure_from.filter(|_| self.warming_up);
-                let wake_at = [drain_deadline, warmup_end, next_due]
+                let wake_at = [drain_deadline, warmup_end, get_ready_at]
                     .into_iter()
                     .flatten()
                     .fold(next_report, Instant::min);
                 // Once no more requests can arrive, the last completion matters too.
                 let limit = inbox.is_finished().then_some(&*self.limit);
-                inbox.wait(wake_at, limit, &self.tasks).await;
+                if inbox.wait(wake_at, limit, &self.tasks).await {
+                    self.spin.woke_up(wake_at, Instant::now());
+                }
             }
             if inbox.is_finished() {
                 drain_deadline.get_or_insert_with(|| drain_until(config.drain_timeout));
@@ -603,6 +626,11 @@ where
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];
             snapshot.warmup = warmup;
+            if warmup == self.warming_up {
+                snapshot.spin_ns = self.spin.take_spent().as_nanos() as u64;
+                let window = snapshot.window_end - snapshot.window_start;
+                snapshot.worker_ns = window.as_nanos() as u64;
+            }
             if !warmup {
                 // The event log covers the warmup, too.
                 snapshot.counts.event_log_drops = self.event_recorder.take_lost();
@@ -618,23 +646,6 @@ where
 /// sent, however short the timeout is.
 fn drain_until(timeout: Duration) -> Instant {
     Instant::now() + HANDOUT_LEAD + timeout
-}
-
-/// Let the runtime run other tasks and process I/O completions once.
-///
-/// `sleep(Duration::ZERO)` does not do this: compio completes it on the first
-/// poll, without ever leaving the current task.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await
 }
 
 /// Await a future, returning the payload if it panics.

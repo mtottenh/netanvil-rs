@@ -91,6 +91,14 @@ pub fn default_worker_count() -> usize {
     cpus.saturating_sub(2).max(1)
 }
 
+/// How many CPUs this process may use at the same time because of a control
+/// group, rounded down. `None` if that is not fewer than the calling thread's
+/// affinity allows.
+pub fn cpu_quota() -> Option<usize> {
+    let usable = std::thread::available_parallelism().ok()?.get();
+    (usable < Affinity::current()?.cpus().len()).then_some(usable)
+}
+
 /// Assignment of engine threads to CPUs. `None` leaves a thread unpinned,
 /// because there are not enough CPUs for it to have its own.
 #[derive(Debug, Clone, PartialEq, Eq)]

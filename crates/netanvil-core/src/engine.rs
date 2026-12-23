@@ -400,6 +400,8 @@ struct Plan {
     warmup: Duration,
     /// Per worker, `None` = unlimited.
     in_flight_limit: Option<usize>,
+    /// Whether workers that have a CPU of their own may spin.
+    spin: bool,
 }
 
 impl Plan {
@@ -434,6 +436,8 @@ impl Plan {
             drain_timeout: config.effective_drain_timeout(),
             warmup: planned_warmup(config)?,
             in_flight_limit,
+            // The kernel stops all threads if they use more than the quota.
+            spin: config.spin && isolation::cpu_quota().map_or(true, |cpus| cpus > num_workers),
         })
     }
 
@@ -604,6 +608,7 @@ where
             metrics_interval: plan.metrics_interval,
             drain_timeout: plan.drain_timeout,
             permit: permit.cloned(),
+            spin: plan.spin && cpu.is_some(),
         };
         let pipeline = pipeline.clone();
         let cpus = plan.cpus.clone();

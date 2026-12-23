@@ -92,6 +92,11 @@ pub struct TestConfig {
     /// `graceful_shutdown` is false. Limited to 24 hours.
     #[serde(default)]
     pub drain_timeout: Option<Duration>,
+    /// Whether workers poll for a few microseconds before a request is due, so
+    /// that it does not start late because they were asleep. They only do so with
+    /// CPU time that nobody else wants. Default: true.
+    #[serde(default = "default_true")]
+    pub spin: bool,
     /// Optional plugin configuration for custom request generation.
     /// When set, the test uses the plugin's generator instead of the default
     /// `SimpleGenerator`. In distributed mode, the leader embeds the plugin
@@ -618,6 +623,7 @@ impl Default for TestConfig {
             refusestop_threshold: None,
             graceful_shutdown: true,
             drain_timeout: None,
+            spin: true,
             plugin: None,
             protocol: None,
             http_version: HttpVersion::default(),

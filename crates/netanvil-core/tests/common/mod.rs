@@ -48,5 +48,6 @@ pub fn worker_config(
         metrics_interval,
         drain_timeout: Duration::from_secs(5),
         permit: None,
+        spin: true,
     }
 }

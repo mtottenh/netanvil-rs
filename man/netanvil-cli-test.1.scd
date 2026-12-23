@@ -68,6 +68,14 @@ The following rate-mode flags are documented in full in
 	Number of I/O worker cores. _0_ = auto-detect from available cores.
 	Default: _0_.
 
+*--no-spin*
+	Never poll while waiting for the next request. Without this, a worker wakes
+	up shortly before a request is due and polls until then, for some 10 to 100
+	microseconds, because requests would be late by the time it takes to wake
+	up. It only does so with CPU time that nobody else wants: not if there is a
+	CPU quota that is not enough for all workers, or if threads have to wait for a
+	CPU. Use this to save CPU time or energy.
+
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 

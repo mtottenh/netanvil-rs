@@ -47,7 +47,8 @@ pub struct TestResult {
     /// Part of `total_errors`.
     pub timeouts: u64,
     /// Requests that were sent or queued, but had no outcome when the drain
-    /// timeout expired. Not part of `total_requests`.
+    /// timeout expired. Not part of `total_requests`. If there are
+    /// `stuck_threads`, this includes everything they have not reported.
     pub abandoned_requests: u64,
     /// Datagrams sent in UDP and DNS tests. 0 for other protocols.
     pub packets_sent: u64,

@@ -125,6 +125,8 @@ fn an_agent_with_stuck_threads_says_so_and_takes_no_tests() {
     agent.wait_for_state("failed");
     let result = agent.get("/test/result");
     assert_eq!(result["stuck_threads"], 1, "{result}");
+    // At least the one that the plugin was called for.
+    assert!(result["abandoned_requests"].as_u64() > Some(0), "{result}");
     // From the report after the first second.
     assert!(result["generator_errors"].as_u64().unwrap() > 0, "{result}");
     assert_eq!(agent.start_test(GOOD).0, 409);

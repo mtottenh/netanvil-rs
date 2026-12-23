@@ -239,6 +239,8 @@ pub struct Coordinator {
     last_tick: Instant,
     /// Requests that the target rates called for since the end of the warmup.
     expected_total: f64,
+    /// Requests with a known outcome, including those of the warmup.
+    reported_requests: u64,
     /// Stop when cumulative bytes received reaches this.
     target_bytes: Option<u64>,
     /// Sliding window for smoothing reported RPS (not fed to rate controller).
@@ -259,6 +261,14 @@ fn upsert_signals(target: &mut Vec<(String, f64)>, source: Vec<(String, f64)>) {
             target.push((name, value));
         }
     }
+}
+
+/// The number of dispatched requests whose outcome a snapshot reports.
+fn outcomes(snapshot: &MetricsSnapshot) -> u64 {
+    snapshot.total_requests
+        + snapshot.generator_errors
+        + snapshot.in_flight_drops
+        + snapshot.abandoned_requests
 }
 
 /// Give a consumed snapshot back to its worker. Clearing the histograms here
@@ -320,6 +330,7 @@ impl Coordinator {
             target_in_force: 0.0,
             last_tick: start_time,
             expected_total: 0.0,
+            reported_requests: 0,
             target_bytes: None,
             sliding_window: SlidingWindow::new(control_interval * 3, start_time),
             last_assessment: SaturationAssessment::Healthy,
@@ -603,6 +614,7 @@ impl Coordinator {
                     self.total_aggregate.merge(&snapshot);
                 }
                 *in_flight = (snapshot.in_flight_count, snapshot.in_flight_capacity);
+                self.reported_requests += outcomes(&snapshot);
                 reported = true;
                 recycle(worker, snapshot);
             }
@@ -917,7 +929,14 @@ impl Coordinator {
                     self.total_aggregate.merge(&snapshot);
                 }
                 *in_flight = (snapshot.in_flight_count, snapshot.in_flight_capacity);
+                self.reported_requests += outcomes(&snapshot);
             }
+        }
+        let mut abandoned_requests = self.total_aggregate.abandoned_requests();
+        if self.running_threads > 0 {
+            // Threads that are stuck do not report what they abandon.
+            let dispatched = self.timer_handle.stats.dispatched.load(Ordering::Relaxed);
+            abandoned_requests += dispatched.saturating_sub(self.reported_requests);
         }
 
         let total_requests = self.total_aggregate.total_requests();
@@ -928,7 +947,7 @@ impl Coordinator {
             expected: self.expected_total,
             dispatched: total_requests
                 + self.total_aggregate.in_flight_drops()
-                + self.total_aggregate.abandoned_requests(),
+                + abandoned_requests,
             dropped: dropped - warmup_dropped,
             in_flight: self.in_flight.iter().map(|(count, _)| count).sum(),
             in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
@@ -964,7 +983,7 @@ impl Coordinator {
             service_time_p99: Duration::from_nanos(service.value_at_quantile(0.99)),
             service_time_max: Duration::from_nanos(service.max()),
             timeouts: self.total_aggregate.timeout_count(),
-            abandoned_requests: self.total_aggregate.abandoned_requests(),
+            abandoned_requests,
             packets_sent: packets.sent,
             packets_received: packets.received,
             packets_lost: packets.lost,

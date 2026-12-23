@@ -220,7 +220,17 @@ fn a_failed_thread_aborts_all_others() {
 #[test]
 fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     let mut fake = fake(Duration::from_millis(10));
-    fake.metrics_tx.send(snapshot(5)).unwrap();
+    let mut warmup = snapshot(7);
+    warmup.warmup = true;
+    fake.metrics_tx.send(warmup).unwrap();
+    let mut last = snapshot(5);
+    last.generator_errors = 1;
+    last.abandoned_requests = 2;
+    fake.metrics_tx.send(last).unwrap();
+    // The other thread has not reported what became of 30 of them.
+    fake.timer_stats
+        .dispatched
+        .store(45, std::sync::atomic::Ordering::Relaxed);
     fake.thread_exits(None); // only one of two
     let start = Instant::now();
     let result = fake.coordinator.run().unwrap();
@@ -228,6 +238,7 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     assert!((5.0..8.0).contains(&elapsed), "{elapsed}");
     assert_eq!(result.total_requests, 5);
     assert_eq!(result.stuck_threads, 1);
+    assert_eq!(result.abandoned_requests, 32);
     assert_eq!(
         result.saturation.assessment,
         SaturationAssessment::ClientSaturated

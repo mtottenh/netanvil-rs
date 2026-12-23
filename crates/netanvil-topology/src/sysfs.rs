@@ -540,9 +540,15 @@ mod tests {
         assert_eq!(distance(8, 0), Some(41));
         assert_eq!(distance(0, 250), Some(80));
 
-        files.write(&format!("{NODE}/node8/distance"), "41 10");
-        let topology = files.topology(&cpus("0-3"));
-        assert!(topology.problems()[0].ends_with("distance has 2 columns for 3 domains"));
+        let with_row = |row: &str| {
+            files.write(&format!("{NODE}/node8/distance"), row);
+            files.topology(&cpus("0-3"))
+        };
+        for (row, columns) in [("41 10 80 80", 4), ("41 10", 2)] {
+            let problem = format!("distance has {columns} columns for 3 domains");
+            assert!(with_row(row).problems()[0].ends_with(&problem));
+        }
+        let topology = with_row("41 10");
         assert_eq!(
             topology.numa_distance(NumaDomainId(0), NumaDomainId(8)),
             None
@@ -588,6 +594,10 @@ mod tests {
         // Other lists lead to more CPUs.
         machine.last_level_cache = Some(|cpu| (3, cpu % 64 / 8));
         assert_eq!(made_up(&machine, "72").cpus().to_string(), "0-15,64-79");
+        // CPU 72 is found after 20, but belongs to core 8.
+        let topology = made_up(&machine, "20,72");
+        assert_eq!(topology.cpus().to_string(), "0-23,64-87");
+        assert!(topology.cores().is_sorted_by_key(|core| core.id));
         machine.numa_domain = Some(|cpu| cpu % 64 / 32);
         assert_eq!(made_up(&machine, "72"), machine.topology());
     }
@@ -666,6 +676,14 @@ mod tests {
             files.remove(&format!("{dir}/core_cpus_list"));
             let siblings = ["0-1", "2-3"][cpu / 2];
             files.write(&format!("{dir}/thread_siblings_list"), siblings);
+        }
+        assert_eq!(files.topology(&cpus("1")), expected);
+
+        // The last cache is the one with the highest level, whatever the order.
+        for cpu in 0..4 {
+            let dir = format!("{CPU}/cpu{cpu}/cache/index2");
+            files.write(&format!("{dir}/level"), 2);
+            files.write(&format!("{dir}/shared_cpu_list"), ["0-1", "2-3"][cpu / 2]);
         }
         assert_eq!(files.topology(&cpus("1")), expected);
 
@@ -764,6 +782,14 @@ mod tests {
         assert_eq!(numa_domains(&topology), ["0-3,8-11"]);
         assert_eq!(topology.cores()[0].numa_domain, Some(NumaDomainId(0)));
         assert_eq!(topology.cores()[4].numa_domain, None);
+        // Half of a core is not enough.
+        let topology = with(
+            "node/node0/cpulist",
+            Some("0-3,8,10-11"),
+            "the NUMA domain of CPUs 1,9 is unknown",
+        );
+        assert_eq!(topology.cores()[0].numa_domain, Some(NumaDomainId(0)));
+        assert_eq!(topology.cores()[1].numa_domain, None);
 
         let package = "cpu/cpu1/topology/physical_package_id";
         with(package, Some("x"), "physical_package_id: invalid digit");

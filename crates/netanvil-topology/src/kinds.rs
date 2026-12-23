@@ -228,6 +228,23 @@ mod tests {
     }
 
     #[test]
+    fn small_differences_do_not_make_another_kind() {
+        let kinds = |evidence| rank(&evidence).unwrap();
+        let of_capacity = |capacity| Evidence {
+            capacity: Some(capacity),
+            ..Default::default()
+        };
+        assert_eq!(kinds(of_capacity(vec![1000, 900])), [0, 0]);
+        assert_eq!(kinds(of_capacity(vec![1000, 899])), [0, 1]);
+        let of_frequency = |max_khz| Evidence {
+            max_khz: Some(max_khz),
+            ..Default::default()
+        };
+        assert_eq!(kinds(of_frequency(vec![5_000, 4_000])), [0, 0]);
+        assert_eq!(kinds(of_frequency(vec![5_000, 3_999])), [0, 1]);
+    }
+
+    #[test]
     fn a_gap_is_measured_from_the_next_higher_value() {
         assert_eq!(classes(&[1000, 900, 810, 728], 10), [0, 0, 0, 1]);
         assert_eq!(classes(&[1000, 899], 10), [0, 1]);

@@ -291,13 +291,19 @@ from the test.
 	  duplicate that hides a loss is not noticed, so more can be lost than
 	  that, above all if few sockets are used again and again. The loss of a
 	  network that duplicates datagrams can only be measured with _sequenced_
-	  matching. The socket of a request without a reply is closed, so a late
-	  reply finds nobody, unless a new socket happens to get the same local
-	  port before it arrives.
+	  matching.
 	- _sequenced_: datagrams start with an 8-byte sequence number, which the
 	  server has to return at the start of its reply, as an echo server
 	  does. Needs only one socket per target, and recognises late and
 	  duplicate replies.
+
+	With _raw_ matching, the socket of a request without a reply is closed, so a
+	late reply finds nobody, unless a new socket happens to get the same local
+	port before it arrives. The request on that socket then seems to be answered
+	too early. So does each later one, until the socket is idle when the reply to
+	the one before arrives. This is only frequent if many requests time out before
+	their replies arrive. It can also raise the lower end of the packet loss a
+	little.
 
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the

@@ -211,11 +211,15 @@ impl Coordinator {
         result
     }
 
+    /// The rate that applies from the start, including the commands so far.
+    pub(crate) fn initial_rate(&mut self) -> f64 {
+        self.control.update(None)
+    }
+
     fn run_to_completion(&mut self) -> Result<TestResult> {
-        // A command that arrived before the start may have changed it.
-        let initial_rps = self.control.update(None);
+        let initial_rps = self.initial_rate();
         self.saturation.start(initial_rps);
-        self.set_rate(initial_rps);
+        self.set_rate(initial_rps, self.start_time);
 
         tracing::info!(
             initial_rps,
@@ -346,14 +350,15 @@ impl Coordinator {
         // What was due follows from the target of the past interval, not from
         // the new decision.
         let target_rps = self.control.update(Some(&summary));
+        let now = Instant::now();
         let saturation = self.saturation.tick(
-            Instant::now(),
+            now,
             &self.tick_aggregate,
             &self.total_aggregate,
             &self.timer_handle.stats,
             target_rps,
         );
-        self.set_rate(target_rps);
+        self.set_rate(target_rps, now);
 
         let current_rps = self.saturation.request_rate();
         tracing::info!(
@@ -436,8 +441,8 @@ impl Coordinator {
     }
 
     /// The timer thread distributes the total rate to the workers.
-    fn set_rate(&self, total_rps: f64) {
-        let command = TimerCommand::UpdateRate(total_rps);
+    fn set_rate(&self, rps: f64, at: Instant) {
+        let command = TimerCommand::UpdateRate { rps, at };
         let _ = self.timer_handle.command_tx.send(command);
     }
 }

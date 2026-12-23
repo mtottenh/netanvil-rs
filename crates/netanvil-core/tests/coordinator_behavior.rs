@@ -241,7 +241,7 @@ fn invalid_external_rates_are_ignored() {
     assert_eq!(fake.coordinator.tick().target_rps, 1000.0);
     let rates: Vec<_> = fake.command_rx.drain().collect();
     assert!(
-        matches!(rates[..], [TimerCommand::UpdateRate(1000.0)]),
+        matches!(rates[..], [TimerCommand::UpdateRate { rps, .. }] if rps == 1000.0),
         "{rates:?}"
     );
 

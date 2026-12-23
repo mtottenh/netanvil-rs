@@ -159,22 +159,26 @@ gets its original affinity back when the test ends.
 ### Life of a test
 
 1. The configuration is validated and the rate controller is built.
-2. The workers start and build their pipelines. The schedule starts only when
-   all of them are ready, so setup time is not measured. Constant-rate workers
+2. The workers start and build their pipelines, and the timer thread takes its
+   CPU and priority. The schedule starts only when all of them are ready, so
+   setup time is neither measured nor missing from it. Constant-rate workers
    are staggered by a fraction of their interval; Poisson workers have
-   independent random streams. The test fails if the workers are not ready
-   after 30 seconds, if it is stopped before that, or if whoever asked for a
-   ready signal is gone.
+   independent random streams. The test fails if a thread is not ready after
+   30 seconds, if it is stopped before that, or if whoever asked for a ready
+   signal is gone.
 3. The timer thread dispatches requests until the test ends or is stopped. If it
-   is behind then, it first dispatches everything that is already due.
+   is behind then, it first dispatches everything that is already due. Every
+   change of the rate has the time at which it was decided, and the schedule
+   changes at that time, however late the timer thread gets to it.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
    requests are cancelled and reported as abandoned, and connections are closed.
    UDP and DNS datagrams without a reply by then count as lost.
 
-Every dispatched request ends up in exactly one of three counters: completed,
-dropped at the in-flight limit, or abandoned. A panic while executing a request
-counts as an error of that request. If a worker (including its metrics) or the
+Every scheduled request is either dispatched or counted as dropped, unless a
+limit on the number of requests forbids it. Every dispatched request ends up in
+exactly one of three counters: completed, dropped at the in-flight limit, or
+abandoned. A panic while executing a request counts as an error of that request. If a worker (including its metrics) or the
 timer thread itself fails, the other threads are stopped at once and the test
 returns an error.
 

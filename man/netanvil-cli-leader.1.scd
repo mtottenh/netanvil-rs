@@ -235,11 +235,11 @@ Distributed adaptive test with latency ceiling, TLS enabled:
 
 Constraint on an external signal exposed by the target:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rate-mode adaptive --limit 'external:cpu < 80' --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --agent-token-file netanvil.token --url http://target:8080/ --rate-mode adaptive --limit 'external:cpu < 80' --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
 
 Leader aggregated metrics for Prometheus:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --metrics-port 9500 --duration 1h
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --agent-token-file netanvil.token --url http://target:8080/ --metrics-port 9500 --duration 1h
 
 # SEE ALSO
 

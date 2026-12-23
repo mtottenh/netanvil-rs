@@ -164,8 +164,11 @@ These options are available in all subcommands.
 	Normal shutdown (Ctrl+C / SIGINT).
 
 *1*
-	Configuration error: invalid port, unreadable fill-data file, or no
-	listeners configured.
+	Invalid Prometheus port, unreadable fill-data file, or no listeners
+	configured.
+
+*2*
+	The arguments are wrong.
 
 # TCP PROTOCOL
 
@@ -212,11 +215,11 @@ Start a multi-protocol server with text metrics reporting:
 
 Create a symlink for single-protocol invocation:
 
-	ln -sf netanvil-test-server netanvil-tcp-echo
+	ln -s "$(command -v netanvil-test-server)" netanvil-tcp-echo
 
 Start via symlink with Prometheus metrics:
 
-	netanvil-tcp-echo --port 9000 --report prometheus:9090
+	./netanvil-tcp-echo --port 9000 --report prometheus:9090
 
 Start a DNS echo server for testing DNS load:
 

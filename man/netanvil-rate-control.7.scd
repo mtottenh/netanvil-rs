@@ -60,7 +60,8 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 	adaptive* and the _Adaptive_ configuration only, together with no other
 	rate flag. Use for complex
 	constraint arrangements that are tedious to express on the command line.
-	Unknown fields and values that make no sense are errors.
+	Unknown fields and values that make no sense are errors. See *RATE
+	CONFIGURATION FILE*.
 
 # STEP MODE
 
@@ -120,8 +121,8 @@ multiple of what was measured during warmup.
 
 *--baseline-floor* _MS_
 	Lowest baseline to assume. Prevents sub-millisecond services from getting
-	limits below the OS jitter envelope. Default: _4.0_ (suits 100Hz-tick
-	kernels).
+	limits below the OS jitter envelope. Default: _4.0_ (enough for kernels
+	with a 100 Hz timer tick).
 
 *--ramp-max-errors* _PERCENT_
 	Maximum error rate. Default: _5.0_.
@@ -146,6 +147,41 @@ dropped at the in-flight limit is always added.
 For more complex arrangements (custom smoothing, backoff, persistence), write a
 JSON config and pass it with *--rate-config*. Options that have no effect on the
 rate mode or in combination with others are errors.
+
+# RATE CONFIGURATION FILE
+
+A file for *--rate-config* holds the whole configuration of adaptive mode. This
+one keeps the p99 latency below three times what it is during the warmup, and the
+error rate below 1%. Durations are objects with seconds and nanoseconds, and
+metrics have the names _LatencyP50_, _LatencyP90_, _LatencyP99_, _ErrorRate_,
+_ThroughputSend_, _ThroughputRecv_, _TimeoutFraction_ and
+_InFlightDropFraction_.
+
+; json: RateConfig
+	{
+	  "Adaptive": {
+	    "bounds": { "min_rps": 10, "max_rps": 20000 },
+	    "warmup": { "rps": 100, "duration": { "secs": 10, "nanos": 0 } },
+	    "constraints": [
+	      {
+	        "type": "Threshold",
+	        "id": "latency",
+	        "metric": "LatencyP99",
+	        "threshold_from_baseline": { "multiplier": 3.0 },
+	        "persistence": 2
+	      },
+	      {
+	        "type": "Threshold",
+	        "id": "errors",
+	        "metric": "ErrorRate",
+	        "threshold": 1.0
+	      }
+	    ]
+	  }
+	}
+
+The limits on timeouts and dropped requests that the command line adds are not
+added to a file.
 
 # CONSTRAINT ARBITRATION
 
@@ -340,7 +376,7 @@ Keep the queue of the target at 50 entries, as it reports in a header:
 
 Full adaptive config from JSON:
 
-	netanvil-cli test --rate-mode adaptive --rate-config configs/saturation-probe.json [...]
+	netanvil-cli test --rate-mode adaptive --rate-config rate.json [...]
 
 # SEE ALSO
 

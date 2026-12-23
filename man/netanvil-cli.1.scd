@@ -67,6 +67,61 @@ Four operational modes are exposed as subcommands:
 *1*
 	Configuration error, I/O failure, or test aborted.
 
+# LIMITS OF THE MACHINE
+
+Before a test, each machine that generates load compares it with some limits of
+its kernel. If no request could be sent at all, because there are not enough open
+files for the workers or no local ports, the test is refused. Everything else is
+a warning, because it depends on the target or on an estimate. After the test,
+there can be warnings about what the kernel counted meanwhile.
+
+Warnings are written to the log, and are part of the result: at the end of the
+text, and as _warnings_ in JSON, for each agent (_nodes_) in a distributed test.
+What the kernel does not tell, for example in a container, is not mentioned.
+*netanvil-cli* never changes any of these settings.
+
+*Local ports*
+	Every TCP connection to the same address and port needs a local port of
+	its own. By default there are 28232 (_net.ipv4.ip_local_port_range_). The
+	side that closes a connection first cannot use its port again for 60
+	seconds. If that is this machine, a test with a new connection for each
+	request cannot do more than 470 per second to one address and port for
+	longer than a minute. Loopback targets do not have this problem.
+
+	Reuse connections (*--connection-policy* _keepalive_), use more target
+	addresses or ports or more agents, widen the range
+	(*sysctl -w net.ipv4.ip_local_port_range="1024 65535"*; reserve the ports of services
+	on this machine with _net.ipv4.ip_local_reserved_ports_), or allow ports
+	to be reused after a second (*sysctl -w net.ipv4.tcp_tw_reuse=1*).
+
+*Open files*
+	Every connection is an open file, and each worker needs two more. The
+	soft limit is raised to the hard limit at startup. Raise that one with
+	_LimitNOFILE=_ for a systemd service, *--ulimit nofile=1048576* for a
+	container, or in _/etc/security/limits.conf_.
+
+*CPU quota*
+	A container with a CPU limit is stopped for the rest of each period, of
+	usually 100 ms, in which it has used up its share. The timer thread alone
+	uses a full CPU from 20000 requests per second on. Do not limit the CPU
+	of a load generator; reserve whole CPUs for it instead.
+
+*Network card*
+	Only for targets that are reached through a hardware device, and high
+	rates. The device can interrupt the CPU of the timer thread: move its
+	interrupts with _/proc/irq/N/smp_affinity_list_, or the test with
+	*taskset*. It can have fewer receive queues than there are workers: use
+	more (*ethtool -L*), or RPS (_/sys/class/net/DEV/queues/rx-\*/rps_cpus_).
+	It can belong to another NUMA node than the workers: use
+	*numactl --cpunodebind*. Responses can arrive on another CPU than that of the worker
+	that waits for them, which is only measured if _health_sample_rate_ is set
+	in the configuration: use aRFS or RFS.
+
+Idle states of CPUs are not checked. If a CPU sleeps deeply between two requests,
+it takes up to some hundred microseconds to wake up, which is part of low
+latencies. To compare, run *cpupower idle-set -D 10* for the duration of the
+test.
+
 # CONCEPTS
 
 The rate control system and protocol-specific flags are documented separately

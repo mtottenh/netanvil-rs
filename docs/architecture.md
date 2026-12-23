@@ -207,6 +207,35 @@ signal, the report and a one-time warning say so and suggest a higher limit.
 Requests can also be unfinished because the drain timeout is short compared to
 the latency.
 
+### Limits of the machine
+
+`netanvil-runner` compares the planned load with the machine before the test
+(`preflight.rs`), and looks at counters of the kernel before and after it
+(`watch.rs`). `machine.rs` reads the files for both, below a root directory that
+tests replace. A missing file means that a limit is not known, and nothing is
+said about it.
+
+A test is **refused** only if it could not send anything, whatever the target
+does: if the open files are not enough for the runtime of each worker and one
+connection, or if there is no local port. All else is a **warning**:
+
+- *Ports, with a new connection per request.* They only run out if this side
+  closes connections first, which is up to the target.
+- *Ports and files, with a limit on connections.* The limit is what a slow target
+  would lead to. A connection is only opened when it is needed.
+- *A CPU quota.* It delays requests but does not prevent them. The preflight check
+  only compares it with the timer thread, which spins for 50 us before each
+  request and sleeps otherwise, and only if that has no real-time priority, as the
+  quota does not apply then. After the test, the number of throttled periods tells
+  what really happened.
+- *Interrupts, queues and NUMA nodes of the network device.* These need a high
+  rate to matter, so there is a threshold for each, and nothing is said about
+  targets that are not behind a hardware device.
+
+Warnings are logged and are part of the result. An agent does not find the rate in
+its configuration, so `prepare` tells it separately what to expect. Its warnings
+are part of its reports.
+
 ### In-flight limit
 
 Each worker limits its concurrent requests. Requests beyond the limit are
@@ -648,10 +677,10 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 
 | Command | Carries, besides the test | Effect |
 |---------|---------------------------|--------|
-| `prepare` | protocol version, `TestConfig`, lease | Load everything the test needs. Answers at once; progress shows in reports |
+| `prepare` | protocol version, `TestConfig`, lease, planned load | Load everything the test needs. Answers at once; progress shows in reports |
 | `start` | sequence number, rps, time of the last report received | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
-| `report` | time of the last report received | Return phase, latest window and running totals |
+| `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
 | `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 
@@ -804,7 +833,8 @@ netanvil-plugin-luajit  LuaJIT per-request generator.
 netanvil-plugin-lua54   Lua 5.4 per-request generator (excluded from default build).
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
 netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
-netanvil-runner         Turns a TestConfig into a running test.
+netanvil-runner         Turns a TestConfig into a running test, and compares it with
+                        the machine.
 netanvil-agent          Remotely controlled node: runs tests on request.
 netanvil-cli            CLI entry point.
 ```

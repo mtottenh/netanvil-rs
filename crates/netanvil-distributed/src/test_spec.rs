@@ -105,7 +105,11 @@ fn is_leap(y: u64) -> bool {
 ///
 /// Duration fields are strings (`"60s"`, `"5m"`, `"500ms"`) for ergonomic
 /// JSON authoring. The leader parses these during `TestSpec::into_config()`.
+///
+/// It is stored on the disk of the leader, and the private key for a target must
+/// never be. If tests with one are to be accepted, it has to be kept elsewhere.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestSpec {
     /// Target URL(s) or addresses.
     pub targets: Vec<String>,
@@ -655,6 +659,44 @@ pub fn format_timestamp(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an option in a submitted test does is never left open.
+    #[test]
+    fn unknown_fields_are_errors() {
+        let parse = |field: &str, value: serde_json::Value| {
+            let mut spec = serde_json::json!({
+                "targets": ["127.0.0.1:1"], "duration": "1s",
+                "rate": {"type": "Static", "rps": 1.0},
+            });
+            spec[field] = value;
+            serde_json::from_value::<TestSpec>(spec).map_err(|e| e.to_string())
+        };
+        let redis = |field: &str| {
+            let mut redis = serde_json::json!({"type": "Redis", "command": "PING", "args": []});
+            redis[field] = "example".into();
+            redis
+        };
+        parse("max_requests", 1.into()).unwrap();
+        parse("protocol", redis("password")).unwrap();
+        parse("scheduler", serde_json::json!({"Poisson": {"seed": 1}})).unwrap();
+        for (field, value) in [
+            ("max_request", 1.into()),
+            // It would be stored with the test.
+            (
+                "tls_client",
+                serde_json::json!({"client_key": "-----BEGIN PRIVATE KEY-----"}),
+            ),
+            ("protocol", redis("pasword")),
+            ("scheduler", serde_json::json!({"Poisson": {"sed": 1}})),
+            (
+                "response_signal_headers",
+                serde_json::json!([{"header": "x", "name": "y"}]),
+            ),
+        ] {
+            let error = parse(field, value).unwrap_err();
+            assert!(error.contains("unknown field"), "{field}: {error}");
+        }
+    }
 
     #[test]
     fn test_id_format() {

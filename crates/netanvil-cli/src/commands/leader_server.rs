@@ -78,6 +78,7 @@ pub fn run(
         workers: workers.clone(),
         tls,
         token,
+        allow_unencrypted_target_key: false,
         external_metrics_url,
         external_metrics_field,
         agents: state.agents.clone(),

@@ -182,6 +182,7 @@ impl ProtocolConfig {
 
 /// TCP test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcpProtocolConfig {
     pub mode: TcpTestMode,
     /// Payload bytes. Hex-encoded as `payload_hex` in JSON.
@@ -220,6 +221,7 @@ impl Default for TcpProtocolConfig {
 
 /// UDP test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UdpProtocolConfig {
     /// Payload bytes. Hex-encoded as `payload_hex` in JSON.
     #[serde(rename = "payload_hex", with = "crate::parse::hex_string")]
@@ -239,6 +241,7 @@ impl Default for UdpProtocolConfig {
 
 /// DNS test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsProtocolConfig {
     /// Domain names to query. One comma-separated string in JSON; an array is
     /// accepted too.
@@ -262,6 +265,7 @@ impl Default for DnsProtocolConfig {
 /// Redis test options. The password is left out of the `Debug` output, which
 /// ends up in logs.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedisProtocolConfig {
     /// Optional AUTH password.
     pub password: Option<String>,
@@ -348,6 +352,7 @@ impl std::fmt::Display for Protocol {
 /// Carries the plugin type and source code/binary so it can be serialized
 /// over the wire from leader to agent nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginConfig {
     /// Which plugin runtime to use.
     pub plugin_type: PluginType,
@@ -491,6 +496,7 @@ impl Default for TestConfig {
 
 /// Which scheduling discipline to use for request timing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SchedulerConfig {
     /// Fixed intervals: exactly 1/rate between each request.
     #[default]
@@ -729,6 +735,7 @@ impl std::str::FromStr for DnsMode {
 /// HTTP/2, which has no such header, the client closes the connection itself
 /// once the response is complete.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ConnectionPolicy {
     /// Always reuse connections via HTTP keep-alive.
     /// This is the default and matches standard HTTP/1.1 behavior.
@@ -957,6 +964,7 @@ impl std::fmt::Debug for TlsClientConfig {
 /// The aggregated value is injected into `MetricsSummary::external_signals`
 /// and can be the metric of a constraint through [`ExternalMetricRef`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResponseSignalConfig {
     /// Response header name to extract (case-insensitive match).
     pub header: String,

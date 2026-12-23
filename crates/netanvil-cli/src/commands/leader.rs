@@ -221,6 +221,7 @@ pub fn run(
         workers,
         tls,
         token,
+        allow_unencrypted_target_key,
         external_metrics_url,
         external_metrics_field,
         agents: Arc::new(Mutex::new(Vec::new())),

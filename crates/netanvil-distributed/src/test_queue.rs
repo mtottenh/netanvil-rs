@@ -18,6 +18,7 @@ use crate::coordinator::{
 };
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
+use crate::secrets::check_secrets;
 use crate::signal::HttpSignalPoller;
 use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
@@ -77,6 +78,8 @@ pub struct QueueConfig {
     pub tls: Option<TlsConfig>,
     /// Sent to the agents, which may require it.
     pub token: Option<Token>,
+    /// Send private keys for targets to the agents even without TLS.
+    pub allow_unencrypted_target_key: bool,
     /// External metrics URL for tests that do not have their own.
     pub external_metrics_url: Option<String>,
     /// External metrics field name for the same tests.
@@ -363,7 +366,12 @@ impl TestQueue {
     /// Run the first test in the queue.
     async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
         tracing::info!(test_id = %id, "starting queued test");
-        tracing::debug!(test_id = %id, config = ?own, "applying test config");
+        if !config.allow_unencrypted_target_key {
+            // A token for the agents does not encrypt anything.
+            if let Err(e) = check_secrets(&own, config.tls.is_some()) {
+                return self.fail_first(&id, e);
+            }
+        }
         let mut coordinator = match HttpNodeClient::new(config.tls.as_ref(), config.token.as_ref())
         {
             Ok(client) => {

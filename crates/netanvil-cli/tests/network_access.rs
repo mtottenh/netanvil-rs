@@ -46,12 +46,12 @@ impl Drop for Running {
 impl Running {
     fn start(command: &mut Command) -> Self {
         let mut process = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let log = Arc::new(Mutex::new(String::new()));
-        let (output, copy) = (process.stdout.take().unwrap(), log.clone());
+        let (output, copy) = (process.stderr.take().unwrap(), log.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 *copy.lock().unwrap() += &(line + "\n");
@@ -85,10 +85,17 @@ impl Running {
 /// Run a command that has to fail, and return what it says.
 fn failure(args: &[&str]) -> String {
     let mut process = command(args)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // The log goes there as well, and would fill the pipe.
+    let mut stderr = process.stderr.take().unwrap();
+    let said = std::thread::spawn(move || {
+        let mut said = String::new();
+        stderr.read_to_string(&mut said).unwrap();
+        said
+    });
     let started = Instant::now();
     let status = loop {
         if let Some(status) = process.try_wait().unwrap() {
@@ -100,10 +107,8 @@ fn failure(args: &[&str]) -> String {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let mut said = String::new();
-    process.stderr.unwrap().read_to_string(&mut said).unwrap();
     assert!(!status.success(), "{args:?} succeeded");
-    said
+    said.join().unwrap()
 }
 
 fn client() -> reqwest::blocking::Client {
@@ -406,8 +411,7 @@ fn a_leader_needs_the_token_of_its_agents() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{said}");
     assert!(!target.requests().is_empty());
-    let log = String::from_utf8_lossy(&output.stdout);
-    assert!(!log.contains(EXAMPLE), "{log}");
+    assert!(!said.contains(EXAMPLE), "{said}");
 }
 
 #[test]

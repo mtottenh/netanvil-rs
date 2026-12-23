@@ -109,13 +109,8 @@ impl TestConfig {
             return fail("external_metrics_url and external_metrics_field must be given together");
         }
         if let Some(url) = &self.external_metrics_url {
-            // Not repeated, as it can contain a password.
-            let parsed = url::Url::parse(url);
-            let parsed =
-                parsed.map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return fail("external_metrics_url must be an http or https URL");
-            }
+            check_metrics_url(url)
+                .map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?;
         }
         self.validate_connections()?;
 
@@ -317,6 +312,16 @@ impl TestConfig {
             }
             ProtocolConfig::Redis(_) => Ok(()),
         }
+    }
+}
+
+/// Check the URL of external metrics. The error does not repeat it, as it can
+/// contain a password.
+pub fn check_metrics_url(url: &str) -> std::result::Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(()),
+        _ => Err("must be an http or https URL".into()),
     }
 }
 

@@ -27,8 +27,8 @@ fn start_agent() -> String {
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
         .args(args)
-        // The log goes to the same place as the results.
-        .env("RUST_LOG", "off")
+        .env_remove("RUST_LOG")
+        .env_remove("NETANVIL_REDIS_PASSWORD")
         .output()
         .unwrap()
 }
@@ -91,7 +91,7 @@ fn the_scheduler_argument_reaches_the_test() {
             .output()
             .unwrap();
         assert!(output.status.success());
-        let log = String::from_utf8_lossy(&output.stdout);
+        let log = String::from_utf8_lossy(&output.stderr);
         assert!(log.contains(&format!("scheduler={expected}")), "{log}");
     }
 }
@@ -177,7 +177,9 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
         args.extend(extra);
         let output = cli(&args);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{extra:?}: {stderr}");
+        // The server does not speak HTTP/2, so no request succeeds.
+        let code = if extra.contains(&"2c") { 3 } else { 0 };
+        assert_eq!(output.status.code(), Some(code), "{extra:?}: {stderr}");
         let by_cli = observe(&by_cli);
 
         let by_agent = recording::http_with_headers();
@@ -287,7 +289,8 @@ fn drain_and_in_flight_limits_reach_the_agents() {
         started.elapsed() < Duration::from_secs(8),
         "drained too long"
     );
-    assert!(output.status.success());
+    // No request succeeded.
+    assert_eq!(output.status.code(), Some(3));
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["abandoned_requests"], 7);
     assert!(result["in_flight_drops"].as_u64().unwrap() > 50, "{result}");
@@ -297,7 +300,7 @@ fn drain_and_in_flight_limits_reach_the_agents() {
     let output = cli(&args);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("invalid --drain-timeout"), "{stderr}");
+    assert!(stderr.contains("'--drain-timeout"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 

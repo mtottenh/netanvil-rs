@@ -549,6 +549,11 @@ impl TestSpec {
         {
             secrets.extend(password);
         }
+        let has_password = |url: &&mut String| {
+            let parsed = url::Url::parse(url);
+            **url == NOT_STORED || parsed.is_ok_and(|url| url.password().is_some())
+        };
+        secrets.extend(self.external_metrics_url.as_mut().filter(has_password));
         secrets
     }
 
@@ -889,6 +894,7 @@ mod tests {
             serde_json::json!({"tls_client": {"client_cert": format!("public\n{key}")}}),
             serde_json::json!({"tls_client": {"ca_cert": key}}),
             serde_json::json!({"protocol": {"type": "Redis", "password": "c2VjcmV0"}}),
+            serde_json::json!({"external_metrics_url": "http://me:c2VjcmV0@a/"}),
         ] {
             let mut with_secret = spec(extra.clone());
             assert!(!with_secret.lacks_secrets());
@@ -902,6 +908,7 @@ mod tests {
         for extra in [
             serde_json::json!({"tls_client": {"ca_cert": "public"}}),
             serde_json::json!({"protocol": {"type": "Redis"}}),
+            serde_json::json!({"external_metrics_url": "http://a/"}),
         ] {
             let mut public = spec(extra);
             let before = serde_json::to_string(&public).unwrap();

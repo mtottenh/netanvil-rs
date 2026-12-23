@@ -161,7 +161,7 @@ fn refuse((status, message): Refusal) -> Response {
 fn host(request: &Request) -> Option<Authority> {
     let mut hosts = request.headers().get_all(header::HOST).iter();
     let host: Authority = hosts.next()?.to_str().ok()?.parse().ok()?;
-    let same = request.uri().authority().map_or(true, |a| *a == host);
+    let same = request.uri().authority().is_none_or(|a| *a == host);
     (hosts.next().is_none() && same && !host.as_str().contains('@')).then_some(host)
 }
 

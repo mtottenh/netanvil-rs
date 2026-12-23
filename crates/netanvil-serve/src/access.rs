@@ -49,7 +49,7 @@ impl Access {
                 .trusted_sans
                 .iter()
                 .any(|name| sans.contains(&San::parse(name)));
-        if trusted && self.token.as_ref().map_or(true, is) {
+        if trusted && self.token.as_ref().is_none_or(is) {
             Role::Control
         } else if self.metrics_token.as_ref().is_some_and(is) {
             Role::Metrics

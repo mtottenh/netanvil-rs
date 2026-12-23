@@ -668,6 +668,72 @@ single agent by hand or from a script. Such a test has no lease. While an agent
 belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
 the leader would overwrite the change. `POST /stop` always works.
 
+## Test options
+
+A test can be started in four ways: `netanvil-cli test`, `netanvil-cli leader`,
+`POST /tests` on a leader daemon, and `POST /test/start` on an agent. An option
+must not exist in one and be missing or ignored in another, so there is one path:
+
+```
+arguments of `test`   ─┐
+arguments of `leader` ─┴─ TestArgs ──► TestSpec ──► TestConfig ──► runner, or
+JSON of POST /tests   ───────────────►    │             ▲          leader and agents
+                                          ▼             │
+                                    stored on disk   JSON of POST /test/start
+```
+
+- `TestConfig` is what the runner executes. It is complete: every option is a
+  field of it.
+- `TestSpec` describes the same options for people, with durations as text. It is
+  converted by naming every field on both sides, so a new field does not compile
+  until it is dealt with. What `TestSpec` cannot express does not exist for the
+  command line either.
+- `TestArgs` in the CLI is the only definition of arguments that describe a test.
+  Both commands include it. What else they have is about where to run the test
+  and how to report it. Files are read here, because neither the leader daemon
+  nor an agent opens a file that a test names.
+
+Tests enforce what the compiler cannot. They go through all arguments and all
+fields, and fail for an argument that changes nothing, and for a field that no
+argument reaches and that is not on a short list of exceptions with the reason.
+
+**Options without effect are errors.** An option that does not apply to the
+protocol, the rate mode or the connection policy of the test is refused, since
+the test would otherwise not be the one that was asked for. What the
+configuration alone shows is checked by `TestConfig::validate` for everybody. A
+default value that was given explicitly is only visible in the arguments.
+
+**Secrets.** The password for Redis comes from a file or the environment, not from
+an argument, which other users of the machine could see. A leader daemon keeps
+passwords and private keys only in memory: the stored spec says `[not stored]` in
+their place. If the leader ends while such a test is queued, the test fails
+instead of running without its credentials.
+
+### Pass or fail
+
+A test has criteria such as `latency-p99 < 200`. They are part of the
+configuration, but unlike the constraints of the rate controller they do not
+influence the load. They are evaluated once, on the final result without the
+warmup: by the CLI for a local test and by the leader, over all nodes, for a
+distributed one. The verdict is part of the result. Every test has the additional
+criterion that at least one request succeeded. A criterion about something that
+was not measured, such as the latency when no request succeeded, is not met.
+
+Whether a test ran and whether it passed are different questions. A test that
+lost an agent has failed, whatever its verdict is. The exit codes of `test` and
+`leader` are:
+
+| Code | Meaning |
+|---|---|
+| 0 | The test ran as configured and met all criteria |
+| 1 | The test could not be started or completed. There may be a result, but it is not that of the whole test |
+| 2 | The arguments or the configuration are wrong. Nothing was sent |
+| 3 | The test was completed, but did not meet all criteria |
+
+Only the result goes to stdout: a report, or with `--output json` one JSON
+document. The latter is there in all four cases, with an `error` if there was one.
+Everything else goes to stderr.
+
 ## Crate structure
 
 ```

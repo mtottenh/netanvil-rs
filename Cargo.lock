@@ -2592,6 +2592,7 @@ dependencies = [
  "netanvil-http",
  "netanvil-metrics",
  "netanvil-proto",
+ "netanvil-runner",
  "netanvil-serve",
  "netanvil-test-servers",
  "netanvil-types",

@@ -284,9 +284,10 @@ faster. So:
   violated however fast the others are. Requests that were turned down
   (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
   many are acceptable is up to error rate constraints. But when more than half of
-  all requests fail, no latency limit is met: otherwise the few that are served
-  quickly would let the rate grow without end. `NotIssued` says nothing about the target.
-  `Outcome::latency_evidence()` decides this for each outcome.
+  all requests fail (judged from several windows if they are few), no latency
+  limit is met: otherwise the few that are served
+  quickly would let the rate grow without end. `NotIssued` says nothing about the
+  target. `Outcome::latency_evidence()` decides this for each outcome.
 
 The two histograms answer different questions:
 

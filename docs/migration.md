@@ -12,13 +12,14 @@ agents and leader the same `--agent-token-file`, or use mTLS. The leader daemon
 and control API have `--api-token-file`. To go on without either, start agents with
 `--allow-unauthenticated-remote-control`.
 
-**Threads run on other CPUs than before**, unless all cores are alike, have one
-thread each and share one L3 cache. CPUs used to be taken in the order of their
-numbers. Now the timer thread has a physical core for itself, and workers get the
-fastest cores and those closest to the timer first. What else runs on the machine,
-for example interrupts of the network device, may have to move as well. Every test
-logs which CPUs it uses. `--cpu-layout` of `test` and `agent` asks for others, for
-example the ones before: `timer=0:workers=1-6:coordinator=7` with 8 CPUs.
+**Threads run on other CPUs than before**, except on machines with one L3 cache,
+one NUMA domain and one kind of core with one thread each. CPUs used to be taken in
+the order of their numbers. Now the timer thread has a physical core for itself, and
+workers get the fastest cores and those closest to the timer first. What else runs
+on the machine, for example interrupts of the network device, may have to move as
+well. Every test logs which CPUs it uses. `--cpu-layout` of `test` and `agent` asks
+for others, for example the ones before: `timer=0:workers=1-6:coordinator=7` with 8
+CPUs.
 
 **By default, there can be fewer workers than before**, and with them fewer
 connections and requests in flight, as these are limited per worker. Use `--cores`

@@ -1,4 +1,5 @@
-//! Shared connection layer for the non-HTTP protocol executors.
+//! Shared connection layer for the protocol executors. HTTP has a pool of its
+//! own, because HTTP/2 connections are shared, but follows the same policy.
 //!
 //! Everything here is per-core and `!Send`: state is shared between the tasks
 //! of one compio runtime through `Rc`, and no `RefCell` borrow is held across
@@ -31,7 +32,7 @@ mod udp;
 pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
 pub use connect::{close_socket, ConnectOptions};
-pub use descriptors::{connection_budget, raise_descriptor_limit, socket_budget};
+pub use descriptors::{connection_budget, descriptor_limit, raise_descriptor_limit, socket_budget};
 pub use error::{classify_connect, classify_io, invalid_request};
 pub use health::{probe, SocketState};
 pub use oneshot::{oneshot, Receiver, Sender};

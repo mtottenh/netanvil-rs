@@ -352,12 +352,12 @@ let config = DistributedConfig {
 
 For detailed information on specific components:
 
-- [CRDT Implementation with crdts Library](section-3-2-crdt-library-integration.md)
-- [Custom CRDT Implementation](section-3-2-crdt-implementation.md) (reference)
-- [Gossip Protocol](section-3-3-gossip-protocol.md)
-- [Leader Election](section-3-4-leader-election.md)
-- [Load Distribution](section-3-5-load-distribution.md)
-- [Failure Detection](section-3-6-failure-detection.md)
+- [CRDT Implementation with crdts Library](section-4-4-crdt-library-integration.md)
+- [Custom CRDT Implementation](section-4-3-crdt-implementation-design.md) (reference)
+- [Gossip Protocol](section-4-5-gossip-protocol-design.md)
+- [Leader Election](section-4-6-leader-election-design.md)
+- [Load Distribution](section-4-7-load-distribution-design.md)
+- [Failure Detection](section-4-8-failure-detection-design.md)
 
 ### Implementation Approach
 
@@ -368,4 +368,4 @@ We recommend using the `crdts` library for CRDT implementation rather than build
 3. **Better Performance**: Optimized merge operations
 4. **Simpler Code**: Just call `.merge()` instead of complex logic
 
-See the [CRDT Library Integration](section-3-2-crdt-library-integration.md) document for implementation details.
+See the [CRDT Library Integration](section-4-4-crdt-library-integration.md) document for implementation details.

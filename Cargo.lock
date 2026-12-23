@@ -2658,7 +2658,6 @@ dependencies = [
  "libc",
  "netanvil-metrics",
  "netanvil-net",
- "netanvil-sampling",
  "netanvil-topology",
  "netanvil-types",
  "rand 0.8.8",
@@ -2796,12 +2795,14 @@ dependencies = [
  "netanvil-redis",
  "netanvil-tcp",
  "netanvil-test-servers",
+ "netanvil-topology",
  "netanvil-types",
  "netanvil-udp",
  "postcard",
  "serde_json",
  "tempfile",
  "tracing",
+ "url",
 ]
 
 [[package]]

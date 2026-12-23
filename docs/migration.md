@@ -42,6 +42,12 @@ to get the old number, which was the number of CPUs minus 2.
 - **A test in which no request succeeded ends with 3.** It used to end with 0.
 - **A test that was stopped through its control API ends with 1**, and so does one
   whose event log or control trace could not be written completely.
+- **A test that the machine cannot run is refused, with exit code 2.** That is the
+  case if there are not enough open files for the workers and one connection, or if
+  the kernel has no local ports to give away. Such a test used to end with 1 or to
+  have only errors. Raise the hard limit on open files, use fewer `--cores`, or
+  widen `net.ipv4.ip_local_port_range`. Agents refuse such tests as well. Other
+  limits only lead to warnings, see "Limits of the machine" in netanvil-cli(1).
 - The time limit for UDP and DNS requests is 5 seconds unless `--timeout` or
   `request_timeout` says something else. It was 30 seconds.
 - With `--output json`, there is a document even if the test could not run. It

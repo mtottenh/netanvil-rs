@@ -22,12 +22,7 @@ pub fn run(
     api_port: Option<u16>,
     api_token: ApiToken,
 ) -> Result<ExitCode, Failure> {
-    let config = spec.into_config().map_err(Failure::usage)?;
-    config.validate().map_err(Failure::usage)?;
-    super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
-    if api_port.is_none() {
-        api_token.check_unused().map_err(Failure::usage)?;
-    }
+    let config = check(spec, api_port.is_some(), &api_token)?;
     cpus.apply(config.num_cores).map_err(Failure::usage)?;
     describe(&config);
 
@@ -58,6 +53,21 @@ pub fn run(
     let verdict = result.judge(&criteria);
     let error = result.incomplete.clone().map(anyhow::Error::msg);
     output::finish(&result, &verdict, error, output.format)
+}
+
+/// What can be checked before anything is started.
+pub(crate) fn check(
+    spec: TestSpec,
+    has_api: bool,
+    api_token: &ApiToken,
+) -> Result<TestConfig, Failure> {
+    let config = spec.into_config().map_err(Failure::usage)?;
+    config.validate().map_err(Failure::usage)?;
+    super::check_signals(&config, has_api).map_err(Failure::usage)?;
+    if !has_api {
+        api_token.check_unused().map_err(Failure::usage)?;
+    }
+    Ok(config)
 }
 
 /// Offer the control API while the test runs.

@@ -15,6 +15,7 @@ use crate::metrics::{ServerMetricsSummary, WorkerMetrics, WorkerSnapshot};
 use crate::reporter::ReportMode;
 
 pub mod bufpool;
+pub mod cli;
 pub mod dns;
 pub mod metrics;
 pub mod protocol;
@@ -443,8 +444,7 @@ impl TestServerBuilder {
                         while !shutdown.load(Ordering::Relaxed) {
                             compio::time::sleep(Duration::from_millis(100)).await;
                         }
-                        // Give handlers time to finish current operation
-                        compio::time::sleep(Duration::from_millis(200)).await;
+                        compio::time::sleep(SHUTDOWN_GRACE).await;
                     });
                 })
                 .expect("failed to spawn test server worker");
@@ -521,6 +521,14 @@ fn bind_udp_reuse_port(addr: SocketAddr, buf_size: usize) -> std::io::Result<std
     socket.bind(&addr.into())?;
     Ok(socket.into())
 }
+
+/// How long a server's runtime keeps running after it was told to stop.
+///
+/// A cancelled receive holds its socket until the runtime has polled again, and
+/// a client task holds its own until it next looks at the shutdown flag. A task
+/// that takes longer than this to do so, because a long latency was requested,
+/// still leaks its socket.
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 /// How often a server loop that waits for input checks whether to stop.
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);

@@ -21,7 +21,8 @@ use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
 use netanvil_topology::{affinity, pin_current_thread, Thread};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion, Protocol, RequestExecutor,
+    ClientError, ConnectionPolicy, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion, Protocol,
+    RequestExecutor,
 };
 
 fn capture_all(config: HttpConfig) -> HttpConfig {
@@ -535,7 +536,7 @@ fn abandoned_connections_stay_open_until_the_end() {
         let server = hello_server(None);
         block_on(async {
             let executor = HttpExecutor::with_config(HttpConfig {
-                abandon_connections: true,
+                connection_policy: ConnectionPolicy::NoReuse,
                 ..version(http_version)
             });
             for _ in 0..10 {

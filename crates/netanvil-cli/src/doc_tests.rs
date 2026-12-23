@@ -1,0 +1,1271 @@
+//! Keeps the documentation in line with the program: README.md, docs/ without
+//! its archive, the READMEs in [`READMES`] and the manual pages in man/.
+//!
+//! - Every example command goes through the parser of its program and through
+//!   what that program checks before it does anything on the network.
+//! - Every option of a command is in its manual page, and every option in a
+//!   manual page exists.
+//! - JSON examples are read with the types that the program reads them with, and
+//!   named endpoints of the APIs exist.
+//!
+//! Links are checked by `tests/doc_links.rs`.
+//!
+//! How examples are found: all lines of `sh`, `bash`, `shell` and `console`
+//! blocks in Markdown (and of blocks without a language that run a program), and
+//! tab-indented commands in manual pages. A JSON example has to say what it is:
+//! a ```` ```json TestSpec ```` block, or a comment `; json: TestSpec` before an
+//! indented block in a manual page. Anything else in Markdown that looks like
+//! code and mentions `netanvil-` or `curl` has to be in [`NOT_COMMANDS`].
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use clap::{CommandFactory, FromArgMatches};
+use netanvil_types::{RateConfig, SubmissionPolicy, TestConfig, TestSpec};
+
+use super::{Cli, Commands};
+use crate::access::is_local;
+
+/// Examples that are expected to fail: those that are wrong on purpose, for
+/// instance to show an error, and those that are ahead of the program. Each has
+/// the file, a part of the command, a part of the message that it has to fail
+/// with, and why it is in the documentation. An entry whose example works makes
+/// the test fail, so that the list does not outlive its reasons.
+const EXPECTED_TO_FAIL: &[(&str, &str, &str, &str)] = &[(
+    "docs/plugins.md",
+    "--plugin-type rhai",
+    "unknown --plugin-type: rhai",
+    "the guide describes Rhai plugins, which the command line does not offer",
+)];
+
+/// Lines of code that mention `netanvil-` or `curl` without being a command: the
+/// file, a part of the line, and what it is.
+const NOT_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "docs/architecture.md",
+        "netanvil-",
+        "the list of crates and what they are",
+    ),
+    (
+        "docs/plugins.md",
+        "-- Usage: netanvil-cli",
+        "a comment in a Lua script",
+    ),
+    (
+        "docs/plugins.md",
+        "netanvil-rs-test-key",
+        "a string in Rust code",
+    ),
+];
+
+/// Checked besides docs/.
+const READMES: &[&str] = &[
+    "README.md",
+    "man/README.md",
+    "crates/netanvil-plugin/examples/scripts/README.md",
+    "examples/wasm-plugin/README.md",
+];
+
+/// What `[...]` in an example stands for.
+const ELLIPSIS: &[&str] = &["--url", "http://target:8080/"];
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Files directly in a directory of the repository that have an extension.
+fn files_in(dir: &str, extension: &str) -> Vec<String> {
+    let entries = std::fs::read_dir(root().join(dir)).unwrap();
+    let mut files: Vec<_> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == extension))
+        .map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            format!("{dir}/{name}")
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Markdown files in a directory and below, without archives.
+fn markdown_in(dir: &str, files: &mut Vec<String>) {
+    files.extend(files_in(dir, "md"));
+    for entry in std::fs::read_dir(root().join(dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if path.is_dir() && name != "archive" {
+            markdown_in(&format!("{dir}/{name}"), files);
+        }
+    }
+}
+
+fn markdown() -> Vec<String> {
+    let mut files: Vec<_> = READMES.iter().map(|f| f.to_string()).collect();
+    markdown_in("docs", &mut files);
+    files
+}
+
+fn manual_pages() -> Vec<String> {
+    files_in("man", "scd")
+}
+
+fn read(file: &str) -> String {
+    std::fs::read_to_string(root().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+}
+
+/// What scdoc makes of the escapes in a line.
+fn unescape(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next().unwrap_or('\\')),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Finding the examples
+// ---------------------------------------------------------------------------
+
+struct Example {
+    file: String,
+    line: usize,
+    text: String,
+}
+
+struct Block {
+    line: usize,
+    /// The first word after the fence.
+    language: String,
+    /// The second one.
+    kind: String,
+    lines: Vec<String>,
+}
+
+/// The backticks or tildes that open or close a block.
+fn fence(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let mark = line.chars().next().filter(|c| "`~".contains(*c))?;
+    let length = line.len() - line.trim_start_matches(mark).len();
+    (length >= 3).then(|| &line[..length])
+}
+
+/// The fenced blocks, and the lines of indented ones with their numbers.
+fn code_blocks(text: &str) -> (Vec<Block>, Vec<(usize, &str)>) {
+    let mut blocks = Vec::new();
+    let mut indented = Vec::new();
+    let mut open: Option<(&str, Block)> = None;
+    // Indented code starts after an empty line.
+    let mut may_be_indented = true;
+    for (i, line) in text.lines().enumerate() {
+        match &mut open {
+            Some((opening, _)) if fence(line).is_some_and(|f| f.starts_with(*opening)) => {
+                blocks.extend(open.take().map(|(_, block)| block));
+            }
+            Some((_, block)) => block.lines.push(line.to_string()),
+            None => {
+                let is_indented = line.starts_with("    ") || line.starts_with('\t');
+                may_be_indented = if let Some(opening) = fence(line) {
+                    let mut info = line.trim_start()[opening.len()..].split_whitespace();
+                    let block = Block {
+                        line: i + 2,
+                        language: info.next().unwrap_or_default().to_string(),
+                        kind: info.next().unwrap_or_default().to_string(),
+                        lines: Vec::new(),
+                    };
+                    open = Some((opening, block));
+                    false
+                } else if is_indented && may_be_indented {
+                    indented.push((i + 1, line));
+                    true
+                } else {
+                    line.trim().is_empty()
+                };
+            }
+        }
+    }
+    blocks.extend(open.map(|(_, block)| block));
+    (blocks, indented)
+}
+
+/// Whether a line begins like a command.
+fn runs_a_program(line: &str) -> bool {
+    let line = line.trim_start().trim_start_matches(['(', '$', ' ']);
+    let is_setting = |w: &&str| {
+        w.split_once('=')
+            .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+    };
+    let first = line.split_whitespace().find(|w| !is_setting(w));
+    let first = first.unwrap_or_default().trim_start_matches("./");
+    first.starts_with("netanvil")
+        || first.starts_with("scripts/")
+        || [
+            "curl", "cargo", "openssl", "rustup", "umask", "ln", "cd", "make", "sudo",
+        ]
+        .contains(&first)
+}
+
+fn is_shell(block: &Block) -> bool {
+    match block.language.as_str() {
+        "sh" | "bash" | "shell" | "console" => true,
+        "" => block.lines.iter().any(|line| runs_a_program(line)),
+        _ => false,
+    }
+}
+
+/// JSON, also if the block does not say so.
+fn is_json(block: &Block) -> bool {
+    match block.language.as_str() {
+        "json" | "jsonc" => true,
+        "" => {
+            let first = block.lines.iter().map(|l| l.trim()).find(|l| !l.is_empty());
+            first.is_some_and(|l| l.starts_with('{') || l.starts_with("[{"))
+        }
+        _ => false,
+    }
+}
+
+/// Joins continued lines, and lines that are inside of quotes.
+fn commands(file: &str, lines: impl IntoIterator<Item = (usize, String)>) -> Vec<Example> {
+    let mut examples: Vec<Example> = Vec::new();
+    let mut pending: Option<Example> = None;
+    for (line, text) in lines {
+        let mut example = match pending.take() {
+            Some(mut example) => {
+                example.text.push_str(&text);
+                example
+            }
+            None => Example {
+                file: file.into(),
+                line,
+                text: text.trim_start().trim_start_matches("$ ").into(),
+            },
+        };
+        if example.text.starts_with('#') || example.text.is_empty() {
+            continue;
+        }
+        if let Some(start) = example.text.strip_suffix('\\') {
+            example.text = start.into();
+            pending = Some(example);
+        } else if matches!(lex(&example.text), Err(LexError::Open)) {
+            example.text.push('\n');
+            pending = Some(example);
+        } else {
+            examples.push(example);
+        }
+    }
+    examples.extend(pending);
+    examples
+}
+
+fn markdown_examples(file: &str) -> Vec<Example> {
+    let mut examples = Vec::new();
+    for block in code_blocks(&read(file)).0 {
+        if is_shell(&block) {
+            let lines = (block.line..).zip(block.lines);
+            examples.extend(commands(file, lines));
+        }
+    }
+    examples
+}
+
+/// A tab-indented block of a manual page.
+struct Indented {
+    section: String,
+    /// The comment before the block.
+    comment: String,
+    /// Each with its line number.
+    lines: Vec<(usize, String)>,
+    /// Between ```` ``` ````. Otherwise scdoc joins the lines to one paragraph.
+    is_literal: bool,
+}
+
+fn indented_blocks(text: &str) -> Vec<Indented> {
+    let mut blocks: Vec<Indented> = Vec::new();
+    let (mut section, mut comment, mut inside) = (String::new(), String::new(), false);
+    for (i, line) in text.lines().enumerate() {
+        if let Some(indented) = line.strip_prefix('\t') {
+            if !inside {
+                blocks.push(Indented {
+                    section: section.clone(),
+                    comment: std::mem::take(&mut comment),
+                    lines: Vec::new(),
+                    is_literal: false,
+                });
+                inside = true;
+            }
+            let block = blocks.last_mut().unwrap();
+            if indented.trim_start() == "```" {
+                block.is_literal = true;
+            } else {
+                block.lines.push((i + 1, unescape(indented)));
+            }
+            continue;
+        }
+        inside = false;
+        if let Some(name) = line.strip_prefix("# ") {
+            section = name.to_string();
+        }
+        if let Some(text) = line.strip_prefix(';') {
+            comment = text.trim().to_string();
+        } else if !line.is_empty() {
+            comment.clear();
+        }
+    }
+    blocks
+}
+
+fn manual_examples(file: &str) -> Vec<Example> {
+    let mut examples = Vec::new();
+    let text = read(file);
+    assert!(
+        !text.lines().any(|line| line.starts_with("```")),
+        "{file}: indent examples with a tab, literal blocks are not checked"
+    );
+    for Indented {
+        section,
+        comment,
+        lines,
+        is_literal,
+    } in indented_blocks(&text)
+    {
+        if comment.starts_with("json:") {
+            continue;
+        }
+        assert!(
+            section != "EXAMPLES" || lines.len() == 1 || is_literal,
+            "{file}:{}: put these lines between ``` so that they stay separate",
+            lines[0].0
+        );
+        // Elsewhere, indented text is mostly the description of an option.
+        let lines = lines
+            .into_iter()
+            .filter(|(_, line)| section == "EXAMPLES" || runs_a_program(line));
+        examples.extend(commands(file, lines));
+    }
+    examples
+}
+
+fn examples() -> Vec<Example> {
+    let mut examples: Vec<_> = markdown()
+        .iter()
+        .flat_map(|f| markdown_examples(f))
+        .collect();
+    examples.extend(manual_pages().iter().flat_map(|f| manual_examples(f)));
+    examples
+}
+
+// ---------------------------------------------------------------------------
+// Reading a command line like a shell
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum LexError {
+    /// A quote or `$(` is not closed.
+    Open,
+    Unknown(String),
+}
+
+/// Splits a line into the commands on it, each with its words. What is in `$(..)`
+/// becomes a command of its own, and the word gets a stand-in for its output.
+fn lex(line: &str) -> Result<Vec<Vec<String>>, LexError> {
+    let unknown = |what: &str| Err(LexError::Unknown(what.into()));
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let mut is_quoted = false;
+    let mut quote = None;
+    // Whether the next word is the file of a redirection.
+    let mut redirected = false;
+    let mut chars = line.chars().peekable();
+    loop {
+        let c = chars.next();
+        match (quote, c) {
+            (Some(q), Some(c)) if c == q => quote = None,
+            (Some(_), None) => return Err(LexError::Open),
+            (Some('\''), Some(c)) => word.get_or_insert_default().push(c),
+            (_, Some('$')) if chars.peek() == Some(&'(') => {
+                chars.next();
+                let mut depth = 1;
+                let mut inner = String::new();
+                loop {
+                    let c = chars.next().ok_or(LexError::Open)?;
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    if depth == 0 {
+                        break;
+                    }
+                    inner.push(c);
+                }
+                let output = match inner.split_whitespace().collect::<Vec<_>>()[..] {
+                    ["cat", _file] => "0123456789abcdef0123456789abcdef",
+                    ["command", "-v", program] if program.starts_with("netanvil") => program,
+                    _ => return unknown(&format!("the test does not know $({inner})")),
+                };
+                word.get_or_insert_default().push_str(output);
+            }
+            (_, Some('$')) => return unknown("a variable, whose value the test does not know"),
+            (Some('"'), Some('\\')) => {
+                let next = chars.next().ok_or(LexError::Open)?;
+                if !['"', '\\', '$', '`', '\n'].contains(&next) {
+                    word.get_or_insert_default().push('\\');
+                }
+                word.get_or_insert_default().push(next);
+            }
+            (Some(_), Some(c)) => word.get_or_insert_default().push(c),
+            (None, Some(q @ ('\'' | '"'))) => {
+                quote = Some(q);
+                is_quoted = true;
+                word.get_or_insert_default();
+            }
+            (None, Some('\\')) => word.get_or_insert_default().extend(chars.next()),
+            (None, Some('#')) if word.is_none() => {
+                chars.by_ref().for_each(drop);
+            }
+            (None, Some('<')) => {
+                return unknown("unquoted '<': a placeholder, or input that the test does not know")
+            }
+            (None, end) if end.is_none_or(|c| " \t\n|&;>()".contains(c)) => {
+                // The number of a stream, as in 2>file.
+                if end == Some('>') && word.as_deref().is_some_and(|w| w == "1" || w == "2") {
+                    word = None;
+                }
+                if let Some(word) = word.take() {
+                    if !std::mem::take(&mut redirected) {
+                        if !is_quoted && word == "[...]" {
+                            words.extend(ELLIPSIS.iter().map(|w| w.to_string()));
+                        } else if !is_quoted && (word.contains('[') || word == "...") {
+                            return unknown(&format!("unknown placeholder {word}"));
+                        } else {
+                            words.push(word);
+                        }
+                    }
+                }
+                is_quoted = false;
+                match end {
+                    Some('>') => {
+                        redirected = true;
+                        chars.next_if_eq(&'>');
+                        // As in 2>&1.
+                        if chars.next_if_eq(&'&').is_some() {
+                            chars.next();
+                            redirected = false;
+                        }
+                    }
+                    Some('|' | '&' | ';') | None => {
+                        if !words.is_empty() {
+                            commands.push(std::mem::take(&mut words));
+                        }
+                        if end.is_none() {
+                            return Ok(commands);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (None, Some(c)) => word.get_or_insert_default().push(c),
+            (None, None) => unreachable!("handled with the separators"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checking a command
+// ---------------------------------------------------------------------------
+
+/// Files that stand in for those of the examples.
+struct Fixtures {
+    dir: tempfile::TempDir,
+}
+
+impl Fixtures {
+    fn new() -> Self {
+        for name in ["AGENT", "API", "METRICS"] {
+            let variable = format!("NETANVIL_{name}_TOKEN");
+            assert!(
+                std::env::var_os(&variable).is_none(),
+                "{variable} is set, which changes what the examples do: unset it"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = root().join("scripts/gen-certs.sh");
+        let made = std::process::Command::new("bash")
+            .arg(script)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "gen-certs.sh failed: {made:?}");
+        for (name, token) in [("agent", 'a'), ("api", 'b'), ("metrics", 'c')] {
+            let token = token.to_string().repeat(32);
+            std::fs::write(dir.path().join(format!("{name}.token")), token).unwrap();
+        }
+        std::fs::write(dir.path().join("text"), "text").unwrap();
+        std::fs::write(dir.path().join("rate.json"), rate_config_example()).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).to_str().unwrap().into()
+    }
+
+    /// What to give an option that names a file, so that it can be read. The
+    /// files of the examples are those of the reader.
+    fn stand_in(&self, command: &str, option: &str, value: &str) -> Option<String> {
+        // Agents and APIs are servers, the leader is their client.
+        let own = match command {
+            "leader" | "leader-server" => "leader",
+            _ => "agent-localhost",
+        };
+        let name = match option {
+            "--agent-token-file" => "agent.token".into(),
+            "--api-token-file" => "api.token".into(),
+            "--metrics-token-file" => "metrics.token".into(),
+            "--tls-ca" | "--api-tls-ca" | "--target-ca" => "ca.crt".into(),
+            "--tls-cert" => format!("{own}.crt"),
+            "--tls-key" => format!("{own}.key"),
+            "--api-tls-cert" => "agent-localhost.crt".into(),
+            "--api-tls-key" => "agent-localhost.key".into(),
+            "--target-cert" => "leader.crt".into(),
+            "--target-key" => "leader.key".into(),
+            "--payload-file" | "--redis-password-file" => "text".into(),
+            "--rate-config" => "rate.json".into(),
+            "--artifact-dir" => "artifacts".into(),
+            "--plugin" => {
+                let extension = Path::new(value).extension()?.to_str()?;
+                let name = format!("plugin.{extension}");
+                std::fs::write(self.dir.path().join(&name), "-- plugin").unwrap();
+                name
+            }
+            _ => return None,
+        };
+        Some(self.path(&name))
+    }
+
+    fn with_stand_ins(&self, words: &[String]) -> Vec<String> {
+        let command = words.iter().skip(1).find(|w| !w.starts_with('-'));
+        let command = command.map_or("", String::as_str);
+        let mut words = words.to_vec();
+        for i in 1..words.len() {
+            if let Some(value) = self.stand_in(command, &words[i - 1], &words[i]) {
+                words[i] = value;
+            }
+        }
+        words
+    }
+}
+
+fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
+    // Settings for one command, such as RUST_LOG=debug.
+    let is_setting = |w: &&String| {
+        w.split_once('=')
+            .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+    };
+    let skipped = words
+        .iter()
+        .take_while(|w| *w == "sudo" || is_setting(w))
+        .count();
+    let words = &words[skipped..];
+    let Some(program) = words.first() else {
+        return Ok(());
+    };
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    // Where it is installed does not matter.
+    let name = match program.rsplit_once('/') {
+        Some((_, name)) if name.starts_with("netanvil") => name,
+        _ => program.trim_start_matches("./"),
+    };
+    match name {
+        "netanvil-cli" => check_cli(&fixtures.with_stand_ins(words)),
+        "netanvil-test-server"
+        | "netanvil-tcp-echo"
+        | "netanvil-udp-echo"
+        | "netanvil-dns-echo" => match netanvil_test_servers::cli::parse(words) {
+            Err(e) if e.use_stderr() => Err(e.to_string()),
+            _ => Ok(()),
+        },
+        "curl" => check_curl(&args),
+        "cargo" => check_cargo(&args),
+        "man/build.sh" if args.is_empty() => Ok(()),
+        "make" if args.starts_with(&["-C", "man"]) => check_make(&args[2..]),
+        // Installing what builds the manual pages.
+        "apt" | "brew" if args == ["install", "scdoc"] => Ok(()),
+        "pacman" if args == ["-S", "scdoc"] => Ok(()),
+        "man" => match args[..] {
+            ["-l", page] if page.starts_with("man/generated/") => {
+                let source = page.replace("generated/", "") + ".scd";
+                match root().join(&source).is_file() {
+                    true => Ok(()),
+                    false => Err(format!("there is no {source}")),
+                }
+            }
+            _ => Err("the test does not know this use of man".into()),
+        },
+        "scripts/gen-certs.sh" => {
+            let names = args.strip_prefix(&["--new-ca"]).unwrap_or(&args);
+            match names.iter().find(|a| a.starts_with('-') || a.contains(':')) {
+                Some(bad) => Err(format!("gen-certs.sh does not take {bad}")),
+                None => Ok(()),
+            }
+        }
+        "openssl" if args == ["rand", "-hex", "32"] => Ok(()),
+        "ln" if matches!(args[..], ["-s" | "-sf", _, _]) => Ok(()),
+        "cd" if args.len() == 1 => Ok(()),
+        "umask" if args == ["077"] => Ok(()),
+        "rustup" if args.starts_with(&["target", "add"]) => Ok(()),
+        _ => Err(format!(
+            "the test does not know how to check '{}'",
+            words.join(" ")
+        )),
+    }
+}
+
+/// Targets of man/Makefile, and settings for it.
+fn check_make(args: &[&str]) -> Result<(), String> {
+    let makefile = read("man/Makefile");
+    for target in args.iter().filter(|a| !a.contains('=')) {
+        let rule = format!("{target}:");
+        if !makefile.lines().any(|line| line.starts_with(&rule)) {
+            return Err(format!("man/Makefile has no target {target}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_cargo(args: &[&str]) -> Result<(), String> {
+    let known = ["build", "check", "clippy", "fmt", "new", "run", "test"];
+    if !args.first().is_some_and(|a| known.contains(a)) {
+        return Err("unknown cargo command".into());
+    }
+    for pair in args.windows(2) {
+        if let ["-p" | "--bin", name] = pair {
+            if !root().join("crates").join(name).is_dir() {
+                return Err(format!("there is no crate {name}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_cli(words: &[String]) -> Result<(), String> {
+    let matches = match Cli::command().try_get_matches_from(words) {
+        Ok(matches) => matches,
+        Err(e) if e.use_stderr() => return Err(e.to_string()),
+        // --help and --version
+        Err(_) => return Ok(()),
+    };
+    let cli = Cli::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+    let given = matches.subcommand().ok_or("no command")?.1;
+    let failed = |e: anyhow::Error| format!("{e:#}");
+    match cli.command {
+        Commands::Test {
+            test,
+            api_port,
+            api_token,
+            cpus: _,
+            output: _,
+        } => {
+            let spec = test.into_spec(given).map_err(failed)?;
+            crate::commands::test::check(spec, api_port.is_some(), &api_token)
+                .map_err(|f| failed(f.error))?;
+            if api_port.is_some() {
+                api_token.load().map_err(failed)?;
+            }
+        }
+        Commands::Leader {
+            workers,
+            test,
+            _cpus: _,
+            output: _,
+            agents,
+            allow_unencrypted_target_key,
+            metrics_port,
+            metrics_access,
+        } => {
+            let spec = test.into_spec(given).map_err(failed)?;
+            let checked = crate::commands::leader::check(
+                spec,
+                &workers,
+                agents,
+                allow_unencrypted_target_key,
+                metrics_port,
+                metrics_access,
+            )
+            .map_err(|f| failed(f.error))?;
+            let is_protected = checked.tls.is_some() || checked.token.is_some();
+            check_workers(&workers, is_protected)?;
+        }
+        Commands::Agent {
+            listen,
+            access,
+            metrics_access,
+            exposure,
+            node_id: _,
+            cores: _,
+            metrics_port: _,
+            cpus: _,
+            isolate_cpus: _,
+        } => {
+            let metrics_token = metrics_access.load().map_err(failed)?;
+            let access = access.load(exposure, metrics_token).map_err(failed)?;
+            check_listen(&access, &listen)?;
+        }
+        Commands::LeaderServer {
+            listen,
+            workers,
+            metrics_access,
+            agents,
+            access,
+            exposure,
+            results_dir: _,
+            max_results: _,
+            metrics_port: _,
+            no_submitted_metrics_url: _,
+            external_metrics_url: _,
+            external_metrics_field: _,
+        } => {
+            let metrics_token = metrics_access.load().map_err(failed)?;
+            let access = access
+                .load(exposure, metrics_token.clone())
+                .map_err(failed)?;
+            let (tls, token) = agents
+                .load(&workers, metrics_token.as_ref())
+                .map_err(failed)?;
+            check_listen(&access, &listen)?;
+            check_workers(&workers, tls.is_some() || token.is_some())?;
+        }
+    }
+    Ok(())
+}
+
+/// Agents without a token or certificates only accept leaders on their machine.
+fn check_workers(workers: &[String], is_protected: bool) -> Result<(), String> {
+    match workers.iter().find(|w| !is_local(w)) {
+        Some(remote) if !is_protected => Err(format!(
+            "the agent {remote} is on another machine, and would not listen for a leader \
+             without a token or certificates"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the service would be allowed to listen there.
+fn check_listen(access: &netanvil_serve::Access, listen: &str) -> Result<(), String> {
+    // Any free port will do, what counts is the address.
+    let address = match listen.rsplit_once(':') {
+        Some((host, _)) => format!("{host}:0"),
+        None => "0".into(),
+    };
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied};
+    match access.listen(&address) {
+        // Other errors come from the address not being one of this machine.
+        Err(e) if matches!(e.kind(), PermissionDenied | InvalidInput) => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API requests
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Api {
+    Control,
+    Agent,
+    Leader,
+}
+
+/// The services that have a route. A segment in braces stands for anything, and
+/// so does one that the documentation leaves open with `...` or `<...>`.
+fn services(method: &str, path: &str) -> Vec<(Api, netanvil_serve::Role)> {
+    let routes = [
+        (Api::Control, netanvil_api::server::route_list()),
+        (Api::Agent, netanvil_agent::server::route_list()),
+        (Api::Leader, netanvil_distributed::leader_api::route_list()),
+    ];
+    let is_open = |s: &str| s.starts_with('{') || s.starts_with('<') || s == "...";
+    let same = |route: &str| {
+        let (route, path): (Vec<_>, Vec<_>) =
+            (route.split('/').collect(), path.split('/').collect());
+        route.len() == path.len()
+            && route
+                .iter()
+                .zip(&path)
+                .all(|(a, b)| a == b || is_open(a) || is_open(b))
+    };
+    routes
+        .iter()
+        .flat_map(|(api, routes)| routes.iter().map(move |route| (*api, route)))
+        .filter(|(_, route)| route.method.as_str() == method && same(route.path))
+        .map(|(api, route)| (api, route.role))
+        .collect()
+}
+
+fn check_curl(args: &[&str]) -> Result<(), String> {
+    let (mut method, mut url, mut body) = (None, None, None);
+    let (mut is_json, mut has_token, mut has_certificate) = (false, false, false);
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        let mut value = || args.next().copied().ok_or(format!("{arg} needs a value"));
+        match arg {
+            "-X" => method = Some(value()?),
+            "-d" => body = Some(value()?),
+            "-H" => {
+                let header = value()?.to_ascii_lowercase();
+                is_json |= header == "content-type: application/json";
+                has_token |= header.starts_with("authorization: bearer ");
+            }
+            "--cert" => has_certificate = value().map(|_| true)?,
+            "--key" | "--cacert" => drop(value()?),
+            "-s" | "-sS" | "-f" => {}
+            _ if arg.starts_with("http") && url.is_none() => url = Some(arg),
+            _ => return Err(format!("the test does not know the curl argument {arg}")),
+        }
+    }
+    let url = url.ok_or("no URL")?;
+    let rest = url.split_once("://").ok_or("no scheme")?.1;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = format!("/{}", path.split('?').next().unwrap_or_default());
+    let method = method.unwrap_or(if body.is_some() { "POST" } else { "GET" });
+    let services = services(method, &path);
+    if services.is_empty() {
+        return Err(format!("no API has {method} {path}"));
+    }
+    let needs_credentials = services
+        .iter()
+        .all(|(_, role)| *role == netanvil_serve::Role::Control);
+    if needs_credentials && !is_local(host) && !has_token && !has_certificate {
+        return Err(format!(
+            "{host} is another machine, where {path} needs a token or a certificate"
+        ));
+    }
+    let Some(body) = body else {
+        return match method {
+            "PUT" => Err("a PUT request needs a body".into()),
+            _ => Ok(()),
+        };
+    };
+    if !is_json {
+        return Err("a body needs -H 'Content-Type: application/json'".into());
+    }
+    services
+        .iter()
+        .try_for_each(|(api, _)| check_body(*api, &path, body))
+}
+
+fn check_body(api: Api, path: &str, body: &str) -> Result<(), String> {
+    use netanvil_proto::messages::{
+        PushSignalRequest, UpdateMetadataRequest, UpdateTargetsRequest,
+    };
+    let last = path.rsplit('/').next().unwrap_or_default();
+    match (api, last) {
+        (Api::Leader, "tests") => check_json("TestSpec", body),
+        (Api::Agent, "start") => check_json("TestConfig", body),
+        (_, "rate" | "hold") => {
+            let value = parse::<serde_json::Value>(body)?;
+            let rps = value["rps"].as_f64().ok_or("missing 'rps' field")?;
+            netanvil_types::check_rps("rps", rps).map_err(|e| e.to_string())
+        }
+        (_, "signal") => parse::<PushSignalRequest>(body).map(drop),
+        (_, "targets") => parse::<UpdateTargetsRequest>(body).map(drop),
+        (_, "headers") => parse::<UpdateMetadataRequest>(body).map(drop),
+        (_, "controller") => {
+            let value = parse::<serde_json::Value>(body)?;
+            value["action"]
+                .as_str()
+                .map(drop)
+                .ok_or("missing 'action' field".into())
+        }
+        _ => Err(format!("the test does not know the body of {path}")),
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))
+}
+
+/// Read and check a JSON example as the program does.
+fn check_json(kind: &str, json: &str) -> Result<(), String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    match kind {
+        "TestSpec" => {
+            let config = parse::<TestSpec>(json)?
+                .into_config()
+                .map_err(|e| text(&e))?;
+            config.validate().map_err(|e| text(&e))?;
+            let policy = SubmissionPolicy::for_leader(None, true);
+            policy.check(&config).map_err(|e| text(&e))
+        }
+        "TestConfig" => parse::<TestConfig>(json)?.validate().map_err(|e| text(&e)),
+        "RateConfig" => parse::<RateConfig>(json)?.validate().map_err(|e| text(&e)),
+        _ => Err(format!(
+            "the test does not know the JSON type '{kind}' (TestSpec, TestConfig or RateConfig)"
+        )),
+    }
+}
+
+/// File, line, type and text of every JSON example.
+fn json_examples() -> Vec<(String, usize, String, String)> {
+    let mut examples = Vec::new();
+    for file in markdown() {
+        for block in code_blocks(&read(&file)).0 {
+            if is_json(&block) {
+                // jsonc has comments.
+                let is_comment = |l: &&String| l.trim_start().starts_with("//");
+                let lines: Vec<_> = block.lines.iter().filter(|l| !is_comment(l)).collect();
+                let text: Vec<_> = lines.into_iter().map(String::as_str).collect();
+                examples.push((file.clone(), block.line, block.kind, text.join("\n")));
+            }
+        }
+    }
+    for file in manual_pages() {
+        for Indented { comment, lines, .. } in indented_blocks(&read(&file)) {
+            let kind = comment.strip_prefix("json:").map(str::trim);
+            let is_json = lines[0].1.trim_start().starts_with(['{', '[']);
+            if kind.is_some() || is_json {
+                let line = lines[0].0;
+                let text: Vec<_> = lines.into_iter().map(|(_, text)| text).collect();
+                let kind = kind.unwrap_or_default().to_string();
+                examples.push((file.clone(), line, kind, text.join("\n")));
+            }
+        }
+    }
+    examples
+}
+
+/// What `--rate-config` gets in the examples: the one that the manual shows.
+fn rate_config_example() -> String {
+    let example = json_examples()
+        .into_iter()
+        .find(|(_, _, kind, _)| kind == "RateConfig");
+    example.expect("no RateConfig example").3
+}
+
+fn report(what: &str, failures: Vec<String>) {
+    assert!(
+        failures.is_empty(),
+        "{} {what}:\n\n{}\n",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------
+
+/// A README next to plugin scripts runs those.
+fn check_scripts_exist(file: &str, command: &str) -> Result<(), String> {
+    let Some(dir) = file.strip_suffix("/scripts/README.md") else {
+        return Ok(());
+    };
+    let dir = root().join(dir).join("scripts");
+    let words: Vec<_> = command.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair[0] == "--plugin" && !pair[1].ends_with(".wasm") && !dir.join(pair[1]).is_file() {
+            return Err(format!("there is no script {}", pair[1]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn code_that_is_not_checked_is_no_command() {
+    let mut failures = Vec::new();
+    let mut used = BTreeSet::new();
+    for file in markdown() {
+        let text = read(&file);
+        let (blocks, indented) = code_blocks(&text);
+        let unchecked = blocks
+            .iter()
+            .filter(|block| !is_shell(block) && !is_json(block))
+            .flat_map(|block| (block.line..).zip(block.lines.iter().map(String::as_str)));
+        for (number, line) in unchecked.chain(indented) {
+            if !line.contains("netanvil-") && !line.contains("curl") {
+                continue;
+            }
+            let known = NOT_COMMANDS
+                .iter()
+                .position(|(f, part, _)| *f == file && line.contains(part));
+            match known {
+                Some(i) => drop(used.insert(i)),
+                None => failures.push(format!(
+                    "{file}:{number}: {}\n    put commands into a ```sh block, or list the line \
+                     in NOT_COMMANDS",
+                    line.trim()
+                )),
+            }
+        }
+    }
+    assert_eq!(
+        used.len(),
+        NOT_COMMANDS.len(),
+        "an entry of NOT_COMMANDS matches no line"
+    );
+    report("lines look like commands that are not checked", failures);
+}
+
+#[test]
+fn example_commands_work() {
+    let fixtures = Fixtures::new();
+    let examples = examples();
+    // A change of format must not let all examples pass unseen.
+    let mut expected = manual_pages();
+    expected.push("README.md".into());
+    for file in expected {
+        assert!(
+            examples.iter().any(|e| e.file == file),
+            "{file}: no example found"
+        );
+    }
+
+    let mut failures = Vec::new();
+    let mut used = BTreeSet::new();
+    for Example { file, line, text } in &examples {
+        let result = match lex(text) {
+            Ok(commands) => commands
+                .iter()
+                .try_for_each(|words| check_command(words, &fixtures)),
+            Err(LexError::Open) => Err("a quote or $( is not closed".into()),
+            Err(LexError::Unknown(what)) => Err(what),
+        };
+        let result = result.and_then(|()| check_scripts_exist(file, text));
+        let wrong = EXPECTED_TO_FAIL
+            .iter()
+            .position(|(f, part, ..)| f == file && text.contains(part));
+        let problem = match (result, wrong) {
+            (Ok(()), None) => continue,
+            (Err(message), None) => message,
+            (result, Some(i)) => {
+                used.insert(i);
+                let (_, _, expected, reason) = EXPECTED_TO_FAIL[i];
+                match result {
+                    Err(message) if message.contains(expected) => continue,
+                    other => format!("has to fail with '{expected}' ({reason}), got {other:?}"),
+                }
+            }
+        };
+        let problem = problem.trim().replace('\n', "\n    ");
+        failures.push(format!("{file}:{line}: {text}\n    {problem}"));
+    }
+    assert_eq!(
+        used.len(),
+        EXPECTED_TO_FAIL.len(),
+        "an entry of EXPECTED_TO_FAIL matches no example"
+    );
+    report("examples do not work", failures);
+}
+
+#[test]
+fn json_examples_are_valid() {
+    let examples = json_examples();
+    assert!(!examples.is_empty());
+    let failures = examples.iter().filter_map(|(file, line, kind, text)| {
+        let error = check_json(kind, text).err()?;
+        Some(format!("{file}:{line}: JSON example\n    {error}"))
+    });
+    report("JSON examples are wrong", failures.collect());
+}
+
+#[test]
+fn endpoints_in_the_documentation_exist() {
+    let mut failures = Vec::new();
+    let mut found = 0;
+    for file in markdown().into_iter().chain(manual_pages()) {
+        // Code blocks show requests to targets, and curl commands are checked
+        // as examples.
+        let mut in_code = false;
+        for (i, line) in read(&file).lines().enumerate() {
+            in_code ^= fence(line).is_some();
+            if in_code {
+                continue;
+            }
+            let line = unescape(line);
+            let words: Vec<_> = line
+                .split(|c: char| c.is_whitespace() || "`*|()".contains(c))
+                .filter(|w| !w.is_empty())
+                .collect();
+            for pair in words.windows(2) {
+                let (mut method, mut path) = (pair[0], pair[1]);
+                // In tables, the path comes first.
+                if path.starts_with(['G', 'P', 'D']) && method.starts_with('/') {
+                    std::mem::swap(&mut method, &mut path);
+                }
+                let method = method.trim_start_matches('_');
+                if !["GET", "PUT", "POST", "DELETE"].contains(&method) || !path.starts_with('/') {
+                    continue;
+                }
+                let path = match path.ends_with("...") {
+                    true => path,
+                    false => path.trim_end_matches([',', '.', ':', ';', '_']),
+                };
+                found += 1;
+                if services(method, path).is_empty() {
+                    failures.push(format!("{file}:{}: no API has {method} {path}", i + 1));
+                }
+            }
+        }
+    }
+    assert!(found > 0);
+    report("endpoints do not exist", failures);
+}
+
+/// Options that a manual page mentions which are those of another command.
+const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
+    ("man/netanvil-cli-leader.1.scd", "--artifact-dir", "agent"),
+    ("man/netanvil-cli-leader.1.scd", "--cpu-layout", "agent"),
+    ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
+];
+
+fn options(command: &clap::Command) -> BTreeSet<String> {
+    let args = command.get_arguments().filter(|arg| !arg.is_hide_set());
+    args.filter_map(|arg| arg.get_long())
+        .map(|long| format!("--{long}"))
+        .collect()
+}
+
+/// The options that a page names, and whether it names a group like `--ramp-*`.
+fn named_options(text: &str) -> BTreeSet<(usize, String, bool)> {
+    let mut named = BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = unescape(line);
+        for (start, _) in line.match_indices("--") {
+            let before = line[..start].chars().next_back();
+            let rest = &line[start + 2..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if before == Some('-') || !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+                continue;
+            }
+            let is_group = name.ends_with('-');
+            named.insert((i + 1, format!("--{name}"), is_group));
+        }
+    }
+    named
+}
+
+/// The pages that other pages refer to for groups of options.
+const REFERENCES: &[&str] = &[
+    "man/netanvil-protocols.7.scd",
+    "man/netanvil-rate-control.7.scd",
+];
+
+/// The lines of a page before its examples: that an example uses an option does
+/// not describe it.
+fn description(page: &str) -> impl Iterator<Item = &str> {
+    page.lines().take_while(|line| *line != "# EXAMPLES")
+}
+
+/// Whether a line is the heading of an entry for the option, alone or among
+/// others, as in `*--a* _N_, *--b* _N_`. A sentence that begins with an option
+/// goes on in words, and is no heading.
+fn has_entry(page: &str, option: &str) -> bool {
+    let entry = format!("*{option}*");
+    description(page).any(|line| {
+        line.starts_with("*-") && line.ends_with(['*', '_', ')']) && unescape(line).contains(&entry)
+    })
+}
+
+/// Whether the option is in an indented list, such as `*TCP*: *--a*, *--b*`.
+fn is_listed(page: &str, option: &str) -> bool {
+    let entry = format!("*{option}*");
+    description(page).any(|line| line.starts_with("\t*") && unescape(line).contains(&entry))
+}
+
+#[test]
+fn manual_pages_name_all_options_and_no_others() {
+    let mut cli = Cli::command();
+    cli.build();
+    let server = netanvil_test_servers::cli::command();
+    let all_of = |command: &clap::Command| {
+        let mut all = options(command);
+        for sub in command.get_subcommands() {
+            all.extend(options(sub));
+        }
+        all
+    };
+    let of = |name: &str| options(cli.find_subcommand(name).unwrap());
+    let test_and_leader: BTreeSet<_> = of("test").union(&of("leader")).cloned().collect();
+
+    // Page, what has to be in it, and what may be.
+    let mut pages = vec![
+        ("man/netanvil-cli.1.scd", options(&cli), all_of(&cli)),
+        (
+            "man/netanvil-test-server.1.scd",
+            all_of(&server),
+            all_of(&server),
+        ),
+        (
+            "man/netanvil-protocols.7.scd",
+            BTreeSet::new(),
+            test_and_leader.clone(),
+        ),
+        (
+            "man/netanvil-rate-control.7.scd",
+            BTreeSet::new(),
+            test_and_leader,
+        ),
+    ];
+    let commands = ["test", "agent", "leader", "leader-server"];
+    let names: Vec<_> = commands
+        .iter()
+        .map(|name| format!("man/netanvil-cli-{name}.1.scd"))
+        .collect();
+    for (name, page) in commands.iter().zip(&names) {
+        // --debug is in netanvil-cli(1).
+        let mut required = of(name);
+        required.remove("--debug");
+        required.remove("--help");
+        let mut allowed = of(name);
+        // It says which fields of a test are which options.
+        if *name == "leader-server" {
+            allowed.extend(of("leader"));
+        }
+        pages.push((page.as_str(), required, allowed));
+    }
+    let listed: BTreeSet<_> = pages.iter().map(|(page, ..)| page.to_string()).collect();
+    assert_eq!(
+        listed,
+        manual_pages().into_iter().collect(),
+        "a new manual page, or one for a new command, has to be added here"
+    );
+    for sub in cli.get_subcommands().filter(|c| c.get_name() != "help") {
+        assert!(commands.contains(&sub.get_name()), "{sub} has no page");
+    }
+
+    let mut failures = Vec::new();
+    for (page, required, mut allowed) in pages {
+        allowed.extend(["--help".into(), "--version".into(), "--debug".into()]);
+        let text = read(page);
+        let named = named_options(&text);
+        for option in required {
+            let is_built_in = option == "--help" || option == "--version";
+            // A mention is not enough: it takes an entry here, or a place
+            // in a list that refers to a page with the entry.
+            let is_described = has_entry(&text, &option)
+                || is_listed(&text, &option)
+                    && REFERENCES.iter().any(|p| has_entry(&read(p), &option));
+            if !is_built_in && !is_described {
+                failures.push(format!("{page}: {option} is missing"));
+            }
+        }
+        for (line, name, is_group) in &named {
+            let exists = if *is_group {
+                allowed.iter().any(|option| option.starts_with(name))
+            } else {
+                allowed.contains(name)
+            };
+            let elsewhere = OF_ANOTHER_COMMAND.iter().any(|(p, option, command)| {
+                *p == page && option == name && of(command).contains(name)
+            });
+            if !exists && !elsewhere {
+                failures.push(format!("{page}:{line}: {name} is no option here"));
+            }
+        }
+    }
+    report("problems with options in manual pages", failures);
+}

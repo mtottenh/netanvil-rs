@@ -2,7 +2,7 @@
 
 use std::io;
 
-/// Upper bound for [`socket_budget`]. By default there are 28k local ports.
+/// Upper bound for [`socket_budget`].
 const MAX_SOCKETS: usize = 4096;
 
 /// How many connections each of `workers` I/O workers may hold open: half of
@@ -15,15 +15,26 @@ pub fn connection_budget(workers: usize) -> usize {
     share(limit().map_or(1024, |limit| limit.rlim_cur), workers)
 }
 
-/// Like [`connection_budget`], for UDP sockets that each take a local port.
-pub fn socket_budget(workers: usize) -> usize {
-    connection_budget(workers).min(MAX_SOCKETS)
+/// Like [`connection_budget`], for UDP sockets that each take one of the local
+/// ports of this machine, if it is known how many there are. A tenth of them is
+/// left to other programs.
+pub fn socket_budget(workers: usize, local_ports: Option<usize>) -> usize {
+    let ports = local_ports.map_or(usize::MAX, |n| (n - n / 10) / workers.max(1));
+    connection_budget(workers)
+        .min(MAX_SOCKETS)
+        .min(ports)
+        .max(1)
 }
 
 fn share(descriptors: libc::rlim_t, workers: usize) -> usize {
     let descriptors = usize::try_from(descriptors).unwrap_or(usize::MAX);
     // Without any connection, a worker could not do anything at all.
     (descriptors / 2 / workers.max(1)).max(1)
+}
+
+/// How many file descriptors this process may have, if that is known.
+pub fn descriptor_limit() -> Option<u64> {
+    limit().ok().map(|limit| limit.rlim_cur)
 }
 
 /// Raise the soft limit on file descriptors to the hard limit. Returns the
@@ -76,7 +87,7 @@ mod tests {
 
     #[test]
     fn budget_does_not_depend_on_the_affinity_of_the_caller() {
-        let budgets = || (connection_budget(4), socket_budget(4));
+        let budgets = || (connection_budget(4), socket_budget(4, None));
         let before = budgets();
         let pinned = std::thread::spawn(move || {
             let cpu = netanvil_topology::current_cpu().unwrap();
@@ -85,6 +96,14 @@ mod tests {
         });
         assert_eq!(pinned.join().unwrap(), before);
         assert!(before.1 <= MAX_SOCKETS);
+    }
+
+    #[test]
+    fn workers_do_not_use_up_the_local_ports() {
+        for (ports, workers, expected) in [(100, 1, 90), (100, 7, 12), (9, 64, 1), (0, 1, 1)] {
+            assert_eq!(socket_budget(workers, Some(ports)), expected);
+        }
+        assert_eq!(socket_budget(4, Some(1 << 30)), socket_budget(4, None));
     }
 
     #[test]

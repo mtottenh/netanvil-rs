@@ -6,9 +6,9 @@ The `netanvil-types` crate provides the foundational types, traits, and error de
 
 ## Related Design Documents
 
-- [System Design Overview](../../SystemsDesign.md) - Core trait definitions (Section 2)
-- [Architecture Patterns](../../section-1-architecture.md) - Type design principles
-- [Distributed Types](../../section-4-2-distributed-coordination-design.md) - Distributed system types
+- [System Design Overview](../../design/SystemsDesign.md) - Core trait definitions (Section 2)
+- [Architecture Patterns](../../design/section-1-architecture.md) - Type design principles
+- [Distributed Types](../../design/section-4-2-distributed-coordination-design.md) - Distributed system types
 
 ## Key Components
 

@@ -43,6 +43,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// schedule. Leaves room to start the timer thread.
 const START_LEAD: Duration = Duration::from_millis(5);
 
+/// Told which CPUs the threads of a test get.
+pub type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
+
 /// Optional connections between a test run and its surroundings.
 #[derive(Default)]
 pub struct TestOptions {
@@ -71,6 +74,8 @@ pub struct TestOptions {
     /// Invoked when no more requests are sent and the wait for outstanding
     /// ones begins.
     pub on_drain: Option<Box<dyn FnOnce()>>,
+    /// Invoked before the threads are started.
+    pub on_layout: Option<LayoutCallback>,
 }
 
 /// Builder for configuring and running a load test with any protocol.
@@ -201,6 +206,12 @@ where
         self
     }
 
+    /// Set a callback for the CPUs that the threads get.
+    pub fn on_layout(mut self, callback: impl FnOnce(&CoreLayout) + 'static) -> Self {
+        self.options.on_layout = Some(Box::new(callback));
+        self
+    }
+
     /// Build and run the test. Blocks until completion.
     ///
     /// Fails if the configuration is unusable, if the workers do not get ready
@@ -217,9 +228,13 @@ where
             send_permit,
             on_window,
             on_drain,
+            on_layout,
         } = self.options;
         let config = self.config;
         let plan = Plan::new(&config, external_commands.is_some())?;
+        if let Some(callback) = on_layout {
+            callback(plan.layout());
+        }
 
         // The controller comes first: if it cannot be built, no thread has to
         // be cleaned up. Its clock stands still until the schedule starts.

@@ -21,7 +21,7 @@ pub(crate) struct Elapsed;
 pub(crate) struct Deadlines {
     limit: Duration,
     queue: RefCell<Queue>,
-    /// The task that waits for the next deadline has been started.
+    /// There is a task that waits for the next deadline.
     is_watched: Cell<bool>,
 }
 
@@ -47,13 +47,13 @@ impl Deadlines {
         let Some(deadline) = Instant::now().checked_add(self.limit) else {
             return Ok(future.await);
         };
-        if !self.is_watched.replace(true) {
-            tasks.spawn(self.clone().watch());
-        }
         let entry = Entry {
             queue: &self.queue,
             key: self.queue.borrow_mut().push(deadline),
         };
+        if !self.is_watched.replace(true) {
+            tasks.spawn(self.clone().watch());
+        }
         poll_fn(|cx| match future.as_mut().poll(cx) {
             Poll::Ready(output) => Poll::Ready(Ok(output)),
             Poll::Pending => entry.poll_expired(cx).map(|()| Err(Elapsed)),
@@ -61,16 +61,18 @@ impl Deadlines {
         .await
     }
 
+    /// Expire requests until there are none. Every round either sleeps or ends
+    /// one, so this also ends if the limit is shorter than a round takes.
     async fn watch(self: Rc<Self>) {
         loop {
-            let first = self.queue.borrow().first_deadline();
-            // Without any request, the next one to expire has yet to start.
-            let next = first.or_else(|| Instant::now().checked_add(self.limit));
-            let Some(next) = next else { return };
+            let Some(next) = self.queue.borrow().first_deadline() else {
+                break;
+            };
             compio::time::sleep_until(next).await;
             // By now, that request is usually done and another one the oldest.
             self.queue.borrow_mut().expire(Instant::now());
         }
+        self.is_watched.set(false);
     }
 }
 
@@ -245,6 +247,25 @@ mod tests {
         assert!(limits.limit(&tasks, work).await.is_err());
         assert!(limits.queue.borrow().slots.is_empty());
         tasks.close();
+    }
+
+    #[test]
+    fn a_limit_shorter_than_anything_does_not_block_the_thread() {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = compio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let tasks = Rc::<Tasks>::default();
+                let limits = Deadlines::new(Duration::from_nanos(1));
+                for _ in 0..3 {
+                    let work = pin!(pending::<()>());
+                    assert!(limits.limit(&tasks, work).await.is_err());
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            done_tx.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(20)).unwrap();
     }
 
     #[compio::test]

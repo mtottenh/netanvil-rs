@@ -46,7 +46,7 @@ impl Threads {
         while self.running > 0 {
             let Some(exit) = self.next_exit(deadline) else {
                 return Err(NetAnvilError::Engine(format!(
-                    "{} threads did not stop in time",
+                    "{} threads did not stop in time, maybe because a plugin call does not return",
                     self.running
                 )));
             };

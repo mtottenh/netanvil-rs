@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::coordinator::ProgressUpdate;
 use crate::result::TestResult;
-use netanvil_types::{SaturationAssessment, SaturationInfo, ServerSignal};
+use netanvil_types::{ClientSignal, SaturationAssessment, SaturationInfo, ServerSignal};
 
 /// A formatted report of test results.
 ///
@@ -283,7 +283,10 @@ impl fmt::Display for ProgressLine<'_> {
 
 /// `None` if there is nothing to complain about.
 fn describe_assessment(s: &SaturationInfo) -> Option<String> {
-    const CLIENT: &str = "CLIENT SATURATED — add more cores or nodes";
+    let client = format!(
+        "CLIENT SATURATED — {}",
+        ClientSignal::describe_all(&s.client_signals)
+    );
     let server = if s.only_in_flight_limit() {
         "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
          were unanswered; if the server is just slow, raise --max-in-flight"
@@ -294,9 +297,9 @@ fn describe_assessment(s: &SaturationInfo) -> Option<String> {
     };
     match s.assessment {
         SaturationAssessment::Healthy => None,
-        SaturationAssessment::ClientSaturated => Some(CLIENT.to_string()),
+        SaturationAssessment::ClientSaturated => Some(client),
         SaturationAssessment::ServerSaturated => Some(server),
-        SaturationAssessment::BothSaturated => Some(format!("{CLIENT}\n{:19}{server}", "")),
+        SaturationAssessment::BothSaturated => Some(format!("{client}\n{:19}{server}", "")),
     }
 }
 

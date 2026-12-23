@@ -5,7 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
-use netanvil_types::{MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal};
+use netanvil_types::{
+    ClientSignal, MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal,
+};
 
 use crate::timer_thread::TimerStats;
 
@@ -65,12 +67,33 @@ fn achievement(requests: u64, expected: f64) -> f64 {
     (requests as f64 / expected).min(2.0)
 }
 
+/// Time a worker may be late with a report before it counts as unresponsive.
+const REPORT_GRACE: Duration = Duration::from_millis(500);
+
+/// Ticks after a worker was unresponsive that still show the consequences:
+/// answers that waited for it look slow, and requests have timed out.
+const TICKS_TO_RECOVER: u32 = 2;
+
 /// What is in flight at a worker, as of its latest report. Kept apart from the
 /// aggregates, because a gauge must not be summed over time.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct WorkerLoad {
     in_flight: u64,
     capacity: u64,
+    reported_at: Instant,
+}
+
+/// Whether the numbers can be blamed on the server.
+#[derive(Default)]
+struct Responsiveness {
+    /// Workers are unresponsive now.
+    failing: bool,
+    /// Ticks for which the server is not judged.
+    unclear_ticks: u32,
+    /// Workers were unresponsive since the end of the warmup.
+    failed: bool,
+    /// What was held against the server while all workers were responsive.
+    server_signals: Vec<ServerSignal>,
 }
 
 /// Compares the load that was due with the one that was generated, tick by tick
@@ -79,6 +102,7 @@ pub(crate) struct SaturationDetector {
     workers: Vec<WorkerLoad>,
     recent: RecentLoad,
     stall: StallDetector,
+    responsiveness: Responsiveness,
     /// Total rate that the timer thread follows.
     target: f64,
     last_tick: Instant,
@@ -109,9 +133,17 @@ impl SaturationDetector {
         control_interval: Duration,
     ) -> Self {
         Self {
-            workers: vec![WorkerLoad::default(); num_workers],
+            workers: vec![
+                WorkerLoad {
+                    in_flight: 0,
+                    capacity: 0,
+                    reported_at: start,
+                };
+                num_workers
+            ],
             recent: RecentLoad::new(control_interval * 3, start),
             stall: StallDetector::default(),
+            responsiveness: Responsiveness::default(),
             target: 0.0,
             last_tick: start,
             end: start.checked_add(test_duration),
@@ -139,6 +171,7 @@ impl SaturationDetector {
 
     pub fn end_warmup(&mut self, timer: &TimerStats) {
         self.warmup_dropped = Some(timer.dropped.load(Ordering::Relaxed));
+        self.responsiveness.failed = false;
     }
 
     /// A worker has reported.
@@ -146,6 +179,7 @@ impl SaturationDetector {
         self.workers[worker] = WorkerLoad {
             in_flight: report.in_flight_count,
             capacity: report.in_flight_capacity,
+            reported_at: Instant::now(),
         };
     }
 
@@ -184,12 +218,16 @@ impl SaturationDetector {
 
         let dispatched = timer.dispatched.load(Ordering::Relaxed);
         let dropped = timer.dropped.load(Ordering::Relaxed);
+        let longest_silence = 2 * self.report_interval + REPORT_GRACE;
+        let responsive =
+            |w: &WorkerLoad| now.saturating_duration_since(w.reported_at) <= longest_silence;
         let mut load = Load {
             expected,
             dispatched: dispatched - self.dispatched,
             dropped: dropped - self.dropped,
             ..self.in_flight_load()
         };
+        let unresponsive = !self.workers.iter().all(responsive);
         (self.dispatched, self.dropped) = (dispatched, dropped);
         let service_p99 = total.service_time_histogram().value_at_quantile(0.99);
         load.stalled = self.stall.is_stalled(
@@ -200,10 +238,29 @@ impl SaturationDetector {
             self.report_interval,
         );
 
-        let info = SaturationInfo {
+        let responsiveness = &mut self.responsiveness;
+        responsiveness.failing = unresponsive;
+        if unresponsive {
+            responsiveness.failed = true;
+            responsiveness.unclear_ticks = TICKS_TO_RECOVER + 1;
+        }
+        let mut info = SaturationInfo {
             rate_achievement: self.recent.achievement(),
             ..assess(&load, tick)
         };
+        if unresponsive {
+            info.client_signals.push(ClientSignal::UnresponsiveWorker);
+        }
+        if responsiveness.unclear_ticks > 0 {
+            responsiveness.unclear_ticks -= 1;
+            info.server_signals.clear();
+        }
+        for signal in &info.server_signals {
+            if !responsiveness.server_signals.contains(signal) {
+                responsiveness.server_signals.push(*signal);
+            }
+        }
+        let info = concluded(info);
         self.log_transition(&info, tick.total_errors());
         self.warn_about_in_flight_limit(&info);
         info
@@ -227,10 +284,20 @@ impl SaturationDetector {
             // `stalled` is not set: what was never answered has been abandoned.
             ..self.in_flight_load()
         };
-        let info = SaturationInfo {
+        let mut info = SaturationInfo {
             rate_achievement: achievement(counts.requests, self.expected),
             ..assess(&load, total)
         };
+        let responsiveness = &self.responsiveness;
+        if responsiveness.failed {
+            info.client_signals.push(ClientSignal::UnresponsiveWorker);
+            // The totals include the consequences.
+            info.server_signals.retain(|signal| match signal {
+                ServerSignal::Unfinished => !responsiveness.failing,
+                signal => responsiveness.server_signals.contains(signal),
+            });
+        }
+        let info = concluded(info);
         self.warn_about_in_flight_limit(&info);
         info
     }
@@ -259,6 +326,7 @@ impl SaturationDetector {
         tracing::warn!(
             assessment = ?info.assessment,
             server_signals = ?info.server_signals,
+            client_signals = ?info.client_signals,
             ?previous,
             backpressure_ratio = info.backpressure_ratio,
             scheduling_delay_mean_ns = info.scheduling_delay_mean_ns,
@@ -332,9 +400,12 @@ impl StallDetector {
         max_age: Duration,
     ) -> bool {
         if tick.total_requests() > 0 {
+            self.waiting = None;
+        }
+        // Failures have no service time.
+        if !tick.service_time_histogram().is_empty() {
             let p99_ns = tick.service_time_histogram().value_at_quantile(0.99);
             self.last_service_time = Some(Duration::from_nanos(p99_ns));
-            self.waiting = None;
         }
         if load.in_flight == 0 {
             self.waiting = None;
@@ -360,7 +431,7 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
     let requests = metrics.total_requests();
     let mean = |sum: u64| sum.checked_div(requests).unwrap_or(0);
 
-    let info = SaturationInfo {
+    let mut info = SaturationInfo {
         backpressure_drops: load.dropped,
         backpressure_ratio: ratio(load.dropped, load.dispatched + load.dropped),
         timer_lag_mean_ns: mean(metrics.timer_lag_sum_ns()),
@@ -382,8 +453,15 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         in_flight_count: load.in_flight,
         in_flight_capacity: load.in_flight_capacity,
         server_signals: server_signals(load, metrics),
+        client_signals: Vec::new(),
     };
-    let client = client_is_behind(load, &info);
+    info.client_signals = client_signals(load, &info, metrics);
+    concluded(info)
+}
+
+/// Draw the conclusion from the signals.
+fn concluded(info: SaturationInfo) -> SaturationInfo {
+    let client = !info.client_signals.is_empty();
     let server = !info.server_signals.is_empty();
     SaturationInfo {
         assessment: match (client, server) {
@@ -399,16 +477,29 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
 /// The client is behind if it does not start requests on schedule. Requests
 /// that were started but have not completed are not its fault, so completions
 /// play no part in this.
-fn client_is_behind(load: &Load, info: &SaturationInfo) -> bool {
+fn client_signals(
+    load: &Load,
+    info: &SaturationInfo,
+    metrics: &AggregateMetrics,
+) -> Vec<ClientSignal> {
     let attempted = (load.dispatched + load.dropped) as f64;
     // Randomness of the arrivals, and events next to the edges of the period.
     let tolerance = 3.0 * load.expected.sqrt() + 1.0;
     let too_few = attempted + tolerance < 0.9 * load.expected;
 
-    too_few
-        || info.backpressure_ratio > 0.01
-        || info.scheduling_delay_mean_ns > 5_000_000
-        || info.delayed_request_ratio > 0.10
+    let late = info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10;
+    let failed = ratio(metrics.counts().client_errors, metrics.total_requests());
+    present([
+        (ClientSignal::TooFewRequests, too_few),
+        (ClientSignal::Backpressure, info.backpressure_ratio > 0.01),
+        (ClientSignal::LateStarts, late),
+        (ClientSignal::Errors, failed > 0.05),
+    ])
+}
+
+fn present<S, const N: usize>(signals: [(S, bool); N]) -> Vec<S> {
+    let present = signals.into_iter().filter(|(_, present)| *present);
+    present.map(|(signal, _)| signal).collect()
 }
 
 /// Signs that the server fails requests or does not answer them. Judged by
@@ -422,11 +513,10 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
     let limit_reached =
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
 
-    [
-        (
-            ServerSignal::Errors,
-            ratio(metrics.total_errors(), requests) > 0.05,
-        ),
+    let errors = metrics.total_errors() - metrics.counts().client_errors;
+
+    present([
+        (ServerSignal::Errors, ratio(errors, requests) > 0.05),
         (ServerSignal::SlowResponses, service_p99_ns > 5_000_000_000),
         (ServerSignal::InFlightLimit, limit_reached),
         (ServerSignal::NoResponses, load.stalled),
@@ -434,10 +524,7 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
             ServerSignal::Unfinished,
             ratio(abandoned, requests + abandoned) > 0.05,
         ),
-    ]
-    .into_iter()
-    .filter_map(|(signal, present)| present.then_some(signal))
-    .collect()
+    ])
 }
 
 fn ratio(part: u64, whole: u64) -> f64 {
@@ -569,6 +656,109 @@ mod tests {
         };
         assert_eq!(signals(401, 399), [ServerSignal::Unfinished]);
         assert_eq!(signals(980, 20), []);
+    }
+
+    #[test]
+    fn requests_that_fail_inside_the_client_do_not_blame_the_server() {
+        let signals = |errors, client_errors| {
+            let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
+            snapshot.counts.requests = 100;
+            snapshot.counts.errors = errors;
+            snapshot.counts.client_errors = client_errors;
+            let mut aggregate = AggregateMetrics::new();
+            aggregate.merge(&snapshot);
+            let info = assess(&on_schedule(100), &aggregate);
+            (info.client_signals, info.server_signals)
+        };
+        assert_eq!(signals(10, 10), (vec![ClientSignal::Errors], vec![]));
+        assert_eq!(signals(10, 0), (vec![], vec![ServerSignal::Errors]));
+    }
+
+    /// Ticks of a second with one worker that is silent after 3 seconds, and
+    /// reports again after 9 seconds, at a server that always `fails`.
+    fn assess_a_silent_worker(fails: bool) -> (Vec<SaturationInfo>, SaturationInfo) {
+        let start = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let timer = TimerStats::new();
+        let mut detector = SaturationDetector::new(1, start, hour, 1000 * MS);
+        let mut total = AggregateMetrics::new();
+        let mut infos = Vec::new();
+        for tick in 1..=15 {
+            let now = start + Duration::from_secs(tick);
+            let silent = (4..=9).contains(&tick);
+            let service = if tick == 10 { 6000 * MS } else { MS };
+            let requests = if silent { 0 } else { 100 };
+            let mut seen = metrics(requests, MS / 10, service, 0);
+            if !silent {
+                let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
+                snapshot.in_flight_count = 10;
+                snapshot.in_flight_capacity = 10;
+                // At the end of the silence, everything has timed out.
+                snapshot.counts.errors = if fails || tick == 11 { 50 } else { 0 };
+                detector.observe(0, &snapshot);
+                detector.workers[0].reported_at = now;
+                seen.merge(&snapshot);
+            }
+            total.merge(&seen_as_snapshot(&seen));
+            infos.push(detector.tick(now, &seen, &total, &timer, 0.0));
+        }
+        let end = detector.finish(&total, &timer);
+        (infos, end)
+    }
+
+    fn seen_as_snapshot(aggregate: &AggregateMetrics) -> MetricsSnapshot {
+        let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
+        snapshot.counts = aggregate.counts();
+        snapshot.service_time_histogram = aggregate.service_time_histogram().clone();
+        snapshot
+    }
+
+    #[test]
+    fn a_server_is_not_blamed_for_a_worker_that_hangs() {
+        let (ticks, end) = assess_a_silent_worker(false);
+        let assessments: Vec<_> = ticks.iter().map(|info| info.assessment).collect();
+        // It is noticed when the second report is missing.
+        assert_eq!(assessments[4..9], [ClientSaturated; 5]);
+        assert_eq!(assessments[9..], [Healthy; 6]);
+        assert_eq!(end.client_signals, [ClientSignal::UnresponsiveWorker]);
+        assert_eq!(end.server_signals, []);
+    }
+
+    #[test]
+    fn a_failing_server_is_blamed_even_if_a_worker_hangs_later() {
+        let (ticks, end) = assess_a_silent_worker(true);
+        assert_eq!(ticks[1].assessment, ServerSaturated);
+        assert_eq!(ticks[14].assessment, ServerSaturated);
+        assert_eq!(end.assessment, BothSaturated);
+        assert_eq!(end.server_signals, [ServerSignal::Errors]);
+    }
+
+    #[test]
+    fn failures_do_not_make_the_usual_service_time_shorter() {
+        let start = Instant::now();
+        let mut detector = StallDetector::default();
+        let failures = {
+            let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
+            snapshot.counts.requests = 5;
+            snapshot.counts.errors = 5;
+            let mut aggregate = AggregateMetrics::new();
+            aggregate.merge(&snapshot);
+            aggregate
+        };
+        let answers = metrics(1, MS, 3000 * MS, 0);
+        let silence = metrics(0, MS, MS, 0);
+        let mut stalled = |secs, in_flight, tick| {
+            let load = Load {
+                in_flight,
+                ..Default::default()
+            };
+            let now = start + Duration::from_secs(secs);
+            detector.is_stalled(now, &load, tick, MS, 500 * MS)
+        };
+        assert!(!stalled(1, 1, &answers));
+        assert!(!stalled(2, 1, &failures));
+        assert!(!stalled(6, 2, &silence));
+        assert!(stalled(9, 2, &silence));
     }
 
     /// Ticks of 100ms at which requests with these arrival times (in ms) and a

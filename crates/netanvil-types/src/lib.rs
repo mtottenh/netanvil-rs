@@ -39,8 +39,8 @@ pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
-    MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment,
-    SaturationInfo, ServerSignal, TcpHealthSnapshot,
+    ClientSignal, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
+    SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;

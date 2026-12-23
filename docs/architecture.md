@@ -66,7 +66,7 @@ graph TB
     subgraph coord["Coordinator (main thread, one tick per control interval)"]
         RC["RateController"]
         AM["AggregateMetrics"]
-        SD["SaturationDetection"]
+        SD["SaturationDetector"]
     end
 
     subgraph timer["Timer Thread (own core, spin-loop)"]
@@ -130,7 +130,7 @@ of its own:
 |------|---------|-------------------------|
 | `ControlLoop` | Rate controller, hold and release, controller updates | yes |
 | `Limits` | Whether `max_requests`, an error threshold or `target_bytes` ends the test | yes |
-| `Signals` | Merging polled, pushed and response header signals | yes |
+| `Signals` | Merging polled, pushed and response header signals | `override_signals` |
 | `summarize` (`netanvil-metrics`) | From counts and histograms to a `MetricsSummary` | yes |
 | `SaturationDetector` | Load since the last tick, stalls, unresponsive workers | |
 | `Threads` | Waiting for threads and noticing their failures | |
@@ -138,9 +138,11 @@ of its own:
 `Limits` are checked every 100 ms, not once per tick, and workers report as often
 if there are any. Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
-thread has a budget of requests that count for the result, and stops when it is
-spent. Requests that were not sent after all (dropped at the in-flight limit or
-not generated) are given back to the budget.
+thread has a permit (`SendPermit`) for a number of requests that count for the
+result. When they are used up, the schedule goes on without sending. Requests
+that were not sent after all (dropped at the in-flight limit or not generated)
+are replaced. The test ends when the last one is complete, but its rates refer to
+the time until the last one was sent.
 
 ### Threads and CPUs
 
@@ -182,8 +184,10 @@ Each tick, and once for the whole test, the load is assessed:
 - **Client**: requests are not dispatched at the target rate, are dropped before
   a worker takes them, start late, or fail inside the client. Or a worker does
   not report any more, because a plugin call does not return. `client_signals`
-  tells which. Except for the last two, more CPUs or nodes help. What an
-  unresponsive worker has in flight says nothing about the server.
+  tells which. Except for the last two, more CPUs or nodes help. While a worker
+  does not report, and for two ticks after, the server is not judged: requests
+  time out and answers look slow because of the worker. For the whole test, only
+  what was also seen at other times is held against the server.
 - **Server**: errors, a high service time, drops at the in-flight limit, no
   answers for much longer than usual while requests pile up, or (for the whole
   test) more than 5% of the requests unfinished at the end. `server_signals`
@@ -333,8 +337,8 @@ constraints with an external metric. A pushed value stays current for 9 seconds
 Each coordinator tick, the system classifies the test state as `Healthy`,
 `ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
 detected from backpressure drops (fire channel full), scheduling delay
-(from the intended time to the start of execution), and too few dispatched
-requests. Server saturation is detected from failed, slow, withheld and
+(from the intended time to the start of execution), too few dispatched
+requests, failures inside the client, and workers that do not report. Server saturation is detected from failed, slow, withheld and
 unanswered requests, see [Saturation](#saturation).
 
 ## Protocols
@@ -533,10 +537,11 @@ the test, whichever order the reports arrive in. Signals from outside (`--extern
 
 `max_requests`, the error thresholds and `target_bytes` apply to the whole
 cluster. The leader enforces them whenever the agents have reported. For
-`max_requests` it hands out the budget: every `start` and `rate` says how many
+`max_requests` it divides the permission: every `start` and `rate` says how many
 requests the agent may send in total. The leader never grants more than the
 limit altogether, and grants each agent only what it needs until the next
-requests, so that a slow or lost agent does not keep much of it.
+requests, so that a slow agent does not keep much of it. What a lost agent has
+not used as of its last report is given to the others.
 
 ### Sharing the load
 

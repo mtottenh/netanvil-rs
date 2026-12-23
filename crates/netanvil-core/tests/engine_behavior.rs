@@ -815,6 +815,59 @@ fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
     assert_eq!(*ticks.last().unwrap(), [ServerSignal::NoResponses]);
 }
 
+/// Its call number 100 takes very long, as in a plugin with an endless loop.
+struct SlowGenerator(u32);
+
+impl RequestGenerator for SlowGenerator {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, _context: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        self.0 += 1;
+        if self.0 == 100 {
+            std::thread::sleep(Duration::from_secs(6));
+        }
+        Ok(HttpRequestSpec {
+            method: http::Method::GET,
+            url: "http://localhost/".into(),
+            headers: vec![],
+            body: None,
+        })
+    }
+}
+
+#[test]
+fn a_generator_that_hangs_does_not_blame_the_server() {
+    use netanvil_types::{ClientSignal, ServerSignal};
+
+    let mut config = TestConfig {
+        duration: Duration::from_secs(9),
+        control_interval: Duration::from_secs(1),
+        ..one_second_at(200.0)
+    };
+    // They seem to be in flight for as long as the generator hangs.
+    config.connections.max_in_flight_per_core = 2.into();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ticks = seen.clone();
+    let latency = Duration::from_millis(5);
+    let result = http_test(config, move |_| MockExecutor::with_latency(latency))
+        .generator_factory(Box::new(|_| Box::new(SlowGenerator(0))))
+        .on_progress(move |p| ticks.borrow_mut().push(p.saturation.clone()))
+        .run()
+        .unwrap();
+    let ticks = seen.borrow();
+    let hanging = ClientSignal::UnresponsiveWorker;
+    let hung = ticks.iter().filter(|t| t.client_signals.contains(&hanging));
+    assert!(hung.count() >= 3, "{ticks:?}");
+    let blames = |t: &netanvil_types::SaturationInfo| {
+        let expected = [ServerSignal::NoResponses, ServerSignal::SlowResponses];
+        t.server_signals.iter().any(|s| expected.contains(s))
+    };
+    assert!(!ticks.iter().any(blames), "{ticks:?}");
+    let end = result.saturation;
+    assert!(end.client_signals.contains(&hanging), "{end:?}");
+    assert!(!blames(&end), "{end:?}");
+}
+
 #[test]
 fn tests_that_run_at_the_same_time_use_different_cpus() {
     let all_have_started = Arc::new(std::sync::Barrier::new(3));

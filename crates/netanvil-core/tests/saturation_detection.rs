@@ -339,6 +339,7 @@ fn saturation_healthy_when_no_signals() {
         in_flight_count: 0,
         in_flight_capacity: 0,
         server_signals: vec![],
+        client_signals: vec![],
     };
     assert_eq!(info.assessment, SaturationAssessment::Healthy);
 }
@@ -368,6 +369,7 @@ fn saturation_client_when_backpressure() {
         in_flight_count: 0,
         in_flight_capacity: 0,
         server_signals: vec![],
+        client_signals: vec![],
     };
     assert_eq!(info.assessment, SaturationAssessment::ClientSaturated);
 }
@@ -396,6 +398,7 @@ fn saturation_info_serializes_to_json() {
         in_flight_count: 0,
         in_flight_capacity: 0,
         server_signals: vec![],
+        client_signals: vec![],
     };
 
     let json = serde_json::to_string(&info).unwrap();

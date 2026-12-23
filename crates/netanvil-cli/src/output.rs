@@ -1,6 +1,6 @@
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::StoredTestResult;
-use netanvil_types::SaturationAssessment;
+use netanvil_types::{ClientSignal, SaturationAssessment};
 
 /// Output format for test results.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,7 +95,7 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
                 "  Throughput:     {:.1} Mbps sent, {:.1} Mbps received",
                 result.throughput_send_mbps, result.throughput_recv_mbps
             );
-            eprintln!("  Saturation:     {}", saturation(result.saturation));
+            eprintln!("  Saturation:     {}", saturation(result));
             for (header, counts) in &result.response_header_values {
                 eprintln!("  Values of {header}:");
                 for (value, count) in counts.most_common(10) {
@@ -137,11 +137,12 @@ fn latency(ms: Option<f64>) -> String {
     ms.map_or("n/a".into(), |ms| format!("{ms:.2}ms"))
 }
 
-fn saturation(assessment: SaturationAssessment) -> &'static str {
-    match assessment {
-        SaturationAssessment::Healthy => "none",
-        SaturationAssessment::ClientSaturated => "client (add cores or agents)",
-        SaturationAssessment::ServerSaturated => "server",
-        SaturationAssessment::BothSaturated => "client and server",
+fn saturation(result: &StoredTestResult) -> String {
+    let client = || ClientSignal::describe_all(&result.client_signals);
+    match result.saturation {
+        SaturationAssessment::Healthy => "none".into(),
+        SaturationAssessment::ClientSaturated => format!("client ({})", client()),
+        SaturationAssessment::ServerSaturated => "server".into(),
+        SaturationAssessment::BothSaturated => format!("client ({}) and server", client()),
     }
 }

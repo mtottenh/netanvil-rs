@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
-use netanvil_types::{HeaderCounts, SaturationAssessment};
+use netanvil_types::{ClientSignal, HeaderCounts, SaturationAssessment};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
@@ -92,6 +92,9 @@ pub struct StoredTestResult {
     /// The worst of all nodes.
     #[serde(default)]
     pub saturation: SaturationAssessment,
+    /// Why the client counts as saturated, for all nodes together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_signals: Vec<ClientSignal>,
     pub nodes: Vec<StoredNodeResult>,
 }
 
@@ -123,6 +126,8 @@ pub struct StoredNodeResult {
     pub latency_p99_ms: Option<f64>,
     #[serde(default)]
     pub saturation: SaturationAssessment,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_signals: Vec<ClientSignal>,
 }
 
 impl StoredTestResult {
@@ -133,6 +138,12 @@ impl StoredTestResult {
         let service = |q| ms(quantile_ns(&r.histograms.service_time, q));
         let mbps = |bytes: u64| per_second(bytes, secs) * 8.0 / 1e6;
         let nodes: Vec<_> = r.nodes.iter().map(StoredNodeResult::new).collect();
+        let mut client_signals = Vec::new();
+        for &signal in nodes.iter().flat_map(|n| &n.client_signals) {
+            if !client_signals.contains(&signal) {
+                client_signals.push(signal);
+            }
+        }
         Self {
             total_requests: r.counts.requests,
             total_errors: r.counts.errors,
@@ -163,6 +174,7 @@ impl StoredTestResult {
             saturation: nodes
                 .iter()
                 .fold(SaturationAssessment::Healthy, |a, n| worst(a, n.saturation)),
+            client_signals,
             nodes,
         }
     }
@@ -194,6 +206,7 @@ impl StoredNodeResult {
             latency_p90_ms: response(0.9),
             latency_p99_ms: response(0.99),
             saturation: r.saturation.assessment,
+            client_signals: r.saturation.client_signals.clone(),
         }
     }
 }

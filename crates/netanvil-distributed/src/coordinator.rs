@@ -1291,6 +1291,7 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         header_counts: report.header_counts.clone(),
         saturation: SaturationInfo {
             assessment: report.saturation.assessment,
+            client_signals: report.saturation.client_signals.clone(),
             ..Default::default()
         },
     }

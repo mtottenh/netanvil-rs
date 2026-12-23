@@ -253,6 +253,9 @@ pub struct SaturationInfo {
     /// Why the server counts as saturated. Empty if it does not.
     #[serde(default)]
     pub server_signals: Vec<ServerSignal>,
+    /// Why the client counts as saturated. Empty if it does not.
+    #[serde(default)]
+    pub client_signals: Vec<ClientSignal>,
 }
 
 impl SaturationInfo {
@@ -263,11 +266,63 @@ impl SaturationInfo {
     }
 }
 
+/// An observation that the client does not keep up.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClientSignal {
+    /// Fewer than 90% of the requests that were due were dispatched.
+    TooFewRequests,
+    /// More than 1% of the requests were dropped, because a worker was behind.
+    Backpressure,
+    /// Requests started late: by more than 5 ms on average, or more than 10% of
+    /// them by more than 1 ms.
+    LateStarts,
+    /// More than 5% of the requests failed inside the client.
+    Errors,
+    /// A worker did not report for a while. Most likely a plugin call did not
+    /// return.
+    UnresponsiveWorker,
+}
+
+impl ClientSignal {
+    /// Whether more CPUs or nodes can help.
+    pub fn is_lack_of_capacity(self) -> bool {
+        !matches!(self, Self::Errors | Self::UnresponsiveWorker)
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::TooFewRequests => "too few requests were dispatched",
+            Self::Backpressure => "workers were too busy to take all requests",
+            Self::LateStarts => "requests started late",
+            Self::Errors => "requests failed inside the client",
+            Self::UnresponsiveWorker => {
+                "a worker did not respond for a while, probably because a plugin call took too long"
+            }
+        }
+    }
+
+    /// Say why the client is saturated, and what helps if that is known.
+    pub fn describe_all(signals: &[Self]) -> String {
+        // Lateness and drops follow from the other reasons.
+        let other: Vec<_> = signals
+            .iter()
+            .filter(|signal| !signal.is_lack_of_capacity())
+            .map(|signal| signal.describe())
+            .collect();
+        match other.is_empty() {
+            true => "add more cores or nodes".into(),
+            false => other.join(", "),
+        }
+    }
+}
+
 /// An observation that the server does not keep up.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSignal {
-    /// More than 5% of the requests failed.
+    /// More than 5% of the requests failed, not counting those that failed
+    /// inside the client.
     Errors,
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
@@ -289,7 +344,7 @@ pub enum SaturationAssessment {
     /// All signals healthy — generating at target rate, no backpressure.
     #[default]
     Healthy,
-    /// Client can't generate fast enough — add more cores or nodes.
+    /// Client can't generate fast enough, see [`ClientSignal`].
     ClientSaturated,
     /// Server can't handle the load — latency/errors rising.
     ServerSaturated,

@@ -354,6 +354,48 @@ fn unfinished_requests_are_reported_as_abandoned() {
 }
 
 #[test]
+fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
+    for (commands, latency, waits) in [
+        // A leader repeats a stop if it gets no answer.
+        (vec![WorkerCommand::Stop, WorkerCommand::Stop], 2, true),
+        (
+            vec![WorkerCommand::Stop, WorkerCommand::StopNow],
+            3600,
+            false,
+        ),
+        // While requests are being sent.
+        (vec![WorkerCommand::StopNow], 3600, false),
+    ] {
+        let config = TestConfig {
+            drain_timeout: Some(Duration::from_secs(3600)),
+            ..an_hour_at(100.0)
+        };
+        let (tx, rx) = flume::unbounded();
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let sender = std::thread::spawn(move || {
+            ready_rx.recv().unwrap();
+            for command in commands {
+                std::thread::sleep(Duration::from_millis(500));
+                tx.send(command).unwrap();
+            }
+        });
+        let start = Instant::now();
+        let result = http_test(config, move |_| {
+            MockExecutor::with_latency(Duration::from_secs(latency))
+        })
+        .external_commands(rx)
+        .ready_signal(ready_tx)
+        .run()
+        .unwrap();
+        sender.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(result.incomplete.is_some());
+        let (finished, abandoned) = (result.total_requests, result.abandoned_requests);
+        assert_eq!((finished > 0, abandoned > 0), (waits, !waits), "{result:?}");
+    }
+}
+
+#[test]
 fn drops_at_the_in_flight_limit_are_part_of_the_result() {
     let mut config = one_second_at(100.0);
     config.connections.max_in_flight_per_core = 5.into();

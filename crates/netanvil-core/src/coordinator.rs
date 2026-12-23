@@ -204,10 +204,7 @@ impl Coordinator {
         let result = self.run_to_completion();
         if let Err(error) = &result {
             tracing::error!(%error, "test failed, stopping all threads");
-            let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
-            for worker in &self.io_workers {
-                let _ = worker.control_tx.send(WorkerControl::Abort);
-            }
+            abort(&self.timer_handle, &self.io_workers);
             self.threads.await_abort();
         }
         let workers = self.io_workers.iter_mut().map(|w| &mut w.thread);
@@ -275,7 +272,18 @@ impl Coordinator {
         if let Some(callback) = self.on_drain.take() {
             callback();
         }
-        self.threads.await_end(self.drain_timeout)?;
+        let (timer, workers) = (&self.timer_handle, &self.io_workers);
+        let commands = self.external_command_rx.as_ref();
+        self.threads
+            .await_end(self.drain_timeout, commands, |command| {
+                // It is too late for all others.
+                let stop_now = matches!(command, WorkerCommand::StopNow);
+                if stop_now {
+                    tracing::info!("not waiting for outstanding requests any longer");
+                    abort(timer, workers);
+                }
+                stop_now
+            })?;
         self.collect();
         let stats = &self.timer_handle.stats;
         let saturation = self.saturation.finish(&self.total_aggregate, stats);
@@ -488,6 +496,11 @@ impl Coordinator {
                 self.stopped = true;
                 TimerCommand::Stop
             }
+            WorkerCommand::StopNow => {
+                self.stopped = true;
+                abort(&self.timer_handle, &self.io_workers);
+                return;
+            }
         };
         let _ = self.timer_handle.command_tx.send(forward);
     }
@@ -498,8 +511,9 @@ impl Coordinator {
         let rps = self.control.update(None);
         if rps != previous {
             tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
-            self.saturation.change_target(Instant::now(), rps);
-            self.set_rate(rps);
+            let now = Instant::now();
+            self.saturation.change_target(now, rps);
+            self.set_rate(rps, now);
         }
     }
 
@@ -507,5 +521,13 @@ impl Coordinator {
     fn set_rate(&self, rps: f64, at: Instant) {
         let command = TimerCommand::UpdateRate { rps, at };
         let _ = self.timer_handle.command_tx.send(command);
+    }
+}
+
+/// Make all threads end without waiting for anything.
+fn abort(timer: &TimerThreadHandle, workers: &[IoWorkerHandle]) {
+    let _ = timer.command_tx.send(TimerCommand::Abort);
+    for worker in workers {
+        let _ = worker.control_tx.send(WorkerControl::Abort);
     }
 }

@@ -60,6 +60,8 @@ pub(crate) struct Test {
     pub progress: Progress,
     /// Why this node ended the test, if it did so on its own account.
     abandoned_because: Option<String>,
+    /// The engine was told to stop.
+    stopping: bool,
     /// Limits of this machine that matter for the test.
     pub warnings: Vec<String>,
     /// Present once finished.
@@ -194,7 +196,23 @@ impl Test {
                 ..Default::default()
             });
         } else {
+            self.stopping = true;
             let _ = self.commands.send(WorkerCommand::Stop);
+        }
+    }
+
+    /// End the test for somebody at this node, who may do so whoever has started
+    /// it. If it is ending already, it does not wait for the requests in flight
+    /// any longer. A leader may just repeat a command whose answer was lost, so
+    /// it does not get that from [`stop`](Self::stop).
+    pub fn stop_locally(&mut self) {
+        let ends_already = self.stopping || self.phase == TestPhase::Draining;
+        match self.owner {
+            Some(_) => self.abandon("stopped through the agent's own API"),
+            None => self.stop(),
+        }
+        if ends_already {
+            let _ = self.commands.send(WorkerCommand::StopNow);
         }
     }
 
@@ -417,6 +435,7 @@ impl Agent {
                 last_seq: 0,
                 progress: progress.clone(),
                 abandoned_because: None,
+                stopping: false,
                 warnings: Vec::new(),
                 outcome: None,
             });

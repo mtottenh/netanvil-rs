@@ -26,8 +26,8 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) struct Peer {
     /// Names in the client's certificate.
     pub sans: Arc<Vec<San>>,
-    /// Whether a request of this connection had the credentials it needed, or
-    /// may control a service for which the operator requires none.
+    /// Whether this connection has a certificate or had a request that gives it
+    /// a role, or may control a service for which the operator requires none.
     pub proven: Arc<AtomicBool>,
 }
 

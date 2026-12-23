@@ -568,7 +568,7 @@ script is not of the same origin as the API.
 
 | What | Limit |
 |------|-------|
-| Connections per service | 256, and 64 from one address other than loopback |
+| Connections per service | 256, and 64 from one address other than loopback. Beyond that, the oldest one without a successful authentication makes room. A certificate that is accepted counts from the end of the handshake |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Body | Not read before authentication; then 64 MB within 60 seconds. Never read for metrics |
 

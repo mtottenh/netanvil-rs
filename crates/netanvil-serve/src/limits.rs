@@ -1,9 +1,12 @@
 //! Limits for clients that have not proven yet who they are.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use crate::is_loopback;
 
@@ -29,26 +32,54 @@ impl Default for Limits {
     }
 }
 
-/// Counts the open connections.
 #[derive(Clone, Default)]
-pub(crate) struct Connections(Arc<Mutex<HashMap<IpAddr, usize>>>);
+pub(crate) struct Connections(Arc<Mutex<Numbered>>);
+
+#[derive(Default)]
+struct Numbered {
+    /// The open connections, from the oldest to the latest.
+    open: BTreeMap<u64, Open>,
+    /// No number is used twice.
+    next: u64,
+}
+
+struct Open {
+    client: IpAddr,
+    proven: Arc<AtomicBool>,
+    close: Arc<Notify>,
+}
 
 impl Connections {
-    /// `None` if there are too many already.
+    /// If there are too many already, the oldest one that has not proven who it
+    /// is has to make room. So nobody can keep others out by just connecting.
+    /// `None` if there is no such connection.
     pub fn admit(&self, ip: IpAddr, limits: &Limits) -> Option<Slot> {
         let client = client(ip);
-        let mut open = self.0.lock().unwrap();
-        let total: usize = open.values().sum();
-        let own = open.get(&client).copied().unwrap_or(0);
+        let mut connections = self.0.lock().unwrap();
+        let Numbered { open, next } = &mut *connections;
+        let own = open.values().filter(|o| o.client == client).count();
         let too_many = own >= limits.connections_per_client && !is_loopback(client);
-        if total >= limits.connections || too_many {
-            return None;
+        if too_many || open.len() >= limits.connections {
+            // Whoever has too many only takes from its own.
+            let (&oldest, _) = open.iter().find(|(_, o)| {
+                !o.proven.load(Ordering::Relaxed) && (!too_many || o.client == client)
+            })?;
+            open.remove(&oldest)?.close.notify_one();
         }
-        open.insert(client, own + 1);
-        Some(Slot {
-            connections: self.clone(),
+        let new = Open {
             client,
-        })
+            proven: Arc::default(),
+            close: Arc::default(),
+        };
+        let slot = Slot {
+            connections: self.clone(),
+            number: *next,
+            proven: new.proven.clone(),
+            close: new.close.clone(),
+        };
+        open.insert(*next, new);
+        *next += 1;
+        Some(slot)
     }
 }
 
@@ -66,18 +97,23 @@ fn client(ip: IpAddr) -> IpAddr {
 /// An open connection, until it is dropped.
 pub(crate) struct Slot {
     connections: Connections,
-    client: IpAddr,
+    number: u64,
+    /// Whether the client has proven that it may use the service.
+    pub proven: Arc<AtomicBool>,
+    close: Arc<Notify>,
+}
+
+impl Slot {
+    /// Returns when the connection has to make room for another one.
+    pub async fn lost(&self) {
+        self.close.notified().await;
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = self.connections.0.lock().unwrap();
-        if let Some(count) = open.get_mut(&self.client) {
-            *count -= 1;
-            if *count == 0 {
-                open.remove(&self.client);
-            }
-        }
+        let mut connections = self.connections.0.lock().unwrap();
+        connections.open.remove(&self.number);
     }
 }
 
@@ -93,7 +129,11 @@ mod tests {
             ..Default::default()
         };
         let connections = Connections::default();
-        let admit = |ip: &str| connections.admit(ip.parse().unwrap(), &limits);
+        let admit = |ip: &str| {
+            let slot = connections.admit(ip.parse().unwrap(), &limits)?;
+            slot.proven.store(true, Ordering::Relaxed);
+            Some(slot)
+        };
         let first = admit("192.0.2.1");
         let _second = admit("::ffff:192.0.2.1");
         assert!(first.is_some() && admit("192.0.2.1").is_none());
@@ -106,7 +146,45 @@ mod tests {
         assert!(admit("192.0.2.2").is_none(), "more than five");
         drop(_v6);
         let _local: Vec<_> = (0..2).map(|_| admit("127.0.0.1").unwrap()).collect();
-        assert_eq!(connections.0.lock().unwrap().len(), 3);
+        assert_eq!(connections.0.lock().unwrap().open.len(), 5);
+    }
+
+    #[test]
+    fn the_oldest_that_has_proven_nothing_makes_room() {
+        let limits = Limits {
+            connections: 4,
+            connections_per_client: 2,
+            ..Default::default()
+        };
+        let connections = Connections::default();
+        let admit = |ip: &str| connections.admit(ip.parse().unwrap(), &limits);
+        let is_open = |slot: &Slot| {
+            let open = &connections.0.lock().unwrap().open;
+            open.contains_key(&slot.number)
+        };
+        let trusted = admit("192.0.2.1").unwrap();
+        trusted.proven.store(true, Ordering::Relaxed);
+        let [a, b] = [admit("192.0.2.2").unwrap(), admit("192.0.2.3").unwrap()];
+        // One client only gets the place of its own connection.
+        let c = admit("192.0.2.3").unwrap();
+        let d = admit("192.0.2.3").unwrap();
+        assert_eq!(
+            [&trusted, &a, &b, &c, &d].map(is_open),
+            [true, true, false, true, true]
+        );
+        // The place is not free a second time when the connection is closed.
+        drop(b);
+        let e = admit("192.0.2.4").unwrap();
+        assert_eq!(
+            [&trusted, &a, &c, &d, &e].map(is_open),
+            [true, false, true, true, true]
+        );
+        for slot in [&c, &d, &e] {
+            slot.proven.store(true, Ordering::Relaxed);
+        }
+        assert!(admit("192.0.2.5").is_none(), "all have a right to stay");
+        drop(trusted);
+        assert!(admit("192.0.2.5").is_some());
     }
 
     #[test]
@@ -118,6 +196,9 @@ mod tests {
             .map_while(|_| connections.admit(local, &limits))
             .collect();
         assert_eq!(open.len(), 256);
+        for slot in &open {
+            slot.proven.store(true, Ordering::Relaxed);
+        }
         assert!(connections.admit(local, &limits).is_none());
     }
 }

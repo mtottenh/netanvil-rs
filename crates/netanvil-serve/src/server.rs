@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tower::ServiceExt;
 
 use crate::guard::{identify, require, sandbox, Guard, Peer};
-use crate::limits::{Connections, Limits};
+use crate::limits::{Connections, Limits, Slot};
 use crate::{identity, listen_for_metrics, Access, Role, Token};
 
 /// What a service answers to, and which role a client needs for it.
@@ -201,8 +201,7 @@ impl Service {
             };
             let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
-                let _slot = slot;
-                if let Err(e) = converse(stream, router, &guard).await {
+                if let Err(e) = converse(stream, router, &guard, &slot).await {
                     tracing::debug!(%client, "connection ended: {e}");
                 }
             });
@@ -213,9 +212,16 @@ impl Service {
 type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 /// Serve one connection.
-async fn converse(stream: tokio::net::TcpStream, router: Router, guard: &Guard) -> Ended {
-    let mut peer = Peer::default();
-    let proven = peer.proven.clone();
+async fn converse(
+    stream: tokio::net::TcpStream,
+    router: Router,
+    guard: &Guard,
+    slot: &Slot,
+) -> Ended {
+    let mut peer = Peer {
+        proven: slot.proven.clone(),
+        ..Default::default()
+    };
     let requests = async {
         match &guard.access.tls {
             Some(_) if !begins_with_tls(&stream).await? => {
@@ -227,6 +233,9 @@ async fn converse(stream: tokio::net::TcpStream, router: Router, guard: &Guard) 
                 let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
                 let stream = acceptor.accept(stream).await?;
                 peer.sans = Arc::new(identity::sans(stream.get_ref().1));
+                if guard.access.role(&peer.sans, None) > Role::Nobody {
+                    slot.proven.store(true, Ordering::Relaxed);
+                }
                 answer(stream, router, peer, &guard.limits).await
             }
             None => answer(stream, router, peer, &guard.limits).await,
@@ -234,13 +243,14 @@ async fn converse(stream: tokio::net::TcpStream, router: Router, guard: &Guard) 
     };
     let patience = async {
         tokio::time::sleep(guard.limits.unproven).await;
-        if proven.load(Ordering::Relaxed) {
+        if slot.proven.load(Ordering::Relaxed) {
             std::future::pending::<()>().await;
         }
     };
     tokio::select! {
         ended = requests => ended,
         _ = patience => Err("not authenticated in time".into()),
+        _ = slot.lost() => Err("closed for a new one, as there are too many".into()),
     }
 }
 

@@ -17,7 +17,9 @@ impl ProtocolSpec for HttpRequestSpec {}
 /// Context for a single request, created by the worker scheduling loop.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
-    /// Unique request ID (partitioned by core: core_id * MAX + sequence)
+    /// Unique among the requests of one test on one node. The workers take
+    /// turns (`sequence * workers + core_id`), so use `core_id` to tell them
+    /// apart rather than deriving it from this.
     pub request_id: u64,
     /// When this request SHOULD have been sent (for coordinated omission tracking)
     pub intended_time: Instant,

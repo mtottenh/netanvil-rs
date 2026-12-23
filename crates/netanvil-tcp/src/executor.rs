@@ -117,6 +117,9 @@ impl TcpExecutor {
         })
     }
 
+    /// # Panics
+    /// If the policy's `connection_lifetime` has invalid parameters;
+    /// `TestConfig::validate` rejects those.
     pub fn with_pool(timeout: Duration, max_connections: usize, policy: ConnectionPolicy) -> Self {
         Self::with_config(TcpConfig {
             request_timeout: timeout,
@@ -131,7 +134,9 @@ impl TcpExecutor {
             ConnectionPolicy::Mixed {
                 connection_lifetime: Some(dist),
                 ..
-            } => Some(Sampler::new(dist)),
+            } => {
+                Some(Sampler::new(dist).expect("distribution was validated with the config"))
+            }
             _ => None,
         };
         Self {

@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use netanvil_sampling::Sampler;
+use netanvil_sampling::{SampleOutput, Sampler};
 use netanvil_types::distribution::ValueDistribution;
 use netanvil_types::target::Targets;
 use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
@@ -10,6 +10,10 @@ use rand::rngs::SmallRng;
 use rand::SeedableRng;
 
 use crate::spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
+
+fn sampler<T: SampleOutput>(dist: &ValueDistribution<T>) -> Sampler<T> {
+    Sampler::new(dist).expect("distribution was validated with the config")
+}
 
 /// Generates TCP requests cycling through targets round-robin.
 ///
@@ -45,8 +49,8 @@ impl SimpleTcpGenerator {
             expect_response,
             response_max_bytes: 65536,
             mode: TcpTestMode::Echo,
-            request_size_sampler: Sampler::new(&ValueDistribution::Fixed(0)),
-            response_size_sampler: Sampler::new(&ValueDistribution::Fixed(0)),
+            request_size_sampler: sampler(&ValueDistribution::Fixed(0)),
+            response_size_sampler: sampler(&ValueDistribution::Fixed(0)),
             index: 0,
             rng: SmallRng::from_entropy(),
             latency_us: None,
@@ -66,25 +70,31 @@ impl SimpleTcpGenerator {
 
     /// Set a fixed request size (backward-compatible convenience).
     pub fn with_request_size(mut self, size: u16) -> Self {
-        self.request_size_sampler = Sampler::new(&ValueDistribution::Fixed(size));
+        self.request_size_sampler = sampler(&ValueDistribution::Fixed(size));
         self
     }
 
     /// Set a fixed response size (backward-compatible convenience).
     pub fn with_response_size(mut self, size: u32) -> Self {
-        self.response_size_sampler = Sampler::new(&ValueDistribution::Fixed(size));
+        self.response_size_sampler = sampler(&ValueDistribution::Fixed(size));
         self
     }
 
     /// Set request size distribution.
+    ///
+    /// # Panics
+    /// If the parameters are invalid; `TestConfig::validate` rejects those.
     pub fn with_request_size_dist(mut self, dist: ValueDistribution<u16>) -> Self {
-        self.request_size_sampler = Sampler::new(&dist);
+        self.request_size_sampler = sampler(&dist);
         self
     }
 
     /// Set response size distribution.
+    ///
+    /// # Panics
+    /// If the parameters are invalid; `TestConfig::validate` rejects those.
     pub fn with_response_size_dist(mut self, dist: ValueDistribution<u32>) -> Self {
-        self.response_size_sampler = Sampler::new(&dist);
+        self.response_size_sampler = sampler(&dist);
         self
     }
 

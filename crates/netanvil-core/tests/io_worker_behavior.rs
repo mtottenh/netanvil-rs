@@ -164,6 +164,33 @@ fn outcomes(snapshots: &[MetricsSnapshot]) -> (u64, u64, u64, u64) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn workers_take_turns_in_the_request_id_space() {
+    let ids = |core_id| {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = seen.clone();
+        run_worker(
+            move |config| {
+                config.core_id = core_id;
+                config.num_workers = 4;
+            },
+            queued(3),
+            None,
+            move |_, id| {
+                record.borrow_mut().push(id);
+                async {}
+            },
+        );
+        let mut ids = seen.borrow().clone();
+        ids.sort_unstable();
+        ids
+    };
+    // No per-core range that a long run could overflow into the next one.
+    assert_eq!(ids(0), [0, 4, 8]);
+    assert_eq!(ids(1), [1, 5, 9]);
+    assert_eq!(ids(3), [3, 7, 11]);
+}
+
+#[test]
 fn io_worker_fires_requests_from_channel() {
     // Send N Fire messages from another thread, verify N requests are executed.
     let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(128);

@@ -58,7 +58,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-metrics` — HDR histogram metrics collector and aggregation. Depends on types and hdrhistogram.
 - `netanvil-core` — Engine, Coordinator, timer thread, I/O workers, rate controllers. Depends on types, metrics and compio.
 - `netanvil-http` — HTTP executor (hyper + rustls), generator and transformers. Depends on compio.
-- `netanvil-net` — Connection pool, buffered reads and error classification shared by the TCP, UDP, DNS and Redis executors (HTTP only uses the last). Depends on compio.
+- `netanvil-net` — Connection layer shared by TCP, UDP, DNS and Redis. Its connection pool is used by TCP and Redis; HTTP only uses its error classification. Depends on compio.
 - `netanvil-tcp`, `netanvil-udp`, `netanvil-dns`, `netanvil-redis` — One protocol each.
 - `netanvil-events` — Per-request event log (Arrow IPC).
 - `netanvil-serve` — How the network services listen, authenticate and limit their clients (axum, rustls). Depends on no other crate of the workspace. Every service has to be run by it.

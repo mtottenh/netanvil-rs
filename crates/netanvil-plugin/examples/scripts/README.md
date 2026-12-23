@@ -118,9 +118,6 @@ netanvil-cli test --url http://localhost:8080 --plugin hybrid_config.lua --plugi
 # DNS with Lua plugin
 netanvil-cli test --url dns://8.8.8.8:53 --plugin dns_enumeration.lua
 
-# TCP with Lua plugin
-netanvil-cli test --url tcp://localhost:6379 --plugin redis_commands.lua
-
 # WASM plugin (any protocol)
 netanvil-cli test --url http://localhost:8080 --plugin guest.wasm
 ```

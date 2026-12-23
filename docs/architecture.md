@@ -895,9 +895,9 @@ netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
-netanvil-net            Connection pool, buffered reads and error classification
-                        shared by the TCP, UDP, DNS and Redis executors. HTTP
-                        only uses the last.
+netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
+                        connection pool is used by TCP and Redis; HTTP only
+                        uses its error classification.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.

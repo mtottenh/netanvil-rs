@@ -391,11 +391,15 @@ mod tests {
             attempt.was_cut_short()
         };
         // It has not replied to anything, but may still do so.
-        assert!(was_cut_short(600));
+        assert!(was_cut_short(400));
+        assert!(!was_cut_short(600));
         target.reply_took(100 * MS, Instant::now());
         // It has not replied to anything that was sent later.
         assert!(was_cut_short(200));
-        target.answered_one_sent_at(Instant::now());
+        for _ in 0..2 {
+            let now = Instant::now();
+            target.answered_one_sent_at(now, now);
+        }
         assert!(!was_cut_short(200));
         assert!(was_cut_short(50));
     }

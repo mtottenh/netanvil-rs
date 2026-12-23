@@ -1067,6 +1067,46 @@ async fn a_request_that_had_less_time_than_others_needed_is_not_lost() {
     assert_eq!((packets.lost, packets.given_up), (0, 1));
 }
 
+/// A request gets a socket after 2 s, when those before it time out, and then no
+/// reply for 600 ms. Later ones are answered: at once, which says nothing about a
+/// server that takes 200 ms, or when the missing reply is overdue.
+#[compio::test]
+async fn a_request_is_lost_if_later_ones_are_answered_when_it_is_overdue() {
+    let test = |start, lost| async move {
+        let server = delayed_server(|index| match index {
+            0..3 => Some(200),
+            3..7 => None,
+            _ => Some(0),
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_secs(2),
+            loss_timeout: Duration::from_secs(10),
+            max_sockets: 3,
+            ..Default::default()
+        });
+        let spec = spec(server.addr, b"ping");
+        for result in join_all((0..3).map(|_| run(&executor, &spec))).await {
+            assert!(result.error.is_none(), "{result:?}");
+        }
+        let results = join_all([0, 0, 0, 600, start, start].map(|start| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_millis(start)).await;
+                run(executor, spec).await
+            }
+        }));
+        let results = results.await;
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result.error.is_none(), i > 3, "{results:?}");
+        }
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        assert_eq!((packets.sent, packets.received), (9, 5));
+        assert_eq!((packets.lost, packets.given_up), (lost, 4 - lost));
+    };
+    futures::future::join(test(700, 3), test(2400, 4)).await;
+}
+
 /// The only socket becomes free after 2 s. The second request has 600 ms left
 /// then, which was plenty until the server became slower. The last one overtakes
 /// the third, which has even less time, and finds out.

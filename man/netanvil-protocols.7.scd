@@ -254,9 +254,10 @@ single one that took longer than all others. A request is only sent if it has
 that much time and a little more, or half of *--timeout* before the first reply.
 
 A datagram that was sent after such a wait and got no reply is counted as lost if
-others needed no more time, and the target has answered a later one meanwhile, or
-nothing at all for longer than *--timeout*. Otherwise it was given up, because the
-target may have paused or become slower.
+it had as much time as others needed, and at least half of *--timeout*. If it had
+less than that, the target must have answered later ones when the reply was
+overdue, or nothing at all for longer than *--timeout*. Otherwise the datagram was
+given up, because the target may have paused or become slower.
 
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit

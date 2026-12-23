@@ -71,8 +71,8 @@ pub struct Waiting {
     /// The latest replies that overtook others.
     evidence: RefCell<VecDeque<Evidence>>,
     answered_at: Cell<Option<Instant>>,
-    /// When the latest of the answered requests was sent.
-    latest_answered: Cell<Option<Instant>>,
+    /// When the latest two of the answered requests were sent, and answered.
+    latest_answered: Cell<[Option<(Instant, Instant)>; 2]>,
     /// When the first request after the last reply was sent.
     unanswered_since: Cell<Option<Instant>>,
     /// Until when a request that was given more time may be answered.
@@ -306,7 +306,7 @@ impl Waiting {
         }
         self.reply_took(now - since, now);
         self.answered_at.set(Some(now));
-        self.answered_one_sent_at(since);
+        self.answered_one_sent_at(since, now);
         let has_overtaken = self.oldest().is_some_and(|oldest| since >= oldest + margin);
         if has_overtaken {
             let mut evidence = self.evidence.borrow_mut();
@@ -321,9 +321,13 @@ impl Waiting {
         has_overtaken
     }
 
-    pub(crate) fn answered_one_sent_at(&self, since: Instant) {
-        self.latest_answered
-            .set(self.latest_answered.get().max(Some(since)));
+    pub(crate) fn answered_one_sent_at(&self, since: Instant, now: Instant) {
+        let [latest, second] = self.latest_answered.get();
+        let this = Some((since, now));
+        self.latest_answered.set(match this > latest {
+            true => [this, latest],
+            false => [latest, second.max(this)],
+        });
         self.unanswered_since.set(None);
         self.tried_until.set(None);
     }
@@ -391,19 +395,26 @@ impl Waiting {
     /// Whether a request that was sent at `sent` and got no reply until `now`
     /// must be lost, although it did not have all of its `timeout` for that.
     ///
-    /// It has to have waited as long as others. But the target may just have
-    /// paused, or become slower. So it must have answered a later request, or be
-    /// silent for so long that one with [more time](Self::gets_more_time) would
-    /// have been answered.
+    /// It has to have waited as long as others. If that is less than half of the
+    /// timeout, the target may also just have paused, or become slower. Then it
+    /// must have answered later requests when this one was overdue, or be silent
+    /// for so long that one with [more time](Self::gets_more_time) would have
+    /// been answered.
+    ///
+    /// A single answer is not enough. It can be the reply to a request that gave
+    /// up, if a later one got a socket with the same port.
     pub(crate) fn has_lost(&self, sent: Instant, timeout: Duration, now: Instant) -> bool {
-        let longest = self.longest_wait();
-        let is_overtaken = self
-            .latest_answered
-            .get()
-            .is_some_and(|latest| latest > sent);
-        let is_dead = self.silence(now) >= timeout.saturating_add(2 * longest.unwrap_or_default());
+        let longest = self.longest_wait().unwrap_or_default();
         let waited = now.saturating_duration_since(sent);
-        waited >= longest.unwrap_or(timeout / 2) && (is_overtaken || is_dead)
+        if waited < longest {
+            return false;
+        }
+        if waited >= timeout / 2 {
+            return true;
+        }
+        let [_, second] = self.latest_answered.get();
+        let is_overtaken = second.is_some_and(|(later, at)| later > sent && at >= sent + longest);
+        is_overtaken || self.silence(now) >= timeout.saturating_add(2 * longest)
     }
 
     /// When the request that has waited longest was sent.
@@ -845,7 +856,7 @@ mod tests {
         let at = move |ms| start + Duration::from_millis(ms);
         let waiting = Waiting::default();
         waiting.reply_took(at(100) - start, at(100));
-        waiting.answered_one_sent_at(start);
+        waiting.answered_one_sent_at(start, at(100));
         waiting.push(Entry {
             since: at(110),
             give_up: oneshot().0,
@@ -854,36 +865,57 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_only_lost_if_the_target_was_working() {
+    fn a_request_with_little_time_is_only_lost_if_the_target_was_working() {
         let timeout = Duration::from_secs(1);
         let (waiting, at) = answered_once();
         let has_lost = |sent, now| waiting.has_lost(at(sent), timeout, at(now));
         // It may have become slower. Later, that is no explanation any more.
-        assert!(!has_lost(110, 1100));
-        assert!(!has_lost(1000, 1309));
-        assert!(has_lost(1000, 1310));
+        assert!(!has_lost(900, 1309));
+        assert!(has_lost(900, 1310));
         // This was sent too late to say anything.
         assert!(!has_lost(1211, 1310));
-        // It works, and has answered a request that was sent at 500 ms.
-        waiting.answered_one_sent_at(at(500));
+        // It has answered a request that was sent at 510 ms, or this was not the
+        // reply to that one.
+        waiting.answered_one_sent_at(at(510), at(590));
+        assert!(!has_lost(490, 900));
+        // It may have been held up afterwards. Earlier requests should have been
+        // answered by then.
+        waiting.answered_one_sent_at(at(500), at(590));
+        assert!(!has_lost(491, 900));
+        assert!(has_lost(490, 900));
+        // It still works after 499 ms + 100 ms.
+        waiting.answered_one_sent_at(at(500), at(600));
         assert!(has_lost(499, 600));
-        assert!(!has_lost(501, 1309));
+        assert!(!has_lost(501, 900));
         assert!(!has_lost(499, 598));
     }
 
     #[test]
-    fn a_target_that_never_answered_has_lost_what_waited_half_of_the_timeout() {
+    fn a_request_that_had_most_of_its_time_is_lost_unless_others_needed_more() {
+        let timeout = Duration::from_secs(1);
+        let (waiting, at) = answered_once();
+        assert!(!waiting.has_lost(at(110), timeout, at(609)));
+        assert!(waiting.has_lost(at(110), timeout, at(610)));
+        for _ in 0..2 {
+            waiting.reply_took(Duration::from_millis(700), at(110));
+        }
+        assert!(!waiting.has_lost(at(110), timeout, at(809)));
+        assert!(waiting.has_lost(at(110), timeout, at(810)));
+    }
+
+    #[test]
+    fn nothing_is_known_about_a_target_that_never_answered() {
         let timeout = Duration::from_secs(1);
         let (_, at) = answered_once();
         let waiting = Waiting::default();
-        assert!(!waiting.has_lost(at(0), timeout, at(5000)));
         waiting.push(Entry {
             since: at(0),
             give_up: oneshot().0,
         });
-        assert!(!waiting.has_lost(at(400), timeout, at(999)));
-        assert!(waiting.has_lost(at(500), timeout, at(1000)));
-        assert!(!waiting.has_lost(at(501), timeout, at(1000)));
+        assert!(!waiting.has_lost(at(0), timeout, at(499)));
+        assert!(waiting.has_lost(at(0), timeout, at(500)));
+        assert!(!waiting.has_lost(at(900), timeout, at(999)));
+        assert!(waiting.has_lost(at(900), timeout, at(1000)));
         assert!(!waiting.gets_more_time(timeout, at(1000)));
     }
 
@@ -899,7 +931,7 @@ mod tests {
         assert!(!gets_more_time(1309));
         assert!(gets_more_time(1310));
         // It has answered, so there is no question any more.
-        waiting.answered_one_sent_at(at(1310));
+        waiting.answered_one_sent_at(at(1310), at(1400));
         assert!(!gets_more_time(9000));
     }
 

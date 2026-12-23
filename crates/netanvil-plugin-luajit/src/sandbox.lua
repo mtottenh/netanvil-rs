@@ -7,12 +7,16 @@
 -- would overflow the native stack, are replaced by versions that do neither.
 --
 -- Scripts can change every global, so the functions below only use locals.
+--
+-- The scripts run in LuaJIT or in Lua 5.4, whose libraries differ a little.
 
 local host_log, host_find, host_find_plain = ...
 
 local error, ipairs, pcall, select, setmetatable, tonumber, tostring, type =
     error, ipairs, pcall, select, setmetatable, tonumber, tostring, type
-local native_unpack, concat, floor = unpack, table.concat, math.floor
+local is_54 = _VERSION == "Lua 5.4"
+local native_unpack, concat, floor = unpack or table.unpack, table.concat, math.floor
+local tointeger, getmetatable = math.tointeger, getmetatable
 local native_find, native_match, native_gmatch, native_gsub =
     string.find, string.match, string.gmatch, string.gsub
 local native_format, native_insert, sub = string.format, table.insert, string.sub
@@ -40,6 +44,22 @@ local allowed = {
     table = { "concat", "foreach", "foreachi", "getn", "insert", "maxn", "move", "remove",
               "sort" },
 }
+
+if is_54 then
+    local function allow(library, members)
+        local list = allowed[library] or {}
+        for _, member in ipairs(members) do list[#list + 1] = member end
+        allowed[library] = list
+    end
+    allowed.rawlen = true
+    -- Without close: it runs handlers of the script, and after an interruption
+    -- nothing could interrupt those.
+    allow("coroutine", { "isyieldable" })
+    allow("math", { "maxinteger", "mininteger", "tointeger", "type", "ult" })
+    allow("string", { "pack", "packsize", "unpack" })
+    allow("table", { "pack", "unpack" })
+    allow("utf8", { "char", "charpattern", "codepoint", "codes", "len", "offset" })
+end
 
 local names = {}
 for name in pairs(_G) do names[#names + 1] = name end
@@ -97,13 +117,19 @@ local function text(v)
     if t == "number" then return tostring(v) end
 end
 
-local function is_invalid_number(v) return v ~= nil and not tonumber(v) end
+local function is_invalid_number(v)
+    if v == nil then return false end
+    v = tonumber(v)
+    return not v or (is_54 and not tointeger(v))
+end
 
--- The byte offset at which a search starts, counted from one.
+-- The byte offset at which a search starts, counted from one. In Lua 5.4, it is
+-- nil if that is behind the end.
 local function start_index(s, init)
     init = tonumber(init or 1)
     if init < 0 then init = #s + init + 1 end
     if not (init >= 1) then return 1 end
+    if init > #s + 1 and is_54 then return nil end
     if init > #s then return #s + 1 end
     return floor(init)
 end
@@ -115,6 +141,7 @@ end
 
 -- Returns the start and end of the match and its captures, or nil.
 local function find_match(s, p, init, anchor)
+    if not init then return nil end
     return checked(host_find(s, p, init, anchor))
 end
 
@@ -125,7 +152,9 @@ function string.find(s, p, init, plain)
     end
     if plain or not native_find(pat, "[%^%$%*%+%?%.%(%[%%%-]") then
         if #str * #pat <= 1000000 then return native_find(str, pat, init, true) end
-        return host_find_plain(str, pat, start_index(str, init))
+        init = start_index(str, init)
+        if not init then return nil end
+        return host_find_plain(str, pat, init)
     end
     if is_cheap(str, pat) then return native_find(str, pat, init) end
     return find_match(str, pat, start_index(str, init), true)
@@ -147,16 +176,31 @@ function string.match(s, p, init)
     return captures(str, find_match(str, pat, start_index(str, init), true))
 end
 
-function string.gmatch(s, p)
+-- In Lua 5.4, an empty match directly behind the last match does not count.
+local function is_repeated(from, to, last)
+    return is_54 and from ~= nil and to < from and from == last
+end
+
+-- Only Lua 5.4 has the third parameter.
+function string.gmatch(s, p, init)
     local str, pat = text(s), text(p)
-    if not str or not pat or is_cheap(str, pat) then return native_gmatch(s, p) end
-    local position = 1
+    if not str or not pat or (is_54 and is_invalid_number(init)) or is_cheap(str, pat) then
+        return native_gmatch(s, p, init)
+    end
+    -- The end of the last match, plus one.
+    local position, last = is_54 and (start_index(str, init) or #str + 2) or 1, nil
     local function advance(from, to, ...)
+        if is_repeated(from, to, last) then
+            last = nil
+            if from > #str then from = nil
+            else return advance(find_match(str, pat, from + 1, false)) end
+        end
         if from == nil then
             position = #str + 2
             return nil
         end
-        position = to >= from and to + 1 or from + 1
+        last = to + 1
+        if is_54 then position = last else position = to >= from and to + 1 or from + 1 end
         return captures(str, from, to, ...)
     end
     return function()
@@ -173,7 +217,12 @@ local function parse_replacement(r)
         if not at then break end
         if at > from then parts[#parts + 1] = sub(r, from, at - 1) end
         local c = sub(r, at + 1, at + 1)
-        parts[#parts + 1] = native_find(c, "^%d") and c + 0 or c
+        if native_find(c, "^%d") then
+            c = c + 0
+        elseif is_54 and c ~= "%" then
+            c = false
+        end
+        parts[#parts + 1] = c
         from = at + 2
     end
     if from <= #r then parts[#parts + 1] = sub(r, from) end
@@ -184,6 +233,7 @@ local function expand(parts, whole, ...)
     local count, out = select("#", ...), {}
     for i = 1, #parts do
         local part = parts[i]
+        if part == false then error("invalid use of '%' in replacement string", 0) end
         if type(part) == "number" then
             if part == 0 or (part == 1 and count == 0) then
                 part = whole
@@ -203,10 +253,15 @@ local function replace_all(str, pat, repl, max_n)
     local parts = replacement and parse_replacement(replacement)
     local anchored = sub(pat, 1, 1) == "^"
     local out, size = {}, 0
-    local position, copied, count = 1, 1, 0
+    local position, copied, count, last = 1, 1, 0, nil
 
     local function replace(from, to, ...)
         if from == nil then return false end
+        if is_repeated(from, to, last) then
+            position, last = from + 1, nil
+            return true
+        end
+        last = to + 1
         count = count + 1
         local whole = sub(str, from, to)
         local value
@@ -235,7 +290,7 @@ local function replace_all(str, pat, repl, max_n)
         size = size + 1
         out[size] = value
         copied = to + 1
-        position = to >= from and to + 1 or from + 1
+        if is_54 then position = last else position = to >= from and to + 1 or from + 1 end
         return true
     end
 
@@ -348,6 +403,86 @@ function table.insert(list, ...)
     position = floor(position)
     for i = n, position, -1 do rawset(list, i + 1, rawget(list, i)) end
     rawset(list, position, (select(2, ...)))
+end
+
+if is_54 then
+    local native_remove, native_move, native_rep = table.remove, table.move, string.rep
+
+    -- How many elements the native functions may handle at once.
+    local MAX_ELEMENTS = 1000
+
+    -- The native functions ask for the length themselves. A metatable could
+    -- give them another answer.
+    local function is_short(list, from, n)
+        return getmetatable(list) == nil and n - from < MAX_ELEMENTS
+    end
+
+    local function position_of(name, n, position)
+        position = tointeger(tonumber(position))
+        if not position or not (position >= 1 and position <= n + 1) then
+            error("bad argument #2 to '" .. name .. "' (position out of bounds)", 3)
+        end
+        return position
+    end
+
+    function table.insert(list, ...)
+        if select("#", ...) ~= 2 or type(list) ~= "table" then
+            return native_insert(list, ...)
+        end
+        local position, value = ...
+        local n = #list
+        position = position_of("insert", n, position)
+        if is_short(list, position, n) then return native_insert(list, position, value) end
+        for i = n, position, -1 do list[i + 1] = list[i] end
+        list[position] = value
+    end
+
+    function table.remove(list, position)
+        if type(list) ~= "table" then return native_remove(list, position) end
+        local n = #list
+        if position == nil or position == n then position = n
+        else position = position_of("remove", n, position) end
+        if is_short(list, position, n) then return native_remove(list, position) end
+        local removed = list[position]
+        while position < n do
+            list[position] = list[position + 1]
+            position = position + 1
+        end
+        list[position] = nil
+        return removed
+    end
+
+    function table.move(a, from, to, target, b)
+        local f, e, t = tointeger(from), tointeger(to), tointeger(target)
+        -- Negative if the range is empty or too large for the native function.
+        if not f or not e or not t or e - f < MAX_ELEMENTS then
+            return native_move(a, from, to, target, b)
+        end
+        -- Checks the arguments without moving anything.
+        local list = native_move(a, 1, 0, t, b)
+        if t > e or t <= f or list ~= a then
+            for i = 0, e - f do list[t + i] = a[f + i] end
+        else
+            for i = e - f, 0, -1 do list[t + i] = a[f + i] end
+        end
+        return list
+    end
+
+    -- The native function counts to n even if there is nothing to repeat.
+    function string.rep(s, n, separator)
+        if s == "" and (separator == nil or separator == "") and tonumber(n) then
+            return ""
+        end
+        return native_rep(s, n, separator)
+    end
+
+    -- Nothing can interrupt finalizers.
+    function _G.setmetatable(t, metatable)
+        if type(metatable) == "table" and rawget(metatable, "__gc") ~= nil then
+            error("finalizers (__gc) are not available", 2)
+        end
+        return setmetatable(t, metatable)
+    end
 end
 
 ---------------------------------------------------------------------------

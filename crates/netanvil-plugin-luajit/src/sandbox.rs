@@ -1,15 +1,12 @@
 //! A Lua state for scripts that nobody has checked.
 //!
-//! Time: the watchdog sets a hook that raises an error at the next
-//! instruction, over and over if the script catches it. LuaJIT allows that
-//! from another thread. Compiled code looks for hooks at the start of every
-//! trace and in every iteration of a loop, because LuaJIT is built with an
-//! option for this (see `third_party/luajit-src`). Library functions that take
-//! long without executing instructions are replaced in `sandbox.lua`.
+//! Time: hooks stop scripts when the time is up. How depends on the
+//! interpreter, see `luajit` and `lua54`. Library functions that take long
+//! without executing instructions are replaced in `sandbox.lua`.
 //!
 //! This does not stop a script that was built to evade it. Some instructions,
 //! such as those that make a table grow, can take many seconds for certain
-//! contents. Preventing that would take a changed LuaJIT or a process per
+//! contents. Preventing that would take a changed interpreter or a process per
 //! script. The engine copes with threads that do not stop in time instead.
 //!
 //! Memory: the allocator of the state refuses what is over the limit.
@@ -20,7 +17,7 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use memchr::memmem;
-use mlua::{ffi, prelude::*, ChunkMode, MultiValue, StdLib};
+use mlua::{prelude::*, ChunkMode, MultiValue};
 use rand::Rng;
 
 use netanvil_plugin::error::{shorten, PluginError, Result};
@@ -28,17 +25,16 @@ use netanvil_plugin::watchdog::Expired;
 use netanvil_plugin::Watch;
 use netanvil_types::PluginLimits;
 
+use crate::backend::{libraries, Interrupts};
 use crate::pattern::{self, Capture};
 
 /// Later output of `print` is dropped. Scripts often print for every request.
 const MAX_PRINTED_LINES: u32 = 1000;
 
-const TIME_IS_UP: &std::ffi::CStr = c"time limit exceeded";
-
 pub(crate) struct Sandbox {
     lua: Lua,
-    /// The main coroutine of `lua`.
-    state: *mut ffi::lua_State,
+    /// After `lua`, which uses it until it is gone.
+    interrupts: Interrupts,
     watch: Watch,
     limits: PluginLimits,
     generate: LuaFunction,
@@ -52,22 +48,14 @@ impl Sandbox {
         limits: PluginLimits,
         init: impl FnOnce(&Lua) -> Result<R>,
     ) -> Result<(Self, R)> {
-        // The base library includes coroutines.
-        // Without the `jit` library, which scripts do not see, nothing would
-        // be compiled.
-        let libraries =
-            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT | StdLib::OS | StdLib::JIT;
-        let lua = Lua::new_with(libraries, LuaOptions::default()).map_err(lua_error("setup"))?;
+        let lua = Lua::new_with(libraries(), LuaOptions::default()).map_err(lua_error("setup"))?;
         lua.set_memory_limit(limits.memory_bytes())
             .map_err(lua_error("setup"))?;
-        let mut state = std::ptr::null_mut();
-        // SAFETY: leaves the stack alone.
-        unsafe { lua.exec_raw::<()>((), |main| state = main) }.map_err(lua_error("setup"))?;
-        let watch = Watch::new(interrupt(State(state)));
+        let (watch, interrupts) = Interrupts::new(&lua).map_err(lua_error("setup"))?;
         let (generate, on_response) = prepare(&lua, watch.expired()).map_err(lua_error("setup"))?;
         let sandbox = Self {
             lua,
-            state,
+            interrupts,
             watch,
             limits,
             generate,
@@ -111,7 +99,7 @@ impl Sandbox {
         };
         let result = self
             .watch
-            .run(limit, call, || self.clear_hook())
+            .run(limit, call, || self.interrupts.reset())
             .unwrap_or(Err(PluginError::TimeLimit { call: name, limit }));
         let result = result.map_err(|e| match e {
             PluginError::Lua(message) if message.contains("not enough memory") => {
@@ -127,14 +115,6 @@ impl Sandbox {
             let _ = self.lua.gc_collect();
         }
         result
-    }
-
-    fn clear_hook(&self) {
-        // SAFETY: the script and the watchdog are done with the state. This
-        // needs no memory, of which there may be none left.
-        unsafe {
-            ffi::lua_sethook(self.state, None, 0, 0);
-        }
     }
 
     pub(crate) fn limits(&self) -> PluginLimits {
@@ -159,36 +139,6 @@ impl Sandbox {
 /// Turns errors of Lua, which can carry values and text of the script.
 pub(crate) fn lua_error(what: &'static str) -> impl Fn(LuaError) -> PluginError {
     move |e| PluginError::Lua(shorten(format_args!("{what}: {e}")))
-}
-
-struct State(*mut ffi::lua_State);
-
-// SAFETY: only used by the watchdog, see `interrupt`.
-unsafe impl Send for State {}
-unsafe impl Sync for State {}
-
-/// The function with which the watchdog stops the script.
-fn interrupt(state: State) -> impl Fn() + Send + Sync + 'static {
-    move || {
-        let State(state) = &state;
-        // SAFETY: the watchdog only calls this while the script is running,
-        // so the state exists. LuaJIT supports setting a hook from another
-        // thread. Hooks belong to all coroutines together. Once it is set it
-        // stays: setting it again could overwrite the mark that LuaJIT makes
-        // while a hook runs.
-        unsafe {
-            if ffi::lua_gethookmask(*state) == 0 {
-                ffi::lua_sethook(*state, Some(time_is_up), ffi::LUA_MASKCOUNT, 1);
-            }
-        }
-    }
-}
-
-unsafe extern "C-unwind" fn time_is_up(state: *mut ffi::lua_State, _: *mut ffi::lua_Debug) {
-    // SAFETY: hooks may raise errors.
-    unsafe {
-        ffi::luaL_error(state, TIME_IS_UP.as_ptr());
-    }
 }
 
 /// Run `sandbox.lua`. Returns the functions that call the script.
@@ -284,6 +234,8 @@ mod tests {
         try(string.match, s, p)
         try(string.match, s, p, 5)
         try(function() for a, b in string.gmatch(s, p) do add(a, b) end end)
+        -- Only Lua 5.4 looks at the position.
+        try(function() for a, b in string.gmatch(s, p, 3) do add(a, b) end end)
         try(string.gsub, s, p, repl)
         try(string.gsub, s, p, repl, 2)
         try(string.gsub, s, p, { a = "1", b = false, ab = "2" })
@@ -320,7 +272,7 @@ mod tests {
         for i in 0..1000 {
             // Long subjects are not left to the native functions.
             let padding = if i % 2 == 0 { 0 } else { 1100 };
-            let subject = text(&mut rng, SUBJECT, 12) + &"z".repeat(padding);
+            let subject = text(&mut rng, SUBJECT, 12) + "z".repeat(padding).as_str();
             let pattern = text(&mut rng, PATTERN, 6);
             let replacement = text(&mut rng, REPLACEMENT, 3);
             let args = (subject.as_str(), pattern.as_str(), replacement.as_str());

@@ -29,6 +29,10 @@ rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3"
 
 [features]
+# The Lua interpreter: exactly one of the first two. A program cannot contain both.
+default = ["luajit"]
+luajit = ["netanvil-runner/luajit"]
+lua54 = ["netanvil-runner/lua54"]
 v8 = ["netanvil-runner/v8"]
 
 [dev-dependencies]

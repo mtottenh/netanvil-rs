@@ -562,6 +562,28 @@ fn a_plugin_that_never_finishes_loading_fails_the_start() {
     }
 }
 
+/// Builds contain either LuaJIT or Lua 5.4.
+#[test]
+fn lua_plugins_run_in_the_interpreter_of_the_build() {
+    let server = recording::http();
+    let url = url(&server, "http");
+    let script = format!(
+        "function generate()
+            return {{ url = '{url}/' .. _VERSION:gsub(' ', '-') .. (bit and '-bit' or '') }}
+        end"
+    );
+    run_clean(TestConfig {
+        plugin: plugin(PluginType::Lua, script),
+        ..config(&[url], None)
+    });
+    let expected = if cfg!(feature = "lua54") {
+        "GET /Lua-5.4 HTTP/1.1"
+    } else {
+        "GET /Lua-5.1-bit HTTP/1.1"
+    };
+    assert_eq!(server.distinct(), [expected]);
+}
+
 /// Far more requests are waiting than the plugin can fail in time.
 #[test]
 fn a_test_can_be_stopped_while_its_plugin_hangs() {

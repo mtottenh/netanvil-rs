@@ -2604,6 +2604,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "netanvil-plugin-lua54"
+version = "0.1.36"
+dependencies = [
+ "netanvil-plugin-luajit",
+ "netanvil-types",
+]
+
+[[package]]
 name = "netanvil-plugin-luajit"
 version = "0.1.36"
 dependencies = [
@@ -2665,6 +2673,7 @@ dependencies = [
  "netanvil-events",
  "netanvil-http",
  "netanvil-plugin",
+ "netanvil-plugin-lua54",
  "netanvil-plugin-luajit",
  "netanvil-plugin-v8",
  "netanvil-redis",

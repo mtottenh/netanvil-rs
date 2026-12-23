@@ -4,8 +4,14 @@
 //! Scripts are compiled to machine code, but remain subject to their limits (see
 //! `sandbox`).
 //!
+//! The feature `lua54` replaces LuaJIT with the interpreter of Lua 5.4. That is
+//! what `netanvil-plugin-lua54` exports.
+//!
 //! Also provides `config_from_lua` for the hybrid approach (Lua config → native execution).
 
+#[cfg_attr(feature = "lua54", path = "lua54.rs")]
+#[cfg_attr(not(feature = "lua54"), path = "luajit.rs")]
+mod backend;
 mod pattern;
 mod sandbox;
 

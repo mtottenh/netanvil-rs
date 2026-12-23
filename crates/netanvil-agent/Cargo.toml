@@ -26,6 +26,12 @@ x509-parser = "0.16"
 tower = "0.5"
 pin-project-lite = "0.2"
 
+[features]
+# The Lua interpreter: exactly one of them.
+default = ["luajit"]
+luajit = ["netanvil-runner/luajit"]
+lua54 = ["netanvil-runner/lua54"]
+
 [dev-dependencies]
 netanvil-metrics = { workspace = true }
 netanvil-plugin = { workspace = true }

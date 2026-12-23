@@ -46,6 +46,23 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited --nofile=65536:65536
           cargo test --locked --no-fail-fast -p netanvil-plugin-v8 -p netanvil-runner --features netanvil-runner/v8
 
+  # Lua 5.4 takes the place of LuaJIT, so this is a build of its own.
+  lua54:
+    runs-on: ubuntu-24.04
+    env:
+      NO_LUAJIT: --no-default-features --features lua54
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -p netanvil-plugin-luajit $NO_LUAJIT
+      - run: cargo clippy --locked --all-targets -p netanvil-cli $NO_LUAJIT
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited --nofile=65536:65536
+          cargo test --locked -p netanvil-plugin-lua54
+          cargo test --locked --no-fail-fast -p netanvil-plugin-luajit $NO_LUAJIT
+          cargo test --locked --no-fail-fast -p netanvil-runner $NO_LUAJIT
+
   test:
     runs-on: ubuntu-24.04
     steps:

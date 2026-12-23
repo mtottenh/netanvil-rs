@@ -1,0 +1,15 @@
+[package]
+name = "netanvil-plugin-lua54"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Lua 5.4 plugin runtime for netanvil-rs"
+
+[dependencies]
+# The runtime and its sandbox, with the other interpreter.
+netanvil-plugin-luajit = { path = "../netanvil-plugin-luajit", default-features = false, features = ["lua54"] }
+
+[dev-dependencies]
+netanvil-types = { workspace = true }

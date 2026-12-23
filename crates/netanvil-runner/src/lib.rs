@@ -25,6 +25,9 @@
 mod plugin;
 mod prepare;
 
+#[cfg(not(any(feature = "luajit", feature = "lua54")))]
+compile_error!("one of the features `luajit` and `lua54` is needed");
+
 use netanvil_core::{
     AggregateMetrics, EventRecorderFactory, ProgressUpdate, SendPermit, TestResult, WorkerCommand,
 };

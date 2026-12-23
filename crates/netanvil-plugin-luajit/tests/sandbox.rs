@@ -60,12 +60,29 @@ fn response() -> ExecutionResult {
     }
 }
 
+const LUA54: bool = cfg!(feature = "lua54");
+
+/// Makes scripts that were written for LuaJIT run in Lua 5.4 as well.
+const PRELUDE: &str = if LUA54 {
+    "local unpack = table.unpack
+    local function u32(x) return math.tointeger(x) & 0xffffffff end
+    local bit = {
+        band = function(a, b) return u32(a) & u32(b) end,
+        bor = function(a, b) return u32(a) | u32(b) end,
+        bxor = function(a, b) return u32(a) ~ u32(b) end,
+        lshift = function(a, n) return u32(u32(a) << n) end,
+        rshift = function(a, n) return u32(a) >> n end,
+    } "
+} else {
+    ""
+};
+
 type Generator = LuaJitGenerator<HttpRequestSpec>;
 
 fn load_with(script: &str, limits: PluginLimits) -> Result<Generator, PluginError> {
     common::cap_memory();
     let setup = PluginSetup::new(&["http://target/".into()], ())?.with_limits(limits);
-    LuaJitGenerator::with_setup(script, setup)
+    LuaJitGenerator::with_setup(&format!("{PRELUDE}{script}"), setup)
 }
 
 fn load(script: &str) -> Result<Generator, PluginError> {
@@ -246,8 +263,8 @@ const ENDLESS: &[(&str, &str)] = &[
     (
         "insertion into a list with holes",
         "local list = { 1, 2, 3, 4 }
-        for i = 27, 0, -1 do list[5 * 2 ^ i] = i end
-        assert(#list > 2 ^ 29)
+        for i = 27, 0, -1 do list[5 * 2 ^ i] = i; list[4 * 2 ^ i] = i end
+        assert(#list >= 2 ^ 29)
         table.insert(list, 1, 0)",
     ),
     (
@@ -412,7 +429,9 @@ fn memory_is_limited() {
             url(&mut generator).unwrap_or_else(|e| panic!("{hoard}: {e}"));
             let error = url(&mut generator).expect_err(hoard);
             assert!(
-                error.contains("not enough memory") || error.contains("took longer"),
+                error.contains("not enough memory")
+                    || error.contains("took longer")
+                    || error.contains("string too large"),
                 "{hoard}: {error}"
             );
         }
@@ -548,6 +567,25 @@ fn scripts_reach_nothing_outside_of_their_state() {
     .map(String::from)
     .collect();
     names.sort();
+    if LUA54 {
+        let expected = "_G _VERSION assert collectgarbage coroutine coroutine.create \
+            coroutine.isyieldable coroutine.resume coroutine.running coroutine.status \
+            coroutine.wrap coroutine.yield error generate getmetatable ipairs math math.abs \
+            math.acos math.asin math.atan math.atan2 math.ceil math.cos math.cosh math.deg \
+            math.exp math.floor math.fmod math.frexp math.huge math.ldexp math.log math.log10 \
+            math.max math.maxinteger math.min math.mininteger math.modf math.pi math.pow \
+            math.rad math.random math.randomseed math.sin math.sinh math.sqrt math.tan \
+            math.tanh math.tointeger math.type math.ult next os os.clock os.date os.difftime \
+            os.time pairs pcall print rawequal rawget rawlen rawset select setmetatable string \
+            string.byte string.char string.find string.format string.gmatch string.gsub \
+            string.len string.lower string.match string.pack string.packsize string.rep \
+            string.reverse string.sub string.unpack string.upper table table.concat \
+            table.insert table.move table.pack table.remove table.sort table.unpack tonumber \
+            tostring type utf8 utf8.char utf8.charpattern utf8.codepoint utf8.codes utf8.len \
+            utf8.offset xpcall";
+        assert_eq!(names.join(" "), expected);
+        return;
+    }
     let expected = "_G _VERSION assert bit bit.arshift bit.band bit.bnot bit.bor bit.bswap \
         bit.bxor bit.lshift bit.rol bit.ror bit.rshift bit.tobit bit.tohex collectgarbage \
         coroutine coroutine.create coroutine.resume coroutine.running coroutine.status \
@@ -566,8 +604,11 @@ fn scripts_reach_nothing_outside_of_their_state() {
 
 #[test]
 fn bytecode_is_refused() {
-    // The header that LuaJIT's string.dump writes.
-    assert!(load_error("\u{1b}LJ\u{2}").contains("binary"));
+    // The header that string.dump writes.
+    let header = if LUA54 { "\u{1b}LuaT" } else { "\u{1b}LJ\u{2}" };
+    let setup = PluginSetup::<HttpRequestSpec>::new(&["http://target/".into()], ()).unwrap();
+    let error = LuaJitGenerator::with_setup(header, setup).err().unwrap();
+    assert!(error.to_string().contains("binary"), "{error}");
 }
 
 #[test]
@@ -634,7 +675,7 @@ fn library_functions_keep_their_meaning() {
         ("('a.b'):find('.', 1, true)", "2"),
         ("select('#', ('abc'):find('(b)()'))", "4"),
         ("('abc'):find('c', -1)", "3"),
-        ("('abc'):find('', 10)", "4"),
+        ("('abc'):find('', 10)", if LUA54 { "nil" } else { "4" }),
         ("('x=1, y=2'):gsub('(%w)=(%w)', '%2=%1')", "1=x, 2=y"),
         ("('abc'):gsub('', '-')", "-a-b-c-"),
         ("('abc'):gsub('%w', { a = '1', b = true })", "error"),
@@ -648,7 +689,7 @@ fn library_functions_keep_their_meaning() {
         ("pcall(table.insert, {}, -2^31, 1)", "false"),
         ("pcall(table.insert, {}, '-2147483648', 1)", "false"),
         ("('abc'):find('c', '-1')", "3"),
-        ("('abc'):find('a', 0/0)", "1"),
+        ("('abc'):find('a', 0/0)", if LUA54 { "error" } else { "1" }),
         ("coroutine.wrap(function(a) return coroutine.yield(a + 1) + 1 end)(1)", "2"),
         ("select(2, coroutine.resume(coroutine.create(function() error('x', 0) end)))", "x"),
         ("pcall(coroutine.wrap(function() error('x') end))", "false"),
@@ -718,8 +759,8 @@ fn the_examples_run() {
 fn no_library_function_takes_long() {
     let script = r#"
         local long, sparse = { "", "", "", "" }, {}
-        for i = 27, 0, -1 do long[5 * 2 ^ i] = "" end
-        assert(#long > 2 ^ 29)
+        for i = 27, 0, -1 do long[5 * 2 ^ i] = ""; long[4 * 2 ^ i] = "" end
+        assert(#long >= 2 ^ 29)
         for i = 1, 10 do sparse[i * 1e8] = i end
         local numbers = { -2^63, -2^31, -1, 0, 1, 2, 2^29, 2^31 - 1, 2^31, 2^32 + 1, 2^53,
             1e308, 0/0, 1/0, "4294967297" }
@@ -739,8 +780,8 @@ fn no_library_function_takes_long() {
         end
         local libraries = { base = { next = next, rawget = rawget, select = select,
             tonumber = tonumber, tostring = tostring, unpack = unpack } }
-        for _, library in ipairs { "bit", "math", "os", "string", "table" } do
-            libraries[library] = _G[library]
+        for _, library in ipairs { "bit", "math", "os", "string", "table", "utf8" } do
+            libraries[library] = _G[library] or {}
         end
         function generate()
             for library, functions in pairs(libraries) do
@@ -782,6 +823,7 @@ fn date_formats_have_a_maximum_length() {
 
 /// Whether LuaJIT compiled a loop shows in the time it takes. The calls in it
 /// keep interpreted code far behind.
+#[cfg(feature = "luajit")]
 #[test]
 fn scripts_are_compiled() {
     let script = "
@@ -818,6 +860,7 @@ fn scripts_are_compiled() {
 
 /// The time runs out at every point of recording and compiling, which another
 /// thread than that of the script interrupts.
+#[cfg(feature = "luajit")]
 #[test]
 fn interruptions_meet_the_compiler() {
     let limits = PluginLimits {
@@ -853,6 +896,8 @@ fn insertion_works_for_all_positions() {
         ("insert({ 1, 2 }, '3', 0)", "1 2 0"),
         ("insert({ 1, 2 }, 0)", "1 2 0"),
         ("insert({}, 1, 0)", "0"),
+        // An error in Lua 5.4.
+        #[cfg(not(feature = "lua54"))]
         ("insert({ 1, 2 }, 2.5, 0)", "1 0 2"),
         // Far enough from the end to be moved by other code.
         ("insert(numbers(3000), 2, 0, 4)", "1 0 2 3"),
@@ -876,5 +921,140 @@ fn insertion_works_for_all_positions() {
     ] {
         let expression = format!("pcall(table.insert, {{ 1, 2 }}, {position}, 0)");
         assert_eq!(eval(&expression), "false", "{position}");
+    }
+}
+
+/// What only Lua 5.4 has.
+#[cfg(feature = "lua54")]
+mod lua54 {
+    use super::*;
+
+    /// Handlers of variables that are closed also run after an interruption.
+    /// The other calls would spend their time in C.
+    #[test]
+    fn nothing_outlasts_the_time_limit() {
+        for body in [
+            "local endless <close> = setmetatable({}, { __close = spin }) spin()",
+            "while true do pcall(function()
+                local endless <close> = setmetatable({}, { __close = spin })
+                spin()
+            end) end",
+            "while true do coroutine.resume(coroutine.create(function()
+                local endless <close> = setmetatable({}, { __close = spin })
+                spin()
+            end)) end",
+            "while true do pcall(coroutine.wrap(function()
+                local endless <close> = setmetatable({}, { __close = spin })
+                spin()
+            end)) end",
+            "table.concat(setmetatable({}, { __index = function() return '' end }), '', 1, 2^60)",
+            "table.concat(setmetatable({}, {
+                __index = function() return '' end, __len = function() return 2^60 end }))",
+            "table.remove(setmetatable({}, { __len = function() return 2^60 end }), 1)",
+            "table.insert(setmetatable({}, { __len = function() return 2^60 end }), 1, 1)",
+            // The second answer is another one.
+            "local n = 0
+            local function len() n = n + 1; return n == 1 and 10 or 2^60 end
+            table.remove(setmetatable({}, { __len = len }), 1)
+            n = 0
+            table.insert(setmetatable({}, { __len = len }), 1, 1)
+            spin()",
+            "table.move({}, math.mininteger + 2, -1, math.mininteger + 1)",
+            "table.move({}, 1, 2^60, 1, {})",
+            "while true do string.rep('', 2^60) string.rep('', 2^60, '') end",
+            "while true do utf8.len(string.rep('x', 1000000)) end",
+        ] {
+            println!("{body}");
+            let script = format!(
+                "local function spin() while true do end end
+                local calls = 0
+                local function misbehave() {body} end
+                function generate()
+                    calls = calls + 1
+                    if calls % 2 == 0 then misbehave() end
+                    return {{ url = 'http://a/' .. calls }}
+                end"
+            );
+            let mut generator = load(&script).unwrap();
+            for i in 0..3 {
+                assert_eq!(
+                    url(&mut generator).unwrap(),
+                    format!("http://a/{}", 2 * i + 1)
+                );
+                let error = url(&mut generator).unwrap_err();
+                assert_eq!(error, "generate() took longer than the limit of 100ms");
+            }
+        }
+    }
+
+    /// Lua runs them with hooks turned off.
+    #[test]
+    fn finalizers_and_closing_of_coroutines_are_not_available() {
+        for script in [
+            "setmetatable({}, { __gc = function() while true do end end })",
+            "setmetatable({}, { __gc = false })",
+        ] {
+            assert!(load_error(script).contains("__gc"));
+        }
+        // Without effect if it comes later.
+        let late = "
+            local mt = {}
+            for i = 1, 1000 do setmetatable({}, mt) end
+            mt.__gc = function() while true do end end
+            collectgarbage()
+            function generate() return { url = 'x' } end";
+        assert_eq!(url(&mut load(late).unwrap()).unwrap(), "x");
+        assert_eq!(eval("coroutine.close"), "nil");
+    }
+
+    /// Lists that are too long for the native functions.
+    #[test]
+    fn table_functions_keep_their_meaning() {
+        let numbers = "(function(n, mt)
+            local t = {}; for i = 1, n do t[i] = i end; return setmetatable(t, mt)
+        end)";
+        for (expression, expected) in [
+            (
+                "#table.concat(numbers(12345), ', ')",
+                "75307",
+            ),
+            ("table.concat(numbers(5000), ' ', 4998)", "4998 4999 5000"),
+            ("table.concat(numbers(5000), ' ', 2000, 1000)", ""),
+            ("select(2, pcall(table.concat, {}, '', 1, 5000)):match('invalid value')",
+                "invalid value"),
+            ("select(2, pcall(table.concat, {}, '', math.mininteger, math.maxinteger)):match('invalid value')",
+                "invalid value"),
+            ("table.remove(numbers(3000), 1)", "1"),
+            ("table.remove(numbers(3000))", "3000"),
+            ("table.remove(numbers(3), '2')", "2"),
+            ("table.remove({})", "nil"),
+            ("pcall(table.remove, numbers(3), 5)", "false"),
+            ("pcall(table.remove, numbers(3), 0)", "false"),
+            ("pcall(table.remove, 1)", "false"),
+            ("(function() local t = numbers(3000); table.remove(t, 2)
+                return #t .. ' ' .. table.concat(t, ' ', 1, 3) .. ' ' .. t[2999] end)()",
+                "2999 1 3 4 3000"),
+            ("(function() local t = numbers(3, {}); table.remove(t, 1)
+                table.insert(t, 1, 7); return table.concat(t, ' ') end)()", "7 2 3"),
+            ("(function() local t = table.move(numbers(3000), 1, 3000, 2)
+                return t[1] .. ' ' .. t[2] .. ' ' .. t[3001] end)()", "1 1 3000"),
+            ("(function() local t = table.move(numbers(3000), 2, 3000, 1)
+                return t[1] .. ' ' .. t[2999] .. ' ' .. t[3000] end)()", "2 3000 3000"),
+            ("(function() local t = table.move(numbers(3000), 1, 3000, 5, {})
+                return tostring(t[4]) .. ' ' .. t[5] .. ' ' .. t[3004] end)()", "nil 1 3000"),
+            ("select(2, pcall(table.move, {}, math.mininteger, 1, 1)):match('too many')", "too many"),
+            ("string.rep('', 5, '-')", "----"),
+            ("string.rep('ab', 2)", "abab"),
+            ("pcall(string.rep, '')", "false"),
+            ("('abc'):gmatch('.', 3)()", "c"),
+            ("(string.rep('a', 9999) .. 'bc'):gmatch('%a?%a?%a?%a?c', -1)()", "c"),
+            ("(('abc'):gmatch('', 9)())", "nil"),
+            ("(string.rep('a', 9999):gmatch('b*b*b*b*', 10001)())", "nil"),
+            ("math.type(3) .. (7 // 2) .. (5 & 6)", "integer34"),
+            ("utf8.char(8364)", "\u{20ac}"),
+        ] {
+            let script = expression.replace("numbers", numbers);
+            assert_eq!(eval(&script), expected, "{expression}");
+        }
     }
 }

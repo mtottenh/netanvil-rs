@@ -24,7 +24,7 @@ flume = { workspace = true }
 netanvil-proto = { workspace = true }
 
 [dev-dependencies]
-netanvil-agent = { workspace = true }
+netanvil-agent = { workspace = true, features = ["luajit"] }
 netanvil-http = { workspace = true }
 netanvil-dns = { workspace = true }
 netanvil-core = { workspace = true }

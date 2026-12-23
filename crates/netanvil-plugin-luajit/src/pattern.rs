@@ -1,9 +1,10 @@
 //! Lua patterns with bounded execution.
 //!
-//! LuaJIT matches patterns in C, where nothing can interrupt it, and a short
-//! pattern can backtrack for hours. The sandbox leaves cheap matches to
-//! LuaJIT and sends all others here. The language and the messages are those
-//! of Lua 5.1 as LuaJIT implements it.
+//! Lua matches patterns in C, where nothing can interrupt it, and a short
+//! pattern can backtrack for hours. The sandbox leaves cheap matches to Lua and
+//! sends all others here. The language and the messages are the same.
+
+use crate::backend::NUL_ENDS_PATTERN;
 
 const MAX_CAPTURES: usize = 32;
 
@@ -42,8 +43,8 @@ pub(crate) fn find(
     anchor: bool,
     expired: &dyn Fn() -> bool,
 ) -> Fallible<Option<Match>> {
-    // As in C, a NUL ends the pattern.
-    let pattern = pattern.split(|c| *c == 0).next().unwrap_or_default();
+    let end = pattern.iter().position(|c| *c == 0 && NUL_ENDS_PATTERN);
+    let pattern = &pattern[..end.unwrap_or(pattern.len())];
     let anchored = anchor && pattern.first() == Some(&b'^');
     let mut matcher = Matcher {
         subject,

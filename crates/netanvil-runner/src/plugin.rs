@@ -9,7 +9,10 @@ use netanvil_plugin::{
     compile_wasm_module, HybridGenerator, PluginError, PluginSetup, PluginSpec, RhaiGenerator,
     WasmGenerator,
 };
-use netanvil_plugin_luajit::LuaJitGenerator;
+#[cfg(feature = "lua54")]
+use netanvil_plugin_lua54::{config_from_lua, Lua54Generator as LuaGenerator};
+#[cfg(not(feature = "lua54"))]
+use netanvil_plugin_luajit::{config_from_lua, LuaJitGenerator as LuaGenerator};
 use netanvil_types::{NetAnvilError, PluginConfig, PluginType, RequestGenerator, Result};
 
 /// The generators of a plugin.
@@ -50,7 +53,7 @@ pub(crate) fn factory<S: PluginSpec>(
     match plugin.plugin_type {
         PluginType::Lua => {
             let script = script(plugin)?;
-            per_core(move || LuaJitGenerator::with_setup(&script, setup.clone()))
+            per_core(move || LuaGenerator::with_setup(&script, setup.clone()))
         }
         PluginType::Wasm => {
             let (engine, module) = compile_wasm_module(&plugin.source).map_err(load_error)?;
@@ -89,7 +92,7 @@ pub(crate) fn http_factory(
     if plugin.plugin_type != PluginType::Hybrid {
         return factory(plugin, targets, ());
     }
-    netanvil_plugin_luajit::config_from_lua(&script(plugin)?, plugin.limits)
+    config_from_lua(&script(plugin)?, plugin.limits)
         .and_then(|config| per_core(move || HybridGenerator::new(config.clone())))
         .map_err(|e| load_error(PluginType::Hybrid, e))
 }

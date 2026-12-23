@@ -70,6 +70,10 @@ pub fn build_tls_config(
         client_config.resumption = rustls::client::Resumption::disabled();
     }
 
+    if let Some(name) = &config.sni_override {
+        ServerName::try_from(name.as_str()).map_err(|_| "server name (SNI): not a valid name")?;
+    }
+
     // --- ALPN ---
     client_config.alpn_protocols = match http_version {
         HttpVersion::Http1 => vec![b"http/1.1".to_vec()],
@@ -190,13 +194,13 @@ fn filter_cipher_suites(
 
     // Map OpenSSL names to rustls CipherSuite variants
     let mut matched_suites: Vec<CipherSuite> = Vec::new();
-    let mut unknown: Vec<&str> = Vec::new();
+    let mut unknown = 0;
 
     for req in &requested {
         if let Some((_, suite)) = CIPHER_MAP.iter().find(|(openssl, _)| openssl == req) {
             matched_suites.push(*suite);
         } else {
-            unknown.push(req);
+            unknown += 1;
         }
     }
 
@@ -210,17 +214,16 @@ fn filter_cipher_suites(
     if filtered.is_empty() {
         let available_names: Vec<String> = CIPHER_MAP.iter().map(|(o, _)| o.to_string()).collect();
         return Err(format!(
-            "no supported cipher suites match '{}'. Available ciphers: {}",
-            cipher_str,
+            "cipher list: no supported cipher suites match. Available ciphers: {}",
             available_names.join(", ")
         )
         .into());
     }
 
-    if !unknown.is_empty() {
+    if unknown > 0 {
         tracing::warn!(
-            "ignoring unsupported cipher(s): {}. Only modern AEAD suites are available.",
-            unknown.join(", ")
+            "ignoring {unknown} unsupported cipher(s) in the cipher list. Only modern AEAD \
+             suites are available."
         );
     }
 

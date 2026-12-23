@@ -449,6 +449,20 @@ fn errors_do_not_repeat_keys() {
             ),
             (
                 TlsClientConfig {
+                    cipher_list: bad.clone(),
+                    ..base.clone()
+                },
+                "cipher list",
+            ),
+            (
+                TlsClientConfig {
+                    sni_override: Some(format!("{secret}/")),
+                    ..base.clone()
+                },
+                "SNI",
+            ),
+            (
+                TlsClientConfig {
                     ca_cert: bad.clone(),
                     ..base.clone()
                 },

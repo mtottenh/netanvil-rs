@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use netanvil_core::timer_thread::{self, TimerStats, WorkerLink, FIRE_CHANNEL_CAPACITY};
+use netanvil_core::Breaks;
 use netanvil_core::ConstantRateScheduler;
 use netanvil_core::PoissonScheduler;
 use netanvil_core::{ScheduledRequest, SendPermit, TimerCommand, WorkerControl};
@@ -634,7 +635,14 @@ fn run_with_permit(
         control_tx,
     };
     let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(scheduler)];
-    timer_thread::timer_loop_with_permit(schedulers, vec![link], cmd_rx, stats.clone(), permit);
+    timer_thread::timer_loop_with_permit(
+        schedulers,
+        vec![link],
+        cmd_rx,
+        stats.clone(),
+        permit,
+        Breaks::none(),
+    );
     let dropped = stats.dropped.load(std::sync::atomic::Ordering::Relaxed);
     (fire_rx.drain().count(), dropped)
 }
@@ -950,4 +958,75 @@ fn sending_ends_when_the_permit_does() {
     let (sent, _) = run_with_permit(scheduler, vec![], 1000, Some(permit));
     assert!((28..=31).contains(&sent), "{sent}");
     assert!(start.elapsed() >= Duration::from_millis(290));
+}
+
+/// CPU time the calling thread has used.
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is valid for writing.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(result, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// The kernel stops a real-time thread that is awake for more than its share.
+/// A busy machine can only make the share smaller.
+#[test]
+fn breaks_limit_the_time_awake_at_every_rate() {
+    for (rate, workers, share) in [
+        (15_000.0, 1, 0.9),
+        (20_000.0, 1, 0.9),
+        (20_000.0, 4, 0.9),
+        (100_000.0, 1, 0.9),
+        (100_000.0, 4, 0.9),
+        // More than any thread can send.
+        (10_000_000.0, 2, 0.9),
+        (100_000.0, 1, 0.55),
+        // The least there is. It takes more than one break per request.
+        (15_000.0, 1, 0.45),
+        (20_000.0, 1, 0.45),
+    ] {
+        let length = Duration::from_millis(400);
+        let start = Instant::now();
+        let mut schedulers: Vec<Box<dyn RequestScheduler>> = Vec::new();
+        let (mut links, mut kept) = (Vec::new(), Vec::new());
+        for _ in 0..workers {
+            let rate = rate / workers as f64;
+            schedulers.push(Box::new(ConstantRateScheduler::new(rate, start, None)));
+            let (fire_tx, fire_rx) = flume::bounded(1);
+            // Somebody has to be there, or the worker counts as gone.
+            kept.push(fire_rx);
+            links.push(WorkerLink {
+                fire_tx,
+                control_tx: flume::unbounded().0,
+            });
+        }
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        // Unlike other ways to end, this does not count what is overdue.
+        let abort = std::thread::spawn(move || {
+            std::thread::sleep(length);
+            cmd_tx.send(TimerCommand::Abort).unwrap();
+        });
+        // If permitted, because breaks are longer for others, which hides
+        // that the thread takes too few. This thread ends with the test.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let param = libc::sched_param { sched_priority: 50 };
+            // SAFETY: `param` is valid.
+            libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+        }
+        let breaks = Breaks::with_awake_share(share);
+        let stats = TimerStats::new();
+        let cpu = cpu_time();
+        timer_thread::timer_loop_with_permit(schedulers, links, cmd_rx, stats, None, breaks);
+        let awake = (cpu_time() - cpu).as_secs_f64() / start.elapsed().as_secs_f64();
+        abort.join().unwrap();
+        assert!(
+            awake < share + 0.02,
+            "{rate}/s, {workers} workers: awake {awake:.3} of the time, allowed {share}"
+        );
+    }
 }

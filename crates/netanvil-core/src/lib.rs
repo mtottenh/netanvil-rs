@@ -19,6 +19,7 @@ pub mod scheduler;
 pub mod signal;
 mod threads;
 pub mod timer_thread;
+pub mod topology;
 
 /// A closure that produces `(signal_name, value)` pairs when polled.
 pub type SignalSourceFn = Box<dyn FnMut() -> Vec<(String, f64)>>;

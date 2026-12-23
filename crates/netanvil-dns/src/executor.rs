@@ -143,6 +143,10 @@ impl RequestExecutor for DnsExecutor {
         self.sockets.reclaimer().set_in_flight_limit(limit);
     }
 
+    fn in_flight_limit_reached(&self) {
+        self.sockets.in_flight_limit_reached();
+    }
+
     fn update_targets(&self, targets: &Targets) {
         self.sockets
             .retain(|server| targets.addrs().contains(server));
@@ -204,7 +208,7 @@ impl DnsExecutor {
         let ExclusiveSocket { socket, waiting } = lease.conn();
         let BufResult(result, query) = socket.send(query).await;
         attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
-        let sent = self.counter.sent();
+        let sent = self.counter.sent(attempt);
         let mut give_up = self.sockets.reclaimer().sent(waiting);
 
         let mut buf = self.receive_buffers.take();
@@ -218,7 +222,13 @@ impl DnsExecutor {
             };
             let BufResult(result, returned) = received;
             buf = returned;
-            let len = result.map_err(|e| classify_io("receive", e))?;
+            let len = match result {
+                Ok(len) => len,
+                Err(e) => {
+                    sent.lost();
+                    return Err(classify_io("receive", e));
+                }
+            };
             match wire::check_response(&query, &buf[..len]) {
                 Ok(response) => {
                     sent.answered();

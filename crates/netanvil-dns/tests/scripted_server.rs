@@ -2,8 +2,13 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
 use netanvil_dns::{DnsConfig, DnsExecutor, DnsQueryType, DnsRequestSpec};
 use netanvil_types::{
     ClientError, ExecutionError, ExecutionResult, PacketCounterSource, RequestContext,
@@ -212,6 +217,10 @@ async fn response_over_tcp_must_answer_the_query() {
 #[compio::test]
 async fn failed_tcp_retry_is_an_error() {
     let server = serve(truncated);
+    // Nobody listens on the TCP port. It has to be taken, though, or the client
+    // may get it for its own end and connect to itself.
+    let port = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    port.bind(&server.into()).unwrap();
     let r = run(DnsConfig::default(), &spec(server)).await;
     let error = r.error.unwrap();
     assert!(error.to_string().contains("over TCP"), "{error}");
@@ -309,4 +318,133 @@ async fn unanswered_query_makes_room_for_others() {
         assert_eq!((packets.sent, packets.received), (3, 1));
         assert_eq!((packets.lost, packets.given_up), (1, 1));
     }
+}
+
+/// Answers all but the first `mute` queries, each `delay` after it arrived.
+fn slow_server(delay: Duration, mute: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = received.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    let replies = socket.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for (due, response, peer) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            replies.send_to(&response, peer).unwrap();
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0; 512];
+        loop {
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            if count.fetch_add(1, SeqCst) >= mute {
+                let response = answer(buf[..n].to_vec(), 0);
+                tx.send((Instant::now() + delay, response, peer)).unwrap();
+            }
+        }
+    });
+    (addr, received)
+}
+
+fn gave_up(r: &ExecutionResult) -> bool {
+    matches!(
+        r.error,
+        Some(ExecutionError::Client(ClientError::GaveUp { .. }))
+    )
+}
+
+#[compio::test]
+async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
+    const LIMIT: usize = 8;
+    let (server, received) = slow_server(Duration::ZERO, LIMIT);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_millis(100),
+        ..Default::default()
+    });
+    executor.set_in_flight_limit(Some(LIMIT));
+    let spec = spec(server);
+    let mut stuck: FuturesUnordered<_> = (0..LIMIT).map(|_| run_with(&executor, &spec)).collect();
+    while received.load(SeqCst) < LIMIT {
+        assert!(futures::poll!(stuck.next()).is_pending());
+        compio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // While they wait for responses.
+    let wait = compio::time::sleep(Duration::from_millis(150));
+    futures::select_biased! {
+        r = stuck.next().fuse() => panic!("{r:?}"),
+        () = pin!(wait.fuse()) => {}
+    }
+    executor.in_flight_limit_reached();
+    assert!(gave_up(&stuck.next().await.unwrap()));
+    let r = run_with(&executor, &spec).await;
+    assert!(r.error.is_none(), "{r:?}");
+    executor.in_flight_limit_reached();
+    assert!(gave_up(&stuck.next().await.unwrap()));
+}
+
+#[compio::test]
+async fn waiting_for_a_socket_is_not_packet_loss() {
+    let (server, _) = slow_server(Duration::from_millis(150), 0);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_millis(250),
+        max_sockets: 4,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let tasks = futures::future::join_all((0..150).map(|i| {
+        let (executor, spec) = (&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_millis(10) * i).await;
+            run_with(executor, spec).await
+        }
+    }));
+    let results = tasks.await;
+    let answered = results.iter().filter(|r| r.error.is_none()).count();
+    assert!(answered >= 25, "only {answered}");
+    let exhausted = |r: &&ExecutionResult| {
+        matches!(
+            r.error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 4
+            }))
+        )
+    };
+    assert_eq!(results.iter().filter(exhausted).count(), 150 - answered);
+    let packets = executor.packet_counter_source().unwrap();
+    assert_eq!(packets.take_packet_deltas().lost, 0);
+}
+
+/// The response makes clear that an earlier query is lost, whose socket the
+/// next one can have.
+#[compio::test]
+async fn response_shows_that_an_earlier_one_is_lost() {
+    let (server, _) = slow_server(Duration::from_millis(250), 1);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_secs(1),
+        max_sockets: 2,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let after = |ms| {
+        let request = run_with(&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_millis(ms)).await;
+            let start = Instant::now();
+            (request.await, start.elapsed())
+        }
+    };
+    // Two wait when the second response arrives, so its own socket is not
+    // enough for them.
+    let all = futures::future::join5(after(0), after(1050), after(1100), after(1100), after(0));
+    let ((lost, _), (second, _), (a, a_took), (b, b_took), (early, _)) = all.await;
+    assert!(gave_up(&lost), "{lost:?}");
+    for r in [second, a, b, early] {
+        assert!(r.error.is_none(), "{r:?}");
+    }
+    // Otherwise the last one would wait for another 250 ms.
+    let latest = a_took.max(b_took);
+    assert!(latest < Duration::from_millis(600), "{latest:?}");
 }

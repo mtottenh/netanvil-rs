@@ -13,8 +13,9 @@ use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
-    TcpProtocolConfig, TestConfig, UdpProtocolConfig,
+    ConnectionConfig, DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
+    RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching,
+    UdpProtocolConfig,
 };
 
 fn tcp() -> ProtocolConfig {
@@ -393,7 +394,6 @@ fn every_target_gets_its_own_requests() {
 fn ipv6_targets_are_reached() {
     let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
     let Ok(socket) = UdpSocket::bind(loopback) else {
-        eprintln!("no IPv6 on this machine, nothing tested");
         return;
     };
     let udp_addr = socket.local_addr().unwrap();
@@ -426,4 +426,107 @@ fn ipv6_targets_are_reached() {
         let result = result_of(config(&[addr], protocol));
         assert_eq!((result.total_requests, result.total_errors), (100, 0));
     }
+}
+
+/// Handles datagrams by `behaviour`: `None` drops one, otherwise the answer is
+/// sent after that time. All have to take equally long.
+fn udp_server(behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let replies = socket.try_clone().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    std::thread::spawn(move || {
+        for (due, reply, peer) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let _ = replies.send_to(&reply, peer);
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0; 2048];
+        let mut start = None;
+        loop {
+            let (len, peer) = socket.recv_from(&mut buf).unwrap();
+            let now = Instant::now();
+            let Some(delay) = behaviour(now - *start.get_or_insert(now)) else {
+                continue;
+            };
+            // Marks a DNS query as answered.
+            if len > 12 {
+                buf[2] |= 0x80;
+            }
+            tx.send((now + delay, buf[..len].to_vec(), peer)).unwrap();
+        }
+    });
+    addr
+}
+
+/// Everything in flight is lost, up to the limit. The requests that wait for
+/// those replies until the timeout must not keep others from being sent.
+#[test]
+fn sending_resumes_soon_after_an_outage() {
+    let udp = |matching| {
+        ProtocolConfig::Udp(UdpProtocolConfig {
+            payload: b"ping".to_vec(),
+            matching,
+            ..Default::default()
+        })
+    };
+    for protocol in [udp(UdpMatching::Raw), udp(UdpMatching::Sequenced), dns()] {
+        let outage = Duration::from_millis(500)..Duration::from_millis(900);
+        let addr = udp_server(move |at| (!outage.contains(&at)).then_some(Duration::ZERO));
+        let result = result_of(TestConfig {
+            duration: Duration::from_secs(4),
+            rate: RateConfig::Static { rps: 500.0 },
+            connections: ConnectionConfig {
+                max_in_flight_per_core: InFlightCap::Limit(50.try_into().unwrap()),
+                request_timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
+            drain_timeout: Some(Duration::ZERO),
+            ..config(&[addr], protocol.clone())
+        });
+        // The limit is reached within the outage. Until a second after its
+        // start, all of them could still be answered.
+        let dropped = result.saturation.in_flight_drops;
+        assert!(dropped > 100, "{protocol:?}: only {dropped} not sent");
+        // 450, or 1700 if nothing was sent afterwards. In between if this
+        // machine is busy, and requests come in bursts.
+        assert!(dropped < 1400, "{protocol:?}: {dropped} not sent");
+        assert!(result.packets_given_up >= 5, "{protocol:?}");
+    }
+}
+
+/// The server answers everything, but takes most of the timeout. There are
+/// sockets for a third of the requests only.
+#[test]
+fn a_lack_of_sockets_is_not_blamed_on_the_server() {
+    let addr = udp_server(|_| Some(Duration::from_millis(150)));
+    let result = result_of(TestConfig {
+        duration: Duration::from_secs(3),
+        rate: RateConfig::Static { rps: 200.0 },
+        connections: ConnectionConfig {
+            request_timeout: Duration::from_millis(250),
+            ..Default::default()
+        },
+        ..config(
+            &[addr],
+            ProtocolConfig::Udp(UdpProtocolConfig {
+                payload: b"ping".to_vec(),
+                max_sockets: Some(10),
+                ..Default::default()
+            }),
+        )
+    });
+    assert!(result.total_errors > 200, "{}", result.total_errors);
+    assert_eq!(result.client_errors, result.total_errors);
+    assert_eq!(result.packets_lost, 0);
+    assert_eq!(
+        result.saturation.assessment,
+        SaturationAssessment::ClientSaturated,
+        "{:?}",
+        result.saturation
+    );
+    // 200 are possible.
+    let answered = result.total_requests - result.total_errors;
+    assert!(answered > 120, "only {answered}");
 }

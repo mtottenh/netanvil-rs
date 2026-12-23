@@ -75,6 +75,9 @@ impl UdpSockets {
     }
 
     /// Get a socket that no other request uses, waiting for one if necessary.
+    ///
+    /// Fails with [`ClientError::PoolExhausted`] if that took so long that a
+    /// reply is not to be expected before the request times out.
     pub async fn acquire(
         &self,
         target: SocketAddr,
@@ -95,6 +98,13 @@ impl UdpSockets {
     /// their sockets to the requests that wait for one.
     pub fn serve_waiting(&self) {
         self.reclaimer.reclaim(self.pool.waiting());
+    }
+
+    /// A request was not sent because too many wait for a reply. If all of those
+    /// are lost, nothing else happens that would make them give up.
+    pub fn in_flight_limit_reached(&self) {
+        let needed = self.reclaimer.excess().max(self.pool.waiting()).max(1);
+        self.reclaimer.reclaim(needed);
     }
 
     /// Close the sockets for all targets but those that `keep` selects, once
@@ -125,7 +135,13 @@ impl UdpSockets {
             let until = start + patience * self.loss_timeout;
             if let Ok(checkout) = timeout_at(until, acquire.as_mut()).await {
                 attempt.dequeued();
-                return Ok(checkout);
+                if attempt.can_be_answered(&self.reclaimer.waiting(target)) {
+                    return Ok(checkout);
+                }
+                if let Checkout::Reused(lease) = checkout {
+                    lease.release();
+                }
+                break;
             }
             waiting = self.pool.waiting();
         }

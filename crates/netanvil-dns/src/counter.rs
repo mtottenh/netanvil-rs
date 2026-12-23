@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use netanvil_net::Attempt;
 use netanvil_types::{PacketCounterDeltas, PacketCounterSource};
 
 /// Counts the UDP queries of one core and what became of them.
@@ -20,11 +21,15 @@ impl QueryCounter {
     /// Count a query that was just sent. It is lost if the returned value is
     /// dropped without a response, which covers timeouts, a server port that
     /// is closed, and cancellation.
-    pub fn sent(&self) -> SentQuery<'_> {
+    ///
+    /// Except that a query is given up if the client itself, after waiting for a
+    /// socket, did not leave it enough time.
+    pub fn sent<'a>(&'a self, attempt: &'a Attempt) -> SentQuery<'a> {
         self.count(|d| d.sent += 1);
         self.waiting.set(self.waiting.get() + 1);
         SentQuery {
             counter: self,
+            attempt,
             generation: self.generation.get(),
         }
     }
@@ -45,6 +50,7 @@ impl QueryCounter {
 /// A query that waits for its response.
 pub struct SentQuery<'a> {
     counter: &'a QueryCounter,
+    attempt: &'a Attempt,
     generation: u64,
 }
 
@@ -60,6 +66,12 @@ impl SentQuery<'_> {
         std::mem::forget(self);
     }
 
+    /// There will be no response, however long one waits.
+    pub fn lost(self) {
+        self.end(|d| d.lost += 1);
+        std::mem::forget(self);
+    }
+
     fn end(&self, count: impl FnOnce(&mut PacketCounterDeltas)) {
         let counter = self.counter;
         if self.generation == counter.generation.get() {
@@ -71,7 +83,11 @@ impl SentQuery<'_> {
 
 impl Drop for SentQuery<'_> {
     fn drop(&mut self) {
-        self.end(|d| d.lost += 1);
+        if self.attempt.was_cut_short() {
+            self.end(|d| d.given_up += 1);
+        } else {
+            self.end(|d| d.lost += 1);
+        }
     }
 }
 
@@ -106,12 +122,12 @@ mod tests {
 
     #[test]
     fn every_query_counts_once() {
-        let source = DnsPacketSource::default();
-        source.0.sent().answered();
-        drop(source.0.sent());
-        let waiting = source.0.sent();
+        let (source, attempt) = (DnsPacketSource::default(), Attempt::start());
+        source.0.sent(&attempt).answered();
+        drop(source.0.sent(&attempt));
+        let waiting = source.0.sent(&attempt);
         assert_eq!(counts(&source), (3, 1, 1));
-        source.0.sent().given_up();
+        source.0.sent(&attempt).given_up();
         assert_eq!(source.0.deltas.get().given_up, 1);
         assert_eq!(counts(&source), (1, 0, 0));
 
@@ -123,12 +139,12 @@ mod tests {
 
     #[test]
     fn forgotten_queries_do_not_count() {
-        let source = DnsPacketSource::default();
-        let (early, late) = (source.0.sent(), source.0.sent());
+        let (source, attempt) = (DnsPacketSource::default(), Attempt::start());
+        let (early, late) = (source.0.sent(&attempt), source.0.sent(&attempt));
         source.take_packet_deltas();
         source.forget_outstanding();
         early.answered();
-        let _new = source.0.sent();
+        let _new = source.0.sent(&attempt);
         drop(late);
         source.flush_outstanding();
         assert_eq!(counts(&source), (1, 0, 1));

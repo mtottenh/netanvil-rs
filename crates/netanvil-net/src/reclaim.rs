@@ -9,6 +9,9 @@
 //! The two are told apart by the order of replies. A request that was sent much
 //! later and has been answered already is evidence that an earlier one will
 //! not be. A server that answers slowly, but in order, never provides it.
+//!
+//! If there is no room for that later request, there is no evidence either. A
+//! single request then has to give up without it, to find out.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -42,6 +45,9 @@ pub struct Waiting {
     /// When the latest of the answered requests was sent.
     latest_answered: Cell<Option<Instant>>,
     answered_at: Cell<Option<Instant>>,
+    /// Moving average of how long replies take.
+    usual_wait: Cell<Option<Duration>>,
+    longest_wait: Cell<Duration>,
     /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
     /// No longer a target of the test.
@@ -102,11 +108,7 @@ impl Reclaimer {
         let since = Instant::now();
         waiting.push(Entry { since, give_up });
         self.in_flight.set(self.in_flight.get() + 1);
-        self.reclaim(
-            self.in_flight
-                .get()
-                .saturating_sub(self.max_in_flight.get()),
-        );
+        self.reclaim(self.excess());
         GiveUp {
             owner: self,
             waiting,
@@ -115,10 +117,16 @@ impl Reclaimer {
         }
     }
 
+    /// How many requests more than there may be wait for a reply.
+    pub(crate) fn excess(&self) -> usize {
+        let max = self.max_in_flight.get();
+        self.in_flight.get().saturating_sub(max)
+    }
+
     /// Make room for `needed` requests as far as that is justified.
     ///
-    /// Called when a request has to wait for a socket, and whenever a reply
-    /// arrives while others wait.
+    /// Called when a request has to wait for a socket or cannot be sent at all,
+    /// and whenever a reply arrives while others wait.
     pub fn reclaim(&self, needed: usize) {
         if needed <= self.giving_up.get() {
             return;
@@ -180,9 +188,25 @@ impl Waiting {
 
     /// The reply to a request sent at `since` arrived.
     fn answered(&self, since: Instant) {
-        self.answered_at.set(Some(Instant::now()));
+        let now = Instant::now();
+        let took = now - since;
+        let usual = self.usual_wait.get();
+        let usual = usual.map_or(took, |usual| (7 * usual + took) / 8);
+        self.usual_wait.set(Some(usual));
+        self.longest_wait.set(self.longest_wait.get().max(took));
+        self.answered_at.set(Some(now));
         self.latest_answered
             .set(self.latest_answered.get().max(Some(since)));
+    }
+
+    /// How long replies take on average, if there were any.
+    pub(crate) fn usual_wait(&self) -> Option<Duration> {
+        self.usual_wait.get()
+    }
+
+    /// The longest that a reply has taken so far.
+    pub(crate) fn longest_wait(&self) -> Duration {
+        self.longest_wait.get()
     }
 
     /// When the request that has waited longest was sent.
@@ -209,12 +233,21 @@ impl Waiting {
             .is_some_and(|answered| answered >= oldest + margin)
     }
 
-    /// Whether nothing at all has happened for `duration`.
-    fn is_silent(&self, duration: Duration, now: Instant) -> bool {
-        let long_ago = |at: Instant| at + duration <= now;
-        self.oldest().is_some_and(long_ago)
-            && self.answered_at.get().is_none_or(long_ago)
-            && self.probed_at.get().is_none_or(long_ago)
+    /// Whether a request has waited for `margin`, and the target answers
+    /// nothing any more although it usually would have by now.
+    fn is_silent(&self, margin: Duration, now: Instant) -> bool {
+        // One that takes seconds, or was never heard of, needs more time.
+        // Otherwise there may be a full second of silence each time that the
+        // reply to the only request that was sent gets lost.
+        let usual = self.usual_wait.get();
+        let patience = usual.map_or(margin, |usual| (4 * usual).clamp(margin / 16, margin));
+        let since = |at: Instant| now.saturating_duration_since(at);
+        self.oldest().is_some_and(|at| since(at) >= margin)
+            && self
+                .answered_at
+                .get()
+                .is_none_or(|at| since(at) >= patience)
+            && self.probed_at.get().is_none_or(|at| since(at) >= patience)
     }
 }
 
@@ -368,5 +401,54 @@ mod tests {
             reclaimer.reclaim(4);
             assert_eq!(told(), probes);
         }
+    }
+
+    /// If replies are fast, there is no point in waiting for long to see that a
+    /// probe is lost as well.
+    #[test]
+    fn a_fast_target_is_probed_more_often() {
+        let margin = Duration::from_millis(160);
+        for (usual, patience) in [(1, 10), (15, 60), (100, 160)] {
+            let (usual, patience) = (
+                Duration::from_millis(usual),
+                Duration::from_millis(patience),
+            );
+            let waiting = Waiting::default();
+            let start = Instant::now();
+            waiting.usual_wait.set(Some(usual));
+            waiting.answered_at.set(Some(start));
+            let (give_up, _told) = oneshot();
+            waiting.push(Entry {
+                since: start,
+                give_up,
+            });
+            let ms = Duration::from_millis(1);
+            assert!(!waiting.is_silent(margin, start + margin - ms));
+            let mut now = start + margin;
+            for _ in 0..3 {
+                assert!(waiting.is_silent(margin, now), "{usual:?}");
+                waiting.probed_at.set(Some(now));
+                assert!(!waiting.is_silent(margin, now + patience - ms));
+                now += patience;
+            }
+            waiting.answered_at.set(Some(now));
+            assert!(!waiting.is_silent(margin, now + patience - ms));
+        }
+    }
+
+    #[test]
+    fn usual_wait_follows_the_replies() {
+        let (reclaimer, waiting) = setup();
+        assert_eq!(waiting.usual_wait(), None);
+        let first = reclaimer.sent(&waiting);
+        std::thread::sleep(Duration::from_millis(40));
+        first.answered();
+        let slow = waiting.usual_wait().unwrap();
+        assert!(slow >= Duration::from_millis(40));
+        for _ in 0..50 {
+            reclaimer.sent(&waiting).answered();
+        }
+        assert!(waiting.usual_wait().unwrap() < slow / 4);
+        assert_eq!(waiting.longest_wait(), slow);
     }
 }

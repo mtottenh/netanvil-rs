@@ -2,11 +2,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
     ClientError, ExecutionError, ExecutionResult, RequestContext, TimingBreakdown,
 };
+
+use crate::reclaim::Waiting;
 
 /// Progress of one request.
 ///
@@ -17,7 +20,11 @@ use netanvil_types::{
 /// target or merely for a free connection.
 pub struct Attempt {
     start: Instant,
+    timeout: Cell<Duration>,
     queue: Cell<Option<Queue>>,
+    /// How long the target can take to reply, if known. Only of interest to a
+    /// request that had to queue.
+    replies: RefCell<Option<Rc<Waiting>>>,
     tcp_connect: Cell<Duration>,
     write_started_at: Cell<Option<Instant>>,
     sent_at: Cell<Option<Instant>>,
@@ -34,7 +41,6 @@ pub struct Attempt {
 #[derive(Clone, Copy)]
 struct Queue {
     limit: usize,
-    since: Instant,
     left: Option<Instant>,
 }
 
@@ -54,7 +60,9 @@ impl Attempt {
     pub fn start() -> Self {
         Self {
             start: Instant::now(),
+            timeout: Cell::new(Duration::MAX),
             queue: Cell::new(None),
+            replies: RefCell::default(),
             tcp_connect: Cell::new(Duration::ZERO),
             write_started_at: Cell::new(None),
             sent_at: Cell::new(None),
@@ -70,11 +78,7 @@ impl Attempt {
 
     /// The request starts waiting for one of `limit` connections.
     pub fn queued(&self, limit: usize) {
-        self.queue.set(Some(Queue {
-            limit,
-            since: Instant::now(),
-            left: None,
-        }));
+        self.queue.set(Some(Queue { limit, left: None }));
     }
 
     /// The wait for a connection is over.
@@ -85,6 +89,39 @@ impl Attempt {
                 ..queue
             }));
         }
+    }
+
+    /// Whether the time that is left after waiting for a connection is enough
+    /// for `target` to reply, judging by what it usually takes. If not, sending
+    /// the request would only make the target look bad.
+    ///
+    /// From here on, the request compares its wait for the reply to those
+    /// before it.
+    pub(crate) fn can_be_answered(&self, target: &Rc<Waiting>) -> bool {
+        self.replies.replace(Some(target.clone()));
+        let timeout = self.timeout.get();
+        let needed = target.usual_wait().map_or(timeout / 2, |usual| {
+            // Some take longer than usual. But never ask for all of the timeout,
+            // or nothing would be sent to a target that nearly takes that long.
+            usual + (usual / 4).min(timeout.saturating_sub(usual) / 2)
+        });
+        self.start.elapsed() + needed <= timeout
+    }
+
+    /// Whether the client itself is to blame if no reply arrived until now: it
+    /// spent so much of the timeout waiting for a connection that the target
+    /// may not have had enough time for the reply.
+    pub fn was_cut_short(&self) -> bool {
+        let Some(queue) = self.queue.get() else {
+            return false;
+        };
+        let Some(left) = queue.left else {
+            return true;
+        };
+        let replies = self.replies.borrow();
+        let longest = replies.as_ref().map(|target| target.longest_wait());
+        let enough = longest.unwrap_or_default().max(self.timeout.get() / 2);
+        left.elapsed() < enough
     }
 
     /// A connection was established in `elapsed`.
@@ -160,6 +197,7 @@ impl Attempt {
         timeout: Duration,
         request: impl Future<Output = Result<(), ExecutionError>>,
     ) -> ExecutionResult {
+        self.timeout.set(timeout);
         let error = match compio::time::timeout(timeout, request).await {
             Ok(result) => result.err(),
             Err(_elapsed) => Some(self.timed_out(timeout)),
@@ -167,17 +205,10 @@ impl Attempt {
         self.finish(context, error)
     }
 
-    /// Tell a slow target from a client that had no connection to spare. If
-    /// the request spent most of its time waiting for a connection, the wait is
-    /// to blame, whatever it still managed to do with the rest.
+    /// Tell a slow target from a client that had no connection to spare.
     fn timed_out(&self, timeout: Duration) -> ExecutionError {
-        if let Some(queue) = self.queue.get() {
-            let got_one_in_time = queue
-                .left
-                .is_some_and(|left| left - queue.since <= timeout / 2);
-            if !got_one_in_time {
-                return ClientError::PoolExhausted { limit: queue.limit }.into();
-            }
+        if let Some(queue) = self.queue.get().filter(|_| self.was_cut_short()) {
+            return ClientError::PoolExhausted { limit: queue.limit }.into();
         }
         if let Some(why) = self.ignored.take() {
             return ExecutionError::TimedOut(format!("not accepted: {why}"));

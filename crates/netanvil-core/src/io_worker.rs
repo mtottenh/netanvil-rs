@@ -140,6 +140,7 @@ pub async fn io_worker_loop<G, T, E, M>(
         responses,
         tasks: tasks.clone(),
         send_permit: config.permit.clone(),
+        last_start: None,
         request_seq: 0,
     };
     tracing::info!(core_id, "io worker starting");
@@ -281,6 +282,7 @@ struct Worker<G: RequestGenerator, T, E, M> {
     )>,
     tasks: Rc<RequestTasks>,
     send_permit: Option<SendPermit>,
+    last_start: Option<Instant>,
     request_seq: u64,
 }
 
@@ -484,6 +486,7 @@ where
                 return;
             }
         };
+        self.last_start = Some(dequeued);
         outstanding.set(outstanding.get() + 1);
         let spec = self.transformer.transform(spec, &context);
 
@@ -553,6 +556,9 @@ where
     /// Send the metrics of the current window. `abandoned` has the number of
     /// abandoned requests of the warmup and of the measured part.
     fn report(&mut self, tx: &flume::Sender<MetricsSnapshot>, abandoned: [u64; 2]) {
+        if let (Some(permit), Some(time)) = (&self.send_permit, self.last_start) {
+            permit.note_start(time);
+        }
         // Connection health and packet counters are not tied to requests, so
         // the first snapshot takes them all: that of the current phase.
         let order = if self.warming_up {

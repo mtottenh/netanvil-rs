@@ -144,7 +144,8 @@ result. When they are used up, the schedule goes on without sending. A worker
 that does not send a request after all (dropped at the in-flight limit or not
 generated) gives its permission back at once, so that another one replaces it.
 The test ends when the last request is complete. Its duration and rates refer to
-the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
+the time until one more would have been due: 3 requests at 4 rps take 0.75 s. If the timer
+or a worker was behind, they refer to the time until the last one was sent.
 
 ### Threads and CPUs
 

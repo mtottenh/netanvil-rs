@@ -594,6 +594,54 @@ fn a_few_requests_have_the_rate_at_which_they_were_sent() {
     assert_eq!(result.duration, duration);
 }
 
+/// A worker that cannot keep up sends its requests long after the timer has
+/// handed them over.
+#[test]
+fn a_late_worker_does_not_make_the_rate_look_higher() {
+    let config = TestConfig {
+        max_requests: Some(20),
+        num_cores: 1,
+        ..an_hour_at(10_000.0)
+    };
+    let pause = Duration::from_millis(10);
+    let result = http_test(config, |_| MockExecutor::instant())
+        .generator_factory(Box::new(move |_| {
+            generator(move |_| {
+                std::thread::sleep(pause);
+                Ok(())
+            })
+        }))
+        .run()
+        .unwrap();
+    assert_eq!(result.total_requests, 20);
+    assert!(result.duration >= 19 * pause, "{:?}", result.duration);
+}
+
+/// Calls a closure with the number of earlier calls.
+struct FnGenerator<F> {
+    calls: u64,
+    call: F,
+}
+
+fn generator<F>(call: F) -> Box<FnGenerator<F>> {
+    Box::new(FnGenerator { calls: 0, call })
+}
+
+impl<F: FnMut(u64) -> Result<(), GenerateError>> RequestGenerator for FnGenerator<F> {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, _context: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        self.calls += 1;
+        (self.call)(self.calls - 1)?;
+        Ok(HttpRequestSpec {
+            method: http::Method::GET,
+            url: "http://mock.test/".into(),
+            headers: vec![],
+            body: None,
+        })
+    }
+}
+
 fn assert_near(value: f64, expected: f64, tolerance: f64) {
     let near = (value - expected).abs() <= tolerance;
     assert!(near, "{value} instead of {expected}");

@@ -253,14 +253,9 @@ impl Coordinator {
         }
 
         // Rates refer to the time during which measured requests were sent.
-        let warmup = self.measure_from - self.start_time;
-        let sending_until = self.used_up_since().unwrap_or_else(Instant::now);
-        let sending_time = sending_until
-            .saturating_duration_since(self.start_time)
-            .min(self.test_duration);
-        let measured_time = sending_time.saturating_sub(warmup);
+        let stopped_at = Instant::now();
         tracing::info!(
-            elapsed_secs = format!("{:.1}", sending_time.as_secs_f64()),
+            elapsed_secs = format!("{:.1}", self.sending_time(stopped_at).as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
             total_errors = self.total_aggregate.total_errors(),
             final_rps = format!("{:.1}", self.control.rate()),
@@ -275,6 +270,9 @@ impl Coordinator {
         self.collect();
         let stats = &self.timer_handle.stats;
         let saturation = self.saturation.finish(&self.total_aggregate, stats);
+        // Only now have the workers reported all starts.
+        let warmup = self.measure_from - self.start_time;
+        let measured_time = self.sending_time(stopped_at).saturating_sub(warmup);
         let result = TestResult::new(&self.total_aggregate, measured_time, saturation);
         if result.generated_nothing() {
             return Err(NetAnvilError::Engine(format!(
@@ -283,6 +281,16 @@ impl Coordinator {
             )));
         }
         Ok(result)
+    }
+
+    /// How long requests were sent, including the warmup. No longer than until
+    /// `stopped_at`, unless a limited number of them belongs to a longer time.
+    fn sending_time(&self, stopped_at: Instant) -> Duration {
+        let used_up = self.permit.as_ref().and_then(SendPermit::sent_until);
+        used_up
+            .unwrap_or(stopped_at)
+            .saturating_duration_since(self.start_time)
+            .min(self.test_duration)
     }
 
     /// Wait for the next tick, or fail as soon as a thread does. Returns early

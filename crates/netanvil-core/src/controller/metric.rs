@@ -114,7 +114,7 @@ fn internal(
             // A request that could not be generated was due and failed.
             let ungenerated = s.generator_errors as f64;
             fraction(
-                s.error_rate * total + ungenerated,
+                s.error_rate.unwrap_or(0.0) * total + ungenerated,
                 total + ungenerated,
                 100.0,
             )
@@ -129,9 +129,14 @@ fn internal(
     }
 }
 
-/// Requests that time out have no recorded latency. When they are more than the
-/// part of the distribution above the percentile, the percentile itself lies
-/// among them: it is longer than the timeout, not what the survivors show.
+/// Requests that got no answer have no recorded latency. When they are more than
+/// the part of the distribution above the percentile, the percentile itself lies
+/// among them: it is longer than any limit, not what the survivors show.
+///
+/// Requests that the target turned down, with an error or by refusing the
+/// connection, are left out, because a test can allow for some of them with an
+/// `ErrorRate` constraint. But a target that turns down all of them does not meet
+/// any limit either. Requests that never involved the target do not count at all.
 fn latency_ms(
     ctx: &EvalContext,
     recorded_ns: Option<u64>,
@@ -139,10 +144,15 @@ fn latency_ms(
     evidence: &mut Evidence,
 ) -> Option<f64> {
     let s = ctx.summary;
-    if s.total_requests > 0 {
+    let total = s.total_requests.saturating_sub(s.not_issued_count);
+    if total > 0 {
         let tail = 1.0 - quantile;
-        let (timeouts, total) = (s.timeout_count as f64, s.total_requests as f64);
-        if evidence.judge(ctx.now, timeouts, total, tail) > tail {
+        let failed = match s.total_errors >= s.total_requests {
+            true => total,
+            false => s.unanswered_count,
+        };
+        let (failed, total) = (failed as f64, total as f64);
+        if evidence.judge(ctx.now, failed, total, tail) > tail {
             return Some(f64::INFINITY);
         }
     }
@@ -177,7 +187,7 @@ mod tests {
         let error_rate = |total_requests, generator_errors| {
             let summary = MetricsSummary {
                 total_requests,
-                error_rate: 0.5,
+                error_rate: Some(0.5),
                 generator_errors,
                 ..Default::default()
             };
@@ -221,6 +231,52 @@ mod tests {
         };
         let reading = read(MetricRef::Internal(LatencyP99), no_latency, None);
         assert_eq!(reading, Reading::Gap);
+    }
+
+    #[test]
+    fn failures_do_not_improve_the_latency() {
+        let p99 = |total_errors, unanswered_count, latency_ms: Option<u64>| {
+            let summary = MetricsSummary {
+                total_requests: 10_000,
+                total_errors,
+                unanswered_count,
+                latency_p99_ns: latency_ms.map(|ms| ms * 1_000_000),
+                ..Default::default()
+            };
+            let metric = MetricRef::Internal(InternalMetric::LatencyP99);
+            read(metric, summary, Some(200.0))
+        };
+        assert_eq!(p99(50, 50, Some(10)), Reading::Value(10.0));
+        // The p99 of all requests is among those that were never answered.
+        assert_eq!(p99(300, 300, Some(10)), Reading::Value(f64::INFINITY));
+        // Answers that are errors are a matter for an error rate constraint...
+        assert_eq!(p99(300, 0, Some(10)), Reading::Value(10.0));
+        // ...unless there is nothing else.
+        assert_eq!(p99(10_000, 0, None), Reading::Value(f64::INFINITY));
+    }
+
+    #[test]
+    fn requests_that_were_not_issued_say_nothing_about_the_latency() {
+        let p99 = |total_requests, unanswered_count, latency_p99_ns| {
+            let not_issued_count = 5_000;
+            let summary = MetricsSummary {
+                total_requests,
+                total_errors: not_issued_count + unanswered_count,
+                unanswered_count,
+                not_issued_count,
+                latency_p99_ns,
+                ..Default::default()
+            };
+            let metric = MetricRef::Internal(InternalMetric::LatencyP99);
+            read(metric, summary, Some(200.0))
+        };
+        assert_eq!(p99(10_000, 0, Some(1_000_000)), Reading::Value(1.0));
+        assert_eq!(p99(5_000, 0, None), Reading::Gap);
+        // They do not hide that 2% of the others got no answer.
+        assert_eq!(
+            p99(15_000, 200, Some(1_000_000)),
+            Reading::Value(f64::INFINITY)
+        );
     }
 
     #[test]

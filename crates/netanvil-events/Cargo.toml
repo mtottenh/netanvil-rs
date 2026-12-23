@@ -11,6 +11,7 @@ netanvil-types = { workspace = true }
 arrow-schema = "58"
 arrow-array = "58"
 arrow-ipc = "58"
+flume = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
 

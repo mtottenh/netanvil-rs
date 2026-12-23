@@ -177,8 +177,9 @@ fn unreliable(
             .filter(|_| noise.uniform() < p)
             .count() as u64;
         m.timeout_count = failed;
+        m.unanswered_count = m.timeout_count;
         m.total_errors = failed;
-        m.error_rate = failed as f64 / m.total_requests as f64;
+        m.error_rate = Some(failed as f64 / m.total_requests as f64);
         if failed < m.total_requests {
             m = with_p99(m, 20.0);
         }

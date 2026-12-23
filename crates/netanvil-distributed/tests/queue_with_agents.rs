@@ -16,8 +16,8 @@ use netanvil_types::{
     TlsClientConfig,
 };
 
-/// Every test pins its timer thread to the same CPU at real-time priority, so
-/// tests that ran at the same time would starve each other.
+/// Every test has a spinning timer thread at real-time priority. If there are few
+/// CPUs, tests that ran at the same time would starve each other.
 fn alone() -> MutexGuard<'static, ()> {
     static RUNNING: Mutex<()> = Mutex::new(());
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
@@ -746,6 +746,6 @@ fn response_signals_and_throughput_reach_the_leader() {
     wait_for(&leader, &id);
     let result = leader.get_result(&id).unwrap();
     assert!(result.throughput_recv_mbps > 0.0);
-    assert!(result.service_time_p99_ms > 0.0);
+    assert!(result.service_time_p99_ms > Some(0.0));
     assert!(result.latency_p99_ms >= result.latency_p50_ms);
 }

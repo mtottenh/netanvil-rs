@@ -86,6 +86,24 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
         m.total_errors
     ));
 
+    out.push_str("# HELP netanvil_failures_total Errors by what became of the request.\n");
+    out.push_str("# TYPE netanvil_failures_total counter\n");
+    let outcome_prefix = match &node_id {
+        Some(id) => format!("{{node_id=\"{id}\",outcome="),
+        None => "{outcome=".to_string(),
+    };
+    for (outcome, count) in [
+        ("rejected", m.rejected),
+        ("not_connected", m.not_connected),
+        ("timed_out", m.timeout_count),
+        ("broken", m.broken),
+        ("client_error", m.client_errors),
+    ] {
+        out.push_str(&format!(
+            "netanvil_failures_total{outcome_prefix}\"{outcome}\"}} {count}\n"
+        ));
+    }
+
     out.push_str(
         "# HELP netanvil_generator_errors_total Requests never sent because the generator failed.\n",
     );
@@ -122,9 +140,12 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     out.push_str("# TYPE netanvil_target_rps gauge\n");
     out.push_str(&format!("netanvil_target_rps{label} {:.1}\n", m.target_rps));
 
-    out.push_str("# HELP netanvil_error_rate Current error rate (0-1).\n");
-    out.push_str("# TYPE netanvil_error_rate gauge\n");
-    out.push_str(&format!("netanvil_error_rate{label} {:.6}\n", m.error_rate));
+    // Missing, not 0, until a request has completed.
+    if let Some(error_rate) = m.error_rate {
+        out.push_str("# HELP netanvil_error_rate Error rate since the start (0-1).\n");
+        out.push_str("# TYPE netanvil_error_rate gauge\n");
+        out.push_str(&format!("netanvil_error_rate{label} {error_rate:.6}\n"));
+    }
 
     out.push_str("# HELP netanvil_elapsed_seconds Test elapsed time.\n");
     out.push_str("# TYPE netanvil_elapsed_seconds gauge\n");
@@ -134,7 +155,7 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     ));
 
     // Latency histogram
-    out.push_str("# HELP netanvil_latency_nanoseconds Request latency distribution.\n");
+    out.push_str("# HELP netanvil_latency_nanoseconds Latency of the successful requests.\n");
     out.push_str("# TYPE netanvil_latency_nanoseconds histogram\n");
     for &(le, count) in &m.latency_buckets {
         if le.is_infinite() {
@@ -149,12 +170,11 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     }
     out.push_str(&format!(
         "netanvil_latency_nanoseconds_count{label} {}\n",
-        m.total_requests
+        m.latency_buckets.last().map_or(0, |(_, count)| *count)
     ));
-    let approx_sum = m.latency_p50_ms / 1000.0 * m.total_requests as f64;
     out.push_str(&format!(
-        "netanvil_latency_nanoseconds_sum{label} {:.3}\n",
-        approx_sum
+        "netanvil_latency_nanoseconds_sum{label} {:.0}\n",
+        m.latency_sum_ns
     ));
 
     // Latency without client-side delay, of the latest window
@@ -163,6 +183,7 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
         ("p90", m.service_time_p90_ms),
         ("p99", m.service_time_p99_ms),
     ] {
+        let Some(ms) = ms else { continue };
         let metric = format!("netanvil_service_time_{name}_seconds");
         out.push_str(&format!(
             "# HELP {metric} Service time {name}: latency without the wait inside the client.\n\

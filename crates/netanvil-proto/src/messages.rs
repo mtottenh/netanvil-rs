@@ -21,17 +21,20 @@ pub struct MetricsView {
     pub target_rps: f64,
     pub total_requests: u64,
     pub total_errors: u64,
-    pub error_rate: f64,
-    pub latency_p50_ms: f64,
-    pub latency_p90_ms: f64,
-    pub latency_p99_ms: f64,
+    /// Over the whole test. `null` before the first request has completed.
+    pub error_rate: Option<f64>,
+    /// Latencies of the requests that succeeded in the latest window, `null` if
+    /// none did.
+    pub latency_p50_ms: Option<f64>,
+    pub latency_p90_ms: Option<f64>,
+    pub latency_p99_ms: Option<f64>,
     /// Latency without the time that requests waited inside the client.
     #[serde(default)]
-    pub service_time_p50_ms: f64,
+    pub service_time_p50_ms: Option<f64>,
     #[serde(default)]
-    pub service_time_p90_ms: f64,
+    pub service_time_p90_ms: Option<f64>,
     #[serde(default)]
-    pub service_time_p99_ms: f64,
+    pub service_time_p99_ms: Option<f64>,
     pub elapsed_secs: f64,
     pub remaining_secs: f64,
     /// Total bytes sent across all cores (cumulative).
@@ -46,10 +49,13 @@ pub struct MetricsView {
     /// Receive throughput in megabits per second.
     #[serde(default)]
     pub throughput_recv_mbps: f64,
-    /// Cumulative histogram buckets: (upper_bound_seconds, cumulative_count).
-    /// Standard Prometheus bucket boundaries.
+    /// Latencies over the whole test: (upper bound in nanoseconds, cumulative
+    /// count). Standard Prometheus bucket boundaries.
     #[serde(default)]
     pub latency_buckets: Vec<(f64, u64)>,
+    /// Sum of these latencies in nanoseconds.
+    #[serde(default)]
+    pub latency_sum_ns: f64,
     /// Client/server saturation assessment.
     #[serde(default)]
     pub saturation: SaturationInfo,
@@ -62,11 +68,22 @@ pub struct MetricsView {
     /// Protocol-level packets declared lost (cumulative).
     #[serde(default)]
     pub packets_lost: u64,
-    /// Requests that completed due to timeout (cumulative).
-    /// Tracked separately because timeout "latency" is the timeout duration,
-    /// not the server's response time, and is excluded from the histogram.
+    /// Requests that completed due to timeout (cumulative). This and the next
+    /// four add up to `total_errors`. None of them has a latency.
     #[serde(default)]
     pub timeout_count: u64,
+    /// Requests that the target answered with an error (cumulative).
+    #[serde(default)]
+    pub rejected: u64,
+    /// Requests for which there was no connection to the target (cumulative).
+    #[serde(default)]
+    pub not_connected: u64,
+    /// Requests whose exchange with the target failed (cumulative).
+    #[serde(default)]
+    pub broken: u64,
+    /// Requests that the load generator could not issue (cumulative).
+    #[serde(default)]
+    pub client_errors: u64,
     /// Requests that were never sent because the generator failed to produce
     /// them (cumulative). Not part of `total_requests` or `total_errors`.
     #[serde(default)]

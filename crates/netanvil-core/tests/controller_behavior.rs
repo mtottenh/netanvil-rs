@@ -20,13 +20,13 @@ fn static_controller_ignores_all_metrics() {
     let scenarios = vec![
         MetricsSummary {
             total_requests: 1000,
-            error_rate: 0.0,
+            error_rate: Some(0.0),
             latency_p99_ns: Some(1_000_000), // 1ms, very fast
             ..Default::default()
         },
         MetricsSummary {
             total_requests: 10,
-            error_rate: 0.9,                     // 90% errors
+            error_rate: Some(0.9),               // 90% errors
             latency_p99_ns: Some(5_000_000_000), // 5 seconds
             ..Default::default()
         },
@@ -291,7 +291,7 @@ fn measured(p99_ms: f64, error_rate: f64) -> MetricsSummary {
     MetricsSummary {
         total_requests: 100,
         total_errors: (100.0 * error_rate) as u64,
-        error_rate,
+        error_rate: Some(error_rate),
         latency_p99_ns: Some((p99_ms * 1e6) as u64),
         window_duration: INTERVAL,
         ..Default::default()

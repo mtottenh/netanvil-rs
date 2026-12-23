@@ -11,7 +11,7 @@ use netanvil_types::{RateConfig, TestConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-/// Timer threads with real-time priority may all be pinned to one core.
+/// Timer threads spin at real-time priority, and there may be few CPUs.
 fn alone() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -78,10 +78,22 @@ impl Agent {
     }
 
     fn rate(&self, command: &str, id: &str, seq: u64, rps: f64) -> Option<RefusalCode> {
+        self.limited_rate(command, id, seq, rps, None)
+    }
+
+    fn limited_rate(
+        &self,
+        command: &str,
+        id: &str,
+        seq: u64,
+        rps: f64,
+        max_requests: Option<u64>,
+    ) -> Option<RefusalCode> {
         let request = RateRequest {
             test: test_ref(id),
             seq,
             rps,
+            max_requests,
             heard_ms: self.heard.get(),
         };
         self.command(command, &request)
@@ -146,6 +158,22 @@ fn config(server: &Recording, seconds: u64) -> TestConfig {
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
+}
+
+#[test]
+fn no_more_requests_are_sent_than_the_leader_allows() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    assert_eq!(agent.prepare("t", LONG, &config(&server, 4)), None);
+    agent.await_phase("t", TestPhase::Ready);
+    let command = |name, seq, n| agent.limited_rate(name, "t", seq, 200.0, Some(n));
+    assert_eq!(command("start", 1, 20), None);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(server.requests().len(), 20);
+    assert_eq!(command("rate", 2, 35), None);
+    let result = agent.result("t").result.unwrap();
+    assert_eq!(result.counts.requests, 35);
+    assert_eq!(server.requests().len(), 35);
 }
 
 #[test]

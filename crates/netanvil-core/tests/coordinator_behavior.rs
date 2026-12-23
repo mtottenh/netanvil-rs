@@ -142,7 +142,7 @@ fn achieved_rate_refers_to_the_elapsed_time_and_the_target_in_force() {
 fn load_withheld_at_the_in_flight_limit_shows_in_the_final_assessment() {
     let mut fake = fake(Duration::from_millis(10));
     let mut withheld = snapshot(100);
-    withheld.in_flight_drops = 900;
+    withheld.counts.in_flight_drops = 900;
     fake.metrics_tx.send(withheld).unwrap();
     fake.thread_exits(None);
     fake.thread_exits(None);
@@ -327,7 +327,7 @@ fn summary_of(report: MetricsSnapshot) -> String {
 #[test]
 fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
     let mut withheld = snapshot(1000);
-    withheld.in_flight_drops = 180;
+    withheld.counts.in_flight_drops = 180;
     let summary = summary_of(withheld.clone());
     assert!(summary.contains("--max-in-flight"), "{summary}");
     assert!(!summary.contains("SERVER SATURATED"), "{summary}");

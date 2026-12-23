@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::StoredTestResult;
-use netanvil_types::{SaturationAssessment, Verdict};
+use netanvil_types::{ClientSignal, SaturationAssessment, Verdict};
 
 /// The arguments or the configuration are wrong. The same as clap's.
 pub const USAGE: u8 = 2;
@@ -217,54 +217,84 @@ impl Printable for StoredTestResult {
         writeln!(out, "─── Distributed Test Results ───")?;
         writeln!(out, "  Duration:       {:.1}s", result.duration_secs)?;
         writeln!(out, "  Total requests: {}", result.total_requests)?;
-        writeln!(
-            out,
-            "  Total errors:   {} ({} timeouts)",
-            result.total_errors, result.timeouts
-        )?;
-        if result.generator_errors > 0 {
-            writeln!(
-                out,
-                "  Not generated:  {} (generate() failed, nothing sent)",
-                result.generator_errors
-            )?;
+        writeln!(out, "  Total errors:   {}", result.total_errors)?;
+        for (count, what) in [
+            (result.rejected, "answered with an error"),
+            (result.not_connected, "no connection"),
+            (result.timeouts, "timed out"),
+            (result.broken, "exchange failed"),
+            (result.client_errors, "client-side failure"),
+        ] {
+            if count > 0 {
+                writeln!(out, "                    {count} {what}")?;
+            }
         }
-        if result.in_flight_drops > 0 {
-            writeln!(
-                out,
-                "  Dropped:        {} (in-flight limit reached, not sent)",
-                result.in_flight_drops
-            )?;
-        }
-        if result.abandoned_requests > 0 {
-            writeln!(
-                out,
-                "  Abandoned:      {} (no answer when the drain timeout expired)",
-                result.abandoned_requests
-            )?;
+        for (count, what, why) in [
+            (
+                result.generator_errors,
+                "Not generated:  ",
+                "generate() failed, nothing sent",
+            ),
+            (
+                result.in_flight_drops,
+                "Dropped:        ",
+                "in-flight limit reached, not sent",
+            ),
+            (
+                result.abandoned_requests,
+                "Abandoned:      ",
+                "no answer when the drain timeout expired",
+            ),
+        ] {
+            if count > 0 {
+                writeln!(out, "  {what}{count} ({why})")?;
+            }
         }
         writeln!(out, "  Avg RPS:        {:.1}", result.request_rate)?;
-        writeln!(out, "  Error rate:     {:.4}%", result.error_rate * 100.0)?;
-        writeln!(out, "  Latency p50:    {:.2}ms", result.latency_p50_ms)?;
-        writeln!(out, "  Latency p90:    {:.2}ms", result.latency_p90_ms)?;
-        writeln!(out, "  Latency p99:    {:.2}ms", result.latency_p99_ms)?;
+        if let Some(error_rate) = result.error_rate {
+            writeln!(out, "  Error rate:     {:.4}%", error_rate * 100.0)?;
+        }
+        writeln!(out, "  Latency p50:    {}", latency(result.latency_p50_ms))?;
+        writeln!(out, "  Latency p90:    {}", latency(result.latency_p90_ms))?;
+        writeln!(out, "  Latency p99:    {}", latency(result.latency_p99_ms))?;
         writeln!(
             out,
-            "  Service time:   p50 {:.2}ms, p90 {:.2}ms, p99 {:.2}ms",
-            result.service_time_p50_ms, result.service_time_p90_ms, result.service_time_p99_ms
+            "  Service time:   p50 {}, p90 {}, p99 {}",
+            latency(result.service_time_p50_ms),
+            latency(result.service_time_p90_ms),
+            latency(result.service_time_p99_ms)
         )?;
         writeln!(
             out,
             "  Throughput:     {:.1} Mbps sent, {:.1} Mbps received",
             result.throughput_send_mbps, result.throughput_recv_mbps
         )?;
-        writeln!(out, "  Saturation:     {}", saturation(result.saturation))?;
+        writeln!(out, "  Saturation:     {}", saturation(result))?;
+        for (header, counts) in &result.response_header_values {
+            writeln!(out, "  Values of {header}:")?;
+            for (value, count) in counts.most_common(10) {
+                writeln!(out, "    {count:>10} {value}")?;
+            }
+        }
+        if result.md5_mismatches > 0 {
+            writeln!(out, "  MD5 mismatches: {}", result.md5_mismatches)?;
+        }
+        if result.event_log_drops > 0 {
+            writeln!(
+                out,
+                "  Event logs:     {} requests are missing",
+                result.event_log_drops
+            )?;
+        }
         writeln!(out, "  Nodes:          {}", result.nodes.len())?;
         for node in &result.nodes {
             writeln!(
                 out,
-                "    {}: {} reqs, {:.1} RPS, p99={:.2}ms",
-                node.node_id, node.total_requests, node.current_rps, node.latency_p99_ms,
+                "    {}: {} reqs, {:.1} RPS, p99={}",
+                node.node_id,
+                node.total_requests,
+                node.current_rps,
+                latency(node.latency_p99_ms),
             )?;
             if let Some(error) = &node.error {
                 writeln!(out, "      {}: {error}", node.status)?;
@@ -279,12 +309,17 @@ impl Printable for StoredTestResult {
     }
 }
 
-fn saturation(assessment: SaturationAssessment) -> &'static str {
-    match assessment {
-        SaturationAssessment::Healthy => "none",
-        SaturationAssessment::ClientSaturated => "client (add cores or agents)",
-        SaturationAssessment::ServerSaturated => "server",
-        SaturationAssessment::BothSaturated => "client and server",
+fn latency(ms: Option<f64>) -> String {
+    ms.map_or("n/a".into(), |ms| format!("{ms:.2}ms"))
+}
+
+fn saturation(result: &StoredTestResult) -> String {
+    let client = || ClientSignal::describe_all(&result.client_signals);
+    match result.saturation {
+        SaturationAssessment::Healthy => "none".into(),
+        SaturationAssessment::ClientSaturated => format!("client ({})", client()),
+        SaturationAssessment::ServerSaturated => "server".into(),
+        SaturationAssessment::BothSaturated => format!("client ({}) and server", client()),
     }
 }
 

@@ -69,7 +69,7 @@ pub(crate) struct Owner {
     pub lease: Duration,
     /// When this node accepted the test. Its reports count from then.
     pub accepted: Instant,
-    /// Lasts until the lease ends.
+    /// Lasts until the lease ends. Also limits the number of requests.
     permit: SendPermit,
 }
 
@@ -123,6 +123,13 @@ impl Test {
         match &self.owner {
             Some(owner) => owner.test.to_string(),
             None => "a test that was started by hand".into(),
+        }
+    }
+
+    /// Takes effect at once, unlike a rate.
+    pub fn allow_requests(&self, total: Option<u64>) {
+        if let (Some(owner), Some(total)) = (&self.owner, total) {
+            owner.permit.allow_requests(total);
         }
     }
 

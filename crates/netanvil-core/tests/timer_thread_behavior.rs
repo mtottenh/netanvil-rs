@@ -700,6 +700,54 @@ fn requests_after_the_end_of_the_schedule_are_not_counted_as_dropped() {
     assert!((0.99e9..1.01e9).contains(&(dropped as f64)), "{dropped}");
 }
 
+#[test]
+fn queued_rate_changes_do_not_delay_the_stop() {
+    let start = Instant::now();
+    let mut commands: Vec<_> = (1..=200)
+        .map(|i| TimerCommand::UpdateRate(1e9 - i as f64))
+        .collect();
+    commands.push(TimerCommand::Abort);
+    let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
+    run_scheduler(scheduler, commands, 10);
+    // Each one alone may take 10 ms to catch up.
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+}
+
+#[test]
+fn no_more_requests_are_sent_than_allowed() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    // The first 100 ms are the warmup.
+    let permit = SendPermit::unlimited();
+    permit.count_from(start + ms(100));
+    permit.allow_requests(7);
+    let raised = permit.clone();
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(ms(250));
+        assert!(raised.is_used_up());
+        raised.allow_requests(9);
+    });
+    let scheduler = ConstantRateScheduler::new(1000.0, start, Some(ms(400)));
+    let (sent, dropped) = run_with_permit(scheduler, vec![], 1000, Some(permit.clone()));
+    later.join().unwrap();
+    assert_eq!((sent, dropped), (100 + 9, 0));
+    assert!(permit.is_used_up());
+    // It has to go on, in case that more are allowed.
+    assert!(start.elapsed() >= ms(390));
+}
+
+#[test]
+fn requests_that_are_not_allowed_are_not_dropped() {
+    let second = Duration::from_secs(1);
+    let overdue = ConstantRateScheduler::new(1e9, Instant::now() - second, Some(second));
+    let permit = SendPermit::unlimited();
+    permit.allow_requests(5);
+    let commands = vec![TimerCommand::Stop];
+    let outcome = run_with_permit(overdue, commands, 1000, Some(permit));
+    assert_eq!(outcome, (5, 0));
+}
+
 /// As after a suspension of the process: a second of requests is overdue.
 #[test]
 fn overdue_requests_are_not_sent_without_permission() {

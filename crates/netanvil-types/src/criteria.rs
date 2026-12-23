@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::counts::Counts;
 use crate::parse::ParseError;
 
 /// A condition on the result of a test, such as `latency-p99 < 200`.
@@ -59,12 +60,15 @@ pub enum ResultMetric {
 /// The metrics that have a fixed name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Counted {
-    /// Percent of the completed requests.
+    /// Percent of the requests that were due and not dropped: see
+    /// `FailedRequests`.
     ErrorRate,
     /// Completed requests per second.
     Rps,
     Requests,
     SuccessfulRequests,
+    /// Every kind of failure, including requests that were abandoned or could
+    /// not be generated.
     FailedRequests,
     Timeouts,
     /// Not sent because too many requests were in flight.
@@ -181,43 +185,97 @@ impl From<Criterion> for String {
 /// The result of a test, as far as it can be judged.
 pub struct Measured<'a> {
     pub duration: Duration,
-    pub requests: u64,
-    pub errors: u64,
-    pub timeouts: u64,
-    pub generator_errors: u64,
-    pub in_flight_drops: u64,
+    pub counts: Counts,
+    /// Requests without an outcome when the test ended. Not part of `counts`.
     pub abandoned_requests: u64,
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
     /// Quantile (0 to 1) of the response time in nanoseconds, if there is any.
     pub response_time: &'a dyn Fn(f64) -> Option<u64>,
     pub service_time: &'a dyn Fn(f64) -> Option<u64>,
 }
 
+/// Why there is no value to compare.
+enum Missing {
+    /// Nothing to calculate it from.
+    NotMeasured,
+    /// So many requests got no answer that the percentile lies among them.
+    Unanswered,
+}
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotMeasured => "nothing was measured",
+            Self::Unanswered => "too many requests without an answer, which are slower than any",
+        })
+    }
+}
+
 impl Measured<'_> {
-    /// `None` if there is nothing to calculate it from.
-    fn get(&self, metric: ResultMetric) -> Option<f64> {
-        let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
+    /// Requests that were due and did not succeed. One that could not be
+    /// generated or was given up at the end failed as much as any other.
+    fn failed(&self) -> u64 {
+        self.counts.errors + self.counts.generator_errors + self.abandoned_requests
+    }
+
+    /// Whether so many requests got no answer that this percentile is one of
+    /// them.
+    ///
+    /// The rule is that of the rate controllers, see
+    /// [`Outcome::latency_evidence`](crate::Outcome::latency_evidence):
+    /// unanswered requests are slower than those that were measured, those that
+    /// were turned down only matter if there are no others, and those that were
+    /// not issued do not count.
+    fn is_unanswered(&self, percentile: f64) -> bool {
+        let counts = &self.counts;
+        let waited = counts.requests.saturating_sub(counts.not_issued) + self.abandoned_requests;
+        let unanswered = match counts.requests > counts.errors {
+            true => counts.unanswered + self.abandoned_requests,
+            false => waited,
+        };
+        // Percentiles such as 99.9 are not exact.
+        const ROUNDING: f64 = 1e-9;
+        unanswered as f64 > waited as f64 * ((100.0 - percentile) / 100.0 + ROUNDING)
+    }
+
+    fn get(&self, metric: ResultMetric) -> Result<f64, Missing> {
+        let percentile = |p: f64, quantile: &dyn Fn(f64) -> Option<u64>| {
+            if self.is_unanswered(p) {
+                return Err(Missing::Unanswered);
+            }
+            let ns = quantile(p / 100.0).ok_or(Missing::NotMeasured)?;
+            Ok(ns as f64 / 1e6)
+        };
         let secs = self.duration.as_secs_f64();
-        let per_second = |n: f64| (secs > 0.0).then(|| n / secs);
+        let per_second = |n: f64| match secs > 0.0 {
+            true => Ok(n / secs),
+            false => Err(Missing::NotMeasured),
+        };
+        let counts = &self.counts;
+        let successful = counts.requests.saturating_sub(counts.errors);
         let counted = match metric {
-            ResultMetric::Latency(p) => return ms((self.response_time)(p / 100.0)),
-            ResultMetric::ServiceTime(p) => return ms((self.service_time)(p / 100.0)),
+            ResultMetric::Latency(p) => return percentile(p, self.response_time),
+            ResultMetric::ServiceTime(p) => return percentile(p, self.service_time),
             ResultMetric::Counted(counted) => counted,
         };
-        Some(match counted {
-            Counted::ErrorRate if self.requests == 0 => return None,
-            Counted::ErrorRate => self.errors as f64 / self.requests as f64 * 100.0,
-            Counted::Rps => return per_second(self.requests as f64),
-            Counted::Requests => self.requests as f64,
-            Counted::SuccessfulRequests => self.requests.saturating_sub(self.errors) as f64,
-            Counted::FailedRequests => self.errors as f64,
-            Counted::Timeouts => self.timeouts as f64,
-            Counted::DroppedRequests => self.in_flight_drops as f64,
+        Ok(match counted {
+            Counted::ErrorRate => {
+                let due = successful + self.failed();
+                if due == 0 {
+                    return Err(Missing::NotMeasured);
+                }
+                // In this order, 1 of 100 is exactly 1.
+                self.failed() as f64 * 100.0 / due as f64
+            }
+            Counted::Rps => return per_second(counts.requests as f64),
+            Counted::Requests => counts.requests as f64,
+            Counted::SuccessfulRequests => successful as f64,
+            Counted::FailedRequests => self.failed() as f64,
+            Counted::Timeouts => counts.timeouts as f64,
+            Counted::DroppedRequests => counts.in_flight_drops as f64,
             Counted::AbandonedRequests => self.abandoned_requests as f64,
-            Counted::GeneratorErrors => self.generator_errors as f64,
-            Counted::ThroughputSend => return per_second(self.bytes_sent as f64 * 8.0 / 1e6),
-            Counted::ThroughputRecv => return per_second(self.bytes_received as f64 * 8.0 / 1e6),
+            Counted::GeneratorErrors => counts.generator_errors as f64,
+            Counted::ThroughputSend => return per_second(counts.bytes_sent as f64 * 8.0 / 1e6),
+            Counted::ThroughputRecv => return per_second(counts.bytes_received as f64 * 8.0 / 1e6),
         })
     }
 }
@@ -237,16 +295,20 @@ pub struct Judgement {
     /// The measured value. Without one, the criterion is not met.
     pub actual: Option<f64>,
     pub met: bool,
+    /// Why there is no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl std::fmt::Display for Judgement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: ", self.criterion)?;
-        match self.actual {
+        match (self.actual, &self.reason) {
             // Whole numbers are counts.
-            Some(v) if v.fract() == 0.0 => write!(f, "{v}"),
-            Some(v) => write!(f, "{v:.3}"),
-            None => f.write_str("nothing was measured"),
+            (Some(v), _) if v.fract() == 0.0 => write!(f, "{v}"),
+            (Some(v), _) => write!(f, "{v:.3}"),
+            (None, Some(reason)) => f.write_str(reason),
+            (None, None) => f.write_str("no value"),
         }
     }
 }
@@ -262,12 +324,16 @@ impl Verdict {
         let criteria: Vec<_> = std::iter::once(&anything)
             .chain(criteria)
             .map(|criterion| {
-                let actual = measured.get(criterion.metric);
+                let (actual, reason) = match measured.get(criterion.metric) {
+                    Ok(value) => (Some(value), None),
+                    Err(missing) => (None, Some(missing.to_string())),
+                };
                 let met = |v| criterion.comparison.holds(v, criterion.limit);
                 Judgement {
                     criterion: criterion.clone(),
                     actual,
                     met: actual.is_some_and(met),
+                    reason,
                 }
             })
             .collect();
@@ -287,36 +353,49 @@ impl Verdict {
 mod tests {
     use super::*;
 
-    fn judge(criteria: &[&str], requests: u64, errors: u64) -> Verdict {
+    fn judge(criteria: &[&str], counts: Counts, abandoned_requests: u64) -> Verdict {
         let criteria: Vec<Criterion> = criteria.iter().map(|c| c.parse().unwrap()).collect();
-        let quantile = |q: f64| (requests > errors).then(|| (q * 100e6).round() as u64);
+        let quantile = |unit: f64| {
+            move |q: f64| (counts.requests > counts.errors).then(|| (q * unit).round() as u64)
+        };
         Verdict::new(
             &criteria,
             &Measured {
                 duration: Duration::from_secs(10),
-                requests,
-                errors,
-                timeouts: 1,
-                generator_errors: 2,
-                in_flight_drops: 3,
-                abandoned_requests: 4,
-                bytes_sent: 10_000_000,
-                bytes_received: 20_000_000,
-                response_time: &quantile,
-                service_time: &quantile,
+                counts,
+                abandoned_requests,
+                response_time: &quantile(100e6),
+                service_time: &quantile(10e6),
             },
         )
     }
 
+    fn requests(requests: u64, errors: u64) -> Counts {
+        Counts {
+            requests,
+            errors,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn every_metric_can_be_judged() {
-        // In the order of `NAMES`.
-        let values = [10.0, 10.0, 100.0, 90.0, 10.0, 1.0, 3.0, 4.0, 2.0, 8.0, 16.0];
+        let counts = Counts {
+            timeouts: 1,
+            generator_errors: 6,
+            in_flight_drops: 3,
+            bytes_sent: 10_000_000,
+            bytes_received: 20_000_000,
+            ..requests(100, 10)
+        };
+        // In the order of `NAMES`. Of 110 requests that were due, 90 succeeded.
+        let rate = 2000.0 / 110.0;
+        let values = [rate, 10.0, 100.0, 90.0, 20.0, 1.0, 3.0, 4.0, 6.0, 8.0, 16.0];
         let all = NAMES.iter().map(|(name, _)| *name).zip(values);
-        for (name, value) in all.chain([("latency-p99.9", 99.9), ("service-time-p50", 50.0)]) {
+        for (name, value) in all.chain([("latency-p95.5", 95.5), ("service-time-p50", 5.0)]) {
             for (sign, met) in [("<=", true), (">=", true), ("<", false), (">", false)] {
                 let text = format!("{name} {sign} {value}");
-                let verdict = judge(&[&text], 100, 10);
+                let verdict = judge(&[&text], counts, 4);
                 assert_eq!(verdict.passed, met, "{text}: {verdict:?}");
                 assert_eq!(verdict.criteria[1].criterion.to_string(), text);
             }
@@ -325,13 +404,78 @@ mod tests {
 
     #[test]
     fn a_test_without_a_successful_request_does_not_pass() {
-        assert!(judge(&[], 1, 0).passed);
-        assert!(!judge(&[], 5, 5).passed);
-        assert!(!judge(&[], 0, 0).passed);
+        assert!(judge(&[], requests(1, 0), 0).passed);
+        assert!(!judge(&[], requests(5, 5), 0).passed);
+        assert!(!judge(&[], requests(0, 0), 0).passed);
         // What was not measured does not meet anything.
-        let verdict = judge(&["error-rate < 5", "latency-p99 < 5"], 0, 0);
-        assert_eq!(verdict.failures().count(), 3);
-        assert_eq!(verdict.criteria[1].actual, None);
+        for counts in [requests(0, 0), requests(5, 5)] {
+            let criteria = ["latency-p99 < 5", "latency-p99 > 5", "error-rate < 5"];
+            let verdict = judge(&criteria, counts, 0);
+            assert_eq!(verdict.failures().count(), 4);
+            assert_eq!(verdict.criteria[1].actual, None);
+        }
+    }
+
+    /// A target that hangs must not look like a fast one, whatever the client
+    /// did with the requests in the end.
+    #[test]
+    fn requests_without_an_answer_are_failures_and_slow() {
+        let lost = |n| Counts {
+            unanswered: n,
+            ..requests(100, n)
+        };
+        let all = ["latency-p99 < 500", "error-rate <= 1"];
+        for (counts, abandoned, passed) in [
+            (requests(10, 0), 290, false),
+            (requests(0, 0), 5, false),
+            (lost(1), 0, true),
+            (lost(2), 0, false),
+            (requests(99, 0), 1, true),
+            (requests(98, 0), 2, false),
+        ] {
+            let verdict = judge(&all, counts, abandoned);
+            for judged in &verdict.criteria[1..] {
+                assert_eq!(judged.met, passed, "{counts:?} {abandoned}: {judged}");
+            }
+        }
+        for (criterion, unanswered, met) in [
+            ("latency-p50 < 500", 50, true),
+            ("latency-p50 < 500", 51, false),
+            ("service-time-p90 < 500", 10, true),
+            ("service-time-p90 < 500", 11, false),
+            ("latency-p100 < 500", 1, false),
+        ] {
+            let verdict = judge(&[criterion], lost(unanswered), 0);
+            assert_eq!(verdict.passed, met, "{criterion} {unanswered}");
+        }
+        let thousand = Counts {
+            unanswered: 1,
+            ..requests(1000, 1)
+        };
+        assert!(judge(&["latency-p99.9 < 500"], thousand, 0).passed);
+
+        // An error page says nothing about the others, a request that was never
+        // sent even less.
+        assert!(judge(&["latency-p99 < 500"], requests(100, 50), 0).passed);
+        let not_issued = Counts {
+            not_issued: 50,
+            unanswered: 1,
+            ..requests(100, 51)
+        };
+        assert!(!judge(&["latency-p99 < 500"], not_issued, 0).passed);
+        assert!(judge(&["latency-p98 < 500"], not_issued, 0).passed);
+    }
+
+    /// Dividing first gives 0.30000000000000004 for 3 of 1000.
+    #[test]
+    fn a_limit_can_be_reached_exactly() {
+        for failed in 1..1000 {
+            let limit = format!("error-rate <= {}", failed as f64 / 10.0);
+            assert!(
+                judge(&[&limit], requests(1000, failed), 0).passed,
+                "{limit}"
+            );
+        }
     }
 
     #[test]

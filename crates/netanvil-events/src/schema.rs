@@ -10,6 +10,7 @@ use arrow_schema::{DataType, Field, Schema};
 
 use crate::anchor::TimeAnchor;
 use crate::recorder::ArrowEventRecorder;
+use crate::writer::EventWriter;
 
 /// Factory that creates per-core event recorders.
 pub type EventRecorderFactory =
@@ -58,12 +59,16 @@ pub struct EventSchema {
 }
 
 impl EventSchema {
-    /// Create a factory that produces per-core `ArrowEventRecorder` instances.
+    /// Create a factory that produces per-core `ArrowEventRecorder` instances,
+    /// which share one writer thread.
     pub fn into_factory(self, output_dir: String, anchor: TimeAnchor) -> EventRecorderFactory {
         let schema = Arc::new(self);
+        // Not in the workers, whose CPU and priority it would inherit.
+        let writer = EventWriter::spawn();
         Box::new(move |core_id| {
+            let writer = writer.as_ref().expect("start the event log thread");
             Box::new(
-                ArrowEventRecorder::new(core_id, &schema, &output_dir, anchor)
+                ArrowEventRecorder::new(core_id, &schema, &output_dir, anchor, writer)
                     .unwrap_or_else(|e| panic!("create event recorder for core {core_id}: {e}")),
             ) as Box<dyn netanvil_types::EventRecorder>
         })

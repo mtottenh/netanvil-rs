@@ -10,8 +10,8 @@ use netanvil_agent::AgentServer;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{ConnectionConfig, ConnectionPolicy, HttpVersion, RateConfig, TestConfig};
 
-/// Every test pins its timer thread to the same CPU at real-time priority, so
-/// tests that ran at the same time would starve each other.
+/// Every test has a spinning timer thread at real-time priority. If there are few
+/// CPUs, tests that ran at the same time would starve each other.
 fn alone() -> MutexGuard<'static, ()> {
     static RUNNING: Mutex<()> = Mutex::new(());
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())

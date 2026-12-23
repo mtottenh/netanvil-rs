@@ -9,7 +9,11 @@ mod control_sim;
 use std::time::Duration;
 
 use control_sim::*;
-use netanvil_types::MetricsSummary;
+use netanvil_core::AggregateMetrics;
+use netanvil_metrics::HdrMetricsCollector;
+use netanvil_types::{
+    ClientError, ExecutionError, ExecutionResult, MetricsCollector, MetricsSummary, TimingBreakdown,
+};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -118,7 +122,7 @@ fn threshold_is_enforced_exactly_as_configured() {
             match metric {
                 "TimeoutFraction" => m.timeout_count = (n * value) as u64,
                 "InFlightDropFraction" => m.in_flight_drops = (rate * dt * value).round() as u64,
-                _ => m.error_rate = value / 100.0,
+                _ => m.error_rate = Some(value / 100.0),
             }
             m
         });
@@ -159,8 +163,9 @@ fn catastrophic_backoff_is_fast_and_ignores_the_floor() {
     let failing = |_, rate, dt| {
         let mut m = with_p99(window(rate, dt), 20.0);
         m.timeout_count = m.total_requests / 2;
+        m.unanswered_count = m.timeout_count;
         m.total_errors = m.timeout_count;
-        m.error_rate = 0.5;
+        m.error_rate = Some(0.5);
         m
     };
     let run = sim.run(3.0, failing);
@@ -233,6 +238,7 @@ fn a_minimum_of_zero_is_not_a_trap() {
     sim.run(600.0, |_, rate, dt| {
         let mut m = window(rate, dt);
         m.timeout_count = m.total_requests;
+        m.unanswered_count = m.timeout_count;
         m
     });
     assert_eq!(sim.rate(), 1.0, "probes at 1 rps");
@@ -350,9 +356,106 @@ fn latency_counts_as_unbounded_when_the_tail_times_out() {
     sim.run(30.0, |_, rate, dt| {
         let mut m = with_p99(window(rate, dt), 5.0);
         m.timeout_count = m.total_requests / 20;
+        m.unanswered_count = m.timeout_count;
         m
     });
     assert!(sim.rate() < 500.0, "rate is {:.0}", sim.rate());
+}
+
+/// What the metrics pipeline makes of `n` requests. Of these, `failing` end like
+/// `failure`, and all others take 10 ms.
+fn measure(n: u64, failing: u64, failure: &ExecutionResult, dt: f64) -> MetricsSummary {
+    let collector = HdrMetricsCollector::new(400, vec![], false);
+    let mut success = failure.clone();
+    success.status = Some(200);
+    success.error = None;
+    success.timing.total = Duration::from_millis(10);
+    (0..failing).for_each(|_| collector.record(failure));
+    (failing..n).for_each(|_| collector.record(&success));
+    let mut window = AggregateMetrics::new();
+    window.merge(&collector.snapshot());
+    MetricsSummary {
+        request_rate: n as f64 / dt,
+        window_duration: Duration::from_secs_f64(dt),
+        ..window.to_summary()
+    }
+}
+
+fn failure(took_ms: u64, status: Option<u16>, error: Option<ExecutionError>) -> ExecutionResult {
+    let now = std::time::Instant::now();
+    ExecutionResult {
+        request_id: 0,
+        intended_time: now,
+        sent_time: now,
+        actual_time: now,
+        dispatch_time: now,
+        timing: TimingBreakdown {
+            total: Duration::from_millis(took_ms),
+            ..Default::default()
+        },
+        status,
+        bytes_sent: 0,
+        response_size: 0,
+        error,
+        response_headers: None,
+        response_body: None,
+    }
+}
+
+/// Whether some of them are acceptable is up to an error rate constraint.
+#[test]
+fn requests_that_did_not_wait_do_not_make_the_target_look_slow() {
+    let refused = failure(0, None, Some(ExecutionError::Connect("refused".into())));
+    let invalid = ClientError::InvalidRequest("no host".into());
+    let invalid = failure(0, None, Some(invalid.into()));
+    for failure in [&refused, &invalid] {
+        let constraints = json!([threshold("latency", json!("LatencyP99"), 100.0, json!({}))]);
+        let config = adaptive(10.0, 1000.0, 1000.0, constraints, json!({}));
+        let mut sim = Loop::new(config, 3.0, 120.0);
+        let run = sim.run(120.0, |_, rate, dt| {
+            let n = (rate * dt).round() as u64;
+            measure(n, n / 5, failure, dt)
+        });
+        assert_eq!(lowest(&run), 1000.0, "{:?}", failure.error);
+    }
+}
+
+#[test]
+fn a_target_that_stops_answering_does_not_look_fast() {
+    let refused = failure(0, None, Some(ExecutionError::Connect("refused".into())));
+    let timed_out = failure(30_000, None, Some(ExecutionError::Timeout));
+    let reset = failure(1, None, Some(ExecutionError::Protocol("reset".into())));
+    let overloaded = failure(1, Some(503), None);
+    let exhausted = ClientError::PoolExhausted { limit: 5 };
+    let no_connection = failure(5_000, None, Some(exhausted.into()));
+    let after = Duration::from_secs(1);
+    let given_up = failure(1_000, None, Some(ClientError::GaveUp { after }.into()));
+    for (what, failure, fraction) in [
+        ("all refused", &refused, 1.0),
+        ("some timed out", &timed_out, 0.2),
+        ("all timed out", &timed_out, 1.0),
+        ("some reset", &reset, 0.2),
+        ("some without a connection", &no_connection, 0.2),
+        ("all without a connection", &no_connection, 1.0),
+        ("some given up", &given_up, 0.2),
+        ("all answered with an error", &overloaded, 1.0),
+    ] {
+        // Nothing but the latency is limited.
+        let constraints = json!([threshold("latency", json!("LatencyP99"), 100.0, json!({}))]);
+        let config = adaptive(10.0, 1000.0, 1000.0, constraints, json!({}));
+        let mut sim = Loop::new(config, 3.0, 300.0);
+        let fails = |t: f64| (60.0..120.0).contains(&t);
+        let run = sim.run(300.0, |t, rate, dt| {
+            let n = (rate * dt).round();
+            let failing = if fails(t) { n * fraction } else { 0.0 };
+            measure(n as u64, failing as u64, failure, dt)
+        });
+        assert_eq!(lowest(&run[..20]), 1000.0, "{what}: fast before");
+        let outage = &run[20..40];
+        assert!(outage[5].1 < 500.0, "{what}: {outage:?}");
+        assert!(outage[19].1 < 100.0, "{what}: {outage:?}");
+        assert!(sim.rate() > 500.0, "{what}: recovered to {}", sim.rate());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +506,7 @@ fn timeouts_during_warmup_cut_the_rate() {
     sim.run(6.0, |_, rate, dt| {
         let mut m = window(rate, dt);
         m.timeout_count = m.total_requests;
+        m.unanswered_count = m.timeout_count;
         m
     });
     assert_eq!(sim.controller.controller_info().params["phase"], "warmup");
@@ -561,6 +665,7 @@ fn pid_increases_obey_cooldown_and_growth_limits() {
         let mut m = with_p99(window(rate, dt), 20.0);
         if t == 20.0 {
             m.timeout_count = m.total_requests / 10;
+            m.unanswered_count = m.timeout_count;
         }
         m
     });

@@ -14,8 +14,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
-use netanvil_proto::cluster::{random_id, Counts};
-use netanvil_types::{Criterion, Measured, SaturationAssessment, Verdict};
+use netanvil_proto::cluster::random_id;
+use netanvil_types::{
+    ClientSignal, Criterion, HeaderCounts, Measured, SaturationAssessment, Verdict,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
@@ -33,15 +35,27 @@ pub struct StoredTestEntry {
 }
 
 /// Serializable form of `DistributedTestResult`. Percentiles are those of all
-/// requests of all nodes together. Fields with a default are missing in results
-/// of older releases.
+/// successful requests of all nodes together, `null` if there were none. Fields
+/// with a default are missing in results of older releases.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredTestResult {
     pub total_requests: u64,
     pub total_errors: u64,
-    /// Part of `total_errors`.
+    /// This and the following four add up to `total_errors`.
     #[serde(default)]
     pub timeouts: u64,
+    /// Requests that the target answered with an error.
+    #[serde(default)]
+    pub rejected: u64,
+    /// Requests for which there was no connection to the target.
+    #[serde(default)]
+    pub not_connected: u64,
+    /// Requests whose exchange with the target failed.
+    #[serde(default)]
+    pub broken: u64,
+    /// Requests that the agents could not issue.
+    #[serde(default)]
+    pub client_errors: u64,
     /// Requests agents never sent because their generator failed.
     #[serde(default)]
     pub generator_errors: u64,
@@ -53,17 +67,17 @@ pub struct StoredTestResult {
     pub abandoned_requests: u64,
     pub duration_secs: f64,
     pub request_rate: f64,
-    pub error_rate: f64,
-    pub latency_p50_ms: f64,
-    pub latency_p90_ms: f64,
-    pub latency_p99_ms: f64,
+    pub error_rate: Option<f64>,
+    pub latency_p50_ms: Option<f64>,
+    pub latency_p90_ms: Option<f64>,
+    pub latency_p99_ms: Option<f64>,
     /// Latency without the wait inside the client.
     #[serde(default)]
-    pub service_time_p50_ms: f64,
+    pub service_time_p50_ms: Option<f64>,
     #[serde(default)]
-    pub service_time_p90_ms: f64,
+    pub service_time_p90_ms: Option<f64>,
     #[serde(default)]
-    pub service_time_p99_ms: f64,
+    pub service_time_p99_ms: Option<f64>,
     #[serde(default)]
     pub bytes_sent: u64,
     #[serde(default)]
@@ -72,9 +86,21 @@ pub struct StoredTestResult {
     pub throughput_send_mbps: f64,
     #[serde(default)]
     pub throughput_recv_mbps: f64,
+    /// How often each value of the tracked response headers occurred.
+    #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
+    pub response_header_values: HeaderCounts,
+    /// Responses whose body did not have the MD5 in their Content-MD5 header.
+    #[serde(default)]
+    pub md5_mismatches: u64,
+    /// Requests missing in the event logs of the agents.
+    #[serde(default)]
+    pub event_log_drops: u64,
     /// The worst of all nodes.
     #[serde(default)]
     pub saturation: SaturationAssessment,
+    /// Why the client counts as saturated, for all nodes together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_signals: Vec<ClientSignal>,
     pub nodes: Vec<StoredNodeResult>,
     /// Whether the test has passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,12 +129,14 @@ pub struct StoredNodeResult {
     pub current_rps: f64,
     /// The last rate that the leader asked for.
     pub target_rps: f64,
-    pub error_rate: f64,
-    pub latency_p50_ms: f64,
-    pub latency_p90_ms: f64,
-    pub latency_p99_ms: f64,
+    pub error_rate: Option<f64>,
+    pub latency_p50_ms: Option<f64>,
+    pub latency_p90_ms: Option<f64>,
+    pub latency_p99_ms: Option<f64>,
     #[serde(default)]
     pub saturation: SaturationAssessment,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_signals: Vec<ClientSignal>,
 }
 
 impl StoredTestResult {
@@ -119,16 +147,26 @@ impl StoredTestResult {
         let service = |q| ms(quantile_ns(&r.histograms.service_time, q));
         let mbps = |bytes: u64| per_second(bytes, secs) * 8.0 / 1e6;
         let nodes: Vec<_> = r.nodes.iter().map(StoredNodeResult::new).collect();
+        let mut client_signals = Vec::new();
+        for &signal in nodes.iter().flat_map(|n| &n.client_signals) {
+            if !client_signals.contains(&signal) {
+                client_signals.push(signal);
+            }
+        }
         Self {
             total_requests: r.counts.requests,
             total_errors: r.counts.errors,
             timeouts: r.counts.timeouts,
+            rejected: r.counts.rejected,
+            not_connected: r.counts.not_connected,
+            broken: r.counts.broken(),
+            client_errors: r.counts.client_errors,
             generator_errors: r.counts.generator_errors,
             in_flight_drops: r.counts.in_flight_drops,
             abandoned_requests: r.abandoned_requests,
             duration_secs: secs,
             request_rate: per_second(r.counts.requests, secs),
-            error_rate: error_rate(&r.counts),
+            error_rate: r.counts.error_rate(),
             latency_p50_ms: response(0.5),
             latency_p90_ms: response(0.9),
             latency_p99_ms: response(0.99),
@@ -139,9 +177,13 @@ impl StoredTestResult {
             bytes_received: r.counts.bytes_received,
             throughput_send_mbps: mbps(r.counts.bytes_sent),
             throughput_recv_mbps: mbps(r.counts.bytes_received),
+            response_header_values: r.header_counts.clone(),
+            md5_mismatches: r.counts.md5_mismatches,
+            event_log_drops: r.counts.event_log_drops,
             saturation: nodes
                 .iter()
                 .fold(SaturationAssessment::Healthy, |a, n| worst(a, n.saturation)),
+            client_signals,
             nodes,
             verdict: Some(judge(r, criteria)),
         }
@@ -153,14 +195,8 @@ fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
         criteria,
         &Measured {
             duration: r.duration,
-            requests: r.counts.requests,
-            errors: r.counts.errors,
-            timeouts: r.counts.timeouts,
-            generator_errors: r.counts.generator_errors,
-            in_flight_drops: r.counts.in_flight_drops,
+            counts: r.counts,
             abandoned_requests: r.abandoned_requests,
-            bytes_sent: r.counts.bytes_sent,
-            bytes_received: r.counts.bytes_received,
             response_time: &|q| quantile_ns(&r.histograms.response_time, q),
             service_time: &|q| quantile_ns(&r.histograms.service_time, q),
         },
@@ -191,18 +227,18 @@ impl StoredNodeResult {
             abandoned_requests: r.abandoned_requests,
             current_rps: per_second(r.counts.requests, r.duration_secs),
             target_rps: node.target_rps,
-            error_rate: error_rate(&r.counts),
+            error_rate: r.counts.error_rate(),
             latency_p50_ms: response(0.5),
             latency_p90_ms: response(0.9),
             latency_p99_ms: response(0.99),
             saturation: r.saturation.assessment,
+            client_signals: r.saturation.client_signals.clone(),
         }
     }
 }
 
-/// 0 without samples.
-fn ms(ns: Option<u64>) -> f64 {
-    ns.unwrap_or(0) as f64 / 1e6
+fn ms(ns: Option<u64>) -> Option<f64> {
+    ns.map(|ns| ns as f64 / 1e6)
 }
 
 fn per_second(count: u64, secs: f64) -> f64 {
@@ -211,10 +247,6 @@ fn per_second(count: u64, secs: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-fn error_rate(counts: &Counts) -> f64 {
-    counts.errors as f64 / counts.requests.max(1) as f64
 }
 
 fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessment {
@@ -485,7 +517,7 @@ mod tests {
         let mut test = entry(1, TestStatus::Completed);
         test.result = Some(StoredTestResult {
             total_requests: 1000,
-            latency_p99_ms: 10.0,
+            latency_p99_ms: Some(10.0),
             ..Default::default()
         });
         store.save(&test).unwrap();

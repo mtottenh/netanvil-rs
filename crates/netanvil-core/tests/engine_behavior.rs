@@ -1,12 +1,13 @@
 mod common;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
-use netanvil_core::WorkerCommand;
+use netanvil_core::{Report, WorkerCommand};
 use netanvil_types::{
     ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
@@ -167,8 +168,9 @@ fn engine_records_latency_percentiles() {
     // The executor always reports 5ms (the histogram rounds to 3 digits). The
     // latency includes delays in the client, which depend on the machine.
     let expected = Duration::from_millis(5);
-    assert!(result.service_time_p50.abs_diff(expected) < Duration::from_micros(50));
-    assert!(result.latency_p50 >= expected.mul_f64(0.99));
+    let service_time = result.service_time_p50.unwrap();
+    assert!(service_time.abs_diff(expected) < Duration::from_micros(50));
+    assert!(result.latency_p50 >= Some(expected.mul_f64(0.99)));
 }
 
 #[test]
@@ -187,11 +189,9 @@ fn engine_tracks_errors() {
 
     assert!(result.total_requests > 50);
     assert_eq!(result.total_requests, result.total_errors);
-    assert!(
-        (result.error_rate - 1.0).abs() < 0.01,
-        "error rate should be ~1.0, got {}",
-        result.error_rate
-    );
+    assert_eq!(result.error_rate, Some(1.0));
+    // Nothing that failed has a latency.
+    assert_eq!((result.latency_p99, result.service_time_max), (None, None));
 }
 
 #[test]
@@ -324,7 +324,7 @@ fn worker_setup_time_is_not_measured_as_latency() {
     .unwrap();
     assert_eq!(result.total_requests, 100);
     assert!(
-        result.latency_max < Duration::from_secs(1),
+        result.latency_max.unwrap() < Duration::from_secs(1),
         "{:?}",
         result.latency_max
     );
@@ -529,6 +529,52 @@ fn a_warmup_as_long_as_the_test_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_limited_number_of_requests_is_exact() {
+    let config = |rps| TestConfig {
+        max_requests: Some(50),
+        num_cores: 2,
+        ..an_hour_at(rps)
+    };
+    let start = Instant::now();
+    // All of them are due long before the coordinator hears of the first one.
+    let result = run_test(config(1000.0), |_| MockExecutor::instant()).unwrap();
+    assert_eq!(result.total_requests, 50);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // The time in which nothing was sent any more does not count.
+    let rate = result.request_rate;
+    assert!((600.0..=1100.0).contains(&rate), "{rate}");
+    assert!(result.saturation.rate_achievement > 0.8);
+
+    // The warmup is not part of the 50.
+    let warmup = TestConfig {
+        warmup_duration: Some(Duration::from_millis(300)),
+        ..config(1000.0)
+    };
+    let result = run_test(warmup, |_| MockExecutor::instant()).unwrap();
+    assert_eq!(result.total_requests, 50);
+}
+
+#[test]
+fn requests_that_were_not_sent_do_not_count_as_requests() {
+    let config = TestConfig {
+        max_requests: Some(50),
+        connections: ConnectionConfig {
+            max_in_flight_per_core: 2.into(),
+            ..Default::default()
+        },
+        ..an_hour_at(1000.0)
+    };
+    let latency = Duration::from_millis(20);
+    let result = run_test(config, move |_| MockExecutor::with_latency(latency)).unwrap();
+    assert!(result.saturation.in_flight_drops > 100);
+    assert_eq!(result.total_requests, 50);
+}
+
+// ---------------------------------------------------------------------------
 // Recording failures
 // ---------------------------------------------------------------------------
 
@@ -550,6 +596,42 @@ fn a_panicking_event_recorder_fails_the_test() {
         .unwrap_err();
     assert!(error.to_string().contains("deliberate panic"), "{error}");
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// Loses every other record.
+#[derive(Default)]
+struct ForgetfulRecorder {
+    records: Cell<u64>,
+    lost: Cell<u64>,
+}
+
+impl EventRecorder for ForgetfulRecorder {
+    fn record(&self, _result: &ExecutionResult) {
+        self.records.set(self.records.get() + 1);
+        self.lost.set(self.lost.get() + self.records.get() % 2);
+    }
+    fn flush(&self) {}
+    fn take_lost(&self) -> u64 {
+        self.lost.take()
+    }
+}
+
+#[test]
+fn the_result_says_what_is_missing_in_the_event_log() {
+    // The log covers the warmup, too.
+    let config = TestConfig {
+        warmup_duration: Some(Duration::from_secs(1)),
+        duration: Duration::from_secs(2),
+        ..one_second_at(100.0)
+    };
+    let result = http_test(config, |_| MockExecutor::instant())
+        .event_recorder_factory(Box::new(|_| Box::<ForgetfulRecorder>::default()))
+        .run()
+        .unwrap();
+    assert_eq!((result.total_requests, result.event_log_drops), (100, 100));
+    assert!(Report::new(&result)
+        .to_string()
+        .contains("100 requests are missing"));
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +813,89 @@ fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
     let ticks = seen.borrow();
     assert!(ticks[0].is_empty(), "{ticks:?}");
     assert_eq!(*ticks.last().unwrap(), [ServerSignal::NoResponses]);
+}
+
+/// Its call number 100 takes very long, as in a plugin with an endless loop.
+struct SlowGenerator(u32);
+
+impl RequestGenerator for SlowGenerator {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, _context: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        self.0 += 1;
+        if self.0 == 100 {
+            std::thread::sleep(Duration::from_secs(6));
+        }
+        Ok(HttpRequestSpec {
+            method: http::Method::GET,
+            url: "http://localhost/".into(),
+            headers: vec![],
+            body: None,
+        })
+    }
+}
+
+#[test]
+fn a_generator_that_hangs_does_not_blame_the_server() {
+    use netanvil_types::{ClientSignal, ServerSignal};
+
+    let mut config = TestConfig {
+        duration: Duration::from_secs(9),
+        control_interval: Duration::from_secs(1),
+        ..one_second_at(200.0)
+    };
+    // They seem to be in flight for as long as the generator hangs.
+    config.connections.max_in_flight_per_core = 2.into();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ticks = seen.clone();
+    let latency = Duration::from_millis(5);
+    let result = http_test(config, move |_| MockExecutor::with_latency(latency))
+        .generator_factory(Box::new(|_| Box::new(SlowGenerator(0))))
+        .on_progress(move |p| ticks.borrow_mut().push(p.saturation.clone()))
+        .run()
+        .unwrap();
+    let ticks = seen.borrow();
+    let hanging = ClientSignal::UnresponsiveWorker;
+    let hung = ticks.iter().filter(|t| t.client_signals.contains(&hanging));
+    assert!(hung.count() >= 3, "{ticks:?}");
+    let blames = |t: &netanvil_types::SaturationInfo| {
+        let expected = [ServerSignal::NoResponses, ServerSignal::SlowResponses];
+        t.server_signals.iter().any(|s| expected.contains(s))
+    };
+    assert!(!ticks.iter().any(blames), "{ticks:?}");
+    let end = result.saturation;
+    assert!(end.client_signals.contains(&hanging), "{end:?}");
+    assert!(!blames(&end), "{end:?}");
+}
+
+#[test]
+fn tests_that_run_at_the_same_time_use_different_cpus() {
+    let all_have_started = Arc::new(std::sync::Barrier::new(3));
+    let tests: Vec<_> = (0..3)
+        .map(|_| {
+            let all_have_started = all_have_started.clone();
+            std::thread::spawn(|| {
+                let (tx, rx) = flume::unbounded();
+                run_test(one_second_at(10.0), move |_| {
+                    all_have_started.wait();
+                    tx.send(netanvil_core::isolation::allowed_cpus()).unwrap();
+                    MockExecutor::instant()
+                })
+                .unwrap();
+                rx.recv().unwrap()
+            })
+        })
+        .collect();
+    if netanvil_core::isolation::allowed_cpus().len() == 1 {
+        return;
+    }
+    let mut pinned = HashSet::new();
+    for test in tests {
+        // Those without a CPU of their own may use all.
+        if let [cpu] = test.join().unwrap()[..] {
+            assert!(pinned.insert(cpu), "two tests on CPU {cpu}");
+        }
+    }
 }
 
 #[test]

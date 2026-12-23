@@ -295,9 +295,9 @@ fn error_endpoint_tracks_errors() {
         "all requests to /error should be counted as errors"
     );
     assert!(
-        result.error_rate > 0.9,
-        "error rate should be ~100%, got {:.1}%",
-        result.error_rate * 100.0
+        result.error_rate > Some(0.9),
+        "error rate should be ~100%, got {:?}",
+        result.error_rate
     );
     let server_count = server.request_count();
     assert!(server_count > 100, "server should have received requests");
@@ -328,7 +328,7 @@ fn latency_reflects_server_delay() {
     assert!(result.total_requests > 50);
     // Server adds 50ms delay — p50 should be at least 30ms
     assert!(
-        result.latency_p50 >= Duration::from_millis(30),
+        result.latency_p50 >= Some(Duration::from_millis(30)),
         "p50 should reflect server delay: {:?}",
         result.latency_p50
     );
@@ -363,13 +363,13 @@ fn coordinated_omission_detected_with_intermittent_delays() {
     assert!(result.total_requests > 300);
     // p50 should be fast (most requests are instant)
     assert!(
-        result.latency_p50 < Duration::from_millis(50),
+        result.latency_p50.unwrap() < Duration::from_millis(50),
         "p50 should be fast for non-delayed requests: {:?}",
         result.latency_p50
     );
     // p99 should reflect the periodic delays + queue buildup
     assert!(
-        result.latency_p99 > Duration::from_millis(10),
+        result.latency_p99 > Some(Duration::from_millis(10)),
         "p99 should show impact of periodic delays: {:?}",
         result.latency_p99
     );

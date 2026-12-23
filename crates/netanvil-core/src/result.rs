@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
-use netanvil_types::SaturationInfo;
+use netanvil_types::{Counts, HeaderCounts, SaturationInfo};
 use serde::Serialize;
 
 /// Final test results returned after a load test completes.
@@ -20,36 +20,46 @@ pub struct TestResult {
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
     /// Response time percentiles: from the intended send time to completion,
-    /// including any delay inside the client. Timeouts are not included.
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub latency_p50: Duration,
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub latency_p90: Duration,
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub latency_p99: Duration,
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub latency_max: Duration,
+    /// including any delay inside the client. Only of requests that succeeded;
+    /// `None` if none did.
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub latency_p50: Option<Duration>,
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub latency_p90: Option<Duration>,
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub latency_p99: Option<Duration>,
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub latency_max: Option<Duration>,
     /// Responses that took longer than the largest trackable latency. They are
     /// recorded as that maximum.
     pub latency_overflow_count: u64,
     /// Service time percentiles: the same requests, measured from the start of
     /// execution. The gap to the response time is delay caused by the client.
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub service_time_p50: Duration,
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub service_time_p90: Duration,
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub service_time_p99: Duration,
-    #[serde(serialize_with = "ser_duration_secs")]
-    pub service_time_max: Duration,
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub service_time_p50: Option<Duration>,
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub service_time_p90: Option<Duration>,
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub service_time_p99: Option<Duration>,
+    #[serde(serialize_with = "ser_optional_secs")]
+    pub service_time_max: Option<Duration>,
     /// Requests that failed because they took longer than the request timeout.
-    /// Part of `total_errors`.
+    /// This and the following four add up to `total_errors`.
     pub timeouts: u64,
+    /// Requests that the target answered with an error.
+    pub rejected: u64,
+    /// Requests for which there was no connection to the target.
+    pub not_connected: u64,
+    /// Requests whose exchange with the target failed, e.g. by a reset.
+    pub broken: u64,
+    /// Requests that the load generator could not issue.
+    pub client_errors: u64,
     /// Requests that were sent or queued, but had no outcome when the drain
     /// timeout expired. Not part of `total_requests`.
     pub abandoned_requests: u64,
     pub request_rate: f64,
-    pub error_rate: f64,
+    /// `None` if no request has completed.
+    pub error_rate: Option<f64>,
     /// Total bytes sent across all cores.
     pub total_bytes_sent: u64,
     /// Total bytes received across all cores.
@@ -58,8 +68,20 @@ pub struct TestResult {
     pub throughput_send_mbps: f64,
     /// Receive throughput in megabits per second.
     pub throughput_recv_mbps: f64,
+    /// How often each value of the tracked response headers occurred.
+    #[serde(skip_serializing_if = "HeaderCounts::is_empty")]
+    pub response_header_values: HeaderCounts,
+    /// Responses whose body did not have the MD5 in their Content-MD5 header.
+    /// Always 0 if that is not checked.
+    pub md5_mismatches: u64,
+    /// Requests missing in the event log, because it could not be written fast
+    /// enough or at all.
+    pub event_log_drops: u64,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,
+    /// The counters above, for merging with other results.
+    #[serde(skip)]
+    pub counts: Counts,
     /// What the percentiles were read from, for merging with other results.
     #[serde(skip)]
     pub histograms: LatencyHistograms,
@@ -78,4 +100,11 @@ impl TestResult {
 
 fn ser_duration_secs<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_f64(d.as_secs_f64())
+}
+
+fn ser_optional_secs<S: serde::Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => ser_duration_secs(d, s),
+        None => s.serialize_none(),
+    }
 }

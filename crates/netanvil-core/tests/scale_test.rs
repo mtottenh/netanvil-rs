@@ -103,7 +103,7 @@ fn run_at_rate(
         ratio: achieved_rps / target_rps,
         total_requests: result.total_requests,
         total_errors: result.total_errors,
-        p99_ms: result.latency_p99.as_secs_f64() * 1000.0,
+        p99_ms: result.latency_p99.unwrap().as_secs_f64() * 1000.0,
     }
 }
 

@@ -3,9 +3,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
-use netanvil_metrics::{AggregateMetrics, LatencyHistograms};
+use netanvil_metrics::histogram::quantile_ns;
+use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    MetricsSnapshot, MetricsSummary, NetAnvilError, RateController, RateDecision, Result,
+    Counts, MetricsSnapshot, MetricsSummary, NetAnvilError, RateController, RateDecision, Result,
     SaturationAssessment, SaturationInfo,
 };
 
@@ -120,27 +121,20 @@ pub struct ProgressUpdate {
     pub remaining: Duration,
     pub current_rps: f64,
     pub target_rps: f64,
-    pub total_requests: u64,
-    pub total_errors: u64,
+    /// Totals since the end of the warmup.
+    pub counts: Counts,
     pub window: MetricsSummary,
-    /// Cumulative histogram buckets from the total aggregate (not just this tick).
-    /// Each entry is (upper_bound_seconds, cumulative_count).
-    /// Suitable for Prometheus histogram exposition.
+    /// Latencies since the end of the warmup, suitable for Prometheus. Each
+    /// entry is (upper bound in nanoseconds, cumulative count).
     pub latency_buckets: Vec<(f64, u64)>,
+    /// Sum of the same latencies in nanoseconds.
+    pub latency_sum_ns: f64,
     /// Client/server saturation assessment for this tick.
     pub saturation: SaturationInfo,
-    /// Total bytes sent across all cores (cumulative).
-    pub total_bytes_sent: u64,
-    /// Total bytes received across all cores (cumulative).
-    pub total_bytes_received: u64,
     /// Protocol-level packet counters (cumulative): (sent, received, lost).
     pub packets_sent: u64,
     pub packets_received: u64,
     pub packets_lost: u64,
-    /// Total timeout completions (cumulative across all cores).
-    pub total_timeouts: u64,
-    /// Requests never sent because the generator failed (cumulative).
-    pub total_generator_errors: u64,
 }
 
 /// Standard Prometheus latency bucket boundaries in nanoseconds.
@@ -158,6 +152,11 @@ const PROMETHEUS_BUCKET_BOUNDS_NS: &[u64] = &[
     5_000_000_000,  // 5s
     10_000_000_000, // 10s
 ];
+
+/// Accurate to the resolution of the histogram, 0.1%.
+fn histogram_sum(hist: &hdrhistogram::Histogram<u64>) -> f64 {
+    hist.mean() * hist.len() as f64
+}
 
 fn histogram_to_prometheus_buckets(hist: &hdrhistogram::Histogram<u64>) -> Vec<(f64, u64)> {
     let mut buckets = Vec::with_capacity(PROMETHEUS_BUCKET_BOUNDS_NS.len() + 1);
@@ -642,11 +641,8 @@ impl Coordinator {
             total_requests = self.total_aggregate.total_requests(),
             smoothed_rps,
             target_rps = decision.target_rps,
-            error_rate = format!("{:.4}", summary.error_rate),
-            p99_ms = format!(
-                "{:.2}",
-                summary.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0
-            ),
+            error_rate = summary.error_rate,
+            p99_ms = summary.latency_p99_ns.map(|ns| ns as f64 / 1e6),
             "coordinator tick"
         );
 
@@ -669,18 +665,14 @@ impl Coordinator {
                 remaining: self.test_duration.saturating_sub(elapsed),
                 current_rps: smoothed_rps,
                 target_rps: decision.target_rps,
-                total_requests: self.total_aggregate.total_requests(),
-                total_errors: self.total_aggregate.total_errors(),
+                counts: self.total_aggregate.counts(),
                 window: summary,
                 latency_buckets: buckets,
+                latency_sum_ns: histogram_sum(self.total_aggregate.histogram()),
                 saturation,
-                total_bytes_sent: self.total_aggregate.bytes_sent(),
-                total_bytes_received: self.total_aggregate.bytes_received(),
                 packets_sent: pkts.0,
                 packets_received: pkts.1,
                 packets_lost: pkts.2,
-                total_timeouts: self.total_aggregate.timeout_count(),
-                total_generator_errors: self.total_aggregate.generator_errors(),
             };
             callback(&update);
         }
@@ -855,7 +847,7 @@ impl Coordinator {
             }
         }
         if let Some(threshold) = self.autostop_threshold {
-            let generator_errors = self.total_aggregate.generator_errors();
+            let generator_errors = self.total_aggregate.counts().generator_errors;
             if self.total_aggregate.total_errors() + generator_errors >= threshold {
                 tracing::warn!(
                     errors = self.total_aggregate.total_errors(),
@@ -877,9 +869,9 @@ impl Coordinator {
             }
         }
         if let Some(target) = self.target_bytes {
-            if self.total_aggregate.bytes_received() >= target {
+            if self.total_aggregate.counts().bytes_received >= target {
                 tracing::info!(
-                    bytes = self.total_aggregate.bytes_received(),
+                    bytes = self.total_aggregate.counts().bytes_received,
                     target,
                     "target bytes reached"
                 );
@@ -900,14 +892,15 @@ impl Coordinator {
             }
         }
 
-        let total_requests = self.total_aggregate.total_requests();
+        let counts = self.total_aggregate.counts();
+        let total_requests = counts.requests;
         let dropped = self.timer_handle.stats.dropped.load(Ordering::Relaxed);
         // The warmup may have been all there was.
         let warmup_dropped = self.warmup_dropped.unwrap_or(dropped);
         let load = Load {
             expected: self.expected_total,
             dispatched: total_requests
-                + self.total_aggregate.in_flight_drops()
+                + counts.in_flight_drops
                 + self.total_aggregate.abandoned_requests(),
             dropped: dropped - warmup_dropped,
             in_flight: self.in_flight.iter().map(|(count, _)| count).sum(),
@@ -920,44 +913,44 @@ impl Coordinator {
             ..saturation::assess(&load, &self.total_aggregate)
         };
         self.warn_about_in_flight_limit(&saturation);
-        let hist = self.total_aggregate.histogram();
-
-        let bytes_sent = self.total_aggregate.bytes_sent();
-        let bytes_received = self.total_aggregate.bytes_received();
         let secs = measured_time.as_secs_f64().max(0.001);
-        let service = self.total_aggregate.service_time_histogram();
+        let histograms = self.total_aggregate.histograms();
+        let nanos = |ns: Option<u64>| ns.map(Duration::from_nanos);
+        let response = |q| nanos(quantile_ns(&histograms.response_time, q));
+        let service = |q| nanos(quantile_ns(&histograms.service_time, q));
 
         TestResult {
             total_requests,
-            total_errors: self.total_aggregate.total_errors(),
-            generator_errors: self.total_aggregate.generator_errors(),
+            total_errors: counts.errors,
+            generator_errors: counts.generator_errors,
             duration: measured_time,
-            latency_p50: Duration::from_nanos(hist.value_at_quantile(0.50)),
-            latency_p90: Duration::from_nanos(hist.value_at_quantile(0.90)),
-            latency_p99: Duration::from_nanos(hist.value_at_quantile(0.99)),
-            latency_max: Duration::from_nanos(hist.max()),
+            latency_p50: response(0.50),
+            latency_p90: response(0.90),
+            latency_p99: response(0.99),
+            latency_max: response(1.0),
             latency_overflow_count: self.total_aggregate.latency_overflow_count(),
-            service_time_p50: Duration::from_nanos(service.value_at_quantile(0.50)),
-            service_time_p90: Duration::from_nanos(service.value_at_quantile(0.90)),
-            service_time_p99: Duration::from_nanos(service.value_at_quantile(0.99)),
-            service_time_max: Duration::from_nanos(service.max()),
-            timeouts: self.total_aggregate.timeout_count(),
+            service_time_p50: service(0.50),
+            service_time_p90: service(0.90),
+            service_time_p99: service(0.99),
+            service_time_max: service(1.0),
+            timeouts: counts.timeouts,
+            rejected: counts.rejected,
+            not_connected: counts.not_connected,
+            broken: counts.broken(),
+            client_errors: counts.client_errors,
             abandoned_requests: self.total_aggregate.abandoned_requests(),
             request_rate: total_requests as f64 / secs,
-            error_rate: if total_requests > 0 {
-                self.total_aggregate.total_errors() as f64 / total_requests as f64
-            } else {
-                0.0
-            },
-            total_bytes_sent: bytes_sent,
-            total_bytes_received: bytes_received,
-            throughput_send_mbps: bytes_sent as f64 * 8.0 / secs / 1_000_000.0,
-            throughput_recv_mbps: bytes_received as f64 * 8.0 / secs / 1_000_000.0,
+            error_rate: counts.error_rate(),
+            total_bytes_sent: counts.bytes_sent,
+            total_bytes_received: counts.bytes_received,
+            throughput_send_mbps: counts.bytes_sent as f64 * 8.0 / secs / 1e6,
+            throughput_recv_mbps: counts.bytes_received as f64 * 8.0 / secs / 1e6,
+            response_header_values: self.total_aggregate.header_counts().clone(),
+            md5_mismatches: counts.md5_mismatches,
+            event_log_drops: counts.event_log_drops,
             saturation,
-            histograms: LatencyHistograms {
-                response_time: hist.clone(),
-                service_time: service.clone(),
-            },
+            counts,
+            histograms: histograms.clone(),
         }
     }
 }

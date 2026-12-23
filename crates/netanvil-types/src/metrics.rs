@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
 
+use crate::counts::{Counts, HeaderCounts, SignalValues};
+
 /// Per-core metrics snapshot. Sent from worker to coordinator.
 /// Contains an HDR histogram and counters for a time window.
 ///
@@ -12,7 +14,7 @@ use hdrhistogram::Histogram;
 pub struct MetricsSnapshot {
     /// Response times in nanoseconds: from the intended send time to completion.
     /// Includes all client-side delay, so it is free of coordinated omission.
-    /// One sample per completed request; timeouts are only counted.
+    /// One sample per successful request; failures are only counted.
     pub latency_histogram: Histogram<u64>,
     /// Service times in nanoseconds: from the start of execution to completion.
     /// Same requests as `latency_histogram`, without the client-side delay.
@@ -20,14 +22,8 @@ pub struct MetricsSnapshot {
     /// Response times beyond the histogram range. They are recorded as the
     /// largest trackable value, so percentiles that reach it are lower bounds.
     pub latency_overflow_count: u64,
-    /// Total requests completed in this window
-    pub total_requests: u64,
-    /// Total errors in this window
-    pub total_errors: u64,
-    /// Total bytes sent
-    pub bytes_sent: u64,
-    /// Total bytes received
-    pub bytes_received: u64,
+    /// What became of the requests that completed in this window.
+    pub counts: Counts,
     /// Window start time
     pub window_start: Instant,
     /// Window end time
@@ -48,17 +44,13 @@ pub struct MetricsSnapshot {
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
     pub total_delay_count_over_1ms: u64,
-    /// Response header value distribution. Maps (header_name, header_value) -> count.
-    /// Used for tracking response header distributions (e.g., X-Cache hit/miss).
-    pub header_value_counts:
-        std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
+    /// Distributions of the tracked response headers (e.g., X-Cache hit/miss).
+    pub header_counts: HeaderCounts,
     /// HDR histogram of response sizes (bytes).
     pub response_size_histogram: Histogram<u64>,
-    /// Number of MD5 mismatches detected in this window.
-    pub md5_mismatches: u64,
-    /// Numeric signal values extracted from response headers this window.
-    /// Maps signal_name → (sum, count, max, last) for aggregation.
-    pub response_signals: std::collections::HashMap<String, ResponseSignalAccumulator>,
+    /// Numeric values extracted from response headers this window, by signal
+    /// name.
+    pub response_signals: std::collections::HashMap<String, SignalValues<Instant>>,
     /// CPU affinity hits: sampled reads where RX CPU matches worker CPU.
     pub cpu_affinity_hits: u64,
     /// CPU affinity misses: sampled reads where RX CPU differs from worker CPU.
@@ -71,10 +63,10 @@ pub struct MetricsSnapshot {
     pub tcp_rtt_count: u64,
     /// Maximum TCP RTT observed in microseconds.
     pub tcp_rtt_max_us: u64,
-    /// Total TCP retransmits observed (summed across samples).
+    /// TCP segments sent, and those of them that were retransmissions, up to
+    /// the latest observation of each connection.
+    pub tcp_segments_sent: u64,
     pub tcp_retransmits: u64,
-    /// Total TCP lost segments observed.
-    pub tcp_lost: u64,
     /// Protocol-level messages sent this window (datagrams, transactions, queries).
     /// Distinct from `total_requests` which counts completed request/response cycles.
     pub packets_sent: u64,
@@ -83,14 +75,6 @@ pub struct MetricsSnapshot {
     /// Protocol-level messages declared lost (sent but no response observed
     /// within the tracking window).
     pub packets_lost: u64,
-    /// Requests that completed due to timeout. Tracked separately from
-    /// total_errors because timeout "latency" should not be in the histogram.
-    pub timeout_count: u64,
-    /// Requests that were never sent because the generator failed to produce
-    /// them. Not part of `total_requests` or `total_errors`.
-    pub generator_errors: u64,
-    /// Requests declined by the per-core in-flight limit this window.
-    pub in_flight_drops: u64,
     /// Current in-flight request count at snapshot time.
     pub in_flight_count: u64,
     /// Per-core in-flight capacity (0 = unlimited).
@@ -124,23 +108,14 @@ pub struct PacketCounterDeltas {
     pub lost: u64,
 }
 
-/// Accumulator for a single numeric signal extracted from response headers.
-#[derive(Debug, Clone, Default)]
-pub struct ResponseSignalAccumulator {
-    pub sum: f64,
-    pub count: u64,
-    pub max: f64,
-    pub last: f64,
-}
-
 /// Snapshot of TCP health counters for a metrics window.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpHealthSnapshot {
     pub rtt_sum_us: u64,
     pub rtt_count: u64,
     pub rtt_max_us: u64,
+    pub segments_sent: u64,
     pub retransmits: u64,
-    pub lost: u64,
 }
 
 /// Derived metrics summary for the RateController, for one control window.
@@ -161,14 +136,16 @@ pub struct TcpHealthSnapshot {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MetricsSummary {
     /// Requests that completed (successfully or not) in this window. This is
-    /// the sample count behind `error_rate` and `timeout_count`: when it is 0
-    /// they carry no information.
+    /// the sample count behind the counters of failures: when it is 0 they
+    /// carry no information.
     pub total_requests: u64,
     pub total_errors: u64,
-    /// Fraction of completed requests that failed.
-    pub error_rate: f64,
+    /// Fraction of completed requests that failed. `None` if none completed.
+    pub error_rate: Option<f64>,
     pub request_rate: f64,
-    /// Latency percentiles. `None` if no latency was recorded in the window.
+    /// Latency percentiles of the successful requests. `None` if there were
+    /// none in the window. Requests that were not answered would have to be
+    /// counted as slower than any other, see `unanswered_count`.
     pub latency_p50_ns: Option<u64>,
     pub latency_p90_ns: Option<u64>,
     pub latency_p99_ns: Option<u64>,
@@ -191,9 +168,12 @@ pub struct MetricsSummary {
     /// E.g. `[("load", 82.5)]` from a server-reported load metric.
     /// Injected by the coordinator from an external source (HTTP poll, push, etc.).
     pub external_signals: Vec<(String, f64)>,
-    /// Requests that completed due to timeout in this window.
-    /// Timeouts are excluded from the latency histogram.
+    /// Requests that completed due to timeout in this window. Part of
+    /// `unanswered_count`.
     pub timeout_count: u64,
+    /// Failed requests that the target did not even answer with an error. Part
+    /// of `total_errors`.
+    pub unanswered_count: u64,
     /// Requests that could not be generated in this window. They are part of
     /// neither `total_requests` nor `error_rate`.
     pub generator_errors: u64,
@@ -253,7 +233,8 @@ pub struct SaturationInfo {
     pub tcp_rtt_mean_ms: f64,
     /// Max TCP RTT in milliseconds from sampled TCP_INFO.
     pub tcp_rtt_max_ms: f64,
-    /// Ratio of retransmitted to total segments observed.
+    /// Fraction of the segments sent on the observed connections that were
+    /// retransmissions.
     pub tcp_retransmit_ratio: f64,
     /// Overall assessment.
     pub assessment: SaturationAssessment,

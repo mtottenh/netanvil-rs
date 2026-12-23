@@ -64,8 +64,15 @@ pub struct TcpHealthCounters {
     pub rtt_sum_us: Cell<u64>,
     pub rtt_count: Cell<u64>,
     pub rtt_max_us: Cell<u64>,
+    pub segments_sent: Cell<u64>,
     pub retransmits: Cell<u64>,
-    pub lost: Cell<u64>,
+}
+
+/// The kernel's running totals of one connection at its latest observation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpTotals {
+    segments_sent: u32,
+    retransmits: u32,
 }
 
 impl TcpHealthCounters {
@@ -74,23 +81,31 @@ impl TcpHealthCounters {
             rtt_sum_us: Cell::new(0),
             rtt_count: Cell::new(0),
             rtt_max_us: Cell::new(0),
+            segments_sent: Cell::new(0),
             retransmits: Cell::new(0),
-            lost: Cell::new(0),
         }
     }
 
-    /// Record a TCP_INFO observation.
+    /// Record a TCP_INFO observation of the connection to which `totals`
+    /// belongs. Only what is new since the last one is counted.
     #[inline]
-    pub fn record(&self, info: &libc::tcp_info) {
+    pub fn record(&self, info: &libc::tcp_info, totals: &mut TcpTotals) {
         let rtt = info.tcpi_rtt as u64;
         self.rtt_sum_us.set(self.rtt_sum_us.get() + rtt);
         self.rtt_count.set(self.rtt_count.get() + 1);
         if rtt > self.rtt_max_us.get() {
             self.rtt_max_us.set(rtt);
         }
-        self.retransmits
-            .set(self.retransmits.get() + info.tcpi_total_retrans as u64);
-        self.lost.set(self.lost.get() + info.tcpi_lost as u64);
+        let now = TcpTotals {
+            segments_sent: info.tcpi_segs_out,
+            retransmits: info.tcpi_total_retrans,
+        };
+        let add = |sum: &Cell<u64>, now: u32, before: u32| {
+            sum.set(sum.get() + u64::from(now.wrapping_sub(before)));
+        };
+        add(&self.segments_sent, now.segments_sent, totals.segments_sent);
+        add(&self.retransmits, now.retransmits, totals.retransmits);
+        *totals = now;
     }
 
     /// Read and reset all counters.
@@ -99,14 +114,14 @@ impl TcpHealthCounters {
             rtt_sum_us: self.rtt_sum_us.get(),
             rtt_count: self.rtt_count.get(),
             rtt_max_us: self.rtt_max_us.get(),
+            segments_sent: self.segments_sent.get(),
             retransmits: self.retransmits.get(),
-            lost: self.lost.get(),
         };
         self.rtt_sum_us.set(0);
         self.rtt_count.set(0);
         self.rtt_max_us.set(0);
+        self.segments_sent.set(0);
         self.retransmits.set(0);
-        self.lost.set(0);
         snap
     }
 }
@@ -125,4 +140,33 @@ impl Default for TcpHealthCounters {
 pub struct HealthCounters {
     pub affinity: Rc<CpuAffinityCounters>,
     pub tcp_health: Rc<TcpHealthCounters>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retransmits_are_counted_once_and_relative_to_what_was_sent() {
+        let counters = TcpHealthCounters::new();
+        let observe = |totals: &mut TcpTotals, sent, retransmitted| {
+            // SAFETY: plain C data, for which zeros are valid.
+            let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+            info.tcpi_segs_out = sent;
+            info.tcpi_total_retrans = retransmitted;
+            counters.record(&info, totals);
+        };
+        let (mut a, mut b) = (TcpTotals::default(), TcpTotals::default());
+        // The same two retransmits are seen by every later observation.
+        for sent in [10, 20, 30, 40] {
+            observe(&mut a, sent, 2);
+        }
+        observe(&mut b, 60, 3);
+        let seen = counters.drain();
+        assert_eq!((seen.segments_sent, seen.retransmits), (100, 5));
+
+        observe(&mut a, 50, 2);
+        let seen = counters.drain();
+        assert_eq!((seen.segments_sent, seen.retransmits), (10, 0));
+    }
 }

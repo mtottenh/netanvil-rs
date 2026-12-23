@@ -138,6 +138,7 @@ fn failures_before_a_cut_do_not_cause_another() {
         let mut m = window(rate, dt);
         if t == 0.0 {
             m.timeout_count = m.total_requests / 2;
+            m.unanswered_count = m.timeout_count;
         }
         m
     });

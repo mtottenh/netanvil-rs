@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod controller;
+pub mod counts;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
@@ -33,6 +34,7 @@ pub use config::{
     TlsConfig, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
+pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
@@ -127,7 +129,7 @@ mod tests {
     fn metrics_summary_default() {
         let s = MetricsSummary::default();
         assert_eq!(s.total_requests, 0);
-        assert_eq!(s.error_rate, 0.0);
+        assert_eq!(s.error_rate, None);
     }
 
     // Compile test: RequestScheduler requires Send (for timer thread architecture).

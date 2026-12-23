@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    ExecutionResult, MetricsCollector, MetricsSnapshot, SaturationAssessment, SaturationInfo,
-    TimingBreakdown,
+    Counts, ExecutionResult, MetricsCollector, MetricsSnapshot, SaturationAssessment,
+    SaturationInfo, TimingBreakdown,
 };
 
 // ===========================================================================
@@ -139,7 +139,7 @@ fn collector_tracks_scheduling_delay() {
 
     let snapshot = collector.snapshot();
 
-    assert_eq!(snapshot.total_requests, 3);
+    assert_eq!(snapshot.counts.requests, 3);
     // Total delay sum should be ~10.5ms in nanoseconds
     assert!(
         snapshot.total_delay_sum_ns > 10_000_000,
@@ -227,10 +227,10 @@ fn aggregate_merges_scheduling_delay_fields() {
         latency_histogram: empty_hist(),
         service_time_histogram: netanvil_metrics::histogram::new_latency_histogram(),
         latency_overflow_count: 0,
-        total_requests: 100,
-        total_errors: 0,
-        bytes_sent: 0,
-        bytes_received: 0,
+        counts: Counts {
+            requests: 100,
+            ..Default::default()
+        },
         window_start: now,
         window_end: now + Duration::from_secs(1),
         timer_lag_sum_ns: 0,
@@ -242,9 +242,8 @@ fn aggregate_merges_scheduling_delay_fields() {
         total_delay_sum_ns: 5_000_000, // 5ms total
         total_delay_max_ns: 2_000_000, // 2ms max
         total_delay_count_over_1ms: 3,
-        header_value_counts: std::collections::HashMap::new(),
+        header_counts: Default::default(),
         response_size_histogram: empty_size_hist(),
-        md5_mismatches: 0,
         response_signals: std::collections::HashMap::new(),
         cpu_affinity_hits: 0,
         cpu_affinity_misses: 0,
@@ -252,14 +251,11 @@ fn aggregate_merges_scheduling_delay_fields() {
         tcp_rtt_sum_us: 0,
         tcp_rtt_count: 0,
         tcp_rtt_max_us: 0,
+        tcp_segments_sent: 0,
         tcp_retransmits: 0,
-        tcp_lost: 0,
         packets_sent: 0,
         packets_received: 0,
         packets_lost: 0,
-        timeout_count: 0,
-        generator_errors: 0,
-        in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
         abandoned_requests: 0,
@@ -270,10 +266,10 @@ fn aggregate_merges_scheduling_delay_fields() {
         latency_histogram: empty_hist(),
         service_time_histogram: netanvil_metrics::histogram::new_latency_histogram(),
         latency_overflow_count: 0,
-        total_requests: 50,
-        total_errors: 0,
-        bytes_sent: 0,
-        bytes_received: 0,
+        counts: Counts {
+            requests: 50,
+            ..Default::default()
+        },
         window_start: now,
         window_end: now + Duration::from_secs(1),
         timer_lag_sum_ns: 0,
@@ -285,9 +281,8 @@ fn aggregate_merges_scheduling_delay_fields() {
         total_delay_sum_ns: 10_000_000, // 10ms total
         total_delay_max_ns: 8_000_000,  // 8ms max
         total_delay_count_over_1ms: 7,
-        header_value_counts: std::collections::HashMap::new(),
+        header_counts: Default::default(),
         response_size_histogram: empty_size_hist(),
-        md5_mismatches: 0,
         response_signals: std::collections::HashMap::new(),
         cpu_affinity_hits: 0,
         cpu_affinity_misses: 0,
@@ -295,14 +290,11 @@ fn aggregate_merges_scheduling_delay_fields() {
         tcp_rtt_sum_us: 0,
         tcp_rtt_count: 0,
         tcp_rtt_max_us: 0,
+        tcp_segments_sent: 0,
         tcp_retransmits: 0,
-        tcp_lost: 0,
         packets_sent: 0,
         packets_received: 0,
         packets_lost: 0,
-        timeout_count: 0,
-        generator_errors: 0,
-        in_flight_drops: 0,
         in_flight_count: 0,
         in_flight_capacity: 0,
         abandoned_requests: 0,

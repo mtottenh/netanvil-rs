@@ -167,8 +167,9 @@ fn engine_records_latency_percentiles() {
     // The executor always reports 5ms (the histogram rounds to 3 digits). The
     // latency includes delays in the client, which depend on the machine.
     let expected = Duration::from_millis(5);
-    assert!(result.service_time_p50.abs_diff(expected) < Duration::from_micros(50));
-    assert!(result.latency_p50 >= expected.mul_f64(0.99));
+    let service_time = result.service_time_p50.unwrap();
+    assert!(service_time.abs_diff(expected) < Duration::from_micros(50));
+    assert!(result.latency_p50 >= Some(expected.mul_f64(0.99)));
 }
 
 #[test]
@@ -187,11 +188,9 @@ fn engine_tracks_errors() {
 
     assert!(result.total_requests > 50);
     assert_eq!(result.total_requests, result.total_errors);
-    assert!(
-        (result.error_rate - 1.0).abs() < 0.01,
-        "error rate should be ~1.0, got {}",
-        result.error_rate
-    );
+    assert_eq!(result.error_rate, Some(1.0));
+    // Nothing that failed has a latency.
+    assert_eq!((result.latency_p99, result.service_time_max), (None, None));
 }
 
 #[test]
@@ -324,7 +323,7 @@ fn worker_setup_time_is_not_measured_as_latency() {
     .unwrap();
     assert_eq!(result.total_requests, 100);
     assert!(
-        result.latency_max < Duration::from_secs(1),
+        result.latency_max.unwrap() < Duration::from_secs(1),
         "{:?}",
         result.latency_max
     );

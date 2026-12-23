@@ -231,6 +231,7 @@ impl Fake {
                 count: totals.requests,
                 max: 9.0,
                 last: 5.0,
+                last_at: window.elapsed_secs,
             },
         );
         if target_rps > self.capacity_at(Instant::now()) {

@@ -208,17 +208,10 @@ async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> 
 fn node_result(r: &TestResult) -> NodeResult {
     NodeResult {
         duration_secs: r.duration.as_secs_f64(),
-        counts: Counts {
-            requests: r.total_requests,
-            errors: r.total_errors,
-            timeouts: r.timeouts,
-            generator_errors: r.generator_errors,
-            in_flight_drops: r.saturation.in_flight_drops,
-            bytes_sent: r.total_bytes_sent,
-            bytes_received: r.total_bytes_received,
-        },
+        counts: r.counts,
         abandoned_requests: r.abandoned_requests,
         histograms: r.histograms.clone(),
+        header_counts: r.response_header_values.clone(),
         saturation: r.saturation.clone(),
     }
 }

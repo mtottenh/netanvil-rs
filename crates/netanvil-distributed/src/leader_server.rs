@@ -125,7 +125,6 @@ fn format_prometheus(p: &DistributedProgressUpdate) -> String {
         );
     }
 
-    let error_rate = c.errors as f64 / c.requests.max(1) as f64;
     for (name, help, value) in [
         (
             "request_rate",
@@ -140,7 +139,7 @@ fn format_prometheus(p: &DistributedProgressUpdate) -> String {
         (
             "error_rate",
             "Aggregate error rate (0-1).",
-            Some(format!("{error_rate:.6}")),
+            c.error_rate().map(|rate| format!("{rate:.6}")),
         ),
         (
             "elapsed_seconds",

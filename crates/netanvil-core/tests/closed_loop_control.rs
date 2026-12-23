@@ -118,7 +118,7 @@ fn threshold_is_enforced_exactly_as_configured() {
             match metric {
                 "TimeoutFraction" => m.timeout_count = (n * value) as u64,
                 "InFlightDropFraction" => m.in_flight_drops = (rate * dt * value).round() as u64,
-                _ => m.error_rate = value / 100.0,
+                _ => m.error_rate = Some(value / 100.0),
             }
             m
         });
@@ -159,8 +159,9 @@ fn catastrophic_backoff_is_fast_and_ignores_the_floor() {
     let failing = |_, rate, dt| {
         let mut m = with_p99(window(rate, dt), 20.0);
         m.timeout_count = m.total_requests / 2;
+        m.unanswered_count = m.timeout_count;
         m.total_errors = m.timeout_count;
-        m.error_rate = 0.5;
+        m.error_rate = Some(0.5);
         m
     };
     let run = sim.run(3.0, failing);
@@ -233,6 +234,7 @@ fn a_minimum_of_zero_is_not_a_trap() {
     sim.run(600.0, |_, rate, dt| {
         let mut m = window(rate, dt);
         m.timeout_count = m.total_requests;
+        m.unanswered_count = m.timeout_count;
         m
     });
     assert_eq!(sim.rate(), 1.0, "probes at 1 rps");
@@ -350,6 +352,7 @@ fn latency_counts_as_unbounded_when_the_tail_times_out() {
     sim.run(30.0, |_, rate, dt| {
         let mut m = with_p99(window(rate, dt), 5.0);
         m.timeout_count = m.total_requests / 20;
+        m.unanswered_count = m.timeout_count;
         m
     });
     assert!(sim.rate() < 500.0, "rate is {:.0}", sim.rate());
@@ -403,6 +406,7 @@ fn timeouts_during_warmup_cut_the_rate() {
     sim.run(6.0, |_, rate, dt| {
         let mut m = window(rate, dt);
         m.timeout_count = m.total_requests;
+        m.unanswered_count = m.timeout_count;
         m
     });
     assert_eq!(sim.controller.controller_info().params["phase"], "warmup");
@@ -561,6 +565,7 @@ fn pid_increases_obey_cooldown_and_growth_limits() {
         let mut m = with_p99(window(rate, dt), 20.0);
         if t == 20.0 {
             m.timeout_count = m.total_requests / 10;
+            m.unanswered_count = m.timeout_count;
         }
         m
     });

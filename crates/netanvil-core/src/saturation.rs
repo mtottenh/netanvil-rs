@@ -98,7 +98,7 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         tcp_rtt_max_ms: metrics.tcp_rtt_max_us() as f64 / 1000.0,
         tcp_retransmit_ratio: metrics.tcp_retransmit_ratio(),
         assessment: SaturationAssessment::Healthy,
-        in_flight_drops: metrics.in_flight_drops(),
+        in_flight_drops: metrics.counts().in_flight_drops,
         in_flight_count: load.in_flight,
         in_flight_capacity: load.in_flight_capacity,
         server_signals: server_signals(load, metrics),
@@ -137,7 +137,7 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
     let requests = metrics.total_requests();
     let service_p99_ns = metrics.service_time_histogram().value_at_quantile(0.99);
     // Requests are only withheld because earlier ones are still unanswered.
-    let withheld = metrics.in_flight_drops();
+    let withheld = metrics.counts().in_flight_drops;
     let abandoned = metrics.abandoned_requests();
     let limit_reached =
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
@@ -201,7 +201,7 @@ mod tests {
             });
         }
         let mut snapshot = collector.snapshot();
-        snapshot.in_flight_drops = drops;
+        snapshot.counts.in_flight_drops = drops;
         let mut aggregate = AggregateMetrics::new();
         aggregate.merge(&snapshot);
         aggregate

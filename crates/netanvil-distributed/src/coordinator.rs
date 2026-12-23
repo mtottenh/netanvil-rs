@@ -19,10 +19,11 @@ use netanvil_proto::cluster::{
     WindowReport, PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
+use netanvil_types::counts::merge_header_counts;
 use netanvil_types::{
-    ControllerView, HoldCommand, HoldState, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    RateConfig, RateController, Result, SaturationAssessment, SaturationInfo, SignalStore,
-    TestConfig, MIN_RPS,
+    ControllerView, HeaderCounts, HoldCommand, HoldState, MetricsSummary, NetAnvilError, NodeId,
+    NodeState, RateConfig, RateController, Result, SaturationAssessment, SaturationInfo,
+    SignalStore, TestConfig, MIN_RPS,
 };
 
 use tokio::time::Instant;
@@ -125,6 +126,8 @@ pub struct DistributedTestResult {
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,
     pub histograms: LatencyHistograms,
+    /// Distributions of the tracked response headers.
+    pub header_counts: HeaderCounts,
     pub nodes: Vec<NodeOutcome>,
     pub cancelled: bool,
     /// Why this is not the result of the test that was asked for: names each
@@ -782,7 +785,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 previous_rps = previous,
                 new_rps = self.rps,
                 error_rate = self.latest_window.error_rate,
-                latency_p99_ms = self.latest_window.latency_p99_ns.unwrap_or(0) as f64 / 1e6,
+                latency_p99_ms = self.latest_window.latency_p99_ns.map(|ns| ns as f64 / 1e6),
                 "leader rate adjustment"
             );
         }
@@ -984,9 +987,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             .collect();
         let mut counts = Counts::default();
         let mut histograms = LatencyHistograms::default();
+        let mut header_counts = HeaderCounts::new();
         for node in &nodes {
             counts += node.result.counts;
             histograms.merge(&node.result.histograms);
+            merge_header_counts(&mut header_counts, &node.result.header_counts);
         }
         let sending = nodes.iter().map(|n| n.result.duration_secs);
         let longest = sending.fold(0.0, f64::max);
@@ -998,6 +1003,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             counts,
             abandoned_requests: nodes.iter().map(|n| n.result.abandoned_requests).sum(),
             histograms,
+            header_counts,
             nodes,
             cancelled: self.cancelled,
             error: self.failures().map(|failures| match self.incomplete_start {
@@ -1285,6 +1291,7 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         counts: report.measured,
         abandoned_requests: 0,
         histograms,
+        header_counts: report.header_counts.clone(),
         saturation: SaturationInfo {
             assessment: report.saturation.assessment,
             ..Default::default()

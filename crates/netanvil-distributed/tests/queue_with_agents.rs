@@ -593,6 +593,6 @@ fn response_signals_and_throughput_reach_the_leader() {
     wait_for(&leader, &id);
     let result = leader.get_result(&id).unwrap();
     assert!(result.throughput_recv_mbps > 0.0);
-    assert!(result.service_time_p99_ms > 0.0);
+    assert!(result.service_time_p99_ms > Some(0.0));
     assert!(result.latency_p99_ms >= result.latency_p50_ms);
 }

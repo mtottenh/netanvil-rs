@@ -532,7 +532,7 @@ where
             };
             let Some(phase) = phase else { continue };
             let mut snapshot = phase.metrics.snapshot();
-            snapshot.in_flight_drops = std::mem::take(&mut phase.drops);
+            snapshot.counts.in_flight_drops = std::mem::take(&mut phase.drops);
             snapshot.in_flight_count = self.limit.in_flight() as u64;
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];

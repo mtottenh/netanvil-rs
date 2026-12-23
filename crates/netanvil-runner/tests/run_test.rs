@@ -512,6 +512,8 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
         TestConfig {
             duration: Duration::from_secs(600),
             rate: RateConfig::Static { rps: 1000.0 },
+            // It is not this that ends the test.
+            drain_timeout: Some(Duration::from_secs(60)),
             plugin,
             ..config(&["http://127.0.0.1:9".into()], None)
         },

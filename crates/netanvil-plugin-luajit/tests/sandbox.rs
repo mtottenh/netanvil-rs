@@ -202,10 +202,6 @@ const ENDLESS: &[(&str, &str)] = &[
         table.insert(list, 1, 0)",
     ),
     (
-        "dates",
-        "while true do pcall(os.date, string.rep('%c', 500000)) end",
-    ),
-    (
         "tostring",
         "tostring(setmetatable({}, {__tostring = function() while true do end end}))",
     ),
@@ -717,6 +713,15 @@ fn no_library_function_takes_long() {
     let slowest = url(&mut load_with(script, limits).unwrap()).unwrap();
     let seconds: f64 = slowest.split(' ').next().unwrap().parse().unwrap();
     assert!(seconds < 0.1, "{slowest}");
+}
+
+/// The time for a date grows with the length of its format.
+#[test]
+fn date_formats_have_a_maximum_length() {
+    let date = |n| eval(&format!("pcall(os.date, string.rep('x', {n}))"));
+    assert_eq!(date(1000), "true");
+    assert_eq!(date(1001), "false");
+    assert_eq!(eval("os.date('!%Y-%m-%d', 0)"), "1970-01-01");
 }
 
 /// Whether LuaJIT compiled a loop shows in the time it takes. The calls in it

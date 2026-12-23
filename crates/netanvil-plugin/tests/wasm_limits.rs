@@ -370,7 +370,7 @@ fn modules_that_take_long_to_compile_are_refused() {
     let modules = [
         ("functions", format!("(module {})", "(func)".repeat(30_000))),
         (
-            "calls",
+            "calls with many arguments",
             format!(
                 "(module (func (param {}) unreachable) (func unreachable {}))",
                 "i32 ".repeat(40),
@@ -432,6 +432,18 @@ fn modules_that_take_long_to_compile_are_refused() {
             "{name}: {error}"
         );
     }
+
+    // One function with 900,000 calls, in the binary format: the text would be
+    // too long.
+    let mut calls = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0a".to_vec();
+    let size = |n: usize| [n as u8 | 128, (n >> 7) as u8 | 128, (n >> 14) as u8];
+    let body = [&[0][..], &[0x10, 0].repeat(900_000), &[0x0b]].concat();
+    calls.extend(size(body.len() + 4));
+    calls.push(1);
+    calls.extend(size(body.len()));
+    calls.extend(body);
+    let error = compile_wasm_module(&calls).err().unwrap().to_string();
+    assert!(error.contains("too large or too complex"), "{error}");
 
     let text = format!("(module){}", " ".repeat(3 << 20));
     let binary = [&b"\0asm\x01\0\0\0"[..], &vec![0; 17 << 20]].concat();

@@ -74,8 +74,10 @@ impl From<Vec<String>> for Targets {
 ///
 /// A target is one address. When a name has several, the first IPv4 address
 /// is used, or the first of all if there is none: the order is the system
-/// resolver's, and the UDP and DNS executors send from IPv4 sockets. To spread
-/// load over all addresses of a name, list them as separate targets.
+/// resolver's, and names like `localhost` have an IPv6 address on many systems
+/// although the server only listens on IPv4. Every protocol can send to either
+/// family. To use a certain address of a name, or all of them, list addresses
+/// as targets.
 pub fn resolve_target(target: &str, protocol: Protocol) -> Result<SocketAddr> {
     let addr = host_port(target, protocol)?;
     // The configuration can be right all the same.

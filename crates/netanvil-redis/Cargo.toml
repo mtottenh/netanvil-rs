@@ -9,8 +9,8 @@ description = "Redis RESP protocol executor for netanvil-rs load testing"
 
 [dependencies]
 netanvil-types = { workspace = true }
+netanvil-net = { workspace = true }
 compio = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+futures = { workspace = true }

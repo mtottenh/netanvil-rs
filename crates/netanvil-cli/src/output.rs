@@ -259,6 +259,9 @@ impl Printable for StoredTestResult {
                 writeln!(out, "  {what}{count} ({why})")?;
             }
         }
+        if let Some(loss) = result.packets.describe_loss() {
+            writeln!(out, "  Packet loss:    {loss}")?;
+        }
         writeln!(out, "  Avg RPS:        {:.1}", result.request_rate)?;
         if let Some(error_rate) = result.error_rate {
             writeln!(out, "  Error rate:     {:.4}%", error_rate * 100.0)?;

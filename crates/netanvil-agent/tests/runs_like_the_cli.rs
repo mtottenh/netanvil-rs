@@ -167,13 +167,17 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     let agent = Agent::start();
     let server = recording::http();
     let good = config("http", &server, None);
-    let tcp = Some(ProtocolConfig::Tcp(Default::default()));
-    for (bad, expected) in [
+    let tcp = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+        payload: b"ping".to_vec(),
+        ..Default::default()
+    }));
+    for (bad, status, expected) in [
         (
             TestConfig {
                 targets: vec![],
                 ..good.clone()
             },
+            400,
             "target",
         ),
         (
@@ -182,6 +186,8 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
                 protocol: tcp,
                 ..good.clone()
             },
+            // Another time, the name may be known.
+            500,
             "no-such-host.invalid",
         ),
         (
@@ -189,11 +195,12 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
                 plugin: lua("function generate("),
                 ..good.clone()
             },
+            400,
             "Lua",
         ),
     ] {
-        let (status, error) = agent.start_test(&bad);
-        assert_eq!(status, 400, "{error}");
+        let (actual, error) = agent.start_test(&bad);
+        assert_eq!(actual, status, "{error}");
         assert!(error.contains(expected), "{error:?} vs {expected:?}");
         assert!(agent.is_idle());
     }

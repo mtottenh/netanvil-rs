@@ -68,6 +68,10 @@ pub struct MetricsView {
     /// Protocol-level packets declared lost (cumulative).
     #[serde(default)]
     pub packets_lost: u64,
+    /// Protocol-level packets the client stopped waiting for before it could
+    /// tell whether they are lost (cumulative).
+    #[serde(default)]
+    pub packets_given_up: u64,
     /// Requests that completed due to timeout (cumulative). This and the next
     /// four add up to `total_errors`. None of them has a latency.
     #[serde(default)]

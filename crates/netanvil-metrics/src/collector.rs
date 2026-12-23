@@ -378,6 +378,14 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         }
     }
 
+    fn flush_outstanding(&self) {
+        self.packet_source.flush_outstanding();
+    }
+
+    fn forget_outstanding(&self) {
+        self.packet_source.forget_outstanding();
+    }
+
     fn snapshot(&self) -> MetricsSnapshot {
         let now = Instant::now();
         let pkt_deltas = self.packet_source.take_packet_deltas();
@@ -431,6 +439,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             packets_sent: pkt_deltas.sent,
             packets_received: pkt_deltas.received,
             packets_lost: pkt_deltas.lost,
+            packets_given_up: pkt_deltas.given_up,
             // Stamped by the I/O worker before sending, like some of the counts.
             in_flight_count: 0,
             in_flight_capacity: 0,
@@ -520,6 +529,33 @@ mod tests {
         // After snapshot, counters are reset
         let snapshot2 = collector.snapshot();
         assert_eq!(snapshot2.counts.requests, 0);
+    }
+
+    #[test]
+    fn requests_that_were_not_sent_are_errors_without_a_latency() {
+        use netanvil_types::ClientError;
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        let exhausted = ClientError::PoolExhausted { limit: 1 };
+        for error in [
+            ExecutionError::Connect("refused".into()),
+            ExecutionError::Tls("bad certificate".into()),
+            exhausted.into(),
+            ExecutionError::Timeout,
+        ] {
+            collector.record(&make_result(Duration::from_micros(10), Some(error)));
+        }
+        let snapshot = collector.snapshot();
+        assert_eq!((snapshot.counts.requests, snapshot.counts.errors), (4, 4));
+        assert_eq!(snapshot.counts.timeouts, 1);
+        assert!(snapshot.latency_histogram.is_empty());
+        assert!(snapshot.service_time_histogram.is_empty());
+        // Bytes that did arrive are traffic all the same.
+        assert_eq!(snapshot.counts.bytes_received, 4 * 1024);
+
+        // Nor does it have one if it was sent, but the response was broken.
+        let broken = ExecutionError::Protocol("not a response".into());
+        collector.record(&make_result(Duration::from_millis(10), Some(broken)));
+        assert!(collector.snapshot().latency_histogram.is_empty());
     }
 
     #[test]

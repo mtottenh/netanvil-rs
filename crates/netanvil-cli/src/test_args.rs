@@ -6,15 +6,18 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::parser::ValueSource;
 use clap::ArgMatches;
 
+use netanvil_types::parse::parse_duration;
 use netanvil_types::{
     Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginType, Protocol,
     ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
-    TcpFraming, TcpProtocolConfig, TcpTestMode, TestSpec, UdpProtocolConfig, ValueDistribution,
+    TcpFraming, TcpProtocolConfig, TcpTestMode, TestSpec, UdpMatching, UdpProtocolConfig,
+    ValueDistribution,
 };
 
 use crate::parsing::{
@@ -65,6 +68,9 @@ pub struct TestArgs {
 
     #[command(flatten)]
     payload: PayloadArgs,
+
+    #[command(flatten)]
+    udp: UdpArgs,
 
     #[command(flatten)]
     dns: DnsArgs,
@@ -186,6 +192,26 @@ fn removed_chunk_size(_: &str) -> Result<std::convert::Infallible, String> {
 }
 
 #[derive(clap::Args)]
+#[command(next_help_heading = "Replies over UDP")]
+struct UdpArgs {
+    /// How replies are matched to requests: "raw" (one socket per request in
+    /// flight) or "sequenced" (datagrams start with an 8-byte sequence number
+    /// that the server has to return, as an echo server does)
+    #[arg(long, default_value = "raw")]
+    udp_matching: UdpMatching,
+
+    /// Maximum number of sockets per core for replies with raw matching
+    /// [default: the core's share of half the open files limit, up to 4096]
+    #[arg(long, value_name = "N")]
+    udp_max_sockets: Option<usize>,
+
+    /// Once all these sockets are taken, requests may be given up when they
+    /// have waited this long for a reply (e.g. "500ms")
+    #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
+    udp_loss_timeout: Duration,
+}
+
+#[derive(clap::Args)]
 #[command(next_help_heading = "DNS queries")]
 struct DnsArgs {
     /// Comma-separated domain names to query [default: example.com]
@@ -304,6 +330,8 @@ enum For {
     With(&'static str, &'static str),
     /// Together with another one.
     Together(&'static str),
+    /// Not together with this switch.
+    Without(&'static str),
     /// Not for the other modes, if the target is a TCP server.
     TcpModes(&'static [TcpTestMode]),
     /// A target with TLS, or a plugin that may choose one.
@@ -313,6 +341,7 @@ enum For {
 const HTTP: &[Protocol] = &[Protocol::Http];
 const TCP: &[Protocol] = &[Protocol::Tcp];
 const TCP_UDP: &[Protocol] = &[Protocol::Tcp, Protocol::Udp];
+const UDP: &[Protocol] = &[Protocol::Udp];
 const DNS: &[Protocol] = &[Protocol::Dns];
 const REDIS: &[Protocol] = &[Protocol::Redis];
 
@@ -417,6 +446,19 @@ const RULES: &[(For, &[&str])] = &[
     (For::With("framing", "delimiter"), &["delimiter"]),
     (For::Protocols(TCP_UDP), &["no_response"]),
     (
+        For::Protocols(UDP),
+        &["udp_matching", "udp_max_sockets", "udp_loss_timeout"],
+    ),
+    // Without a reply to wait for, there is no socket to wait with.
+    (
+        For::Without("no_response"),
+        &["udp_max_sockets", "udp_loss_timeout"],
+    ),
+    (
+        For::With("udp_matching", "raw"),
+        &["udp_max_sockets", "udp_loss_timeout"],
+    ),
+    (
         For::Protocols(&[Protocol::Http, Protocol::Tcp, Protocol::Udp]),
         &["payload", "payload_hex", "payload_file"],
     ),
@@ -515,6 +557,9 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
             }
             For::Together(id) if given.value_source(id).is_none() => {
                 format!("has no effect without {}", flag(id))
+            }
+            For::Without(id) if given.get_flag(id) => {
+                format!("has no effect together with {}", flag(id))
             }
             For::With(id, value) if !raw(given, id).eq_ignore_ascii_case(value) => {
                 format!("has no effect without {} {value}", flag(id))
@@ -619,6 +664,9 @@ impl TestArgs {
             Protocol::Udp => Some(ProtocolConfig::Udp(UdpProtocolConfig {
                 payload: self.payload.read(true)?,
                 expect_response: !self.payload.no_response,
+                matching: self.udp.udp_matching,
+                max_sockets: self.udp.udp_max_sockets,
+                loss_timeout: self.udp.udp_loss_timeout,
             })),
             Protocol::Dns => Some(ProtocolConfig::Dns(self.dns.build())),
             Protocol::Redis => Some(ProtocolConfig::Redis(self.redis.build(redis_password)?)),
@@ -978,6 +1026,9 @@ mod tests {
             "tcp://a:1",
             "tcp://a:1 --error-rate 5",
         ),
+        ("", "udp://a:1", "udp://a:1 --udp-matching sequenced"),
+        ("", "udp://a:1", "udp://a:1 --udp-max-sockets 5"),
+        ("", "udp://a:1", "udp://a:1 --udp-loss-timeout 5s"),
         // DNS.
         (
             "",
@@ -1144,6 +1195,7 @@ mod tests {
         "connections.connect_timeout",
         "connections.request_timeout",
         "connections.connection_policy",
+        "protocol.loss_timeout",
         "protocol.request_size",
         "protocol.response_size",
     ];
@@ -1309,6 +1361,9 @@ mod tests {
         ("--response-size 5", "--mode rr", "tcp"),
         ("--latency-us 5", "--mode rr --request-size 5", "tcp"),
         ("--error-rate 5", "--mode rr --request-size 5", "tcp"),
+        ("--udp-matching sequenced", "", "udp"),
+        ("--udp-max-sockets 5", "", "udp"),
+        ("--udp-loss-timeout 5s", "", "udp"),
         ("--dns-domains b.example", "", "dns"),
         ("--dns-query-type MX", "", "dns"),
         ("--dns-no-recursion", "", "dns"),
@@ -1555,6 +1610,14 @@ mod tests {
             ),
             ("tcp://a:1 --delimiter x", "without --framing delimiter"),
             (
+                "udp://a:1 --udp-matching sequenced --udp-max-sockets 5",
+                "--udp-max-sockets has no effect without --udp-matching raw",
+            ),
+            (
+                "udp://a:1 --no-response --udp-loss-timeout 5s",
+                "--udp-loss-timeout has no effect together with --no-response",
+            ),
+            (
                 "http://a --rate-mode adaptive --rate-config @rate.json --max-rps 5",
                 "--max-rps has no effect together with --rate-config",
             ),
@@ -1707,6 +1770,21 @@ mod tests {
         let big = "x".repeat(70_000);
         error(&format!("--url tcp://a:1 --mode rr --payload {big}"));
         assert_eq!(tcp(&format!("--payload {big}")).payload.len(), 70_000);
+    }
+
+    #[test]
+    fn the_default_timeout_depends_on_the_protocol() {
+        let timeout = |args: &str| config(&format!("--url {args}")).connections.request_timeout;
+        for (args, seconds) in [
+            ("http://a", 30),
+            ("redis://a:1", 30),
+            ("udp://a:1", 5),
+            ("dns://a:1", 5),
+            ("udp://a:1 --timeout 30s", 30),
+        ] {
+            assert_eq!(timeout(args), Duration::from_secs(seconds), "{args}");
+        }
+        error("--url http://a --timeout soon");
     }
 
     /// `\n` is an escape sequence in JSON, too.

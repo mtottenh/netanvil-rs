@@ -77,11 +77,12 @@ fn test_udp_fire_and_forget() {
     .expect("test run failed");
 
     assert!(result.total_requests > 0, "expected some requests, got 0");
+    assert_eq!(result.total_errors, 0);
 }
 
 #[test]
 fn test_udp_no_server_timeout() {
-    // Target a port with no server — expect timeouts
+    // Target a port with no server — expect every request to fail
     let targets = vec!["127.0.0.1:1".parse().unwrap()];
     let payload = b"TIMEOUT".to_vec();
 
@@ -105,7 +106,7 @@ fn test_udp_no_server_timeout() {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
                 payload.clone(),
-                true, // expect response (will timeout)
+                true, // expect response
             )) as Box<dyn RequestGenerator<Spec = UdpRequestSpec>>
         }),
         Box::new(|_| {
@@ -115,9 +116,6 @@ fn test_udp_no_server_timeout() {
     .run()
     .expect("test run failed");
 
-    // All requests should have errors (timeout or no response)
-    assert!(
-        result.total_errors > 0,
-        "expected errors from missing server, got 0"
-    );
+    assert!(result.total_requests > 0);
+    assert_eq!(result.total_errors, result.total_requests);
 }

@@ -18,8 +18,9 @@ pub(crate) fn pool_exhausted(limit: usize) -> ExecutionError {
 }
 
 /// Opening a socket or connecting it failed.
-pub(crate) fn connect(e: &io::Error) -> ExecutionError {
-    ExecutionError::Connect(e.to_string())
+pub(crate) fn connect(e: io::Error) -> ExecutionError {
+    // This machine may have run out of ports or file descriptors.
+    netanvil_net::classify_connect(e)
 }
 
 /// An established connection failed, or the response made no sense.
@@ -91,4 +92,27 @@ fn chain(e: &(dyn Error + 'static)) -> String {
         let _ = write!(message, ": {cause}");
     }
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netanvil_types::ClientError;
+
+    #[test]
+    fn exhausted_resources_are_not_blamed_on_the_target() {
+        let connect = |errno| connect(io::Error::from_raw_os_error(errno));
+        assert!(matches!(
+            connect(libc::EADDRNOTAVAIL),
+            ExecutionError::Client(ClientError::PortsExhausted(_))
+        ));
+        assert!(matches!(
+            connect(libc::EMFILE),
+            ExecutionError::Client(ClientError::FdsExhausted(_))
+        ));
+        assert!(matches!(
+            connect(libc::ECONNREFUSED),
+            ExecutionError::Connect(_)
+        ));
+    }
 }

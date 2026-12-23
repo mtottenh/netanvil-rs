@@ -67,6 +67,8 @@ impl SubmissionPolicy {
             method: _,
             headers: _,
             body: _,
+            // What to send, and numbers and switches for sending it. None is a
+            // name of something on this machine.
             protocol: _,
             // The code itself. What it may do is up to the plugin runtime.
             plugin: _,

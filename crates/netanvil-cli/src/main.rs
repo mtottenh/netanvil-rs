@@ -213,6 +213,10 @@ fn main() -> ExitCode {
         }
     };
     start_logging(cli.debug);
+    // Connections are limited to what this allows, so go on with less.
+    if let Err(e) = netanvil_runner::raise_descriptor_limit() {
+        tracing::debug!("cannot raise the limit on open files: {e}");
+    }
     let (_, given) = matches.subcommand().expect("required");
     match run(cli.command, given) {
         Ok(code) => code,

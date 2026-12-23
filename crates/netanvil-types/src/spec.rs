@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     without_values, BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig,
     CooldownPolicyConfig, DnsMode, EventLogOutput, FloorPolicyConfig, GainsConfig, HttpVersion,
-    InFlightCap, IncreasePolicyConfig, PluginConfig, ProtocolConfig, RateChangeLimitsConfig,
-    RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
-    SetpointConstraintConfig, TestConfig, TlsClientConfig, WarmupConfig,
+    InFlightCap, IncreasePolicyConfig, PluginConfig, Protocol, ProtocolConfig,
+    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
+    SchedulerConfig, SetpointConstraintConfig, TestConfig, TlsClientConfig, WarmupConfig,
 };
 use crate::criteria::Criterion;
 use crate::parse::parse_duration;
@@ -56,9 +56,10 @@ pub struct TestSpec {
     #[serde(default)]
     pub num_cores: usize,
 
-    /// Per-request timeout as a human-readable string. Default: "30s".
-    #[serde(default = "default_timeout")]
-    pub timeout: String,
+    /// Per-request timeout as a human-readable string. Default: "5s" for UDP
+    /// and DNS, whose datagrams can get lost, otherwise "30s".
+    #[serde(default)]
+    pub timeout: Option<String>,
 
     /// HTTP status codes >= this threshold count as errors. Default: 400.
     #[serde(default = "default_error_threshold")]
@@ -201,7 +202,7 @@ impl Default for TestSpec {
             headers: Vec::new(),
             body: None,
             num_cores: 0,
-            timeout: default_timeout(),
+            timeout: None,
             error_status_threshold: default_error_threshold(),
             scheduler: SchedulerConfig::default(),
             http_version: HttpVersion::default(),
@@ -245,10 +246,6 @@ fn default_control_interval() -> String {
 
 fn default_method() -> String {
     "GET".into()
-}
-
-fn default_timeout() -> String {
-    "30s".into()
 }
 
 fn default_error_threshold() -> u16 {
@@ -495,6 +492,15 @@ impl TestSpec {
         let rate = convert_rate(rate)?;
         rate.validate().map_err(|e| SpecError(e.to_string()))?;
         let default = ConnectionConfig::default();
+        let request_timeout = match timeout {
+            Some(timeout) => parse("timeout", timeout)?,
+            None => {
+                let explicit = protocol.as_ref().map(ProtocolConfig::kind);
+                let implied = || Some(Protocol::from_target(targets.first()?));
+                let protocol = explicit.or_else(implied).unwrap_or(Protocol::Http);
+                protocol.default_request_timeout()
+            }
+        };
         Ok(TestConfig {
             targets,
             method,
@@ -508,7 +514,7 @@ impl TestSpec {
                 max_connections_per_core: max_connections,
                 connect_timeout: optional("connect_timeout", connect_timeout)?
                     .unwrap_or(default.connect_timeout),
-                request_timeout: parse("timeout", timeout)?,
+                request_timeout,
                 connection_policy: connection_policy.unwrap_or(default.connection_policy),
                 dns_mode,
                 max_in_flight_per_core: max_in_flight,
@@ -791,6 +797,36 @@ fn convert_gains_spec(spec: GainsSpecConfig) -> Result<GainsConfig, SpecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_timeout_depends_on_the_protocol() {
+        let timeout = |target: &str, more: serde_json::Value| {
+            let mut spec = serde_json::json!({
+                "targets": [target],
+                "duration": "10s",
+                "rate": { "type": "Static", "rps": 100.0 },
+            });
+            let more = more.as_object().unwrap().clone();
+            spec.as_object_mut().unwrap().extend(more);
+            let spec: TestSpec = serde_json::from_value(spec).unwrap();
+            spec.into_config()
+                .unwrap()
+                .connections
+                .request_timeout
+                .as_secs()
+        };
+        let none = || serde_json::json!({});
+        assert_eq!(timeout("http://localhost", none()), 30);
+        assert_eq!(timeout("tcp://localhost:1", none()), 30);
+        assert_eq!(timeout("udp://localhost:1", none()), 5);
+        assert_eq!(timeout("dns://localhost:1", none()), 5);
+        let explicit = serde_json::json!({ "timeout": "30s" });
+        assert_eq!(timeout("udp://localhost:1", explicit), 30);
+        // The section says it if the target does not.
+        let udp = ProtocolConfig::Udp(Default::default());
+        let udp = serde_json::json!({ "protocol": udp });
+        assert_eq!(timeout("localhost:1", udp), 5);
+    }
 
     /// As the last release has stored them, with all fields.
     #[test]
@@ -1116,7 +1152,7 @@ mod tests {
             rate: RateSpecConfig::Static { rps: 500.0 },
             headers: vec![("X-Test".into(), "1".into())],
             num_cores: 4,
-            timeout: "10s".into(),
+            timeout: Some("10s".into()),
             error_status_threshold: 500,
             ..TestSpec::default()
         };

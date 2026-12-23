@@ -138,9 +138,9 @@ pub enum ClientError {
     #[error("connection pool exhausted (all {limit} in use)")]
     PoolExhausted { limit: usize },
 
-    /// The request was sent, but its socket was needed for another request
-    /// before the reply arrived. The reply may well have been on its way.
-    #[error("no socket to spare, gave up waiting for the reply after {after:.1?}")]
+    /// The request was sent, but had to make room for another before the reply
+    /// arrived. The reply may well have been on its way.
+    #[error("too many requests waiting, gave up on the reply after {after:.1?}")]
     GaveUp { after: Duration },
 
     /// No free local port (or local address) for a new connection.

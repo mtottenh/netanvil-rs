@@ -157,9 +157,10 @@ fn describe_protocol(protocol: &ProtocolConfig) -> String {
             tcp.response_size
         ),
         ProtocolConfig::Udp(udp) => format!(
-            "UDP, {} byte payload, response: {}",
+            "UDP, {} byte payload, response: {}, matching: {:?}",
             udp.payload.len(),
-            udp.expect_response
+            udp.expect_response,
+            udp.matching
         ),
         ProtocolConfig::Dns(dns) => format!(
             "DNS, query_type: {}, domains: {}",

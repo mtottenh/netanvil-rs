@@ -1,41 +1,103 @@
 //! TCP request executor implementing [`RequestExecutor`].
-//!
-//! The executor manages a per-core connection pool and dispatches I/O based
-//! on the [`TcpTestMode`] in each request spec.
 
-use std::cell::RefCell;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::future::Future;
+use std::io;
+use std::pin::pin;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
-use compio::io::{AsyncReadExt, AsyncWriteExt};
-use netanvil_sampling::LifecycleCounter;
+use compio::io::AsyncWriteExt;
+use netanvil_net::{
+    classify_connect, classify_io, invalid_request, Attempt, BufferCache, Checkout, ConnectOptions,
+    Lease, Pool, PoolConfig, ReusePolicy, StreamReader, REPLY_STALLED,
+};
+use netanvil_types::target::Targets;
 use netanvil_types::{
     ConnectionPolicy, ExecutionError, ExecutionResult, RequestContext, RequestExecutor,
-    TimingBreakdown,
 };
-use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
 
-use crate::framing;
-use crate::pool::{ConnectionPool, PooledConnection};
+use crate::conn::{Agreement, Drain, Inbound, RrSizes, TcpConn};
+use crate::framing::{self, mismatch_hint};
 use crate::protocol;
-use crate::spec::{TcpRequestSpec, TcpTestMode};
+use crate::spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
+
+/// Echo payloads up to this size are written completely before reading the
+/// reply. An echo server may block on sending the first part of a larger one
+/// back while the client is still writing the rest, so those are written and
+/// read at the same time.
+const SEQUENTIAL_ECHO_LIMIT: usize = 32 * 1024;
+
+/// Initial capacity of the buffers requests are assembled in.
+const WRITE_BUFFER: usize = 4 * 1024;
+
+/// Configuration of a [`TcpExecutor`].
+#[derive(Debug, Clone)]
+pub struct TcpConfig {
+    /// Limit for a whole request, including the wait for a free connection.
+    pub request_timeout: Duration,
+    /// Connections open at once per core and target. 0 = unlimited.
+    pub max_connections: usize,
+    /// Connections open at once per core over all targets. 0 = unlimited.
+    pub max_total_connections: usize,
+    /// Close connections that were idle for longer than this.
+    pub idle_timeout: Option<Duration>,
+    pub policy: ConnectionPolicy,
+    pub connect: ConnectOptions,
+}
+
+impl Default for TcpConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(30),
+            max_connections: 0,
+            max_total_connections: 0,
+            idle_timeout: None,
+            policy: ConnectionPolicy::KeepAlive,
+            connect: ConnectOptions::default(),
+        }
+    }
+}
 
 /// TCP executor with connection pooling and multi-mode support.
 ///
-/// Each I/O worker core owns one `TcpExecutor` instance. The internal
-/// [`ConnectionPool`] is wrapped in `RefCell` because the executor is
-/// `Rc`-shared across concurrent spawned tasks on a single core.
-/// All `RefCell` borrows are brief and never held across await points.
+/// Each I/O worker core owns one instance, `Rc`-shared between the request
+/// tasks of that core.
+///
+/// # Requests beyond the connection limit
+///
+/// The limit applies to each target separately, so that one that stalls does not
+/// take connections away from the others. A second limit, for all targets
+/// together, bounds the file descriptors of tests with many targets; within it,
+/// [`Pool`] keeps targets that stall from shutting out the others. A request that finds every connection
+/// to its target busy waits for one, and the wait is
+/// part of its latency: in an open-loop test it is delay a real client with
+/// this many connections would see. The request timeout bounds the wait; a
+/// request that never got a connection fails with
+/// [`ClientError::PoolExhausted`](netanvil_types::ClientError), not as a
+/// timeout of the target.
+///
+/// # Reused connections
+///
+/// A connection is reused only after its reply was consumed exactly, and only
+/// if the server neither closed it nor sent anything since. This is checked
+/// right before the next request is written; surplus data that arrives between
+/// that check and the reply cannot be told from the reply. It makes one request
+/// look too fast, and the bytes left over then fail that request or the next.
+///
+/// A request whose
+/// connection is closed before the reply arrives fails; it is not retried,
+/// because the server may have acted on it.
 pub struct TcpExecutor {
     request_timeout: Duration,
-    pool: RefCell<ConnectionPool>,
-    policy: ConnectionPolicy,
-    /// Lifecycle counter for Mixed policy with connection_lifetime.
-    /// Properly samples from the distribution (replaces the old broken
-    /// `should_keep_connection` that used max/mean as deterministic limits).
-    lifecycle: RefCell<Option<LifecycleCounter>>,
-    rng: RefCell<SmallRng>,
+    connect: ConnectOptions,
+    reuse: ReusePolicy,
+    pool: Pool<Agreement, TcpConn>,
+    /// Sizes seen in RR mode so far; `None` before the first request.
+    rr_sizes: Cell<Option<RrSizes>>,
+    write_buffers: BufferCache,
 }
 
 impl Default for TcpExecutor {
@@ -46,46 +108,40 @@ impl Default for TcpExecutor {
 
 impl TcpExecutor {
     pub fn new() -> Self {
-        Self {
-            request_timeout: Duration::from_secs(30),
-            pool: RefCell::new(ConnectionPool::new(0)), // unlimited
-            policy: ConnectionPolicy::KeepAlive,
-            lifecycle: RefCell::new(None),
-            rng: RefCell::new(SmallRng::from_entropy()),
-        }
+        Self::with_config(TcpConfig::default())
     }
 
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self {
+        Self::with_config(TcpConfig {
             request_timeout: timeout,
-            pool: RefCell::new(ConnectionPool::new(0)),
-            policy: ConnectionPolicy::KeepAlive,
-            lifecycle: RefCell::new(None),
-            rng: RefCell::new(SmallRng::from_entropy()),
-        }
+            ..Default::default()
+        })
     }
 
     /// # Panics
     /// If the policy's `connection_lifetime` has invalid parameters;
     /// `TestConfig::validate` rejects those.
     pub fn with_pool(timeout: Duration, max_connections: usize, policy: ConnectionPolicy) -> Self {
-        let lifecycle = match &policy {
-            ConnectionPolicy::Mixed {
-                connection_lifetime: Some(dist),
-                ..
-            } => Some(
-                LifecycleCounter::new(dist.clone())
-                    .expect("distribution was validated with the config"),
-            ),
-            _ => None,
-        };
-
-        Self {
+        Self::with_config(TcpConfig {
             request_timeout: timeout,
-            pool: RefCell::new(ConnectionPool::new(max_connections)),
+            max_connections,
             policy,
-            lifecycle: RefCell::new(lifecycle),
-            rng: RefCell::new(SmallRng::from_entropy()),
+            ..Default::default()
+        })
+    }
+
+    pub fn with_config(config: TcpConfig) -> Self {
+        Self {
+            request_timeout: config.request_timeout,
+            connect: config.connect,
+            reuse: ReusePolicy::new(config.policy),
+            pool: Pool::new(PoolConfig {
+                max_connections: config.max_connections,
+                max_total: config.max_total_connections,
+                idle_timeout: config.idle_timeout,
+            }),
+            rr_sizes: Cell::new(None),
+            write_buffers: BufferCache::new(WRITE_BUFFER),
         }
     }
 }
@@ -95,314 +151,355 @@ impl RequestExecutor for TcpExecutor {
     type PacketSource = netanvil_types::NoopPacketSource;
 
     async fn execute(&self, spec: &TcpRequestSpec, context: &RequestContext) -> ExecutionResult {
-        let start = Instant::now();
+        let attempt = Attempt::start();
+        attempt
+            .run(context, self.request_timeout, self.request(spec, &attempt))
+            .await
+    }
 
-        let result = compio::time::timeout(self.request_timeout, async {
-            self.do_execute(spec, start).await
-        })
-        .await;
-
-        let bytes_sent = match spec.mode {
-            TcpTestMode::Echo => spec.payload.len() as u64,
-            TcpTestMode::RR | TcpTestMode::CRR => spec.request_size as u64,
-            TcpTestMode::Sink | TcpTestMode::Bidir => spec.payload.len() as u64,
-            TcpTestMode::Source => 0,
-        };
-
-        match result {
-            Ok(Ok((response_size, timing))) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing,
-                status: None,
-                bytes_sent,
-                response_size,
-                error: None,
-                response_headers: None,
-                response_body: None,
-            },
-            Ok(Err(err)) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(err),
-                response_headers: None,
-                response_body: None,
-            },
-            Err(_timeout) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(ExecutionError::Timeout),
-                response_headers: None,
-                response_body: None,
-            },
-        }
+    fn update_targets(&self, targets: &Targets) {
+        let current: HashSet<_> = targets.addrs().iter().collect();
+        self.pool.retire(|target| current.contains(target));
     }
 }
 
 impl TcpExecutor {
-    async fn do_execute(
+    async fn request(
         &self,
         spec: &TcpRequestSpec,
-        start: Instant,
-    ) -> Result<(u64, TimingBreakdown), ExecutionError> {
-        // 1. Acquire connection from pool or open new
-        let (mut conn, tcp_connect) = self.acquire_connection(spec.target, start).await?;
+        attempt: &Attempt,
+    ) -> Result<(), ExecutionError> {
+        check(spec)?;
+        let agreement = self.agreement(spec);
+        // Encoded first, so that a request that cannot be sent does not cost a
+        // connection.
+        let mut buf = self.write_buffers.take();
+        let payload_len = append_payload(&mut buf, spec, agreement.rr_sizes)?;
 
-        // 2. Send protocol header on fresh connections (non-Echo modes)
-        if !conn.header_sent && spec.mode != TcpTestMode::Echo {
-            let header = protocol::encode_header(spec);
-            let BufResult(result, _) = conn.stream.write_all(header).await;
-            result.map_err(|e| {
-                self.pool.borrow_mut().record_dropped();
-                ExecutionError::Protocol(format!("header write: {e}"))
-            })?;
-            conn.header_sent = true;
+        let mut lease = self.checkout(&agreement, attempt).await?;
+        let conn = lease.conn();
+        let first = conn.uses.completed == 0;
+        let per_request_sizes = agreement.rr_sizes == RrSizes::PerRequest;
+        if first && spec.mode != TcpTestMode::Echo {
+            // In one write with the payload: with TCP_NODELAY, separate writes
+            // would be separate packets.
+            buf.splice(0..0, protocol::encode_header(spec, per_request_sizes));
         }
 
-        // 3. Mode-specific I/O
-        let io_result = match spec.mode {
-            TcpTestMode::Echo => self.do_echo(&mut conn, spec).await,
-            TcpTestMode::RR => self.do_rr(&mut conn, spec).await,
-            TcpTestMode::Sink => self.do_sink(&mut conn, spec).await,
-            TcpTestMode::Source => self.do_source(&mut conn, spec).await,
-            TcpTestMode::Bidir => self.do_bidir(&mut conn, spec).await,
-            TcpTestMode::CRR => self.do_rr(&mut conn, spec).await,
-        };
-
-        let (response_size, ttfb) = match io_result {
-            Ok(val) => val,
-            Err(e) => {
-                self.pool.borrow_mut().record_dropped();
-                return Err(e);
+        let to_write = buf.len();
+        let concurrent = spec.mode == TcpTestMode::Echo && to_write > SEQUENTIAL_ECHO_LIMIT;
+        let TcpConn {
+            stream, inbound, ..
+        } = conn;
+        let stream = &*stream;
+        let write = async {
+            if buf.is_empty() {
+                attempt.sent(0);
+                return Ok(buf);
             }
+            let BufResult(result, buf) = (&mut &*stream).write_all(buf).await;
+            result.map_err(|e| classify_io("write", e))?;
+            attempt.sent(payload_len as u64);
+            Ok(buf)
+        };
+        let read = async {
+            if first && per_request_sizes {
+                expect_sizes_ack(stream, inbound).await?;
+            }
+            receive(stream, inbound, spec, to_write, attempt).await
+        };
+        let (buf, ()) = if concurrent {
+            attempt.write_started();
+            futures::try_join!(write, read)?
+        } else {
+            (write.await?, read.await?)
         };
 
-        conn.request_count += 1;
-
-        let total = start.elapsed();
-        let content_transfer = total.saturating_sub(tcp_connect).saturating_sub(ttfb);
-
-        // 4. Return to pool or drop based on policy
-        // CRR always drops — single transaction per connection by definition.
-        if spec.mode != TcpTestMode::CRR && self.should_keep_connection() {
-            self.pool.borrow_mut().return_idle(conn);
-        } else {
-            self.pool.borrow_mut().record_dropped();
+        self.write_buffers.give(buf);
+        let may_continue = self.reuse.completed(&mut conn.uses);
+        if spec.mode != TcpTestMode::CRR && may_continue {
+            lease.release();
         }
-
-        Ok((
-            response_size,
-            TimingBreakdown {
-                dns_lookup: Duration::ZERO,
-                tcp_connect,
-                tls_handshake: Duration::ZERO,
-                time_to_first_byte: ttfb,
-                content_transfer,
-                total,
-            },
-        ))
+        Ok(())
     }
 
-    async fn acquire_connection(
+    /// Get a connection on which the server expects this kind of request.
+    async fn checkout(
         &self,
-        target: std::net::SocketAddr,
-        start: Instant,
-    ) -> Result<(PooledConnection, Duration), ExecutionError> {
-        // Try pool first (brief borrow, released before any await)
-        let from_pool = self.pool.borrow_mut().take_idle();
-        if let Some(conn) = from_pool {
-            return Ok((conn, Duration::ZERO)); // reused, no connect time
-        }
-
-        // Check if we can open a new one (brief borrow)
-        if !self.pool.borrow().can_open_new() {
-            return Err(ExecutionError::Connect("connection pool exhausted".into()));
-        }
-
-        // Record that we are opening a connection (brief borrow)
-        self.pool.borrow_mut().record_opened();
-
-        // Open new connection (async, no borrow held)
-        let stream = compio::net::TcpStream::connect(target).await.map_err(|e| {
-            self.pool.borrow_mut().record_dropped();
-            ExecutionError::Connect(e.to_string())
-        })?;
-        let tcp_connect = start.elapsed();
-
-        Ok((
-            PooledConnection {
-                stream,
-                header_sent: false,
-                request_count: 0,
-                created_at: Instant::now(),
-                reader_spawned: false,
-            },
-            tcp_connect,
-        ))
-    }
-
-    async fn do_echo(
-        &self,
-        conn: &mut PooledConnection,
-        spec: &TcpRequestSpec,
-    ) -> Result<(u64, Duration), ExecutionError> {
-        // Same as original: encode with framing, write, optionally read
-        let encoded = framing::encode_frame(&spec.payload, &spec.framing);
-        let BufResult(result, _) = conn.stream.write_all(encoded).await;
-        result.map_err(|e| ExecutionError::Protocol(format!("write: {e}")))?;
-
-        if spec.expect_response {
-            let read_start = Instant::now();
-            let data =
-                framing::read_framed(&mut conn.stream, &spec.framing, spec.response_max_bytes)
-                    .await
-                    .map_err(|e| ExecutionError::Protocol(format!("read: {e}")))?;
-            let ttfb = read_start.elapsed();
-            Ok((data.len() as u64, ttfb))
-        } else {
-            Ok((0, Duration::ZERO))
-        }
-    }
-
-    async fn do_rr(
-        &self,
-        conn: &mut PooledConnection,
-        spec: &TcpRequestSpec,
-    ) -> Result<(u64, Duration), ExecutionError> {
-        // Write exactly request_size bytes (pad or truncate payload)
-        let payload = if spec.payload.len() >= spec.request_size as usize {
-            spec.payload[..spec.request_size as usize].to_vec()
-        } else {
-            let mut buf = spec.payload.clone();
-            buf.resize(spec.request_size as usize, 0);
-            buf
+        agreement: &Agreement,
+        attempt: &Attempt,
+    ) -> Result<Lease<Agreement, TcpConn>, ExecutionError> {
+        let vacancy = match self.pool.acquire_for(agreement, attempt).await {
+            Checkout::Reused(lease) => return Ok(lease),
+            Checkout::Vacant(vacancy) => vacancy,
         };
-
-        if !payload.is_empty() {
-            let BufResult(result, _) = conn.stream.write_all(payload).await;
-            result.map_err(|e| ExecutionError::Protocol(format!("write: {e}")))?;
+        let connecting = Instant::now();
+        let stream = match agreement.mode {
+            TcpTestMode::Sink | TcpTestMode::Bidir => {
+                self.connect.connect_tcp_stream(agreement.target).await
+            }
+            _ => self.connect.connect_tcp(agreement.target).await,
         }
+        .map_err(classify_connect)?;
+        attempt.connected(connecting.elapsed());
 
-        // Read exactly response_size bytes
-        if spec.response_size > 0 {
-            let read_start = Instant::now();
-            let buf = vec![0u8; spec.response_size as usize];
-            let BufResult(result, _) = conn.stream.read_exact(buf).await;
-            result.map_err(|e| ExecutionError::Protocol(format!("read: {e}")))?;
-            let ttfb = read_start.elapsed();
-            Ok((spec.response_size as u64, ttfb))
+        let inbound = if agreement.drained {
+            Inbound::Drained(Drain::spawn(&stream))
+        } else if agreement.mode == TcpTestMode::Source {
+            Inbound::Stream(StreamReader::new())
         } else {
-            Ok((0, Duration::ZERO))
+            Inbound::Replies(StreamReader::new())
+        };
+        Ok(vacancy.fill(TcpConn {
+            stream,
+            inbound,
+            uses: self.reuse.start(),
+        }))
+    }
+
+    fn agreement(&self, spec: &TcpRequestSpec) -> Agreement {
+        Agreement {
+            target: spec.target,
+            mode: spec.mode,
+            drained: match spec.mode {
+                TcpTestMode::Echo => !spec.expect_response,
+                TcpTestMode::Sink | TcpTestMode::Bidir => true,
+                TcpTestMode::RR | TcpTestMode::CRR | TcpTestMode::Source => false,
+            },
+            rr_sizes: self.rr_sizes(spec),
+            latency_us: spec.latency_us,
+            error_rate: spec.error_rate,
         }
     }
 
-    async fn do_sink(
-        &self,
-        conn: &mut PooledConnection,
-        spec: &TcpRequestSpec,
-    ) -> Result<(u64, Duration), ExecutionError> {
-        // Write a chunk, no response expected
-        let BufResult(result, _) = conn.stream.write_all(spec.payload.clone()).await;
-        result.map_err(|e| ExecutionError::Protocol(format!("write: {e}")))?;
-
-        Ok((0, Duration::ZERO))
-    }
-
-    async fn do_source(
-        &self,
-        conn: &mut PooledConnection,
-        spec: &TcpRequestSpec,
-    ) -> Result<(u64, Duration), ExecutionError> {
-        // Read a chunk from the server
-        let read_start = Instant::now();
-        let buf = vec![0u8; spec.response_size.max(1) as usize];
-        let BufResult(result, _) = conn.stream.read_exact(buf).await;
-        result.map_err(|e| ExecutionError::Protocol(format!("read: {e}")))?;
-        let ttfb = read_start.elapsed();
-
-        Ok((spec.response_size as u64, ttfb))
-    }
-
-    async fn do_bidir(
-        &self,
-        conn: &mut PooledConnection,
-        spec: &TcpRequestSpec,
-    ) -> Result<(u64, Duration), ExecutionError> {
-        // Spawn a background reader on first use of this connection for BIDIR.
-        // compio's TcpStream derives Clone, which shares the same underlying fd.
-        // One handle is used for writes (driven by fire events), the other for
-        // reads (background task). Both are !Send and stay on the same core.
-        if !conn.reader_spawned {
-            let mut reader_stream = conn.stream.clone();
-            compio::runtime::spawn(async move {
-                use compio::io::AsyncRead;
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let BufResult(result, b) = reader_stream.read(buf).await;
-                    buf = b;
-                    match result {
-                        Ok(0) => break,    // EOF
-                        Ok(_) => continue, // discard read data (throughput measured by write side)
-                        Err(_) => break,
-                    }
-                }
-            })
-            .detach();
-            conn.reader_spawned = true;
-        }
-
-        // Each fire event writes a chunk (reads happen in the background task)
-        let BufResult(result, _) = conn.stream.write_all(spec.payload.clone()).await;
-        result.map_err(|e| ExecutionError::Protocol(format!("bidir write: {e}")))?;
-
-        Ok((0, Duration::ZERO))
-    }
-
-    /// Determine whether the current connection should be kept based on policy.
+    /// Decide how to tell the server the sizes of this RR transaction.
     ///
-    /// For `Mixed` policy: uses a [`LifecycleCounter`] that properly samples
-    /// from the distribution, and respects `persistent_ratio`.
-    fn should_keep_connection(&self) -> bool {
-        match &self.policy {
-            ConnectionPolicy::KeepAlive => true,
-            ConnectionPolicy::AlwaysNew => false,
-            ConnectionPolicy::NoReuse => false,
-            ConnectionPolicy::Mixed {
-                persistent_ratio, ..
-            } => {
-                let mut lifecycle = self.lifecycle.borrow_mut();
-                if let Some(ref mut lc) = *lifecycle {
-                    if lc.tick() {
-                        lc.reset();
-                        return false; // lifecycle limit reached — close
-                    }
-                }
-                // Random keep/close decision based on persistent_ratio
-                self.rng.borrow_mut().gen_bool(*persistent_ratio)
+    /// While all requests are the same size, the connection header is enough
+    /// and nothing but payload goes over the wire. The first request that
+    /// differs switches to connections on which each request states its sizes.
+    fn rr_sizes(&self, spec: &TcpRequestSpec) -> RrSizes {
+        if spec.mode != TcpTestMode::RR {
+            return RrSizes::NotApplicable;
+        }
+        let this = RrSizes::Fixed(spec.request_size, spec.response_size);
+        let sizes = match self.rr_sizes.get() {
+            // The server cannot see a request of zero bytes.
+            _ if spec.request_size == 0 => RrSizes::PerRequest,
+            None => this,
+            Some(seen) if seen == this => this,
+            Some(_) => RrSizes::PerRequest,
+        };
+        self.rr_sizes.set(Some(sizes));
+        sizes
+    }
+}
+
+/// Reject requests that could only hang or mislead the server.
+fn check(spec: &TcpRequestSpec) -> Result<(), ExecutionError> {
+    let problem = match spec.mode {
+        TcpTestMode::Echo
+            if spec.payload.is_empty()
+                && spec.expect_response
+                && matches!(spec.framing, TcpFraming::Raw) =>
+        {
+            "raw echo needs a payload: there is no reply to an empty one"
+        }
+        TcpTestMode::Sink | TcpTestMode::Bidir if chunk_size(spec) == 0 => {
+            "sink and bidir modes need a payload or a request size"
+        }
+        TcpTestMode::Source if spec.response_size == 0 => "source mode needs a response size",
+        _ => return Ok(()),
+    };
+    Err(invalid_request(problem))
+}
+
+/// Bytes to send per request in the streaming modes.
+fn chunk_size(spec: &TcpRequestSpec) -> usize {
+    match spec.request_size {
+        0 => spec.payload.len(),
+        size => size.into(),
+    }
+}
+
+/// Append this request's data to `buf`. Returns the payload size.
+fn append_payload(
+    buf: &mut Vec<u8>,
+    spec: &TcpRequestSpec,
+    rr_sizes: RrSizes,
+) -> Result<usize, ExecutionError> {
+    let size = match spec.mode {
+        TcpTestMode::Echo => {
+            framing::encode_frame(buf, &spec.payload, &spec.framing)?;
+            return Ok(spec.payload.len());
+        }
+        TcpTestMode::Source => 0,
+        TcpTestMode::RR | TcpTestMode::CRR => spec.request_size.into(),
+        TcpTestMode::Sink | TcpTestMode::Bidir => chunk_size(spec),
+    };
+    if rr_sizes == RrSizes::PerRequest {
+        protocol::encode_request_sizes(buf, spec.request_size, spec.response_size);
+    }
+    let from_payload = size.min(spec.payload.len());
+    buf.extend_from_slice(&spec.payload[..from_payload]);
+    buf.resize(buf.len() + size - from_payload, 0);
+    Ok(size)
+}
+
+/// Receive what `spec` expects back. `written` is the size of the request on
+/// the wire.
+async fn receive(
+    mut stream: &compio::net::TcpStream,
+    inbound: &mut Inbound,
+    spec: &TcpRequestSpec,
+    written: usize,
+    attempt: &Attempt,
+) -> Result<(), ExecutionError> {
+    let reader = match inbound {
+        Inbound::Drained(drain) => {
+            attempt.received(drain.take_received());
+            if drain.is_closed() {
+                return Err(ExecutionError::Protocol("connection closed by peer".into()));
             }
+            return Ok(());
+        }
+        Inbound::Replies(reader) | Inbound::Stream(reader) => reader,
+    };
+    let expected = match spec.mode {
+        TcpTestMode::Echo => written,
+        _ => spec.response_size as usize,
+    };
+    if expected == 0 {
+        return Ok(());
+    }
+
+    let progress = |n| attempt.received(n as u64);
+    let read = async {
+        if reader.buffered().is_empty() {
+            reader.fill(&mut stream, expected).await?;
+        }
+        attempt.first_byte();
+        if spec.mode != TcpTestMode::Echo {
+            return reader.skip(&mut stream, expected, progress).await;
+        }
+        let max = spec.response_max_bytes;
+        let raw = matches!(spec.framing, TcpFraming::Raw);
+        attempt.framed_reply(raw.then_some(expected as u64), mismatch_hint(&spec.framing));
+        let incomplete = raw && reader.buffered().len() < expected;
+        let read = framing::read_framed(&mut stream, reader, &spec.framing, written, max, progress);
+        if incomplete {
+            warn_if_stalled(read, expected, attempt).await
+        } else {
+            read.await
+        }
+    };
+    read.await.map_err(|e| {
+        let partial = attempt.bytes_received();
+        match e.kind() {
+            io::ErrorKind::UnexpectedEof if partial > 0 && spec.mode == TcpTestMode::Echo => {
+                ExecutionError::Protocol(format!(
+                    "read: {e} after {partial} bytes of an incomplete reply: {}",
+                    mismatch_hint(&spec.framing)
+                ))
+            }
+            _ => classify_io("read", e),
+        }
+    })?;
+
+    // In a stream, more is always on its way.
+    if spec.mode != TcpTestMode::Source && !reader.buffered().is_empty() {
+        let hint = match spec.mode {
+            TcpTestMode::Echo => framing::surplus_hint(&spec.framing),
+            _ => "the server does not follow the test protocol",
+        };
+        return Err(ExecutionError::Protocol(format!(
+            "{} bytes received after a complete reply of {} bytes: {hint}",
+            reader.buffered().len(),
+            attempt.bytes_received(),
+        )));
+    }
+    Ok(())
+}
+
+/// Drive `read`, and tell the user once if the rest of a reply does not come.
+///
+/// The request fails with the same explanation, but only at its timeout, which
+/// may be later than the end of the test.
+async fn warn_if_stalled(
+    read: impl Future<Output = io::Result<()>>,
+    expected: usize,
+    attempt: &Attempt,
+) -> io::Result<()> {
+    static WARNED: Once = Once::new();
+    let mut read = pin!(read);
+    while !WARNED.is_completed() {
+        if let Ok(result) = compio::time::timeout(REPLY_STALLED, read.as_mut()).await {
+            return result;
+        }
+        if attempt.stalled_for(REPLY_STALLED / 2) {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "a reply stopped after {} of {expected} bytes: {}",
+                    attempt.bytes_received(),
+                    mismatch_hint(&TcpFraming::Raw)
+                );
+            });
+        }
+    }
+    read.await
+}
+
+/// Check that the server understood that sizes come with each request. One
+/// that did not would answer with the wrong sizes, which looks like a stall.
+async fn expect_sizes_ack(
+    mut stream: &compio::net::TcpStream,
+    inbound: &mut Inbound,
+) -> Result<(), ExecutionError> {
+    let Inbound::Replies(reader) = inbound else {
+        unreachable!("RR connections carry replies");
+    };
+    let expected = protocol::REQUEST_SIZES_ACK;
+    let ack = reader.take(&mut stream, expected.len()).await;
+    if ack.map_err(|e| classify_io("read", e))? != expected {
+        return Err(ExecutionError::Protocol(
+            "the server does not support RR requests of varying or zero size; \
+             update netanvil-test-server or use fixed sizes"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn only_connections_with_replies_send_small_packets_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let executor = TcpExecutor::new();
+        for (mode, nodelay) in [
+            (TcpTestMode::Echo, true),
+            (TcpTestMode::RR, true),
+            (TcpTestMode::CRR, true),
+            (TcpTestMode::Source, true),
+            (TcpTestMode::Sink, false),
+            (TcpTestMode::Bidir, false),
+        ] {
+            let agreement = executor.agreement(&TcpRequestSpec {
+                target: listener.local_addr().unwrap(),
+                payload: b"ping".to_vec(),
+                framing: TcpFraming::Raw,
+                expect_response: true,
+                response_max_bytes: 0,
+                mode,
+                request_size: 4,
+                response_size: 4,
+                latency_us: None,
+                error_rate: None,
+            });
+            let attempt = Attempt::start();
+            let mut lease = executor.checkout(&agreement, &attempt).await.unwrap();
+            assert_eq!(lease.conn().stream.nodelay().unwrap(), nodelay, "{mode}");
         }
     }
 }

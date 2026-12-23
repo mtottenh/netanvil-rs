@@ -69,7 +69,7 @@ The following rate-mode flags are documented in full in
 	Default: _0_.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_.
+	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
@@ -126,8 +126,10 @@ Summary:
 	*--target-key*, *--target-sni*, *--target-insecure*,
 	*--target-ciphers*, *--target-no-resumption*
 
-	*HTTP and TCP*: *--max-connections*, *--connection-policy*,
-	*--persistent-ratio*, *--conn-lifetime*
+	*HTTP, TCP and Redis*: *--max-connections*
+
+	*HTTP and TCP*: *--connection-policy*, *--persistent-ratio*,
+	*--conn-lifetime*
 
 	*HTTP, TCP and UDP*: *--payload*, *--payload-hex*, *--payload-file*
 
@@ -135,6 +137,8 @@ Summary:
 
 	*TCP*: *--mode*, *--framing*, *--delimiter*, *--request-size*,
 	*--response-size*, *--latency-us*, *--error-rate*
+
+	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
 
 	*DNS*: *--dns-domains*, *--dns-query-type*, *--dns-no-recursion*
 

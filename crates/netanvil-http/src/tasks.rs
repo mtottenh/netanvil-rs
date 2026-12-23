@@ -18,6 +18,10 @@ const CONFIRM_TURNS: usize = 3;
 /// cancelled. The kernel does that on another thread, which may have to wait
 /// for a CPU.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
+/// Dropping a future cancels its few operations. compio queues that, but the
+/// queue has 1024 places, and what does not fit is lost: the operation then
+/// keeps its socket. So the queue is emptied after this many futures.
+const DROPS_PER_TURN: usize = 128;
 
 type Work = Pin<Box<dyn Future<Output = ()>>>;
 
@@ -41,8 +45,8 @@ pub(crate) struct Sockets {
 }
 
 impl Sockets {
-    /// To be called by whoever drops a socket that may have an operation in
-    /// progress.
+    /// To be called once per socket, by whoever drops it while it may have an
+    /// operation in progress.
     pub(crate) fn release(&self, socket: &TcpStream) {
         if self.is_closing.get() {
             self.released.borrow_mut().push(socket.to_shared_fd());
@@ -52,8 +56,6 @@ impl Sockets {
     /// Close those that no operation refers to. Returns how many are left.
     fn close_unused(&self) -> usize {
         let mut released = self.released.borrow_mut();
-        // Several may be handles of the same socket, so each one is dropped
-        // before the next is tried.
         *released = std::mem::take(&mut *released)
             .into_iter()
             .filter_map(|socket| socket.try_unwrap().err())
@@ -79,14 +81,14 @@ impl Tasks {
     /// Drop all futures, and with them their sockets.
     pub(crate) fn close(&self) {
         self.1.is_closing.set(true);
+        // Something may have been queued before.
+        take_turns();
         self.drop_all();
         // The operations they were waiting for are cancelled, but own a
         // reference to their socket until the kernel has confirmed that. The
         // runtime may not run again, so give it the chance here.
+        take_turns();
         let _ = Runtime::try_with_current(|runtime| {
-            for _ in 0..CONFIRM_TURNS {
-                runtime.poll_with(Some(Duration::ZERO));
-            }
             let deadline = Instant::now() + CONFIRM_TIMEOUT;
             loop {
                 let open = self.1.close_unused();
@@ -105,19 +107,38 @@ impl Tasks {
     }
 
     fn drop_all(&self) {
-        // One at a time and outside the borrow, as they may spawn or end others.
+        let mut dropped = 0;
         loop {
-            let next = {
+            let works: Vec<Work> = {
                 let mut tasks = self.0.borrow_mut();
-                let found = tasks.iter_mut().find_map(|(_, work)| work.take());
-                found
+                tasks
+                    .iter_mut()
+                    .filter_map(|(_, work)| work.take())
+                    .collect()
             };
-            match next {
-                Some(work) => drop(work),
-                None => return,
+            if works.is_empty() {
+                return;
+            }
+            // Outside the borrow, as they may spawn or end others.
+            for work in works {
+                drop(work);
+                dropped += 1;
+                if dropped % DROPS_PER_TURN == 0 {
+                    take_turns();
+                }
             }
         }
     }
+}
+
+/// Let the runtime submit what is queued and take what is complete. It does only
+/// one of the two per turn. No other task runs meanwhile.
+fn take_turns() {
+    let _ = Runtime::try_with_current(|runtime| {
+        for _ in 0..CONFIRM_TURNS {
+            runtime.poll_with(Some(Duration::ZERO));
+        }
+    });
 }
 
 struct Task {
@@ -157,6 +178,7 @@ impl Drop for Task {
 mod tests {
     use super::*;
     use compio::driver::{OpCode, OpEntry};
+    use compio::io::AsyncRead;
     use io_uring::{opcode, squeue, types};
     use std::fs::File;
     use std::io::Read;
@@ -246,6 +268,39 @@ mod tests {
     #[test]
     fn sockets_are_closed_even_if_an_operation_cannot_be_cancelled() {
         assert!(close_during_operation(1000 * MIB));
+    }
+
+    /// More than fit in the runtime's queue at once.
+    #[test]
+    fn any_number_of_operations_can_be_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let runtime = compio::runtime::RuntimeBuilder::new().build().unwrap();
+        let took = runtime.block_on(async {
+            let tasks = Rc::<Tasks>::default();
+            // One socket is enough, and does not need a high limit on files.
+            let socket = TcpStream::connect(addr).await.unwrap();
+            for _ in 0..5_000 {
+                let mut socket = socket.clone();
+                tasks.spawn(async move {
+                    let _ = socket.read(Vec::with_capacity(1)).await;
+                });
+            }
+            let socket = Released(socket, tasks.sockets());
+            tasks.spawn(async move {
+                let _socket = socket;
+                std::future::pending().await
+            });
+            compio::time::sleep(Duration::from_millis(100)).await;
+            let start = Instant::now();
+            tasks.close();
+            start.elapsed()
+        });
+        drop(runtime);
+        assert!(took < CONFIRM_TIMEOUT, "{took:?}");
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 
     #[compio::test]

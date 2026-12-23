@@ -442,9 +442,11 @@ mod tests {
     #[test]
     fn a_coroutine_can_run_out_of_memory_while_it_is_being_compiled() {
         let bytes = PluginLimits::default().memory_bytes();
-        let _limit; // Dropped after `lua`.
-        let lua = Lua::new_with(libraries(), LuaOptions::default()).unwrap();
-        _limit = MemoryLimit::new(&lua, bytes).unwrap();
+        // In this order, so that the limit outlives the state.
+        let (_limit, lua) = {
+            let lua = Lua::new_with(libraries(), LuaOptions::default()).unwrap();
+            (MemoryLimit::new(&lua, bytes).unwrap(), lua)
+        };
         let mut failures = 0;
         let fill = "t = { t } ".repeat(200);
         // Compilation starts after about 56 iterations.

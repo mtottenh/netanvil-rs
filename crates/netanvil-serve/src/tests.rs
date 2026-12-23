@@ -4,10 +4,9 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use axum::routing::{get, post};
-use axum::Router;
+use axum::http::Method;
 
-use crate::{Access, Routes, Service, Token, MAX_BODY_BYTES};
+use crate::{Access, Role, Routes, Service, Token, MAX_BODY_BYTES};
 
 const CONTROL: &str = "Authorization: Bearer example-for-control\r\n";
 const METRICS: &str = "authorization: bearer example-for-metrics\r\n";
@@ -30,20 +29,23 @@ const LONG: usize = 64 << 20;
 
 fn routes() -> Routes {
     let ok = || async { "ok" };
-    Routes {
-        public: Router::new().route("/health", get(ok)),
-        pages: Router::new().route("/docs", get(ok)),
-        metrics: Router::new()
-            .route("/metrics", get(ok))
-            .route("/metrics/long", get(|| async { "x".repeat(LONG) })),
-        control: Router::new()
-            .route(
-                "/do",
-                post(|body: String| async move { body.len().to_string() }),
-            )
-            .route("/see", get(ok))
-            .fallback(|| async { "fallback" }),
-    }
+    Routes::default()
+        .add(Role::Nobody, Method::GET, "/health", ok)
+        .page("/docs", "ok".into())
+        .add(Role::Metrics, Method::GET, "/metrics", ok)
+        .add(Role::Metrics, Method::GET, "/metrics/long", || async {
+            "x".repeat(LONG)
+        })
+        .add(
+            Role::Control,
+            Method::POST,
+            "/do",
+            |body: String| async move { body.len().to_string() },
+        )
+        .add(Role::Control, Method::GET, "/see", ok)
+        // The same path for others.
+        .add(Role::Control, Method::PUT, "/metrics", ok)
+        .fallback(|| async { "fallback" })
 }
 
 fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr {
@@ -160,6 +162,15 @@ fn a_metrics_service_reads_no_bodies() {
     let addr = service(protected());
     let answer = exchange(addr, &head(METRICS));
     assert!(answer.contains(" 405 "), "{answer}");
+}
+
+#[test]
+fn a_metrics_service_has_nothing_else() {
+    let addr = start(Service::bind_metrics("127.0.0.1:0", None).unwrap(), |_| ());
+    assert_eq!(status(addr, "GET /metrics", "", ""), 200);
+    for path in ["/health", "/docs", "/see", "/other"] {
+        assert_eq!(status(addr, &format!("GET {path}"), "", ""), 404, "{path}");
+    }
 }
 
 #[test]
@@ -405,4 +416,13 @@ fn nobody_can_occupy_a_service_without_credentials() {
         &format!("POST /do HTTP/1.1\r\nHost: x\r\n{CONTROL}{JSON}Content-Length: 5\r\n\r\n"),
     );
     assert!(late.contains(" 408 "), "{late}");
+}
+
+#[test]
+fn methods_of_a_path_can_need_different_roles() {
+    let addr = service(protected());
+    let put = |token: &str| status(addr, "PUT /metrics", &format!("{token}{JSON}"), "{}");
+    assert_eq!(status(addr, "GET /metrics", METRICS, ""), 200);
+    assert_eq!((put(METRICS), put(CONTROL)), (403, 200));
+    assert_eq!(routes().list().len(), 7);
 }

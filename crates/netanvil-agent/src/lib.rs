@@ -9,4 +9,4 @@ mod lifecycle;
 mod progress;
 pub mod server;
 
-pub use server::AgentServer;
+pub use server::{route_list, AgentServer};

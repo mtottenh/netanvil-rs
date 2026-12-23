@@ -6,11 +6,9 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{header, Method};
 use axum::response::IntoResponse;
-use axum::routing::get;
-use axum::Router;
-use netanvil_serve::{Routes, Service};
+use netanvil_serve::{Role, Routes, Service};
 
 use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 
@@ -55,14 +53,11 @@ impl LeaderServer {
 
     /// Serve metrics. Async — call from a shared tokio runtime.
     pub async fn serve(self, service: Service) -> std::io::Result<()> {
-        let metrics = Router::new()
-            .route("/metrics/prometheus", get(handle_prometheus))
-            .route("/metrics", get(handle_prometheus))
+        let (role, get) = (Role::Metrics, Method::GET);
+        let routes = Routes::default()
+            .add(role, get.clone(), "/metrics/prometheus", handle_prometheus)
+            .add(role, get, "/metrics", handle_prometheus)
             .with_state(self.state);
-        let routes = Routes {
-            metrics,
-            ..Default::default()
-        };
         service.serve(routes).await
     }
 }

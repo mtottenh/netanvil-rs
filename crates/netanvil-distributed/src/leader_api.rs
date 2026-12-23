@@ -8,16 +8,15 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::Json;
 use serde::Deserialize;
 
-use netanvil_serve::{Routes, Service};
+use netanvil_serve::{Role, Route, Routes, Service};
 use netanvil_types::check_rps;
 use utoipa::OpenApi;
-use utoipa_scalar::{Scalar, Servable};
+use utoipa_scalar::Scalar;
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
@@ -35,7 +34,7 @@ pub struct LeaderApiState {
 
 /// Serve the leader API. Async — call from a shared tokio runtime.
 pub async fn serve(service: Service, state: Arc<LeaderApiState>) -> std::io::Result<()> {
-    service.serve(leader_routes(state)).await
+    service.serve(routes().with_state(state)).await
 }
 
 #[derive(OpenApi)]
@@ -47,31 +46,46 @@ pub async fn serve(service: Service, state: Arc<LeaderApiState>) -> std::io::Res
 )]
 pub struct LeaderApiDoc;
 
-fn leader_routes(state: Arc<LeaderApiState>) -> Routes {
-    let metrics = Router::new()
-        .route("/metrics/prometheus", get(prometheus_metrics))
-        .with_state(state.clone());
-    let control = Router::new()
-        .route("/tests", post(create_test).get(list_tests))
-        .route("/tests/{id}", get(get_test).delete(cancel_test))
-        .route("/tests/{id}/result", get(get_result))
-        .route("/tests/{id}/metrics", get(get_metrics))
-        .route("/tests/{id}/rate", put(put_rate))
-        .route("/tests/{id}/signal", put(put_signal))
-        .route("/tests/{id}/hold", put(put_hold).delete(delete_hold))
-        .route(
-            "/tests/{id}/controller",
-            get(get_controller).put(put_controller),
+/// What the API of a leader daemon answers to.
+pub fn route_list() -> Vec<Route> {
+    routes().list().to_vec()
+}
+
+fn routes() -> Routes<Arc<LeaderApiState>> {
+    use Role::{Control, Metrics, Nobody};
+    Routes::default()
+        .add(Nobody, Method::GET, "/health", health)
+        .page("/docs", Scalar::new(LeaderApiDoc::openapi()).to_html())
+        .add(
+            Metrics,
+            Method::GET,
+            "/metrics/prometheus",
+            prometheus_metrics,
         )
-        .route("/agents", get(list_agents))
+        .add(Control, Method::POST, "/tests", create_test)
+        .add(Control, Method::GET, "/tests", list_tests)
+        .add(Control, Method::GET, "/tests/{id}", get_test)
+        .add(Control, Method::DELETE, "/tests/{id}", cancel_test)
+        .add(Control, Method::GET, "/tests/{id}/result", get_result)
+        .add(Control, Method::GET, "/tests/{id}/metrics", get_metrics)
+        .add(Control, Method::PUT, "/tests/{id}/rate", put_rate)
+        .add(Control, Method::PUT, "/tests/{id}/signal", put_signal)
+        .add(Control, Method::PUT, "/tests/{id}/hold", put_hold)
+        .add(Control, Method::DELETE, "/tests/{id}/hold", delete_hold)
+        .add(
+            Control,
+            Method::GET,
+            "/tests/{id}/controller",
+            get_controller,
+        )
+        .add(
+            Control,
+            Method::PUT,
+            "/tests/{id}/controller",
+            put_controller,
+        )
+        .add(Control, Method::GET, "/agents", list_agents)
         .fallback(handle_not_found)
-        .with_state(state);
-    Routes {
-        public: Router::new().route("/health", get(health)),
-        pages: Scalar::with_url("/docs", LeaderApiDoc::openapi()).into(),
-        metrics,
-        control,
-    }
 }
 
 async fn handle_not_found() -> impl IntoResponse {

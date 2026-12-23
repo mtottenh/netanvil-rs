@@ -618,8 +618,8 @@ const LEADER_ROUTES: &[(&str, &str, Role)] = &[
 /// Of a single test. There is no token for metrics alone.
 const TEST_ROUTES: &[(&str, &str, Role)] = &[
     ("GET", "/docs", Role::Nobody),
-    ("GET", "/metrics", Role::Control),
-    ("GET", "/metrics/prometheus", Role::Control),
+    ("GET", "/metrics", Role::Metrics),
+    ("GET", "/metrics/prometheus", Role::Metrics),
     ("GET", "/status", Role::Control),
     ("PUT", "/rate", Role::Control),
     ("PUT", "/hold", Role::Control),
@@ -636,33 +636,26 @@ const TEST_ROUTES: &[(&str, &str, Role)] = &[
 
 #[test]
 fn every_route_is_only_for_its_role() {
-    let sources = [
-        (
-            AGENT_ROUTES,
-            include_str!("../../netanvil-agent/src/server.rs"),
-        ),
-        (
-            AGENT_ROUTES,
-            include_str!("../../netanvil-agent/src/cluster.rs"),
-        ),
+    for (table, routes) in [
+        (AGENT_ROUTES, netanvil_agent::route_list()),
         (
             LEADER_ROUTES,
-            include_str!("../../netanvil-distributed/src/leader_api.rs"),
+            netanvil_distributed::leader_api::route_list(),
         ),
-        (
-            TEST_ROUTES,
-            include_str!("../../netanvil-api/src/server.rs"),
-        ),
-    ];
-    for (routes, source) in sources {
-        let paths = source.split(".route(").skip(1);
-        for path in paths.map(|rest| rest.split('"').nth(1).unwrap()) {
-            let path = path.replace("{id}", "x");
-            assert!(
-                routes.iter().any(|r| r.1 == path),
-                "{path} is not in the table"
-            );
-        }
+        (TEST_ROUTES, netanvil_api::route_list()),
+    ] {
+        let mut known: Vec<_> = table
+            .iter()
+            .filter(|(_, path, _)| *path != "/no-such-path")
+            .map(|(method, path, role)| format!("{method} {path} {role:?}"))
+            .collect();
+        let mut added: Vec<_> = routes
+            .iter()
+            .map(|r| format!("{} {} {:?}", r.method, r.path.replace("{id}", "x"), r.role))
+            .collect();
+        known.sort();
+        added.sort();
+        assert_eq!(added, known);
     }
 
     let dir = tempfile::tempdir().unwrap();

@@ -8,7 +8,11 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
+use axum::handler::Handler;
+use axum::http::{Method, StatusCode};
 use axum::middleware::{from_fn, from_fn_with_state};
+use axum::response::Html;
+use axum::routing::{get, on, MethodFilter};
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -20,17 +24,107 @@ use crate::guard::{identify, require, sandbox, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{identity, listen_for_metrics, Access, Role, Token};
 
-/// The routes of a service by the role that they need.
-#[derive(Default)]
-pub struct Routes {
+/// What a service answers to, and which role a client needs for it.
+///
+/// Routes can only be added with their role, which makes [`list`](Self::list)
+/// complete. `S` is the state of the handlers.
+pub struct Routes<S = ()> {
     /// For everybody.
-    pub public: Router,
+    public: Router<S>,
     /// Documentation, also for everybody. Its scripts come from elsewhere, so
     /// they cannot use the service.
-    pub pages: Router,
-    pub metrics: Router,
+    pages: Router<S>,
+    metrics: Router<S>,
     /// For everything else, including the fallback.
-    pub control: Router,
+    control: Router<S>,
+    list: Vec<Route>,
+}
+
+/// One entry of [`Routes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub method: Method,
+    pub path: &'static str,
+    pub role: Role,
+}
+
+impl<S: Clone + Send + Sync + 'static> Default for Routes<S> {
+    fn default() -> Self {
+        Self {
+            public: Router::new(),
+            pages: Router::new(),
+            metrics: Router::new(),
+            control: Router::new(),
+            list: Vec::new(),
+        }
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> Routes<S> {
+    /// Let clients with `role` use `method` on `path`. `HEAD` comes with `GET`.
+    ///
+    /// Panics if there is such a route, or if axum does not know the method.
+    pub fn add<T: 'static>(
+        mut self,
+        role: Role,
+        method: Method,
+        path: &'static str,
+        handler: impl Handler<T, S>,
+    ) -> Self {
+        let filter = MethodFilter::try_from(method.clone()).expect("a usual method");
+        let router = match role {
+            Role::Nobody => &mut self.public,
+            Role::Metrics => &mut self.metrics,
+            Role::Control => &mut self.control,
+        };
+        *router = std::mem::take(router).route(path, on(filter, handler));
+        self.list.push(Route { method, path, role });
+        self
+    }
+
+    /// An HTML page for everybody.
+    pub fn page(mut self, path: &'static str, html: String) -> Self {
+        let show = move || std::future::ready(Html(html.clone()));
+        self.pages = self.pages.route(path, get(show));
+        self.list.push(Route {
+            method: Method::GET,
+            path,
+            role: Role::Nobody,
+        });
+        self
+    }
+
+    /// The answer to everything else, for clients with the control role.
+    pub fn fallback<T: 'static>(mut self, handler: impl Handler<T, S>) -> Self {
+        self.control = self.control.fallback(handler);
+        self
+    }
+
+    /// Everything that was added.
+    pub fn list(&self) -> &[Route] {
+        &self.list
+    }
+
+    /// Without what needs another role than that for metrics.
+    fn only_metrics(self) -> Self {
+        let mut list = self.list;
+        list.retain(|route| route.role == Role::Metrics);
+        Self {
+            metrics: self.metrics,
+            list,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_state(self, state: S) -> Routes {
+        Routes {
+            public: self.public.with_state(state.clone()),
+            pages: self.pages.with_state(state.clone()),
+            metrics: self.metrics.with_state(state.clone()),
+            control: self.control.with_state(state),
+            list: self.list,
+        }
+    }
 }
 
 impl Routes {
@@ -81,8 +175,12 @@ impl Service {
     }
 
     /// Answer requests. Has to be called in a tokio runtime, and only returns if
-    /// it cannot start.
+    /// it cannot start. A service for metrics has only those among `routes`.
     pub async fn serve(self, routes: Routes) -> io::Result<()> {
+        let routes = match self.guard.only_metrics {
+            true => routes.only_metrics(),
+            false => routes,
+        };
         let listener = tokio::net::TcpListener::from_std(self.listener)?;
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
@@ -120,6 +218,11 @@ async fn converse(stream: tokio::net::TcpStream, router: Router, guard: &Guard) 
     let proven = peer.proven.clone();
     let requests = async {
         match &guard.access.tls {
+            Some(_) if !begins_with_tls(&stream).await? => {
+                // Closing the connection would leave the client guessing.
+                let router = Router::new().fallback(|| async { needs_tls() });
+                answer(stream, router, peer, &guard.limits).await
+            }
             Some(config) => {
                 let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
                 let stream = acceptor.accept(stream).await?;
@@ -139,6 +242,22 @@ async fn converse(stream: tokio::net::TcpStream, router: Router, guard: &Guard) 
         ended = requests => ended,
         _ = patience => Err("not authenticated in time".into()),
     }
+}
+
+/// The first byte of a TLS connection says that this is a handshake. No HTTP
+/// method begins with it.
+async fn begins_with_tls(stream: &tokio::net::TcpStream) -> io::Result<bool> {
+    let mut first = [0];
+    let n = stream.peek(&mut first).await?;
+    Ok(n == 0 || first[0] == 22)
+}
+
+fn needs_tls() -> impl axum::response::IntoResponse {
+    let error = "this service only accepts TLS connections: use https and a client certificate \
+                 (a leader needs --tls-ca, --tls-cert and --tls-key)";
+    let close = [(axum::http::header::CONNECTION, "close")];
+    let body = axum::Json(serde_json::json!({"ok": false, "error": error}));
+    (StatusCode::BAD_REQUEST, close, body)
 }
 
 async fn answer(

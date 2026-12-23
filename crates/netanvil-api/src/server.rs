@@ -3,15 +3,14 @@ use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::Json;
 use netanvil_core::WorkerCommand;
-use netanvil_serve::{Access, Routes, Service};
+use netanvil_serve::{Access, Role, Route, Routes, Service};
 use netanvil_types::{ControllerView, HoldCommand};
 use utoipa::OpenApi;
-use utoipa_scalar::{Scalar, Servable};
+use utoipa_scalar::Scalar;
 
 use crate::handlers;
 use crate::state::SharedState;
@@ -85,7 +84,7 @@ impl ControlServer {
                 command_tx: self.command_tx,
             };
 
-            let served = self.service.serve(control_routes(state)).await;
+            let served = self.service.serve(routes().with_state(state)).await;
             served.expect("control API serve");
         });
     }
@@ -108,28 +107,33 @@ impl ControlServer {
 )]
 pub struct ControlApiDoc;
 
-fn control_routes(state: ControlState) -> Routes {
-    let metrics = Router::new()
-        .route("/metrics", get(get_metrics))
-        .route("/metrics/prometheus", get(get_metrics_prometheus))
-        .with_state(state.clone());
-    let control = Router::new()
-        .route("/status", get(get_status))
-        .route("/rate", put(put_rate))
-        .route("/hold", put(put_hold).delete(delete_hold))
-        .route("/controller", get(get_controller).put(put_controller))
-        .route("/targets", put(put_targets))
-        .route("/headers", put(put_headers))
-        .route("/signal", put(put_signal))
-        .route("/stop", post(post_stop))
+/// What the control API answers to.
+pub fn route_list() -> Vec<Route> {
+    routes().list().to_vec()
+}
+
+fn routes() -> Routes<ControlState> {
+    use Role::{Control, Metrics};
+    Routes::default()
+        .page("/docs", Scalar::new(ControlApiDoc::openapi()).to_html())
+        .add(Metrics, Method::GET, "/metrics", get_metrics)
+        .add(
+            Metrics,
+            Method::GET,
+            "/metrics/prometheus",
+            get_metrics_prometheus,
+        )
+        .add(Control, Method::GET, "/status", get_status)
+        .add(Control, Method::PUT, "/rate", put_rate)
+        .add(Control, Method::PUT, "/hold", put_hold)
+        .add(Control, Method::DELETE, "/hold", delete_hold)
+        .add(Control, Method::GET, "/controller", get_controller)
+        .add(Control, Method::PUT, "/controller", put_controller)
+        .add(Control, Method::PUT, "/targets", put_targets)
+        .add(Control, Method::PUT, "/headers", put_headers)
+        .add(Control, Method::PUT, "/signal", put_signal)
+        .add(Control, Method::POST, "/stop", post_stop)
         .fallback(handle_not_found)
-        .with_state(state);
-    Routes {
-        public: Router::new(),
-        pages: Scalar::with_url("/docs", ControlApiDoc::openapi()).into(),
-        metrics,
-        control,
-    }
 }
 
 async fn handle_not_found() -> impl IntoResponse {

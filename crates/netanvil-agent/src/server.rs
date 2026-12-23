@@ -15,17 +15,16 @@ use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::Json;
 use netanvil_core::WorkerCommand;
 use netanvil_types::{ControllerView, HoldCommand, NodeId, NodeInfo, SubmissionPolicy, TestConfig};
 
 use netanvil_api::handlers;
 use netanvil_proto::cluster::{NodeDescription, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
-use netanvil_serve::{Access, Routes, Service, Token};
+use netanvil_serve::{Access, Role, Route, Routes, Service, Token};
 
 use crate::cluster;
 use crate::lifecycle::{Agent, Outcome, StartError};
@@ -109,23 +108,14 @@ impl AgentServer {
             agent,
         } = self;
         rt.block_on(async move {
-            let metrics = metrics.map(|service| {
-                service.serve(Routes {
-                    metrics: metrics_router(agent.clone()),
-                    ..Default::default()
-                })
-            });
+            let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
             let metrics = async {
                 match metrics {
                     Some(serving) => serving.await,
                     None => std::future::pending().await,
                 }
             };
-            let main = service.serve(Routes {
-                metrics: metrics_router(agent.clone()),
-                control: control_router(agent),
-                ..Default::default()
-            });
+            let main = service.serve(routes().with_state(agent));
             tokio::select! {
                 ended = main => ended,
                 ended = metrics => ended,
@@ -134,30 +124,36 @@ impl AgentServer {
     }
 }
 
-fn metrics_router(state: Agent) -> Router {
-    Router::new()
-        .route("/metrics", get(get_metrics))
-        .route("/metrics/prometheus", get(get_metrics_prometheus))
-        .with_state(state)
+/// What an agent answers to.
+pub fn route_list() -> Vec<Route> {
+    routes().list().to_vec()
 }
 
-/// Everything but the metrics.
-fn control_router(state: Agent) -> Router {
-    Router::new()
-        .route("/test/start", post(post_test_start))
-        .route("/info", get(get_info))
-        .route("/status", get(get_status))
-        .route("/rate", put(put_rate))
-        .route("/hold", put(put_hold).delete(delete_hold))
-        .route("/controller", get(get_controller).put(put_controller))
-        .route("/targets", put(put_targets))
-        .route("/headers", put(put_headers))
-        .route("/test/result", get(get_test_result))
-        .route("/signal", put(put_signal))
-        .route("/stop", post(post_stop))
-        .merge(cluster::routes())
-        .fallback(handle_not_found)
-        .with_state(state)
+fn routes() -> Routes<Agent> {
+    use Role::{Control, Metrics};
+    let routes = Routes::default()
+        .add(Metrics, Method::GET, "/metrics", get_metrics)
+        .add(
+            Metrics,
+            Method::GET,
+            "/metrics/prometheus",
+            get_metrics_prometheus,
+        )
+        .add(Control, Method::POST, "/test/start", post_test_start)
+        .add(Control, Method::GET, "/info", get_info)
+        .add(Control, Method::GET, "/status", get_status)
+        .add(Control, Method::PUT, "/rate", put_rate)
+        .add(Control, Method::PUT, "/hold", put_hold)
+        .add(Control, Method::DELETE, "/hold", delete_hold)
+        .add(Control, Method::GET, "/controller", get_controller)
+        .add(Control, Method::PUT, "/controller", put_controller)
+        .add(Control, Method::PUT, "/targets", put_targets)
+        .add(Control, Method::PUT, "/headers", put_headers)
+        .add(Control, Method::GET, "/test/result", get_test_result)
+        .add(Control, Method::PUT, "/signal", put_signal)
+        .add(Control, Method::POST, "/stop", post_stop)
+        .fallback(handle_not_found);
+    cluster::add_to(routes)
 }
 
 async fn handle_not_found() -> impl IntoResponse {

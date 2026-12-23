@@ -22,5 +22,5 @@ mod token;
 
 pub use access::{is_loopback, listen_for_metrics, Access, Role};
 pub use guard::MAX_BODY_BYTES;
-pub use server::{Routes, Service};
+pub use server::{Route, Routes, Service};
 pub use token::Token;

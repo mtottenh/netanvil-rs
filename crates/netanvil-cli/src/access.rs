@@ -33,9 +33,9 @@ fn all_or_none(
         (Some(ca_cert), Some(cert), Some(key)) => Ok(Some(TlsConfig { ca_cert, cert, key })),
         (None, None, None) => Ok(None),
         _ => bail!(
-            "--{prefix}-ca, --{prefix}-cert and --{prefix}-key are needed together, \
-             but {} is missing",
-            missing.join(" and ")
+            "--{prefix}-ca, --{prefix}-cert and --{prefix}-key are needed together. \
+             Missing: {}",
+            missing.join(", ")
         ),
     }
 }
@@ -364,7 +364,7 @@ mod tests {
                 7 => assert!(config.unwrap().is_some()),
                 _ => {
                     let error = config.err().unwrap().to_string();
-                    let missing = error.split("but ").nth(1).unwrap();
+                    let missing = error.split("Missing: ").nth(1).unwrap();
                     for (name, given) in [("ca", ca), ("cert", cert), ("key", key)] {
                         let named = missing.contains(&format!("--tls-{name}"));
                         assert_eq!(named, !given, "{error}");

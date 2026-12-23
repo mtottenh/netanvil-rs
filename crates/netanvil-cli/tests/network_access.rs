@@ -352,7 +352,7 @@ fn a_part_of_the_certificates_is_an_error() {
                 args.extend([*flag, "x.pem"]);
             }
             let error = failure(&args);
-            let expected = format!("but {missing} is missing");
+            let expected = format!("Missing: {missing}\n");
             assert!(error.contains(&expected), "{args:?}: {error}");
         }
     }

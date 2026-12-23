@@ -202,6 +202,22 @@ fn a_leader_says_why_an_agent_refuses_a_test() {
     assert_eq!(server.connections(), served);
 }
 
+/// The agent has ten files itself, among them the socket that it listens on and
+/// those that tell it of signals.
+#[test]
+fn an_agent_with_too_few_files_refuses_a_test_instead_of_failing() {
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    for files in 24..=26 {
+        let agent = Agent::start("small", files);
+        let mut args = vec!["leader", "--workers", &agent.addr, "--url", &url];
+        args.extend(["--rps", "20", "--duration", "500ms", "--cores", "8"]);
+        let (code, said) = run(2_000, "off", &args);
+        assert_eq!(code, 2, "{files} files: {said}");
+    }
+}
+
 #[test]
 fn an_agent_tells_whoever_starts_a_test_by_hand() {
     let _alone = alone();

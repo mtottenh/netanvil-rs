@@ -4,7 +4,8 @@
 //! one of their own. The answer is `None` if a file is missing or cannot be
 //! understood. That means "unknown", never "no limit".
 
-use std::collections::HashMap;
+use std::cell::LazyCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
@@ -100,18 +101,41 @@ impl Machine {
     pub(crate) fn open_files(&self) -> Option<(u64, u64)> {
         let limit = self.open_file_limit?;
         let open = fs::read_dir(self.root.join("proc/self/fd")).ok()?.flatten();
+        let lasting = LazyCell::new(|| self.lasting_sockets());
         let stays_open = open.filter(|entry| {
             // The limit is one for their numbers. A file that was opened before the
             // limit was lowered can have a higher number, and is not in the way.
             let number = entry.file_name().to_string_lossy().parse::<u64>();
             let file = fs::read_link(entry.path()).unwrap_or_default();
+            let file = file.to_string_lossy();
             // A connection to an agent may be closed by the time it matters,
             // and the directory being read here certainly is.
-            number.is_ok_and(|number| number < limit)
-                && !file.starts_with("/proc")
-                && !file.to_string_lossy().starts_with("socket:")
+            let stays = match file.strip_prefix("socket:[") {
+                Some(inode) => lasting.contains(inode.trim_end_matches(']')),
+                None => !file.starts_with("/proc"),
+            };
+            number.is_ok_and(|number| number < limit) && stays
         });
         Some((stays_open.count() as u64, limit))
+    }
+
+    /// The inodes of sockets that stay open: those that wait for connections, and
+    /// Unix sockets, as the runtime of an agent has some to be told of signals.
+    fn lasting_sockets(&self) -> HashSet<String> {
+        const LISTEN: &str = "0A";
+        let mut inodes = HashSet::new();
+        let mut add = |table: &str, inode: usize, lasts: fn(&[&str]) -> bool| {
+            for line in self.read(table).unwrap_or_default().lines().skip(1) {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                if let Some(inode) = fields.get(inode).filter(|_| lasts(&fields)) {
+                    inodes.insert(inode.to_string());
+                }
+            }
+        };
+        add("proc/net/tcp", 9, |fields| fields[3] == LISTEN);
+        add("proc/net/tcp6", 9, |fields| fields[3] == LISTEN);
+        add("proc/net/unix", 6, |_| true);
+        inodes
     }
 
     // --- Ports ---------------------------------------------------------------
@@ -506,6 +530,31 @@ mod tests {
         }
         assert_eq!(open(21), Some((3, 21)));
         assert_eq!(open(20), Some((2, 20)));
+
+        // The connection may be closed soon, but nobody closes the listener.
+        for (number, inode) in [("5", 19), ("6", 20), ("7", 21)] {
+            fixture.link(
+                &format!("proc/self/fd/{number}"),
+                &format!("socket:[{inode}]"),
+            );
+        }
+        let sockets = |state, inode| {
+            format!(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   \
+                 uid  timeout inode\n   0: 0100007F:2382 00000000:0000 {state} \
+                 00000000:00000000 00:00000000 00000000     0        0 {inode} 1 0 100 0 0 10 0\n"
+            )
+        };
+        fixture.write("proc/net/tcp", &sockets("0A", 19));
+        assert_eq!(open(20), Some((3, 20)));
+        fixture.write("proc/net/tcp6", &sockets("01", 20));
+        assert_eq!(open(20), Some((3, 20)));
+        fixture.write("proc/net/tcp6", &sockets("0A", 21));
+        assert_eq!(open(20), Some((4, 20)));
+        let table = "Num       RefCount Protocol Flags    Type St Inode Path\n\
+                     0000000000000000: 00000003 00000000 00000000 0001 03 18\n";
+        fixture.write("proc/net/unix", table);
+        assert_eq!(open(20), Some((5, 20)));
     }
 
     #[test]
@@ -653,6 +702,8 @@ Local:
         let device = |target: &str| fixture.machine().route_v4(target.parse().unwrap());
         assert_eq!(device("198.51.100.1").unwrap(), "eth0");
         assert_eq!(device("10.1.2.3").unwrap(), "eth1");
+        // The more specific route rejects packets.
+        assert_eq!(device("10.0.2.3").unwrap(), "eth1");
 
         let zeros = "0".repeat(32);
         let line = |network: &str, length, metric, flags, device| {
@@ -712,6 +763,8 @@ Local:
             interrupts: vec![51, 52],
         };
         assert_eq!(found, expected);
+        // Another way to write it.
+        assert_eq!(nic("::ffff:198.51.100.1").unwrap().name, "eth0");
         // This machine, a loopback address and a virtual device.
         for target in ["192.0.2.2", "127.0.0.1", "127.9.9.9", "::1", "10.1.2.3"] {
             assert_eq!(nic(target), None, "{target}");

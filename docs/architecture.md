@@ -338,6 +338,137 @@ The API and test engine communicate through `Arc<Mutex<SharedState>>`. The
 coordinator writes metrics and status each tick via its progress callback; API
 handlers read from it. Push signals flow the other direction.
 
+## Security
+
+Whoever controls an agent decides what it sends, to whom and how much, and can
+run plugin code on it. A leader passes tests and plugins on to its agents, so
+whoever controls the leader controls them all. The services are therefore closed
+unless the operator opens them.
+
+### Threat model
+
+| Who | What they can do | What stops them |
+|-----|------------------|-----------------|
+| Somebody on the network without credentials | Connect to every open port | Services without credentials listen on loopback only. Otherwise each request needs a client certificate or a token. Limits apply before authentication |
+| A web site that the operator visits | Make the browser send requests to loopback, also with DNS rebinding | `Host`, `Origin` and content type are checked. No CORS headers are sent |
+| Somebody who may read metrics | Hold the metrics token | It is not accepted for anything else |
+| Somebody who may submit tests | Generate any load, run plugins | Trusted with that. But a test cannot name files on the leader or an agent |
+| Somebody who listens on the network | Read and repeat what is sent unencrypted, tokens included | Only mTLS. A token over plain HTTP causes a warning |
+| An agent that was taken over | Answer the leader with anything | Size limits, no redirects. Its certificate must not be good for control, see below |
+
+Not covered: other users of the same machine can use a service on loopback that
+has no token. What a plugin may do within an agent is described in
+[plugins.md](plugins.md). Somebody with valid credentials can exhaust the
+resources of an agent or a leader; that is close to what the program is for.
+
+### Services and roles
+
+All services are run by `netanvil-serve`, so the rules are the same everywhere
+and there is one place to check them.
+
+| Role | May | Obtained by |
+|------|-----|-------------|
+| none | `GET /health` and `/docs` | |
+| metrics | also `GET /metrics` and `/metrics/prometheus` | metrics token |
+| control | everything | client certificate, token, or both if both are configured |
+
+A route is public or for metrics only if it is registered as such. Everything
+else needs the control role, unknown paths included.
+
+| Service | Token of the control role | Certificates |
+|---------|---------------------------|--------------|
+| `agent` | `--agent-token-file` | `--tls-*`, `--trusted-san` |
+| `leader`, `leader-server` towards agents | the same `--agent-token-file` | `--tls-*` |
+| API of `leader-server` | `--api-token-file` | `--api-tls-*`, `--api-trusted-san` |
+| `test --api-port` | `--api-token-file` | |
+
+The two tokens are different because the people who submit tests need not be able
+to talk to the agents directly. Tokens are read from a file, or from the
+environment variables `NETANVIL_AGENT_TOKEN`, `NETANVIL_API_TOKEN` and
+`NETANVIL_METRICS_TOKEN`. They are not accepted as arguments, which every user of
+the machine can see. They have at least 16 characters, are compared in constant
+time, and are never logged, stored or part of `Debug` output.
+
+**mTLS** authenticates both sides: the agent verifies the leader's certificate,
+and the leader that of the agent, including its name. Without `--trusted-san`
+every certificate of the CA gives control, so an agent that was taken over could
+control the others, unless its certificate is for servers only (extended key
+usage), like those of `scripts/gen-certs.sh`. The agent warns about that. The API
+of the leader is new in this respect and requires `--api-trusted-san`.
+
+**A token over plain HTTP** on a network is accepted with a warning at the start
+of both sides. It keeps out everybody who cannot listen in, which is most of what
+is gained on a private network. If it were refused, the way out would be the flag
+that turns authentication off.
+
+**Metrics.** Prometheus gets a metrics token, or a separate port:
+`--metrics-port` serves metrics and nothing else over plain HTTP. It needs the
+metrics token if there is one, and is open otherwise. The port is only there if
+the operator asks for it, and what it shows are numbers and the IDs of agents.
+
+### Where services listen
+
+An address is given as a port or as address and port. A port alone means all
+interfaces if there are credentials, and loopback if there are none; that is also
+the default. An address that is not loopback without credentials is an error that
+says how to create a token. `--allow-unauthenticated-remote-control` overrides
+this.
+
+If only some of the flags for certificates are given, or `--trusted-san` without
+them, the program does not start.
+
+### Requests from browsers
+
+These checks come first, on every service that can change something:
+
+- Without credentials, the `Host` must be an IP address, `localhost` or the name
+  of the machine, or one from `--allowed-host`. An attacker's name that resolves
+  to loopback is none of these. An IP address is harmless, as no name was
+  resolved. With credentials a browser gets nowhere, so the name does not matter.
+- An `Origin` must be the same as the `Host` or an allowed one.
+- A body must be declared as `application/json`, which a page from elsewhere
+  cannot do without asking first.
+
+The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
+script is not of the same origin as the API.
+
+### Limits before authentication
+
+| What | Limit |
+|------|-------|
+| Connections per service | 256, and 64 from one address other than loopback |
+| Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
+| Body | Not read before authentication; then 64 MB within 60 seconds |
+
+### What a submitted test may contain
+
+Every field of `TestConfig` is accounted for in `netanvil_types::submission`,
+which does not compile if one is added without a decision.
+
+| Field | On an agent | On a leader |
+|-------|-------------|-------------|
+| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Not in `TestSpec` |
+| `control_trace` | Name of a new file in `--artifact-dir`, likewise | The same |
+| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths | Not in `TestSpec` |
+| `external_metrics_url` | `http`, polled by the agent | `http` or `https`, polled by the leader |
+| `plugin.source` | The code itself, never a path | Passed on |
+| `targets`, `method`, `headers`, `protocol` | Sent to the target, never opened as a file | Passed on |
+| everything else | Numbers, switches and names of headers and signals | Passed on |
+
+A name has only letters, digits, `.`, `_` and `-`, and does not begin with a dot.
+The file or directory must not exist, not even as a symbolic link, and is created
+in one step. So a test cannot leave the directory or replace anything. The
+command line can still name any path, since that is the user's own.
+
+**Requests on behalf of a submitter.** An agent sends requests to any target, so
+`external_metrics_url` adds nothing there. The leader may be in a network that the
+agents cannot reach. Whoever submits a test can make it send `GET` requests there.
+They cannot choose the method, headers or body, redirects are not followed, at
+most 1 MB is read, and all they learn is one number from a JSON object. This is
+accepted for somebody with the control role. An operator who does not want it can
+turn it off with `--no-submitted-metrics-url`; the URL from the leader's own
+command line works regardless.
+
 ## Distributed testing
 
 A leader runs one test on several agents. The pattern is recursive: the

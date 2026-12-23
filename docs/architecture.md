@@ -154,16 +154,16 @@ one physical core, and which cores share an L3 cache and a memory node (a
 *domain*, on AMD EPYC a core complex, elsewhere usually a socket).
 
 1. The timer thread gets the first core of the domain that has the most unused
-   cores. The other threads of this core stay idle: whatever runs on them slows
-   the timer down, and with it the start of every request.
+   cores. No other thread of a test runs on this core: it would slow the timer
+   down, and with it the start of every request.
 2. The I/O workers get one core each, the closest ones to the timer first: same
    domain, same memory node, same socket, the rest.
 3. Workers that are left get the second threads of these cores, in the same
    order. A CPU that shares its core with a busy one is worth less than a whole
    core in the other socket.
-4. The coordinator gets the next CPU. It hardly needs any time, but the control
-   API, the writer of the event log and, with `--isolate-cpus`, everything else on
-   the machine run there as well. That is why it is not put next to the timer.
+4. The coordinator gets the next CPU. It hardly needs any time, but threads that
+   it or a library starts run there as well and, with `--isolate-cpus`, everything
+   else on the machine. That is why it is not put next to the timer.
 5. If more threads are asked for, the CPUs next to the timer are used after all.
    Threads for which there is nothing left are not pinned.
 
@@ -182,7 +182,7 @@ Every test logs its layout, for example:
 CPU layout: timer=0:workers=1-8:coordinator=9
   L3 cache of CPUs 0-7,16-23, node 0 of socket 0: timer 0, workers 1-7
   L3 cache of CPUs 8-15,24-31, node 0 of socket 0: workers 8, coordinator 9
-  idle: 16, on the physical core of the timer
+  not used: 16, on the physical core of the timer
 ```
 
 The first line has the format of `--cpu-layout`, which replaces the layout for all
@@ -194,8 +194,12 @@ which leads to the numeric order, and the log says why. Without information abou
 L3 caches, a domain is a memory node. In a virtual machine, all of this is only
 as good as what the hypervisor tells.
 
+Other programs, and threads that this one has started before the test (control
+API, writer of the event log), may still run on any CPU, unless an agent keeps
+them away with `--isolate-cpus`.
+
 CPUs in use by another test in the same process are left out, and so are those
-kept idle next to its timer. Processes do not
+next to its timer. Processes do not
 know of each other: to run two at the same time, for example two agents, give
 each its own CPUs with `taskset`, `--cpu-layout` or a container.
 The calling thread gets its original affinity back when the test ends.

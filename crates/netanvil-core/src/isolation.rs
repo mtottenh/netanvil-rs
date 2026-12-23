@@ -60,8 +60,8 @@ static CLAIMED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// dropped: two timer threads on the same CPU would starve each other.
 pub struct CpuClaim {
     layout: CoreLayout,
-    /// CPUs that share the physical core of the timer and are left idle, so
-    /// that nothing slows it down.
+    /// CPUs that share the physical core of the timer. No thread of a test runs
+    /// on them, because it would slow the timer down.
     kept_free: Vec<usize>,
     topology: Topology,
     claimed: &'static Mutex<Vec<usize>>,
@@ -152,7 +152,7 @@ impl CpuClaim {
 
         if let Some(reason) = &topology.unknown_because {
             line(format_args!(
-                "the topology is unknown, using CPUs in numeric order: {reason}"
+                "the topology is unknown, so every CPU counts as a core: {reason}"
             ));
         }
         for domain in &topology.domains {
@@ -194,7 +194,7 @@ impl CpuClaim {
 
         if !self.kept_free.is_empty() {
             line(format_args!(
-                "idle: {}, on the physical core of the timer",
+                "not used: {}, on the physical core of the timer",
                 format_cpu_list(&self.kept_free)
             ));
         }
@@ -205,6 +205,11 @@ impl CpuClaim {
             line(format_args!(
                 "the timer shares its physical core with workers on {}, which makes requests late",
                 format_cpu_list(&slowing)
+            ));
+        }
+        if let Some(cpu) = layout.coordinator.filter(|cpu| timer_core.contains(cpu)) {
+            line(format_args!(
+                "the timer shares its physical core with the coordinator on {cpu}"
             ));
         }
         let shares = |cpu: &usize| {
@@ -838,7 +843,7 @@ mod tests {
         assert_eq!(
             claim.describe(),
             "CPU layout: timer=2:workers=3,6:coordinator=7\n  \
-             the topology is unknown, using CPUs in numeric order: no files"
+             the topology is unknown, so every CPU counts as a core: no files"
         );
     }
 
@@ -876,7 +881,14 @@ mod tests {
              L3 cache of CPUs 0-3,32-35, node 0 of socket 0: timer 0, workers 1-3\n  \
              L3 cache of CPUs 4-7,36-39, node 0 of socket 0: workers 4-7\n  \
              L3 cache of CPUs 8-11,40-43, node 1 of socket 0: workers 8, coordinator 9\n  \
-             idle: 32, on the physical core of the timer"
+             not used: 32, on the physical core of the timer"
+        );
+        assert_eq!(
+            describe(fixtures::small(4), 2),
+            "CPU layout: timer=0:workers=2-3:coordinator=1\n  \
+             L3 cache of CPUs 0-3, node 0 of socket 0: timer 0, workers 2-3, coordinator 1\n  \
+             the timer shares its physical core with the coordinator on 1\n  \
+             2 of 2 workers share a physical core with another one"
         );
         assert_eq!(
             describe(fixtures::small(4), 5),

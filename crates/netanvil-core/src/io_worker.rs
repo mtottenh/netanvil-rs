@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use netanvil_types::target::Targets;
 use netanvil_types::{
     EventRecorder, ExecutionError, ExecutionResult, MetricsCollector, MetricsSnapshot,
     RequestContext, RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
@@ -291,6 +292,8 @@ where
         // Set once dispatch has stopped.
         let mut drain_deadline: Option<Instant> = None;
         let mut aborted = false;
+        // Not passed on to the executor yet.
+        let mut new_targets: Option<Targets> = None;
 
         loop {
             if let Some(payload) = self.tasks.take_failure() {
@@ -310,7 +313,7 @@ where
                         next_report = at + config.metrics_interval.mul_f64(0.9);
                     }
                     WorkerControl::UpdateTargets(targets) => {
-                        self.executor.update_targets(&targets);
+                        new_targets = Some(targets.clone());
                         self.generator.update_targets(targets);
                     }
                     WorkerControl::UpdateMetadata(headers) => {
@@ -360,6 +363,11 @@ where
 
             // Only take on more once everything started earlier has actually run.
             if self.tasks.all_started() {
+                // Until then, a request to an old target could still make the
+                // executor open a connection to it, and keep that.
+                if let Some(targets) = new_targets.take() {
+                    self.executor.update_targets(&targets);
+                }
                 for _ in 0..MAX_BATCH {
                     let Some(request) = inbox.try_request() else {
                         break;
@@ -371,7 +379,7 @@ where
                 }
             }
 
-            if inbox.has_request() {
+            if inbox.has_request() || new_targets.is_some() {
                 yield_now().await;
             } else {
                 let warmup_end = self.measure_from.filter(|_| self.warming_up);

@@ -163,6 +163,8 @@ pub trait RequestExecutor {
 
     /// The targets of the test changed. Requests to other targets may still be
     /// running; what the executor keeps open for later ones can be closed.
+    /// Every `execute` for a request made before the change has been polled at
+    /// least once by then.
     fn update_targets(&self, _targets: &Targets) {}
 
     /// Return the packet counter source shared with this executor.

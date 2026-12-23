@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use netanvil_core::{progress, ProgressUpdate, TestResult};
 use netanvil_proto::{MetricsView, TestStatus};
-use netanvil_types::{PacketCounterDeltas, Protocol};
+use netanvil_types::Protocol;
 
 /// Shared state between the coordinator and HTTP server.
 /// Written by the coordinator's on_progress callback, read by GET endpoints.
@@ -113,12 +113,7 @@ impl SharedState {
             return;
         };
         metrics.set_counts(&result.counts);
-        metrics.set_packets(&PacketCounterDeltas {
-            sent: result.packets_sent,
-            received: result.packets_received,
-            lost: result.packets_lost,
-            given_up: result.packets_given_up,
-        });
+        metrics.set_packets(&result.packets());
         let latencies = &result.histograms.response_time;
         metrics.latency_buckets = progress::latency_buckets(latencies);
         metrics.latency_sum_ns = progress::latency_sum_ns(latencies);

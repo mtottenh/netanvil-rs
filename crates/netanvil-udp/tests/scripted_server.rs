@@ -942,3 +942,42 @@ async fn all_is_lost_at_a_dead_server_also_with_few_sockets() {
     assert_eq!(packets.lost, packets.sent - given_up);
     assert!(packets.lost >= 8, "{packets:?}");
 }
+
+/// A duplicate can arrive while the next request waits, and hide that its reply
+/// is lost. Raw datagrams do not tell, but there are too many replies.
+#[compio::test]
+async fn loss_that_duplicates_may_hide_is_within_the_range() {
+    for (matching, least_surplus) in [(UdpMatching::Raw, 30), (UdpMatching::Sequenced, 0)] {
+        let (tx, rx) = std::sync::mpsc::channel::<(Instant, UdpSocket, Vec<u8>, SocketAddr)>();
+        std::thread::spawn(move || {
+            for (due, socket, data, peer) in rx {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                socket.send_to(&data, peer).unwrap();
+            }
+        });
+        let server = serve(move |s, peer, data, index| {
+            if index % 10 != 9 {
+                s.send_to(data, peer).unwrap();
+                let due = Instant::now() + Duration::from_millis(5);
+                let again = (due, s.try_clone().unwrap(), data.to_vec(), peer);
+                tx.send(again).unwrap();
+            }
+        });
+        let executor = executor(matching, 100);
+        let spec = spec(server.addr, b"ping");
+        for i in 0..100 {
+            run(&executor, &spec).await;
+            // Before the duplicate arrives, or after it.
+            let pause = if i % 2 == 0 { 1 } else { 10 };
+            compio::time::sleep(Duration::from_millis(pause)).await;
+        }
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        let loss = packets.loss().unwrap();
+        assert!(loss.min <= 0.1 && loss.max >= 0.1, "{packets:?}");
+        assert!(packets.surplus >= least_surplus, "{packets:?}");
+        if matching == UdpMatching::Sequenced {
+            assert_eq!((packets.lost, packets.surplus), (10, 0));
+        }
+    }
+}

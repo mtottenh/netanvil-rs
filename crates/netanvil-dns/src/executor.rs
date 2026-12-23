@@ -205,7 +205,9 @@ impl DnsExecutor {
         attempt: &Attempt,
     ) -> Result<(Response, Vec<u8>, Lease<SocketAddr, ExclusiveSocket>), ExecutionError> {
         let mut lease = self.sockets.acquire(spec.server, attempt).await?;
-        let ExclusiveSocket { socket, waiting } = lease.conn();
+        let ExclusiveSocket {
+            socket, waiting, ..
+        } = lease.conn();
         let BufResult(result, query) = socket.send(query).await;
         attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
         let sent = self.counter.sent(attempt);

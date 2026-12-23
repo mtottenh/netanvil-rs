@@ -72,6 +72,9 @@ pub struct TestResult {
     /// Whether they would have been answered is not known. Each of these
     /// requests is an error of the client.
     pub packets_given_up: u64,
+    /// Replies more than there were requests, in UDP tests that match replies
+    /// by socket. Each may have been taken for the reply to a lost datagram.
+    pub packets_surplus: u64,
     /// The fraction of datagrams without a reply, among those that were
     /// answered, lost or given up. `None` if there are none, as in tests of
     /// other protocols.
@@ -145,6 +148,7 @@ impl TestResult {
             packets_received: packets.received,
             packets_lost: packets.lost,
             packets_given_up: packets.given_up,
+            packets_surplus: packets.surplus,
             packet_loss: packets.loss(),
             request_rate: counts.requests as f64 / secs,
             error_rate: counts.error_rate(),
@@ -168,6 +172,7 @@ impl TestResult {
             received: self.packets_received,
             lost: self.packets_lost,
             given_up: self.packets_given_up,
+            surplus: self.packets_surplus,
         }
     }
 

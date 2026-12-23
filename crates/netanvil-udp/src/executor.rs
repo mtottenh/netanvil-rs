@@ -217,7 +217,10 @@ impl RequestExecutor for UdpExecutor {
     type PacketSource = UdpPacketSource;
 
     fn packet_counter_source(&self) -> Option<UdpPacketSource> {
-        Some(UdpPacketSource(self.tracker.clone()))
+        Some(UdpPacketSource {
+            tracker: self.tracker.clone(),
+            surplus_replies: self.exclusive.surplus_replies().clone(),
+        })
     }
 
     async fn execute(&self, spec: &UdpRequestSpec, context: &RequestContext) -> ExecutionResult {
@@ -262,7 +265,9 @@ impl UdpExecutor {
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
         let mut lease = self.exclusive.acquire(spec.target, attempt).await?;
-        let ExclusiveSocket { socket, waiting } = lease.conn();
+        let ExclusiveSocket {
+            socket, waiting, ..
+        } = lease.conn();
 
         let datagram = Datagram::new(&self.tracker, attempt);
         self.send(socket, None, &spec.payload, attempt)

@@ -1,5 +1,6 @@
 //! Sockets for UDP requests that need one of their own.
 
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::rc::Rc;
@@ -24,12 +25,17 @@ pub struct ExclusiveSocket {
     pub socket: UdpSocket,
     /// The requests to the same target that wait for a reply.
     pub waiting: Rc<Waiting>,
+    surplus_replies: Rc<Cell<u64>>,
 }
 
 impl Reusable for ExclusiveSocket {
     fn is_reusable(&self) -> bool {
         // A queued datagram is a second reply to an earlier request.
-        probe(&self.socket) == SocketState::Quiet
+        let state = probe(&self.socket);
+        if state == SocketState::Readable {
+            self.surplus_replies.set(self.surplus_replies.get() + 1);
+        }
+        state == SocketState::Quiet
     }
 
     fn close(self) -> Option<Closing> {
@@ -46,6 +52,7 @@ pub struct UdpSockets {
     pool: Pool<SocketAddr, ExclusiveSocket>,
     reclaimer: Reclaimer,
     loss_timeout: Duration,
+    surplus_replies: Rc<Cell<u64>>,
 }
 
 impl UdpSockets {
@@ -65,7 +72,16 @@ impl UdpSockets {
             }),
             reclaimer: Reclaimer::new(loss_timeout),
             loss_timeout,
+            surplus_replies: Rc::default(),
         }
+    }
+
+    /// Counts the replies that were found on a socket whose request had been
+    /// answered already. A duplicate that arrives while the next request waits
+    /// is taken for the reply to that one. Its real reply is then the one that
+    /// is found, or if that is lost, nobody will know.
+    pub fn surplus_replies(&self) -> &Rc<Cell<u64>> {
+        &self.surplus_replies
     }
 
     /// Decides which requests have to give up. Requests that share a socket
@@ -91,6 +107,7 @@ impl UdpSockets {
         Ok(vacancy.fill(ExclusiveSocket {
             socket: socket.map_err(classify_connect)?,
             waiting: self.reclaimer.waiting(target),
+            surplus_replies: self.surplus_replies.clone(),
         }))
     }
 

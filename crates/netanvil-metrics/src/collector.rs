@@ -440,6 +440,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             packets_received: pkt_deltas.received,
             packets_lost: pkt_deltas.lost,
             packets_given_up: pkt_deltas.given_up,
+            packets_surplus: pkt_deltas.surplus,
             // Stamped by the I/O worker before sending, like some of the counts.
             in_flight_count: 0,
             in_flight_capacity: 0,

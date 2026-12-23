@@ -79,6 +79,8 @@ pub struct MetricsSnapshot {
     /// Protocol-level messages the client stopped waiting for too early to
     /// tell whether a response would have come.
     pub packets_given_up: u64,
+    /// Protocol-level responses more than there were messages.
+    pub packets_surplus: u64,
     /// Current in-flight request count at snapshot time.
     pub in_flight_count: u64,
     /// Per-core in-flight capacity (0 = unlimited).
@@ -106,12 +108,17 @@ impl MetricsSnapshot {
 /// Returned by [`PacketCounterSource::take_packet_deltas()`] for protocols
 /// that track packet-level statistics (UDP loss, TCP retransmits, etc.).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PacketCounterDeltas {
     pub sent: u64,
     pub received: u64,
     pub lost: u64,
     /// The client stopped waiting too early to tell whether these are lost.
     pub given_up: u64,
+    /// Replies that arrived in addition to the one that was expected, where it
+    /// is not possible to tell which is which. As many may have been taken for
+    /// the reply to a message that was really lost.
+    pub surplus: u64,
 }
 
 impl PacketCounterDeltas {
@@ -123,7 +130,7 @@ impl PacketCounterDeltas {
         let share = |n: u64| n as f64 / ended as f64;
         (ended > 0).then(|| LossRange {
             min: share(self.lost),
-            max: share(self.lost + self.given_up),
+            max: share(self.lost + self.given_up + self.surplus.min(self.received)),
         })
     }
 
@@ -135,6 +142,9 @@ impl PacketCounterDeltas {
         if self.given_up > 0 {
             text += &format!("; gave up early on {}", self.given_up);
         }
+        if self.surplus > 0 {
+            text += &format!("; {} surplus replies may hide more", self.surplus);
+        }
         Some(text + ")")
     }
 }
@@ -145,16 +155,19 @@ impl std::ops::AddAssign for PacketCounterDeltas {
         self.received += other.received;
         self.lost += other.lost;
         self.given_up += other.given_up;
+        self.surplus += other.surplus;
     }
 }
 
 /// Bounds of a packet loss ratio. They differ if the client gave up on
-/// messages that may or may not have been answered later.
+/// messages that may or may not have been answered later, or got more replies
+/// than it can attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LossRange {
-    /// If all messages that were given up would have been answered.
+    /// If all messages that were given up would have been answered, and every
+    /// reply was to the message it was attributed to.
     pub min: f64,
-    /// If none of them would.
+    /// If none of them would, and surplus replies took the place of lost ones.
     pub max: f64,
 }
 
@@ -441,6 +454,7 @@ mod tests {
             received,
             lost,
             given_up,
+            surplus: 0,
         };
         let text = |p: PacketCounterDeltas| p.describe_loss();
         assert_eq!(text(packets(0, 0, 0)), None);
@@ -457,5 +471,16 @@ mod tests {
             packets(8, 1, 1).loss(),
             Some(LossRange { min: 0.1, max: 0.2 })
         );
+
+        // At most as many losses are hidden as there are replies too many.
+        let surplus = |received, surplus| PacketCounterDeltas {
+            surplus,
+            ..packets(received, 10, 0)
+        };
+        assert_eq!(
+            text(surplus(90, 5)).unwrap(),
+            "10.00% to 15.00% (10 of 100 datagrams got no reply; 5 surplus replies may hide more)"
+        );
+        assert_eq!(surplus(90, 500).loss().unwrap().max, 1.0);
     }
 }

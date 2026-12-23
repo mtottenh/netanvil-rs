@@ -7,6 +7,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use compio::driver::ProactorBuilder;
+use compio::runtime::{Runtime, RuntimeBuilder};
 use netanvil_metrics::{
     AggregateMetrics, CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
 };
@@ -639,6 +641,20 @@ fn prepare_worker_thread(core_id: usize, cpu: Option<usize>) {
     }
 }
 
+/// Create a runtime with these options, or without them if the kernel does not
+/// know them.
+///
+/// A worker asks for completions all the time. With `coop_taskrun` (Linux 5.19),
+/// the kernel has them ready when it does, and no longer interrupts the worker
+/// for each one.
+fn build_runtime(options: &ProactorBuilder) -> std::io::Result<Runtime> {
+    let build = |options: ProactorBuilder| RuntimeBuilder::new().with_proactor(options).build();
+    build(options.clone()).or_else(|error| {
+        tracing::debug!("io_uring without cooperative task running: {error}");
+        build(ProactorBuilder::new())
+    })
+}
+
 /// Body of an I/O worker thread: build the core-local pipeline and run it.
 fn run_worker<E, F>(
     pipeline: &Pipeline<E, F>,
@@ -652,8 +668,7 @@ where
 {
     let config = &pipeline.config;
     let core_id = worker.core_id;
-    let runtime = compio::runtime::RuntimeBuilder::new()
-        .build()
+    let runtime = build_runtime(ProactorBuilder::new().coop_taskrun(true).taskrun_flag(true))
         .map_err(|e| format!("cannot create the I/O runtime: {e}"))?;
 
     runtime.block_on(async {
@@ -865,6 +880,17 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kernel_that_does_not_know_an_option_gets_the_defaults() {
+        // On its own, this is invalid on every kernel.
+        let mut options = ProactorBuilder::new();
+        options.taskrun_flag(true);
+        let result = RuntimeBuilder::new().with_proactor(options.clone()).build();
+        assert!(result.is_err());
+        let runtime = build_runtime(&options).unwrap();
+        assert_eq!(runtime.block_on(async { 7 }), 7);
+    }
     use netanvil_types::NextRequest;
 
     #[test]

@@ -1443,6 +1443,10 @@ pub struct SetpointConstraintConfig {
 /// In JSON, `{"kp": .., "ki": .., "kd": ..}` selects `Manual` (`kd` may be
 /// omitted) and `{"autotune_duration": .., "smoothing": ..}` or `{}` selects
 /// `Auto`. Any other field, or a mix of the two, is an error.
+///
+/// `kp` = 0.05 and `ki` = 0.005 are steady for the latency of a queue near its
+/// capacity, at the price of about `ln(factor) / ki` seconds to raise the rate by
+/// a factor. Several times higher gains make the rate of a queue oscillate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, try_from = "RawGains")]
 pub enum GainsConfig {
@@ -1461,10 +1465,11 @@ pub enum GainsConfig {
     },
     Manual {
         /// Dimensionless: change in ln(rate) per unit of relative error. With
-        /// 0.3, a metric that moves 10% of the target away changes the rate 3%.
+        /// 0.05, a metric that moves 10% of the target away changes the rate by
+        /// 0.5%.
         kp: f64,
-        /// Per second: with 0.02, a metric 10% below target raises the rate by
-        /// 0.2% every second. Must be positive, or the target is never reached.
+        /// Per second: with 0.005, a metric 10% below target raises the rate by
+        /// 0.05% every second. Must be positive, or the target is never reached.
         ki: f64,
         /// Seconds: change in ln(rate) per unit of relative error per second.
         /// 0 is a good default; the metrics are noisy.

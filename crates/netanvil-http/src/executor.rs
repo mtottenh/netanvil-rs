@@ -44,6 +44,14 @@ const MAX_DECLINED: u32 = 32;
 /// this adds to the configured load, so there are only two more attempts.
 const REFUSED_BACKOFF: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(100)];
 
+/// Room for the headers that `exchange` and `address` add.
+const ADDED_HEADERS: usize = 3;
+/// Usually enough for the headers of a response as well.
+const MIN_HEADERS: usize = 12;
+/// Limits on the memory of header maps kept for the next requests.
+const MAX_KEPT_HEADERS: usize = 100;
+const MAX_KEPT_MAPS: usize = 256;
+
 /// HTTP executor on hyper's connections over compio sockets.
 ///
 /// Each core has its own, with its own connections. The executor opens them
@@ -58,6 +66,9 @@ pub struct HttpExecutor {
     urls: RefCell<HashMap<String, Rc<Target>>>,
     deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
+    /// Emptied, for the next requests. hyper stores the headers of an HTTP/1
+    /// response in the map that those of its request came in.
+    header_maps: RefCell<Vec<HeaderMap>>,
 }
 
 /// Scheme and authority. Targets that differ in either share no connections.
@@ -113,6 +124,7 @@ impl HttpExecutor {
             origins: RefCell::default(),
             urls: RefCell::default(),
             tasks,
+            header_maps: RefCell::default(),
         }
     }
 
@@ -238,7 +250,7 @@ impl HttpExecutor {
         spec: &HttpRequestSpec,
         progress: &Progress,
     ) -> Result<(Response<Incoming>, Conn), ExecutionError> {
-        let mut request = build_request(spec)?;
+        let mut request = self.build_request(spec)?;
         let origin = &target.origin;
         let asks_to_close = asks_to_close(request.headers());
         let mut declined = 0;
@@ -267,12 +279,12 @@ impl HttpExecutor {
                 // The server closed the idle connection just before it was
                 // picked. That is a normal part of keep-alive, not a failure
                 // of this request.
-                Retry::Unsent if is_reused => build_request(spec)?,
+                Retry::Unsent if is_reused => self.build_request(spec)?,
                 // The same for HTTP/2, where the server can also say so after
                 // the request was sent.
                 Retry::Declined if declined < MAX_DECLINED => {
                     declined += 1;
-                    build_request(spec)?
+                    self.build_request(spec)?
                 }
                 Retry::Declined => return Err(error::declined_repeatedly(&error)),
                 Retry::Refused => {
@@ -282,16 +294,42 @@ impl HttpExecutor {
                     // Other requests may use the connection meanwhile.
                     drop(conn);
                     compio::time::sleep(*delay).await;
-                    build_request(spec)?
+                    self.build_request(spec)?
                 }
                 Retry::Unsent | Retry::No => return Err(error),
             };
         }
     }
 
+    fn build_request(&self, spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> {
+        let body = spec.body.clone().unwrap_or_default();
+        let mut request = Request::new(Full::new(body));
+        *request.method_mut() = spec.method.clone();
+        let shared = spec.shared_headers.as_deref();
+        let count = spec.headers.len() + shared.map_or(0, HeaderMap::len);
+        let mut headers = self.header_maps.borrow_mut().pop().unwrap_or_default();
+        headers
+            .try_reserve(MIN_HEADERS.max(count + ADDED_HEADERS))
+            .map_err(|_| error::invalid_request("too many headers"))?;
+        parse_headers(&spec.headers, &mut headers)?;
+        for (name, value) in shared.into_iter().flatten() {
+            headers.append(name, value.clone());
+        }
+        *request.headers_mut() = headers;
+        Ok(request)
+    }
+
+    fn keep_header_map(&self, mut headers: HeaderMap) {
+        let mut kept = self.header_maps.borrow_mut();
+        if headers.capacity() <= MAX_KEPT_HEADERS && kept.len() < MAX_KEPT_MAPS {
+            headers.clear();
+            kept.push(headers);
+        }
+    }
+
     async fn receive(
         &self,
-        response: Response<Incoming>,
+        mut response: Response<Incoming>,
         is_head: bool,
         progress: &Progress,
     ) -> Result<(), ExecutionError> {
@@ -312,6 +350,8 @@ impl HttpExecutor {
                 progress.capture_headers(headers.map(|(k, v)| text(k, v)).collect());
             }
         }
+
+        self.keep_header_map(std::mem::take(response.headers_mut()));
 
         // The headers of these describe a body that is not there. Without this,
         // an empty one would be compared with its checksum.
@@ -382,25 +422,6 @@ impl RequestExecutor for HttpExecutor {
             keep
         });
     }
-}
-
-/// Room for the headers that `exchange` and `address` add.
-const ADDED_HEADERS: usize = 3;
-
-fn build_request(spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> {
-    let body = spec.body.clone().unwrap_or_default();
-    let mut request = Request::new(Full::new(body));
-    *request.method_mut() = spec.method.clone();
-    let shared = spec.shared_headers.as_deref();
-    let count = spec.headers.len() + shared.map_or(0, HeaderMap::len);
-    let mut headers = HeaderMap::try_with_capacity(count + ADDED_HEADERS)
-        .map_err(|_| error::invalid_request("too many headers"))?;
-    parse_headers(&spec.headers, &mut headers)?;
-    for (name, value) in shared.into_iter().flatten() {
-        headers.append(name, value.clone());
-    }
-    *request.headers_mut() = headers;
-    Ok(request)
 }
 
 /// Add `headers` to the `parsed` ones.

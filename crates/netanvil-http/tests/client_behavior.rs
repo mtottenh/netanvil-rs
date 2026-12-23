@@ -227,7 +227,7 @@ fn configured_headers_follow_those_of_the_request() {
     let server = raw_server(move |_, mut stream| {
         while let Some(head) = read_request(&stream) {
             seen_tx.send(head.to_ascii_lowercase()).unwrap();
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nx-c: 1\r\ncontent-length: 0\r\n\r\n");
         }
     });
     let headers = |list: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -262,7 +262,9 @@ fn configured_headers_follow_those_of_the_request() {
         assert!(error.to_string().contains("too many headers"), "{error}");
         transformer.update_metadata(headers(&[]));
         assert_ok(&send(&executor, request()).await);
-        assert!(!seen.recv().unwrap().contains("example.com"));
+        // Nothing is left of earlier requests and responses.
+        let head = seen.recv().unwrap();
+        assert!(!head.contains("x-b") && !head.contains("x-c"), "{head}");
     });
 }
 

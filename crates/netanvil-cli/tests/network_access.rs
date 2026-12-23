@@ -759,6 +759,7 @@ fn a_leader_cannot_choose_files_of_an_agent() {
             control_trace: Some("trace.jsonl".into()),
             ..Default::default()
         },
+        planned_load: None,
     };
     let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
     assert_eq!(status, 400, "{answer}");

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
-use netanvil_runner::Hooks;
-use netanvil_types::{NetAnvilError, NodeId, NodeState, SubmissionPolicy, TestConfig};
+use netanvil_runner::{Hooks, Machine};
+use netanvil_types::{NetAnvilError, NodeId, NodeState, PlannedLoad, SubmissionPolicy, TestConfig};
 
 use crate::progress::Progress;
 
@@ -59,6 +59,8 @@ pub(crate) struct Test {
     pub progress: Progress,
     /// Why this node ended the test, if it did so on its own account.
     abandoned_because: Option<String>,
+    /// Limits of this machine that matter for the test.
+    pub warnings: Vec<String>,
     /// Present once finished.
     pub outcome: Option<Outcome>,
 }
@@ -280,7 +282,7 @@ impl Agent {
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(&config)?;
-        let launched = self.launch(config, None)?;
+        let launched = self.launch(config, None, None)?;
         let mut guard = AbandonOnDrop {
             agent: self,
             number: Some(launched.number),
@@ -295,12 +297,13 @@ impl Agent {
     pub fn prepare(
         &self,
         config: TestConfig,
+        load: Option<PlannedLoad>,
         test: TestRef,
         lease: Duration,
     ) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(&config)?;
-        let launched = self.launch(config, Some(Owner::new(test, lease)))?;
+        let launched = self.launch(config, load, Some(Owner::new(test, lease)))?;
         let number = launched.number;
         let agent = self.clone();
         tokio::spawn(async move {
@@ -361,7 +364,13 @@ impl Agent {
         }
     }
 
-    fn launch(&self, mut config: TestConfig, owner: Option<Owner>) -> Result<Launched, StartError> {
+    /// `load` is known for a test whose rate is not in its configuration.
+    fn launch(
+        &self,
+        mut config: TestConfig,
+        load: Option<PlannedLoad>,
+        owner: Option<Owner>,
+    ) -> Result<Launched, StartError> {
         let (command_tx, command_rx) = flume::unbounded();
         let (ready_tx, ready_rx) = flume::bounded(1);
         let (error_tx, error_rx) = flume::bounded(1);
@@ -401,6 +410,7 @@ impl Agent {
                 last_seq: 0,
                 progress: progress.clone(),
                 abandoned_because: None,
+                warnings: Vec::new(),
                 outcome: None,
             });
             (node.tests_started, node.shared_state.clone())
@@ -432,14 +442,15 @@ impl Agent {
                 hooks = hooks.start_gate(gate);
             }
             // False if the test was abandoned while it was loading.
-            let begin_run = || match agent.lock().unfinished(number) {
+            let begin_run = |warnings: &[String]| match agent.lock().unfinished(number) {
                 Some(test) => {
                     test.loading = false;
+                    test.warnings = warnings.to_vec();
                     true
                 }
                 None => false,
             };
-            let Some(result) = run_unless_abandoned(config, hooks, begin_run) else {
+            let Some(result) = run_unless_abandoned(config, load, hooks, begin_run) else {
                 return;
             };
             if let Ok(result) = &result {
@@ -501,6 +512,9 @@ impl Agent {
             ),
         };
         if let Some(test) = self.lock().unfinished(number) {
+            if let Some(result) = &outcome.result {
+                test.warnings.clone_from(&result.warnings);
+            }
             test.finish(outcome);
         }
         // Only now, so that a client told of a failure finds the node idle.
@@ -525,19 +539,23 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
-/// Prepare and run a test. `begin_run` is asked in between; `None` means that
-/// it said no.
+/// Prepare and run a test. `begin_run` is asked in between and gets the warnings
+/// about this machine; `None` means that it said no.
 ///
 /// A panic becomes an error: an agent has to survive whatever a configuration
 /// provokes and be ready for the next test.
 fn run_unless_abandoned(
     config: TestConfig,
+    load: Option<PlannedLoad>,
     hooks: Hooks,
-    begin_run: impl FnOnce() -> bool,
+    begin_run: impl FnOnce(&[String]) -> bool,
 ) -> Option<netanvil_types::Result<TestResult>> {
-    let run = || match netanvil_runner::prepare(config) {
-        Err(e) => Some(Err(e)),
-        Ok(test) => begin_run().then(|| test.run(hooks)),
+    let run = || {
+        let load = load.unwrap_or_else(|| config.planned_load());
+        match netanvil_runner::prepare_on(&Machine::this(), config, load) {
+            Err(e) => Some(Err(e)),
+            Ok(test) => begin_run(test.warnings()).then(|| test.run(hooks)),
+        }
     };
     // Unwind safety: the closure and its hooks share the node and the live
     // metrics with the server. Both are behind mutexes that are only held to
@@ -564,11 +582,12 @@ mod tests {
             targets: vec!["http://127.0.0.1:9".into()],
             ..Default::default()
         };
-        let outcome = run_unless_abandoned(config.clone(), Hooks::new(), || panic!("boom {}", 1));
+        let outcome =
+            run_unless_abandoned(config.clone(), None, Hooks::new(), |_| panic!("boom {}", 1));
         let error = outcome.unwrap().unwrap_err().to_string();
         assert!(error.contains("boom 1"), "{error}");
 
-        assert!(run_unless_abandoned(config, Hooks::new(), || false).is_none());
+        assert!(run_unless_abandoned(config, None, Hooks::new(), |_| false).is_none());
     }
 
     #[test]
@@ -585,7 +604,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            agent.launch(config, None),
+            agent.launch(config, None, None),
             Ok(Launched { number: 1, .. })
         ));
         assert!(agent.lock().unfinished(2).is_none());

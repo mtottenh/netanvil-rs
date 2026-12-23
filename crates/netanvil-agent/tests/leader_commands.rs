@@ -73,6 +73,7 @@ impl Agent {
             test: test_ref(id),
             lease_ms: lease.as_millis() as u64,
             config: config.clone(),
+            planned_load: None,
         };
         self.heard.set(0);
         self.command("prepare", &request)

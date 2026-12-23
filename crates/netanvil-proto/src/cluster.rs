@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
 use netanvil_types::{
-    HeaderCounts, NodeInfo, PacketCounterDeltas, SaturationInfo, SignalValues, TestConfig,
+    HeaderCounts, NodeInfo, PacketCounterDeltas, PlannedLoad, SaturationInfo, SignalValues,
+    TestConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +144,10 @@ pub struct PrepareRequest {
     pub test: TestRef,
     pub lease_ms: u64,
     pub config: TestConfig,
+    /// What this agent is probably going to have to do, for it to compare with
+    /// its machine. Without it, it cannot warn about that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_load: Option<PlannedLoad>,
 }
 
 /// `start` and `rate`: generate load at this rate from now on.
@@ -235,6 +240,10 @@ pub struct TestReport {
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Limits of the agent's machine that matter for the test. All that are
+    /// known by now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// I/O workers that run the test.
     pub workers: usize,
     /// Missing until the first measurement window has ended.

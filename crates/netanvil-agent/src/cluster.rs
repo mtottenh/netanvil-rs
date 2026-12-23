@@ -107,7 +107,7 @@ async fn prepare(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::
     tracing::info!(test = %request.test, "preparing a test for a leader");
     let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
     agent
-        .prepare(request.config, request.test, lease)
+        .prepare(request.config, request.planned_load, request.test, lease)
         .map_err(|e| match e {
             StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
             StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
@@ -182,6 +182,7 @@ async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
             false => test.phase,
         },
         error: test.outcome.as_ref().and_then(|o| o.error.clone()),
+        warnings: test.warnings.clone(),
         workers: test.workers,
         window: test.progress.latest(),
     }))

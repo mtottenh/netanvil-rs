@@ -124,6 +124,9 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
                 if let Some(error) = &node.error {
                     eprintln!("      {}: {error}", node.status);
                 }
+                for warning in &node.warnings {
+                    eprintln!("      warning: {warning}");
+                }
             }
             eprintln!("────────────────────────────────");
         }

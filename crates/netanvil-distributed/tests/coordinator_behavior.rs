@@ -425,6 +425,7 @@ impl NodeClient for Cluster {
                     _ => phase,
                 },
                 error: failed.then(|| "out of memory".into()),
+                warnings: Vec::new(),
                 workers: a.workers,
                 window: a.window(),
             })

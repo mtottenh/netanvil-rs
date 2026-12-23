@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use common::{http_test, run_test};
 use netanvil_core::{Report, WorkerCommand};
 use netanvil_types::{
-    ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec,
+    ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
     TimingBreakdown,
 };
@@ -493,8 +493,21 @@ fn commands_sent_during_setup_take_effect() {
         .on_progress(|progress| assert_eq!(progress.target_rps, 0.0))
         .run()
         .unwrap();
-    // The initial rate applies until the timer thread sees the command.
-    assert!(result.total_requests < 100);
+    assert_eq!(result.total_requests, 0);
+}
+
+/// Like on an agent, which gets its rate from the leader.
+#[test]
+fn a_rate_that_was_held_before_the_start_applies_from_the_start() {
+    let (tx, rx) = flume::unbounded();
+    tx.send(WorkerCommand::Hold(HoldCommand::Hold(100.0)))
+        .unwrap();
+    let result = http_test(one_second_at(0.0), |_| MockExecutor::instant())
+        .external_commands(rx)
+        .run()
+        .unwrap();
+    let dropped = result.saturation.backpressure_drops;
+    assert_eq!(result.total_requests + dropped, 100);
 }
 
 // ---------------------------------------------------------------------------

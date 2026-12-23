@@ -23,7 +23,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rhai::{
-    CallFnOptions, Dynamic, Engine, EvalAltResult, FuncArgs, Map, OptimizationLevel, Scope, AST,
+    CallFnOptions, Dynamic, Engine, EvalAltResult, FuncArgs, ImmutableString, Map,
+    NativeCallContext, OptimizationLevel, Scope, AST,
 };
 
 use netanvil_types::PluginLimits;
@@ -193,6 +194,11 @@ impl Script {
         // It would wait without looking at the watch.
         engine.register_fn("sleep", |_: i64| refuse_sleep());
         engine.register_fn("sleep", |_: f64| refuse_sleep());
+        // The original looks at the size of the result once it exists.
+        engine.register_fn("replace", replace::<ImmutableString, ImmutableString>);
+        engine.register_fn("replace", replace::<ImmutableString, char>);
+        engine.register_fn("replace", replace::<char, ImmutableString>);
+        engine.register_fn("replace", replace::<char, char>);
         let printed = Cell::new(0);
         engine.on_print(move |line| {
             if printed.get() < MAX_PRINTED_LINES {
@@ -346,6 +352,26 @@ impl Drop for Script {
 
 fn no_stack(e: std::io::Error) -> PluginError {
     PluginError::Rhai(format!("no memory for a stack: {e}"))
+}
+
+/// `text.replace(from, to)`, for strings and characters.
+fn replace<F: ToString, T: ToString>(
+    context: NativeCallContext,
+    text: &mut ImmutableString,
+    from: F,
+    to: T,
+) -> std::result::Result<(), Box<EvalAltResult>> {
+    let (from, to) = (from.to_string(), to.to_string());
+    let count = text.matches(from.as_str()).count();
+    let kept = text.len() - count * from.len();
+    if count.saturating_mul(to.len()).saturating_add(kept) > context.engine().max_string_size() {
+        let what = "Length of string".into();
+        return Err(EvalAltResult::ErrorDataTooLarge(what, context.position()).into());
+    }
+    if count > 0 {
+        *text = text.replace(from.as_str(), &to).into();
+    }
+    Ok(())
 }
 
 fn refuse_sleep() -> std::result::Result<(), Box<EvalAltResult>> {

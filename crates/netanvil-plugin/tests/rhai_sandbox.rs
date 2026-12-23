@@ -182,6 +182,26 @@ fn values_have_a_maximum_size() {
 /// Text that is as long as possible.
 const LONG: &str = "let s = \"a\"; s.pad(250000, \"a\");";
 
+/// The result is refused before it exists. It would have tens of gigabytes.
+#[test]
+fn replacing_text_cannot_exceed_the_maximum_size() {
+    for replace in ["\"a\", s", "'a', s", "\"\", s"] {
+        let error = run(&format!("{LONG} s.replace({replace}); #{{ url: \"\" }}")).unwrap_err();
+        assert!(error.contains("too large"), "{replace}: {error}");
+    }
+    for (replace, expected) in [
+        ("\"bc\", \"X\"", "aXaX"),
+        ("\"bc\", 'X'", "aXaX"),
+        ("'b', \"XY\"", "aXYcaXYc"),
+        ("'b', 'X'", "aXcaXc"),
+        ("\"\", \"-\"", "-a-b-c-a-b-c-"),
+        ("\"x\", \"y\"", "abcabc"),
+    ] {
+        let script = format!("let s = \"abcabc\"; s.replace({replace}); #{{ url: s }}");
+        assert_eq!(run(&script).unwrap(), expected, "{replace}");
+    }
+}
+
 const OUT_OF_MEMORY: &str = "not enough memory (the limit is 16 MiB, see --plugin-memory)";
 
 #[test]

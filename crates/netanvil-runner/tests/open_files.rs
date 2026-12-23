@@ -37,7 +37,7 @@ fn closed_connections_do_not_pile_up_during_a_test() {
     let hooks = Hooks::new().on_progress(move |_| seen.set(open_files()));
     let result = run(config, hooks).unwrap();
     assert!(result.total_requests > 200, "{}", result.total_requests);
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     // The runtime needs a few of its own; the rest is room for a slow server.
     let last = last.get();
     assert!(

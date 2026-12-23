@@ -139,7 +139,7 @@ fn engine_runs_constant_rate_test_with_correct_request_count() {
         "expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert!(
         result.request_rate > 100.0,
         "rate too low: {}",
@@ -188,7 +188,11 @@ fn engine_tracks_errors() {
     let result = run_test(config, |_| ErrorExecutor).unwrap();
 
     assert!(result.total_requests > 50);
-    assert_eq!(result.total_requests, result.total_errors);
+    assert_eq!(
+        result.total_requests, result.total_errors,
+        "{:?}",
+        result.counts
+    );
     assert_eq!(result.error_rate, Some(1.0));
     // Nothing that failed has a latency.
     assert_eq!((result.latency_p99, result.service_time_max), (None, None));
@@ -910,7 +914,7 @@ fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
     .run()
     .unwrap();
 
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert_eq!(result.saturation.server_signals, [ServerSignal::Unfinished]);
     assert_ne!(result.saturation.assessment, SaturationAssessment::Healthy);
     let ticks = seen.borrow();

@@ -154,8 +154,8 @@ fn an_agent_sends_what_the_cli_sends() {
             assert_eq!(agent.start_test(&run(&by_agent)), (200, "".into()));
             let result = agent.finish();
 
-            assert_eq!(cli.total_errors, 0, "{scheme}");
-            assert_eq!(result["total_errors"], 0, "{scheme}");
+            assert_eq!(cli.total_errors, 0, "{scheme}: {:?}", cli.counts);
+            assert_eq!(result["total_errors"], 0, "{scheme}: {result}");
             assert!(!by_cli.distinct().is_empty(), "{scheme}");
             assert_eq!(by_agent.distinct(), by_cli.distinct(), "{scheme}");
         }

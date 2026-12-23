@@ -32,7 +32,7 @@ fn finished_http_tests_leave_no_open_files() {
         };
         let result = run(config, Hooks::default()).unwrap();
         assert!(result.total_requests > 10);
-        assert_eq!(result.total_errors, 0);
+        assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     };
     // Whatever is only created once.
     run(ConnectionPolicy::KeepAlive);

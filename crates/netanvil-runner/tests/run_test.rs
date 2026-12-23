@@ -6,7 +6,7 @@ use std::time::Duration;
 use arrow_array::{Array, BooleanArray};
 use arrow_ipc::reader::StreamReader;
 use netanvil_core::{TestResult, WorkerCommand};
-use netanvil_runner::{prepare, run, Hooks};
+use netanvil_runner::{prepare, prepare_on, run, Hooks, Machine};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
@@ -805,4 +805,47 @@ fn requests_in_flight_are_known_while_nothing_completes() {
     let (in_flight, latency) = seen_rx.drain().last().unwrap();
     assert!(in_flight.unwrap() > 20, "{in_flight:?}");
     assert_eq!(latency, None);
+}
+
+/// What the kernel says before a test and what it says afterwards.
+#[test]
+fn a_result_tells_which_limits_of_the_machine_mattered() {
+    let _alone = alone();
+    let kernel = tempfile::tempdir().unwrap();
+    let write = |file: &str, content: &str| {
+        let path = kernel.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write("proc/sys/net/ipv4/ip_local_port_range", "40000 40009\n");
+    write("proc/self/cgroup", "0::/\n");
+    write("sys/fs/cgroup/cpu.max", "100000 100000\n");
+    write("sys/fs/cgroup/cpu.stat", "nr_periods 7\nnr_throttled 0\n");
+
+    let server = recording::http();
+    let mut config = config(&[format!("http://{}/", server.addr)], None);
+    config.duration = Duration::from_secs(60);
+    config.connections.max_connections_per_core = Some(20);
+    let load = config.planned_load();
+    let test = prepare_on(&Machine::at(kernel.path(), None), config, load).unwrap();
+    let before = test.warnings().to_vec();
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(before[0].contains("only has 10 local ports"), "{before:?}");
+
+    let (command_tx, command_rx) = flume::unbounded();
+    let (ready_tx, ready_rx) = flume::bounded(1);
+    let hooks = Hooks::new().commands(command_rx).ready(ready_tx);
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ready_rx.recv().unwrap();
+            write("sys/fs/cgroup/cpu.stat", "nr_periods 17\nnr_throttled 5\n");
+            command_tx.send(WorkerCommand::Stop).unwrap();
+        });
+        test.run(hooks).unwrap()
+    });
+    let [first, second] = &result.warnings[..] else {
+        panic!("{:?}", result.warnings)
+    };
+    assert_eq!(*first, before[0]);
+    assert!(second.contains("in 5 of 10 periods"), "{second}");
 }

@@ -180,6 +180,8 @@ struct Node {
     /// sending.
     lost: bool,
     error: Option<String>,
+    /// The error is one of the configuration.
+    invalid: bool,
     /// What it said about its machine. Logged already.
     warnings: Vec<String>,
     /// When the latest report arrived. No earlier than the moment from which
@@ -450,6 +452,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 accepted: false,
                 lost: false,
                 error: None,
+                invalid: false,
                 warnings: Vec::new(),
                 reported: Instant::now(),
                 reported_at_ms: 0,
@@ -648,8 +651,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                             node.reported = Instant::now();
                         }
                         Err(e) => {
-                            if matches!(e, NodeError::Refused { .. }) {
+                            if let NodeError::Refused { code, .. } = &e {
                                 node.phase = None;
+                                node.invalid |= *code == RefusalCode::Invalid;
                             }
                             node.fail(e.to_string());
                         }
@@ -688,6 +692,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             external_metrics_url: None,
             external_metrics_field: None,
             control_trace: None,
+            criteria: Vec::new(),
             ..self.config.clone()
         }
     }
@@ -732,9 +737,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     fn check_everyone_takes_part(&self) -> Result<()> {
         match self.failures() {
             None => Ok(()),
-            Some(failures) => Err(NetAnvilError::Other(format!(
-                "{failures} (the test was not started)"
-            ))),
+            Some(failures) => {
+                let why = format!("{failures} (the test was not started)");
+                // If an agent has another problem as well, the test may be fine.
+                let mut failed = self.nodes.iter().filter(|n| n.error.is_some());
+                Err(match failed.all(|n| n.invalid) {
+                    true => NetAnvilError::Config(why),
+                    false => NetAnvilError::Other(why),
+                })
+            }
         }
     }
 
@@ -1016,7 +1027,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.publish_agents();
     }
 
-    fn result(&self, elapsed: Duration) -> DistributedTestResult {
+    fn result(&mut self, elapsed: Duration) -> DistributedTestResult {
         let warmup = self.config.warmup_duration.unwrap_or_default();
         let nodes: Vec<NodeOutcome> = self
             .nodes
@@ -1063,13 +1074,23 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             header_counts,
             nodes,
             cancelled: self.cancelled,
-            error: self.failures().map(|failures| match self.incomplete_start {
-                true => {
-                    format!("{failures} (the test was stopped, as not every agent has started)")
-                }
-                false => failures,
-            }),
+            error: self.what_is_missing(&counts),
         }
+    }
+
+    fn what_is_missing(&mut self, counts: &Counts) -> Option<String> {
+        let mut missing: Vec<_> = self.failures().into_iter().collect();
+        if self.incomplete_start {
+            missing.push("the test was stopped, as not every agent has started".into());
+        }
+        if counts.event_log_drops > 0 {
+            missing.push(format!(
+                "{} requests are missing in the event logs of the agents",
+                counts.event_log_drops
+            ));
+        }
+        missing.extend(self.control.finish().err());
+        (!missing.is_empty()).then(|| missing.join("; "))
     }
 
     // --- Common --------------------------------------------------------------
@@ -1201,6 +1222,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         }
                     }
                     if let Some(e) = report.error {
+                        node.invalid |= report.invalid && node.error.is_none();
                         node.fail(e);
                     }
                 }
@@ -1358,7 +1380,7 @@ fn control_timing(test: &TestConfig) -> netanvil_core::ControlTiming {
         // The latest window that an agent can report ended up to one interval
         // ago, and the one in which the rate changed shows the old rate in part.
         metrics_delay: REPORT_INTERVAL * 2,
-        request_timeout: test.connections.request_timeout,
+        request_timeout: test.request_timeout(),
         test_duration: test.duration,
     }
 }
@@ -1403,7 +1425,7 @@ mod tests {
             duration: Duration::from_secs(600),
             ..Default::default()
         };
-        test.connections.request_timeout = Duration::from_secs(7);
+        test.connections.request_timeout = Some(Duration::from_secs(7));
         let timing = control_timing(&test);
         assert_eq!(timing.control_interval, Duration::from_secs(5));
         // Agents measure once per second, whatever the control interval.

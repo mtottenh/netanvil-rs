@@ -81,6 +81,16 @@ pub fn prepare_on(
     load: PlannedLoad,
 ) -> Result<PreparedTest> {
     config.validate()?;
+    if let (Some(url), Some(field)) = (&config.external_metrics_url, &config.external_metrics_field)
+    {
+        // Not part of the validation, as a leader does the polling itself and
+        // can do more.
+        netanvil_core::signal::HttpSignalPoller::new(url, field).map_err(|e| {
+            invalid(format!(
+                "external_metrics_url (--external-metrics-url): {e}"
+            ))
+        })?;
+    }
     tracing::debug!(
         protocol = %config.protocol_kind(),
         scheduler = ?config.scheduler,
@@ -101,7 +111,7 @@ pub fn prepare_on(
 }
 
 fn assemble_for_protocol(config: TestConfig) -> Result<Start> {
-    let timeout = config.connections.request_timeout;
+    let timeout = config.request_timeout();
     match config.protocol.clone() {
         None => prepare_http(config),
         Some(ProtocolConfig::Tcp(tcp)) => {
@@ -294,7 +304,8 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
                 .method
                 .parse()
                 .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
-            netanvil_http::generator_factory(config.targets.clone(), method)
+            let body = config.body.as_ref().map(|body| body.0.clone());
+            netanvil_http::generator_factory(config.targets.clone(), method, body)
         }
     };
     let transformers = netanvil_http::transformer_factory(
@@ -304,7 +315,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
 
     let connections = &config.connections;
     let executors = HttpExecutorFactory::new(HttpConfig {
-        request_timeout: connections.request_timeout,
+        request_timeout: config.request_timeout(),
         connect_timeout: connections.connect_timeout,
         max_connections: connections.max_connections_per_core.unwrap_or(0),
         abandon_connections: matches!(connections.connection_policy, ConnectionPolicy::NoReuse),

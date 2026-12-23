@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::criteria::Criterion;
 use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
 use crate::parse::ParseError;
@@ -37,6 +38,9 @@ pub struct TestConfig {
     pub scheduler: SchedulerConfig,
     /// Headers to add to every request
     pub headers: Vec<(String, String)>,
+    /// Body of every HTTP request. A plugin makes its own.
+    #[serde(default)]
+    pub body: Option<RequestBody>,
     /// Number of worker cores (0 = auto-detect)
     pub num_cores: usize,
     /// Connection settings
@@ -47,7 +51,8 @@ pub struct TestConfig {
     pub control_interval: Duration,
     /// HTTP status codes >= this threshold count as errors in metrics.
     /// Set to 0 to disable HTTP error classification (only transport errors count).
-    /// Default: 400 (all 4xx and 5xx are errors).
+    /// Default: 400 (all 4xx and 5xx are errors). Other protocols have no such
+    /// codes and accept no other value than these two.
     pub error_status_threshold: u16,
     /// Optional URL to poll for external metrics (JSON object).
     /// Used with PID `TargetMetric::External` to control rate based on
@@ -140,6 +145,58 @@ pub struct TestConfig {
     /// Extension determines format: `.jsonl` (default), `.arrow` (future).
     #[serde(default)]
     pub control_trace: Option<String>,
+    /// What the result has to be like for the test to pass. Does not influence
+    /// the test itself.
+    #[serde(default)]
+    pub criteria: Vec<Criterion>,
+}
+
+/// Body of an HTTP request.
+///
+/// In JSON, `"text"`, or `{"base64": "..."}` for what is not UTF-8.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawBody", into = "RawBody")]
+pub struct RequestBody(pub Vec<u8>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum RawBody {
+    Text(String),
+    Binary(Base64),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Base64 {
+    #[serde(with = "crate::parse::base64_string")]
+    base64: Vec<u8>,
+}
+
+impl From<RawBody> for RequestBody {
+    fn from(raw: RawBody) -> Self {
+        Self(match raw {
+            RawBody::Text(text) => text.into_bytes(),
+            RawBody::Binary(Base64 { base64 }) => base64,
+        })
+    }
+}
+
+impl From<RequestBody> for RawBody {
+    fn from(body: RequestBody) -> Self {
+        String::from_utf8(body.0)
+            .map(RawBody::Text)
+            .unwrap_or_else(|e| {
+                let base64 = e.into_bytes();
+                RawBody::Binary(Base64 { base64 })
+            })
+    }
+}
+
+/// It can be long, and contain secrets.
+impl std::fmt::Debug for RequestBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RequestBody({} bytes)", self.0.len())
+    }
 }
 
 /// Per-request event log output configuration.
@@ -322,13 +379,21 @@ impl Default for DnsProtocolConfig {
 #[serde(deny_unknown_fields)]
 pub struct RedisProtocolConfig {
     /// Optional AUTH password.
+    #[serde(default, deserialize_with = "without_values::text")]
     pub password: Option<String>,
     /// Database number (SELECT).
+    #[serde(default)]
     pub db: Option<u16>,
     /// Command sent when no plugin is configured.
+    #[serde(default = "default_redis_command")]
     pub command: String,
     /// Arguments sent when no plugin is configured.
+    #[serde(default)]
     pub args: Vec<String>,
+}
+
+fn default_redis_command() -> String {
+    "PING".into()
 }
 
 impl std::fmt::Debug for RedisProtocolConfig {
@@ -353,7 +418,7 @@ impl Default for RedisProtocolConfig {
         Self {
             password: None,
             db: None,
-            command: "PING".into(),
+            command: default_redis_command(),
             args: Vec::new(),
         }
     }
@@ -504,6 +569,13 @@ impl TestConfig {
         }
     }
 
+    /// Limit on a whole request: what was configured, or else the default of the
+    /// protocol.
+    pub fn request_timeout(&self) -> Duration {
+        let default = || self.protocol_kind().default_request_timeout();
+        self.connections.request_timeout.unwrap_or_else(default)
+    }
+
     /// How long workers wait for in-flight requests at the end of the test.
     ///
     /// By default just over the request timeout, so that every request gets
@@ -516,7 +588,7 @@ impl TestConfig {
         if !self.graceful_shutdown {
             return Duration::ZERO;
         }
-        let default = self.connections.request_timeout.saturating_add(MARGIN);
+        let default = self.request_timeout().saturating_add(MARGIN);
         self.drain_timeout
             .unwrap_or(default.min(MAX_DEFAULT))
             .min(MAX)
@@ -532,6 +604,7 @@ impl Default for TestConfig {
             rate: RateConfig::Static { rps: 100.0 },
             scheduler: SchedulerConfig::default(),
             headers: Vec::new(),
+            body: None,
             num_cores: 0,
             connections: ConnectionConfig::default(),
             control_interval: POLICY_TICK,
@@ -556,6 +629,7 @@ impl Default for TestConfig {
             event_log: None,
             health_sample_rate: 0.0,
             control_trace: None,
+            criteria: Vec::new(),
         }
     }
 }
@@ -654,8 +728,10 @@ pub struct ConnectionConfig {
     /// Limit on opening an HTTP connection: name resolution, TCP connect and
     /// TLS handshake together. The request timeout applies as well.
     pub connect_timeout: Duration,
-    /// Per-request timeout
-    pub request_timeout: Duration,
+    /// Limit on a whole request. `None` is the default of the protocol, see
+    /// [`TestConfig::request_timeout`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout: Option<Duration>,
     /// Connection lifecycle policy
     pub connection_policy: ConnectionPolicy,
     /// Which addresses of an HTTP target to connect to, and in which order.
@@ -761,7 +837,7 @@ impl Default for ConnectionConfig {
         Self {
             max_connections_per_core: None,
             connect_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(30),
+            request_timeout: None,
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,
             max_in_flight_per_core: InFlightCap::Auto,
@@ -902,7 +978,7 @@ impl Default for TlsClientConfig {
 
 /// Reads settings that someone may confuse with a private key. serde's errors
 /// quote what they do not expect, and an agent sends them back.
-mod without_values {
+pub(crate) mod without_values {
     use super::{DnsMode, TlsClientConfig};
     use serde::de::value::MapAccessDeserializer;
     use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
@@ -992,6 +1068,17 @@ impl TlsClientConfig {
                 .ok_or_else(|| format!("the file with the {what} is not in PEM format"))?;
         }
         Ok(())
+    }
+
+    /// The settings with a private key, or where `placeholder` stands for one.
+    pub(crate) fn private_keys<'a>(
+        &'a mut self,
+        placeholder: &'a str,
+    ) -> impl Iterator<Item = &'a mut String> {
+        let certs = [&mut self.client_cert, &mut self.ca_cert];
+        let with_key = move |pem: &&mut String| holds_key(pem) || **pem == placeholder;
+        let certs = certs.into_iter().flatten().filter(with_key);
+        certs.chain(&mut self.client_key)
     }
 
     /// Whether these settings contain a private key or the path of one. A PEM
@@ -1187,6 +1274,17 @@ pub struct ExternalMetricRef {
     pub stale_after_ticks: u32,
     #[serde(default)]
     pub on_missing: MissingSignalBehavior,
+}
+
+impl ExternalMetricRef {
+    pub fn new(name: impl Into<String>, direction: SignalDirection) -> Self {
+        Self {
+            name: name.into(),
+            direction,
+            stale_after_ticks: default_stale_ticks(),
+            on_missing: MissingSignalBehavior::default(),
+        }
+    }
 }
 
 /// A single constraint in the Adaptive rate controller.
@@ -1858,15 +1956,42 @@ mod tests {
         assert_eq!(InFlightCap::from(7).resolve(None, timeout, 2), Some(7));
     }
 
+    /// Also in a configuration that was not made from arguments or a `TestSpec`.
+    #[test]
+    fn the_default_request_timeout_depends_on_the_protocol() {
+        let timeout = |protocol: Option<ProtocolConfig>, connections: serde_json::Value| {
+            let mut config = serde_json::to_value(TestConfig::default()).unwrap();
+            assert_eq!(config["connections"].get("request_timeout"), None);
+            config["protocol"] = serde_json::to_value(protocol).unwrap();
+            let own = config["connections"].as_object_mut().unwrap();
+            own.extend(connections.as_object().unwrap().clone());
+            let config: TestConfig = serde_json::from_value(config).unwrap();
+            config.request_timeout().as_secs()
+        };
+        let none = serde_json::json!({});
+        let udp = || Some(ProtocolConfig::Udp(Default::default()));
+        for (protocol, seconds) in [
+            (None, 30),
+            (Some(ProtocolConfig::Tcp(Default::default())), 30),
+            (Some(ProtocolConfig::Redis(Default::default())), 30),
+            (udp(), 5),
+            (Some(ProtocolConfig::Dns(Default::default())), 5),
+        ] {
+            assert_eq!(timeout(protocol, none.clone()), seconds);
+        }
+        let explicit = serde_json::json!({ "request_timeout": Duration::from_secs(30) });
+        assert_eq!(timeout(udp(), explicit), 30);
+    }
+
     #[test]
     fn drain_timeout_follows_the_request_timeout_up_to_a_cap() {
         let mut config = TestConfig::default();
-        config.connections.request_timeout = Duration::from_secs(2);
+        config.connections.request_timeout = Some(Duration::from_secs(2));
         assert_eq!(
             config.effective_drain_timeout(),
             Duration::from_millis(2250)
         );
-        config.connections.request_timeout = Duration::from_secs(60);
+        config.connections.request_timeout = Some(Duration::from_secs(60));
         assert_eq!(config.effective_drain_timeout(), Duration::from_secs(10));
         config.drain_timeout = Some(Duration::from_secs(45));
         assert_eq!(config.effective_drain_timeout(), Duration::from_secs(45));

@@ -50,7 +50,7 @@ I/O Worker (per-core, compio runtime, !Send)
 
 ### Crate Structure
 
-- `netanvil-types` — Traits, data types, `TestConfig` parsing and validation. No async runtime or channels.
+- `netanvil-types` — Traits, data types, `TestSpec` and `TestConfig` with their parsing and validation, pass/fail criteria. No async runtime or channels.
 - `netanvil-proto` — Messages between leader, agents and API clients, and mTLS setup. Depends on types and metrics.
 - `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector. Depends on hdrhistogram.

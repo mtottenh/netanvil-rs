@@ -85,8 +85,8 @@ struct Needs<'a> {
 impl Needs<'_> {
     /// Requests that can be in progress at the same time, if none is answered.
     fn concurrency(&self) -> f64 {
+        let timeout = self.config.request_timeout();
         let connections = &self.config.connections;
-        let timeout = connections.request_timeout;
         let limit = connections
             .max_in_flight_per_core
             .resolve(None, timeout, self.workers);
@@ -616,9 +616,9 @@ mod tests {
         assert!(warning.contains("may have 32000 connections"), "{warning}");
         assert!(about_ports(&config, 32).is_none());
         // Not even if no request was answered.
-        config.connections.request_timeout = Duration::from_secs(2);
+        config.connections.request_timeout = Some(Duration::from_secs(2));
         assert!(about_ports(&config, 64).is_none());
-        config.connections.request_timeout = Duration::from_secs(30);
+        config.connections.request_timeout = Some(Duration::from_secs(30));
         config.http_version = HttpVersion::Http2c;
         assert!(about_ports(&config, 64).is_none());
     }
@@ -679,7 +679,7 @@ mod tests {
         }
         assert_eq!(about(&config, (1_000, 1_000)), None);
         // Requests that never exist do not have to wait.
-        config.connections.request_timeout = Duration::from_secs(20);
+        config.connections.request_timeout = Some(Duration::from_secs(20));
         assert_eq!(about(&config, (1_200, 1_000)), None);
     }
 

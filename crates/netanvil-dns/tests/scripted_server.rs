@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_dns::{DnsConfig, DnsExecutor, DnsQueryType, DnsRequestSpec};
 use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, PacketCounterSource, RequestContext,
+    ClientError, ExecutionError, ExecutionResult, Outcome, PacketCounterSource, RequestContext,
     RequestExecutor,
 };
 
@@ -213,10 +213,10 @@ async fn response_over_tcp_must_answer_the_query() {
 async fn failed_tcp_retry_is_an_error() {
     let server = serve(truncated);
     let r = run(DnsConfig::default(), &spec(server)).await;
+    // The query itself reached the server.
+    assert_eq!(r.outcome(0), Outcome::Broken);
     let error = r.error.unwrap();
     assert!(error.to_string().contains("over TCP"), "{error}");
-    // The query itself reached the server.
-    assert!(!error.failed_before_send());
 }
 
 #[compio::test]

@@ -619,6 +619,20 @@ mod tests {
     use netanvil_types::CountDistribution;
 
     #[test]
+    fn default_timeout_depends_on_the_protocol() {
+        let timeout = |explicit, target: &str| {
+            let timeout = request_timeout(explicit, &[target.into()]);
+            timeout.unwrap().as_secs()
+        };
+        assert_eq!(timeout(None, "http://localhost"), 30);
+        assert_eq!(timeout(None, "redis://localhost"), 30);
+        assert_eq!(timeout(None, "udp://localhost:1"), 5);
+        assert_eq!(timeout(None, "dns://localhost:1"), 5);
+        assert_eq!(timeout(Some("30s"), "udp://localhost:1"), 30);
+        assert!(request_timeout(Some("soon"), &[]).is_err());
+    }
+
+    #[test]
     fn parse_header_valid() {
         let (name, value) = parse_header("Content-Type: application/json").unwrap();
         assert_eq!(name, "Content-Type");

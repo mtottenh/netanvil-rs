@@ -668,6 +668,36 @@ mod tests {
 
     /// As the last release has stored them, with all fields.
     #[test]
+    fn default_timeout_depends_on_the_protocol() {
+        let timeout = |target: &str, more: serde_json::Value| {
+            let mut spec = serde_json::json!({
+                "targets": [target],
+                "duration": "10s",
+                "rate": { "type": "Static", "rps": 100.0 },
+            });
+            let more = more.as_object().unwrap().clone();
+            spec.as_object_mut().unwrap().extend(more);
+            let spec: TestSpec = serde_json::from_value(spec).unwrap();
+            spec.into_config()
+                .unwrap()
+                .connections
+                .request_timeout
+                .as_secs()
+        };
+        let none = || serde_json::json!({});
+        assert_eq!(timeout("http://localhost", none()), 30);
+        assert_eq!(timeout("tcp://localhost:1", none()), 30);
+        assert_eq!(timeout("udp://localhost:1", none()), 5);
+        assert_eq!(timeout("dns://localhost:1", none()), 5);
+        let explicit = serde_json::json!({ "timeout": "30s" });
+        assert_eq!(timeout("udp://localhost:1", explicit), 30);
+        // The section says it if the target does not.
+        let udp = ProtocolConfig::Udp(Default::default());
+        let udp = serde_json::json!({ "protocol": udp });
+        assert_eq!(timeout("localhost:1", udp), 5);
+    }
+
+    #[test]
     fn stored_tests_of_older_releases_can_be_read() {
         let zero = serde_json::json!({"type": "Fixed", "params": 0});
         let protocols = serde_json::json!([

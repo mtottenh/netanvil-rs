@@ -832,6 +832,18 @@ mod tests {
         let vacancy = pool.acquire(&"a").await;
         assert!(matches!(vacancy, Checkout::Vacant(_)));
         assert_eq!((pool.open(), shared.alive.get()), (1, 0));
+        drop(vacancy);
+
+        // And if it was handed to a waiting request, but closed by the server
+        // before that ran.
+        shared.stale.set(false);
+        let lease = open(&pool, "a", Conn::new(3, &shared));
+        let mut waiting = pin!(pool.acquire(&"a"));
+        assert!(poll(waiting.as_mut()).is_pending());
+        lease.release();
+        shared.stale.set(true);
+        assert!(matches!(waiting.await, Checkout::Vacant(_)));
+        assert_eq!(shared.alive.get(), 0);
     }
 
     /// Nobody waits for a slot any more, and the next in line is still served.

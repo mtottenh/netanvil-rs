@@ -173,16 +173,16 @@ fn moderate_loss_does_not_stop_a_udp_test() {
     for (args, exact) in [(raw, true), (sequenced, true), (long, false)] {
         dropped.store(0, SeqCst);
         let mut all = vec!["test", "--url", &url, "--payload", "ping", "--cores", "1"];
-        all.extend(["--rps", "4000", "--duration", "15s", "--output", "json"]);
+        all.extend(["--rps", "5000", "--duration", "15s", "--output", "json"]);
         all.extend(args);
         let output = cli(&all);
         assert!(output.status.success(), "{output:?}");
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let dropped = dropped.load(SeqCst) as f64;
         assert_eq!(json["saturation"]["in_flight_drops"], 0, "{args:?}: {json}");
-        assert_eq!(json["packets_sent"], 60_000, "{args:?}: {json}");
+        assert_eq!(json["packets_sent"], 75_000, "{args:?}: {json}");
         // Neither number is precise, as the machine may lose more.
-        let actual = dropped / 60_000.0;
+        let actual = dropped / 75_000.0;
         let (min, max) = (&json["packet_loss"]["min"], &json["packet_loss"]["max"]);
         let (min, max) = (min.as_f64().unwrap(), max.as_f64().unwrap());
         assert!(

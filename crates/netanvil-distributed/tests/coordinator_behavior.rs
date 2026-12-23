@@ -525,14 +525,19 @@ type Coordinator = DistributedCoordinator<Cluster>;
 
 /// A coordinator that wants 100 requests per second.
 fn coordinator(cluster: &Cluster, config: TestConfig) -> Coordinator {
+    let mut leader = scheduled(cluster, config);
+    leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
+    leader
+}
+
+/// A coordinator with the rate that the configuration says.
+fn scheduled(cluster: &Cluster, config: TestConfig) -> Coordinator {
     let addrs = cluster.0.borrow().keys().cloned().collect();
     let test = TestRef {
         test_id: "t".into(),
         leader_id: "l".into(),
     };
-    let mut leader = DistributedCoordinator::new(cluster.clone(), addrs, config, test);
-    leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
-    leader
+    DistributedCoordinator::new(cluster.clone(), addrs, config, test)
 }
 
 /// What happened during a run.
@@ -620,13 +625,7 @@ async fn steps_take_effect_at_their_time() {
             rate: rate.clone(),
             ..config(6)
         };
-        let addrs = cluster.0.borrow().keys().cloned().collect();
-        let test = TestRef {
-            test_id: "t".into(),
-            leader_id: "l".into(),
-        };
-        let leader = DistributedCoordinator::new(cluster.clone(), addrs, config, test);
-        run(&cluster, leader).await;
+        run(&cluster, scheduled(&cluster, config)).await;
         let a = cluster.get("a");
         let mut changes: Vec<(f64, f64)> = Vec::new();
         for (at, rps) in &a.rates {
@@ -642,6 +641,61 @@ async fn steps_take_effect_at_their_time() {
             assert!((at - due - late).abs() < 0.01, "{changes:?}");
         }
     }
+}
+
+/// The leader looks after its agents however often the rate changes.
+#[tokio::test(start_paused = true)]
+async fn agents_are_watched_while_the_rate_changes_all_the_time() {
+    let steps = |every: f64, interval, duration| TestConfig {
+        rate: netanvil_types::RateConfig::Step {
+            steps: (0..(duration as f64 / every) as u32)
+                .map(|i| (secs(every) * i, 100.0 + f64::from(i % 2)))
+                .collect(),
+        },
+        control_interval: Duration::from_secs(interval),
+        ..config(duration)
+    };
+
+    // The next change is due before the leader gives up on the last.
+    let silent = Fake {
+        silent: 2.0..1000.0,
+        ..agent("b")
+    };
+    for (every, interval) in [(1.0, 1), (0.05, 1), (1.0, 3), (0.05, 3)] {
+        let cluster = Cluster::of(&[agent("a"), silent.clone()]);
+        let config = steps(every, interval, 30);
+        let seen = run(&cluster, scheduled(&cluster, config)).await;
+        let status: Vec<_> = seen.result().nodes.iter().map(|n| n.status).collect();
+        let case = format!("steps of {every}s, interval of {interval}s");
+        assert_eq!(status, [NodeStatus::Completed, NodeStatus::Lost], "{case}");
+        // The other one has taken over, after 16 seconds at the latest.
+        assert!(seen.rates[180] >= 100.0, "{case}: {}", seen.rates[180]);
+    }
+
+    // The same with an agent that only takes longer to answer than a step.
+    let distant = Fake {
+        delay: 0.06,
+        refused: 10.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), distant.clone()]);
+    let config = steps(0.05, 1, 30);
+    let seen = run(&cluster, scheduled(&cluster, config.clone())).await;
+    assert_eq!(seen.result().error, None);
+    let requests = seen.result().counts.requests;
+    assert!((2995..=3035).contains(&requests), "{requests}");
+
+    // Limits are checked as well: 50 errors are reached after 5 seconds.
+    let config = TestConfig {
+        autostop_threshold: Some(50),
+        ..config
+    };
+    let cluster = Cluster::of(&[agent("a"), distant]);
+    let before = Instant::now();
+    let seen = run(&cluster, scheduled(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+    let took = before.elapsed().as_secs_f64();
+    assert!((5.0..8.0).contains(&took), "{took}");
 }
 
 #[tokio::test(start_paused = true)]

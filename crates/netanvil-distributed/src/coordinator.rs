@@ -774,11 +774,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 biased;
                 Ok(command) = commands.recv_async() => self.obey(command),
                 _ = tokio::time::sleep_until(end) => return End::TimeUp,
-                _ = tokio::time::sleep_until(change.unwrap_or(end)), if change.is_some() => {
-                    let previous = self.control.rate();
-                    self.control.update(None);
-                    self.send_rates(previous).await;
-                }
+                // Before the changes of the rate. If those are close together, the next
+                // is due before all agents have answered to the last, and nobody would
+                // look after the agents. A tick makes the changes that are due as well.
                 _ = ticker.tick() => {
                     count += 1;
                     self.tick(count % heartbeats == 0).await;
@@ -790,6 +788,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     if self.limits.reached(&self.counts()) {
                         return End::Stop;
                     }
+                }
+                _ = tokio::time::sleep_until(change.unwrap_or(end)), if change.is_some() => {
+                    let previous = self.control.rate();
+                    self.control.update(None);
+                    self.send_rates(previous).await;
                 }
             }
         }

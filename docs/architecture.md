@@ -753,8 +753,9 @@ arrives. How late that is depends on:
 - the latency of the network, for every change. Agents differ by as much as their
   latencies do.
 - agents that do not answer. The leader handles one round of requests at a time,
-  and waits at most a second for the answers. So a change can be late by that
-  for all agents.
+  and waits at most a second for the answers. A change that is due during a round
+  waits for its end, and reports go first, so it can be late by two seconds for
+  all agents. If several are due by then, only the latest is made.
 - lost requests. The rate is sent again after each report, so an agent that has
   missed a change gets it with the next one, normally within 3 seconds.
 

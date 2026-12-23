@@ -48,9 +48,9 @@ impl fmt::Display for Report<'_> {
             )?;
         }
         writeln!(f, "  Request rate:    {:>10.1} req/s", r.request_rate)?;
-        let error_rate = r.error_rate.map(|rate| format!("{:.2}", rate * 100.0));
+        let error_rate = r.error_rate.map(|rate| format!("{:.2}%", rate * 100.0));
         let error_rate = error_rate.unwrap_or("n/a".into());
-        writeln!(f, "  Error rate:      {error_rate:>10}%")?;
+        writeln!(f, "  Error rate:      {error_rate:>11}")?;
         writeln!(f)?;
         writeln!(f, "  Latency of successful requests:")?;
         writeln!(

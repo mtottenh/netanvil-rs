@@ -42,7 +42,7 @@ impl ReusePolicy {
 
     /// For a new connection.
     pub fn start(&self) -> Uses {
-        let sample = |sampler: &Sampler<u32>| sampler.sample(&mut *self.rng.borrow_mut());
+        let sample = |sampler: &Sampler<u32>| sampler.sample(&mut self.rng.borrow_mut());
         Uses {
             completed: 0,
             max: self.lifetime.as_ref().map(sample),

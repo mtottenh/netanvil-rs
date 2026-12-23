@@ -103,14 +103,20 @@ pub fn prepare_on(
     let warnings = preflight::check(&config, workers, load, destinations.as_ref(), machine)?;
     warnings.iter().for_each(|w| tracing::warn!("{w}"));
     Ok(PreparedTest {
-        start: assemble_for_protocol(config)?,
+        start: assemble_for_protocol(machine, config)?,
         warnings,
         machine: machine.clone(),
         destinations,
     })
 }
 
-fn assemble_for_protocol(config: TestConfig) -> Result<Start> {
+/// UDP sockets per worker, if the configuration has no limit.
+fn socket_budget(machine: &Machine, config: &TestConfig) -> usize {
+    let ports = machine.local_ports().map(|ports| ports.available());
+    netanvil_net::socket_budget(workers(config), ports)
+}
+
+fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start> {
     let timeout = config.request_timeout();
     match config.protocol.clone() {
         None => prepare_http(config),
@@ -157,7 +163,7 @@ fn assemble_for_protocol(config: TestConfig) -> Result<Start> {
                 matching: udp.matching,
                 max_sockets: udp
                     .max_sockets
-                    .unwrap_or_else(|| netanvil_net::socket_budget(workers(&config))),
+                    .unwrap_or_else(|| socket_budget(machine, &config)),
                 loss_timeout: udp.loss_timeout,
                 ..Default::default()
             };
@@ -179,7 +185,7 @@ fn assemble_for_protocol(config: TestConfig) -> Result<Start> {
             let options = dns.clone();
             let executor_config = netanvil_dns::DnsConfig {
                 request_timeout: timeout,
-                max_sockets: netanvil_net::socket_budget(workers(&config)),
+                max_sockets: socket_budget(machine, &config),
                 ..Default::default()
             };
             prepare_socket(

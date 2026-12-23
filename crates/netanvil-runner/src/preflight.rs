@@ -121,8 +121,8 @@ impl Needs<'_> {
         allowed.min(self.concurrency() * share)
     }
 
-    /// The same for UDP sockets. `None` if the configuration leaves the limit to
-    /// the executor, which knows this machine.
+    /// The same for UDP sockets. `None` if the configuration has no limit: the
+    /// default is no more than the open files and local ports allow.
     fn allowed_sockets(&self) -> Option<f64> {
         let Some(ProtocolConfig::Udp(udp)) = &self.config.protocol else {
             return None;

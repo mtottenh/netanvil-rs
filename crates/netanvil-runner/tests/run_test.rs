@@ -863,3 +863,52 @@ fn a_result_tells_which_limits_of_the_machine_mattered() {
     assert_eq!(*first, before[0]);
     assert!(second.contains("in 5 of 10 periods"), "{second}");
 }
+
+#[test]
+fn sockets_by_default_leave_some_local_ports() {
+    let _alone = alone();
+    let kernel = tempfile::tempdir().unwrap();
+    let range = kernel.path().join("proc/sys/net/ipv4/ip_local_port_range");
+    std::fs::create_dir_all(range.parent().unwrap()).unwrap();
+    std::fs::write(range, "40000 40009\n").unwrap();
+
+    let udp = ProtocolConfig::Udp(UdpProtocolConfig {
+        payload: b"x".to_vec(),
+        ..Default::default()
+    });
+    let dns = ProtocolConfig::Dns(DnsProtocolConfig {
+        domains: vec!["a.example".into()],
+        ..Default::default()
+    });
+    for (scheme, protocol) in [("udp", udp), ("dns", dns)] {
+        // Never answers, so that each request needs a socket of its own.
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let target = format!("{scheme}://{}", server.local_addr().unwrap());
+        let clients = std::thread::spawn(move || {
+            let mut clients = std::collections::HashSet::new();
+            let mut first = None;
+            while let Ok((_, client)) = server.recv_from(&mut [0; 512]) {
+                // After a second, the datagrams count as lost, and their sockets
+                // are replaced.
+                let first = *first.get_or_insert_with(std::time::Instant::now);
+                if first.elapsed() > Duration::from_millis(800) {
+                    break;
+                }
+                clients.insert(client);
+            }
+            clients.len()
+        });
+        let mut config = config(&[target], Some(protocol));
+        config.duration = Duration::from_millis(400);
+        config.rate = RateConfig::Static { rps: 100.0 };
+        config.drain_timeout = Some(Duration::from_millis(100));
+        let load = config.planned_load();
+        let test = prepare_on(&Machine::at(kernel.path(), None), config, load).unwrap();
+        test.run(Hooks::default()).unwrap();
+        let clients = clients.join().unwrap();
+        assert!((2..=9).contains(&clients), "{scheme}: {clients}");
+    }
+}

@@ -220,6 +220,8 @@ A test is **refused** only if it could not send anything, whatever the target
 does: if the open files are not enough for the runtime of each worker and one
 connection, or if there is no local port. All else is a **warning**:
 
+- *UDP sockets, with a configured limit.* The default limit leaves some local ports
+  free: all workers together use nine tenths of them at most.
 - *Ports, with a new connection per request.* They only run out if this side
   closes connections first, which is up to the target.
 - *Ports and files, with a limit on connections.* The limit is what a slow target

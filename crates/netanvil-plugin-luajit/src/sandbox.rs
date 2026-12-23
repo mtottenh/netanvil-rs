@@ -446,6 +446,7 @@ mod tests {
 
     /// The compiler refers to the coroutine until the next instruction. Without
     /// `sandbox.lua`, whose coroutines do not allocate before that.
+    #[cfg(feature = "luajit")]
     #[test]
     fn a_coroutine_can_run_out_of_memory_while_it_is_being_compiled() {
         let bytes = PluginLimits::default().memory_bytes();

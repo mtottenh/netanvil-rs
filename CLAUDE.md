@@ -66,9 +66,9 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
 - `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
 - `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics, proto and serve; must not depend on the runner, protocol or plugin crates.
-- `netanvil-plugin` — Plugin system (WASM, Rhai, hybrid generator, limits, output conversion). Depends on wasmtime, rhai.
-- `netanvil-plugin-luajit` — Lua per-request generator and hybrid configuration, sandboxed: LuaJIT, or Lua 5.4 with the feature `lua54`. Depends on mlua.
-- `netanvil-plugin-lua54` — The same with Lua 5.4. Not in default-members (link conflict with LuaJIT); used by the CLI with `--no-default-features --features lua54`.
+- `netanvil-plugin` — Plugin system (WASM, Rhai, Hybrid Lua). Depends on wasmtime, rhai, mlua.
+- `netanvil-plugin-luajit` — LuaJIT per-request generator. Depends on mlua/luajit.
+- `netanvil-plugin-lua54` — Lua 5.4 per-request generator. Depends on mlua/lua54. Not in default-members (link conflict with LuaJIT).
 - `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.
 - `netanvil-test-servers` — Loopback servers for tests, including ones that record what they receive.
 - `netanvil-cli` — CLI entry point. Depends on clap.
@@ -98,7 +98,7 @@ Control-plane trait:
 
 Every advanced feature is a new trait implementation or a decorator:
 - Rate control on a new kind of rule → `impl Constraint` (threshold and setpoint/PID constraints under the `Arbiter`)
-- Plugin generators → `impl RequestGenerator` (WASM, Lua, Hybrid, JavaScript)
+- Plugin generators → `impl RequestGenerator` (WASM, Lua, Hybrid, Rhai)
 - Connection policies → `impl RequestTransformer` (`ConnectionPolicyTransformer`)
 - Profiling or tracing → decorator wrapping `RequestExecutor`
 - Distributed mode → `DistributedCoordinator` (HTTP-based, in netanvil-distributed)

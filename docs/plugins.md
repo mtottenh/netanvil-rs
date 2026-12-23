@@ -91,6 +91,11 @@ The operator of an agent can lower what tests may ask for with
 `--max-plugin-memory`. By default, the plugins on all cores together can use half
 of the machine's memory. An agent refuses tests that ask for more.
 
+The memory limit counts what the plugin asks for. The process needs more than that
+for each instance, because memory is handed out in larger pieces: about a third more
+with Lua, and up to half more with a limit of 16 MiB. Allow for that when planning
+the memory of a machine: a limit of 256 MiB on eight cores can take 2.7 GiB.
+
 A single request can be at most an eighth as large as the memory limit.
 
 All but hybrid plugins are loaded twice: once to check them, and then on every core.
@@ -450,8 +455,7 @@ The times are for one request, including its conversion for the executor. They
 are the best of several runs on a shared virtual machine; busy runs took up to
 twice as long.
 
-The limits cost these generators nothing that could be measured, but two things
-are slower than in LuaJIT itself:
+Because of the limits, two things are slower than in LuaJIT itself:
 
 - **Pattern functions on long strings.** The native `find`, `match`, `gmatch` and
   `gsub` cannot be interrupted. They are used where they are quick: for strings of up

@@ -922,31 +922,43 @@ fn no_library_function_takes_long() {
         for _, library in ipairs { "bit", "math", "os", "string", "table", "utf8" } do
             libraries[library] = _G[library] or {}
         end
-        function generate()
-            for library, functions in pairs(libraries) do
-                for f, call in pairs(functions) do
-                    -- These can be interrupted: they are Lua code or check the time.
-                    local limited = f == "move" or f == "remove" or f == "foreachi"
-                        or f == "foreach" or f == "insert" or f == "sort" or f == "gsub"
-                        or f == "gmatch" or f == "match" or f == "find"
-                    if type(call) == "function" and not limited then
-                        for _, a in ipairs(values) do
-                            for _, b in ipairs(values) do
-                                try(f, call, a, b)
-                                for _, c in ipairs(numbers) do try(f, call, a, b, c) end
-                            end
-                        end
-                    end
+        local calls = {}
+        for library, functions in pairs(libraries) do
+            for f, call in pairs(functions) do
+                -- These can be interrupted: they are Lua code or check the time.
+                local limited = f == "move" or f == "remove" or f == "foreachi"
+                    or f == "foreach" or f == "insert" or f == "sort" or f == "gsub"
+                    or f == "gmatch" or f == "match" or f == "find"
+                if type(call) == "function" and not limited then
+                    for _, a in ipairs(values) do calls[#calls + 1] = { f, call, a } end
                 end
             end
-            return { url = slowest .. " " .. name }
+        end
+        assert(#calls > 100)
+        -- In small parts, as only a single call of a function has to be quick.
+        local done = 0
+        function generate()
+            if done == #calls then return { url = slowest .. " " .. name } end
+            done = done + 1
+            local f, call, a = unpack(calls[done])
+            for _, b in ipairs(values) do
+                try(f, call, a, b)
+                for _, c in ipairs(numbers) do try(f, call, a, b, c) end
+            end
+            return { url = "more" }
         end"#;
     let limits = PluginLimits {
         load_timeout_ms: 60_000,
         call_timeout_ms: 10_000,
         memory_mb: 64,
     };
-    let slowest = url(&mut load_with(script, limits).unwrap()).unwrap();
+    let mut generator = load_with(script, limits).unwrap();
+    let slowest = loop {
+        let result = url(&mut generator).unwrap();
+        if result != "more" {
+            break result;
+        }
+    };
     let seconds: f64 = slowest.split(' ').next().unwrap().parse().unwrap();
     assert!(seconds < 0.1, "{slowest}");
 }

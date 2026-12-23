@@ -24,7 +24,7 @@ use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::protocol;
 use crate::tcp::make_pool;
-use crate::{finish_unless, ServerConfig};
+use crate::{finish_unless, ServerConfig, SHUTDOWN_GRACE};
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -107,6 +107,7 @@ pub fn start_udp_echo_with_config(config: ServerConfig) -> UdpEchoHandle {
                     config.udp_pacing_bps,
                 )
                 .await;
+                compio::time::sleep(SHUTDOWN_GRACE).await;
             });
         })
         .expect("failed to spawn UDP echo server thread");
@@ -251,11 +252,11 @@ impl TokenBucket {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn udp_echo_loop(
     socket: compio::net::UdpSocket,
-    shutdown: &AtomicBool,
-    pool: &BufPool,
+    shutdown: &Arc<AtomicBool>,
+    pool: &Rc<BufPool>,
     idle_timeout_secs: u32,
     local_port: u16,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
     udp_drop_rate: u32,
     udp_latency_us: u64,
     udp_pacing_bps: u64,
@@ -458,11 +459,11 @@ async fn udp_echo_loop_unconnected(
 #[allow(clippy::too_many_arguments)]
 async fn udp_echo_loop_connected(
     socket: compio::net::UdpSocket,
-    shutdown: &AtomicBool,
-    pool: &BufPool,
+    shutdown: &Arc<AtomicBool>,
+    pool: &Rc<BufPool>,
     idle_timeout_secs: u32,
     local_port: u16,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
     udp_drop_rate: u32,
     udp_latency_us: u64,
     udp_pacing_bps: u64,
@@ -566,24 +567,19 @@ async fn udp_echo_loop_connected(
                                 Ok(connected) => {
                                     active_clients.borrow_mut().insert(peer);
                                     let clients = Rc::clone(&active_clients);
-                                    let sd_flag = shutdown as *const AtomicBool;
-                                    // SAFETY: shutdown lives for the lifetime of the loop,
-                                    // and all spawned tasks are on the same single-threaded runtime.
-                                    let sd_ref = unsafe { &*sd_flag };
-                                    let handler_pool = pool as *const BufPool;
-                                    let handler_pool_ref = unsafe { &*handler_pool };
-                                    let metrics_ptr = metrics as *const WorkerMetrics;
+                                    // The task can outlive this loop, so it owns
+                                    // everything it uses.
+                                    let shutdown = Arc::clone(shutdown);
+                                    let pool = Rc::clone(pool);
+                                    let metrics = Arc::clone(metrics);
                                     compio::runtime::spawn(async move {
-                                        // SAFETY: metrics outlives all spawned tasks (same
-                                        // argument as shutdown and pool raw pointers above).
-                                        let m = unsafe { &*metrics_ptr };
                                         dispatch_connected_udp(
                                             connected,
                                             mode,
-                                            sd_ref,
-                                            handler_pool_ref,
+                                            &shutdown,
+                                            &pool,
                                             idle_timeout,
-                                            m,
+                                            &metrics,
                                             udp_drop_rate,
                                             udp_latency_us,
                                             udp_pacing_bps,
@@ -645,10 +641,10 @@ async fn udp_echo_loop_connected(
 async fn dispatch_connected_udp(
     socket: compio::net::UdpSocket,
     mode: UdpSessionMode,
-    shutdown: &AtomicBool,
-    pool: &BufPool,
+    shutdown: &Arc<AtomicBool>,
+    pool: &Rc<BufPool>,
     idle_timeout: Duration,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
     udp_drop_rate: u32,
     udp_latency_us: u64,
     udp_pacing_bps: u64,
@@ -1011,10 +1007,10 @@ async fn handle_udp_source(
 #[allow(clippy::too_many_arguments)]
 async fn handle_udp_bidir(
     socket: compio::net::UdpSocket,
-    shutdown: &AtomicBool,
-    pool: &BufPool,
+    shutdown: &Arc<AtomicBool>,
+    pool: &Rc<BufPool>,
     idle_timeout: Duration,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
     response_size: u32,
     latency_us: Option<u32>,
     udp_pacing_bps: u64,
@@ -1029,16 +1025,13 @@ async fn handle_udp_bidir(
     // SINK task: recv and discard.
     let stop_sink = Rc::clone(&stop);
     let sink_handle = {
-        let sd_flag = shutdown as *const AtomicBool;
-        let sd_ref = unsafe { &*sd_flag };
-        let pool_ptr = pool as *const BufPool;
-        let pool_ref = unsafe { &*pool_ptr };
-        let metrics_ptr = metrics as *const WorkerMetrics;
+        let shutdown = Arc::clone(shutdown);
+        let pool = Rc::clone(pool);
+        let metrics = Arc::clone(metrics);
         compio::runtime::spawn(async move {
-            let m = unsafe { &*metrics_ptr };
             let mut last_activity = Instant::now();
             loop {
-                if sd_ref.load(Ordering::Relaxed)
+                if shutdown.load(Ordering::Relaxed)
                     || stop_sink.get()
                     || last_activity.elapsed() > idle_timeout
                 {
@@ -1046,9 +1039,9 @@ async fn handle_udp_bidir(
                     break;
                 }
 
-                let buf = pool_ref.take();
+                let buf = pool.take();
                 let recv_result = finish_unless(recv_socket.recv(buf), || {
-                    sd_ref.load(Ordering::Relaxed)
+                    shutdown.load(Ordering::Relaxed)
                         || stop_sink.get()
                         || last_activity.elapsed() > idle_timeout
                 })
@@ -1056,17 +1049,17 @@ async fn handle_udp_bidir(
 
                 match recv_result {
                     Some(BufResult(Ok(n), recv_buf)) => {
-                        pool_ref.give(recv_buf);
+                        pool.give(recv_buf);
                         if n == 0 {
                             stop_sink.set(true);
                             break;
                         }
                         last_activity = Instant::now();
-                        m.inc_datagrams_received();
-                        m.add_bytes_received(n as u64);
+                        metrics.inc_datagrams_received();
+                        metrics.add_bytes_received(n as u64);
                     }
                     Some(BufResult(Err(_), recv_buf)) => {
-                        pool_ref.give(recv_buf);
+                        pool.give(recv_buf);
                         stop_sink.set(true);
                         break;
                     }

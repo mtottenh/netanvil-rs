@@ -1,6 +1,6 @@
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::StoredTestResult;
-use netanvil_types::SaturationAssessment;
+use netanvil_types::{ClientSignal, SaturationAssessment};
 
 /// Output format for test results.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,50 +48,78 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
             eprintln!("─── Distributed Test Results ───");
             eprintln!("  Duration:       {:.1}s", result.duration_secs);
             eprintln!("  Total requests: {}", result.total_requests);
-            eprintln!(
-                "  Total errors:   {} ({} timeouts)",
-                result.total_errors, result.timeouts
-            );
-            if result.generator_errors > 0 {
+            eprintln!("  Total errors:   {}", result.total_errors);
+            for (count, what) in [
+                (result.rejected, "answered with an error"),
+                (result.not_connected, "no connection"),
+                (result.timeouts, "timed out"),
+                (result.broken, "exchange failed"),
+                (result.client_errors, "client-side failure"),
+            ] {
+                if let Some(count) = some(count) {
+                    eprintln!("                    {count} {what}");
+                }
+            }
+            if let Some(count) = some(result.generator_errors) {
                 eprintln!(
                     "  Not generated:  {} (generate() failed, nothing sent)",
-                    result.generator_errors
+                    count
                 );
             }
-            if result.in_flight_drops > 0 {
+            if let Some(count) = some(result.in_flight_drops) {
                 eprintln!(
                     "  Dropped:        {} (in-flight limit reached, not sent)",
-                    result.in_flight_drops
+                    count
                 );
             }
-            if result.abandoned_requests > 0 {
+            if let Some(count) = some(result.abandoned_requests) {
                 eprintln!(
                     "  Abandoned:      {} (no answer when the drain timeout expired)",
-                    result.abandoned_requests
+                    count
                 );
             }
-            if let Some(loss) = result.packets.describe_loss() {
+            if let Some(loss) = result.packets.and_then(|p| p.describe_loss()) {
                 eprintln!("  Packet loss:    {loss}");
             }
             eprintln!("  Avg RPS:        {:.1}", result.request_rate);
-            eprintln!("  Error rate:     {:.4}%", result.error_rate * 100.0);
-            eprintln!("  Latency p50:    {:.2}ms", result.latency_p50_ms);
-            eprintln!("  Latency p90:    {:.2}ms", result.latency_p90_ms);
-            eprintln!("  Latency p99:    {:.2}ms", result.latency_p99_ms);
+            if let Some(error_rate) = result.error_rate {
+                eprintln!("  Error rate:     {:.4}%", error_rate * 100.0);
+            }
+            eprintln!("  Latency p50:    {}", latency(result.latency_p50_ms));
+            eprintln!("  Latency p90:    {}", latency(result.latency_p90_ms));
+            eprintln!("  Latency p99:    {}", latency(result.latency_p99_ms));
             eprintln!(
-                "  Service time:   p50 {:.2}ms, p90 {:.2}ms, p99 {:.2}ms",
-                result.service_time_p50_ms, result.service_time_p90_ms, result.service_time_p99_ms
+                "  Service time:   p50 {}, p90 {}, p99 {}",
+                latency(result.service_time_p50_ms),
+                latency(result.service_time_p90_ms),
+                latency(result.service_time_p99_ms)
             );
-            eprintln!(
-                "  Throughput:     {:.1} Mbps sent, {:.1} Mbps received",
-                result.throughput_send_mbps, result.throughput_recv_mbps
-            );
-            eprintln!("  Saturation:     {}", saturation(result.saturation));
+            if let (Some(sent), Some(received)) =
+                (result.throughput_send_mbps, result.throughput_recv_mbps)
+            {
+                eprintln!("  Throughput:     {sent:.1} Mbps sent, {received:.1} Mbps received");
+            }
+            eprintln!("  Saturation:     {}", saturation(result));
+            for (header, counts) in &result.response_header_values {
+                eprintln!("  Values of {header}:");
+                for (value, count) in counts.most_common(10) {
+                    eprintln!("    {count:>10} {value}");
+                }
+            }
+            if let Some(count) = some(result.md5_mismatches) {
+                eprintln!("  MD5 mismatches: {}", count);
+            }
+            if let Some(count) = some(result.event_log_drops) {
+                eprintln!("  Event logs:     {} requests are missing", count);
+            }
             eprintln!("  Nodes:          {}", result.nodes.len());
             for node in &result.nodes {
                 eprintln!(
-                    "    {}: {} reqs, {:.1} RPS, p99={:.2}ms",
-                    node.node_id, node.total_requests, node.current_rps, node.latency_p99_ms,
+                    "    {}: {} reqs, {:.1} RPS, p99={}",
+                    node.node_id,
+                    node.total_requests,
+                    node.current_rps,
+                    latency(node.latency_p99_ms),
                 );
                 if let Some(error) = &node.error {
                     eprintln!("      {}: {error}", node.status);
@@ -106,11 +134,22 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
     }
 }
 
-fn saturation(assessment: SaturationAssessment) -> &'static str {
-    match assessment {
-        SaturationAssessment::Healthy => "none",
-        SaturationAssessment::ClientSaturated => "client (add cores or agents)",
-        SaturationAssessment::ServerSaturated => "server",
-        SaturationAssessment::BothSaturated => "client and server",
+/// The count, if there is something to tell.
+fn some(count: Option<u64>) -> Option<u64> {
+    count.filter(|&count| count > 0)
+}
+
+fn latency(ms: Option<f64>) -> String {
+    ms.map_or("n/a".into(), |ms| format!("{ms:.2}ms"))
+}
+
+fn saturation(result: &StoredTestResult) -> String {
+    let client = || ClientSignal::describe_all(&result.client_signals);
+    match result.saturation {
+        None => "unknown".into(),
+        Some(SaturationAssessment::Healthy) => "none".into(),
+        Some(SaturationAssessment::ClientSaturated) => format!("client ({})", client()),
+        Some(SaturationAssessment::ServerSaturated) => "server".into(),
+        Some(SaturationAssessment::BothSaturated) => format!("client ({}) and server", client()),
     }
 }

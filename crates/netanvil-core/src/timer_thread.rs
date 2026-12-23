@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::command::{ScheduledRequest, TimerCommand, WorkerControl};
@@ -44,34 +44,62 @@ impl TimerStats {
     }
 }
 
-/// Until when requests may be sent, for a test that has to be allowed to go on
-/// again and again. Clones share the time.
+/// Until when, and how many, requests may be sent. Clones share both.
 ///
 /// The timer thread checks it before each request. A process that was suspended
-/// past this time therefore does not send what it has missed.
+/// past the end therefore does not send what it has missed, and a test with a
+/// limited number of requests does not send one more.
 #[derive(Debug, Clone)]
 pub struct SendPermit {
     created: Instant,
     /// Nanoseconds from `created`.
     expires: Arc<AtomicU64>,
+    budget: Arc<Budget>,
+}
+
+/// Requests that count for the result.
+#[derive(Debug)]
+struct Budget {
+    /// `u64::MAX` = unlimited.
+    allowed: AtomicU64,
+    sent: AtomicU64,
+    /// When the first request is due that is not allowed, in nanoseconds from
+    /// the creation of the permit. `u64::MAX` = not known.
+    exceeded_at: AtomicU64,
+    /// Requests that are due before this time do not count.
+    counted_from: OnceLock<Instant>,
 }
 
 impl SendPermit {
+    pub fn unlimited() -> Self {
+        Self {
+            created: Instant::now(),
+            expires: Arc::new(AtomicU64::new(u64::MAX)),
+            budget: Arc::new(Budget {
+                allowed: AtomicU64::new(u64::MAX),
+                sent: AtomicU64::new(0),
+                exceeded_at: AtomicU64::new(u64::MAX),
+                counted_from: OnceLock::new(),
+            }),
+        }
+    }
+
     pub fn until(expires: Instant) -> Self {
-        let created = Instant::now();
-        let permit = Self {
-            created,
-            expires: Arc::default(),
-        };
+        let permit = Self::unlimited();
+        permit.expires.store(0, Ordering::Relaxed);
         permit.extend(expires);
         permit
     }
 
     /// Allow sending until this time, if it was not allowed for longer already.
     pub fn extend(&self, expires: Instant) {
-        let length = expires.saturating_duration_since(self.created);
-        let nanos = u64::try_from(length.as_nanos()).unwrap_or(u64::MAX);
+        let nanos = self.nanos_until(expires);
         self.expires.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    fn nanos_until(&self, time: Instant) -> u64 {
+        let length = time.saturating_duration_since(self.created);
+        u64::try_from(length.as_nanos()).unwrap_or(u64::MAX)
     }
 
     pub fn expires(&self) -> Instant {
@@ -80,6 +108,63 @@ impl SendPermit {
 
     pub fn has_expired(&self) -> bool {
         Instant::now() >= self.expires()
+    }
+
+    /// Allow this many requests in total, including those already sent, but not
+    /// those that were given back. While they are used up, the schedule goes on
+    /// without sending.
+    pub fn allow_requests(&self, total: u64) {
+        self.budget.allowed.store(total, Ordering::Relaxed);
+    }
+
+    /// Whether all requests that are allowed have been sent.
+    pub fn is_used_up(&self) -> bool {
+        let sent = self.budget.sent.load(Ordering::Relaxed);
+        sent >= self.budget.allowed.load(Ordering::Relaxed)
+    }
+
+    /// Since when the test lacks requests: the time at which the first one is
+    /// due that is not allowed. That can be in the future. The time until then
+    /// belongs to the requests that were sent, so `n` requests at a rate of `r`
+    /// take `n / r`. `None` as long as more are allowed.
+    pub fn used_up_since(&self) -> Option<Instant> {
+        let nanos = self.budget.exceeded_at.load(Ordering::Relaxed);
+        (self.is_used_up() && nanos != u64::MAX).then(|| self.created + Duration::from_nanos(nanos))
+    }
+
+    /// Requests that are due before this time (the warmup) are free.
+    pub fn count_from(&self, time: Instant) {
+        let _ = self.budget.counted_from.set(time);
+    }
+
+    fn counts(&self, intended_time: Instant) -> bool {
+        let from = self.budget.counted_from.get();
+        from.map_or(true, |from| intended_time >= *from)
+    }
+
+    /// Use the permission for one request. Only the timer thread does that.
+    fn take(&self) -> bool {
+        if self.is_used_up() {
+            return false;
+        }
+        self.budget.sent.fetch_add(1, Ordering::Relaxed);
+        self.budget.exceeded_at.store(u64::MAX, Ordering::Relaxed);
+        true
+    }
+
+    /// The request that was due at this time is not sent after all, so another
+    /// one may be. Whoever notices it says so at once: the requests would run
+    /// out if they were only replaced after the next report.
+    pub fn give_back(&self, intended_time: Instant) {
+        if self.counts(intended_time) {
+            self.budget.sent.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// No request is allowed from `time` on. Later times change nothing.
+    fn exceeded(&self, time: Instant) {
+        let nanos = self.nanos_until(time);
+        self.budget.exceeded_at.fetch_min(nanos, Ordering::Relaxed);
     }
 }
 
@@ -148,8 +233,9 @@ pub fn timer_loop(
     timer_loop_with_permit(schedulers, workers, cmd_rx, stats, None);
 }
 
-/// Like [`timer_loop`], but ends when the permit has expired. Requests that are
-/// overdue by then are not sent any more and count as dropped.
+/// Like [`timer_loop`], but only sends what the permit allows, and ends when it
+/// has expired. Requests that are overdue by then count as dropped. Those that
+/// are due while the allowed number is used up do not.
 pub fn timer_loop_with_permit(
     schedulers: Vec<Box<dyn RequestScheduler>>,
     workers: Vec<WorkerLink>,
@@ -219,10 +305,8 @@ impl Timer {
         let mut commands_open = true;
 
         loop {
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                if let Some(end) = self.handle_command(cmd) {
-                    return end;
-                }
+            if let Some(end) = self.handle_commands(cmd_rx.try_iter()) {
+                return end;
             }
 
             let wait = self.next_wait(Instant::now());
@@ -234,7 +318,8 @@ impl Timer {
 
             match wait_for_command(cmd_rx, sleep_until, &mut commands_open) {
                 Waited::Command(cmd) => {
-                    if let Some(end) = self.handle_command(cmd) {
+                    let commands = std::iter::once(cmd).chain(cmd_rx.try_iter());
+                    if let Some(end) = self.handle_commands(commands) {
                         return end;
                     }
                     continue;
@@ -305,23 +390,47 @@ impl Timer {
         }
     }
 
+    /// Carry out all commands that are waiting. Of several rates, only the last
+    /// one ever applies: catching up for each of them would delay the others.
+    fn handle_commands(&mut self, commands: impl Iterator<Item = TimerCommand>) -> Option<End> {
+        let mut rate = None;
+        for command in commands {
+            match command {
+                TimerCommand::UpdateRate(rps) => rate = Some(rps),
+                command => {
+                    if let Some(end) = self.handle_command(command) {
+                        return Some(end);
+                    }
+                }
+            }
+        }
+        if let Some(rps) = rate {
+            self.update_rate(rps);
+        }
+        None
+    }
+
+    fn update_rate(&mut self, rps: f64) {
+        let per_worker = rps / self.schedulers.len() as f64;
+        tracing::debug!(total_rps = rps, per_worker, "rate update received");
+        let now = Instant::now();
+        if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
+            // What is overdue was scheduled at the old rate. Computed at the new
+            // one, its number would be different.
+            self.flush_overdue(now, RATE_FLUSH_TIMEOUT);
+            self.rate_per_worker = Some(per_worker);
+        }
+        for s in &mut self.schedulers {
+            s.update_rate(per_worker, now);
+        }
+        // Pending events have moved.
+        self.rebuild_heap();
+    }
+
     fn handle_command(&mut self, cmd: TimerCommand) -> Option<End> {
         match cmd {
             TimerCommand::UpdateRate(rps) => {
-                let per_worker = rps / self.schedulers.len() as f64;
-                tracing::debug!(total_rps = rps, per_worker, "rate update received");
-                let now = Instant::now();
-                if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
-                    // What is overdue was scheduled at the old rate. Computed at
-                    // the new one, its number would be different.
-                    self.flush_overdue(now, RATE_FLUSH_TIMEOUT);
-                    self.rate_per_worker = Some(per_worker);
-                }
-                for s in &mut self.schedulers {
-                    s.update_rate(per_worker, now);
-                }
-                // Pending events have moved.
-                self.rebuild_heap();
+                self.update_rate(rps);
                 None
             }
             TimerCommand::UpdateTargets(targets) => {
@@ -370,6 +479,9 @@ impl Timer {
             .map(|(scheduler, _)| scheduler.skip_overdue(now))
             .sum();
         self.rebuild_heap();
+        if self.permit.as_ref().is_some_and(SendPermit::is_used_up) {
+            return;
+        }
         if skipped > 0 {
             tracing::warn!(skipped, "too many overdue requests, dropping the rest");
             self.stats.dropped.fetch_add(skipped, Ordering::Relaxed);
@@ -394,6 +506,19 @@ impl Timer {
             return;
         };
 
+        let counting = self.permit.as_ref().filter(|p| p.counts(intended_time));
+        if let Some(permit) = counting.filter(|permit| !permit.take()) {
+            // Not when it was due: a timer that is behind was still sending then.
+            permit.exceeded(Instant::now());
+            self.push_next(id);
+            return;
+        }
+        let give_back = || {
+            if let Some(permit) = counting {
+                permit.give_back(intended_time);
+            }
+        };
+
         match worker.fire_tx.try_send(ScheduledRequest {
             intended_time,
             sent_time: Instant::now(),
@@ -402,6 +527,7 @@ impl Timer {
                 self.stats.dispatched.fetch_add(1, Ordering::Relaxed);
             }
             Err(flume::TrySendError::Full(_)) => {
+                give_back();
                 let dropped = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 // Log at power-of-two intervals to avoid spamming the log
                 // under sustained backpressure.
@@ -414,11 +540,27 @@ impl Timer {
                 }
             }
             Err(flume::TrySendError::Disconnected(_)) => {
+                give_back();
                 tracing::warn!(worker = id, "worker disconnected, no longer scheduling it");
                 self.workers[id] = None;
             }
         }
         self.push_next(id);
+        self.note_end_of_permit();
+    }
+
+    /// If that was the last request that is allowed, tell when the next one
+    /// would be due. The test can end before.
+    fn note_end_of_permit(&self) {
+        let Some(permit) = self.permit.as_ref().filter(|p| p.is_used_up()) else {
+            return;
+        };
+        let now = Instant::now();
+        permit.exceeded(match self.next_wait(now) {
+            // Not before now, if the schedule is behind.
+            Wait::Event(next) | Wait::Idle(Some(next)) => next.max(now),
+            Wait::Idle(None) | Wait::Complete => now,
+        });
     }
 }
 

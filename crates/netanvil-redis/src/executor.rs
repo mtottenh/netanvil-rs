@@ -206,7 +206,8 @@ impl RedisExecutor {
     }
 
     /// Run a command that prepares a new connection. The request itself was
-    /// not sent if this fails, so every failure is one to connect.
+    /// not sent if this fails, so every failure is one to connect, except when
+    /// the server did not react.
     async fn set_up(
         &self,
         conn: &mut Conn,
@@ -217,7 +218,10 @@ impl RedisExecutor {
         let reply = self
             .exchange(conn, command, &[arg], None)
             .await
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(|e| match e.is_timeout() {
+                true => e,
+                false => failed(e.to_string()),
+            })?;
         match reply.first_error() {
             Some(message) => Err(failed(message.to_owned())),
             None => Ok(()),

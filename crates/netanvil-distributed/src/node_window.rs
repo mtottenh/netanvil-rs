@@ -7,10 +7,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use netanvil_metrics::histogram::quantile_ns;
-use netanvil_metrics::LatencyHistograms;
-use netanvil_proto::cluster::{Counts, WindowReport};
-use netanvil_types::config::SignalAggregation;
+use netanvil_metrics::{aggregate_signals, summarize, LatencyHistograms};
+use netanvil_proto::cluster::{Counts, SignalReport, WindowReport};
 use netanvil_types::{MetricsSummary, NodeId, ResponseSignalConfig};
 
 /// Turns reports into a [`MetricsSummary`] per control interval.
@@ -65,7 +63,7 @@ impl NodeWindows {
         let mut counts = Counts::default();
         let mut histograms = LatencyHistograms::default();
         let mut length = Duration::ZERO;
-        let mut signals: Vec<Signal> = self.signals.iter().map(|_| Signal::default()).collect();
+        let mut signals: HashMap<&str, SignalReport> = HashMap::new();
         let mut any = false;
         for (id, report) in reports {
             let nothing = WindowReport::default();
@@ -82,16 +80,18 @@ impl NodeWindows {
             };
             let secs = (report.elapsed_secs - last.elapsed_secs).max(1e-3);
             length = length.max(Duration::try_from_secs_f64(secs).unwrap_or_default());
-            for (signal, config) in signals.iter_mut().zip(&self.signals) {
-                let name = config.signal_name();
-                if let Some(now) = report.signals.get(name) {
-                    let before = last.signals.get(name).copied().unwrap_or_default();
-                    if now.count > before.count {
-                        signal.sum += now.sum - before.sum;
-                        signal.count += now.count - before.count;
-                        signal.max = Some(signal.max.map_or(now.max, |m| m.max(now.max)));
-                        signal.last = now.last;
-                    }
+            for (name, now) in &report.signals {
+                let mut new = *now;
+                if let Some(before) = last.signals.get(name) {
+                    new.sum -= before.sum;
+                    new.count -= before.count.min(new.count);
+                }
+                if new.count == 0 {
+                    continue;
+                }
+                let known = signals.entry(name).or_insert(new);
+                if *known != new {
+                    known.merge(&new);
                 }
             }
             counts += added;
@@ -110,53 +110,14 @@ impl NodeWindows {
         }
 
         let sum = |f: fn(&NodeWindow) -> f64| self.nodes.values().map(|n| f(&n.latest)).sum();
-        let (response, service) = (&histograms.response_time, &histograms.service_time);
         Some(MetricsSummary {
-            total_requests: counts.requests,
-            total_errors: counts.errors,
-            error_rate: counts.errors as f64 / counts.requests.max(1) as f64,
+            // The windows of the nodes can differ in length.
             request_rate: sum(|n| n.request_rate),
-            latency_p50_ns: quantile_ns(response, 0.5),
-            latency_p90_ns: quantile_ns(response, 0.9),
-            latency_p99_ns: quantile_ns(response, 0.99),
-            service_time_p50_ns: quantile_ns(service, 0.5),
-            service_time_p90_ns: quantile_ns(service, 0.9),
-            service_time_p99_ns: quantile_ns(service, 0.99),
-            window_duration: length,
-            bytes_sent: counts.bytes_sent,
-            bytes_received: counts.bytes_received,
             throughput_send_bps: Some(sum(|n| n.send_bps)),
             throughput_recv_bps: Some(sum(|n| n.recv_bps)),
-            external_signals: self
-                .signals
-                .iter()
-                .zip(signals)
-                .filter_map(|(config, s)| Some((config.signal_name().into(), s.value(config)?)))
-                .collect(),
-            timeout_count: counts.timeouts,
-            generator_errors: counts.generator_errors,
-            in_flight_drops: counts.in_flight_drops,
+            external_signals: aggregate_signals(&self.signals, |name| signals.get(name)),
             in_flight: Some(self.nodes.values().map(|n| n.last.in_flight).sum()),
-        })
-    }
-}
-
-/// New values of a response signal, of all nodes.
-#[derive(Default)]
-struct Signal {
-    sum: f64,
-    count: u64,
-    max: Option<f64>,
-    last: f64,
-}
-
-impl Signal {
-    fn value(&self, config: &ResponseSignalConfig) -> Option<f64> {
-        let max = self.max?;
-        Some(match config.aggregation {
-            SignalAggregation::Mean => self.sum / self.count as f64,
-            SignalAggregation::Max => max,
-            SignalAggregation::Last => self.last,
+            ..summarize(&counts, &histograms, length)
         })
     }
 }
@@ -164,7 +125,8 @@ impl Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_proto::cluster::SignalReport;
+    use netanvil_metrics::histogram::quantile_ns;
+    use netanvil_types::config::SignalAggregation;
 
     /// Totals after `seq` seconds. All latencies so far were `ms`.
     fn report(seq: u64, requests: u64, errors: u64, ms: u64) -> WindowReport {
@@ -179,6 +141,7 @@ mod tests {
                 in_flight_drops: seq,
                 bytes_sent: requests * 10,
                 bytes_received: requests * 100,
+                ..Default::default()
             },
             in_flight: 7,
             ..Default::default()
@@ -246,7 +209,7 @@ mod tests {
         assert_eq!(second.throughput_send_bps, Some(500.0));
         assert_eq!(second.throughput_recv_bps, Some(5000.0));
         assert_eq!(second.window_duration, Duration::from_secs(3));
-        assert_eq!(second.error_rate, 4.0 / 110.0);
+        assert_eq!(second.error_rate, Some(4.0 / 110.0));
         assert_eq!(second.in_flight_drops, 5);
         assert_eq!(second.generator_errors, 0);
         assert_eq!(second.in_flight, Some(14));
@@ -284,7 +247,7 @@ mod tests {
         // A new window in which nothing completed is news.
         let stalled = advance(&mut windows, &[("a", &report(3, 100, 0, 20))]).unwrap();
         assert_eq!(counts(&stalled), (0, 0, 0));
-        assert_eq!((stalled.error_rate, stalled.latency_p99_ns), (0.0, None));
+        assert_eq!((stalled.error_rate, stalled.latency_p99_ns), (None, None));
         assert_eq!(stalled.request_rate, 0.0);
         assert_eq!(stalled.in_flight, Some(7), "but requests are waiting");
     }
@@ -332,7 +295,7 @@ mod tests {
             signal("max", SignalAggregation::Max),
             signal("last", SignalAggregation::Last),
         ]);
-        let with = |seq, sum, count, max, last| {
+        let with = |seq, sum, count, max, last, last_at| {
             let mut report = report(seq, 10 * seq, 0, 20);
             for name in ["mean", "max", "last"] {
                 let values = SignalReport {
@@ -340,17 +303,25 @@ mod tests {
                     count,
                     max,
                     last,
+                    last_at,
                 };
                 report.signals.insert(name.into(), values);
             }
             report
         };
-        let (a, b) = (with(1, 100.0, 1, 100.0, 100.0), with(1, 0.0, 9, 5.0, -5.0));
-        let all = advance(&mut windows, &[("a", &a), ("b", &b)]).unwrap();
+        let (a, b) = (
+            with(1, 100.0, 1, 100.0, 100.0, 0.5),
+            with(1, 0.0, 9, 5.0, -5.0, 0.7),
+        );
+        // The last value is the latest, whoever reports first.
+        let all = advance(&mut windows, &[("b", &b), ("a", &a)]).unwrap();
         let expected = [("mean", 10.0), ("max", 100.0), ("last", -5.0)];
         assert_eq!(all.external_signals, expected.map(|(n, v)| (n.into(), v)));
         // Only `b` has new values.
-        let (a, b) = (with(2, 100.0, 1, 100.0, 100.0), with(2, 6.0, 11, 4.0, 2.0));
+        let (a, b) = (
+            with(2, 100.0, 1, 100.0, 100.0, 0.5),
+            with(2, 6.0, 11, 4.0, 2.0, 1.5),
+        );
         let next = advance(&mut windows, &[("a", &a), ("b", &b)]).unwrap();
         let expected = [("mean", 3.0), ("max", 4.0), ("last", 2.0)];
         assert_eq!(next.external_signals, expected.map(|(n, v)| (n.into(), v)));

@@ -15,8 +15,8 @@ use netanvil_types::{
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
-/// answered in time, and timer threads with real-time priority may all be pinned
-/// to the same core.
+/// answered in time, timer threads spin at real-time priority, and there may be
+/// few CPUs.
 fn alone() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())

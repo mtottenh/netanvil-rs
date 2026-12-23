@@ -7,15 +7,19 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
-use netanvil_types::{NodeInfo, PacketCounterDeltas, SaturationInfo, TestConfig};
+use netanvil_types::{
+    HeaderCounts, NodeInfo, PacketCounterDeltas, SaturationInfo, SignalValues, TestConfig,
+};
 use serde::{Deserialize, Serialize};
+
+pub use netanvil_types::Counts;
 
 /// Version of the messages in this module. Raise it with every change that an
 /// older leader or agent would misunderstand.
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -148,6 +152,11 @@ pub struct RateRequest {
     /// Greater than in every earlier request for this test.
     pub seq: u64,
     pub rps: f64,
+    /// How many requests the agent may send during the whole test, not counting
+    /// those of the warmup, nor those that were due but that it could not send.
+    /// Never less than before. `None` = any number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u64>,
     /// See [`ReportRequest::heard_ms`].
     pub heard_ms: u64,
 }
@@ -254,6 +263,9 @@ pub struct WindowReport {
     /// Response header signals by name.
     #[serde(default)]
     pub signals: BTreeMap<String, SignalReport>,
+    /// Belong to `measured`.
+    #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
+    pub header_counts: HeaderCounts,
     pub target_rps: f64,
     /// Smoothed over a few windows.
     pub current_rps: f64,
@@ -263,57 +275,11 @@ pub struct WindowReport {
     pub saturation: SaturationInfo,
 }
 
-/// Counters of completed and failed requests.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Counts {
-    pub requests: u64,
-    pub errors: u64,
-    /// Part of `errors`.
-    pub timeouts: u64,
-    /// Requests that could not be generated. Not part of `requests`.
-    pub generator_errors: u64,
-    /// Requests not sent because too many were outstanding.
-    pub in_flight_drops: u64,
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
-}
-
-impl Counts {
-    fn combine(self, other: Self, f: impl Fn(u64, u64) -> Option<u64>) -> Option<Self> {
-        Some(Self {
-            requests: f(self.requests, other.requests)?,
-            errors: f(self.errors, other.errors)?,
-            timeouts: f(self.timeouts, other.timeouts)?,
-            generator_errors: f(self.generator_errors, other.generator_errors)?,
-            in_flight_drops: f(self.in_flight_drops, other.in_flight_drops)?,
-            bytes_sent: f(self.bytes_sent, other.bytes_sent)?,
-            bytes_received: f(self.bytes_received, other.bytes_received)?,
-        })
-    }
-
-    /// What was added since `earlier`. `None` if a counter is lower than then.
-    pub fn since(self, earlier: Self) -> Option<Self> {
-        self.combine(earlier, u64::checked_sub)
-    }
-}
-
-impl std::ops::AddAssign for Counts {
-    fn add_assign(&mut self, other: Self) {
-        let sum = self.combine(other, |a, b| Some(a.saturating_add(b)));
-        *self = sum.expect("saturates");
-    }
-}
-
-/// Values of a response header signal.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct SignalReport {
-    /// Running totals of the values and how many there were.
-    pub sum: f64,
-    pub count: u64,
-    /// In the latest window that had any.
-    pub max: f64,
-    pub last: f64,
-}
+/// Values of a response header signal. `sum` and `count` are running totals.
+/// `max` and `last` are those of the latest window that had any, and `last_at`
+/// is in seconds since the start of the test. The agents start together, so
+/// their times can be compared.
+pub type SignalReport = SignalValues<f64>;
 
 /// Answer to `result`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +304,8 @@ pub struct NodeResult {
     #[serde(default)]
     pub packets: PacketCounterDeltas,
     pub histograms: LatencyHistograms,
+    #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
+    pub header_counts: HeaderCounts,
     /// Over the whole test.
     pub saturation: SaturationInfo,
 }
@@ -358,20 +326,6 @@ mod tests {
         let body = r#"{"ok": false, "code": "from_the_future", "error": "no"}"#;
         let refusal: Refusal = serde_json::from_str(body).unwrap();
         assert_eq!(refusal.code, RefusalCode::Other);
-    }
-
-    #[test]
-    fn counts_since_an_earlier_report() {
-        let counts = |requests, errors| Counts {
-            requests,
-            errors,
-            ..Default::default()
-        };
-        assert_eq!(counts(9, 3).since(counts(5, 3)), Some(counts(4, 0)));
-        assert_eq!(counts(9, 2).since(counts(5, 3)), None);
-        let mut sum = counts(1, 2);
-        sum += counts(10, 20);
-        assert_eq!(sum, counts(11, 22));
     }
 
     /// Reports are sent about once per second and agent.

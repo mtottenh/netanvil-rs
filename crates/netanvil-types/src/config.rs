@@ -75,6 +75,7 @@ pub struct TestConfig {
     #[serde(default)]
     pub autostop_threshold: Option<u64>,
     /// Stop if cumulative refused/failed connection count exceeds this threshold.
+    /// Connections that time out are not part of it.
     #[serde(default)]
     pub refusestop_threshold: Option<u64>,
     /// Whether to wait for in-flight requests on shutdown. Default: true.

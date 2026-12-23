@@ -167,7 +167,8 @@ pub fn run(
     };
     target.apply(&mut config)?;
 
-    let (tls, token) = agents.load(&workers)?;
+    let metrics_token = metrics_access.load()?;
+    let (tls, token) = agents.load(&workers, metrics_token.as_ref())?;
     let is_open = tls.is_none() && token.is_none();
     if !allow_unencrypted_target_key {
         netanvil_distributed::check_secrets(&config, tls.is_some()).map_err(|e| {
@@ -198,7 +199,6 @@ pub fn run(
     );
 
     // Before the test, so that it does not run unobserved.
-    let metrics_token = metrics_access.load()?;
     let metrics = metrics_port
         .map(|port| MetricsAccess::listen(port, metrics_token))
         .transpose()?;

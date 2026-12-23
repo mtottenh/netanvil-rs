@@ -18,6 +18,7 @@ pub fn run(
 ) -> Result<()> {
     let artifact_dir = exposure.artifact_dir()?;
     let metrics_token = metrics_access.load()?;
+    let has_metrics_token = metrics_token.is_some();
     let access = access.load(exposure, metrics_token.clone())?;
 
     // Before auto-detecting cores: a previous --isolate-cpus run may have
@@ -48,7 +49,7 @@ pub fn run(
         let addr = server
             .serve_metrics(&port.to_string(), metrics_token)
             .context(format!("failed to serve metrics on port {port}"))?;
-        tracing::info!(%addr, "metrics listening");
+        MetricsAccess::announce(addr, has_metrics_token);
     }
 
     if let Some(dir) = artifact_dir {

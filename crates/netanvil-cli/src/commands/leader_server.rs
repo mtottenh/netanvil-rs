@@ -30,7 +30,7 @@ pub fn run(
     let artifact_dir = exposure.artifact_dir()?;
     let metrics_token = metrics_access.load()?;
     let access = access.load(exposure, metrics_token.clone())?;
-    let (tls, token) = agents.load(&workers)?;
+    let (tls, token) = agents.load(&workers, metrics_token.as_ref())?;
 
     tracing::info!(
         listen = %listen,

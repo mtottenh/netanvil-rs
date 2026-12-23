@@ -1,6 +1,7 @@
 //! Arguments about who may use the network services, and the credentials that
 //! services and their clients need.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -62,12 +63,24 @@ pub struct AgentCredentials {
 }
 
 impl AgentCredentials {
-    pub fn load(self, workers: &[String]) -> Result<(Option<TlsConfig>, Option<Token>)> {
+    /// `metrics_token` is the one for the metrics of this leader.
+    pub fn load(
+        self,
+        workers: &[String],
+        metrics_token: Option<&Token>,
+    ) -> Result<(Option<TlsConfig>, Option<Token>)> {
         let tls = all_or_none("tls", self.tls_ca, self.tls_cert, self.tls_key)?;
         let token = token(self.agent_token_file.as_deref(), AGENT_TOKEN)?;
+        if let (Some(control), Some(metrics)) = (&token, metrics_token) {
+            ensure!(
+                !control.matches(metrics.reveal()),
+                "the token for metrics must not be the same as the one for the agents"
+            );
+        }
         let remote = workers.iter().find(|w| !is_local(w));
         if let (None, Some(_), Some(remote)) = (&tls, &token, remote) {
-            warn_unencrypted(&format!("The agent token is sent to {remote}"));
+            let instead = "certificates (--tls-ca, --tls-cert and --tls-key)";
+            warn_unencrypted(&format!("The agent token is sent to {remote}"), instead);
         }
         Ok((tls, token))
     }
@@ -80,10 +93,11 @@ fn is_local(worker: &str) -> bool {
     host == "localhost" || ip.is_ok_and(netanvil_serve::is_loopback)
 }
 
-pub fn warn_unencrypted(what: &str) {
+/// `instead` is what can be used on networks with strangers.
+pub fn warn_unencrypted(what: &str, instead: &str) {
     tracing::warn!(
         "{what} WITHOUT ENCRYPTION. Whoever can listen on the network can read and use it. \
-         Use certificates (--tls-ca and so on) unless you trust everybody on that network"
+         Use {instead} unless you trust everybody on that network"
     );
 }
 
@@ -103,10 +117,23 @@ impl MetricsAccess {
 
     /// Listen on `--metrics-port`.
     pub fn listen(port: u16, token: Option<Token>) -> Result<Service> {
+        let has_token = token.is_some();
         let service = Service::bind_metrics(&port.to_string(), token)
             .with_context(|| format!("cannot listen on --metrics-port {port}"))?;
-        tracing::info!(addr = %service.local_addr()?, "metrics listening");
+        Self::announce(service.local_addr()?, has_token);
         Ok(service)
+    }
+
+    /// Say at the start who can read the metrics.
+    pub fn announce(addr: SocketAddr, has_token: bool) {
+        tracing::info!(%addr, "metrics listening");
+        if !has_token && !netanvil_serve::is_loopback(addr.ip()) {
+            tracing::warn!(
+                "everybody who can reach {addr} can read the metrics: the progress of tests, and \
+                 the names of agents, which contain their host names unless --node-id is used. \
+                 With --metrics-token-file, only those who know a token can"
+            );
+        }
     }
 }
 
@@ -275,18 +302,33 @@ pub enum Kind {
     LeaderApi,
 }
 
+impl Kind {
+    /// The arguments for them.
+    fn certificates(self) -> &'static str {
+        match self {
+            Kind::Agent => "--tls-ca, --tls-cert, --tls-key and --trusted-san",
+            Kind::LeaderApi => "--api-tls-ca, --api-tls-cert, --api-tls-key and --api-trusted-san",
+        }
+    }
+}
+
 /// Turn the refusal to listen without authentication into instructions.
 pub fn explain(kind: Kind, listen: &str, error: std::io::Error) -> anyhow::Error {
     if error.kind() != std::io::ErrorKind::PermissionDenied || error.raw_os_error().is_some() {
         return anyhow::Error::new(error).context(format!("cannot listen on {listen}"));
     }
-    anyhow::anyhow!("{error}.\n{}", instructions(kind, listen))
+    anyhow::anyhow!("{error}.\n{}", instructions(kind, listen, None))
 }
 
-/// How to make a service available to other machines.
-fn instructions(kind: Kind, listen: &str) -> String {
-    let port = listen.rsplit(':').next().unwrap_or(listen);
-    let (risk, start, clients, tls) = match kind {
+/// How to make a service available to other machines. `addr` is where it listens,
+/// if it does.
+fn instructions(kind: Kind, listen: &str, addr: Option<SocketAddr>) -> String {
+    let port = match (addr, listen.rsplit(':').next()) {
+        (Some(addr), _) => addr.port().to_string(),
+        (None, Some("0") | None) => "<port>".into(),
+        (None, Some(port)) => port.into(),
+    };
+    let (risk, start, clients) = match kind {
         Kind::Agent => (
             "could otherwise run code and generate load on this machine",
             format!("netanvil-cli agent --listen {listen} --agent-token-file netanvil.token"),
@@ -295,7 +337,6 @@ fn instructions(kind: Kind, listen: &str) -> String {
                  netanvil-cli leader --workers <this machine>:{port} \
                  --agent-token-file netanvil.token ..."
             ),
-            "--tls-ca, --tls-cert, --tls-key and --trusted-san",
         ),
         Kind::LeaderApi => (
             "could otherwise run code and generate load on all agents",
@@ -307,7 +348,6 @@ fn instructions(kind: Kind, listen: &str) -> String {
                  curl -H \"Authorization: Bearer $(cat netanvil.token)\" \
                  http://<this machine>:{port}/tests"
             ),
-            "--api-tls-ca, --api-tls-cert, --api-tls-key and --api-trusted-san",
         ),
     };
     format!(
@@ -316,13 +356,14 @@ fn instructions(kind: Kind, listen: &str) -> String {
          {start}\n\
          {clients}\n\
          A token is not encrypted on its way. If others can listen on the network, use \
-         certificates instead ({tls}; scripts/gen-certs.sh creates some).\n\
-         To let everybody in, use --allow-unauthenticated-remote-control."
+         certificates instead ({}; scripts/gen-certs.sh creates some).\n\
+         To let everybody in, use --allow-unauthenticated-remote-control.",
+        kind.certificates()
     )
 }
 
 /// Say at the start who can use a service.
-pub fn announce(kind: Kind, listen: &str, addr: std::net::SocketAddr, access: &Access) {
+pub fn announce(kind: Kind, listen: &str, addr: SocketAddr, access: &Access) {
     let is_local = netanvil_serve::is_loopback(addr.ip());
     let name = match kind {
         Kind::Agent => "agent",
@@ -339,13 +380,14 @@ pub fn announce(kind: Kind, listen: &str, addr: std::net::SocketAddr, access: &A
             // Whoever gives only a port may expect others to have access.
             true if listen.parse::<u16>().is_ok() => tracing::warn!(
                 "without authentication, only programs on this machine can use the {name}. {}",
-                instructions(kind, listen)
+                instructions(kind, listen, Some(addr))
             ),
             true => {}
             false => tracing::warn!("ANYBODY who can reach {addr} can control the {name}"),
         }
     } else if access.tls.is_none() && !is_local {
-        warn_unencrypted(&format!("Clients send the token to {addr}"));
+        let instead = format!("certificates ({})", kind.certificates());
+        warn_unencrypted(&format!("Clients send the token to {addr}"), &instead);
     }
 }
 

@@ -258,14 +258,17 @@ pub fn run(
             token: api_token.load()?,
             ..Default::default()
         };
-        if access.is_protected() {
-            warn_unencrypted(&format!("Clients send the token to port {port}"));
-        }
+        let has_token = access.is_protected();
         let server = ControlServer::new(&port.to_string(), access, state.clone(), command_tx)
             .context(format!("failed to start API server on port {port}"))?;
         let addr = server.local_addr()?;
         let _server_handle = server.spawn();
         tracing::info!(%addr, "control API listening");
+        if has_token {
+            // This API has no certificates.
+            let what = format!("Clients send the token to {addr}");
+            warn_unencrypted(&what, "no token and an SSH tunnel to this machine");
+        }
         if addr.ip().is_loopback() {
             tracing::info!(
                 "only programs on this machine can use the control API; with a token \

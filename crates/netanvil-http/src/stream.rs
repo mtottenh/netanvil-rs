@@ -20,6 +20,7 @@ use compio::net::TcpStream;
 use futures_rustls::client::TlsStream;
 
 use crate::observed::Observer;
+use crate::tasks::Sockets;
 use crate::throttle::MaybeThrottled;
 
 /// First size of a connection's read buffer.
@@ -78,10 +79,17 @@ pub(crate) struct SocketIo {
 
     shutdown_op: Option<Op<io::Result<()>>>,
     is_shut_down: bool,
+    sockets: Rc<Sockets>,
+}
+
+impl Drop for SocketIo {
+    fn drop(&mut self) {
+        self.sockets.release(&self.writer);
+    }
 }
 
 impl SocketIo {
-    pub(crate) fn new(reader: SocketReader, writer: TcpStream) -> Self {
+    pub(crate) fn new(reader: SocketReader, writer: TcpStream, sockets: Rc<Sockets>) -> Self {
         Self {
             reader: Some(reader),
             read_buf: Vec::with_capacity(MIN_READ),
@@ -93,6 +101,7 @@ impl SocketIo {
             write_op: None,
             shutdown_op: None,
             is_shut_down: false,
+            sockets,
         }
     }
 
@@ -384,7 +393,7 @@ mod tests {
         });
         let tcp = TcpStream::from_std(client).unwrap();
         let reader = SocketReader::new(MaybeThrottled::Direct(tcp.clone()), None);
-        let mut io = SocketIo::new(reader, tcp);
+        let mut io = SocketIo::new(reader, tcp, Rc::default());
         let data: Vec<u8> = (0..1_000_000u32).map(|n| n as u8).collect();
         io.write_all(&data).await.unwrap();
         io.close().await.unwrap();

@@ -735,7 +735,8 @@ fn windows_and_final_histograms_agree_with_the_totals() {
 }
 
 /// The threshold is about HTTP status codes. A DNS response code is reported in
-/// the same field, but means something else.
+/// the same field, but means something else: that a name does not exist is a valid
+/// answer.
 #[test]
 fn the_http_error_threshold_does_not_apply_to_other_protocols() {
     let _alone = alone();
@@ -745,7 +746,7 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         let mut packet = [0; 512];
         while let Ok((n, from)) = socket.recv_from(&mut packet) {
             packet[2] |= 0x80; // a response
-            packet[3] = 5; // refused
+            packet[3] = 3; // no such name
             let _ = socket.send_to(&packet[..n], from);
         }
     });
@@ -754,7 +755,7 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         ..Default::default()
     };
     run_clean(TestConfig {
-        error_status_threshold: 5,
+        error_status_threshold: 3,
         ..config(&[target], Some(ProtocolConfig::Dns(options)))
     });
 }

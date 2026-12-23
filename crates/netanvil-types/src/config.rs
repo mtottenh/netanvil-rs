@@ -73,13 +73,13 @@ pub struct TestConfig {
     /// than the test.
     #[serde(default)]
     pub warmup_duration: Option<Duration>,
-    /// Stop after this many total requests (across all cores).
+    /// Stop after this many total requests (across all cores), at least 1.
     #[serde(default)]
     pub max_requests: Option<u64>,
-    /// Stop if cumulative error count exceeds this threshold.
+    /// Stop after this many errors, at least 1.
     #[serde(default)]
     pub autostop_threshold: Option<u64>,
-    /// Stop if cumulative refused/failed connection count exceeds this threshold.
+    /// Stop after this many refused or failed connections, at least 1.
     /// Connections that time out are not part of it.
     #[serde(default)]
     pub refusestop_threshold: Option<u64>,
@@ -111,7 +111,7 @@ pub struct TestConfig {
     /// verification settings, SNI, and cipher preferences.
     #[serde(default, deserialize_with = "without_values::tls_client")]
     pub tls_client: Option<TlsClientConfig>,
-    /// Stop when cumulative bytes received reaches this threshold.
+    /// Stop after this many bytes were received, at least 1.
     #[serde(default)]
     pub target_bytes: Option<u64>,
     /// Response headers to track value distributions for.

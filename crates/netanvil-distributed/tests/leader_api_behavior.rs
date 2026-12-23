@@ -230,6 +230,11 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
                 "rate": {"type": "Static", "rps": 1}}"#,
             "control_interval",
         ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "autostop_threshold": 0,
+                "rate": {"type": "Static", "rps": 1}}"#,
+            "autostop_threshold",
+        ),
     ] {
         let (status, reply) = post(&addr, "/tests", body);
         assert_eq!(status, 400, "{body}");

@@ -206,6 +206,14 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
             400,
             "control_interval",
         ),
+        (
+            TestConfig {
+                autostop_threshold: Some(0),
+                ..good.clone()
+            },
+            400,
+            "autostop_threshold",
+        ),
     ] {
         let (actual, error) = agent.start_test(&bad);
         assert_eq!(actual, status, "{error}");

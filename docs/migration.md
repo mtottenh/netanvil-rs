@@ -76,6 +76,9 @@ These were ignored and are errors now:
   only `leader` used the value.
 - Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
+- 0 for `--max-requests`, `--max-errors`, `--max-refused` and `--max-bytes`. The test
+  ended before it had really begun, and passed in most cases. For no limit, leave the
+  option out.
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
   `maerts`, and `--error-rate` other than with `rr` and `crr`.
 - `--target-*` without an `https://` target or a plugin.
@@ -113,7 +116,8 @@ they are, and `get` is not `GET` for a server.
     without one, nothing of the payload would be sent.
   - UDP: `max_sockets`, and a `loss_timeout` other than 1 second, with `sequenced`
     matching or without `expect_response`.
-- A `control_interval` below one second is refused as well.
+- A `control_interval` below one second is refused as well, and so is 0 for
+  `max_requests`, `autostop_threshold`, `refusestop_threshold` and `target_bytes`.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
   leader and `netanvil-cli test` do.
 - The leader daemon removes passwords and private keys from the tests that older

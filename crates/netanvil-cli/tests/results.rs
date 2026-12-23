@@ -298,6 +298,19 @@ fn arguments_that_would_be_ignored_or_cannot_work_are_wrong() {
             "control_interval must be between 1s and 60s",
         ),
     ] {
+        (
+            "test --max-requests 0".into(),
+            "(--max-requests) must be at least 1; leave it out for no limit",
+        ),
+        ("test --max-errors 0".into(), "(--max-errors) must be"),
+        (
+            "leader --workers 127.0.0.1:1 --max-refused 0".into(),
+            "(--max-refused) must be",
+        ),
+        (
+            "leader --workers 127.0.0.1:1 --max-bytes 0".into(),
+            "(--max-bytes) must be",
+        ),
         let ended = run(&format!(
             "{command} --url http://{} --output json",
             server.addr

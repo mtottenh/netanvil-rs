@@ -278,10 +278,7 @@ where
             let prepare = move || prepare_timer_thread(cpus.layout().timer);
             spawn_timer(links, prepare, events_tx, permit.clone())
         }
-        .map_err(|error| {
-            abort_workers(&io_workers);
-            error
-        })?;
+        .inspect_err(|_| abort_workers(&io_workers))?;
         let setup = await_threads(
             io_workers.len() + 1,
             &events_rx,
@@ -305,10 +302,7 @@ where
             }
             Ok(early_commands)
         });
-        let early_commands = setup.map_err(|error| {
-            abort_workers(&io_workers);
-            error
-        })?;
+        let early_commands = setup.inspect_err(|_| abort_workers(&io_workers))?;
 
         let signals = signals.map(|poller| make_signal_source(poller, plan.control_interval));
         let signals = signals.transpose().map_err(|e| {

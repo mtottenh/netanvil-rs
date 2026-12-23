@@ -5,6 +5,24 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NodeId(pub String);
 
+impl NodeId {
+    /// Whether people and Prometheus can read it: it is a label of metrics and
+    /// part of messages.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        const MAX_CHARS: usize = 128;
+        let Self(id) = self;
+        let is_readable = |c: char| !c.is_control() && !matches!(c, '"' | '\\');
+        let has_name = !id.trim().is_empty() && id.chars().count() <= MAX_CHARS;
+        if has_name && id.chars().all(is_readable) {
+            return Ok(());
+        }
+        Err(format!(
+            "a node ID needs 1 to {MAX_CHARS} characters without quotes, backslashes and line \
+             breaks, but this one is {id:?}"
+        ))
+    }
+}
+
 impl std::fmt::Display for NodeId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
@@ -37,4 +55,20 @@ pub enum NodeState {
     Completed,
     /// Node failed or unreachable.
     Failed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_id_can_be_a_label() {
+        let check = |id: &str| NodeId(id.into()).check();
+        for id in ["agent-1:9090", "Büro 3", &"x".repeat(128)] {
+            assert_eq!(check(id), Ok(()));
+        }
+        for id in ["", " ", "a\"b", "a\\", "a\nb", "a\u{7f}", &"x".repeat(129)] {
+            assert!(check(id).is_err(), "{id:?}");
+        }
+    }
 }

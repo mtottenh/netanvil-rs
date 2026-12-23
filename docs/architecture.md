@@ -691,9 +691,9 @@ it does not renew the lease by itself. An agent whose lease has ended does not
 come back into the test. If its process was suspended meanwhile, it does not send
 what it has missed either; within the lease it does, like any open-loop test.
 
-The leader asks for a report once per control interval, or every 3 seconds or
-less if that is longer. The lease is three and a half times as long, but at least
-5 seconds. So an agent may miss some requests.
+The leader asks for a report once per control interval, or several times if that is
+longer than 3 seconds. The lease is three and a half times as long as the time
+between two reports, but at least 5 seconds. So an agent may miss some requests.
 
 This is also how long an agent goes on if its leader is gone: 10.5 seconds with the
 default interval, and after that it waits for outstanding requests until the drain
@@ -708,7 +708,8 @@ takes to load is not part of the test. The leader's clock starts when all agents
 are ready and it tells them to start. If an agent does not confirm that, its
 report tells whether it has started, and otherwise it is told again. If one agent
 cannot be started, the test ends with an error, and with a result, since the
-others did generate load. An agent can end a test in any phase; it is `finished`
+others did generate load. Two leaders can want the same agents at the same moment.
+Both ask the one with the first ID before the others, so one of them gets all. An agent can end a test in any phase; it is `finished`
 then, and the report carries the reason. A finished test does not occupy the agent, but
 its result stays available until the next one is prepared.
 

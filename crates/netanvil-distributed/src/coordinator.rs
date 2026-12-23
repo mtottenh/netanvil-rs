@@ -414,6 +414,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 problems.push(format!("{addr}: {problem}"));
                 continue;
             }
+            if let Err(problem) = description.node.id.check() {
+                problems.push(format!("{addr}: {problem}; use --node-id to change it"));
+                continue;
+            }
             let same_process = instances
                 .iter()
                 .find(|(i, _)| !i.is_empty() && *i == description.instance);
@@ -603,17 +607,20 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         });
         // The configuration can contain a large plugin.
         let limit = LEADER_START_TIMEOUT / 2;
-        let mut answers: FuturesUnordered<_> = (0..self.nodes.len())
-            .map(|i| {
-                let (client, request) = (self.client.clone(), request.clone());
-                let addr = self.nodes[i].addr.clone();
-                async move { (i, within(limit, client.prepare(&addr, &request)).await) }
-            })
-            .collect();
-        // Until it has refused, an agent may have got the request, and has to
-        // be stopped if the test does not start.
-        for node in &mut self.nodes {
+        let client = self.client.clone();
+        let ask = |node: &mut Node, i: usize| {
+            let (client, request, addr) = (client.clone(), request.clone(), node.addr.clone());
+            // Until it has refused, an agent may have got the request, and has
+            // to be stopped if the test does not start.
             node.phase = Some(TestPhase::Preparing);
+            async move { (i, within(limit, client.prepare(&addr, &request)).await) }
+        };
+        // Leaders that want the same agents ask the same one first. Whoever gets
+        // it gets the others as well, instead of each getting some of them.
+        let first = (0..self.nodes.len()).min_by_key(|&i| &self.nodes[i].id.0);
+        let mut answers = FuturesUnordered::new();
+        if let Some(first) = first {
+            answers.push(ask(&mut self.nodes[first], first));
         }
         // Agents that were fast have a lease already.
         let mut reports: Option<LocalBoxFuture<'static, Answers<TestReport>>> = None;
@@ -626,6 +633,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 Ok(command) = commands.recv_async() => self.obey(command),
                 answer = answers.next() => {
                     let Some((i, answer)) = answer else { break };
+                    let busy = matches!(
+                        &answer,
+                        Err(NodeError::Refused { code: RefusalCode::Busy, .. })
+                    );
+                    if Some(i) == first && !busy {
+                        let nodes = self.nodes.iter_mut().enumerate();
+                        answers.extend(nodes.filter(|(j, _)| *j != i).map(|(j, n)| ask(n, j)));
+                    }
                     let node = &mut self.nodes[i];
                     match answer {
                         Ok(()) => {

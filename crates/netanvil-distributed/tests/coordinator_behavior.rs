@@ -37,6 +37,8 @@ struct Fake {
     later: Option<(f64, f64)>,
     /// How long it takes to receive the test.
     uploads_for: f64,
+    /// It takes another second from the leader with this ID.
+    far_from: &'static str,
     /// Answers take this long.
     delay: f64,
     /// Gets and answers nothing in this part of the test.
@@ -97,6 +99,7 @@ fn agent(id: &str) -> Fake {
         capacity: f64::INFINITY,
         later: None,
         uploads_for: 0.0,
+        far_from: "",
         delay: 0.0,
         silent: 0.0..0.0,
         mute: 0.0..0.0,
@@ -392,13 +395,17 @@ impl NodeClient for Cluster {
     }
 
     async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
-        let upload = self.0.borrow()[addr].uploads_for;
+        let mut upload = self.0.borrow()[addr].uploads_for;
+        if self.0.borrow()[addr].far_from == request.test.leader_id {
+            upload += 1.0;
+        }
         tokio::time::sleep(secs(upload)).await;
         let answer = self.deliver(addr, |a| {
             if let Some(why) = a.refuses {
                 return Err(refused(RefusalCode::Busy, why));
             }
-            if a.busy_with.is_some() {
+            let other = a.config.as_ref().is_some_and(|c| c.test != request.test);
+            if a.busy_with.is_some() || (other && a.phase() != TestPhase::Finished) {
                 return Err(refused(RefusalCode::Busy, "busy"));
             }
             if a.objects == Some(Objects::AtOnce) {
@@ -528,10 +535,14 @@ type Coordinator = DistributedCoordinator<Cluster>;
 
 /// A coordinator that wants 100 requests per second.
 fn coordinator(cluster: &Cluster, config: TestConfig) -> Coordinator {
+    coordinator_of("l", cluster, config)
+}
+
+fn coordinator_of(leader_id: &str, cluster: &Cluster, config: TestConfig) -> Coordinator {
     let addrs = cluster.0.borrow().keys().cloned().collect();
     let test = TestRef {
         test_id: "t".into(),
-        leader_id: "l".into(),
+        leader_id: leader_id.into(),
     };
     let mut leader = DistributedCoordinator::new(cluster.clone(), addrs, config, test);
     leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
@@ -637,6 +648,16 @@ async fn the_result_has_what_happened_after_the_last_report() {
 
 #[tokio::test(start_paused = true)]
 async fn without_every_agent_nothing_starts() {
+    let nameless = Fake {
+        id: "a\nb".into(),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[nameless]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("line breaks") && error.contains("--node-id"));
+
     let gone = coordinator(&Cluster::default(), config(10));
     let error = run(&Cluster::default(), gone).await.error();
     assert!(error.contains("no agents"), "{error}");
@@ -671,6 +692,22 @@ async fn without_every_agent_nothing_starts() {
         "{error}"
     );
     assert_eq!(cluster.get("a").phase(), TestPhase::Finished);
+}
+
+/// Each reaches another agent first.
+#[tokio::test(start_paused = true)]
+async fn of_two_leaders_that_want_the_same_agents_one_gets_them() {
+    let agents = [("a", "right"), ("b", "left")];
+    let agents = agents.map(|(id, far_from)| Fake {
+        far_from,
+        ..agent(id)
+    });
+    let cluster = Cluster::of(&agents);
+    let leader = |id| run(&cluster, coordinator_of(id, &cluster, config(10)));
+    let (left, right) = tokio::join!(leader("left"), leader("right"));
+    assert_eq!(left.result().error, None);
+    assert_eq!(left.result().counts.requests, 1000);
+    assert!(right.error().contains("a (a:1): busy"), "{}", right.error());
 }
 
 /// Whoever asked for the test has to know whether another attempt can help.
@@ -826,6 +863,12 @@ async fn the_result_of_a_lost_agent_that_is_back_at_the_end_is_fetched() {
     let seen = run(&cluster, coordinator(&cluster, config(60))).await;
     let lost = &seen.result().nodes[1];
     assert_eq!(lost.status, NodeStatus::Lost);
+    // For the others had to do its part in the meantime.
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(
+        error.contains("1 of 2") && error.contains("b (b:1)"),
+        "{error}"
+    );
     // Its last report that was confirmed is that after 3 seconds. It went on
     // for the length of the lease, which is 10.5 seconds.
     assert_eq!(lost.result.duration_secs, 13.5);

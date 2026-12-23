@@ -6,6 +6,7 @@
 //! The tests measure rates and latencies, so they do not share the machine with
 //! each other: all of them are serial, whatever the test runner's thread count.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use netanvil_core::GenericTestBuilder;
@@ -14,7 +15,7 @@ use netanvil_tcp::{
 };
 use netanvil_test_servers::ServerConfig;
 use netanvil_types::{
-    ConnectionPolicy, RateConfig, RequestGenerator, RequestTransformer, TestConfig,
+    ConnectionPolicy, InFlightCap, RateConfig, RequestGenerator, RequestTransformer, TestConfig,
 };
 
 /// Executor for tests where the client must be a single peer of the server per
@@ -182,9 +183,11 @@ fn test_tcp_connection_storm() {
     // The server closes connections above its limit at once, which would be
     // errors. Until it notices that one has ended, it still counts it, and may
     // already have the next: if it stalls, up to twice as many as are open.
-    let max_connections = 50;
+    // A client that is too slow does not send all requests. They are not errors,
+    // unless they wait for a connection until their time is up, so none may wait.
+    let max_connections = NonZeroUsize::new(50).unwrap();
     let server = netanvil_test_servers::tcp::start_tcp_echo_with_config(ServerConfig {
-        max_connections: 2 * max_connections,
+        max_connections: 2 * max_connections.get(),
         ..Default::default()
     });
     let targets = vec![server.addr];
@@ -198,6 +201,7 @@ fn test_tcp_connection_storm() {
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
+            max_in_flight_per_core: InFlightCap::Limit(max_connections),
             request_timeout: Some(Duration::from_secs(2)),
             ..Default::default()
         },
@@ -208,7 +212,7 @@ fn test_tcp_connection_storm() {
         config,
         move |_| {
             let policy = ConnectionPolicy::AlwaysNew;
-            TcpExecutor::with_pool(Duration::from_secs(2), max_connections, policy)
+            TcpExecutor::with_pool(Duration::from_secs(2), max_connections.get(), policy)
         },
         Box::new(move |_| {
             Box::new(

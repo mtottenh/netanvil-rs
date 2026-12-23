@@ -34,6 +34,8 @@ and control API have `--api-token-file`. To go on without either, start agents w
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **An adaptive rate with a latency limit is also lowered when more than half of all
+  requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
   of the next control interval. Commands for a running test, such as holding the
   rate or stopping, also take effect at once on a single node.
@@ -74,11 +76,11 @@ These were ignored and are errors now:
   `--event-log-dir`.
 - A `--control-interval` below one second. `test` and agents used one second instead,
   only `leader` used the value.
-- Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
-  other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
 - 0 for `--max-requests`, `--max-errors`, `--max-refused` and `--max-bytes`. The test
   ended before it had really begun, and passed in most cases. For no limit, leave the
   option out.
+- Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
+  other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
   `maerts`, and `--error-rate` other than with `rr` and `crr`.
 - `--target-*` without an `https://` target or a plugin.

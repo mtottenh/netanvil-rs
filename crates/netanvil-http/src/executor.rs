@@ -383,7 +383,8 @@ fn build_request(spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> 
 }
 
 fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, ExecutionError> {
-    let mut map = HeaderMap::with_capacity(headers.len() + 1);
+    // Room for the headers that `address` adds.
+    let mut map = HeaderMap::with_capacity(headers.len() + 2);
     for (name, value) in headers {
         let invalid = |why: String| error::invalid_request(format!("header '{name}': {why}"));
         let parsed_name =

@@ -6,7 +6,8 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use netanvil_topology::{
     format_cpu_list, parse_cpu_list, Core, CoreKind, CoreKindId, CpuId, CpuSet, Topology,
@@ -54,7 +55,35 @@ pub fn default_worker_count() -> usize {
 }
 
 /// CPUs of all tests that are running in this process.
-static CLAIMED: Mutex<CpuSet> = Mutex::new(CpuSet::new());
+static CLAIMS: Claims = Claims::new();
+
+/// How long to wait for threads of a test that has ended. They notice it within
+/// milliseconds, except while they are being set up, for example with a plugin.
+const WAIT_FOR_THREADS: Duration = Duration::from_secs(5);
+
+struct Claims {
+    claimed: Mutex<Claimed>,
+    released: Condvar,
+}
+
+#[derive(Default)]
+struct Claimed {
+    cpus: CpuSet,
+    /// Those of them that only threads of tests that have ended still use.
+    left_behind: CpuSet,
+}
+
+impl Claims {
+    const fn new() -> Self {
+        Self {
+            claimed: Mutex::new(Claimed {
+                cpus: CpuSet::new(),
+                left_behind: CpuSet::new(),
+            }),
+            released: Condvar::new(),
+        }
+    }
+}
 
 /// The CPUs of one test. No other test of this process gets them until this is
 /// dropped: two timer threads on the same CPU would starve each other.
@@ -64,7 +93,7 @@ pub struct CpuClaim {
     /// CPUs that share the physical core of the timer. No thread of a test runs
     /// on them, because it would slow the timer down.
     kept_free: CpuSet,
-    claimed: &'static Mutex<CpuSet>,
+    claims: &'static Claims,
 }
 
 impl CpuClaim {
@@ -72,63 +101,97 @@ impl CpuClaim {
     /// workers. Threads for which none are left are not pinned.
     ///
     /// Fails if a [chosen layout](choose_layout) has too few CPUs for that, or
-    /// CPUs that are not available.
+    /// CPUs that are not available. Waits a moment for those of a test that has
+    /// just ended.
     pub fn new(num_workers: usize) -> Result<Self> {
         let pool = CpuPool::of_this_process();
         let chosen = CHOSEN.lock().unwrap().clone();
         match chosen {
-            None => Ok(Self::among(pool, num_workers, &CLAIMED)),
+            None => Ok(Self::among(pool, num_workers, &CLAIMS)),
             Some(layout) => {
                 let layout = layout.for_workers(num_workers)?;
                 layout.check_allowed(&pool.usable)?;
-                Self::exactly(pool, layout, &CLAIMED)
+                Self::exactly(pool, layout, &CLAIMS, WAIT_FOR_THREADS)
             }
         }
     }
 
-    fn among(pool: CpuPool, num_workers: usize, claimed: &'static Mutex<CpuSet>) -> Self {
-        let mut taken = claimed.lock().unwrap();
-        let layout = pool.layout(&taken, num_workers);
-        Self::register(pool, layout, claimed, &mut taken)
+    fn among(pool: CpuPool, num_workers: usize, claims: &'static Claims) -> Self {
+        let mut claimed = claims.claimed.lock().unwrap();
+        let layout = pool.layout(&claimed.cpus, num_workers);
+        Self::register(pool, layout, claims, &mut claimed.cpus)
     }
 
-    fn exactly(pool: CpuPool, layout: CoreLayout, claimed: &'static Mutex<CpuSet>) -> Result<Self> {
-        let mut taken = claimed.lock().unwrap();
-        let busy = &layout.cpus() & &taken;
-        if !busy.is_empty() {
-            return Err(NetAnvilError::Config(format!(
-                "cannot use the CPU layout {layout}: another test uses CPU {busy}"
-            )));
+    fn exactly(
+        pool: CpuPool,
+        layout: CoreLayout,
+        claims: &'static Claims,
+        patience: Duration,
+    ) -> Result<Self> {
+        let cpus = layout.cpus();
+        let claimed = claims.claimed.lock().unwrap();
+        // A test that is still running can take any time.
+        let is_leaving = |claimed: &mut Claimed| {
+            let busy = &cpus & &claimed.cpus;
+            !busy.is_empty() && busy.is_subset(&claimed.left_behind)
+        };
+        let waited = claims
+            .released
+            .wait_timeout_while(claimed, patience, is_leaving);
+        let mut claimed = waited.unwrap().0;
+        let busy = &cpus & &claimed.cpus;
+        if busy.is_empty() {
+            return Ok(Self::register(pool, layout, claims, &mut claimed.cpus));
         }
-        Ok(Self::register(pool, layout, claimed, &mut taken))
+        let problem = match busy.is_subset(&claimed.left_behind) {
+            true => format!("threads of an earlier test still run on CPU {busy}"),
+            false => format!("another test uses CPU {busy}"),
+        };
+        Err(NetAnvilError::Config(format!(
+            "cannot use the CPU layout {layout}: {problem}"
+        )))
     }
 
     fn register(
         pool: CpuPool,
         layout: CoreLayout,
-        claimed: &'static Mutex<CpuSet>,
+        claims: &'static Claims,
         taken: &mut CpuSet,
     ) -> Self {
-        let timer_core = &pool.core_cpus(layout.timer) & &pool.usable;
         *taken = &*taken | &layout.cpus();
-        let kept_free = &timer_core - taken;
+        let timer_core = &pool.core_cpus(layout.timer) & &pool.usable;
+        // Otherwise a virtual machine whose CPUs all claim to be on one core would
+        // have none left for another test.
+        let kept_free = match pool.can_leave_to_timer(&timer_core) {
+            true => &timer_core - taken,
+            false => CpuSet::new(),
+        };
         *taken = &*taken | &kept_free;
         Self {
             pool,
             layout,
             kept_free,
-            claimed,
+            claims,
         }
+    }
+
+    /// The test has ended. Threads that hold on to this claim are only late, so
+    /// that it makes sense to wait for them.
+    pub(crate) fn test_ended(&self) {
+        let mut claimed = self.claims.claimed.lock().unwrap();
+        claimed.left_behind = &(&claimed.left_behind | &self.layout.cpus()) | &self.kept_free;
     }
 
     pub fn layout(&self) -> &CoreLayout {
         &self.layout
     }
 
-    /// CPUs on which nothing else should run.
+    /// CPUs on which nothing else should run: those of the workers, and the whole
+    /// physical core of the timer unless the coordinator is there.
     pub fn hot_cpus(&self) -> CpuSet {
-        let timer = self.layout.timer.into_iter().collect();
-        &(&self.layout.worker_cpus() | &timer) | &self.kept_free
+        let timer_core = &self.pool.core_cpus(self.layout.timer) & &self.pool.usable;
+        let coordinator = self.layout.coordinator.into_iter().collect();
+        &(&self.layout.worker_cpus() | &timer_core) - &coordinator
     }
 
     /// The layout and what it means on this machine, for people. One line for
@@ -150,6 +213,9 @@ impl CpuClaim {
             lines.push(format!(
                 "{unpinned} of {workers} workers have no CPU of their own"
             ));
+        }
+        if self.layout.coordinator.is_none() {
+            lines.push("the coordinator has no CPU of its own and can run on any".into());
         }
         lines.join("\n  ")
     }
@@ -286,8 +352,11 @@ impl CpuClaim {
 
 impl Drop for CpuClaim {
     fn drop(&mut self) {
-        let mut claimed = self.claimed.lock().unwrap();
-        *claimed = &(&*claimed - &self.layout.cpus()) - &self.kept_free;
+        let ours = &self.layout.cpus() | &self.kept_free;
+        let mut claimed = self.claims.claimed.lock().unwrap();
+        claimed.cpus = &claimed.cpus - &ours;
+        claimed.left_behind = &claimed.left_behind - &ours;
+        self.claims.released.notify_all();
     }
 }
 
@@ -343,7 +412,7 @@ impl CpuPool {
         };
         let total = pool.usable.len();
         let others = &pool.usable - &timer_core.cpus;
-        let for_timer = match (total - others.len()) * 4 <= total {
+        let for_timer = match pool.can_leave_to_timer(&timer_core.cpus) {
             true => total - others.len(),
             false => 1,
         };
@@ -368,13 +437,15 @@ impl CpuPool {
         pool
     }
 
+    /// Whether the timer can have this core for itself: not if it is more than a
+    /// quarter of the machine.
+    fn can_leave_to_timer(&self, core: &CpuSet) -> bool {
+        (core & &self.usable).len() * 4 <= self.usable.len()
+    }
+
     /// The kinds of cores, the fastest first, with a figure to compare them.
-    /// Empty if there is none, or if slow cores do not come last anyway, see
-    /// [`Self::by_preference`].
+    /// Empty if there is none.
     fn speeds(&self) -> Vec<(&CoreKind, u32)> {
-        if !self.topology.knows_siblings() {
-            return Vec::new();
-        }
         let kinds = self.topology.core_kinds();
         let capacities: Option<Vec<_>> = kinds.iter().map(|kind| kind.capacity).collect();
         // The kernel does not always use them: then all are the same.
@@ -392,8 +463,8 @@ impl CpuPool {
         // It is idle most of the time. A slow core will do, but not that of the
         // timer.
         let timer_core = self.core_cpus(timer);
-        let kind = |cpu| self.topology.core_of(cpu).map(|core| core.kind);
-        let coordinator = cpus.min_by_key(|&cpu| (timer_core.contains(cpu), Reverse(kind(cpu))));
+        let coordinator =
+            cpus.min_by_key(|&cpu| (timer_core.contains(cpu), Reverse(self.kind(cpu))));
         CoreLayout {
             timer,
             workers,
@@ -412,8 +483,11 @@ impl CpuPool {
     fn by_preference(&self, claimed: &CpuSet) -> Vec<CpuId> {
         let free = &self.usable - claimed;
         if !self.topology.knows_siblings() {
-            // The best guess: most machines number the second threads last.
-            return free.iter().collect();
+            // The best guess: most machines number the second threads last. Other
+            // facts could lead to two threads on a core, but a fast one is worth it.
+            let mut cpus: Vec<_> = free.iter().collect();
+            cpus.sort_by_key(|&cpu| (self.too_slow.contains(cpu), self.kind(cpu)));
+            return cpus;
         }
         let Some(home) = self.timer_core(claimed) else {
             return Vec::new();
@@ -445,6 +519,10 @@ impl CpuPool {
         let cores: Vec<_> = cores
             .filter(|core| !(&core.cpus & &free).is_empty())
             .collect();
+        if !self.topology.knows_siblings() {
+            // As in `by_preference`.
+            return cores.into_iter().min_by_key(|core| core.kind);
+        }
         let is_used = |core: &Core| !(&core.cpus & claimed).is_empty();
         let unused = || cores.iter().copied().filter(|core| !is_used(core));
         let on_same_cache = neighbours(unused(), |core| core.last_level_cache);
@@ -473,6 +551,10 @@ impl CpuPool {
             numa.unwrap_or(u32::MAX),
             package.is_none() || package != core.package,
         )
+    }
+
+    fn kind(&self, cpu: CpuId) -> Option<CoreKindId> {
+        self.topology.core_of(cpu)?.kind
     }
 
     /// All CPUs on the physical core of this one, whether usable or not.
@@ -625,8 +707,13 @@ mod tests {
     use super::*;
 
     /// For tests that must not see the claims of others.
-    fn no_claims() -> &'static Mutex<CpuSet> {
-        Box::leak(Box::default())
+    fn no_claims() -> &'static Claims {
+        Box::leak(Box::new(Claims::new()))
+    }
+
+    fn is_unused(claims: &Claims) -> bool {
+        let claimed = claims.claimed.lock().unwrap();
+        claimed.cpus.is_empty() && claimed.left_behind.is_empty()
     }
 
     fn pool(machine: &Machine) -> CpuPool {
@@ -893,13 +980,35 @@ mod tests {
         assert!(text.contains("core_cpus_list: '?' is not"), "{text}");
         let expected = "\n  every CPU counts as a physical core\n";
         assert!(text.contains(expected), "{text}");
+    }
 
-        // Slow cores are not the last ones then, so they cannot be left out.
-        let files = Machine::core_ultra_7_155h().write();
-        files.remove("devices/system/cpu/cpu0/topology/core_cpus_list");
-        let all = cpus("0-21");
-        let pool = CpuPool::new(files.topology(&all), all);
-        assert_eq!(default_layout(&pool), "timer=0:workers=1-20:coordinator=21");
+    #[test]
+    fn fast_cores_come_first_even_if_siblings_are_not_known() {
+        let without_siblings_of = |cpu: usize, machine: Machine| {
+            let files = machine.write();
+            let list = format!("devices/system/cpu/cpu{cpu}/topology/core_cpus_list");
+            files.write(&list, "?");
+            let pool = |usable: &str| CpuPool::new(files.topology(&cpus(usable)), cpus(usable));
+            pool("0-7")
+        };
+        // Like many ARM chips, with the slow cores first.
+        let arm = |capacity| {
+            let machine = Machine {
+                capacity: Some(capacity),
+                ..Machine::simple(8)
+            };
+            without_siblings_of(2, machine)
+        };
+        let pool = arm(|cpu| if cpu < 4 { 600 } else { 1024 });
+        assert_eq!(
+            default_layout(&pool),
+            "timer=4:workers=5-7,0-2:coordinator=3"
+        );
+        let pool = arm(|cpu| if cpu < 4 { 250 } else { 1024 });
+        assert_eq!(default_layout(&pool), "timer=4:workers=5-7:coordinator=0");
+        assert_eq!(pool.too_slow, cpus("0-3"));
+        let claimed = pool.layout(&cpus("4-6"), 2);
+        assert_eq!(claimed.to_string(), "timer=7:workers=0-1:coordinator=2");
     }
 
     #[test]
@@ -1056,7 +1165,8 @@ mod tests {
              L3 cache of CPUs 0-3, NUMA domain 0, socket 0: timer 0, workers 2-3,1\n  \
              the timer shares its physical core with workers on 1, which makes requests late\n  \
              2 of 5 workers share a physical core with another one\n  \
-             2 of 5 workers have no CPU of their own"
+             2 of 5 workers have no CPU of their own\n  \
+             the coordinator has no CPU of its own and can run on any"
         );
         let text = describe(Machine::with_siblings(4), 2);
         let expected = "\n  the timer shares its physical core with the coordinator on 1\n";
@@ -1136,23 +1246,81 @@ mod tests {
         let error = layout.clone().for_workers(4).unwrap_err().to_string();
         assert!(error.contains("for 3 of 4 workers"), "{error}");
 
-        let claimed = no_claims();
+        let claims = no_claims();
         let pool = pool(&Machine::with_siblings(8));
-        let claim = |layout| CpuClaim::exactly(pool.clone(), layout, claimed);
+        let claim = |layout| CpuClaim::exactly(pool.clone(), layout, claims, Duration::ZERO);
         let first = claim(two).unwrap();
         // CPU 1 is beside the timer.
         assert_eq!(first.hot_cpus(), cpus("0-3"));
         let error = claim(layout.clone()).map(|_| ()).unwrap_err().to_string();
         assert!(error.contains("another test uses CPU 0,2-3,6"), "{error}");
         drop(first);
-        assert!(claim(layout).is_ok());
+        let text = claim(layout).unwrap().describe();
+        assert!(!text.contains("coordinator has no"), "{text}");
+        let layout = "timer=0:workers=2".parse().unwrap();
+        let text = claim(layout).unwrap().describe();
+        let expected = "\n  the coordinator has no CPU of its own";
+        assert!(text.contains(expected), "{text}");
+    }
+
+    #[test]
+    fn a_chosen_layout_waits_for_threads_of_the_test_before() {
+        let claims = no_claims();
+        let pool = pool(&Machine::simple(4));
+        let claim = |patience| {
+            let layout = "timer=0:workers=1".parse().unwrap();
+            CpuClaim::exactly(pool.clone(), layout, claims, patience)
+        };
+        let forever = Duration::from_secs(20);
+        let error = |patience| claim(patience).map(|_| ()).unwrap_err().to_string();
+
+        let first = claim(Duration::ZERO).unwrap();
+        // There is no point in waiting for a test that is running.
+        assert!(error(forever).contains("another test uses CPU 0-1"));
+        first.test_ended();
+        let stuck = error(Duration::from_millis(1));
+        let expected = "threads of an earlier test still run on CPU 0-1";
+        assert!(stuck.contains(expected), "{stuck}");
+
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(first);
+        });
+        // The next one is a running test again.
+        let second = claim(forever).unwrap();
+        assert!(error(forever).contains("another test uses"));
+        late.join().unwrap();
+        drop(second);
+        assert!(is_unused(claims));
+    }
+
+    /// Some virtual machines have all CPUs on one core.
+    #[test]
+    fn a_core_that_is_the_whole_machine_is_not_kept_free() {
+        let claims = no_claims();
+        let pool = pool(&Machine {
+            core: |_| 0,
+            ..Machine::simple(6)
+        });
+        let claim = || CpuClaim::among(pool.clone(), 1, claims);
+        let (first, second) = (claim(), claim());
+        let layouts = [&first, &second].map(|claim| claim.layout().to_string());
+        assert_eq!(
+            layouts,
+            [
+                "timer=0:workers=1:coordinator=2",
+                "timer=3:workers=4:coordinator=5"
+            ]
+        );
+        // Still nothing for other programs.
+        assert_eq!(first.hot_cpus(), cpus("0-1,3-5"));
     }
 
     #[test]
     fn tests_that_run_at_the_same_time_do_not_share_cpus() {
-        let claimed = no_claims();
+        let claims = no_claims();
         let pool = pool(&Machine::simple(5));
-        let claim = |workers| CpuClaim::among(pool.clone(), workers, claimed);
+        let claim = |workers| CpuClaim::among(pool.clone(), workers, claims);
         let layout = |claim: &CpuClaim| claim.layout().to_string();
         let first = claim(1);
         assert_eq!(layout(&first), "timer=0:workers=1:coordinator=2");
@@ -1165,14 +1333,14 @@ mod tests {
         drop(first);
         assert_eq!(layout(&claim(1)), "timer=0:workers=1:coordinator=2");
         drop(second);
-        assert!(claimed.lock().unwrap().is_empty());
+        assert!(is_unused(claims));
     }
 
     #[test]
     fn tests_that_run_at_the_same_time_keep_off_each_others_cores() {
-        let claimed = no_claims();
+        let claims = no_claims();
         let pool = pool(&Machine::with_siblings(16));
-        let claim = |workers| CpuClaim::among(pool.clone(), workers, claimed);
+        let claim = |workers| CpuClaim::among(pool.clone(), workers, claims);
         let layout = |claim: &CpuClaim| claim.layout().to_string();
         let first = claim(2);
         assert_eq!(layout(&first), "timer=0:workers=2,4:coordinator=6");
@@ -1182,14 +1350,14 @@ mod tests {
         let third = claim(5);
         assert_eq!(layout(&third), "timer=3:workers=5,7,11,13,15");
         drop((first, second, third));
-        assert!(claimed.lock().unwrap().is_empty());
+        assert!(is_unused(claims));
 
         // Another cache rather than the rest of one that is in use.
-        let claimed = no_claims();
+        let claims = no_claims();
         let pool = self::pool(&Machine::epyc_7451());
-        let first = CpuClaim::among(pool.clone(), 2, claimed);
+        let first = CpuClaim::among(pool.clone(), 2, claims);
         assert_eq!(layout(&first), "timer=0:workers=1-2:coordinator=3");
-        let second = CpuClaim::among(pool, 3, claimed);
+        let second = CpuClaim::among(pool, 3, claims);
         assert_eq!(layout(&second), "timer=6:workers=7-9:coordinator=10");
     }
 }

@@ -390,6 +390,12 @@ struct Plan {
     in_flight_limit: Option<usize>,
 }
 
+impl Drop for Plan {
+    fn drop(&mut self) {
+        self.cpus.test_ended();
+    }
+}
+
 impl Plan {
     fn new(config: &TestConfig, rate_can_be_overridden: bool) -> Result<Self> {
         let control_interval = config.control_interval.max(MIN_CONTROL_INTERVAL);

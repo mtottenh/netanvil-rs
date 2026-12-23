@@ -56,4 +56,24 @@ fn threads_run_where_the_chosen_layout_says() {
     let error = run_test(config(2), |_| NoRequests).unwrap_err();
     let error = error.to_string();
     assert!(error.contains("for 1 of 2 workers"), "{error}");
+
+    // A test that fails while it is set up leaves workers behind, which still have
+    // to finish that. The next one waits for their CPUs.
+    let [_, _, third, ..] = allowed[..] else {
+        return;
+    };
+    let layout = format!("timer={timer}:workers={worker},{third}");
+    choose_layout(layout.parse().unwrap()).unwrap();
+    for _ in 0..3 {
+        let failed = run_test(config(2), |_| {
+            if std::thread::current().name() == Some("netanvil-io-0") {
+                panic!("broken");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            NoRequests
+        });
+        let error = failed.unwrap_err().to_string();
+        assert!(error.contains("broken"), "{error}");
+        run_test(config(2), |_| NoRequests).unwrap();
+    }
 }

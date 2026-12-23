@@ -111,11 +111,11 @@ pub fn start_dns_echo_with_config(config: ServerConfig) -> DnsEchoHandle {
 /// When `idle_timeout_secs > 0`, enables connected UDP mode for DNS.
 pub(crate) async fn dns_echo_loop(
     sock: UdpSocket,
-    shutdown: &AtomicBool,
-    pool: &BufPool,
+    shutdown: &Arc<AtomicBool>,
+    pool: &Rc<BufPool>,
     idle_timeout_secs: u32,
     local_port: u16,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
 ) {
     if idle_timeout_secs > 0 {
         dns_echo_loop_connected(sock, shutdown, pool, idle_timeout_secs, local_port, metrics).await;
@@ -170,11 +170,11 @@ async fn dns_echo_loop_unconnected(
 /// Connected DNS echo loop — per-client connected sockets with idle cleanup.
 async fn dns_echo_loop_connected(
     sock: UdpSocket,
-    shutdown: &AtomicBool,
-    pool: &BufPool,
+    shutdown: &Arc<AtomicBool>,
+    pool: &Rc<BufPool>,
     idle_timeout_secs: u32,
     local_port: u16,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
 ) {
     let idle_timeout = Duration::from_secs(idle_timeout_secs as u64);
     let active_clients: Rc<RefCell<HashSet<SocketAddr>>> = Rc::new(RefCell::new(HashSet::new()));
@@ -231,21 +231,18 @@ async fn dns_echo_loop_connected(
                             Ok(connected) => {
                                 active_clients.borrow_mut().insert(peer);
                                 let clients = Rc::clone(&active_clients);
-                                let sd_flag = shutdown as *const AtomicBool;
-                                let sd_ref = unsafe { &*sd_flag };
-                                let handler_pool = pool as *const BufPool;
-                                let handler_pool_ref = unsafe { &*handler_pool };
-                                let metrics_ptr = metrics as *const WorkerMetrics;
+                                // The task can outlive this loop, so it owns
+                                // everything it uses.
+                                let shutdown = Arc::clone(shutdown);
+                                let pool = Rc::clone(pool);
+                                let metrics = Arc::clone(metrics);
                                 compio::runtime::spawn(async move {
-                                    // SAFETY: metrics outlives all spawned tasks (same
-                                    // argument as shutdown and pool raw pointers above).
-                                    let m = unsafe { &*metrics_ptr };
                                     handle_connected_dns_client(
                                         connected,
-                                        sd_ref,
-                                        handler_pool_ref,
+                                        &shutdown,
+                                        &pool,
                                         idle_timeout,
-                                        m,
+                                        &metrics,
                                     )
                                     .await;
                                     clients.borrow_mut().remove(&peer);

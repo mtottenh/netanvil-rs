@@ -293,7 +293,10 @@ pub struct SaturationInfo {
     pub scheduling_delay_max_ns: u64,
     /// Fraction of requests with total scheduling delay > 1ms.
     pub delayed_request_ratio: f64,
-    /// Ratio of achieved RPS to target RPS (1.0 = hitting target exactly).
+    /// Completed requests relative to those that were due (1.0 = all of them).
+    /// Requests that were sent late count as well. If many were, the test took
+    /// longer than planned, and the request rate is below the target although
+    /// this is 1.0.
     pub rate_achievement: f64,
     /// Fraction of sampled reads where RX CPU matches worker CPU.
     /// Only meaningful when --health-sample-rate > 0.

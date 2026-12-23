@@ -265,7 +265,7 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     ));
 
     out.push_str(
-        "# HELP netanvil_rate_achievement Ratio of achieved to target RPS (1.0 = on target).\n",
+        "# HELP netanvil_rate_achievement Completed requests relative to those that were due (1.0 = all, even if late).\n",
     );
     out.push_str("# TYPE netanvil_rate_achievement gauge\n");
     out.push_str(&format!(

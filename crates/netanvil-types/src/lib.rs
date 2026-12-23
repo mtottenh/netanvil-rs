@@ -15,6 +15,7 @@ pub mod parse;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
+pub mod submission;
 pub mod target;
 pub mod tcp_spec;
 pub mod traits;
@@ -50,6 +51,7 @@ pub use request::{
     ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use submission::SubmissionPolicy;
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
     EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,

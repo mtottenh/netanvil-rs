@@ -16,9 +16,9 @@ use netanvil_core::control_loop::{override_signals, ControlLoop};
 use netanvil_core::Limits;
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
-    heartbeats_per_interval, lease_for, Counts, NodeDescription, NodeResult, PrepareRequest,
-    RateRequest, RefusalCode, ReportRequest, TestPhase, TestRef, TestReport, TestRequest,
-    WindowReport, PROTOCOL_VERSION, RELEASE,
+    heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
+    RefusalCode, ReportRequest, TestPhase, TestRef, TestReport, TestRequest, WindowReport,
+    PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::counts::merge_header_counts;
@@ -405,7 +405,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 state: Some(description.node.state),
                 last_seen: Some(SystemTime::now()),
             });
-            if let Err(problem) = check_version(&description) {
+            if let Err(problem) = description.check_version() {
                 problems.push(format!("{addr}: {problem}"));
                 continue;
             }
@@ -1295,21 +1295,6 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
             ..Default::default()
         },
     }
-}
-
-fn check_version(agent: &NodeDescription) -> std::result::Result<(), String> {
-    if agent.protocol_version == PROTOCOL_VERSION {
-        return Ok(());
-    }
-    let release = match agent.release.as_str() {
-        "" => "an older release",
-        release => release,
-    };
-    Err(format!(
-        "it runs {release} with version {} of the cluster protocol, this leader runs {RELEASE} \
-         with version {PROTOCOL_VERSION}; use the same release on all nodes",
-        agent.protocol_version
-    ))
 }
 
 async fn within<T>(

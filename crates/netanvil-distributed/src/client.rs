@@ -6,9 +6,11 @@ use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest, TestOutcome,
     TestReport, TestRequest,
 };
+use netanvil_serve::Token;
 use netanvil_types::TlsConfig;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Largest accepted answer. The longest are reports, usually with less than
 /// 100 KB.
@@ -70,9 +72,19 @@ pub struct HttpNodeClient {
 }
 
 impl HttpNodeClient {
-    pub fn new(tls: Option<&TlsConfig>) -> Result<Self, String> {
-        // Agents are not web sites: a proxy for those cannot reach them.
-        let builder = reqwest::Client::builder().no_proxy();
+    /// `token` is sent to every agent, also if the connection is not encrypted.
+    pub fn new(tls: Option<&TlsConfig>, token: Option<&Token>) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder()
+            // Agents are not web sites: a proxy for those cannot reach them.
+            .no_proxy()
+            // Nor do they send the leader anywhere else.
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(token) = token {
+            let bearer = format!("Bearer {}", token.reveal());
+            let mut value = HeaderValue::from_str(&bearer).map_err(|e| e.to_string())?;
+            value.set_sensitive(true);
+            builder = builder.default_headers(HeaderMap::from_iter([(AUTHORIZATION, value)]));
+        }
         let (builder, scheme) = match tls {
             Some(tls) => {
                 let config = netanvil_proto::build_client_config(tls)?;
@@ -107,8 +119,28 @@ impl HttpNodeClient {
     }
 }
 
+/// An error that is not about a command.
+#[derive(Deserialize)]
+struct OtherError {
+    error: String,
+}
+
 async fn answer<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, NodeError> {
-    let no_answer = |e: reqwest::Error| NodeError::NoAnswer(chain(&e));
+    serde_json::from_slice(&body_of(request).await?)
+        .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
+}
+
+/// The body of a successful answer.
+async fn body_of(request: reqwest::RequestBuilder) -> Result<Vec<u8>, NodeError> {
+    let no_answer = |e: reqwest::Error| {
+        let mut text = chain(&e);
+        // The first bytes were not TLS.
+        if text.contains("InvalidContentType") {
+            text += " (the agent does not seem to use TLS: start it with --tls-ca, --tls-cert \
+                     and --tls-key, or do not give these to the leader)";
+        }
+        NodeError::NoAnswer(text)
+    };
     let mut response = request.send().await.map_err(no_answer)?;
     let status = response.status();
     let mut body = Vec::new();
@@ -120,15 +152,20 @@ async fn answer<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result
         body.extend_from_slice(&chunk);
     }
     if status.is_success() {
-        return serde_json::from_slice(&body)
-            .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")));
+        return Ok(body);
     }
     match serde_json::from_slice::<Refusal>(&body) {
         Ok(refusal) => Err(NodeError::Refused {
             code: refusal.code,
             message: refusal.error,
         }),
-        Err(_) => Err(NodeError::NoAnswer(format!("HTTP status {status}"))),
+        // For example without permission.
+        Err(_) => Err(NodeError::NoAnswer(
+            match serde_json::from_slice::<OtherError>(&body) {
+                Ok(OtherError { error }) => format!("HTTP status {status}: {error}"),
+                Err(_) => format!("HTTP status {status}"),
+            },
+        )),
     }
 }
 
@@ -146,7 +183,8 @@ fn chain(error: &dyn std::error::Error) -> String {
 impl NodeClient for HttpNodeClient {
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("{}://{addr}/info", self.scheme);
-        answer(self.client.get(url)).await
+        let body = body_of(self.client.get(url)).await?;
+        NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
     async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {

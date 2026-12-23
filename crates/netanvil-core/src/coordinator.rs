@@ -173,7 +173,8 @@ impl Coordinator {
         self.external_command_rx = Some(rx);
     }
 
-    /// Set an external signal source (pull-based), polled each tick.
+    /// Set an external signal source (pull-based), asked each tick. It must
+    /// not block.
     /// Returns `(signal_name, value)` pairs injected into MetricsSummary.
     /// Used for server-reported metrics (e.g. proxy load, queue depth).
     pub fn set_external_signal_source(&mut self, f: impl FnMut() -> Vec<(String, f64)> + 'static) {

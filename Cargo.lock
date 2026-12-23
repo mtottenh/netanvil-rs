@@ -140,15 +140,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -380,28 +371,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "axum-server"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1ab4a3ec9ea8a657c72d99a03a824af695bd0fb5ec639ccbd9cd3543b41a5f9"
-dependencies = [
- "arc-swap",
- "bytes",
- "fs-err",
- "http",
- "http-body",
- "hyper",
- "hyper-util",
- "pin-project-lite",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tower-service",
 ]
 
 [[package]]
@@ -1478,16 +1447,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs-err"
-version = "3.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5c95b673b8f6f7235229ae11c5642d81b04c2e64c1e2fb417bc0cf73ca45f29"
-dependencies = [
- "autocfg",
- "tokio",
-]
-
-[[package]]
 name = "fs-set-times"
 version = "0.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2528,7 +2487,6 @@ name = "netanvil-agent"
 version = "0.1.36"
 dependencies = [
  "axum",
- "axum-server",
  "flume 0.11.1",
  "hostname",
  "netanvil-api",
@@ -2536,19 +2494,15 @@ dependencies = [
  "netanvil-metrics",
  "netanvil-proto",
  "netanvil-runner",
+ "netanvil-serve",
  "netanvil-test-servers",
  "netanvil-types",
- "pin-project-lite",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-rustls",
- "tower",
  "tracing",
- "x509-parser",
 ]
 
 [[package]]
@@ -2562,6 +2516,7 @@ dependencies = [
  "netanvil-http",
  "netanvil-metrics",
  "netanvil-proto",
+ "netanvil-serve",
  "netanvil-test-servers",
  "netanvil-types",
  "serde",
@@ -2584,7 +2539,9 @@ dependencies = [
  "netanvil-api",
  "netanvil-core",
  "netanvil-distributed",
+ "netanvil-proto",
  "netanvil-runner",
+ "netanvil-serve",
  "netanvil-test-servers",
  "netanvil-types",
  "reqwest",
@@ -2619,6 +2576,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -2634,6 +2592,7 @@ dependencies = [
  "netanvil-http",
  "netanvil-metrics",
  "netanvil-proto",
+ "netanvil-serve",
  "netanvil-test-servers",
  "netanvil-types",
  "rcgen",
@@ -2833,6 +2792,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "netanvil-serve"
+version = "0.1.36"
+dependencies = [
+ "axum",
+ "hostname",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tracing",
+ "x509-parser",
+]
+
+[[package]]
 name = "netanvil-tcp"
 version = "0.1.36"
 dependencies = [
@@ -2877,6 +2856,7 @@ dependencies = [
  "http",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "url",
  "utoipa",

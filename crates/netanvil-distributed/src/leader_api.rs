@@ -7,17 +7,16 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::Json;
 use serde::Deserialize;
 
-use netanvil_proto::cluster::MAX_BODY_BYTES;
+use netanvil_serve::{Role, Route, Routes, Service};
 use netanvil_types::check_rps;
 use utoipa::OpenApi;
-use utoipa_scalar::{Scalar, Servable};
+use utoipa_scalar::Scalar;
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
@@ -33,17 +32,9 @@ pub struct LeaderApiState {
     pub leader_metrics: crate::LeaderMetricsState,
 }
 
-/// Start the leader API HTTP server. Async — call from a shared tokio runtime.
-pub async fn serve(bind_addr: &str, state: Arc<LeaderApiState>) -> std::io::Result<()> {
-    let app = leader_router(state);
-
-    let listener = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::AddrInUse, e))?;
-    tracing::info!(addr = bind_addr, "leader API server listening");
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| std::io::Error::other(format!("leader API serve: {e}")))
+/// Serve the leader API. Async — call from a shared tokio runtime.
+pub async fn serve(service: Service, state: Arc<LeaderApiState>) -> std::io::Result<()> {
+    service.serve(routes().with_state(state)).await
 }
 
 #[derive(OpenApi)]
@@ -55,27 +46,46 @@ pub async fn serve(bind_addr: &str, state: Arc<LeaderApiState>) -> std::io::Resu
 )]
 pub struct LeaderApiDoc;
 
-fn leader_router(state: Arc<LeaderApiState>) -> Router {
-    Router::new()
-        .route("/tests", post(create_test).get(list_tests))
-        .route("/tests/{id}", get(get_test).delete(cancel_test))
-        .route("/tests/{id}/result", get(get_result))
-        .route("/tests/{id}/metrics", get(get_metrics))
-        .route("/tests/{id}/rate", put(put_rate))
-        .route("/tests/{id}/signal", put(put_signal))
-        .route("/tests/{id}/hold", put(put_hold).delete(delete_hold))
-        .route(
-            "/tests/{id}/controller",
-            get(get_controller).put(put_controller),
+/// What the API of a leader daemon answers to.
+pub fn route_list() -> Vec<Route> {
+    routes().list().to_vec()
+}
+
+fn routes() -> Routes<Arc<LeaderApiState>> {
+    use Role::{Control, Metrics, Nobody};
+    Routes::default()
+        .add(Nobody, Method::GET, "/health", health)
+        .page("/docs", Scalar::new(LeaderApiDoc::openapi()).to_html())
+        .add(
+            Metrics,
+            Method::GET,
+            "/metrics/prometheus",
+            prometheus_metrics,
         )
-        .route("/agents", get(list_agents))
-        .route("/health", get(health))
-        .route("/metrics/prometheus", get(prometheus_metrics))
-        .merge(Scalar::with_url("/docs", LeaderApiDoc::openapi()))
+        .add(Control, Method::POST, "/tests", create_test)
+        .add(Control, Method::GET, "/tests", list_tests)
+        .add(Control, Method::GET, "/tests/{id}", get_test)
+        .add(Control, Method::DELETE, "/tests/{id}", cancel_test)
+        .add(Control, Method::GET, "/tests/{id}/result", get_result)
+        .add(Control, Method::GET, "/tests/{id}/metrics", get_metrics)
+        .add(Control, Method::PUT, "/tests/{id}/rate", put_rate)
+        .add(Control, Method::PUT, "/tests/{id}/signal", put_signal)
+        .add(Control, Method::PUT, "/tests/{id}/hold", put_hold)
+        .add(Control, Method::DELETE, "/tests/{id}/hold", delete_hold)
+        .add(
+            Control,
+            Method::GET,
+            "/tests/{id}/controller",
+            get_controller,
+        )
+        .add(
+            Control,
+            Method::PUT,
+            "/tests/{id}/controller",
+            put_controller,
+        )
+        .add(Control, Method::GET, "/agents", list_agents)
         .fallback(handle_not_found)
-        // A test specification can contain a plugin.
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(state)
 }
 
 async fn handle_not_found() -> impl IntoResponse {

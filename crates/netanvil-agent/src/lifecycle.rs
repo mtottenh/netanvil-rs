@@ -12,7 +12,7 @@ use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::Hooks;
-use netanvil_types::{NetAnvilError, NodeId, NodeState, TestConfig};
+use netanvil_types::{NetAnvilError, NodeId, NodeState, SubmissionPolicy, TestConfig};
 
 use crate::progress::Progress;
 
@@ -25,6 +25,8 @@ pub(crate) struct Agent {
     node: Arc<Mutex<Node>>,
     /// How long a test may take until it is ready.
     pub start_timeout: Duration,
+    /// What tests may do on this machine.
+    pub policy: SubmissionPolicy,
 }
 
 pub(crate) struct Node {
@@ -262,6 +264,7 @@ impl Agent {
                 tests_started: 0,
             })),
             start_timeout,
+            policy: SubmissionPolicy::for_agent(None),
         }
     }
 
@@ -276,6 +279,7 @@ impl Agent {
     /// more, so it must not generate load.
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
         config.validate()?;
+        self.policy.check(&config)?;
         let launched = self.launch(config, None)?;
         let mut guard = AbandonOnDrop {
             agent: self,
@@ -295,6 +299,7 @@ impl Agent {
         lease: Duration,
     ) -> Result<(), StartError> {
         config.validate()?;
+        self.policy.check(&config)?;
         let launched = self.launch(config, Some(Owner::new(test, lease)))?;
         let number = launched.number;
         let agent = self.clone();
@@ -375,6 +380,7 @@ impl Agent {
             if let Some(test) = node.active_test() {
                 return Err(StartError::Busy(test.describe()));
             }
+            self.policy.create_artifacts(&mut config)?;
             // Override auto-detect with the core count computed at startup: CPU
             // isolation may since have restricted this process to one core.
             if config.num_cores == 0 {

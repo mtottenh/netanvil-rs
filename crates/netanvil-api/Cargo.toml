@@ -10,6 +10,7 @@ description = "HTTP control API for netanvil-rs load testing"
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-proto = { workspace = true }
+netanvil-serve = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 utoipa = { workspace = true }

@@ -58,10 +58,11 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-http` — HTTP executor (cyper + hyper), generator and transformers. Depends on compio.
 - `netanvil-tcp`, `netanvil-udp`, `netanvil-dns`, `netanvil-redis` — One protocol each.
 - `netanvil-events` — Per-request event log (Arrow IPC).
-- `netanvil-api` — Control API of a running test (axum). Depends on core + proto.
+- `netanvil-serve` — How the network services listen, authenticate and limit their clients (axum, rustls). Depends on no other crate of the workspace. Every service has to be run by it.
+- `netanvil-api` — Control API of a running test (axum). Depends on core, proto and serve.
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
-- `netanvil-agent` — Remotely controlled node. Depends on runner, api and proto.
-- `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics and proto; must not depend on the runner, protocol or plugin crates.
+- `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
+- `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics, proto and serve; must not depend on the runner, protocol or plugin crates.
 - `netanvil-plugin` — Plugin system (WASM, Rhai, Hybrid Lua). Depends on wasmtime, rhai, mlua.
 - `netanvil-plugin-luajit` — LuaJIT per-request generator. Depends on mlua/luajit.
 - `netanvil-plugin-lua54` — Lua 5.4 per-request generator. Depends on mlua/lua54. Not in default-members (link conflict with LuaJIT).

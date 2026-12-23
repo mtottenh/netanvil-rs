@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
+use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
+use netanvil_serve::{Role, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -19,14 +19,14 @@ use crate::lifecycle::{Agent, Node, StartError, Test};
 /// Longest lease that is granted. Far beyond three control intervals.
 const MAX_LEASE: Duration = Duration::from_secs(3600);
 
-pub(crate) fn routes() -> Router<Agent> {
-    Router::new()
-        .route("/cluster/prepare", post(prepare))
-        .route("/cluster/start", post(start))
-        .route("/cluster/rate", post(rate))
-        .route("/cluster/report", post(report))
-        .route("/cluster/stop", post(stop))
-        .route("/cluster/result", post(result))
+pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
+    routes
+        .add(Role::Control, Method::POST, "/cluster/prepare", prepare)
+        .add(Role::Control, Method::POST, "/cluster/start", start)
+        .add(Role::Control, Method::POST, "/cluster/rate", rate)
+        .add(Role::Control, Method::POST, "/cluster/report", report)
+        .add(Role::Control, Method::POST, "/cluster/stop", stop)
+        .add(Role::Control, Method::POST, "/cluster/result", result)
 }
 
 struct Refused(RefusalCode, String);

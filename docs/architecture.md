@@ -108,8 +108,9 @@ to sleep, and the thread would spin without pause. If it has real-time priority
 such threads get 95% of each second by default, and then nothing for the
 remaining 50 ms. So the timer thread takes breaks of 100 us, for a share of 10%
 of the time (twice what the kernel wants; `Breaks` in `breaks.rs`). Requests that
-become due during a break are sent up to about 120 us late. This is part of their
-latency, like every delay between the intended and the actual time. The share
+become due during a break are sent up to about 120 us late, or twice that if the
+break before was overdue. This is part of their latency, like every delay between
+the intended and the actual time. The share
 follows a lower `sched_rt_runtime_us` or control group limit. Below 50%, and
 without the right to real-time priority, the thread uses nice -20 and takes no
 breaks. Each timer thread keeps its own account.

@@ -331,9 +331,11 @@ fn leader_id(dir: &Path) -> std::io::Result<String> {
 }
 
 /// Take permissions away from what older releases have made. The directory only
-/// if nobody else uses it.
+/// if nobody else uses it. An empty one, or one that this release has used
+/// before, is as the operator wants it. Older releases left no leader ID.
 fn close_to_others(dir: &Path) -> std::io::Result<()> {
-    let mut only_ours = true;
+    let (mut only_ours, mut is_empty) = (true, true);
+    let is_known = dir.join("leader-id").exists();
     for file in fs::read_dir(dir)? {
         let file = file?;
         let name = file.file_name();
@@ -345,9 +347,10 @@ fn close_to_others(dir: &Path) -> std::io::Result<()> {
             restrict(&file.path(), 0o600);
         }
         only_ours &= is_ours;
+        is_empty = false;
     }
     let is_public = fs::metadata(dir)?.permissions().mode() & 0o1000 != 0;
-    if only_ours && !is_public {
+    if only_ours && !is_empty && !is_known && !is_public {
         restrict(dir, 0o700);
     }
     Ok(())
@@ -358,7 +361,12 @@ fn restrict(path: &Path, allowed: u32) {
         let mode = file.permissions().mode() & 0o7777;
         match mode & !allowed {
             0 => Ok(()),
-            _ => fs::set_permissions(path, fs::Permissions::from_mode(mode & allowed)),
+            _ => {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode & allowed))?;
+                let new = mode & allowed;
+                tracing::info!("changed the mode of {path:?} from {mode:o} to {new:o}");
+                Ok(())
+            }
         }
     });
     if let Err(e) = restricted {
@@ -367,7 +375,20 @@ fn restrict(path: &Path, allowed: u32) {
 }
 
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    // Releases up to 0.1.36 stored this option with every setpoint. It is an error in new
+    // tests, since the controller no longer needs it.
+    let constraints = entry.pointer_mut("/spec/rate/constraints");
+    for constraint in constraints
+        .and_then(|c| c.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(constraint) = constraint.as_object_mut() {
+            constraint.remove("tracking_gain");
+        }
+    }
+    Ok(serde_json::from_value(entry)?)
 }
 
 /// Replace a file so that it has either the old or the new content, whatever
@@ -462,11 +483,12 @@ mod tests {
         let modes = |dir: &Path| (mode(dir), mode(&files[0]), mode(&files[1]));
         assert_eq!(modes(&dir), (0o700, 0o600, 0o600));
 
-        // As older releases have left them.
+        // As older releases have left them, which had no leader ID.
         let open = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
         let open_all = || {
             open(&dir, 0o755).unwrap();
-            files.iter().for_each(|file| open(file, 0o644).unwrap());
+            open(&files[0], 0o644).unwrap();
+            fs::remove_file(&files[1]).unwrap();
         };
         open_all();
         let tmp = dir.join("t-1.tmp");
@@ -477,6 +499,16 @@ mod tests {
         open(&tmp, 0o644).unwrap();
         store.save(&entry(1, TestStatus::Completed)).unwrap();
         assert_eq!(mode(&files[0]), 0o600);
+
+        // The operator has made it like this.
+        let empty = outer.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        open(&empty, 0o750).unwrap();
+        for _ in 0..2 {
+            let mut store = ResultStore::open(&empty, 10).unwrap();
+            store.save(&entry(1, TestStatus::Queued)).unwrap();
+            assert_eq!(mode(&empty), 0o750);
+        }
 
         // Others may need to get at their files.
         let other = dir.join("notes.txt");
@@ -586,6 +618,31 @@ mod tests {
                "latency_p90_ms": 1.0, "latency_p99_ms": 1.0}]}"#;
         let old: StoredTestResult = serde_json::from_str(old).unwrap();
         assert_eq!((old.nodes.len(), old.timeouts), (1, 0));
+    }
+
+    #[test]
+    fn a_removed_option_does_not_hide_a_stored_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.save(&entry(1, TestStatus::Completed)).unwrap();
+        let path = dir.path().join("t-1.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let rate = serde_json::json!({
+            "type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 2.0},
+            "warmup": null, "initial_rps": null,
+            "constraints": [{
+                "type": "Setpoint", "id": "load", "metric": "LatencyP99", "smoother": null,
+                "target": 5.0, "gains": {"kp": 0.1, "ki": 0.1, "kd": 0.0},
+                "tracking_gain": 0.5,
+            }],
+        });
+        stored["spec"]["rate"] = rate.clone();
+        fs::write(&path, stored.to_string()).unwrap();
+        assert_eq!(ids(&ResultStore::open(dir.path(), 10).unwrap()), ["t-1"]);
+        // It is still an error in a new one.
+        stored["spec"]["rate"] = rate;
+        assert!(serde_json::from_value::<TestSpec>(stored["spec"].clone()).is_err());
     }
 
     #[test]

@@ -660,6 +660,41 @@ pub fn format_timestamp(t: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    /// As the last release has stored them, with all fields.
+    #[test]
+    fn stored_tests_of_older_releases_can_be_read() {
+        let zero = serde_json::json!({"type": "Fixed", "params": 0});
+        let protocols = serde_json::json!([
+            null,
+            {"type": "Tcp", "mode": "echo", "payload_hex": "00", "framing": "raw",
+             "request_size": zero, "response_size": zero},
+            {"type": "Udp", "payload_hex": "00", "expect_response": true},
+            {"type": "Dns", "domains": "a.example,b.example", "query_type": "A",
+             "recursion": true},
+            {"type": "Redis", "password": null, "db": null, "command": "PING", "args": []},
+        ]);
+        for protocol in protocols.as_array().unwrap() {
+            let spec = serde_json::json!({
+                "targets": ["127.0.0.1:1"], "method": "GET", "duration": "1s",
+                "rate": {"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 2.0},
+                         "warmup": null, "initial_rps": null, "constraints": [{
+                             "type": "Threshold", "id": "errors", "metric": "ErrorRate",
+                             "smoother": null, "class_override": null, "threshold": 5.0,
+                             "persistence": 1, "self_caused_cap": null, "backoff": null}]},
+                "headers": [["a", "b"]], "num_cores": 0, "timeout": "30s",
+                "error_status_threshold": 400, "scheduler": {"Poisson": {"seed": null}},
+                "http_version": "Http1", "protocol": protocol,
+                "plugin": {"plugin_type": "Lua", "source": [1, 2]},
+                "connection_policy": {"Mixed": {"persistent_ratio": 0.5,
+                                                "connection_lifetime": null}},
+                "external_metrics_url": null, "external_metrics_field": null,
+                "max_requests": null, "autostop_threshold": null, "health_sample_rate": 0.0,
+                "control_trace": null,
+            });
+            serde_json::from_value::<TestSpec>(spec).unwrap();
+        }
+    }
+
     /// What an option in a submitted test does is never left open.
     #[test]
     fn unknown_fields_are_errors() {

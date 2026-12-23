@@ -47,4 +47,6 @@ make -C man install-man DESTDIR=/tmp/pkg PREFIX=/usr  # for packaging
 
 1. Create `man/<name>.<section>.scd` (e.g. `netanvil-cli.1.scd`).
 2. Run `./man/build.sh` -- it picks up new `.scd` files automatically.
-3. No registration step required.
+3. Add it to `manual_pages_name_all_options_and_no_others` in
+   `crates/netanvil-cli/src/doc_tests.rs`, with the options that it has to
+   describe. The test fails until then.

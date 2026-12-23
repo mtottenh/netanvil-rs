@@ -87,7 +87,7 @@ impl AgentCredentials {
 }
 
 /// Whether an agent is on this machine, as far as its address tells.
-fn is_local(worker: &str) -> bool {
+pub(crate) fn is_local(worker: &str) -> bool {
     let host = worker.rsplit_once(':').map_or(worker, |(host, _)| host);
     let ip = host.trim_matches(['[', ']']).parse();
     host == "localhost" || ip.is_ok_and(netanvil_serve::is_loopback)

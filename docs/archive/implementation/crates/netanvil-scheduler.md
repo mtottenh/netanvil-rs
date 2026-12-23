@@ -6,9 +6,9 @@ The `netanvil-scheduler` crate implements job scheduling and lifecycle managemen
 
 ## Related Design Documents
 
-- [Job Scheduling System Design](../../section-5-2-job-scheduling-design.md) - Complete scheduling architecture
-- [CRDT Library Integration](../../section-4-4-crdt-library-integration.md) - Distributed queue management
-- [Distributed Coordination](../../section-4-2-distributed-coordination-design.md) - Integration context
+- [Job Scheduling System Design](../../design/section-5-2-job-scheduling-design.md) - Complete scheduling architecture
+- [CRDT Library Integration](../../design/section-4-4-crdt-library-integration.md) - Distributed queue management
+- [Distributed Coordination](../../design/section-4-2-distributed-coordination-design.md) - Integration context
 
 ## Core Architecture
 

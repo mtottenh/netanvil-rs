@@ -1,195 +1,93 @@
-use std::time::Duration;
+use std::cell::RefCell;
+use std::process::ExitCode;
+use std::rc::Rc;
 
-use anyhow::{Context, Result};
+use anyhow::Context;
 
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
-use netanvil_types::{
-    ConnectionConfig, EventLogOutput, InFlightCap, ProtocolConfig, RateConfig, TestConfig,
-};
+use netanvil_types::{NetAnvilError, ProtocolConfig, RateConfig, TestConfig, TestSpec};
 
 use crate::access::{warn_unencrypted, ApiToken};
-use crate::output;
-use crate::parsing::*;
-use crate::target_args::TargetArgs;
+use crate::output::{self, note, Failure, OutputArgs, Progress};
+use crate::parsing::format_bandwidth;
 
-#[allow(clippy::too_many_arguments)]
 pub fn run(
-    url: Vec<String>,
-    plugin: Option<String>,
-    plugin_type: String,
-    method: String,
-    rps: f64,
-    duration: String,
-    rate_mode: String,
-    steps: Option<String>,
-    pid_metric: String,
-    pid_target: f64,
-    pid_kp: Option<f64>,
-    pid_ki: Option<f64>,
-    pid_kd: Option<f64>,
-    pid_min_rps: f64,
-    pid_max_rps: f64,
-    scheduler: String,
-    cores: usize,
-    timeout: Option<String>,
-    drain_timeout: Option<String>,
-    max_in_flight: InFlightCap,
-    headers: Vec<String>,
-    error_threshold: u16,
-    pid_constraints: Vec<String>,
-    pid_autotune_duration: String,
-    connection_policy: String,
-    persistent_ratio: f64,
-    conn_lifetime: Option<String>,
-    output: String,
+    spec: TestSpec,
+    output: OutputArgs,
     api_port: Option<u16>,
     api_token: ApiToken,
-    http_version: String,
-    bandwidth: Option<String>,
-    response_signals: Vec<String>,
-    payload: Option<String>,
-    payload_hex: Option<String>,
-    payload_file: Option<String>,
-    framing: String,
-    delimiter: String,
-    no_response: bool,
-    mode: String,
-    request_size: Option<String>,
-    response_size: Option<String>,
-    dns_domains: Option<String>,
-    dns_query_type: String,
-    ramp_warmup: String,
-    ramp_multiplier: f64,
-    ramp_max_errors: f64,
-    baseline_floor: f64,
-    latency_limit: Option<f64>,
-    error_rate_limit: Option<f64>,
-    latency_setpoint: Option<f64>,
-    rate_config: Option<String>,
-    event_log_dir: Option<String>,
-    event_sample_rate: f64,
-    health_sample_rate: f64,
-    control_trace: Option<String>,
-    latency_us: Option<u32>,
-    error_rate: Option<u32>,
-    udp: UdpArgs,
-    target: TargetArgs,
-) -> Result<()> {
-    let duration = parse_duration(&duration).context("invalid --duration")?;
-    let timeout = request_timeout(timeout.as_deref(), &url)?;
-    let drain_timeout = drain_timeout
-        .as_deref()
-        .map(parse_duration)
-        .transpose()
-        .context("invalid --drain-timeout")?;
-    let bandwidth_bps = bandwidth
-        .as_deref()
-        .map(parse_bandwidth)
-        .transpose()
-        .context("invalid --bandwidth")?;
-    let http_version = parse_http_version(&http_version).context("invalid --http-version")?;
-    let autotune_dur =
-        parse_duration(&pid_autotune_duration).context("invalid --pid-autotune-duration")?;
-    let scheduler = parse_scheduler(&scheduler).context("invalid --scheduler")?;
-    let ramp_warmup_dur = parse_duration(&ramp_warmup).context("invalid --ramp-warmup")?;
-    let headers: Vec<(String, String)> = headers
-        .iter()
-        .map(|h| parse_header(h))
-        .collect::<Result<_>>()?;
-    let rate = build_rate_config(
-        &rate_mode,
-        rps,
-        steps.as_deref(),
-        &PidArgs {
-            metric: &pid_metric,
-            target: pid_target,
-            kp: pid_kp,
-            ki: pid_ki,
-            kd: pid_kd,
-            min_rps: pid_min_rps,
-            max_rps: pid_max_rps,
-            constraints: &pid_constraints,
-            autotune_duration: autotune_dur,
-        },
-        &RampArgs {
-            warmup_duration: ramp_warmup_dur,
-            latency_multiplier: ramp_multiplier,
-            max_error_rate: ramp_max_errors,
-            baseline_floor_ms: baseline_floor,
-        },
-        &AdaptiveShortcutArgs {
-            latency_limit_ms: latency_limit,
-            error_rate_limit_pct: error_rate_limit,
-            latency_setpoint_ms: latency_setpoint,
-            config_file: rate_config.clone(),
-        },
-    )?;
+) -> Result<ExitCode, Failure> {
+    let config = spec.into_config().map_err(Failure::usage)?;
+    config.validate().map_err(Failure::usage)?;
+    super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
+    if api_port.is_none() {
+        api_token.check_unused().map_err(Failure::usage)?;
+    }
+    describe(&config);
 
-    let conn_policy = parse_connection_policy(
-        &connection_policy,
-        persistent_ratio,
-        conn_lifetime.as_deref(),
-    )?;
+    let criteria = config.criteria.clone();
+    let state = SharedState::new();
+    state.set_protocol(config.protocol_kind());
+    let test = netanvil_runner::prepare(config).map_err(|e| match e {
+        // For example a plugin with a syntax error.
+        NetAnvilError::Config(_) => Failure::usage(e),
+        _ => anyhow::Error::from(e).into(),
+    })?;
 
-    let protocol = build_protocol_config(
-        &url,
-        &ProtocolArgs {
-            payload: payload.as_deref(),
-            payload_hex: payload_hex.as_deref(),
-            payload_file: payload_file.as_deref(),
-            framing: &framing,
-            delimiter: Some(&delimiter),
-            no_response,
-            mode: &mode,
-            request_size: request_size.as_deref(),
-            response_size: response_size.as_deref(),
-            latency_us,
-            error_rate,
-            dns_domains: dns_domains.as_deref(),
-            dns_query_type: &dns_query_type,
-            udp: Some(&udp),
-        },
-    )?;
-    let plugin = plugin
-        .as_deref()
-        .map(|path| load_plugin(path, &plugin_type))
-        .transpose()?;
+    let mut hooks = Hooks::new();
+    if let Some(port) = api_port {
+        hooks = serve(port, api_token, state.clone(), hooks)?;
+    }
+    let progress = Rc::new(RefCell::new(Progress::new()));
+    let shown = progress.clone();
+    let hooks = hooks.on_progress(move |update| {
+        state.update_from_progress(update);
+        let line = ProgressLine::new(update);
+        shown.borrow_mut().show(update.elapsed, line);
+    });
 
-    let mut config = TestConfig {
-        targets: url,
-        method,
-        duration,
-        rate,
-        scheduler,
-        headers,
-        num_cores: cores,
-        connections: ConnectionConfig {
-            request_timeout: timeout,
-            connection_policy: conn_policy,
-            max_in_flight_per_core: max_in_flight,
-            ..Default::default()
-        },
-        drain_timeout,
-        control_interval: Duration::from_secs(3),
-        error_status_threshold: error_threshold,
-        bandwidth_limit_bps: bandwidth_bps,
-        http_version,
-        response_signal_headers: parse_response_signals(&response_signals)?,
-        plugin,
-        protocol,
-        event_log: event_log_dir.map(|output_dir| EventLogOutput {
-            output_dir,
-            sample_rate: event_sample_rate,
-        }),
-        health_sample_rate,
-        control_trace,
+    let result = test.run(hooks).context("load test failed");
+    progress.borrow().end();
+    let result = result?;
+    let verdict = result.judge(&criteria);
+    let error = result.incomplete.clone().map(anyhow::Error::msg);
+    output::finish(&result, &verdict, error, output.format)
+}
+
+/// Offer the control API while the test runs.
+fn serve(port: u16, token: ApiToken, state: SharedState, hooks: Hooks) -> Result<Hooks, Failure> {
+    let (command_tx, command_rx) = flume::unbounded();
+    let access = Access {
+        token: token.load().map_err(Failure::usage)?,
         ..Default::default()
     };
-    target.apply(&mut config)?;
+    let has_token = access.is_protected();
+    let server = ControlServer::new(&port.to_string(), access, state.clone(), command_tx)
+        .context(format!("failed to start API server on port {port}"))?;
+    let addr = server.local_addr().context("no address for the API")?;
+    let _server_handle = server.spawn();
+    tracing::info!(%addr, "control API listening");
+    if has_token {
+        // This API has no certificates.
+        let what = format!("Clients send the token to {addr}");
+        warn_unencrypted(&what, "no token and an SSH tunnel to this machine");
+    }
+    if addr.ip().is_loopback() {
+        tracing::info!(
+            "only programs on this machine can use the control API; with a token \
+             (--api-token-file), others can, too"
+        );
+    }
+    Ok(hooks
+        .commands(command_rx)
+        .pushed_signals(move || state.pushed_signals()))
+}
 
+/// Say what is about to happen.
+fn describe(config: &TestConfig) {
     let rate_desc = match &config.rate {
         RateConfig::Static { rps } => format!("{rps} RPS (static)"),
         RateConfig::Step { steps } => format!("{} steps", steps.len()),
@@ -220,82 +118,36 @@ pub fn run(
         }
     };
 
-    let bw_desc = match bandwidth_bps {
+    let bw_desc = match config.bandwidth_limit_bps {
         Some(bps) => format!(", bandwidth: {}", format_bandwidth(bps)),
         None => String::new(),
     };
-    eprintln!(
-        "Running load test: {} target(s), {rate_desc}, {:?} duration, {} cores{bw_desc}",
+    note(format_args!(
+        "Running load test: {} target(s), {rate_desc}, {:?} duration, {} cores{bw_desc}\n",
         config.targets.len(),
-        duration,
-        if cores == 0 {
-            "auto".to_string()
-        } else {
-            cores.to_string()
+        config.duration,
+        match config.num_cores {
+            0 => "auto".to_string(),
+            cores => cores.to_string(),
         },
-    );
+    ));
 
     if let Some(protocol) = &config.protocol {
-        eprintln!("  protocol: {}", describe_protocol(protocol));
+        note(format_args!(
+            "  protocol: {}\n",
+            describe_protocol(protocol)
+        ));
     }
     if let Some(log) = &config.event_log {
-        eprintln!(
-            "  event log: {} (sample rate: {:.0}%)",
+        note(format_args!(
+            "  event log: {} (sample rate: {:.0}%)\n",
             log.output_dir,
             log.sample_rate * 100.0
-        );
+        ));
     }
     if let Some(path) = &config.control_trace {
-        eprintln!("  control trace: {path}");
+        note(format_args!("  control trace: {path}\n"));
     }
-
-    let state = SharedState::new();
-    state.set_protocol(config.protocol_kind());
-    let test = netanvil_runner::prepare(config)?;
-
-    let mut hooks = Hooks::new();
-    if let Some(port) = api_port {
-        let (command_tx, command_rx) = flume::unbounded();
-        let access = Access {
-            token: api_token.load()?,
-            ..Default::default()
-        };
-        let has_token = access.is_protected();
-        let server = ControlServer::new(&port.to_string(), access, state.clone(), command_tx)
-            .context(format!("failed to start API server on port {port}"))?;
-        let addr = server.local_addr()?;
-        let _server_handle = server.spawn();
-        tracing::info!(%addr, "control API listening");
-        if has_token {
-            // This API has no certificates.
-            let what = format!("Clients send the token to {addr}");
-            warn_unencrypted(&what, "no token and an SSH tunnel to this machine");
-        }
-        if addr.ip().is_loopback() {
-            tracing::info!(
-                "only programs on this machine can use the control API; with a token \
-                 (--api-token-file), others can, too"
-            );
-        }
-
-        let signals = state.clone();
-        hooks = hooks
-            .commands(command_rx)
-            .pushed_signals(move || signals.pushed_signals());
-    }
-    let hooks = hooks.on_progress(move |update| {
-        state.update_from_progress(update);
-        eprint!("\r{}", ProgressLine::new(update));
-    });
-
-    let result = test.run(hooks).context("load test failed")?;
-
-    eprintln!(); // newline after progress
-
-    let output_format = output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
-    output::print_results(&result, output_format);
-
-    Ok(())
 }
 
 fn describe_protocol(protocol: &ProtocolConfig) -> String {
@@ -318,6 +170,6 @@ fn describe_protocol(protocol: &ProtocolConfig) -> String {
             dns.query_type,
             dns.domains.len()
         ),
-        ProtocolConfig::Redis(_) => "Redis".into(),
+        ProtocolConfig::Redis(redis) => format!("Redis, command: {}", redis.command),
     }
 }

@@ -28,8 +28,7 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 
 *--plugin* _PATH_
 	Path to a plugin script (_.lua_, _.js_) or WASM module (_.wasm_). The
-	plugin implements request generation logic. Mutually exclusive with
-	*--url*.
+	plugin generates the requests.
 
 *--plugin-type* _TYPE_
 	_hybrid_ (Lua config -> native hot path), _lua_ (LuaJIT per-request),
@@ -40,7 +39,7 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 
 *--rps* _N_
 	Target requests per second (warmup RPS, at most 100, for *adaptive*
-	mode). Default: _100_.
+	mode, and an error in *step* mode). Default: _100_.
 
 *--duration* _DURATION_
 	Test duration: a number with the unit _ms_, _s_, _m_ or _h_, such as
@@ -50,17 +49,18 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	Rate control mode: _static_ (default), _step_, _adaptive_. See *netanvil-rate-control*(7) for the full flag set.
 
 *--scheduler* _DISCIPLINE_
-	_constant_ (default) or _poisson_. See *netanvil-rate-control*(7).
+	_constant_ (default), _poisson_ or _poisson:SEED_. See
+	*netanvil-rate-control*(7).
 
 The following rate-mode flags are documented in full in
 *netanvil-rate-control*(7):
 
-	*--steps*, *--pid-metric*, *--pid-target*, *--pid-kp*, *--pid-ki*,
-	*--pid-kd*, *--pid-min-rps*, *--pid-max-rps*, *--pid-constraint*,
-	*--pid-autotune-duration*, *--ramp-warmup*, *--ramp-multiplier*,
-	*--ramp-max-errors*, *--baseline-floor*, *--latency-limit*,
-	*--error-rate-limit*, *--latency-setpoint*, *--rate-config*,
-	*--response-signal*, *--control-trace*
+	*--steps*, *--min-rps*, *--max-rps*, *--limit*, *--latency-limit*,
+	*--error-rate-limit*, *--setpoint*, *--latency-setpoint*, *--gains*,
+	*--autotune-duration*, *--additive-increase*, *--ramp-warmup*,
+	*--ramp-multiplier*, *--ramp-max-errors*, *--baseline-floor*,
+	*--rate-config*, *--control-interval*, *--response-signal*,
+	*--external-metrics-url*, *--external-metrics-field*, *--control-trace*
 
 # WORKER AND TIMEOUT OPTIONS
 
@@ -71,45 +71,115 @@ The following rate-mode flags are documented in full in
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 
-*--drain-timeout* _DURATION_
-	How long to wait for in-flight requests at the end of the test.
-	Requests that are still unfinished then are reported as abandoned.
-	Default: slightly more than *--timeout*, at most _10s_.
-
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
-	Requests beyond the limit are dropped and counted in the results.
+	Requests beyond the limit are not sent. They count as failed and as slow
+	for *--require*, as earlier requests had no answer in time.
 	_auto_ allows for as many as the rate and *--timeout* can produce, between
 	1024 and 4096. Default: _auto_.
 	Raise it for a slow server at a high rate: about rate × latency / cores
 	requests are in flight on each core.
+
+# END AND RESULT OF THE TEST
+
+*--require* _CRITERION_ (repeatable)
+	What the final result has to be like: a metric, one of _<_, _<=_, _>_ and
+	_>=_, and a number. If it is not, the command ends with status 3. This
+	does not influence the test itself; for that, see
+	*netanvil-rate-control*(7). The metrics are:
+
+	- _latency-pN_ and _service-time-pN_: any percentile, such as
+	  _latency-p99.9_, in milliseconds. The service time does not include the
+	  time that a request waited inside of the client.
+	- _error-rate_: failed requests in percent of all that were due
+	- _rps_: completed requests per second
+	- _throughput-send_, _throughput-recv_: in Mbps
+	- _requests_, _successful-requests_, _failed-requests_, _timeouts_,
+	  _dropped-requests_, _abandoned-requests_, _generator-errors_: numbers
+
+	Every request that was due and did not succeed has failed, also if it was
+	never sent. Latencies are those of successful requests. A request that got
+	no answer counts as slower than any of them: with 2% of these, there is no
+	_latency-p99_, and a criterion about it is not met.
+
+	These have failed and count as slow:
+
+	- requests without an answer until *--timeout* or the end of the test
+	- requests not sent at the limit of *--max-in-flight*
+	  (_dropped-requests_)
+
+	These have failed, but do not count as slow:
+
+	- requests that the target turned down, with an error or by refusing the
+	  connection
+	- requests not sent because the load generator was too slow, or because
+	  the plugin did not generate them
+
+	But if more than half of the requests failed, no criterion about latency
+	is met. Those of the last kind do not matter for that.
+
+	The verdict lists how many there were of each kind. The _Error rate_ of
+	the report above it, _error_rate_ in JSON, is only about requests with an
+	outcome.
+
+	A test that keeps *--max-in-flight* requests waiting on purpose, at a rate
+	that the target cannot reach, does not meet criteria for _error-rate_ or
+	latency. Use _rps_, _timeouts_ or _abandoned-requests_ there.
+
+	At least one successful request is always required.
+
+*--warmup* _DURATION_
+	Time at the beginning that does not count towards the result. Default:
+	none.
+
+*--max-requests* _N_, *--max-errors* _N_, *--max-refused* _N_, *--max-bytes* _N_
+	Stop the test before the end of *--duration* after this many requests,
+	errors, failed attempts to connect, or received bytes. The number of
+	requests is exact. The others are checked while requests are in flight, so
+	there can be more. This does not make the test fail; use *--require* for
+	that.
+
+*--drain-timeout* _DURATION_
+	How long to wait for in-flight requests at the end of the test.
+	Requests that are still unfinished then are reported as abandoned.
+	Default: slightly more than *--timeout*, at most _10s_.
 
 # PROTOCOL OPTIONS
 
 Protocol-specific flags are documented in full in *netanvil-protocols*(7).
 Summary:
 
-	*HTTP*: *--method*, *-H*/*--header*, *--http-version*,
-	*--connection-policy*, *--persistent-ratio*, *--conn-lifetime*,
-	*--bandwidth*, *--error-threshold*, *--connect-timeout*,
-	*--dns-mode*, *--target-ca*, *--target-cert*, *--target-key*,
-	*--target-sni*, *--target-insecure*
+	*HTTP*: *--method*, *-H*/*--header*, *--http-version*, *--bandwidth*,
+	*--error-threshold*, *--track-header*, *--check-md5*,
+	*--connect-timeout*, *--dns-mode*, *--target-ca*, *--target-cert*,
+	*--target-key*, *--target-sni*, *--target-insecure*,
+	*--target-ciphers*, *--target-no-resumption*
 
-	*HTTP, TCP and Redis*: *--max-connections*
+	*HTTP, TCP and Redis*: *--max-connections*, *--connection-policy*,
+	*--persistent-ratio*, *--conn-lifetime*
 
-	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
-	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
-	*--response-size*, *--chunk-size*, *--latency-us*, *--error-rate*
+	*HTTP, TCP and UDP*: *--payload*, *--payload-hex*, *--payload-file*
+
+	*TCP and UDP*: *--no-response*
+
+	*TCP*: *--mode*, *--framing*, *--delimiter*, *--request-size*,
+	*--response-size*, *--latency-us*, *--error-rate*
 
 	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
 
-	*DNS*: *--dns-domains*, *--dns-query-type*
+	*DNS*: *--dns-domains*, *--dns-query-type*, *--dns-no-recursion*
+
+	*Redis*: *--redis-command*, *--redis-arg*, *--redis-db*,
+	*--redis-password-file*
+
+An option that has no effect on the test is an error, for example one for another
+protocol than that of the target, unless it is given with its default value.
 
 # OBSERVABILITY OPTIONS
 
 *--output* _FORMAT_
-	_text_ (default, human-readable) or _json_ (machine-readable to stdout
-	at test end).
+	_text_ (default, human-readable) or _json_. Both go to stdout. See
+	*netanvil-cli*(1).
 
 *--api-port* _PORT_
 	Enable the HTTP control API on this port. Allows mid-test rate changes,
@@ -128,8 +198,9 @@ Summary:
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
 	_events\_core\_N.arrow_ for post-test statistical analysis. If the disk
-	cannot keep up, events are left out, and the results say how many. If it
-	is full, the file ends with the last batch that fit.
+	cannot keep up, events are left out. The results then say how many, and
+	the command ends with status 1. If the disk is full, the file ends with
+	the last batch that fit.
 
 *--event-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of requests to include in the event log. Default:
@@ -142,9 +213,23 @@ Summary:
 
 *--control-trace* _FILE_
 	Record per-tick controller decisions to a JSONL file (adaptive mode
-	only). See *netanvil-rate-control*(7).
+	only). See *netanvil-rate-control*(7). If it cannot be written
+	completely, the command ends with status 1.
+
+# EXIT STATUS
+
+See *netanvil-cli*(1). In short: 0 if the test met all criteria, 3 if it did not,
+1 if it could not be completed, 2 if the arguments are wrong.
 
 # EXAMPLES
+
+Fail a CI job if a release is too slow:
+
+	netanvil-cli test --url http://target:8080/ --rps 500 --duration 2m --warmup 10s --require 'latency-p99 < 200' --require 'error-rate <= 0.1' --output json > result.json
+
+Redis commands with a password:
+
+	netanvil-cli test --url redis://target:6379 --redis-password-file redis.password --redis-command SET --redis-arg key --redis-arg value
 
 Simple HTTP test at 1000 RPS for 30 seconds:
 

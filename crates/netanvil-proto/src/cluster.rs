@@ -19,7 +19,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -235,6 +235,11 @@ pub struct TestReport {
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether that is a mistake in the configuration, such as a plugin that
+    /// does not compile. Nothing was sent then. Like [`RefusalCode::Invalid`],
+    /// but it takes longer to find out.
+    #[serde(default)]
+    pub invalid: bool,
     /// I/O workers that run the test.
     pub workers: usize,
     /// Missing until the first measurement window has ended.

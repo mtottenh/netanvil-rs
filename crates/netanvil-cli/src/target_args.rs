@@ -1,17 +1,31 @@
-//! Options for connecting to the target, shared by `test` and `leader`.
+//! Options for connecting to the target.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
-use netanvil_types::{ConnectionConfig, DnsMode, TestConfig, TlsClientConfig};
+use netanvil_types::{
+    ConnectionPolicy, CountDistribution, DnsMode, HttpVersion, InFlightCap, TestSpec,
+    TlsClientConfig,
+};
 
-use crate::parsing::parse_duration;
+use crate::parsing::{
+    distribution, duration, parse_bandwidth, parse_http_version, ConnectionPolicyName,
+};
 
 #[derive(clap::Args)]
 #[command(next_help_heading = "Connections to the target")]
 pub struct TargetArgs {
+    /// HTTP version: "1.1", "2" (over TLS), "2c" (without TLS), or "auto" to
+    /// let the server choose
+    #[arg(long, default_value = "1.1", value_parser = parse_http_version)]
+    http_version: HttpVersion,
+
+    /// Limit on a whole request [default: 5s for UDP and DNS, otherwise 30s]
+    #[arg(long, value_parser = duration)]
+    timeout: Option<String>,
+
     /// Limit on opening an HTTP connection: name resolution, TCP connect and
     /// TLS handshake together [default: 5s]
-    #[arg(long)]
+    #[arg(long, value_parser = duration)]
     connect_timeout: Option<String>,
 
     /// Connections per core and target. Further requests wait for one, and the
@@ -19,6 +33,34 @@ pub struct TargetArgs {
     /// for TCP and Redis]
     #[arg(long)]
     max_connections: Option<usize>,
+
+    /// Maximum concurrent requests per core: "auto", "unlimited" or a number.
+    /// Requests beyond the limit are dropped and counted. Auto allows for the
+    /// rate and timeout, between 1024 and 4096.
+    #[arg(long, default_value = "auto")]
+    max_in_flight: InFlightCap,
+
+    /// When connections are used again: "keepalive" (always), "always-new" (a
+    /// connection per request), "no-reuse" (the same, but the old ones stay
+    /// open), or "mixed"
+    #[arg(long, default_value = "keepalive")]
+    connection_policy: ConnectionPolicyName,
+
+    /// For the mixed policy: fraction of requests that reuse connections
+    /// (0.0-1.0) [default: 0.7]
+    #[arg(long)]
+    persistent_ratio: Option<f64>,
+
+    /// For the mixed policy: how many requests a connection is used for.
+    /// "fixed:100", "uniform:50,200" or "normal:100,20" (mean, stddev)
+    /// [default: unlimited]
+    #[arg(long, value_parser = distribution::<u32>)]
+    conn_lifetime: Option<CountDistribution>,
+
+    /// Limit on receiving from HTTP targets in bits per second, like a slow
+    /// modem: "56k", "1.5m" or a plain number
+    #[arg(long, value_parser = parse_bandwidth)]
+    bandwidth: Option<u64>,
 
     /// Addresses of an HTTP target to use: "v4" or "v6" only, or "prefer-v4" or
     /// "prefer-v6" to try those first [default: as resolved]
@@ -46,22 +88,41 @@ pub struct TargetArgs {
     /// Do not verify the certificates of https:// targets
     #[arg(long)]
     target_insecure: bool,
+
+    /// Cipher suites for https:// targets, in OpenSSL syntax
+    #[arg(long, value_name = "LIST")]
+    target_ciphers: Option<String>,
+
+    /// Make a full TLS handshake for every connection to https:// targets
+    #[arg(long)]
+    target_no_resumption: bool,
 }
 
 impl TargetArgs {
     /// Files are read here, so that agents do not need them.
-    pub fn apply(self, config: &mut TestConfig) -> Result<()> {
-        let connections = &mut config.connections;
-        connections.connect_timeout = match self.connect_timeout {
-            Some(s) => parse_duration(&s).context("invalid --connect-timeout")?,
-            None => ConnectionConfig::default().connect_timeout,
+    pub fn apply(self, spec: &mut TestSpec) -> Result<()> {
+        spec.http_version = self.http_version;
+        spec.timeout = self.timeout;
+        spec.connect_timeout = self.connect_timeout;
+        spec.max_connections = self.max_connections;
+        spec.max_in_flight = self.max_in_flight;
+        spec.bandwidth_limit_bps = self.bandwidth;
+        spec.dns_mode = self.dns_mode;
+        spec.connection_policy = match self.connection_policy {
+            ConnectionPolicyName::KeepAlive => None,
+            ConnectionPolicyName::AlwaysNew => Some(ConnectionPolicy::AlwaysNew),
+            ConnectionPolicyName::NoReuse => Some(ConnectionPolicy::NoReuse),
+            ConnectionPolicyName::Mixed => Some(ConnectionPolicy::Mixed {
+                persistent_ratio: self.persistent_ratio.unwrap_or(0.7),
+                connection_lifetime: self.conn_lifetime,
+            }),
         };
-        connections.max_connections_per_core = self.max_connections;
-        connections.dns_mode = self.dns_mode;
 
         let is_set = self.target_ca.is_some()
             || self.target_cert.is_some()
             || self.target_sni.is_some()
+            || self.target_ciphers.is_some()
+            || self.target_no_resumption
             || self.target_insecure;
         if is_set {
             let mut tls = TlsClientConfig {
@@ -70,12 +131,13 @@ impl TargetArgs {
                 client_key: self.target_key,
                 sni_override: self.target_sni,
                 verify_server: !self.target_insecure,
-                ..Default::default()
+                cipher_list: self.target_ciphers,
+                disable_session_resumption: self.target_no_resumption,
             };
             tls.embed_files().map_err(|e| {
                 anyhow::anyhow!("invalid --target-ca, --target-cert or --target-key: {e}")
             })?;
-            config.tls_client = Some(tls);
+            spec.tls_client = Some(tls);
         }
         Ok(())
     }
@@ -85,6 +147,7 @@ impl TargetArgs {
 mod tests {
     use super::*;
     use clap::Parser;
+    use netanvil_types::TestConfig;
     use std::time::Duration;
 
     #[derive(Parser)]
@@ -95,15 +158,15 @@ mod tests {
 
     fn apply(args: &[&str]) -> Result<TestConfig> {
         let args = [&["test"], args].concat();
-        let mut config = TestConfig::default();
-        Command::try_parse_from(args)?.target.apply(&mut config)?;
-        Ok(config)
+        let mut spec = TestSpec::default();
+        Command::try_parse_from(args)?.target.apply(&mut spec)?;
+        Ok(spec.into_config()?)
     }
 
     #[test]
     fn nothing_changes_without_arguments() {
         let config = apply(&[]).unwrap();
-        let expected = TestConfig::default();
+        let expected = TestSpec::default().into_config().unwrap();
         assert_eq!(format!("{config:?}"), format!("{expected:?}"));
     }
 
@@ -120,6 +183,31 @@ mod tests {
         ));
         assert!(apply(&["--dns-mode", "v5"]).is_err());
         assert!(apply(&["--connect-timeout", "soon"]).is_err());
+    }
+
+    #[test]
+    fn connection_policies() {
+        let policy = |args: &[&str]| {
+            let args = [&["--connection-policy"], args].concat();
+            apply(&args).map(|c| c.connections.connection_policy)
+        };
+        assert!(matches!(
+            policy(&["always-new"]),
+            Ok(ConnectionPolicy::AlwaysNew)
+        ));
+        let args = ["mixed", "--persistent-ratio", "0.5"];
+        let args = [&args[..], &["--conn-lifetime", "fixed:100"]].concat();
+        let Ok(ConnectionPolicy::Mixed {
+            persistent_ratio,
+            connection_lifetime,
+        }) = policy(&args)
+        else {
+            panic!("not mixed");
+        };
+        assert_eq!(persistent_ratio, 0.5);
+        assert_eq!(connection_lifetime, Some(CountDistribution::Fixed(100)));
+        assert!(policy(&["sometimes"]).is_err());
+        assert!(policy(&["mixed", "--conn-lifetime", "fixed:x"]).is_err());
     }
 
     #[test]

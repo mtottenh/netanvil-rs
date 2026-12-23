@@ -47,6 +47,18 @@ netanvil-cli test --url https://example.com \
 
 See `netanvil-cli test --help` for the full option set.
 
+### In a CI job
+
+```sh
+netanvil-cli test --url https://example.com --rps 500 --duration 2m \
+  --require 'latency-p99 < 200' --require 'error-rate <= 0.1' \
+  --output json > result.json
+```
+
+The exit code is 0 if the test met all criteria, 3 if it did not, 1 if it could
+not be completed, and 2 if the arguments are wrong. `leader` works the same.
+[docs/migration.md](docs/migration.md) lists what has changed for scripts.
+
 ## Distributed Mode
 
 NetAnvil can scale a load test across multiple machines. A **leader** node

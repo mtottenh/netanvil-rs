@@ -54,7 +54,7 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
         rate: RateConfig::Static { rps: 200.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(30),
+            request_timeout: Some(Duration::from_secs(30)),
             ..Default::default()
         },
         drain_timeout: Some(Duration::from_millis(500)),
@@ -68,7 +68,7 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
 fn with_timeout(config: TestConfig) -> TestConfig {
     TestConfig {
         connections: ConnectionConfig {
-            request_timeout: Duration::from_millis(300),
+            request_timeout: Some(Duration::from_millis(300)),
             ..Default::default()
         },
         drain_timeout: Some(Duration::from_secs(10)),
@@ -534,7 +534,7 @@ fn sending_resumes_soon_after_an_outage() {
             rate: RateConfig::Static { rps: 500.0 },
             connections: ConnectionConfig {
                 max_in_flight_per_core: InFlightCap::Limit(50.try_into().unwrap()),
-                request_timeout: Duration::from_secs(30),
+                request_timeout: Some(Duration::from_secs(30)),
                 ..Default::default()
             },
             drain_timeout: Some(Duration::ZERO),
@@ -560,7 +560,7 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 200.0 },
         connections: ConnectionConfig {
-            request_timeout: Duration::from_millis(250),
+            request_timeout: Some(Duration::from_millis(250)),
             ..Default::default()
         },
         ..config(

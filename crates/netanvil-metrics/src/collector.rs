@@ -552,6 +552,11 @@ mod tests {
         assert!(snapshot.service_time_histogram.is_empty());
         // Bytes that did arrive are traffic all the same.
         assert_eq!(snapshot.counts.bytes_received, 4 * 1024);
+
+        // Nor does it have one if it was sent, but the response was broken.
+        let broken = ExecutionError::Protocol("not a response".into());
+        collector.record(&make_result(Duration::from_millis(10), Some(broken)));
+        assert!(collector.snapshot().latency_histogram.is_empty());
     }
 
     #[test]

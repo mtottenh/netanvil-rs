@@ -63,9 +63,6 @@ mod tests {
             connect(libc::ECONNREFUSED),
             ExecutionError::Connect(_)
         ));
-        for errno in [libc::EADDRNOTAVAIL, libc::EMFILE, libc::ECONNREFUSED] {
-            assert!(connect(errno).failed_before_send());
-        }
     }
 
     #[test]
@@ -79,6 +76,5 @@ mod tests {
     fn io_errors_on_a_connection_count_as_sent() {
         let e = classify_io("read", io::Error::from_raw_os_error(libc::ECONNRESET));
         assert!(matches!(&e, ExecutionError::Protocol(m) if m.starts_with("read: ")));
-        assert!(!e.failed_before_send());
     }
 }

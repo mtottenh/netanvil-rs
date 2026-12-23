@@ -182,6 +182,7 @@ async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
             false => test.phase,
         },
         error: test.outcome.as_ref().and_then(|o| o.error.clone()),
+        invalid: test.outcome.as_ref().is_some_and(|o| o.invalid),
         workers: test.workers,
         window: test.progress.latest(),
     }))

@@ -164,7 +164,7 @@ fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
 /// The workers are pinned by the time they create their executors, and cannot
 /// tell any more how many of them share the limits of the process.
 fn workers(config: &TestConfig) -> usize {
-    netanvil_core::isolation::worker_count(config.num_cores)
+    netanvil_core::placement::worker_count(config.num_cores)
 }
 
 /// Connections per core: to each target, and in total.

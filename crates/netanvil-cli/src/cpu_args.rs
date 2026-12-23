@@ -1,7 +1,7 @@
 //! Which CPUs the tests of this process use.
 
 use anyhow::Result;
-use netanvil_core::isolation::{self, CoreLayout};
+use netanvil_core::placement::{self, CoreLayout};
 
 /// For commands that generate load themselves: a layout is about one machine.
 #[derive(clap::Args)]
@@ -18,7 +18,7 @@ impl CpuArgs {
     /// Fails if this process may not use the CPUs.
     pub fn apply(self) -> Result<()> {
         if let Some(layout) = self.cpu_layout {
-            isolation::choose_layout(layout)?;
+            placement::choose_layout(layout)?;
         }
         Ok(())
     }

@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 
 use netanvil_agent::AgentServer;
-use netanvil_core::isolation::{self, CpuClaim};
+use netanvil_core::isolation;
+use netanvil_core::placement::{self, CpuClaim};
+use netanvil_topology::format_cpu_list;
 
 use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
 use crate::cpu_args::CpuArgs;
@@ -33,7 +35,7 @@ pub fn run(
         // actually uses.
         // This is what gets reported via /info and used by the leader for
         // weight computation and semaphore sizing.
-        isolation::default_worker_count()
+        placement::default_worker_count()
     } else {
         cores
     };
@@ -72,8 +74,8 @@ pub fn run(
                 migrated = shield.migrated,
                 skipped = shield.skipped,
                 failed = shield.failed,
-                ?hot_cores,
-                misc_core,
+                hot_cores = format_cpu_list(&hot_cores),
+                %misc_core,
                 "shielded hot cores from system threads"
             );
         } else {

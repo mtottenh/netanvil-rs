@@ -23,8 +23,8 @@ const MAX_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 /// longest that stopping a test can take.
 const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Threads are pinned with `cpu_set_t`, which has room for 1024 CPUs. Some are
-/// left for the timer and coordinator threads.
+/// More than any machine has CPUs. A larger number is a mistake, and would only
+/// start threads until the system refuses.
 const MAX_CORES: usize = 10_000;
 
 /// The lowest rate above zero, one request in about twelve days. With a much

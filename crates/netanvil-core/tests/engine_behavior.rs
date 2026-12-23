@@ -421,23 +421,26 @@ fn threads_end_if_the_calling_thread_panics() {
 
 #[test]
 fn the_calling_thread_keeps_its_cpu_affinity() {
-    let before = netanvil_core::isolation::allowed_cpus();
+    let before = netanvil_topology::usable_cpus();
     let config = TestConfig {
         num_cores: 1,
         ..one_second_at(10.0)
     };
     run_test(config, |_| MockExecutor::instant()).unwrap();
-    assert_eq!(netanvil_core::isolation::allowed_cpus(), before);
+    assert_eq!(netanvil_topology::usable_cpus(), before);
 }
 
 #[test]
 fn all_threads_stay_on_the_allowed_cpus() {
     // Affinity is per thread; do not disturb the test runner's.
     std::thread::spawn(|| {
-        let cpu = *netanvil_core::isolation::allowed_cpus().last().unwrap();
-        assert!(netanvil_core::isolation::pin_current_thread(cpu));
+        let cpu = netanvil_topology::usable_cpus().iter().last().unwrap();
+        netanvil_topology::pin_current_thread(cpu).unwrap();
         run_test(one_second_at(10.0), move |_| {
-            assert_eq!(netanvil_core::isolation::allowed_cpus(), [cpu]);
+            assert_eq!(
+                netanvil_topology::usable_cpus().to_string(),
+                cpu.to_string()
+            );
             MockExecutor::instant()
         })
         .unwrap();
@@ -930,7 +933,7 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
                 let (tx, rx) = flume::unbounded();
                 run_test(one_second_at(10.0), move |_| {
                     all_have_started.wait();
-                    tx.send(netanvil_core::isolation::allowed_cpus()).unwrap();
+                    tx.send(netanvil_topology::usable_cpus()).unwrap();
                     MockExecutor::instant()
                 })
                 .unwrap();
@@ -938,14 +941,15 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
             })
         })
         .collect();
-    if netanvil_core::isolation::allowed_cpus().len() == 1 {
+    if netanvil_topology::usable_cpus().len() == 1 {
         return;
     }
     let mut pinned = HashSet::new();
     for test in tests {
         // Those without a CPU of their own may use all.
-        if let [cpu] = test.join().unwrap()[..] {
-            assert!(pinned.insert(cpu), "two tests on CPU {cpu}");
+        let cpus = test.join().unwrap();
+        if cpus.len() == 1 {
+            assert!(pinned.insert(cpus.to_string()), "two tests on CPU {cpus}");
         }
     }
 }

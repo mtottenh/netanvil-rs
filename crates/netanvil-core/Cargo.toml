@@ -9,12 +9,12 @@ description = "Load test engine: worker, coordinator, schedulers, rate controlle
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-metrics = { workspace = true }
+netanvil-topology = { workspace = true }
 compio = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
-core_affinity = { workspace = true }
 libc = { workspace = true }
 hdrhistogram = { workspace = true }
 serde = { workspace = true }
@@ -29,4 +29,4 @@ tokio = { workspace = true }
 axum = { workspace = true }
 netanvil-http = { workspace = true }
 tracing-subscriber = { workspace = true }
-tempfile = "3"
+netanvil-topology = { workspace = true, features = ["testing"] }

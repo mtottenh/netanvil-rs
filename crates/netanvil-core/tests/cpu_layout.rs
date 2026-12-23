@@ -5,7 +5,8 @@ mod common;
 use std::time::Duration;
 
 use common::run_test;
-use netanvil_core::isolation::{allowed_cpus, choose_layout, worker_count};
+use netanvil_core::placement::{choose_layout, worker_count};
+use netanvil_topology::{usable_cpus, CpuId};
 use netanvil_types::{
     ExecutionResult, HttpRequestSpec, NoopPacketSource, RequestContext, RequestExecutor, TestConfig,
 };
@@ -23,8 +24,8 @@ impl RequestExecutor for NoRequests {
 
 #[test]
 fn threads_run_where_the_chosen_layout_says() {
-    let allowed = allowed_cpus();
-    let unknown = allowed.last().unwrap() + 1;
+    let allowed: Vec<_> = usable_cpus().iter().collect();
+    let unknown = CpuId(allowed.last().unwrap().0 + 1);
     let error = choose_layout(format!("timer={unknown}:workers=0").parse().unwrap());
     let error = error.unwrap_err().to_string();
     assert!(error.contains(&format!("CPU {unknown}")), "{error}");
@@ -45,11 +46,12 @@ fn threads_run_where_the_chosen_layout_says() {
     };
     let (tx, rx) = flume::unbounded();
     let result = run_test(config(1), move |_| {
-        tx.send(allowed_cpus()).unwrap();
+        tx.send(usable_cpus()).unwrap();
         NoRequests
     });
     result.unwrap();
-    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [[worker]]);
+    let used: Vec<_> = rx.try_iter().collect();
+    assert_eq!(used, [[worker].into_iter().collect()]);
 
     let error = run_test(config(2), |_| NoRequests).unwrap_err();
     let error = error.to_string();

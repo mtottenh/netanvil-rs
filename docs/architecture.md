@@ -148,25 +148,34 @@ the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
 
 ### Threads and CPUs
 
-Only CPUs that the process may use (its affinity mask) are assigned. How they are
-related is read from `/sys/devices/system` by `netanvil-topology`: which are
-threads of one physical core, and which cores share an L3 cache and a memory node
-(a *domain*, on AMD EPYC a core complex, elsewhere usually a socket).
-`placement.rs` then decides:
+`netanvil-topology` reads from `/sys/devices/system` which CPUs are threads of one
+physical core, and which last-level cache (usually L3), NUMA domain, socket and
+kind each core belongs to. Linux and `numactl` call a NUMA domain a *node*. Kinds
+of cores differ in speed, like the performance and efficiency cores of a laptop.
+There is no order between these groups: some servers have several L3 caches in a
+NUMA domain, others several NUMA domains on one L3 cache.
 
-1. The timer thread gets the first core of the domain that has the most unused
-   cores. No other thread of a test runs on this core: it would slow the timer
-   down, and with it the start of every request. A core that also has CPUs that
-   the process may not use, because of `taskset` for example, is only taken if
-   there is no other: somebody else may run there. The log mentions it then.
-2. The I/O workers get one core each, the closest ones to the timer first: same
-   domain, same memory node, same socket, the rest.
+`placement.rs` decides from this what runs where. It only assigns CPUs that the
+process may use (its affinity mask):
+
+1. The timer thread gets a physical core of the fastest kind for itself. Another
+   thread on this core would slow the timer down, and with it the start of every
+   request. That is why a core that also has CPUs that the process may not use,
+   because of `taskset` for example, is only taken if there is no other one of
+   this kind: somebody else may run there. The log mentions it then. What remains
+   is decided by the number of unused cores on the same L3 cache, which are good
+   for workers.
+2. The I/O workers get one core each: the fastest kind first, and within a kind
+   the closest cores to the timer first. These are the ones on the same L3 cache,
+   then those with the shortest distance between NUMA domains, as stated by the
+   firmware, and then those in the same socket.
 3. Workers that are left get the second threads of these cores, in the same
    order. A CPU that shares its core with a busy one is worth less than a whole
-   core in the other socket.
-4. The coordinator gets the next CPU. It hardly needs any time, but threads that
-   it or a library starts run there as well and, with `--isolate-cpus`, everything
-   else on the machine. That is why it is not put next to the timer.
+   core that is slower or farther away.
+4. The coordinator gets one of the slowest CPUs that are left. It hardly needs any
+   time, but threads that it or a library starts run there as well and, with
+   `--isolate-cpus`, everything else on the machine. That is why it is not put next
+   to the timer.
 5. If more threads are asked for, the CPUs next to the timer are used after all.
    Threads for which there is nothing left are not pinned.
 
@@ -179,13 +188,21 @@ CPUs, it is too much to give up: then only two CPUs are left to timer and
 coordinator, and the coordinator is the one that runs next to the timer. A CPU
 quota (cgroup) lowers the number further.
 
+All workers get the same share of the rate, so the slowest one sets the limit for
+all. Slow cores get workers by default only if that raises this limit, which is the
+number of workers times the speed of the slowest one. Efficiency cores do, but the
+two low-power cores of some laptops do not. The log says which CPUs are left out
+for this reason, and which value of `--cores` keeps to the fastest cores.
+
 Every test logs its layout, for example:
 
 ```
 CPU layout: timer=0:workers=1-8:coordinator=9
-  L3 cache of CPUs 0-7,16-23, node 0, socket 0: timer 0, workers 1-7
-  L3 cache of CPUs 8-15,24-31, node 0, socket 0: workers 8, coordinator 9
-  not used: 16, on the physical core of the timer
+  L3 cache of CPUs 0-2,48-50, NUMA domain 0, socket 0: timer 0, workers 1-2
+  L3 cache of CPUs 3-5,51-53, NUMA domain 0, socket 0: workers 3-5
+  L3 cache of CPUs 6-8,54-56, NUMA domain 1, socket 0: workers 6-8
+  L3 cache of CPUs 9-11,57-59, NUMA domain 1, socket 0: coordinator 9
+  not used: 48, on the physical core of the timer
 ```
 
 The first line has the format of `--cpu-layout`, which replaces the layout for all
@@ -193,19 +210,19 @@ tests of a process. It is not part of the test configuration, because it is abou
 one machine, not about the test. A layout that is not possible is an error.
 
 If it is not known which CPUs share a core, each counts as one and the order is
-numeric. Without information about L3 caches, a domain is a memory node. The log
-says what is not known and why. In a virtual machine, all of this is only
-as good as what the hypervisor tells.
+numeric, because most machines number the second threads last. Anything else that
+is not known counts as far away. The log says what is not known and why. In a
+virtual machine, all of this is only as good as what the hypervisor makes up.
 
 Other programs, and threads that this one has started before the test (control
 API, writer of the event log), may still run on any CPU, unless an agent keeps
 them away with `--isolate-cpus`.
 
 CPUs in use by another test in the same process are left out, and so are those
-next to its timer. Processes do not
-know of each other: to run two at the same time, for example two agents, give
-each its own CPUs with `taskset`, `--cpu-layout` or a container.
-The calling thread gets its original affinity back when the test ends.
+next to its timer. Processes do not know of each other: to run two at the same
+time, for example two agents, give each its own CPUs with `taskset`,
+`--cpu-layout` or a container. The calling thread gets its original affinity back
+when the test ends.
 
 ### Life of a test
 
@@ -837,8 +854,9 @@ netanvil-types          Traits, data types, TestConfig parsing and validation.
 netanvil-proto          Leader/agent messages and mTLS setup.
 netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
-netanvil-topology       CPUs, cores, L3 domains and NUMA nodes of this machine;
-                        affinity masks and pinning. Facts only, no policy.
+netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
+                        sockets of this machine; affinity masks and pinning.
+                        Facts only, no policy.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection pool, buffered reads and error classification
@@ -866,7 +884,7 @@ Dependencies flow in one direction:
 
 ```
 types ── metrics ── core
-topology ── core, http, test-servers, cli
+topology ── core, http, test-servers
            └─────── proto
 core, protocol crates, plugin crates, events ── runner
 core, proto, serve ── api
@@ -878,8 +896,8 @@ everything ── cli
 `netanvil-topology` depends on no other crate of the workspace and on no async
 runtime. It is the only place that reads the topology or changes the affinity of
 a thread. It knows nothing about timers and workers: what runs where is decided in
-`netanvil-core` (`placement.rs`). Other crates can test with machines that do not
-exist by enabling its feature `testing` in their dev-dependencies.
+`netanvil-core` (`placement.rs`). Other crates can test with recorded and made-up
+machines by enabling its feature `testing` in their dev-dependencies.
 
 `netanvil-distributed` must not depend on `runner` or on any protocol or plugin
 crate: the leader only validates and forwards a test. `cargo tree -p

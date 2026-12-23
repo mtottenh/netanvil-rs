@@ -4,6 +4,7 @@
 //! the agents measured, asks the rate controller for a rate and splits that
 //! between the agents. `docs/architecture.md` describes the protocol.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -50,6 +51,9 @@ const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 const FINISH_MARGIN: Duration = Duration::from_secs(5);
 /// How fast the limit of an agent that was saturated is raised, per window.
 const LIMIT_GROWTH: f64 = 1.1;
+/// Bytes of an agent's warnings that are kept. It has a few sentences at most,
+/// unless somebody has taken it over and wants to fill the leader's memory and log.
+const MAX_WARNINGS: usize = 16 * 1024;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
@@ -580,33 +584,36 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         !self.incomplete_start
     }
 
-    async fn prepare(&mut self) -> Result<()> {
-        let request = PrepareRequest {
-            protocol_version: PROTOCOL_VERSION,
-            release: RELEASE.into(),
-            test: self.test.clone(),
-            lease_ms: self.lease.as_millis() as u64,
-            config: self.config_for_agents(),
-            planned_load: None,
-        };
-        // The rate is shared out by workers, until the agents differ in how
-        // much of it they manage.
-        let load = self.config.planned_load();
-        let workers = |node: &Node| match self.config.num_cores {
+    /// The test for each agent. Those with the same number of workers share one,
+    /// because the configuration can contain a large plugin.
+    fn prepare_requests(&self) -> Vec<Rc<PrepareRequest>> {
+        let workers = self.nodes.iter().map(|node| match self.config.num_cores {
             0 => node.cores.max(1),
             configured => configured,
+        });
+        let workers: Vec<usize> = workers.collect();
+        let all: usize = workers.iter().sum();
+        // The rate is shared out by workers, until some of them cannot keep up.
+        let load = self.config.planned_load();
+        let mut requests = HashMap::new();
+        let request = |&workers: &usize| {
+            let request = requests.entry(workers).or_insert_with(|| {
+                Rc::new(PrepareRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    release: RELEASE.into(),
+                    test: self.test.clone(),
+                    lease_ms: self.lease.as_millis() as u64,
+                    config: self.config_for_agents(),
+                    planned_load: Some(load.share(workers as f64 / all as f64)),
+                })
+            });
+            request.clone()
         };
-        let all: usize = self.nodes.iter().map(workers).sum();
-        let shares = self
-            .nodes
-            .iter()
-            .map(|node| workers(node) as f64 / all as f64);
-        let requests: Vec<_> = shares
-            .map(|share| PrepareRequest {
-                planned_load: Some(load.share(share)),
-                ..request.clone()
-            })
-            .collect();
+        workers.iter().map(request).collect()
+    }
+
+    async fn prepare(&mut self) -> Result<()> {
+        let requests = self.prepare_requests();
         // The configuration can contain a large plugin.
         let limit = LEADER_START_TIMEOUT / 2;
         let mut answers: FuturesUnordered<_> = requests
@@ -1186,7 +1193,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         node.report = report.window;
                     }
                     for warning in report.warnings {
-                        if !node.warnings.contains(&warning) {
+                        let known: usize = node.warnings.iter().map(String::len).sum();
+                        let fits = known + warning.len() <= MAX_WARNINGS;
+                        if fits && !node.warnings.contains(&warning) {
                             tracing::warn!(node = %node.id, "{warning}");
                             node.warnings.push(warning);
                         }

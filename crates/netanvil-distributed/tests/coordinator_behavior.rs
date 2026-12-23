@@ -16,8 +16,8 @@ use netanvil_distributed::{
 use netanvil_proto::cluster::*;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NodeId, NodeInfo, NodeState,
-    PacketCounterDeltas, RateController, RateDecision, ResponseSignalConfig, SaturationAssessment,
-    TestConfig,
+    PacketCounterDeltas, RateConfig, RateController, RateDecision, ResponseSignalConfig,
+    SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
 
@@ -66,6 +66,8 @@ struct Fake {
     generator_errors: f64,
     /// Time until a request completes, for the reports during the test.
     latency: f64,
+    /// What it says about its machine at a time of the test.
+    warns: fn(f64) -> Vec<String>,
 
     config: Option<PrepareRequest>,
     prepared: Option<Instant>,
@@ -108,6 +110,7 @@ fn agent(id: &str) -> Fake {
         restarts_at: None,
         generator_errors: 0.0,
         latency: 0.0,
+        warns: |_| Vec::new(),
         config: None,
         prepared: None,
         started: None,
@@ -425,7 +428,7 @@ impl NodeClient for Cluster {
                     _ => phase,
                 },
                 error: failed.then(|| "out of memory".into()),
-                warnings: Vec::new(),
+                warnings: (a.warns)(a.elapsed()),
                 workers: a.workers,
                 window: a.window(),
             })
@@ -1413,6 +1416,68 @@ async fn reports_about_another_test_or_an_earlier_phase_are_not_believed() {
     let seen = run(&cluster, leader).await;
     assert_eq!(seen.highest_rate(), 100.0);
     assert_eq!(cluster.get("a").rates.last().unwrap().1, 50.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_learn_what_they_will_probably_have_to_do() {
+    let mut big = agent("b");
+    big.workers = 3;
+    let cluster = Cluster::of(&[agent("a"), big]);
+    let mut config = config(100);
+    config.rate = RateConfig::Static { rps: 40.0 };
+    let planned = |cluster: &Cluster, id: &str| {
+        let request = cluster.get(id).config.unwrap();
+        // The leader tells the rate when the test starts.
+        assert_eq!(request.config.planned_load().peak_rps, 0.0);
+        let load = request.planned_load.unwrap();
+        (load.peak_rps, load.busiest_minute, load.requests)
+    };
+    run(&cluster, coordinator(&cluster, config.clone())).await;
+    assert_eq!(planned(&cluster, "a"), (10.0, 600.0, 1_000.0));
+    assert_eq!(planned(&cluster, "b"), (30.0, 1_800.0, 3_000.0));
+
+    // The limit on requests is not in the configuration of agents either.
+    let cluster = Cluster::of(&[agent("a"), agent("b")]);
+    config.max_requests = Some(500);
+    run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(planned(&cluster, "a"), (20.0, 250.0, 250.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn warnings_of_agents_are_part_of_the_result() {
+    let mut warns = agent("a");
+    warns.warns = |time| {
+        let mut warnings = vec!["few ports".to_string()];
+        if time > 10.0 {
+            warnings.push("no CPU time left".into());
+        }
+        warnings
+    };
+    let cluster = Cluster::of(&[warns, agent("b")]);
+    let seen = run(&cluster, coordinator(&cluster, config(20))).await;
+    assert_eq!(seen.result().error, None);
+    let stored = StoredTestResult::from_distributed(seen.result());
+    let warnings = ["few ports", "no CPU time left"];
+    assert_eq!(stored.nodes[0].warnings, warnings);
+    let json = serde_json::to_value(&stored).unwrap();
+    assert_eq!(json["nodes"][0]["warnings"], serde_json::json!(warnings));
+    assert_eq!(json["nodes"][1].get("warnings"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_cannot_fill_the_leader_with_warnings() {
+    let mut warns = agent("a");
+    // A new one with every report, and one that is too long for itself.
+    warns.warns = |time| vec!["y".repeat(100_000), format!("{time} {}", "x".repeat(1_000))];
+    let cluster = Cluster::of(&[warns]);
+    let seen = run(&cluster, coordinator(&cluster, config(100))).await;
+    let warnings = &seen.result().nodes[0].warnings;
+    assert!(
+        warnings.len() > 10 && warnings.len() <= 16,
+        "{}",
+        warnings.len()
+    );
+    assert!(warnings.iter().all(|w| w.ends_with('x')));
 }
 
 #[tokio::test(start_paused = true)]

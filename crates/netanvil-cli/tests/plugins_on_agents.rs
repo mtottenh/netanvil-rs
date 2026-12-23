@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::OutputInTime;
 use netanvil_test_servers::recording::{self, Recording};
+use netanvil_types::{PluginConfig, PluginType};
 use serde_json::Value;
 
 /// Every test pins its timer thread to the same CPU at real-time priority, so
@@ -19,53 +20,102 @@ fn alone() -> MutexGuard<'static, ()> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// An agent process, which ends with the test.
-struct Agent {
+/// The process of an agent or a leader daemon, which ends with the test.
+struct Service {
     process: Child,
     addr: String,
 }
 
-impl Drop for Agent {
+impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
 }
 
-impl Agent {
-    fn start(options: &[&str]) -> Self {
+impl Service {
+    fn agent(options: &[&str]) -> Self {
+        Self::start("agent", &[&["--cores", "1"], options].concat())
+    }
+
+    fn start(command: &str, options: &[&str]) -> Self {
         let port = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = port.local_addr().unwrap().to_string();
         drop(port);
         let process = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
-            .args(["agent", "--listen", &addr, "--cores", "1"])
+            .args([command, "--listen", &addr])
             .args(options)
             .env("RUST_LOG", "off")
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
-        let agent = Self { process, addr };
+        let service = Self { process, addr };
         let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(&agent.addr).is_err() {
-            assert!(Instant::now() < deadline, "the agent does not start");
+        while TcpStream::connect(&service.addr).is_err() {
+            assert!(Instant::now() < deadline, "{command} does not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        agent
+        service
+    }
+
+    /// Submit a test to this leader daemon, and return why it failed.
+    fn failure_of(&self, plugin: &Plugin, plugin_type: PluginType, url: &str) -> String {
+        let client = reqwest::blocking::Client::builder().no_proxy();
+        let client = client.timeout(Duration::from_secs(30)).build().unwrap();
+        let plugin = PluginConfig {
+            plugin_type,
+            source: plugin.content.clone(),
+            limits: Default::default(),
+        };
+        let test = serde_json::json!({
+            "targets": [url],
+            "duration": "1s",
+            "rate": { "type": "Static", "rps": 10 },
+            "plugin": plugin,
+        });
+        let tests = format!("http://{}/tests", self.addr);
+        let reply = client.post(&tests).json(&test).send().unwrap();
+        let submitted: Value = reply.json().unwrap();
+        let id = submitted["test"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{submitted}"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let reply = client.get(format!("{tests}/{id}")).send().unwrap();
+            let test: Value = reply.json().unwrap();
+            if let Some(error) = test["error"].as_str() {
+                return error.into();
+            }
+            assert!(Instant::now() < deadline, "{test}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
 /// A leader and its agents.
 struct Cluster {
-    agents: [Agent; 2],
+    agents: [Service; 2],
     dir: tempfile::TempDir,
 }
 
 impl Cluster {
     fn start(agent_options: &[&str]) -> Self {
         Self {
-            agents: [Agent::start(agent_options), Agent::start(agent_options)],
+            agents: [Service::agent(agent_options), Service::agent(agent_options)],
             dir: tempfile::tempdir().unwrap(),
         }
+    }
+
+    fn workers(&self) -> String {
+        self.agents.each_ref().map(|a| a.addr.as_str()).join(",")
+    }
+
+    fn daemon(&self) -> Service {
+        let results = self.dir.path().join("results");
+        let results = results.to_str().unwrap();
+        let workers = self.workers();
+        let options = ["--workers", &workers, "--results-dir", results];
+        Service::start("leader-server", &options)
     }
 
     fn file(&self, name: &str, content: &[u8]) -> PathBuf {
@@ -78,7 +128,7 @@ impl Cluster {
     /// the requests.
     fn run(&self, plugin: &Plugin, more: &[&str]) -> Output {
         let path = self.file(plugin.file, &plugin.content);
-        let workers = self.agents.each_ref().map(|a| a.addr.as_str()).join(",");
+        let workers = self.workers();
         Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
             .args(["leader", "--workers", &workers, "--plugin"])
             .arg(path)
@@ -295,24 +345,57 @@ fn agents_use_the_same_ids_but_different_random_numbers() {
     }
 }
 
+/// The same reason in the same words, wherever the test is started.
 #[test]
 fn agents_refuse_javascript_unless_they_were_told_to_accept_it() {
     let _alone = alone();
     let server = recording::http();
     let url = format!("http://{}/", server.addr);
     let script = format!("function generate(ctx) {{ return {{ url: '{url}' }} }}");
-    let output = Cluster::start(&[]).run(&plugin("generator.js", script), &["--url", &url]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let how_to = if cfg!(feature = "v8") {
+    let reason = if cfg!(feature = "v8") {
         "--allow-js-plugins"
     } else {
-        "--features v8"
+        "JavaScript support is not built in; rebuild with `--features v8`"
     };
-    for expected in ["2 of 2 agents", how_to] {
+
+    let cluster = Cluster::start(&[]);
+    let plugin = plugin("generator.js", script);
+    let output = cluster.run(&plugin, &["--url", &url]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    for expected in ["2 of 2 agents", reason] {
         assert!(stderr.contains(expected), "{stderr}");
     }
+
+    let daemon = cluster.daemon();
+    let error = daemon.failure_of(&plugin, PluginType::Js, &url);
+    assert!(error.contains(reason), "{error}");
     assert!(server.requests().is_empty());
+
+    // A plugin of one's own needs no permission.
+    let output = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
+        .args(["test", "--cores", "1", "--duration", "1s", "--url", &url])
+        .arg("--plugin")
+        .arg(cluster.file(plugin.file, &plugin.content))
+        .env("RUST_LOG", "off")
+        .output_in_time()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if cfg!(feature = "v8") {
+        assert!(output.status.success(), "{stderr}");
+        return;
+    }
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(reason), "{stderr}");
+
+    // There is nothing to allow in a build without it.
+    let output = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
+        .args(["agent", "--listen", "127.0.0.1:0", "--allow-js-plugins"])
+        .output_in_time()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains(reason), "{stderr}");
 }
 
 #[test]

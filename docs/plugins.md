@@ -71,8 +71,10 @@ untrusted code. What is guaranteed depends on the runtime:
   operation can exceed the memory limit for a moment.
 - **JavaScript**: see [below](#javascript).
 
-If a plugin does not stop, the test still ends and its result is kept. The result
-shows the number of `stuck_threads`. An agent then refuses new tests until those
+If a plugin does not stop, the test still ends and its result is kept. All requests
+that these threads did not report count as abandoned. The result has an `error`
+with the number of threads, so the test has not passed, and `test` and `leader` end
+with exit code 1. An agent then refuses new tests until those
 threads have ended, and says so in `/info` and `/status`; if they do not end, it
 has to be restarted.
 
@@ -81,7 +83,7 @@ Every core runs its own instance of the plugin, with these limits:
 | Limit | Default | Allowed | CLI option | In the test configuration |
 |-------|---------|---------|------------|---------------------------|
 | Loading: running the script, `init`, `response_config`, `configure` | 10 s | up to 60 s | `--plugin-load-timeout` | `plugin.limits.load_timeout_ms` |
-| One call of `generate`, `on_response` or `update_targets` | 1 s | up to 10 s | `--plugin-call-timeout` | `plugin.limits.call_timeout_ms` |
+| One call of `generate`, `on_response` or `update_targets` (not for hybrid plugins, where there are none) | 1 s | up to 10 s | `--plugin-call-timeout` | `plugin.limits.call_timeout_ms` |
 | Memory of the instance | 128 MiB | 16 to 2048 MiB | `--plugin-memory` | `plugin.limits.memory_mb` |
 
 The operator of an agent can lower what tests may ask for with
@@ -238,6 +240,15 @@ requests and errors of the target: "Not generated" in the results,
 `netanvil_generator_errors_total` in Prometheus. The reason is logged, at a
 decreasing rate if it keeps happening. There is no fallback request.
 
+What this means for the outcome of `test` and `leader`:
+
+| What happens | Exit code |
+|--------------|-----------|
+| The plugin cannot be loaded, exceeds a limit while it is loading, or is refused by an agent | 2 |
+| `generate` fails every time | 1, as there is nothing to judge |
+| `generate` fails or exceeds a limit sometimes | 0. These requests count as failed for `--require`, so `--require 'error-rate < 1'` or `--require 'generator-errors <= 0'` makes it 3 |
+| The plugin does not stop | 1 |
+
 ### Protocol Support by Plugin Type
 
 | Plugin type | HTTP | DNS | TCP | UDP | Redis |
@@ -269,7 +280,7 @@ netanvil-cli leader --workers agent1:9090,agent2:9090 \
 In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, and
 `plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm` or `Js`:
 
-```json
+```json TestSpec
 {
   "targets": ["http://api.example.com"],
   "duration": "60s",

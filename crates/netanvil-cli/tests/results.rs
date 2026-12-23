@@ -734,6 +734,72 @@ fn a_control_trace_that_cannot_be_written_is_an_error() {
     }
 }
 
+/// Requests that a plugin does not deliver are failures like others.
+#[test]
+fn requests_that_a_plugin_does_not_generate_count_as_failed() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let server = recording::http();
+    let script = |failure: &str| {
+        format!(
+            "local target, calls = nil, 0
+            function init(targets) target = targets[1] end
+            function generate(ctx)
+                calls = calls + 1
+                if calls % 5 == 0 then {failure} end
+                return {{ url = target }}
+            end"
+        )
+    };
+    let fails = dir.path().join("fails.lua");
+    std::fs::write(&fails, script("error('no idea')")).unwrap();
+    let hangs = dir.path().join("hangs.lua");
+    std::fs::write(&hangs, script("while true do end")).unwrap();
+    for plugin in [fails, hangs] {
+        let options = format!(
+            "--output json --plugin-call-timeout 20ms --plugin {}",
+            plugin.display()
+        );
+        for args in both_ways(&server, &options) {
+            for (criterion, code) in [
+                (None, 0),
+                (Some("error-rate < 1"), 3),
+                (Some("generator-errors <= 0"), 3),
+            ] {
+                let mut command = cli(&args);
+                command.args(criterion.iter().flat_map(|c| ["--require", c]));
+                let ended = Ended::new(command.output().unwrap());
+                assert_eq!(ended.code, code, "{args} {criterion:?}: {}", ended.stderr);
+                let result = ended.json();
+                assert!(result["generator_errors"].as_u64() > Some(0), "{result}");
+                assert!(result["error"].is_null(), "{result}");
+                let notes = result["verdict"].to_string();
+                assert!(notes.contains("could not be generated"), "{notes}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_plugin_that_does_not_finish_loading_is_a_wrong_argument() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("endless.lua");
+    std::fs::write(&plugin, "while true do end").unwrap();
+    let server = recording::http();
+    let options = format!(
+        "--output json --plugin-load-timeout 200ms --plugin {}",
+        plugin.display()
+    );
+    for args in both_ways(&server, &options) {
+        let ended = run(&args);
+        assert_eq!(ended.code, 2, "{args}: {}", ended.stderr);
+        let error = ended.json()["error"].to_string();
+        assert!(error.contains("longer than the limit of 200ms"), "{error}");
+    }
+    assert!(server.requests().is_empty());
+}
+
 /// The result is not that of the test that was asked for.
 #[test]
 fn a_test_that_loses_an_agent_has_a_result_and_an_error() {

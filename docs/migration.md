@@ -67,8 +67,8 @@ These were ignored and are errors now:
 - `--persistent-ratio` and `--conn-lifetime` without `--connection-policy mixed`,
   `--delimiter` without `--framing delimiter`, and options that describe requests
   together with a plugin that generates them.
-- `--plugin-type` without `--plugin`, and `--event-sample-rate` without
-  `--event-log-dir`.
+- `--plugin-type` other than `auto` without `--plugin`, and `--event-sample-rate`
+  without `--event-log-dir`.
 - Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
@@ -92,6 +92,31 @@ payload and size are errors, as such a test would transfer nothing.
 
 HTTP methods in lower case, such as `--method get`, are errors. They were sent as
 they are, and `get` is not `GET` for a server.
+
+### Plugins
+
+- **Plugins have limits**: 10 seconds to load, 1 second for each call and 128 MiB of
+  memory for each core. A plugin that needs more takes `--plugin-load-timeout`,
+  `--plugin-call-timeout` and `--plugin-memory`, or `plugin.limits` in JSON.
+  Agents have limits for what a test may ask for, see `--max-plugin-memory` and the
+  two options after it in netanvil-cli-agent(1).
+- **Plugins cannot reach the machine any more.** Lua has no `io`, `require`,
+  `load`, `debug`, `ffi` and `jit`, and of `os` only the functions for time. WASM
+  modules cannot open files or sockets, and only import from WASI. Rhai has no
+  `import` and `eval`. Put data such as a pool of users into the script. The
+  complete list is in [Limits and Access](plugins.md#limits-and-access).
+- **Agents refuse JavaScript plugins** unless they are started with
+  `--allow-js-plugins`.
+- **A request that a plugin cannot generate is not sent.** It used to be replaced by
+  another one, or took default values for fields of the wrong type. Now it is a
+  generator error, which counts as failed for `--require`.
+- `weight` in hybrid plugins has an effect. All patterns were used equally often.
+- A plugin that does not stop costs the test its success, but no longer its result:
+  see `stuck_threads`.
+- A leader can take a plugin without `--url`, and there are Rhai plugins
+  (`--plugin-type rhai`, files ending in `.rhai`).
+- Building with Lua 5.4 instead of LuaJIT takes `--no-default-features --features
+  lua54`.
 
 ### Configurations and submitted tests
 

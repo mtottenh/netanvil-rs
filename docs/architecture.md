@@ -141,6 +141,7 @@ gets its original affinity back when the test ends.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
    requests are cancelled and reported as abandoned, and connections are closed.
+   UDP and DNS datagrams without a reply by then count as lost.
 
 Every dispatched request ends up in exactly one of three counters: completed,
 dropped at the in-flight limit, or abandoned. A panic while executing a request
@@ -178,6 +179,14 @@ most 4,096 per worker. A stalled HTTP request takes about 40 KB, so that is up
 to 170 MB per worker. If the rate can be changed from outside, the upper bound
 applies. `unlimited` turns the limit off.
 
+Over UDP, a request whose datagram got lost would count towards the limit until
+it times out. Therefore UDP and DNS have a request timeout of 5 seconds by default
+instead of 30, and their executors learn the limit through
+`RequestExecutor::set_in_flight_limit()`. From three quarters of it, they give up
+on requests that are unlikely to be answered (`netanvil_net::Reclaimer`): those
+overtaken by the reply to a request sent a second later. They are counted
+separately from lost datagrams, so packet loss is a range when there are any.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:
@@ -211,8 +220,10 @@ The histograms answer different questions:
 Rate controllers use the response time. If the client cannot keep up, a further
 increase would not reach the target, so backing off is the safe reaction; the
 service time would look healthy and invite an increase. Values above one hour
-are recorded as one hour and counted. Timeouts are counted, but are in neither
-histogram.
+are recorded as one hour and counted. Timeouts and requests that failed before
+they were sent, for example because the target refused the connection, are
+counted, but are in neither histogram: their duration says nothing about how fast
+the target answers.
 
 All four traits are defined in `netanvil-types`. They are `!Send` (except
 `RequestScheduler`, which must be `Send` because schedulers are created on the
@@ -287,7 +298,7 @@ implementations (generator, transformer, executor) in its own crate:
 | HTTP/1.1, HTTP/2 | `netanvil-http` | hyper on compio sockets, rustls |
 | TCP | `netanvil-tcp` | compio-net, with framing (raw, length-prefix, delimiter, fixed) |
 | UDP | `netanvil-udp` | compio-net, with loss tracking |
-| DNS | `netanvil-dns` | UDP-based, wire-format encoding/decoding |
+| DNS | `netanvil-dns` | UDP with TCP retry, wire-format encoding/decoding |
 | Redis | `netanvil-redis` | TCP-based RESP protocol |
 
 The protocol is selected by the URL scheme (`http://`, `tcp://`, `udp://`,
@@ -677,6 +688,9 @@ netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
+netanvil-net            Connection pool, buffered reads and error classification
+                        shared by the TCP, UDP, DNS and Redis executors. HTTP
+                        only uses the last.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.

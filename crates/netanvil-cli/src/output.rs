@@ -70,6 +70,9 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
                     result.abandoned_requests
                 );
             }
+            if let Some(loss) = result.packets.describe_loss() {
+                eprintln!("  Packet loss:    {loss}");
+            }
             eprintln!("  Avg RPS:        {:.1}", result.request_rate);
             eprintln!("  Error rate:     {:.4}%", result.error_rate * 100.0);
             eprintln!("  Latency p50:    {:.2}ms", result.latency_p50_ms);

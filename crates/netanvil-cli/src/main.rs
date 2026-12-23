@@ -117,9 +117,10 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Per-request timeout (e.g. "30s", "5s")
-        #[arg(long, default_value = "30s")]
-        timeout: String,
+        /// Per-request timeout (e.g. "10s") [default: 5s for UDP and DNS,
+        /// otherwise 30s]
+        #[arg(long)]
+        timeout: Option<String>,
 
         /// How long to wait for in-flight requests at the end of the test.
         /// Default: slightly more than --timeout, at most 10s.
@@ -319,6 +320,9 @@ enum Commands {
         error_rate: Option<u32>,
 
         #[command(flatten)]
+        udp: parsing::UdpArgs,
+
+        #[command(flatten)]
         target: target_args::TargetArgs,
     },
 
@@ -443,9 +447,9 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Per-request timeout
-        #[arg(long, default_value = "30s")]
-        timeout: String,
+        /// Per-request timeout [default: 5s for UDP and DNS, otherwise 30s]
+        #[arg(long)]
+        timeout: Option<String>,
 
         /// How long to wait for in-flight requests at the end of the test.
         /// Default: slightly more than --timeout, at most 10s.
@@ -682,6 +686,11 @@ fn main() -> Result<()> {
 
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
+    // Connections are limited to what this allows, so go on with less.
+    if let Err(e) = netanvil_runner::raise_descriptor_limit() {
+        tracing::debug!("cannot raise the limit on open files: {e}");
+    }
+
     match cli.command {
         Commands::Test {
             url,
@@ -743,6 +752,7 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            udp,
             target,
         } => commands::test::run(
             url,
@@ -803,6 +813,7 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            udp,
             target,
         )?,
 

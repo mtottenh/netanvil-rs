@@ -62,6 +62,10 @@ pub struct MetricsView {
     /// Protocol-level packets declared lost (cumulative).
     #[serde(default)]
     pub packets_lost: u64,
+    /// Protocol-level packets the client stopped waiting for before it could
+    /// tell whether they are lost (cumulative).
+    #[serde(default)]
+    pub packets_given_up: u64,
     /// Requests that completed due to timeout (cumulative).
     /// Tracked separately because timeout "latency" is the timeout duration,
     /// not the server's response time, and is excluded from the histogram.

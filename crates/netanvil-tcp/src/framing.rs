@@ -1,236 +1,244 @@
 //! Encode/decode helpers for TCP framing modes.
 //!
-//! The write side is synchronous (produces a `Vec<u8>`).  The read side is
-//! async and uses compio's buffer-passing I/O model.
+//! The write side is synchronous and refuses payloads the framing cannot
+//! represent: a truncated length or an embedded delimiter would make the peer
+//! see different messages from the ones being measured. The read side only
+//! determines how long a response is; its content is discarded.
 
 use std::io;
 
-use compio::io::{AsyncRead, AsyncReadExt};
+use compio::io::AsyncRead;
+use netanvil_net::{invalid_request, StreamReader};
+use netanvil_types::ExecutionError;
 
 use crate::spec::TcpFraming;
 
-// ---------------------------------------------------------------------------
-// Encode (synchronous)
-// ---------------------------------------------------------------------------
-
-/// Encode `payload` according to `framing`, returning the bytes that should
-/// be written to the wire.
-pub fn encode_frame(payload: &[u8], framing: &TcpFraming) -> Vec<u8> {
+/// Append `payload`, framed according to `framing`, to `out`.
+pub fn encode_frame(
+    out: &mut Vec<u8>,
+    payload: &[u8],
+    framing: &TcpFraming,
+) -> Result<(), ExecutionError> {
     match framing {
-        TcpFraming::Raw => payload.to_vec(),
+        TcpFraming::Raw => out.extend_from_slice(payload),
 
         TcpFraming::LengthPrefixed { width } => {
-            let len = payload.len();
-            let mut buf = Vec::with_capacity(*width as usize + len);
+            let too_long = || {
+                invalid_request(format!(
+                    "payload of {} bytes does not fit a {width}-byte length prefix",
+                    payload.len()
+                ))
+            };
             match width {
-                1 => buf.push(len as u8),
-                2 => buf.extend_from_slice(&(len as u16).to_be_bytes()),
-                4 => buf.extend_from_slice(&(len as u32).to_be_bytes()),
-                _ => buf.extend_from_slice(&(len as u32).to_be_bytes()),
+                1 => out.push(u8::try_from(payload.len()).map_err(|_| too_long())?),
+                2 => out.extend_from_slice(
+                    &u16::try_from(payload.len())
+                        .map_err(|_| too_long())?
+                        .to_be_bytes(),
+                ),
+                4 => out.extend_from_slice(
+                    &u32::try_from(payload.len())
+                        .map_err(|_| too_long())?
+                        .to_be_bytes(),
+                ),
+                _ => return Err(unsupported_width(*width)),
             }
-            buf.extend_from_slice(payload);
-            buf
+            out.extend_from_slice(payload);
         }
 
-        TcpFraming::Delimiter(delim) => {
-            let mut buf = Vec::with_capacity(payload.len() + delim.len());
-            buf.extend_from_slice(payload);
-            buf.extend_from_slice(delim);
-            buf
+        TcpFraming::Delimiter(delimiter) => {
+            if delimiter.is_empty() {
+                return Err(invalid_request("empty delimiter"));
+            }
+            let start = out.len();
+            out.extend_from_slice(payload);
+            out.extend_from_slice(delimiter);
+            // Search payload and delimiter together: the end of the payload
+            // can combine with the delimiter into an earlier match.
+            let first = out[start..]
+                .windows(delimiter.len())
+                .position(|w| w == delimiter);
+            if first != Some(payload.len()) {
+                return Err(invalid_request("payload contains the delimiter"));
+            }
         }
 
         TcpFraming::FixedSize(size) => {
-            let mut buf = vec![0u8; *size];
-            let copy_len = payload.len().min(*size);
-            buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-            buf
+            if payload.len() > *size {
+                return Err(invalid_request(format!(
+                    "payload of {} bytes exceeds the fixed message size {size}",
+                    payload.len()
+                )));
+            }
+            out.extend_from_slice(payload);
+            out.resize(out.len() + size - payload.len(), 0);
         }
     }
+    Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Decode (async, compio buffer-passing)
-// ---------------------------------------------------------------------------
+fn unsupported_width(width: u8) -> ExecutionError {
+    invalid_request(format!(
+        "unsupported length-prefix width {width} (expected 1, 2 or 4)"
+    ))
+}
 
-/// Read a framed response from `stream`.
+/// Read one framed response, reporting its payload bytes to `progress` as they
+/// arrive.
 ///
-/// Returns the response bytes.  The caller is responsible for timing; the
-/// returned `Vec<u8>` can be empty if no data was available (e.g. Raw mode
-/// with a quiet server).
+/// `sent` is the number of bytes written, which is what a raw echo returns.
+/// `max_bytes` limits responses whose size the server decides. Bytes beyond
+/// the response stay in `reader`.
 pub async fn read_framed<S: AsyncRead>(
     stream: &mut S,
+    reader: &mut StreamReader,
     framing: &TcpFraming,
+    sent: usize,
     max_bytes: usize,
-) -> io::Result<Vec<u8>> {
+    progress: impl FnMut(usize),
+) -> io::Result<()> {
     match framing {
-        TcpFraming::Raw => read_raw(stream, max_bytes).await,
-        TcpFraming::Delimiter(delim) => read_until_delimiter(stream, delim, max_bytes).await,
+        TcpFraming::Raw => reader.skip(stream, sent, progress).await,
+        TcpFraming::Delimiter(delimiter) => {
+            let skip = reader.skip_until(stream, delimiter, max_bytes, progress);
+            skip.await
+        }
         TcpFraming::LengthPrefixed { width } => {
-            read_length_prefixed(stream, *width, max_bytes).await
+            let header = reader.take(stream, *width as usize).await?;
+            let len = header
+                .iter()
+                .fold(0usize, |len, byte| len << 8 | usize::from(*byte));
+            if len > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("response of {len} bytes exceeds the limit of {max_bytes}"),
+                ));
+            }
+            reader.skip(stream, len, progress).await
         }
-        TcpFraming::FixedSize(size) => read_fixed(stream, *size).await,
+        TcpFraming::FixedSize(size) => reader.skip(stream, *size, progress).await,
     }
 }
 
-/// Raw mode: perform a single read into a buffer up to `max_bytes`.
-async fn read_raw<S: AsyncRead>(stream: &mut S, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let buf = Vec::with_capacity(max_bytes);
-    let result = stream.read(buf).await;
-    let bytes_read = result.0?;
-    let mut buf = result.1;
-    // The buffer was passed to compio which may have written `bytes_read` bytes.
-    // `AsyncReadExt::read` on a Vec<u8> appends at the initialized end, so
-    // `buf.len()` should reflect how many bytes were actually read.
-    // Truncate to the number of bytes actually read if necessary.
-    buf.truncate(bytes_read);
-    Ok(buf)
-}
-
-/// Delimiter mode: read one byte at a time until the delimiter sequence is
-/// found.  Not optimal but correct for v1.
-async fn read_until_delimiter<S: AsyncRead>(
-    stream: &mut S,
-    delimiter: &[u8],
-    max_bytes: usize,
-) -> io::Result<Vec<u8>> {
-    if delimiter.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty delimiter",
-        ));
-    }
-
-    let mut accumulated = Vec::new();
-
-    loop {
-        if accumulated.len() >= max_bytes {
-            return Err(io::Error::other(
-                "response exceeded max_bytes before delimiter found",
-            ));
+/// What to tell the user when the end of a reply that `framing` expects does not
+/// come.
+pub fn mismatch_hint(framing: &TcpFraming) -> &'static str {
+    match framing {
+        TcpFraming::Raw => {
+            "raw framing expects the server to echo the request; \
+             use --framing for servers with replies of their own"
         }
-
-        // Read a single byte via a 1-byte buffer.
-        let one = vec![0u8; 1];
-        let result = stream.read(one).await;
-        let n = result.0?;
-        let one = result.1;
-
-        if n == 0 {
-            // EOF before delimiter
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed before delimiter found",
-            ));
+        TcpFraming::Delimiter(_) => "no delimiter arrived; check --framing and --delimiter",
+        TcpFraming::LengthPrefixed { .. } => {
+            "the reply does not match its length prefix; check --framing"
         }
-
-        accumulated.push(one[0]);
-
-        // Check if accumulated ends with delimiter.
-        if accumulated.len() >= delimiter.len()
-            && &accumulated[accumulated.len() - delimiter.len()..] == delimiter
-        {
-            // Strip the delimiter from the returned data.
-            accumulated.truncate(accumulated.len() - delimiter.len());
-            return Ok(accumulated);
-        }
+        TcpFraming::FixedSize(_) => "the reply is not of the fixed size; check --framing",
     }
 }
 
-/// Length-prefixed mode: read a `width`-byte big-endian length header, then
-/// read exactly that many bytes.
-async fn read_length_prefixed<S: AsyncRead + AsyncReadExt>(
-    stream: &mut S,
-    width: u8,
-    max_bytes: usize,
-) -> io::Result<Vec<u8>> {
-    let header_buf = vec![0u8; width as usize];
-    let result = stream.read_exact(header_buf).await;
-    result.0?;
-    let header_buf = result.1;
-
-    let payload_len = match width {
-        1 => header_buf[0] as usize,
-        2 => u16::from_be_bytes([header_buf[0], header_buf[1]]) as usize,
-        4 => u32::from_be_bytes([header_buf[0], header_buf[1], header_buf[2], header_buf[3]])
-            as usize,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported length-prefix width: {width}"),
-            ));
+/// What to tell the user when replies go on after the end that `framing` found.
+pub fn surplus_hint(framing: &TcpFraming) -> &'static str {
+    match framing {
+        TcpFraming::Delimiter(_) => {
+            "replies go on after the first delimiter; check --framing and --delimiter"
         }
-    };
-
-    if payload_len > max_bytes {
-        return Err(io::Error::other(format!(
-            "length-prefixed payload size {payload_len} exceeds max_bytes {max_bytes}"
-        )));
+        _ => mismatch_hint(framing),
     }
-
-    let payload_buf = vec![0u8; payload_len];
-    let result = stream.read_exact(payload_buf).await;
-    result.0?;
-    Ok(result.1)
-}
-
-/// Fixed-size mode: read exactly `size` bytes.
-async fn read_fixed<S: AsyncRead + AsyncReadExt>(
-    stream: &mut S,
-    size: usize,
-) -> io::Result<Vec<u8>> {
-    let buf = vec![0u8; size];
-    let result = stream.read_exact(buf).await;
-    result.0?;
-    Ok(result.1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_types::ClientError;
+
+    fn encode(payload: &[u8], framing: TcpFraming) -> Result<Vec<u8>, ExecutionError> {
+        let mut out = Vec::new();
+        encode_frame(&mut out, payload, &framing).map(|()| out)
+    }
+
+    fn assert_invalid(result: Result<Vec<u8>, ExecutionError>) {
+        assert!(
+            matches!(
+                result,
+                Err(ExecutionError::Client(ClientError::InvalidRequest(_)))
+            ),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn encode_raw_is_identity() {
-        let data = b"hello";
-        assert_eq!(encode_frame(data, &TcpFraming::Raw), data.to_vec());
+        assert_eq!(encode(b"hello", TcpFraming::Raw).unwrap(), b"hello");
     }
 
     #[test]
-    fn encode_length_prefixed_2_bytes() {
-        let data = b"hi";
-        let encoded = encode_frame(data, &TcpFraming::LengthPrefixed { width: 2 });
-        assert_eq!(&encoded[..2], &[0, 2]); // big-endian length = 2
-        assert_eq!(&encoded[2..], b"hi");
+    fn encode_length_prefixed() {
+        let encode = |width| encode(b"hi", TcpFraming::LengthPrefixed { width });
+        assert_eq!(encode(1).unwrap(), b"\x02hi");
+        assert_eq!(encode(2).unwrap(), b"\0\x02hi");
+        assert_eq!(encode(4).unwrap(), b"\0\0\0\x02hi");
     }
 
     #[test]
-    fn encode_length_prefixed_4_bytes() {
-        let data = b"test";
-        let encoded = encode_frame(data, &TcpFraming::LengthPrefixed { width: 4 });
-        assert_eq!(&encoded[..4], &[0, 0, 0, 4]);
-        assert_eq!(&encoded[4..], b"test");
+    fn length_prefix_never_truncates() {
+        let width = |width| TcpFraming::LengthPrefixed { width };
+        assert!(encode(&[0; 255], width(1)).is_ok());
+        assert_invalid(encode(&[0; 256], width(1)));
+        assert!(encode(&[0; 65535], width(2)).is_ok());
+        assert_invalid(encode(&[0; 65536], width(2)));
+        assert_invalid(encode(b"hi", width(3)));
+        assert_invalid(encode(b"hi", width(0)));
     }
 
     #[test]
     fn encode_delimiter_appends() {
-        let data = b"PING";
-        let encoded = encode_frame(data, &TcpFraming::Delimiter(b"\r\n".to_vec()));
-        assert_eq!(&encoded, b"PING\r\n");
+        let crlf = || TcpFraming::Delimiter(b"\r\n".to_vec());
+        assert_eq!(encode(b"PING", crlf()).unwrap(), b"PING\r\n");
+        assert_eq!(encode(b"PING\r", crlf()).unwrap(), b"PING\r\r\n");
     }
 
     #[test]
-    fn encode_fixed_size_pads() {
-        let data = b"AB";
-        let encoded = encode_frame(data, &TcpFraming::FixedSize(5));
-        assert_eq!(encoded.len(), 5);
-        assert_eq!(&encoded[..2], b"AB");
-        assert_eq!(&encoded[2..], &[0, 0, 0]);
+    fn delimiter_must_be_unambiguous() {
+        assert_invalid(encode(b"a\nb", TcpFraming::Delimiter(b"\n".to_vec())));
+        // "ab" + "bb": the first match is one byte early.
+        assert_invalid(encode(b"ab", TcpFraming::Delimiter(b"bb".to_vec())));
+        assert_invalid(encode(b"ab", TcpFraming::Delimiter(vec![])));
     }
 
     #[test]
-    fn encode_fixed_size_truncates() {
-        let data = b"ABCDEF";
-        let encoded = encode_frame(data, &TcpFraming::FixedSize(3));
-        assert_eq!(encoded.len(), 3);
-        assert_eq!(&encoded, b"ABC");
+    fn encode_fixed_size_pads_but_does_not_truncate() {
+        assert_eq!(
+            encode(b"AB", TcpFraming::FixedSize(5)).unwrap(),
+            b"AB\0\0\0"
+        );
+        assert_invalid(encode(b"ABCDEF", TcpFraming::FixedSize(3)));
+    }
+
+    #[test]
+    fn frames_are_appended() {
+        let mut out = b"header".to_vec();
+        encode_frame(&mut out, b"x", &TcpFraming::Delimiter(b"\n".to_vec())).unwrap();
+        assert_eq!(out, b"headerx\n");
+    }
+
+    #[compio::test]
+    async fn read_length_prefixed() {
+        let mut stream = &b"\0\x05helloNEXT"[..];
+        let mut reader = StreamReader::new();
+        let framing = TcpFraming::LengthPrefixed { width: 2 };
+        let mut len = 0;
+        let read = read_framed(&mut stream, &mut reader, &framing, 0, 100, |n| len += n);
+        read.await.unwrap();
+        assert_eq!(len, 5);
+        assert_eq!(reader.buffered(), b"NEXT");
+    }
+
+    #[compio::test]
+    async fn read_length_prefixed_enforces_limit() {
+        let mut stream = &b"\xff\xff\xff\xff"[..];
+        let framing = TcpFraming::LengthPrefixed { width: 4 };
+        let mut reader = StreamReader::new();
+        let e = read_framed(&mut stream, &mut reader, &framing, 0, 100, |_| ()).await;
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

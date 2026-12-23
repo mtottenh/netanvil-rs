@@ -74,7 +74,7 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	agent. Default: _0_.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_.
+	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 
 *--drain-timeout* _DURATION_
 	How long each agent waits for in-flight requests at the end of the
@@ -95,7 +95,7 @@ Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 	*--connect-timeout*, *--dns-mode*, *--target-ca*, *--target-cert*,
 	*--target-key*, *--target-sni*, *--target-insecure*
 
-	*HTTP and TCP*: *--max-connections*
+	*HTTP, TCP and Redis*: *--max-connections*
 
 	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
 	*--delimiter*, *--no-response*, *--mode*, *--request-size*,

@@ -34,7 +34,7 @@ pub fn run(
     pid_max_rps: f64,
     scheduler: String,
     cores: usize,
-    timeout: String,
+    timeout: Option<String>,
     drain_timeout: Option<String>,
     max_in_flight: InFlightCap,
     headers: Vec<String>,
@@ -75,10 +75,11 @@ pub fn run(
     control_trace: Option<String>,
     latency_us: Option<u32>,
     error_rate: Option<u32>,
+    udp: UdpArgs,
     target: TargetArgs,
 ) -> Result<()> {
     let duration = parse_duration(&duration).context("invalid --duration")?;
-    let timeout = parse_duration(&timeout).context("invalid --timeout")?;
+    let timeout = request_timeout(timeout.as_deref(), &url)?;
     let drain_timeout = drain_timeout
         .as_deref()
         .map(parse_duration)
@@ -149,6 +150,7 @@ pub fn run(
             error_rate,
             dns_domains: dns_domains.as_deref(),
             dns_query_type: &dns_query_type,
+            udp: Some(&udp),
         },
     )?;
     let plugin = plugin
@@ -306,9 +308,10 @@ fn describe_protocol(protocol: &ProtocolConfig) -> String {
             tcp.response_size
         ),
         ProtocolConfig::Udp(udp) => format!(
-            "UDP, {} byte payload, response: {}",
+            "UDP, {} byte payload, response: {}, matching: {:?}",
             udp.payload.len(),
-            udp.expect_response
+            udp.expect_response,
+            udp.matching
         ),
         ProtocolConfig::Dns(dns) => format!(
             "DNS, query_type: {}, domains: {}",

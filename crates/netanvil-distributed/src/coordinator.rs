@@ -21,8 +21,8 @@ use netanvil_proto::cluster::{
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::{
     ControllerView, HoldCommand, HoldState, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    RateConfig, RateController, Result, SaturationAssessment, SaturationInfo, SignalStore,
-    TestConfig, MIN_RPS,
+    PacketCounterDeltas, RateConfig, RateController, Result, SaturationAssessment, SaturationInfo,
+    SignalStore, TestConfig, MIN_RPS,
 };
 
 use tokio::time::Instant;
@@ -124,6 +124,8 @@ pub struct DistributedTestResult {
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,
+    /// What became of datagrams, in UDP and DNS tests.
+    pub packets: PacketCounterDeltas,
     pub histograms: LatencyHistograms,
     pub nodes: Vec<NodeOutcome>,
     pub cancelled: bool,
@@ -983,8 +985,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             })
             .collect();
         let mut counts = Counts::default();
+        let mut packets = PacketCounterDeltas::default();
         let mut histograms = LatencyHistograms::default();
         for node in &nodes {
+            packets += node.result.packets;
             counts += node.result.counts;
             histograms.merge(&node.result.histograms);
         }
@@ -997,6 +1001,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             },
             counts,
             abandoned_requests: nodes.iter().map(|n| n.result.abandoned_requests).sum(),
+            packets,
             histograms,
             nodes,
             cancelled: self.cancelled,
@@ -1284,6 +1289,7 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         duration_secs: (report.elapsed_secs - warmup.as_secs_f64()).max(0.0),
         counts: report.measured,
         abandoned_requests: 0,
+        packets: PacketCounterDeltas::default(),
         histograms,
         saturation: SaturationInfo {
             assessment: report.saturation.assessment,

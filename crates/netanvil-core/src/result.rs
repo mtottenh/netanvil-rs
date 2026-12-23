@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
-use netanvil_types::SaturationInfo;
+use netanvil_types::{LossRange, PacketCounterDeltas, SaturationInfo};
 use serde::Serialize;
 
 /// Final test results returned after a load test completes.
@@ -20,7 +20,8 @@ pub struct TestResult {
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
     /// Response time percentiles: from the intended send time to completion,
-    /// including any delay inside the client. Timeouts are not included.
+    /// including any delay inside the client. Timeouts and requests that failed
+    /// before they were sent are not included.
     #[serde(serialize_with = "ser_duration_secs")]
     pub latency_p50: Duration,
     #[serde(serialize_with = "ser_duration_secs")]
@@ -48,6 +49,24 @@ pub struct TestResult {
     /// Requests that were sent or queued, but had no outcome when the drain
     /// timeout expired. Not part of `total_requests`.
     pub abandoned_requests: u64,
+    /// Datagrams sent in UDP and DNS tests. 0 for other protocols.
+    pub packets_sent: u64,
+    /// Datagrams that were answered.
+    pub packets_received: u64,
+    /// Datagrams whose reply did not arrive within the request timeout, or
+    /// until the drain timeout expired. The latter also count as abandoned
+    /// requests, but not as errors. Unlike `packets_sent`, this does not
+    /// include datagrams nobody expected a reply to, or that a test without a
+    /// drain left unanswered.
+    pub packets_lost: u64,
+    /// Datagrams the client stopped waiting for before that, to send others.
+    /// Whether they would have been answered is not known. Each of these
+    /// requests is an error of the client.
+    pub packets_given_up: u64,
+    /// The fraction of datagrams without a reply, among those that were
+    /// answered, lost or given up. `None` if there are none, as in tests of
+    /// other protocols.
+    pub packet_loss: Option<LossRange>,
     pub request_rate: f64,
     pub error_rate: f64,
     /// Total bytes sent across all cores.
@@ -66,6 +85,16 @@ pub struct TestResult {
 }
 
 impl TestResult {
+    /// The packet counters in one piece.
+    pub fn packets(&self) -> PacketCounterDeltas {
+        PacketCounterDeltas {
+            sent: self.packets_sent,
+            received: self.packets_received,
+            lost: self.packets_lost,
+            given_up: self.packets_given_up,
+        }
+    }
+
     /// The generator failed every time, so the target was never involved.
     pub(crate) fn generated_nothing(&self) -> bool {
         self.generator_errors > 0

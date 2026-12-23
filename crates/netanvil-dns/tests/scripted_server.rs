@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_dns::{DnsConfig, DnsExecutor, DnsQueryType, DnsRequestSpec};
 use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, RequestContext, RequestExecutor,
+    ClientError, ExecutionError, ExecutionResult, PacketCounterSource, RequestContext,
+    RequestExecutor,
 };
 
 /// Answer each query with what `respond` makes of it.
@@ -58,6 +59,10 @@ fn spec(server: SocketAddr) -> DnsRequestSpec {
 }
 
 async fn run(config: DnsConfig, spec: &DnsRequestSpec) -> ExecutionResult {
+    run_with(&DnsExecutor::with_config(config), spec).await
+}
+
+async fn run_with(executor: &DnsExecutor, spec: &DnsRequestSpec) -> ExecutionResult {
     let now = Instant::now();
     let context = RequestContext {
         request_id: 0,
@@ -69,9 +74,7 @@ async fn run(config: DnsConfig, spec: &DnsRequestSpec) -> ExecutionResult {
         is_sampled: false,
         session_id: None,
     };
-    DnsExecutor::with_config(config)
-        .execute(spec, &context)
-        .await
+    executor.execute(spec, &context).await
 }
 
 #[compio::test]
@@ -250,4 +253,60 @@ async fn ipv6_server() {
     let server = serve_on("[::1]:0", |query| answer(query, 0));
     let r = run(DnsConfig::default(), &spec(server)).await;
     assert!(r.error.is_none(), "{:?}", r.error);
+}
+
+/// Makes room for others in two ways: when there are too few sockets, and when
+/// too many queries are in flight.
+#[compio::test]
+async fn unanswered_query_makes_room_for_others() {
+    for (max_sockets, max_in_flight) in [(2, None), (0, Some(2))] {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0; 512];
+            for index in 0.. {
+                let (n, peer) = socket.recv_from(&mut buf).unwrap();
+                if index >= 2 {
+                    socket.send_to(&answer(buf[..n].to_vec(), 0), peer).unwrap();
+                }
+            }
+        });
+        let executor = DnsExecutor::with_config(DnsConfig {
+            request_timeout: Duration::from_secs(2),
+            loss_timeout: Duration::from_millis(100),
+            max_sockets,
+            ..Default::default()
+        });
+        executor.set_in_flight_limit(max_in_flight);
+        let spec = spec(server);
+        let first = run_with(&executor, &spec);
+        let later = async {
+            compio::time::sleep(Duration::from_millis(200)).await;
+            run_with(&executor, &spec).await
+        };
+        let last = async {
+            compio::time::sleep(Duration::from_millis(400)).await;
+            run_with(&executor, &spec).await
+        };
+        let (first, later, last) = futures::join!(first, later, last);
+        assert!(last.error.is_none(), "{last:?}");
+        assert!(
+            matches!(
+                first.error,
+                Some(ExecutionError::Client(ClientError::GaveUp { .. }))
+            ),
+            "{first:?}"
+        );
+        // No more than necessary.
+        assert!(
+            matches!(later.error, Some(ExecutionError::Timeout)),
+            "{later:?}"
+        );
+        let packets = executor
+            .packet_counter_source()
+            .unwrap()
+            .take_packet_deltas();
+        assert_eq!((packets.sent, packets.received), (3, 1));
+        assert_eq!((packets.lost, packets.given_up), (1, 1));
+    }
 }

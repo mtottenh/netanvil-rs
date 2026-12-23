@@ -12,8 +12,8 @@ use netanvil_redis::{
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, Protocol, RequestContext, RequestExecutor,
-    RequestGenerator,
+    ClientError, ConnectionPolicy, ExecutionError, ExecutionResult, Protocol, RequestContext,
+    RequestExecutor, RequestGenerator, ValueDistribution,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -268,6 +268,30 @@ async fn idle_timeout_reaches_the_pool() {
             assert!(run(&executor, &server, &["PING"]).await.error.is_none());
         }
         assert_eq!(server.connections(), connections);
+    }
+}
+
+#[compio::test]
+async fn connection_policy_decides_about_reuse() {
+    let mixed = |persistent_ratio, lifetime: Option<u32>| ConnectionPolicy::Mixed {
+        persistent_ratio,
+        connection_lifetime: lifetime.map(ValueDistribution::Fixed),
+    };
+    for (policy, connections) in [
+        (ConnectionPolicy::KeepAlive, 1),
+        (ConnectionPolicy::AlwaysNew, 6),
+        (mixed(1.0, Some(3)), 2),
+        (mixed(0.0, None), 6),
+    ] {
+        let server = start();
+        let executor = RedisExecutor::with_config(RedisConfig {
+            policy: policy.clone(),
+            ..Default::default()
+        });
+        for _ in 0..6 {
+            assert!(run(&executor, &server, &["PING"]).await.error.is_none());
+        }
+        assert_eq!(server.connections(), connections, "{policy:?}");
     }
 }
 

@@ -18,7 +18,9 @@ use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt16Array, UI
 use arrow_ipc::reader::StreamReader;
 
 use netanvil_events::{EventSchemaBuilder, TimeAnchor};
-use netanvil_types::{EventRecorder, ExecutionError, ExecutionResult, TimingBreakdown};
+use netanvil_types::{
+    ClientError, EventRecorder, ExecutionError, ExecutionResult, TimingBreakdown,
+};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -565,6 +567,28 @@ fn error_classification_respects_threshold() {
         None,
     ));
 
+    let client_errors = [
+        (ClientError::PoolExhausted { limit: 1 }, "pool_exhausted"),
+        (
+            ClientError::GaveUp {
+                after: Duration::ZERO,
+            },
+            "gave_up",
+        ),
+        (
+            ClientError::PortsExhausted(String::new()),
+            "ports_exhausted",
+        ),
+        (ClientError::FdsExhausted(String::new()), "fds_exhausted"),
+        (
+            ClientError::InvalidRequest(String::new()),
+            "invalid_request",
+        ),
+    ];
+    for (error, _) in client_errors.clone() {
+        recorder.record(&make_result(5, None, 0, 0, 0, Some(error.into()), None));
+    }
+
     drop(recorder);
 
     let path = format!("{}/events_core_0.arrow", dir.path().display());
@@ -588,6 +612,10 @@ fn error_classification_respects_threshold() {
     assert_eq!(kinds.value(1), "");
     assert_eq!(kinds.value(2), "");
     assert_eq!(kinds.value(3), "timeout");
+    for (row, (_, kind)) in (4..).zip(client_errors) {
+        assert!(errors.value(row));
+        assert_eq!(kinds.value(row), kind);
+    }
 }
 
 #[test]

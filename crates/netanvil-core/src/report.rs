@@ -79,7 +79,9 @@ impl fmt::Display for Report<'_> {
 
         if let Some(loss) = r.packets().describe_loss() {
             writeln!(f)?;
-            writeln!(f, "  Packet loss:          {loss}")?;
+            // The first number is aligned with those above.
+            let indent = 10_usize.saturating_sub(loss.find('%').unwrap_or(0));
+            writeln!(f, "  Packet loss:     {:indent$}{loss}", "")?;
         }
 
         // Show throughput if any bytes were transferred

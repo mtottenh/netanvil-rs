@@ -93,3 +93,26 @@ fn chain(e: &(dyn Error + 'static)) -> String {
     }
     message
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netanvil_types::ClientError;
+
+    #[test]
+    fn exhausted_resources_are_not_blamed_on_the_target() {
+        let connect = |errno| connect(io::Error::from_raw_os_error(errno));
+        assert!(matches!(
+            connect(libc::EADDRNOTAVAIL),
+            ExecutionError::Client(ClientError::PortsExhausted(_))
+        ));
+        assert!(matches!(
+            connect(libc::EMFILE),
+            ExecutionError::Client(ClientError::FdsExhausted(_))
+        ));
+        assert!(matches!(
+            connect(libc::ECONNREFUSED),
+            ExecutionError::Connect(_)
+        ));
+    }
+}

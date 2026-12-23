@@ -850,6 +850,7 @@ fn executor_learns_of_new_targets_after_the_requests_to_old_ones() {
     config.control_rx = control_rx;
     let log = Rc::new(std::cell::RefCell::new(String::new()));
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    let start = Instant::now();
     rt.block_on(io_worker_loop(
         config,
         SimpleGenerator::get(vec!["http://original.test/".into()]),
@@ -867,4 +868,6 @@ fn executor_learns_of_new_targets_after_the_requests_to_old_ones() {
     let log = log.borrow();
     assert_eq!(log.matches('x').count(), 3, "{log}");
     assert!(log.starts_with('x') && log.contains('u'), "{log}");
+    // Nothing else happens until the next report, which is due in a minute.
+    assert!(start.elapsed() < Duration::from_secs(30));
 }

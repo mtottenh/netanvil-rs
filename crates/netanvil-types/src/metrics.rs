@@ -378,3 +378,33 @@ pub enum SaturationAssessment {
     /// Both client and server are struggling.
     BothSaturated,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_loss_is_a_range_if_requests_were_given_up() {
+        let packets = |received, lost, given_up| PacketCounterDeltas {
+            sent: 100,
+            received,
+            lost,
+            given_up,
+        };
+        let text = |p: PacketCounterDeltas| p.describe_loss();
+        assert_eq!(text(packets(0, 0, 0)), None);
+        assert_eq!(
+            text(packets(90, 10, 0)).unwrap(),
+            "10.00% (10 of 100 datagrams got no reply)"
+        );
+        assert_eq!(
+            text(packets(90, 2, 8)).unwrap(),
+            "2.00% to 10.00% (2 of 100 datagrams got no reply; gave up early on 8)"
+        );
+        // Datagrams that are still on their way say nothing about loss.
+        assert_eq!(
+            packets(8, 1, 1).loss(),
+            Some(LossRange { min: 0.1, max: 0.2 })
+        );
+    }
+}

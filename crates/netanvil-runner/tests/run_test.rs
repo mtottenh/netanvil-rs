@@ -9,9 +9,9 @@ use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginType,
-    ProtocolConfig, RateConfig, RedisProtocolConfig, Result, TcpFraming, TcpProtocolConfig,
-    TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
+    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
+    PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result, TcpFraming,
+    TcpProtocolConfig, TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
@@ -232,6 +232,29 @@ fn redis_native_and_plugin() {
         ..base
     });
     assert_eq!(server.distinct(), ["AUTH secret", "GET lua", "SELECT 3"]);
+}
+
+#[test]
+fn connection_policy_applies_to_redis() {
+    let _alone = alone();
+    for policy in [ConnectionPolicy::KeepAlive, ConnectionPolicy::AlwaysNew] {
+        let server = recording::redis();
+        let options = RedisProtocolConfig {
+            command: "PING".into(),
+            ..Default::default()
+        };
+        let mut config = config(
+            &[url(&server, "redis")],
+            Some(ProtocolConfig::Redis(options)),
+        );
+        config.connections.connection_policy = policy.clone();
+        let result = run_clean(config);
+        let expected = match policy {
+            ConnectionPolicy::KeepAlive => 1,
+            _ => result.total_requests as usize,
+        };
+        assert_eq!(server.connections(), expected, "{policy:?}");
+    }
 }
 
 /// A guest that always returns `output`.

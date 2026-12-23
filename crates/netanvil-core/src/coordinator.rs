@@ -21,6 +21,11 @@ use crate::timer_thread::{SendPermit, TimerThreadHandle};
 /// report as often.
 pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// A test takes longer than planned if its last request was sent late by more
+/// than this part of it. Every request is a bit late, and counting that would
+/// make each rate slightly lower than the one asked for.
+const NEGLIGIBLE_PART: u32 = 1000;
+
 /// Orchestrates a load test by distributing rate targets to workers
 /// and collecting metrics.
 ///
@@ -289,14 +294,17 @@ impl Coordinator {
         Ok(result)
     }
 
-    /// How long requests were sent, including the warmup. No longer than until
-    /// `stopped_at`, unless a limited number of them belongs to a longer time.
+    /// How long requests were sent, including the warmup: until `stopped_at`, or
+    /// until one more would have been due if no more were allowed. A worker that
+    /// was behind has sent the rest after that.
     fn sending_time(&self, stopped_at: Instant) -> Duration {
-        let used_up = self.permit.as_ref().and_then(SendPermit::sent_until);
-        used_up
-            .unwrap_or(stopped_at)
-            .saturating_duration_since(self.start_time)
-            .min(self.test_duration)
+        let since_start = |time: Instant| time.saturating_duration_since(self.start_time);
+        let end = self.used_up_since().unwrap_or(stopped_at);
+        let planned = since_start(end).min(self.test_duration);
+        match self.total_aggregate.last_start().map(since_start) {
+            Some(last) if last > planned + planned / NEGLIGIBLE_PART => last,
+            _ => planned,
+        }
     }
 
     fn what_is_missing(&mut self) -> Option<String> {

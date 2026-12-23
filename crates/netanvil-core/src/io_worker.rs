@@ -140,7 +140,6 @@ pub async fn io_worker_loop<G, T, E, M>(
         responses,
         tasks: tasks.clone(),
         send_permit: config.permit.clone(),
-        last_start: None,
         request_seq: 0,
     };
     tracing::info!(core_id, "io worker starting");
@@ -249,6 +248,8 @@ struct Phase<M> {
     outstanding: Rc<Cell<u64>>,
     /// In-flight drops since the last snapshot.
     drops: u64,
+    /// When the latest request since the last snapshot was started.
+    last_start: Option<Instant>,
 }
 
 impl<M> Phase<M> {
@@ -257,6 +258,7 @@ impl<M> Phase<M> {
             metrics,
             outstanding: Rc::new(Cell::new(0)),
             drops: 0,
+            last_start: None,
         }
     }
 }
@@ -282,7 +284,6 @@ struct Worker<G: RequestGenerator, T, E, M> {
     )>,
     tasks: Rc<RequestTasks>,
     send_permit: Option<SendPermit>,
-    last_start: Option<Instant>,
     request_seq: u64,
 }
 
@@ -486,7 +487,7 @@ where
                 return;
             }
         };
-        self.last_start = Some(dequeued);
+        phase.last_start = Some(dequeued);
         outstanding.set(outstanding.get() + 1);
         let spec = self.transformer.transform(spec, &context);
 
@@ -556,9 +557,6 @@ where
     /// Send the metrics of the current window. `abandoned` has the number of
     /// abandoned requests of the warmup and of the measured part.
     fn report(&mut self, tx: &flume::Sender<MetricsSnapshot>, abandoned: [u64; 2]) {
-        if let (Some(permit), Some(time)) = (&self.send_permit, self.last_start) {
-            permit.note_start(time);
-        }
         // Connection health and packet counters are not tied to requests, so
         // the first snapshot takes them all: that of the current phase.
         let order = if self.warming_up {
@@ -575,6 +573,7 @@ where
             let Some(phase) = phase else { continue };
             let mut snapshot = phase.metrics.snapshot();
             snapshot.counts.in_flight_drops = std::mem::take(&mut phase.drops);
+            snapshot.last_start = phase.last_start.take();
             snapshot.in_flight_count = self.limit.in_flight() as u64;
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];

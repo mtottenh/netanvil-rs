@@ -66,9 +66,6 @@ struct Budget {
     /// When the first request is due that is not allowed, in nanoseconds from
     /// the creation of the permit. `u64::MAX` = not known.
     exceeded_at: AtomicU64,
-    /// When a worker last started a request, as far as they have reported, in
-    /// nanoseconds from the creation of the permit.
-    last_start: AtomicU64,
     /// Requests that are due before this time do not count.
     counted_from: OnceLock<Instant>,
 }
@@ -82,7 +79,6 @@ impl SendPermit {
                 allowed: AtomicU64::new(u64::MAX),
                 sent: AtomicU64::new(0),
                 exceeded_at: AtomicU64::new(u64::MAX),
-                last_start: AtomicU64::new(0),
                 counted_from: OnceLock::new(),
             }),
         }
@@ -134,21 +130,6 @@ impl SendPermit {
     pub fn used_up_since(&self) -> Option<Instant> {
         let nanos = self.budget.exceeded_at.load(Ordering::Relaxed);
         (self.is_used_up() && nanos != u64::MAX).then(|| self.created + Duration::from_nanos(nanos))
-    }
-
-    /// A worker started its latest request at this time. Workers say so with
-    /// each report, not for each request, because they share the counter.
-    pub fn note_start(&self, time: Instant) {
-        let nanos = self.nanos_until(time);
-        self.budget.last_start.fetch_max(nanos, Ordering::Relaxed);
-    }
-
-    /// Until when the allowed requests were sent, if they are used up: a worker
-    /// that lacks CPU time can be later than the timer.
-    pub fn sent_until(&self) -> Option<Instant> {
-        let last_start = Duration::from_nanos(self.budget.last_start.load(Ordering::Relaxed));
-        let used_up = self.used_up_since()?;
-        Some(used_up.max(self.created + last_start))
     }
 
     /// Requests that are due before this time (the warmup) are free.

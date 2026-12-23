@@ -144,9 +144,12 @@ result. When they are used up, the schedule goes on without sending. A worker
 that does not send a request after all (dropped at the in-flight limit or not
 generated) gives its permission back at once, so that another one replaces it.
 The test ends when the last request is complete. Its duration and rates refer to
-the time until one more would have been due: 3 requests at 4 rps take 0.75 s. If
-the timer or a worker was behind, they refer to the time until the last one was
-sent.
+the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
+
+A worker that is behind when the test ends still sends what is in its channel.
+The duration and the rates of the result then refer to the time until the last
+request was sent, if that is more than 0.1% longer. So they do not claim a rate
+that the client did not achieve.
 
 ### Threads and CPUs
 
@@ -180,9 +183,9 @@ gets its original affinity back when the test ends.
 Every scheduled request is either dispatched or counted as dropped, unless a
 limit on the number of requests forbids it. Every dispatched request ends up in
 exactly one of three counters: completed, dropped at the in-flight limit, or
-abandoned. A panic while executing a request counts as an error of that request. If a worker (including its metrics) or the
-timer thread itself fails, the other threads are stopped at once and the test
-returns an error.
+abandoned. A panic while executing a request counts as an error of that request.
+If a worker (including its metrics) or the timer thread itself fails, the other
+threads are stopped at once and the test returns an error.
 
 Requests that were due during the configured warmup period reach the rate
 controller but are left out of the results, however late they complete. The
@@ -284,12 +287,12 @@ faster. So:
   answer (`TimedOut`, `Broken`, `GaveUp`) as slower than any limit. When more
   than 1% are like that, the p99 lies among them, and a p99 constraint is
   violated however fast the others are. Requests that were turned down
-  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
-  many are acceptable is up to error rate constraints. But when more than half of
-  all requests fail (judged from several windows if they are few), no latency
-  limit is met: otherwise the few that are served
-  quickly would let the rate grow without end. `NotIssued` says nothing about the
-  target. `Outcome::latency_evidence()` decides this for each outcome.
+  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse.
+  How many are acceptable is up to error rate constraints. But when more than
+  half of all requests fail (judged from several windows if they are few), no
+  latency limit is met: otherwise the few that are served quickly would let the
+  rate grow without end. `NotIssued` says nothing about the target.
+  `Outcome::latency_evidence()` decides this for each outcome.
 
 The two histograms answer different questions:
 
@@ -751,15 +754,14 @@ cluster. The leader enforces them whenever the agents have reported. For
 `max_requests` it divides the permission: every `start` and `rate` says how many
 requests the agent may send in total. The leader never grants more than the
 limit altogether, and grants each agent only what it needs until the next
-requests, so that a slow agent does not keep much of it. It never takes back what
-it has granted, because it could not know whether the agent has just used it. The
-requests of a few seconds are therefore shared out at the start, and if one agent
-is much slower than the others, a short test takes as long as that one needs for
-its share. What a lost agent has
-not used as of its last report is given to the others. It may have sent more
-since then, at most what it was allowed to, so the limit is exact only as long
-as no agent is lost. A lost agent whose result can be fetched at the end counts
-with all its requests.
+requests, so that a slow agent does not keep much of it. It never takes back
+what it has granted, because it could not know whether the agent has just used
+it. The requests of a few seconds are therefore shared out at the start, and if
+one agent is much slower than the others, a short test takes as long as that one
+needs for its share. What a lost agent has not used as of its last report is
+given to the others. It may have sent more since then, at most what it was
+allowed to, so the limit is exact only as long as no agent is lost. A lost agent
+whose result can be fetched at the end counts with all its requests.
 
 The duration of the test is that of the agent that sent for the longest time. If
 `max_requests` ends the test, that includes the time until this agent's next

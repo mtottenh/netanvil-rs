@@ -277,8 +277,9 @@ fn requests_in_flight_at_the_end_are_part_of_the_result() {
     .unwrap();
     assert_eq!(result.total_requests, 100);
     assert_eq!(result.abandoned_requests, 0);
-    // The wait for the last responses does not dilute the rate.
-    assert_eq!(result.duration, Duration::from_secs(1));
+    // The wait for the last responses does not dilute the rate. The last request
+    // itself may be a bit late.
+    assert_near(result.duration.as_secs_f64(), 1.0, 0.2);
 }
 
 #[test]
@@ -527,8 +528,8 @@ fn warmup_is_neither_in_the_counts_nor_in_the_rate() {
     })
     .unwrap();
     assert_eq!(result.total_requests, 100);
-    assert_eq!(result.duration, Duration::from_secs(1));
-    assert_eq!(result.request_rate, 100.0);
+    assert_near(result.duration.as_secs_f64(), 1.0, 0.2);
+    assert_near(result.request_rate, 100.0, 20.0);
 }
 
 #[test]
@@ -595,26 +596,35 @@ fn a_few_requests_have_the_rate_at_which_they_were_sent() {
 }
 
 /// A worker that cannot keep up sends its requests long after the timer has
-/// handed them over.
+/// handed them over, whatever ends the test.
 #[test]
 fn a_late_worker_does_not_make_the_rate_look_higher() {
-    let config = TestConfig {
+    let by_requests = TestConfig {
         max_requests: Some(20),
-        num_cores: 1,
         ..an_hour_at(10_000.0)
     };
-    let pause = Duration::from_millis(10);
-    let result = http_test(config, |_| MockExecutor::instant())
-        .generator_factory(Box::new(move |_| {
-            generator(move |_| {
-                std::thread::sleep(pause);
-                Ok(())
-            })
-        }))
-        .run()
-        .unwrap();
-    assert_eq!(result.total_requests, 20);
-    assert!(result.duration >= 19 * pause, "{:?}", result.duration);
+    let by_time = TestConfig {
+        duration: Duration::from_millis(20),
+        ..an_hour_at(1000.0)
+    };
+    for config in [by_requests, by_time] {
+        let config = TestConfig {
+            num_cores: 1,
+            ..config
+        };
+        let pause = Duration::from_millis(10);
+        let result = http_test(config, |_| MockExecutor::instant())
+            .generator_factory(Box::new(move |_| {
+                generator(move |_| {
+                    std::thread::sleep(pause);
+                    Ok(())
+                })
+            }))
+            .run()
+            .unwrap();
+        assert_eq!(result.total_requests, 20);
+        assert!(result.duration >= 19 * pause, "{:?}", result.duration);
+    }
 }
 
 /// A request that could not be generated is not one of them.

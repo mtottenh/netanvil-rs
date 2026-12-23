@@ -110,24 +110,29 @@ fn wrong_id(query: Vec<u8>) -> Vec<u8> {
 #[compio::test]
 async fn response_to_another_query_is_not_accepted() {
     let config = DnsConfig {
-        request_timeout: Duration::from_millis(50),
+        request_timeout: Duration::from_millis(500),
         ..Default::default()
     };
     let echo = serve(|query| query);
     let garbage = serve(|_| b"hello".to_vec());
-    for (server, why) in [
+    let cases = [
         (serve(wrong_id), "transaction ID"),
         (echo, "not marked as response"),
         (garbage, "shorter than"),
-    ] {
-        let r = run(config.clone(), &spec(server)).await;
-        assert!(
-            matches!(&r.error, Some(ExecutionError::TimedOut(m)) if m.contains(why)),
-            "{:?}",
-            r.error
-        );
-        assert_eq!((r.status, r.response_size), (None, 0));
-    }
+    ];
+    let requests = cases.map(|(server, why)| {
+        let config = config.clone();
+        async move {
+            let r = run(config, &spec(server)).await;
+            assert!(
+                matches!(&r.error, Some(ExecutionError::TimedOut(m)) if m.contains(why)),
+                "{:?}",
+                r.error
+            );
+            assert_eq!((r.status, r.response_size), (None, 0));
+        }
+    });
+    futures::future::join_all(requests).await;
 }
 
 #[compio::test]

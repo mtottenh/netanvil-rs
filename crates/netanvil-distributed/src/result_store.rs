@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::{random_id, Counts};
-use netanvil_types::SaturationAssessment;
+use netanvil_types::{Criterion, Measured, SaturationAssessment, Verdict};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
-use crate::test_spec::{TestId, TestInfo, TestSpec};
+use crate::test_info::{TestId, TestInfo, TestSpec};
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +76,9 @@ pub struct StoredTestResult {
     #[serde(default)]
     pub saturation: SaturationAssessment,
     pub nodes: Vec<StoredNodeResult>,
+    /// Whether the test has passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -109,8 +112,8 @@ pub struct StoredNodeResult {
 }
 
 impl StoredTestResult {
-    /// Convert from a `DistributedTestResult`.
-    pub fn from_distributed(r: &DistributedTestResult) -> Self {
+    /// Convert from a `DistributedTestResult`, and judge it by these criteria.
+    pub fn from_distributed(r: &DistributedTestResult, criteria: &[Criterion]) -> Self {
         let secs = r.duration.as_secs_f64();
         let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
         let service = |q| ms(quantile_ns(&r.histograms.service_time, q));
@@ -140,8 +143,28 @@ impl StoredTestResult {
                 .iter()
                 .fold(SaturationAssessment::Healthy, |a, n| worst(a, n.saturation)),
             nodes,
+            verdict: Some(judge(r, criteria)),
         }
     }
+}
+
+fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
+    Verdict::new(
+        criteria,
+        &Measured {
+            duration: r.duration,
+            requests: r.counts.requests,
+            errors: r.counts.errors,
+            timeouts: r.counts.timeouts,
+            generator_errors: r.counts.generator_errors,
+            in_flight_drops: r.counts.in_flight_drops,
+            abandoned_requests: r.abandoned_requests,
+            bytes_sent: r.counts.bytes_sent,
+            bytes_received: r.counts.bytes_received,
+            response_time: &|q| quantile_ns(&r.histograms.response_time, q),
+            service_time: &|q| quantile_ns(&r.histograms.service_time, q),
+        },
+    )
 }
 
 impl StoredNodeResult {
@@ -415,7 +438,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_spec::{format_timestamp, TestStatus};
+    use crate::test_info::{format_timestamp, TestStatus};
     use std::time::SystemTime;
 
     fn make_info(id: &str, status: TestStatus) -> TestInfo {

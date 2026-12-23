@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use crate::config::{
-    ConnectionPolicy, PluginType, Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig,
-    TestConfig,
+    ConnectionConfig, ConnectionPolicy, HttpVersion, PluginType, Protocol, ProtocolConfig,
+    RateConfig, TcpProtocolConfig, TestConfig,
 };
 use crate::error::{NetAnvilError, Result};
 use crate::target::check_target;
@@ -219,8 +219,9 @@ impl TestConfig {
     }
 
     fn validate_http(&self) -> Result<()> {
-        if self.method.parse::<http::Method>().is_err() {
-            return fail(format!("invalid HTTP method '{}'", self.method));
+        check_method(&self.method)?;
+        if self.body.is_some() && self.plugin.is_some() {
+            return fail("body has no effect with a plugin, which generates the whole request");
         }
         let signals = self.response_signal_headers.iter().map(|s| &s.header);
         for name in self.tracked_response_headers.iter().chain(signals) {
@@ -261,11 +262,39 @@ impl TestConfig {
 
     fn validate_protocol(&self, options: &ProtocolConfig) -> Result<()> {
         // Ignoring these would test something else than was asked for.
-        if self.tls_client.is_some() {
-            return fail("tls_client is only supported for HTTP");
+        let connections = &self.connections;
+        let default = ConnectionConfig::default();
+        let http_only = [
+            ("tls_client", self.tls_client.is_some()),
+            ("headers", !self.headers.is_empty()),
+            ("body", self.body.is_some()),
+            ("http_version", self.http_version != HttpVersion::default()),
+            ("bandwidth_limit_bps", self.bandwidth_limit_bps.is_some()),
+            (
+                "tracked_response_headers",
+                !self.tracked_response_headers.is_empty(),
+            ),
+            (
+                "response_signal_headers",
+                !self.response_signal_headers.is_empty(),
+            ),
+            ("md5_check_enabled", self.md5_check_enabled),
+            ("connections.dns_mode", connections.dns_mode.is_some()),
+            (
+                "connections.connect_timeout",
+                connections.connect_timeout != default.connect_timeout,
+            ),
+        ];
+        if let Some((name, _)) = http_only.iter().find(|(_, is_set)| *is_set) {
+            return fail(format!("{name} is only supported for HTTP"));
         }
-        if self.connections.dns_mode.is_some() {
-            return fail("connections.dns_mode is only supported for HTTP");
+        let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
+        if !keeps_alive && options.kind() != Protocol::Tcp {
+            return fail("connections.connection_policy is only supported for HTTP and TCP");
+        }
+        let connectionless = matches!(options.kind(), Protocol::Udp | Protocol::Dns);
+        if connectionless && connections.max_connections_per_core.is_some() {
+            return fail("connections.max_connections_per_core is not supported for UDP and DNS");
         }
         // A plugin replaces the generated request, so the options describing
         // that request are only required without one.
@@ -288,6 +317,22 @@ impl TestConfig {
             }
             ProtocolConfig::Redis(_) => Ok(()),
         }
+    }
+}
+
+/// Methods are case-sensitive, so `get` is not GET but a method that hardly any
+/// server knows.
+fn check_method(method: &str) -> Result<()> {
+    const COMMON: [&str; 9] = [
+        "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+    ];
+    if method.parse::<http::Method>().is_err() {
+        return fail(format!("invalid HTTP method '{method}'"));
+    }
+    let same = |m: &&&str| m.eq_ignore_ascii_case(method) && **m != method;
+    match COMMON.iter().find(same) {
+        Some(m) => fail(format!("HTTP method '{method}' has to be written as '{m}'")),
+        None => Ok(()),
     }
 }
 
@@ -357,6 +402,83 @@ mod tests {
     }
 
     #[track_caller]
+    #[test]
+    fn http_methods_have_their_usual_case() {
+        for method in ["GET", "PATCH", "PURGE", "m-search"] {
+            with(|c| c.method = method.into()).unwrap();
+        }
+        for method in ["get", "Post", "oPTIONS"] {
+            let upper = format!("'{}'", method.to_uppercase());
+            rejects(with(|c| c.method = method.into()), &upper);
+        }
+    }
+
+    #[test]
+    fn options_without_effect_on_the_protocol_are_errors() {
+        type Edit = fn(&mut TestConfig);
+        let http_only: [(&str, Edit); 9] = [
+            ("tls_client", |c| c.tls_client = Some(Default::default())),
+            ("headers", |c| c.headers = vec![("a".into(), "b".into())]),
+            ("body", |c| c.body = Some(RequestBody(vec![1]))),
+            ("http_version", |c| c.http_version = HttpVersion::Http2),
+            ("bandwidth_limit_bps", |c| {
+                c.bandwidth_limit_bps = Some(9_600)
+            }),
+            ("tracked_response_headers", |c| {
+                c.tracked_response_headers = vec!["x".into()]
+            }),
+            ("md5_check_enabled", |c| c.md5_check_enabled = true),
+            ("connections.dns_mode", |c| {
+                c.connections.dns_mode = Some("v4".parse().unwrap())
+            }),
+            ("connections.connect_timeout", |c| {
+                c.connections.connect_timeout = Duration::from_secs(1)
+            }),
+        ];
+        let no_reuse: Edit = |c| c.connections.connection_policy = ConnectionPolicy::AlwaysNew;
+        let limited: Edit = |c| c.connections.max_connections_per_core = Some(1);
+        let protocols = [
+            (ProtocolConfig::Tcp(Default::default()), None, None),
+            (
+                ProtocolConfig::Redis(Default::default()),
+                Some("connection_policy"),
+                None,
+            ),
+            (
+                ProtocolConfig::Udp(Default::default()),
+                Some("connection_policy"),
+                Some("max_connections"),
+            ),
+            (
+                ProtocolConfig::Dns(DnsProtocolConfig {
+                    domains: vec!["a.example".into()],
+                    ..Default::default()
+                }),
+                Some("connection_policy"),
+                Some("max_connections"),
+            ),
+        ];
+        for (protocol, policy_error, limit_error) in protocols {
+            let edited = |edit: Edit| {
+                with(|c| {
+                    c.targets = vec!["127.0.0.1:1".into()];
+                    c.protocol = Some(protocol.clone());
+                    edit(c);
+                })
+            };
+            edited(|_| {}).unwrap();
+            for (name, edit) in http_only {
+                rejects(edited(edit), &format!("{name} is only supported for HTTP"));
+            }
+            for (edit, error) in [(no_reuse, policy_error), (limited, limit_error)] {
+                match error {
+                    Some(error) => rejects(edited(edit), error),
+                    None => edited(edit).unwrap(),
+                }
+            }
+        }
+    }
+
     fn rejects(result: Result<()>, expected: &str) {
         let err = result.expect_err("must be rejected").to_string();
         assert!(

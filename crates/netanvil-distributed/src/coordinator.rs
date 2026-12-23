@@ -638,6 +638,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             external_metrics_url: None,
             external_metrics_field: None,
             control_trace: None,
+            criteria: Vec::new(),
             ..self.config.clone()
         }
     }

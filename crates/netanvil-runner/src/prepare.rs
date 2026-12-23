@@ -198,7 +198,8 @@ fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
                 .method
                 .parse()
                 .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
-            netanvil_http::generator_factory(config.targets.clone(), method)
+            let body = config.body.as_ref().map(|body| body.0.clone());
+            netanvil_http::generator_factory(config.targets.clone(), method, body)
         }
     };
     let transformers = netanvil_http::transformer_factory(

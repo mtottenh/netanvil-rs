@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");

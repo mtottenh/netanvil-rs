@@ -154,7 +154,7 @@ fn http_test(
 ) -> GenericTestBuilder<HttpExecutor, impl Fn(Option<HealthCounters>) -> HttpExecutor + Send + Sync>
 {
     let method = config.method.parse().unwrap();
-    let generators = netanvil_http::generator_factory(config.targets.clone(), method);
+    let generators = netanvil_http::generator_factory(config.targets.clone(), method, None);
     let transformers = netanvil_http::transformer_factory(vec![], ConnectionPolicy::KeepAlive);
     GenericTestBuilder::new(
         config,

@@ -20,7 +20,7 @@ use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
 use crate::secrets::check_secrets;
 use crate::signal::HttpSignalPoller;
-use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the test queue, accessible from the HTTP server
 /// and the scheduler.
@@ -47,7 +47,7 @@ struct QueueInner {
 struct QueueEntry {
     info: TestInfo,
     config: TestConfig,
-    /// Tests without a spec are not stored.
+    /// What is stored, without secrets. Tests without a spec are not stored.
     spec: Option<TestSpec>,
     number: u64,
 }
@@ -157,8 +157,10 @@ impl TestQueue {
 
     /// Enqueue a test from a `TestSpec` (API path). Fails without queueing
     /// anything when the spec is not a valid test or cannot be stored.
-    pub fn enqueue(&self, spec: TestSpec) -> Result<TestId, EnqueueError> {
+    pub fn enqueue(&self, mut spec: TestSpec) -> Result<TestId, EnqueueError> {
         let config = checked_config(spec.clone(), &self.policy).map_err(EnqueueError::Invalid)?;
+        // From here on, only the configuration in memory has them.
+        spec.withhold_secrets();
         let summary = spec.summary();
         self.enqueue_inner(config, Some(spec), summary)
     }
@@ -433,6 +435,7 @@ impl TestQueue {
         let Some(running) = inner.running.take() else {
             return;
         };
+        let criteria = &running.entry.config.criteria;
         let (status, result, error) = match outcome {
             Ok(r) => {
                 let status = match &r.error {
@@ -442,7 +445,7 @@ impl TestQueue {
                 };
                 (
                     status,
-                    Some(StoredTestResult::from_distributed(&r)),
+                    Some(StoredTestResult::from_distributed(&r, criteria)),
                     r.error,
                 )
             }
@@ -532,7 +535,12 @@ fn save(store: &mut ResultStore, entry: &StoredTestEntry) -> bool {
     }
 }
 
-fn checked_config(spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
+fn checked_config(mut spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
+    if spec.lacks_secrets() {
+        return Err(
+            "the password or private key of this test was not stored; submit the test again".into(),
+        );
+    }
     let config = spec.into_config().map_err(|e| e.to_string())?;
     config.validate().map_err(|e| e.to_string())?;
     policy.check(&config).map_err(|e| e.to_string())?;

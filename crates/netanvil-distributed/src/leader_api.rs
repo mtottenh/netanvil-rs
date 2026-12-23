@@ -20,8 +20,8 @@ use utoipa_scalar::Scalar;
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
+use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 use crate::test_queue::{CancelResult, EnqueueError, TestQueue};
-use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the leader API server.
 pub struct LeaderApiState {

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::criteria::Criterion;
 use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
@@ -36,6 +37,9 @@ pub struct TestConfig {
     pub scheduler: SchedulerConfig,
     /// Headers to add to every request
     pub headers: Vec<(String, String)>,
+    /// Body of every HTTP request. A plugin makes its own.
+    #[serde(default)]
+    pub body: Option<RequestBody>,
     /// Number of worker cores (0 = auto-detect)
     pub num_cores: usize,
     /// Connection settings
@@ -138,6 +142,58 @@ pub struct TestConfig {
     /// Extension determines format: `.jsonl` (default), `.arrow` (future).
     #[serde(default)]
     pub control_trace: Option<String>,
+    /// What the result has to be like for the test to pass. Does not influence
+    /// the test itself.
+    #[serde(default)]
+    pub criteria: Vec<Criterion>,
+}
+
+/// Body of an HTTP request.
+///
+/// In JSON, `"text"`, or `{"base64": "..."}` for what is not UTF-8.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawBody", into = "RawBody")]
+pub struct RequestBody(pub Vec<u8>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum RawBody {
+    Text(String),
+    Binary(Base64),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Base64 {
+    #[serde(with = "crate::parse::base64_string")]
+    base64: Vec<u8>,
+}
+
+impl From<RawBody> for RequestBody {
+    fn from(raw: RawBody) -> Self {
+        Self(match raw {
+            RawBody::Text(text) => text.into_bytes(),
+            RawBody::Binary(Base64 { base64 }) => base64,
+        })
+    }
+}
+
+impl From<RequestBody> for RawBody {
+    fn from(body: RequestBody) -> Self {
+        String::from_utf8(body.0)
+            .map(RawBody::Text)
+            .unwrap_or_else(|e| {
+                let base64 = e.into_bytes();
+                RawBody::Binary(Base64 { base64 })
+            })
+    }
+}
+
+/// It can be long, and contain secrets.
+impl std::fmt::Debug for RequestBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RequestBody({} bytes)", self.0.len())
+    }
 }
 
 /// Per-request event log output configuration.
@@ -270,13 +326,21 @@ impl Default for DnsProtocolConfig {
 #[serde(deny_unknown_fields)]
 pub struct RedisProtocolConfig {
     /// Optional AUTH password.
+    #[serde(default, deserialize_with = "without_values::text")]
     pub password: Option<String>,
     /// Database number (SELECT).
+    #[serde(default)]
     pub db: Option<u16>,
     /// Command sent when no plugin is configured.
+    #[serde(default = "default_redis_command")]
     pub command: String,
     /// Arguments sent when no plugin is configured.
+    #[serde(default)]
     pub args: Vec<String>,
+}
+
+fn default_redis_command() -> String {
+    "PING".into()
 }
 
 impl std::fmt::Debug for RedisProtocolConfig {
@@ -301,7 +365,7 @@ impl Default for RedisProtocolConfig {
         Self {
             password: None,
             db: None,
-            command: "PING".into(),
+            command: default_redis_command(),
             args: Vec::new(),
         }
     }
@@ -468,6 +532,7 @@ impl Default for TestConfig {
             rate: RateConfig::Static { rps: 100.0 },
             scheduler: SchedulerConfig::default(),
             headers: Vec::new(),
+            body: None,
             num_cores: 0,
             connections: ConnectionConfig::default(),
             control_interval: POLICY_TICK,
@@ -492,6 +557,7 @@ impl Default for TestConfig {
             event_log: None,
             health_sample_rate: 0.0,
             control_trace: None,
+            criteria: Vec::new(),
         }
     }
 }
@@ -836,7 +902,7 @@ impl Default for TlsClientConfig {
 
 /// Reads settings that someone may confuse with a private key. serde's errors
 /// quote what they do not expect, and an agent sends them back.
-mod without_values {
+pub(crate) mod without_values {
     use super::{DnsMode, TlsClientConfig};
     use serde::de::value::MapAccessDeserializer;
     use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
@@ -926,6 +992,17 @@ impl TlsClientConfig {
                 .ok_or_else(|| format!("the file with the {what} is not in PEM format"))?;
         }
         Ok(())
+    }
+
+    /// The settings with a private key, or where `placeholder` stands for one.
+    pub(crate) fn private_keys<'a>(
+        &'a mut self,
+        placeholder: &'a str,
+    ) -> impl Iterator<Item = &'a mut String> {
+        let certs = [&mut self.client_cert, &mut self.ca_cert];
+        let with_key = move |pem: &&mut String| holds_key(pem) || **pem == placeholder;
+        let certs = certs.into_iter().flatten().filter(with_key);
+        certs.chain(&mut self.client_key)
     }
 
     /// Whether these settings contain a private key or the path of one. A PEM
@@ -1121,6 +1198,17 @@ pub struct ExternalMetricRef {
     pub stale_after_ticks: u32,
     #[serde(default)]
     pub on_missing: MissingSignalBehavior,
+}
+
+impl ExternalMetricRef {
+    pub fn new(name: impl Into<String>, direction: SignalDirection) -> Self {
+        Self {
+            name: name.into(),
+            direction,
+            stale_after_ticks: default_stale_ticks(),
+            on_missing: MissingSignalBehavior::default(),
+        }
+    }
 }
 
 /// A single constraint in the Adaptive rate controller.

@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod controller;
+pub mod criteria;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
@@ -14,6 +15,7 @@ pub mod parse;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
+pub mod spec;
 pub mod submission;
 pub mod target;
 pub mod tcp_spec;
@@ -28,12 +30,13 @@ pub use config::{
     DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
     HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
     MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
-    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
-    SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
-    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
-    TlsConfig, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
+    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
+    SchedulerConfig, SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig,
+    TargetMetric, TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource,
+    TlsClientConfig, TlsConfig, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
+pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
@@ -48,6 +51,7 @@ pub use request::{
     ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use spec::{RateSpecConfig, SpecError, TestSpec};
 pub use submission::SubmissionPolicy;
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{

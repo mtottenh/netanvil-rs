@@ -74,9 +74,11 @@ pub struct PoolConfig {
 /// of its requests time out, but cannot shut them out.
 pub struct Pool<K: Key, C: Reusable>(Rc<Shared<K, C>>);
 
+type Targets<K, C> = HashMap<<K as Key>::Target, Rc<Target<K, C>>>;
+
 struct Shared<K: Key, C: Reusable> {
     config: PoolConfig,
-    targets: RefCell<HashMap<K::Target, Rc<Target<K, C>>>>,
+    targets: RefCell<Targets<K, C>>,
     /// Slots taken over all targets.
     open: Cell<usize>,
     /// Requests that are queued and still interested.

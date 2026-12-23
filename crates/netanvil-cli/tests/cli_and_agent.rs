@@ -128,11 +128,13 @@ fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
     assert_eq!(json["abandoned_requests"], 50);
 }
 
-/// Local addresses that a silent server got datagrams from, and their contents.
-fn silent_udp_server() -> (String, Arc<Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>>) {
+/// The datagrams a server received, by sender.
+type Datagrams = Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>;
+
+fn silent_udp_server() -> (String, Arc<Datagrams>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap().to_string();
-    let seen = Arc::new(Mutex::new(HashMap::<_, Vec<_>>::new()));
+    let seen = Arc::new(Datagrams::default());
     let log = seen.clone();
     std::thread::spawn(move || {
         let mut buf = [0; 2048];
@@ -163,7 +165,7 @@ fn udp_options_reach_the_executor_directly_and_on_an_agent() {
         (raw, options(UdpMatching::Raw, Some(3)), 5..=7, 0),
         (sequenced, options(UdpMatching::Sequenced, None), 1..=1, 8),
     ] {
-        let check = |seen: &Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>| {
+        let check = |seen: &Datagrams| {
             let seen = seen.lock().unwrap();
             assert!(sockets.contains(&seen.len()), "{args:?}: {}", seen.len());
             for datagram in seen.values().flatten() {

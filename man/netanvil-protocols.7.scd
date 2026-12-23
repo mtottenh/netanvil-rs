@@ -215,10 +215,16 @@ now and then to notice when it comes back: one per *--udp-loss-timeout*, or up t
 
 When all sockets are taken, further requests wait for one, and the wait is part
 of their latency. They fail with a client-side error after twice the
-*--udp-loss-timeout*, or when they get a socket so late that the usual reply
-would not arrive within *--timeout*. A datagram that was sent after such a wait
-and got no reply is only counted as lost if it had at least half of *--timeout*
-and as much time as any reply has taken so far; otherwise it was given up.
+*--udp-loss-timeout*, or when they get a socket so late that a reply is not to be
+expected within *--timeout*. How long it may take is judged by some hundred of the
+latest replies from the same target: as long as the slowest of them, except for a
+single one that took longer than all others. A request is only sent if it has
+that much time and a little more, or half of *--timeout* before the first reply.
+
+A datagram that was sent after such a wait and got no reply is counted as lost if
+others needed no more time, and the target has answered a later one meanwhile, or
+nothing at all for longer than *--timeout*. Otherwise it was given up, because the
+target may have paused or become slower.
 
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit

@@ -232,6 +232,20 @@ overdue requests give up. If the request that takes its place is answered, the
 others are known to be lost. This costs nothing while requests are being sent,
 and needs no timer.
 
+With one socket per request, the sockets can run out as well. Requests then wait
+for one, and have less time left for the reply. How long that takes is judged by
+the latest replies from the same target (`Waiting::longest_wait()`). This one
+estimate decides whether the request is still sent and, if it gets no reply,
+whether that says anything about the target. If requests were sent with less time
+than some replies take, those replies would never be seen. The estimate would then
+forget them, and they would look like losses.
+
+For the same reason, the estimate cannot notice by itself that a target suddenly
+needs much longer. So while a target answers nothing, one request at a time gets
+its socket before all others, and has nearly all of its timeout left
+(`Waiting::gets_more_time()`). Until that is answered or has failed, requests
+without a reply are not counted as lost.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:

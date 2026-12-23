@@ -41,6 +41,12 @@ const GIVE_UP_PER_REPLY: usize = 32;
 /// but if this thread was busy with something else, many arrive at once.
 const MAX_EVIDENCE: usize = 8;
 
+/// How long the next reply may take is judged by the latest ones, in two periods.
+/// A period ends after this many replies, or after this time if there are fewer.
+/// So what happened at the start does not count for the rest of the test.
+const PERIOD_REPLIES: usize = 256;
+const PERIOD: Duration = Duration::from_secs(10);
+
 /// Requests over UDP that wait for their reply.
 pub struct Reclaimer {
     loss_timeout: Duration,
@@ -65,15 +71,31 @@ pub struct Waiting {
     /// The latest replies that overtook others.
     evidence: RefCell<VecDeque<Evidence>>,
     answered_at: Cell<Option<Instant>>,
+    /// When the latest of the answered requests was sent.
+    latest_answered: Cell<Option<Instant>>,
+    /// When the first request after the last reply was sent.
+    unanswered_since: Cell<Option<Instant>>,
+    /// Until when a request that was given more time may be answered.
+    tried_until: Cell<Option<Instant>>,
     /// Moving average of how long replies take.
     usual_wait: Cell<Option<Duration>>,
-    longest_wait: Cell<Duration>,
+    /// The slowest replies of this period and the one before.
+    slowest: RefCell<[Slowest; 2]>,
     /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
     /// No longer a target of the test.
     retired: Cell<bool>,
     /// Whether this is one of the candidates.
     is_candidate: Cell<bool>,
+}
+
+/// What is of interest about the replies of a period.
+#[derive(Default)]
+struct Slowest {
+    since: Option<Instant>,
+    replies: usize,
+    longest: Duration,
+    second_longest: Duration,
 }
 
 /// A reply to a request that was sent much later than others that still wait.
@@ -256,6 +278,9 @@ impl Reclaimer {
 
 impl Waiting {
     fn push(&self, entry: Entry) {
+        if self.unanswered_since.get().is_none() {
+            self.unanswered_since.set(Some(entry.since));
+        }
         let mut queue = self.queue.borrow_mut();
         // Answered requests are only removed from the front. Behind a request
         // whose reply is lost they pile up, so remove them all now and then.
@@ -274,12 +299,14 @@ impl Waiting {
     /// ones may give up because of that.
     fn answered(&self, since: Instant, margin: Duration) -> bool {
         let now = Instant::now();
-        let took = now - since;
-        let usual = self.usual_wait.get();
-        let usual = usual.map_or(took, |usual| (7 * usual + took) / 8);
-        self.usual_wait.set(Some(usual));
-        self.longest_wait.set(self.longest_wait.get().max(took));
+        if self.tried_until.get().is_some() {
+            // Requests with less time were not answered. So if this took longer
+            // than all others, it is no exception. Count it twice.
+            self.reply_took(now - since, now);
+        }
+        self.reply_took(now - since, now);
         self.answered_at.set(Some(now));
+        self.answered_one_sent_at(since);
         let has_overtaken = self.oldest().is_some_and(|oldest| since >= oldest + margin);
         if has_overtaken {
             let mut evidence = self.evidence.borrow_mut();
@@ -294,14 +321,89 @@ impl Waiting {
         has_overtaken
     }
 
-    /// How long replies take on average, if there were any.
-    pub(crate) fn usual_wait(&self) -> Option<Duration> {
-        self.usual_wait.get()
+    pub(crate) fn answered_one_sent_at(&self, since: Instant) {
+        self.latest_answered
+            .set(self.latest_answered.get().max(Some(since)));
+        self.unanswered_since.set(None);
+        self.tried_until.set(None);
     }
 
-    /// The longest that a reply has taken so far.
-    pub(crate) fn longest_wait(&self) -> Duration {
-        self.longest_wait.get()
+    /// The target needed this long for the reply that arrived `now`.
+    pub(crate) fn reply_took(&self, took: Duration, now: Instant) {
+        let usual = self.usual_wait.get();
+        let usual = usual.map_or(took, |usual| (7 * usual + took) / 8);
+        self.usual_wait.set(Some(usual));
+        let mut slowest = self.slowest.borrow_mut();
+        let [current, previous] = &mut *slowest;
+        let is_over = |since| now.saturating_duration_since(since) >= PERIOD;
+        if current.replies == PERIOD_REPLIES || current.since.is_some_and(is_over) {
+            *previous = std::mem::take(current);
+        }
+        current.since.get_or_insert(now);
+        current.replies += 1;
+        if took > current.longest {
+            current.second_longest = std::mem::replace(&mut current.longest, took);
+        } else {
+            current.second_longest = current.second_longest.max(took);
+        }
+    }
+
+    /// The longest that a reply to the target should take, judging by the
+    /// latest ones. `None` before the first.
+    ///
+    /// The slowest of them is left out. If it took much longer than all others,
+    /// it was probably an accident, and says nothing about the next.
+    pub(crate) fn longest_wait(&self) -> Option<Duration> {
+        let [a, b] = &*self.slowest.borrow();
+        let mut slowest = [a.longest, a.second_longest, b.longest, b.second_longest];
+        slowest.sort_unstable();
+        match a.replies + b.replies {
+            0 => None,
+            1 => Some(slowest[3]),
+            _ => Some(slowest[2]),
+        }
+    }
+
+    /// How long the target has answered nothing although it was sent requests.
+    fn silence(&self, now: Instant) -> Duration {
+        let since = self.unanswered_since.get().unwrap_or(now);
+        now.saturating_duration_since(since)
+    }
+
+    /// Decides whether the next request that waits for a socket gets it before
+    /// all others, so that it has nearly all of its `timeout` left for the reply.
+    ///
+    /// If a target suddenly becomes much slower, requests that had to wait time
+    /// out before it replies. If all do, nothing would show that they need more
+    /// time. So while a target is silent, one request at a time finds out.
+    pub(crate) fn gets_more_time(&self, timeout: Duration, now: Instant) -> bool {
+        let is_tried = self.tried_until.get().is_some_and(|end| now < end);
+        let Some(longest) = self.longest_wait().filter(|_| !is_tried) else {
+            return false;
+        };
+        let is_silent = self.silence(now) >= 2 * longest;
+        if is_silent {
+            self.tried_until.set(now.checked_add(timeout));
+        }
+        is_silent
+    }
+
+    /// Whether a request that was sent at `sent` and got no reply until `now`
+    /// must be lost, although it did not have all of its `timeout` for that.
+    ///
+    /// It has to have waited as long as others. But the target may just have
+    /// paused, or become slower. So it must have answered a later request, or be
+    /// silent for so long that one with [more time](Self::gets_more_time) would
+    /// have been answered.
+    pub(crate) fn has_lost(&self, sent: Instant, timeout: Duration, now: Instant) -> bool {
+        let longest = self.longest_wait();
+        let is_overtaken = self
+            .latest_answered
+            .get()
+            .is_some_and(|latest| latest > sent);
+        let is_dead = self.silence(now) >= timeout.saturating_add(2 * longest.unwrap_or_default());
+        let waited = now.saturating_duration_since(sent);
+        waited >= longest.unwrap_or(timeout / 2) && (is_overtaken || is_dead)
     }
 
     /// When the request that has waited longest was sent.
@@ -462,7 +564,7 @@ mod tests {
         let _in_time = reclaimer.sent(&waiting);
         std::thread::sleep(MARGIN);
         reclaimer.sent(&waiting).answered();
-        let usual = waiting.usual_wait().unwrap();
+        let usual = waiting.usual_wait.get().unwrap();
         let hopeless_after = |wait| waiting.is_oldest_hopeless(MARGIN, start + wait);
         assert!(!hopeless_after(usual));
         assert!(hopeless_after(usual * 2));
@@ -703,16 +805,147 @@ mod tests {
     #[test]
     fn usual_wait_follows_the_replies() {
         let (reclaimer, waiting) = setup();
-        assert_eq!(waiting.usual_wait(), None);
+        assert_eq!(waiting.usual_wait.get(), None);
         let first = reclaimer.sent(&waiting);
         std::thread::sleep(Duration::from_millis(40));
         first.answered();
-        let slow = waiting.usual_wait().unwrap();
+        let slow = waiting.usual_wait.get().unwrap();
         assert!(slow >= Duration::from_millis(40));
         for _ in 0..50 {
             reclaimer.sent(&waiting).answered();
         }
-        assert!(waiting.usual_wait().unwrap() < slow / 4);
-        assert_eq!(waiting.longest_wait(), slow);
+        assert!(waiting.usual_wait.get().unwrap() < slow / 4);
+    }
+
+    #[test]
+    fn longest_wait_ignores_an_outlier() {
+        let ms = Duration::from_millis;
+        let waiting = Waiting::default();
+        assert_eq!(waiting.longest_wait(), None);
+        for (took, longest) in [
+            // The only one there is.
+            (500, 500),
+            (2, 2),
+            (3, 3),
+            // Not an accident any more.
+            (400, 400),
+            (450, 450),
+            (600, 500),
+            (1, 500),
+        ] {
+            waiting.reply_took(ms(took), Instant::now());
+            assert_eq!(waiting.longest_wait(), Some(ms(longest)));
+        }
+    }
+
+    /// A target that has replied to a request sent at the start, after 100 ms.
+    /// Another was sent 10 ms after the reply.
+    fn answered_once() -> (Waiting, impl Fn(u64) -> Instant) {
+        let start = Instant::now();
+        let at = move |ms| start + Duration::from_millis(ms);
+        let waiting = Waiting::default();
+        waiting.reply_took(at(100) - start, at(100));
+        waiting.answered_one_sent_at(start);
+        waiting.push(Entry {
+            since: at(110),
+            give_up: oneshot().0,
+        });
+        (waiting, at)
+    }
+
+    #[test]
+    fn a_request_is_only_lost_if_the_target_was_working() {
+        let timeout = Duration::from_secs(1);
+        let (waiting, at) = answered_once();
+        let has_lost = |sent, now| waiting.has_lost(at(sent), timeout, at(now));
+        // It may have become slower. Later, that is no explanation any more.
+        assert!(!has_lost(110, 1100));
+        assert!(!has_lost(1000, 1309));
+        assert!(has_lost(1000, 1310));
+        // This was sent too late to say anything.
+        assert!(!has_lost(1211, 1310));
+        // It works, and has answered a request that was sent at 500 ms.
+        waiting.answered_one_sent_at(at(500));
+        assert!(has_lost(499, 600));
+        assert!(!has_lost(501, 1309));
+        assert!(!has_lost(499, 598));
+    }
+
+    #[test]
+    fn a_target_that_never_answered_has_lost_what_waited_half_of_the_timeout() {
+        let timeout = Duration::from_secs(1);
+        let (_, at) = answered_once();
+        let waiting = Waiting::default();
+        assert!(!waiting.has_lost(at(0), timeout, at(5000)));
+        waiting.push(Entry {
+            since: at(0),
+            give_up: oneshot().0,
+        });
+        assert!(!waiting.has_lost(at(400), timeout, at(999)));
+        assert!(waiting.has_lost(at(500), timeout, at(1000)));
+        assert!(!waiting.has_lost(at(501), timeout, at(1000)));
+        assert!(!waiting.gets_more_time(timeout, at(1000)));
+    }
+
+    #[test]
+    fn a_silent_target_gets_a_request_with_more_time_now_and_then() {
+        let timeout = Duration::from_secs(1);
+        let (waiting, at) = answered_once();
+        let gets_more_time = |now| waiting.gets_more_time(timeout, at(now));
+        assert!(!gets_more_time(309));
+        assert!(gets_more_time(310));
+        // One at a time.
+        assert!(!gets_more_time(311));
+        assert!(!gets_more_time(1309));
+        assert!(gets_more_time(1310));
+        // It has answered, so there is no question any more.
+        waiting.answered_one_sent_at(at(1310));
+        assert!(!gets_more_time(9000));
+    }
+
+    /// A single slow reply can be an exception. But not if requests that had
+    /// less time were not answered at all.
+    #[test]
+    fn a_reply_after_silence_shows_how_long_others_will_take() {
+        let ms = Duration::from_millis;
+        let sent = Instant::now() - ms(50);
+        for is_tried in [false, true] {
+            let waiting = Waiting::default();
+            waiting.reply_took(ms(2), sent);
+            waiting.reply_took(ms(2), sent);
+            waiting.push(Entry {
+                since: sent,
+                give_up: oneshot().0,
+            });
+            if is_tried {
+                assert!(waiting.gets_more_time(ms(1000), sent + ms(10)));
+            }
+            waiting.answered(sent, MARGIN);
+            let longest = waiting.longest_wait().unwrap();
+            assert_eq!(longest >= ms(50), is_tried, "{longest:?}");
+        }
+    }
+
+    #[test]
+    fn longest_wait_forgets_the_past() {
+        let ms = Duration::from_millis;
+        // Many replies in no time, and few in a long time.
+        for (replies, pause) in [(PERIOD_REPLIES, ms(0)), (10, PERIOD / 10)] {
+            let waiting = Waiting::default();
+            let mut now = Instant::now();
+            let mut period = |took: [u64; 2]| {
+                for i in 0..replies {
+                    waiting.reply_took(ms(*took.get(i).unwrap_or(&1)), now);
+                    now += pause;
+                }
+                waiting.longest_wait().unwrap()
+            };
+            assert_eq!(period([400, 300]), ms(300));
+            // The longest of both.
+            assert_eq!(period([350, 1]), ms(350));
+            assert_eq!(period([20, 30]), ms(30));
+            assert_eq!(period([1, 1]), ms(20));
+            assert_eq!(period([1, 1]), ms(1));
+        }
     }
 }

@@ -144,7 +144,14 @@ impl UdpSockets {
         let limit = self.pool.exhausted_limit(&target);
         attempt.queued(limit);
         let start = Instant::now();
-        let mut acquire = pin!(self.pool.acquire(&target));
+        let requests = self.reclaimer.waiting(target);
+        let goes_first = requests.gets_more_time(attempt.timeout(), start);
+        let mut acquire = pin!(async {
+            match goes_first {
+                true => self.pool.acquire_first(&target).await,
+                false => self.pool.acquire(&target).await,
+            }
+        });
         let mut waiting = self.pool.waiting() + 1;
         // Replies free sockets while they arrive. In case none do, look again
         // after a while, but only once: each of many queued requests does.
@@ -153,7 +160,7 @@ impl UdpSockets {
             let until = start + patience * self.loss_timeout;
             if let Ok(checkout) = timeout_at(until, acquire.as_mut()).await {
                 attempt.dequeued();
-                if attempt.can_be_answered(&self.reclaimer.waiting(target)) {
+                if attempt.can_be_answered(&requests) {
                     return Ok(checkout);
                 }
                 if let Checkout::Reused(lease) = checkout {

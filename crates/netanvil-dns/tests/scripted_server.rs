@@ -359,10 +359,45 @@ fn slow_server(delay: Duration, mute: usize) -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, received)
 }
 
+/// Answers a query as many milliseconds later as `delay` returns for its index,
+/// or never. Those after the first `accepted` ones are refused.
+fn delayed_server(
+    accepted: usize,
+    delay: impl Fn(usize) -> Option<u64> + Send + 'static,
+) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 512];
+        for index in 0.. {
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            if index + 1 == accepted {
+                // Accept nothing but datagrams from there.
+                socket.connect("127.0.0.1:9").unwrap();
+            }
+            let Some(delay) = delay(index) else { continue };
+            let response = answer(buf[..n].to_vec(), 0);
+            let socket = socket.try_clone().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay));
+                socket.send_to(&response, peer).unwrap();
+            });
+        }
+    });
+    addr
+}
+
 fn gave_up(r: &ExecutionResult) -> bool {
     matches!(
         r.error,
         Some(ExecutionError::Client(ClientError::GaveUp { .. }))
+    )
+}
+
+fn pool_exhausted(r: &ExecutionResult) -> bool {
+    matches!(
+        r.error,
+        Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
     )
 }
 
@@ -459,4 +494,53 @@ async fn response_shows_that_an_earlier_one_is_lost() {
     // Otherwise the last one would wait for another 250 ms.
     let latest = a_took.max(b_took);
     assert!(latest < Duration::from_millis(600), "{latest:?}");
+}
+
+/// The last query gets a socket after 600 ms, when there was one response. The
+/// remaining 1400 ms are enough by all that is known then, but others need more.
+#[compio::test]
+async fn a_query_that_had_less_time_than_others_needed_is_not_lost() {
+    let delays = [Some(1700), Some(1700), Some(600), None];
+    let server = delayed_server(usize::MAX, move |index| delays[index]);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(2),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 3,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let results = futures::future::join_all((0..4).map(|_| run_with(&executor, &spec))).await;
+    assert!(
+        results[..3].iter().all(|r| r.error.is_none()),
+        "{results:?}"
+    );
+    assert!(pool_exhausted(&results[3]), "{results:?}");
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (4, 3));
+    assert_eq!((packets.lost, packets.given_up), (0, 1));
+}
+
+/// However long it had waited, there would be no response.
+#[compio::test]
+async fn a_query_that_is_refused_is_lost_even_if_it_had_to_wait_before() {
+    let server = delayed_server(3, |_| Some(100));
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(5),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 1,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let results = futures::future::join_all((0..4).map(|_| run_with(&executor, &spec))).await;
+    assert!(
+        results[..3].iter().all(|r| r.error.is_none()),
+        "{results:?}"
+    );
+    let refused = matches!(results[3].error, Some(ExecutionError::Protocol(_)));
+    assert!(refused, "{results:?}");
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (4, 3));
+    assert_eq!((packets.lost, packets.given_up), (1, 0));
 }

@@ -91,37 +91,40 @@ impl Attempt {
         }
     }
 
+    /// How long the request may take.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout.get()
+    }
+
     /// Whether the time that is left after waiting for a connection is enough
-    /// for `target` to reply, judging by what it usually takes. If not, sending
-    /// the request would only make the target look bad.
-    ///
-    /// From here on, the request compares its wait for the reply to those
-    /// before it.
+    /// for `target` to reply, judging by its latest replies. If not, sending the
+    /// request would only make the target look bad.
     pub(crate) fn can_be_answered(&self, target: &Rc<Waiting>) -> bool {
         self.replies.replace(Some(target.clone()));
         let timeout = self.timeout.get();
-        let needed = target.usual_wait().map_or(timeout / 2, |usual| {
-            // Some take longer than usual. But never ask for all of the timeout,
-            // or nothing would be sent to a target that nearly takes that long.
-            usual + (usual / 4).min(timeout.saturating_sub(usual) / 2)
+        let needed = target.longest_wait().map_or(timeout / 2, |longest| {
+            // Some may take a little longer. But never ask for all of the
+            // timeout, or nothing would be sent to a target that is that slow.
+            longest + (longest / 4).min(timeout.saturating_sub(longest) / 2)
         });
         self.start.elapsed() + needed <= timeout
     }
 
-    /// Whether the client itself is to blame if no reply arrived until now: it
-    /// spent so much of the timeout waiting for a connection that the target
-    /// may not have had enough time for the reply.
+    /// Whether the client itself may be to blame if no reply arrived until now:
+    /// it spent so much of the timeout waiting for a connection that this says
+    /// nothing about the target.
     pub fn was_cut_short(&self) -> bool {
         let Some(queue) = self.queue.get() else {
             return false;
         };
-        let Some(left) = queue.left else {
+        let Some(sent) = queue.left else {
             return true;
         };
-        let replies = self.replies.borrow();
-        let longest = replies.as_ref().map(|target| target.longest_wait());
-        let enough = longest.unwrap_or_default().max(self.timeout.get() / 2);
-        left.elapsed() < enough
+        let timeout = self.timeout.get();
+        match &*self.replies.borrow() {
+            Some(target) => !target.has_lost(sent, timeout, Instant::now()),
+            None => sent.elapsed() < timeout / 2,
+        }
     }
 
     /// A connection was established in `elapsed`.
@@ -335,6 +338,66 @@ mod tests {
             r.error,
             Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
         ));
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A request with a timeout of a second that waited this long for its
+    /// connection, and then this long for the reply.
+    fn attempt(queued: Duration, sent: Duration) -> Attempt {
+        let left = Instant::now() - sent;
+        Attempt {
+            start: left - queued,
+            timeout: Cell::new(1000 * MS),
+            queue: Cell::new(Some(Queue {
+                limit: 1,
+                left: Some(left),
+            })),
+            ..Attempt::start()
+        }
+    }
+
+    #[test]
+    fn a_request_is_only_sent_with_time_to_spare_for_the_reply() {
+        // The longest wait for a reply, and what has to be left of the timeout.
+        for (longest, needed) in [
+            (None, 500),
+            (Some(20), 25),
+            (Some(400), 500),
+            (Some(720), 860),
+            (Some(960), 980),
+        ] {
+            let target = Rc::<Waiting>::default();
+            if let Some(longest) = longest {
+                target.reply_took(longest * MS, Instant::now());
+            }
+            let after = |queued| {
+                let attempt = attempt(queued * MS, 0 * MS);
+                (attempt.can_be_answered(&target), attempt.start.elapsed())
+            };
+            let (is_sent, waited) = after(1000 - needed - 10);
+            // Unless this thread was just held up.
+            assert!(is_sent || waited > (1000 - needed) * MS, "{needed}");
+            assert!(!after(1000 - needed + 1).0, "{needed}");
+        }
+    }
+
+    #[test]
+    fn without_a_reply_the_target_decides_whether_it_is_lost() {
+        let target = Rc::<Waiting>::default();
+        let was_cut_short = |sent| {
+            let attempt = attempt(100 * MS, sent * MS);
+            attempt.replies.replace(Some(target.clone()));
+            attempt.was_cut_short()
+        };
+        // It has not replied to anything, but may still do so.
+        assert!(was_cut_short(600));
+        target.reply_took(100 * MS, Instant::now());
+        // It has not replied to anything that was sent later.
+        assert!(was_cut_short(200));
+        target.answered_one_sent_at(Instant::now());
+        assert!(!was_cut_short(200));
+        assert!(was_cut_short(50));
     }
 
     #[compio::test]

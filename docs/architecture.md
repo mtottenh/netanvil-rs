@@ -347,9 +347,8 @@ endpoints, plus `POST /test/start` and `POST /stop` for operators and
 `POST /test/start` answers once the test is running: 400 with the reason if the
 configuration cannot run on this node or its plugin asks for more than the
 operator allows, 409 if a test is already running or threads of earlier tests
-have not stopped. In the latter case `/info` reports the state `Failed` and
-`/status` the state `stuck`. A test
-that is not running after 30 seconds, or whose client goes away before that, is
+have not stopped after another 5 seconds. In the latter case `/info` reports the
+state `Failed` and `/status` the state `stuck`. A test that is not running after 30 seconds, or whose client goes away before that, is
 abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.

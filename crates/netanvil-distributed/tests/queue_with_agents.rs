@@ -9,8 +9,12 @@ use netanvil_agent::AgentServer;
 use netanvil_distributed::{
     LeaderMetricsState, QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestSpec, TestStatus,
 };
+use netanvil_serve::Token;
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{PluginConfig, PluginType, RateConfig, ResponseSignalConfig, TestConfig};
+use netanvil_types::{
+    PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy, TestConfig,
+    TlsClientConfig,
+};
 
 /// Every test pins its timer thread to the same CPU at real-time priority, so
 /// tests that ran at the same time would starve each other.
@@ -56,16 +60,31 @@ fn run_until_killed(
     tokio::sync::oneshot::Sender<()>,
     std::thread::JoinHandle<()>,
 ) {
-    let (kill, killed) = tokio::sync::oneshot::channel();
-    let scheduler = queue.clone();
-    let config = QueueConfig {
+    run_with(queue, queue_config(agents))
+}
+
+fn queue_config(agents: &[&str]) -> QueueConfig {
+    QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
         tls: None,
+        token: None,
+        allow_unencrypted_target_key: false,
         external_metrics_url: None,
         external_metrics_field: None,
         agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(),
-    };
+    }
+}
+
+fn run_with(
+    queue: &TestQueue,
+    config: QueueConfig,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (kill, killed) = tokio::sync::oneshot::channel();
+    let scheduler = queue.clone();
     let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -466,6 +485,65 @@ fn a_restarted_leader_frees_the_agents_from_its_interrupted_test() {
     let info = wait_for(&after, &second);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
     assert!((45..=55).contains(&after.get_result(&second).unwrap().total_requests));
+}
+
+/// The leader may have been restarted to forbid something.
+#[test]
+fn a_restarted_leader_checks_queued_tests_again() {
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let before = open_queue(dir.path());
+    let polls = before
+        .enqueue(TestSpec {
+            external_metrics_url: Some("http://127.0.0.1:1/".into()),
+            external_metrics_field: Some("load".into()),
+            ..spec(&server)
+        })
+        .unwrap();
+    let plain = before.enqueue(spec(&server)).unwrap();
+    drop(before);
+
+    let store = ResultStore::open(dir.path(), 10).unwrap();
+    let after = TestQueue::with_policy(store, SubmissionPolicy::for_leader(None, false));
+    let info = after.get_info(&polls).unwrap();
+    assert_eq!(info.status, TestStatus::Failed);
+    assert!(info.error.unwrap().contains("external_metrics_url"));
+    let info = after.get_info(&plain).unwrap();
+    assert_eq!(info.status, TestStatus::Queued, "{:?}", info.error);
+}
+
+#[test]
+fn a_leader_does_not_send_private_keys_unencrypted() {
+    let server = recording::http();
+    let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    agent.set_nonblocking(true).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let leader = open_queue(dir.path());
+    let mut test = config(&server, RateConfig::Static { rps: 1.0 });
+    let key = "-----BEGIN PRIVATE KEY-----\nexample";
+    let cert = "-----BEGIN CERTIFICATE-----\nexample";
+    test.tls_client = Some(TlsClientConfig {
+        client_cert: Some(cert.into()),
+        client_key: Some(key.into()),
+        ..Default::default()
+    });
+    let id = leader.enqueue_config(test, "key".into()).unwrap();
+    // A token does not hide anything.
+    let token = Token::new("example-for-agents").unwrap();
+    let queue_config = QueueConfig {
+        token: Some(token),
+        ..queue_config(&[&addr])
+    };
+    std::mem::forget(run_with(&leader, queue_config).0);
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Failed);
+    let error = info.error.unwrap();
+    assert!(
+        error.contains("unencrypted") && !error.contains("example"),
+        "{error}"
+    );
+    assert!(agent.accept().is_err(), "the agent was contacted");
 }
 
 #[test]

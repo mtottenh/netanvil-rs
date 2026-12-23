@@ -108,6 +108,15 @@ impl TestConfig {
         if self.external_metrics_url.is_some() != self.external_metrics_field.is_some() {
             return fail("external_metrics_url and external_metrics_field must be given together");
         }
+        if let Some(url) = &self.external_metrics_url {
+            // Not repeated, as it can contain a password.
+            let parsed = url::Url::parse(url);
+            let parsed =
+                parsed.map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return fail("external_metrics_url must be an http or https URL");
+            }
+        }
         self.validate_connections()?;
 
         if let Some(plugin) = &self.plugin {
@@ -512,6 +521,13 @@ mod tests {
         assert!(given(true, true).is_ok());
         rejects(given(true, false), "external_metrics_field");
         rejects(given(false, true), "external_metrics_url");
+        for url in ["127.0.0.1/load", "file:///load", "http://"] {
+            let bad = with(|c| {
+                c.external_metrics_url = Some(url.into());
+                c.external_metrics_field = Some("load".into());
+            });
+            rejects(bad, "external_metrics_url");
+        }
     }
 
     #[test]

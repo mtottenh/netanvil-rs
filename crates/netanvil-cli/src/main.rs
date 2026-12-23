@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 
+mod access;
 mod commands;
 mod output;
 mod parsing;
@@ -159,9 +160,13 @@ enum Commands {
         output: String,
 
         /// Enable HTTP control API on this port (e.g. 8080). Allows mid-test
-        /// rate changes, target updates, and live metrics via curl.
+        /// rate changes, target updates, and live metrics via curl. Only
+        /// reachable from this machine unless a token is configured.
         #[arg(long)]
         api_port: Option<u16>,
+
+        #[command(flatten)]
+        api_token: access::ApiToken,
 
         /// HTTP version: "1.1" (default), "2" (h2 over TLS), "2c" (h2 cleartext),
         /// "auto" (ALPN negotiation). Only applies to HTTP targets.
@@ -320,7 +325,8 @@ enum Commands {
     /// Run as a remotely controllable agent node
     Agent {
         /// Address to listen on: a port (9090) or addr:port (10.0.0.2:9090).
-        /// When only a port is given, binds to 0.0.0.0.
+        /// When only a port is given, binds to all interfaces if a token or
+        /// certificates are configured, and to 127.0.0.1 otherwise.
         #[arg(long, default_value = "9090")]
         listen: String,
 
@@ -333,30 +339,21 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Path to CA certificate PEM (enables mTLS)
-        #[arg(long)]
-        tls_ca: Option<String>,
-
-        /// Path to this agent's certificate PEM
-        #[arg(long)]
-        tls_cert: Option<String>,
-
-        /// Path to this agent's private key PEM
-        #[arg(long)]
-        tls_key: Option<String>,
-
-        /// Plain HTTP port for Prometheus metrics scraping.
+        /// Plain HTTP port for Prometheus metrics scraping, on all interfaces.
         /// When running with mTLS, Prometheus can scrape this port
-        /// without client certificates. Only serves /metrics/prometheus.
+        /// without client certificates. Only serves metrics. Requires the
+        /// metrics token if there is one.
         #[arg(long)]
         metrics_port: Option<u16>,
 
-        /// Trusted Subject Alternative Names (SANs) from leader certificates.
-        /// When specified, only clients presenting a certificate with a SAN
-        /// matching one of these values are authorized. Comma-separated.
-        /// Requires TLS to be enabled.
-        #[arg(long, value_delimiter = ',')]
-        trusted_san: Vec<String>,
+        #[command(flatten)]
+        access: access::AgentAccess,
+
+        #[command(flatten)]
+        metrics_access: access::MetricsAccess,
+
+        #[command(flatten)]
+        exposure: access::Exposure,
 
         /// Migrate system threads off hot-path CPU cores before starting.
         /// Shields timer and I/O worker cores from scheduling noise by
@@ -477,17 +474,8 @@ enum Commands {
         #[arg(long)]
         external_metrics_field: Option<String>,
 
-        /// Path to CA certificate PEM (enables mTLS for agent communication)
-        #[arg(long)]
-        tls_ca: Option<String>,
-
-        /// Path to leader's certificate PEM
-        #[arg(long)]
-        tls_cert: Option<String>,
-
-        /// Path to leader's private key PEM
-        #[arg(long)]
-        tls_key: Option<String>,
+        #[command(flatten)]
+        agents: access::AgentCredentials,
 
         /// HTTP version: "1.1" (default), "2" (h2 over TLS), "2c" (h2 cleartext),
         /// "auto" (ALPN negotiation). Only applies to HTTP targets.
@@ -594,6 +582,9 @@ enum Commands {
         #[arg(long)]
         metrics_port: Option<u16>,
 
+        #[command(flatten)]
+        metrics_access: access::MetricsAccess,
+
         /// Output format: "text" (human-readable to stderr) or "json" (machine-readable to stdout)
         #[arg(long, default_value = "text")]
         output: String,
@@ -620,8 +611,10 @@ enum Commands {
 
     /// Run as a persistent leader daemon with HTTP API and test queue
     LeaderServer {
-        /// HTTP API listen address (e.g., "0.0.0.0:8080")
-        #[arg(long, default_value = "0.0.0.0:8080")]
+        /// Listen address of the HTTP API: a port (8080) or addr:port.
+        /// When only a port is given, binds to all interfaces if a token or
+        /// certificates are configured, and to 127.0.0.1 otherwise.
+        #[arg(long, default_value = "8080")]
         listen: String,
 
         /// Agent addresses (host:port), comma-separated
@@ -642,17 +635,22 @@ enum Commands {
         #[arg(long)]
         metrics_port: Option<u16>,
 
-        /// Path to CA certificate PEM for mTLS agent communication
-        #[arg(long)]
-        tls_ca: Option<String>,
+        #[command(flatten)]
+        metrics_access: access::MetricsAccess,
 
-        /// Path to leader's certificate PEM
-        #[arg(long)]
-        tls_cert: Option<String>,
+        #[command(flatten)]
+        agents: access::AgentCredentials,
 
-        /// Path to leader's private key PEM
+        #[command(flatten)]
+        access: access::ApiAccess,
+
+        #[command(flatten)]
+        exposure: access::Exposure,
+
+        /// Refuse submitted tests that have an external metrics URL, which the
+        /// leader would have to poll. The one given here is used regardless.
         #[arg(long)]
-        tls_key: Option<String>,
+        no_submitted_metrics_url: bool,
 
         /// Optional URL to poll for external metrics
         #[arg(long)]
@@ -715,6 +713,7 @@ fn main() -> Result<()> {
             conn_lifetime,
             output,
             api_port,
+            api_token,
             http_version,
             bandwidth,
             response_signals,
@@ -775,6 +774,7 @@ fn main() -> Result<()> {
             conn_lifetime,
             output,
             api_port,
+            api_token,
             http_version,
             bandwidth,
             response_signals,
@@ -810,21 +810,19 @@ fn main() -> Result<()> {
             listen,
             node_id,
             cores,
-            tls_ca,
-            tls_cert,
-            tls_key,
             metrics_port,
-            trusted_san,
+            access,
+            metrics_access,
+            exposure,
             isolate_cpus,
         } => commands::agent::run(
             listen,
             node_id,
             cores,
-            tls_ca,
-            tls_cert,
-            tls_key,
             metrics_port,
-            trusted_san,
+            access,
+            metrics_access,
+            exposure,
             isolate_cpus,
         )?,
 
@@ -855,9 +853,7 @@ fn main() -> Result<()> {
             error_threshold,
             external_metrics_url,
             external_metrics_field,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            agents,
             http_version,
             response_signals,
             payload,
@@ -881,6 +877,7 @@ fn main() -> Result<()> {
             latency_setpoint,
             rate_config,
             metrics_port,
+            metrics_access,
             output,
             health_sample_rate,
             control_trace,
@@ -913,9 +910,7 @@ fn main() -> Result<()> {
             error_threshold,
             external_metrics_url,
             external_metrics_field,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            agents,
             http_version,
             response_signals,
             payload,
@@ -937,6 +932,7 @@ fn main() -> Result<()> {
             latency_setpoint,
             rate_config,
             metrics_port,
+            metrics_access,
             output,
             health_sample_rate,
             control_trace,
@@ -950,9 +946,11 @@ fn main() -> Result<()> {
             results_dir,
             max_results,
             metrics_port,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            metrics_access,
+            agents,
+            access,
+            exposure,
+            no_submitted_metrics_url,
             external_metrics_url,
             external_metrics_field,
         } => commands::leader_server::run(
@@ -961,9 +959,11 @@ fn main() -> Result<()> {
             results_dir,
             max_results,
             metrics_port,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            metrics_access,
+            agents,
+            access,
+            exposure,
+            no_submitted_metrics_url,
             external_metrics_url,
             external_metrics_field,
         )?,

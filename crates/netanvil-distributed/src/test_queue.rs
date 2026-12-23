@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
-use netanvil_types::{ControllerView, HoldCommand, TestConfig, TlsConfig};
+use netanvil_serve::Token;
+use netanvil_types::{ControllerView, HoldCommand, SubmissionPolicy, TestConfig, TlsConfig};
 
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
@@ -17,6 +18,7 @@ use crate::coordinator::{
 };
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
+use crate::secrets::check_secrets;
 use crate::signal::HttpSignalPoller;
 use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
@@ -27,6 +29,7 @@ pub struct TestQueue {
     inner: Arc<Mutex<QueueInner>>,
     /// Tells the scheduler about a new test.
     added: Arc<tokio::sync::Notify>,
+    policy: Arc<SubmissionPolicy>,
 }
 
 struct QueueInner {
@@ -73,6 +76,10 @@ pub struct QueueConfig {
     pub workers: Vec<String>,
     /// Optional mTLS configuration for agent communication.
     pub tls: Option<TlsConfig>,
+    /// Sent to the agents, which may require it.
+    pub token: Option<Token>,
+    /// Send private keys for targets to the agents even without TLS.
+    pub allow_unencrypted_target_key: bool,
     /// External metrics URL for tests that do not have their own.
     pub external_metrics_url: Option<String>,
     /// External metrics field name for the same tests.
@@ -98,14 +105,20 @@ type Outcome = Result<DistributedTestResult, String>;
 impl TestQueue {
     /// Create a new test queue backed by the given result store. Continues with
     /// the tests that were queued when the leader last ended.
-    pub fn new(mut store: ResultStore) -> Self {
+    pub fn new(store: ResultStore) -> Self {
+        Self::with_policy(store, SubmissionPolicy::for_leader(None, true))
+    }
+
+    /// Same, but `policy` decides which tests are accepted by
+    /// [`enqueue`](Self::enqueue).
+    pub fn with_policy(mut store: ResultStore, policy: SubmissionPolicy) -> Self {
         let mut pending = VecDeque::new();
         for info in store.list().into_iter().filter(|i| !i.status.is_final()) {
             let Some(mut entry) = store.load_entry(&info.id) else {
                 continue;
             };
             let error = if entry.info.status == TestStatus::Queued {
-                match checked_config(entry.spec.clone()) {
+                match checked_config(entry.spec.clone(), &policy) {
                     Ok(config) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
                         pending.push_back(QueueEntry {
@@ -136,6 +149,7 @@ impl TestQueue {
                 store,
             })),
             added: Arc::default(),
+            policy: Arc::new(policy),
         };
         queue.added.notify_one();
         queue
@@ -144,7 +158,7 @@ impl TestQueue {
     /// Enqueue a test from a `TestSpec` (API path). Fails without queueing
     /// anything when the spec is not a valid test or cannot be stored.
     pub fn enqueue(&self, spec: TestSpec) -> Result<TestId, EnqueueError> {
-        let config = checked_config(spec.clone()).map_err(EnqueueError::Invalid)?;
+        let config = checked_config(spec.clone(), &self.policy).map_err(EnqueueError::Invalid)?;
         let summary = spec.summary();
         self.enqueue_inner(config, Some(spec), summary)
     }
@@ -323,20 +337,43 @@ impl TestQueue {
             let next = {
                 let inner = self.inner.lock().unwrap();
                 let next = inner.pending.front();
-                next.map(|entry| (entry.info.id.clone(), entry.config.clone()))
+                next.map(|e| (e.info.id.clone(), e.config.clone(), e.spec.is_some()))
             };
             match next {
-                Some((id, test)) => self.run_test(id, test, &config, &leader_id).await,
+                Some((id, mut test, submitted)) => {
+                    let artifacts = match submitted {
+                        true => self.policy.create_artifacts(&mut test),
+                        false => Ok(()),
+                    };
+                    match artifacts {
+                        Ok(()) => self.run_test(id, test, &config, &leader_id).await,
+                        Err(e) => self.fail_first(&id, e.to_string()),
+                    }
+                }
                 None => self.added.notified().await,
             }
+        }
+    }
+
+    /// The first test in the queue cannot be run.
+    fn fail_first(&self, id: &TestId, error: String) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.take_first(id) {
+            inner.finish(entry, TestStatus::Failed, None, Some(error));
         }
     }
 
     /// Run the first test in the queue.
     async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
         tracing::info!(test_id = %id, "starting queued test");
-        tracing::debug!(test_id = %id, config = ?own, "applying test config");
-        let mut coordinator = match HttpNodeClient::new(config.tls.as_ref()) {
+        if !config.allow_unencrypted_target_key {
+            // A token for the agents does not encrypt anything.
+            if let Err(e) = check_secrets(&own, config.tls.is_some()) {
+                return self.fail_first(&id, e);
+            }
+        }
+        let mut coordinator = match HttpNodeClient::new(config.tls.as_ref(), config.token.as_ref())
+        {
             Ok(client) => {
                 let test = TestRef {
                     test_id: id.0.clone(),
@@ -345,13 +382,7 @@ impl TestQueue {
                 let workers = config.workers.clone();
                 DistributedCoordinator::new(client, workers, own.clone(), test)
             }
-            Err(e) => {
-                let mut inner = self.inner.lock().unwrap();
-                if let Some(entry) = inner.take_first(&id) {
-                    inner.finish(entry, TestStatus::Failed, None, Some(e));
-                }
-                return;
-            }
+            Err(e) => return self.fail_first(&id, e),
         };
         let url = own.external_metrics_url.as_deref();
         let (url, field) = match url {
@@ -501,9 +532,10 @@ fn save(store: &mut ResultStore, entry: &StoredTestEntry) -> bool {
     }
 }
 
-fn checked_config(spec: TestSpec) -> Result<TestConfig, String> {
+fn checked_config(spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
     let config = spec.into_config().map_err(|e| e.to_string())?;
     config.validate().map_err(|e| e.to_string())?;
+    policy.check(&config).map_err(|e| e.to_string())?;
     Ok(config)
 }
 

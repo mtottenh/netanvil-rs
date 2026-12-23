@@ -29,8 +29,7 @@ impl Sysfs {
 
     /// All CPUs of the machine that are switched on.
     pub fn online_cpus(&self) -> std::io::Result<CpuSet> {
-        let path = self.root.join("cpu/online");
-        let cpus = parse_cpu_list(&fs::read_to_string(path)?);
+        let cpus = parse_cpu_list(&read(&self.root.join("cpu/online"))?);
         let cpus = cpus.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         Ok(cpus.into_iter().collect())
     }
@@ -65,17 +64,19 @@ impl Sysfs {
             BTreeMap::new()
         });
         problems.extend(add(&mut all, |cpu| self.l3(cpu), |cpu| &mut cpu.l3).err());
-        let nodes = self.nodes().and_then(|nodes| {
-            let node = |cpu| match &nodes {
-                None => Ok(None),
-                Some(nodes) => match nodes.get(&cpu) {
-                    Some(&node) => Ok(Some(node)),
-                    None => Err(format!("CPU {cpu} is not in any memory node")),
-                },
-            };
-            add(&mut all, node, |cpu| &mut cpu.node)
-        });
-        problems.extend(nodes.err());
+        match self.nodes() {
+            Ok(None) => {}
+            Ok(Some(nodes)) => {
+                let node = |cpu| Ok(nodes.get(&cpu).copied());
+                problems.extend(add(&mut all, node, |cpu| &mut cpu.node).err());
+                let ids = all.iter().map(|cpu| cpu.id);
+                let lost: CpuSet = ids.filter(|cpu| !nodes.contains_key(cpu)).collect();
+                if !lost.is_empty() {
+                    problems.push(format!("no memory node has CPUs {lost}"));
+                }
+            }
+            Err(problem) => problems.push(problem),
+        }
         problems.extend(add(&mut all, |cpu| self.package(cpu), |cpu| &mut cpu.package).err());
         Topology::new(all, threads, problems)
     }
@@ -149,22 +150,28 @@ impl Sysfs {
         }
     }
 
-    /// The memory node of each CPU. `None` if the kernel does not know about
-    /// nodes.
+    /// The memory node of each CPU. Those of a node that is offline have none.
+    /// `None` if the kernel does not know about nodes.
     fn nodes(&self) -> Fact<Option<BTreeMap<CpuId, NumaNodeId>>> {
         let Ok(entries) = fs::read_dir(self.root.join("node")) else {
             return Ok(None);
         };
-        let mut nodes = BTreeMap::new();
-        for entry in entries.flatten() {
+        let number = |entry: fs::DirEntry| -> Option<usize> {
             let name = entry.file_name();
-            let node = name.to_str().and_then(|name| name.strip_prefix("node"));
-            let Some(node) = node.and_then(|node| node.parse().ok()) else {
-                continue;
-            };
+            name.to_str()?.strip_prefix("node")?.parse().ok()
+        };
+        let mut numbers: Vec<_> = entries.flatten().filter_map(number).collect();
+        numbers.sort_unstable();
+        let mut nodes = BTreeMap::new();
+        for number in numbers {
+            let path = self.root.join(format!("node/node{number}/cpulist"));
             // Nodes that only have memory have an empty list.
-            let cpus = read_list(&entry.path().join("cpulist"))?.unwrap_or_default();
-            nodes.extend(cpus.into_iter().map(|cpu| (cpu, NumaNodeId(node))));
+            for cpu in read_list(&path)?.unwrap_or_default() {
+                if let Some(other) = nodes.insert(cpu, NumaNodeId(number)) {
+                    // The firmware of some machines is that broken.
+                    return Err(format!("CPU {cpu} is in memory nodes {other} and {number}"));
+                }
+            }
         }
         Ok(Some(nodes))
     }
@@ -197,9 +204,16 @@ fn add<T: Copy + PartialEq>(
     Ok(())
 }
 
+/// Without the end of the line. Some kernels add a NUL to it.
+fn read(path: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    let end = |c: char| c.is_whitespace() || c == '\0';
+    Ok(text.trim_matches(end).to_string())
+}
+
 fn read_if_exists(path: &Path) -> Fact<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text.trim().to_string())),
+    match read(path) {
+        Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }

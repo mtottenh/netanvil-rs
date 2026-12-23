@@ -304,6 +304,19 @@ mod tests {
         }
         let topology = files.sysfs().topology(&set(&[1, 9]));
         assert_eq!(topology, Machine::monolithic().topology_of(&[1, 9]));
+
+        // Some versions end lists with a NUL.
+        let files = Machine::monolithic().write();
+        for (file, list) in [
+            ("cpu/online", "0-15"),
+            ("cpu/cpu1/topology/core_cpus_list", "1,9"),
+            ("cpu/cpu1/cache/index1/shared_cpu_list", "0-15"),
+            ("node/node0/cpulist", "0-15"),
+        ] {
+            files.write(file, &format!("{list}\n\0"));
+        }
+        let topology = files.sysfs().topology(&set(&[1, 9]));
+        assert_eq!(topology, Machine::monolithic().topology_of(&[1, 9]));
     }
 
     /// Only what is wrong is unknown, but for all CPUs.
@@ -343,8 +356,20 @@ mod tests {
             assert!(topology.cpus().all(|cpu| cpu.l3 == L3::Unknown));
             assert!(topology.cpus().all(|cpu| cpu.core.is_some()));
         }
-        let topology = with("node/node0/cpulist", Some("0-8"), "CPU 9 is not in any");
+        let topology = with(
+            "node/node1/cpulist",
+            Some("9"),
+            "CPU 9 is in memory nodes 0 and 1",
+        );
         assert!(topology.cpus().all(|cpu| cpu.node.is_none()));
+        // A node that is offline takes nothing from the others.
+        let topology = with("node/node0/cpulist", Some("0-1,3-9,11-15"), "has CPUs 2,10");
+        let without: CpuSet = topology
+            .cpus()
+            .filter(|cpu| cpu.node.is_none())
+            .map(|cpu| cpu.id)
+            .collect();
+        assert_eq!(without, set(&[2, 10]));
         let package = "cpu/cpu9/topology/physical_package_id";
         let topology = with(package, Some("x"), "physical_package_id");
         assert!(topology.cpus().all(|cpu| cpu.package.is_none()));

@@ -26,6 +26,11 @@ fn share(descriptors: libc::rlim_t, workers: usize) -> usize {
     (descriptors / 2 / workers.max(1)).max(1)
 }
 
+/// How many file descriptors this process may have, if that is known.
+pub fn descriptor_limit() -> Option<u64> {
+    limit().ok().map(|limit| limit.rlim_cur)
+}
+
 /// Raise the soft limit on file descriptors to the hard limit. Returns the
 /// limit that applies from now on.
 ///

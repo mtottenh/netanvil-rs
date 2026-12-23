@@ -22,6 +22,7 @@
 //! # Ok::<(), netanvil_types::NetAnvilError>(())
 //! ```
 
+mod machine;
 mod plugin;
 mod prepare;
 

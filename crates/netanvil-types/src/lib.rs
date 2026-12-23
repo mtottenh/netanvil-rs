@@ -9,6 +9,7 @@ pub mod counts;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
+pub mod load;
 pub mod metrics;
 pub mod node;
 pub mod parse;
@@ -39,6 +40,7 @@ pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
+pub use load::PlannedLoad;
 pub use metrics::{
     ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
     SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,

@@ -1,8 +1,11 @@
 //! Runs the real binary the way a script does: what is on stdout, and what the
 //! exit code says.
 
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use netanvil_agent::AgentServer;
 use netanvil_test_servers::recording::{self, Recording};
@@ -515,6 +518,111 @@ fn redis_commands_and_passwords_reach_the_server_but_not_the_output() {
             }
             for output in [&ended.stdout, &ended.stderr] {
                 assert!(!output.contains("example-from"), "{output}");
+            }
+        }
+    }
+}
+
+/// What arrives on both sides of a proxy.
+#[derive(Default)]
+struct Traffic {
+    connections: AtomicU64,
+    to_server: AtomicU64,
+    to_client: AtomicU64,
+    /// Directions that are not over yet.
+    open: AtomicU64,
+}
+
+fn count(mut from: TcpStream, mut to: TcpStream, bytes: impl Fn(u64)) {
+    let mut buf = vec![0; 64 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buf) {
+        bytes(n as u64);
+        if to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
+}
+
+fn counting_proxy(server: SocketAddr) -> (SocketAddr, Arc<Traffic>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let traffic = Arc::new(Traffic::default());
+    let seen = traffic.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            let server = TcpStream::connect(server).unwrap();
+            seen.connections.fetch_add(1, SeqCst);
+            seen.open.fetch_add(2, SeqCst);
+            let (client2, server2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let (up, down) = (seen.clone(), seen.clone());
+            std::thread::spawn(move || {
+                count(client, server, |n| drop(up.to_server.fetch_add(n, SeqCst)));
+                up.open.fetch_sub(1, SeqCst);
+            });
+            std::thread::spawn(move || {
+                count(server2, client2, |n| {
+                    drop(down.to_client.fetch_add(n, SeqCst))
+                });
+                down.open.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    (addr, traffic)
+}
+
+/// Sizes used to be ignored in some modes, which then transferred nothing. What
+/// the client says it sent is no evidence.
+#[test]
+fn as_many_bytes_arrive_as_the_sizes_say() {
+    let _alone = alone();
+    let server = netanvil_test_servers::tcp::start_tcp_echo();
+    let agent = start_agent(None);
+    // Per request: the least and the most that has to arrive at the server and
+    // at the client.
+    for (args, up, down) in [
+        ("stream --request-size 3000", 3000..=3000, 0..=0),
+        ("stream", 65_535..=65_535, 0..=0),
+        ("stream --payload abcd", 4..=4, 0..=0),
+        (
+            "bidir --request-size 3000 --response-size 500",
+            3000..=3000,
+            500..=500,
+        ),
+        ("bidir", 65_535..=65_535, 65_535..=65_535),
+        ("maerts", 0..=0, 65_535..=65_535),
+        ("rr --request-size uniform:100,200", 100..=206, 100..=206),
+        ("crr --request-size 7", 7..=7, 7..=7),
+    ] {
+        for how in ["test".into(), format!("leader --workers {agent}")] {
+            let (addr, traffic) = counting_proxy(server.addr);
+            let args = format!(
+                "{how} --url tcp://{addr} --rps 20 --duration 1s --cores 1 --output json \
+                 --mode {args}"
+            );
+            let ended = run(&args);
+            assert_eq!(ended.code, 0, "{args}: {}", ended.stderr);
+            let result = ended.json();
+            assert_eq!(result["total_errors"], 0, "{args}: {result}");
+            let requests = result["total_requests"].as_u64().unwrap();
+            assert!(requests > 10, "{args}: {result}");
+
+            // An agent closes its connections a moment after the result.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while traffic.open.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // At the start of a connection is a header.
+            let headers = 10 * traffic.connections.load(SeqCst);
+            let sent = traffic.to_server.load(SeqCst) - headers;
+            let received = traffic.to_client.load(SeqCst);
+            let expected = up.start() * requests..=up.end() * requests;
+            assert!(expected.contains(&sent), "{args}: {sent}, not {expected:?}");
+            let least = down.start() * requests;
+            assert!(received >= least, "{args}: {received}, not {least}");
+            if *down.end() == 0 {
+                assert_eq!(received, 0, "{args}");
             }
         }
     }

@@ -183,6 +183,15 @@ pub enum ProtocolConfig {
         /// Default args if no plugin specified.
         args: Vec<String>,
     },
+    /// PROTOTYPE: a named Rust scenario compiled into the agent binary.
+    Scenario {
+        name: String,
+        #[serde(default)]
+        params: serde_json::Value,
+        /// Build fingerprint the leader expects. None = do not check.
+        #[serde(default)]
+        fingerprint: Option<String>,
+    },
 }
 
 /// Plugin configuration embedded in TestConfig.

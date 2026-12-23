@@ -36,6 +36,27 @@ pub struct IoWorkerConfig {
 /// runtime every ~50μs to ensure I/O completions are processed.
 pub async fn io_worker_loop<G, T, E, M>(
     config: IoWorkerConfig,
+    generator: G,
+    transformer: Rc<T>,
+    executor: Rc<E>,
+    metrics: Rc<M>,
+    event_recorder: Rc<dyn EventRecorder>,
+    in_flight_limit: Rc<crate::in_flight::InFlightLimit>,
+) where
+    G: RequestGenerator,
+    T: RequestTransformer<Spec = G::Spec> + 'static,
+    E: RequestExecutor<Spec = G::Spec> + 'static,
+    M: MetricsCollector + 'static,
+{
+    io_worker_loop_on::<crate::worker_rt::Compio, _, _, _, _>(
+        config, generator, transformer, executor, metrics, event_recorder, in_flight_limit,
+    )
+    .await
+}
+
+/// Worker loop, generic over the async runtime.
+pub async fn io_worker_loop_on<R: crate::worker_rt::WorkerRuntime, G, T, E, M>(
+    config: IoWorkerConfig,
     mut generator: G,
     transformer: Rc<T>,
     executor: Rc<E>,
@@ -98,7 +119,7 @@ pub async fn io_worker_loop<G, T, E, M>(
 
         tracing::trace!(core_id, ?msg, "received message from timer thread");
 
-        if !handle_message(
+        if !handle_message::<R, _, _, _, _>(
             msg,
             &mut generator,
             &transformer,
@@ -130,7 +151,7 @@ pub async fn io_worker_loop<G, T, E, M>(
                 }
             }
 
-            if !handle_message(
+            if !handle_message::<R, _, _, _, _>(
                 msg,
                 &mut generator,
                 &transformer,
@@ -161,7 +182,7 @@ pub async fn io_worker_loop<G, T, E, M>(
             }
 
             if last_yield.elapsed() > Duration::from_micros(50) {
-                compio::time::sleep(Duration::ZERO).await;
+                R::yield_now().await;
                 last_yield = Instant::now();
             }
         }
@@ -197,7 +218,7 @@ pub async fn io_worker_loop<G, T, E, M>(
     // Skip this when graceful_shutdown is false (-nowait mode).
     if graceful_shutdown {
         tracing::debug!(core_id, "yielding to let spawned tasks complete");
-        compio::time::sleep(Duration::from_millis(50)).await;
+        R::sleep(Duration::from_millis(50)).await;
     }
 
     // Final drain of responses from in-flight tasks that completed during shutdown.
@@ -229,7 +250,7 @@ pub async fn io_worker_loop<G, T, E, M>(
 /// Handle a single ScheduledRequest message.
 ///
 /// Returns `true` to continue, `false` to stop the worker.
-fn handle_message<G, T, E, M>(
+fn handle_message<R: crate::worker_rt::WorkerRuntime, G, T, E, M>(
     msg: ScheduledRequest,
     generator: &mut G,
     transformer: &Rc<T>,
@@ -290,7 +311,7 @@ where
             let met = metrics.clone();
             let evt = event_recorder.clone();
             let resp_tx = response_tx.clone();
-            compio::runtime::spawn(async move {
+            R::spawn_local(async move {
                 let result = exec.execute(&spec, &context).await;
                 met.record(&result);
                 evt.record(&result);
@@ -298,8 +319,7 @@ where
                     let _ = tx.try_send(result); // drop on backpressure
                 }
                 drop(permit); // release in-flight slot
-            })
-            .detach();
+            });
 
             true
         }

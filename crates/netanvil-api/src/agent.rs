@@ -29,9 +29,17 @@ use netanvil_types::{
 use crate::handlers;
 use crate::types::*;
 
+/// PROTOTYPE: hooks handed to a registered scenario runner.
+pub struct RunHooks { pub commands: flume::Receiver<WorkerCommand>, pub ready: flume::Sender<()>, pub state: SharedState }
+pub type ScenarioRunner = Arc<dyn Fn(TestConfig, serde_json::Value, RunHooks) -> netanvil_types::Result<TestResult> + Send + Sync>;
+#[derive(Clone, Default)]
+pub struct Registry { pub fingerprint: String, pub scenarios: std::collections::BTreeMap<String, ScenarioRunner> }
+impl std::fmt::Debug for Registry { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Registry") } }
+
 /// Internal state for agent lifecycle.
 #[derive(Debug)]
 struct AgentInner {
+    registry: Registry,
     node_id: NodeId,
     listen_addr: String,
     cores: usize,
@@ -106,6 +114,8 @@ impl AgentServer {
             inner,
         })
     }
+
+    pub fn set_registry(&self, r: Registry) { self.inner.lock().unwrap().registry = r; }
 
     /// Set a plain HTTP port for Prometheus metrics scraping.
     /// Only meaningful when running in TLS mode — in plain HTTP mode,
@@ -484,6 +494,7 @@ fn make_inner(bind_addr: &str, cores: usize, node_id: Option<String>) -> Arc<Mut
         shared_state: SharedState::new(),
         command_tx: None,
         last_result: None,
+        registry: Registry::default(),
     }))
 }
 
@@ -521,8 +532,16 @@ fn start_test_spawn(
     inner: &Arc<Mutex<AgentInner>>,
     mut test_config: TestConfig,
 ) -> Result<flume::Receiver<()>, String> {
+    let mut scenario: Option<(ScenarioRunner, serde_json::Value)> = None;
     let (cmd_rx, shared_state) = {
         let mut agent = inner.lock().unwrap();
+        if let Some(netanvil_types::ProtocolConfig::Scenario { name, params, fingerprint }) = &test_config.protocol {
+            if fingerprint.as_ref().is_some_and(|f| *f != agent.registry.fingerprint) {
+                return Err(format!("scenario build mismatch: leader {} agent {}", fingerprint.as_ref().unwrap(), agent.registry.fingerprint));
+            }
+            let run = agent.registry.scenarios.get(name).cloned().ok_or_else(|| format!("unknown scenario '{name}', have {:?}", agent.registry.scenarios.keys()))?;
+            scenario = Some((run, params.clone()));
+        }
         if agent.state == NodeState::Running {
             return Err("test already running".into());
         }
@@ -554,9 +573,14 @@ fn start_test_spawn(
     std::thread::Builder::new()
         .name("netanvil-agent-test".into())
         .spawn(move || {
+            let mut scenario = scenario;
             let progress_state = shared_state.clone();
 
             let result = match protocol {
+                Some(netanvil_types::ProtocolConfig::Scenario { .. }) => {
+                    let (run, params) = scenario.take().expect("checked above");
+                    run(test_config, params, RunHooks { commands: cmd_rx, ready: ready_tx, state: progress_state })
+                }
                 Some(netanvil_types::ProtocolConfig::Tcp {
                     mode,
                     payload_hex,

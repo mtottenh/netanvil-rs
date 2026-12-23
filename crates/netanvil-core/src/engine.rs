@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use crate::coordinator::Coordinator;
 use crate::generator::SimpleGenerator;
 use crate::handle::IoWorkerHandle;
-use crate::io_worker::io_worker_loop;
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::timer_thread::{self, TimerThreadHandle, FIRE_CHANNEL_CAPACITY};
@@ -353,7 +352,12 @@ where
 
     /// Build and run the test. Blocks until completion.
     pub fn run(self) -> netanvil_types::Result<TestResult> {
-        run_test_core(
+        self.run_on::<crate::worker_rt::Compio>()
+    }
+
+    /// Like `run`, with the worker loop on another runtime.
+    pub fn run_on<R: crate::worker_rt::WorkerRuntime>(self) -> netanvil_types::Result<TestResult> {
+        run_test_core::<R, _, _>(
             self.config,
             self.executor_factory,
             self.generator_factory,
@@ -423,7 +427,7 @@ where
         }
     };
 
-    run_test_core(
+    run_test_core::<crate::worker_rt::Compio, _, _>(
         config,
         executor_factory,
         gen_factory,
@@ -441,7 +445,7 @@ where
 /// All factories are required (non-optional). The HTTP-specific `run_test_impl`
 /// fills in defaults before calling this. Non-HTTP protocols (TCP, UDP, QUIC)
 /// call this directly via `GenericTestBuilder`.
-fn run_test_core<E, F>(
+fn run_test_core<R, E, F>(
     config: TestConfig,
     executor_factory: F,
     generator_factory: crate::GenericGeneratorFactory<E::Spec>,
@@ -453,6 +457,7 @@ fn run_test_core<E, F>(
     ready_tx: Option<flume::Sender<()>>,
 ) -> netanvil_types::Result<TestResult>
 where
+    R: crate::worker_rt::WorkerRuntime,
     E: RequestExecutor + 'static,
     F: Fn(Option<netanvil_types::HealthCounters>) -> E + Send + 'static,
 {
@@ -620,8 +625,7 @@ where
                     &*(event_recorder_factory_ptr as *const Option<crate::EventRecorderFactory>)
                 };
 
-                let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-                rt.block_on(async {
+                R::block_on(async {
                     let generator = generator_factory(core_id);
                     let transformer = transformer_factory(core_id);
 
@@ -659,7 +663,7 @@ where
                     let in_flight_limit =
                         Rc::new(crate::in_flight::InFlightLimit::new(in_flight_cap));
 
-                    io_worker_loop(
+                    crate::io_worker::io_worker_loop_on::<R, _, _, _, _>(
                         crate::io_worker::IoWorkerConfig {
                             fire_rx,
                             metrics_tx,

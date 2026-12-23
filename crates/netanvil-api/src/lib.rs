@@ -13,7 +13,7 @@ pub mod server;
 pub mod tls;
 pub mod types;
 
-pub use agent::AgentServer;
+pub use agent::{AgentServer, Registry, RunHooks, ScenarioRunner};
 pub use identity::{CertExtractingAcceptor, ClientIdentity, SanVerifierLayer};
 pub use server::ControlServer;
 pub use tls::{build_client_config, build_server_config};

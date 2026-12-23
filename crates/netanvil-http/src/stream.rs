@@ -10,6 +10,7 @@
 use std::cell::Cell;
 use std::future::Future;
 use std::io::{self, IoSlice};
+use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{ready, Context, Poll};
@@ -60,11 +61,48 @@ impl SocketReader {
 /// The reader comes back with the result of its operation.
 type FinishedRead = (SocketReader, BufResult<usize, Vec<u8>>);
 
+/// Tells whether the server has closed a connection, for as long as the
+/// connection has a socket.
+#[derive(Clone)]
+pub(crate) struct Peer(pub(crate) Rc<Cell<Option<RawFd>>>);
+
+impl Peer {
+    /// Ask the kernel. What compio knows is as old as the last turn of the event
+    /// loop.
+    pub(crate) fn has_closed(&self) -> bool {
+        let Some(fd) = self.0.get() else {
+            return true;
+        };
+        let mut poll = libc::pollfd {
+            fd,
+            // Unlike reading, this also works behind data that has not been
+            // read, such as the goodbye of TLS.
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid entry. The descriptor is open: the stream
+        // that owns the socket takes it out of here when it is dropped.
+        unsafe { libc::poll(&mut poll, 1, 0) == 1 }
+    }
+}
+
+/// Clears the descriptor when the stream is dropped.
+struct PeerOwner(Peer);
+
+impl Drop for PeerOwner {
+    fn drop(&mut self) {
+        self.0 .0.set(None);
+    }
+}
+
 /// A TCP socket as a poll-based stream.
 ///
 /// Every operation owns what it needs, so nothing here refers to itself, and
 /// dropping the stream cancels whatever is in progress.
 pub(crate) struct SocketIo {
+    /// First, so that it is cleared before the socket is closed.
+    peer: PeerOwner,
+
     reader: Option<SocketReader>,
     read_buf: Vec<u8>,
     read_pos: usize,
@@ -83,6 +121,7 @@ pub(crate) struct SocketIo {
 impl SocketIo {
     pub(crate) fn new(reader: SocketReader, writer: TcpStream) -> Self {
         Self {
+            peer: PeerOwner(Peer(Rc::new(Cell::new(Some(writer.as_raw_fd()))))),
             reader: Some(reader),
             read_buf: Vec::with_capacity(MIN_READ),
             read_pos: 0,
@@ -273,6 +312,14 @@ impl HttpStream {
         self.written.clone()
     }
 
+    pub(crate) fn peer(&self) -> Peer {
+        let io = match &self.transport {
+            Transport::Plain(io) => io,
+            Transport::Tls(stream) => stream.get_ref().0,
+        };
+        io.peer.0.clone()
+    }
+
     fn count(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
         if let Poll::Ready(Ok(n)) = &result {
             self.written.set(self.written.get() + *n as u64);
@@ -390,5 +437,18 @@ mod tests {
         io.close().await.unwrap();
         drop(io);
         assert!(received.join().unwrap() == data);
+    }
+
+    #[test]
+    fn a_closed_peer_is_noticed_behind_unread_data() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let peer = Peer(Rc::new(Cell::new(Some(client.as_raw_fd()))));
+        assert!(!peer.has_closed());
+        std::io::Write::write_all(&mut server, b"goodbye").unwrap();
+        assert!(!peer.has_closed(), "it only sent something");
+        drop(server);
+        assert!(peer.has_closed());
     }
 }

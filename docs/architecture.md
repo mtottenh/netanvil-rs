@@ -53,6 +53,16 @@ Requests that need the same host name at the same time share one lookup. HTTP/1.
 recently used first. All HTTP/2 requests of a core to one target share one
 connection.
 
+A server may close a kept connection at any time. A request that finds it closed
+moves to another connection, and the user does not notice. This holds even if the
+worker was too busy to learn of the close: before a connection is used that was
+idle for a millisecond or more, the kernel is asked. That costs about 0.14 us of
+CPU time. What remains is the case where the close and the request pass each
+other on the network, or within that millisecond. The request then fails with
+`connection closed before message completed`. It is not repeated, because the
+server may have acted on it. A server that announces the end of a connection with
+`Connection: close` avoids this.
+
 compio comes from a fork with linked SQE support for io_uring (see the
 `[patch.crates-io]` section in the workspace `Cargo.toml`), which
 `netanvil-test-server` uses.

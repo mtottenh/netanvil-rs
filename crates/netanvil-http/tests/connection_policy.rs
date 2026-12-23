@@ -3,6 +3,7 @@
 mod common;
 
 use std::io::Write;
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -223,6 +224,76 @@ fn a_repeated_request_is_counted_on_its_new_connection() {
         }
     });
     assert_eq!(*log.lock().unwrap(), [(0, false), (1, false), (1, true)]);
+}
+
+/// Forwards connections to `server`, until told to close them.
+struct Relay {
+    addr: SocketAddr,
+    clients: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Relay {
+    fn to(server: SocketAddr) -> Self {
+        let clients = Arc::new(Mutex::new(vec![]));
+        let list = clients.clone();
+        let relay = raw_server(move |_, client| {
+            list.lock().unwrap().push(client.try_clone().unwrap());
+            let upstream = TcpStream::connect(server).unwrap();
+            let copy = |mut from: TcpStream, mut to: TcpStream| {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Both);
+            };
+            let (from, to) = (upstream.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || copy(from, to));
+            copy(client, upstream);
+        });
+        Self {
+            addr: relay.addr,
+            clients,
+        }
+    }
+
+    fn hang_up(&self) {
+        for client in self.clients.lock().unwrap().drain(..) {
+            client.shutdown(Shutdown::Both).unwrap();
+        }
+    }
+}
+
+/// A worker that was held up does not know yet that the server has closed an
+/// idle connection. That must not cost a request.
+#[test]
+fn requests_do_not_fail_on_connections_closed_while_the_client_was_held_up() {
+    let certs = Certs::new();
+    for (https, version) in [
+        (false, HttpVersion::Http1),
+        (true, HttpVersion::Http1),
+        (false, HttpVersion::Http2c),
+        (true, HttpVersion::Http2),
+    ] {
+        let tls = https.then(|| certs.server(&["h2", "http/1.1"]));
+        let server = hello_server(tls);
+        let relay = Relay::to(server.addr);
+        let scheme = if https { "https" } else { "http" };
+        let spec = get(&format!("{scheme}://localhost:{}/", relay.addr.port()));
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                http_version: version,
+                tls: certs.client(),
+                request_timeout: Duration::from_secs(10),
+                ..Default::default()
+            });
+            for connections in 1..=5 {
+                let result = send(&executor, spec.clone()).await;
+                assert!(result.error.is_none(), "{scheme} {version:?}: {result:?}");
+                assert_eq!(server.accepted(), connections, "{scheme} {version:?}");
+                // Back to the pool.
+                sleep_ms(20).await;
+                relay.hang_up();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
 }
 
 // --- HTTP/2 ---

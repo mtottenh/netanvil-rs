@@ -187,7 +187,8 @@ reported duration and rates cover only the time after the warmup.
 Each tick, and once for the whole test, the load is assessed:
 
 - **Client**: requests are not dispatched at the target rate, are dropped before
-  a worker takes them, start late, or fail inside the client. Or there are too
+  a worker takes them, start late (more than just a few), or fail inside the
+  client. Or there are too
   few connections for all requests that wait for an answer, which can also be the
   fault of a server that does not answer. Or a worker does not report any more,
   because a plugin call does not return. `client_signals` tells which. Except for
@@ -278,8 +279,9 @@ faster. So:
   than 1% are like that, the p99 lies among them, and a p99 constraint is
   violated however fast the others are. Requests that were turned down
   (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
-  many are acceptable is up to error rate constraints. But when all are turned
-  down, no latency limit is met. `NotIssued` says nothing about the target.
+  many are acceptable is up to error rate constraints. But when more than half of
+  all requests fail, no latency limit is met: otherwise the few that are served
+  quickly would let the rate grow without end. `NotIssued` says nothing about the target.
   `Outcome::latency_evidence()` decides this for each outcome.
 
 The two histograms answer different questions:

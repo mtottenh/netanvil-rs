@@ -135,8 +135,10 @@ fn internal(
 ///
 /// Requests that the target turned down, with an error or by refusing the
 /// connection, are left out, because a test can allow for some of them with an
-/// `ErrorRate` constraint. But a target that turns down all of them does not meet
-/// any limit either. Requests that never involved the target do not count at all.
+/// `ErrorRate` constraint. But a target that turns down most of them does not
+/// meet any limit either: a typical request gets no service at all, and the
+/// latency of the few others would let the rate grow without end. Requests that
+/// never involved the target do not count at all.
 fn latency_ms(
     ctx: &EvalContext,
     recorded_ns: Option<u64>,
@@ -147,8 +149,9 @@ fn latency_ms(
     let total = s.total_requests.saturating_sub(s.not_issued_count);
     if total > 0 {
         let tail = 1.0 - quantile;
-        let failed = match s.total_errors >= s.total_requests {
-            true => total,
+        let without_service = s.total_errors.saturating_sub(s.not_issued_count);
+        let failed = match without_service > total / 2 {
+            true => without_service,
             false => s.unanswered_count,
         };
         let (failed, total) = (failed as f64, total as f64);
@@ -251,7 +254,9 @@ mod tests {
         assert_eq!(p99(300, 300, Some(10)), Reading::Value(f64::INFINITY));
         // Answers that are errors are a matter for an error rate constraint...
         assert_eq!(p99(300, 0, Some(10)), Reading::Value(10.0));
-        // ...unless there is nothing else.
+        assert_eq!(p99(5_000, 0, Some(10)), Reading::Value(10.0));
+        // ...unless there is little else.
+        assert_eq!(p99(5_001, 0, Some(10)), Reading::Value(f64::INFINITY));
         assert_eq!(p99(10_000, 0, None), Reading::Value(f64::INFINITY));
     }
 

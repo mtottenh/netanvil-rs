@@ -438,6 +438,8 @@ fn a_target_that_stops_answering_does_not_look_fast() {
         ("some without a connection", &no_connection, 0.2),
         ("all without a connection", &no_connection, 1.0),
         ("some given up", &given_up, 0.2),
+        ("most refused", &refused, 0.8),
+        ("most answered with an error", &overloaded, 0.8),
         ("all answered with an error", &overloaded, 1.0),
     ] {
         // Nothing but the latency is limited.

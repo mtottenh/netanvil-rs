@@ -198,6 +198,14 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
             400,
             "Lua",
         ),
+        (
+            TestConfig {
+                control_interval: Duration::from_millis(999),
+                ..good.clone()
+            },
+            400,
+            "control_interval",
+        ),
     ] {
         let (actual, error) = agent.start_test(&bad);
         assert_eq!(actual, status, "{error}");

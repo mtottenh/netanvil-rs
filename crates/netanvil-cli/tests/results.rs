@@ -289,6 +289,14 @@ fn arguments_that_would_be_ignored_or_cannot_work_are_wrong() {
             format!("test --external-metrics-url https://127.0.0.1:1/ {field}"),
             "only http:// is supported",
         ),
+        (
+            "test --control-interval 999ms".into(),
+            "control_interval must be between 1s and 60s",
+        ),
+        (
+            "leader --workers 127.0.0.1:1 --control-interval 999ms".into(),
+            "control_interval must be between 1s and 60s",
+        ),
     ] {
         let ended = run(&format!(
             "{command} --url http://{} --output json",

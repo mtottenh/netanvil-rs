@@ -21,7 +21,7 @@ fn config(target: impl Into<String>) -> TestConfig {
         duration: Duration::from_secs(1),
         rate: RateConfig::Static { rps: 20.0 },
         num_cores: 1,
-        control_interval: Duration::from_millis(200),
+        control_interval: Duration::from_secs(1),
         ..Default::default()
     }
 }

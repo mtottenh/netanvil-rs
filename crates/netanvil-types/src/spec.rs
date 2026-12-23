@@ -123,7 +123,7 @@ pub struct TestSpec {
     #[serde(default)]
     pub control_trace: Option<String>,
 
-    /// How often the rate is adjusted. Default: "3s".
+    /// How often the rate is adjusted, "1s" to "60s". Default: "3s".
     #[serde(default = "default_control_interval")]
     pub control_interval: String,
 

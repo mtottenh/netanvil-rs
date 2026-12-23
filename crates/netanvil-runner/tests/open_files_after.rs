@@ -23,7 +23,7 @@ fn finished_http_tests_leave_no_open_files() {
             duration: Duration::from_millis(500),
             rate: RateConfig::Static { rps: 100.0 },
             num_cores: 2,
-            control_interval: Duration::from_millis(100),
+            control_interval: Duration::from_secs(1),
             connections: ConnectionConfig {
                 connection_policy,
                 ..Default::default()

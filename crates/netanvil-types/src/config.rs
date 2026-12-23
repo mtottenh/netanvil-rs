@@ -45,8 +45,8 @@ pub struct TestConfig {
     pub num_cores: usize,
     /// Connection settings
     pub connections: ConnectionConfig,
-    /// How often the coordinator runs its control loop.
-    /// Minimum 1 second. Default 3 seconds ([`POLICY_TICK`]).
+    /// How often the coordinator runs its control loop: every 1 to 60 seconds.
+    /// Default: 3 seconds ([`POLICY_TICK`]).
     /// `metrics_interval` is derived internally as `control_interval / 2`.
     pub control_interval: Duration,
     /// HTTP status codes >= this threshold count as errors in metrics.

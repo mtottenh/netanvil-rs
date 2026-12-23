@@ -7,7 +7,7 @@ netanvil-rate-control - rate control modes for netanvil-cli
 # DESCRIPTION
 
 *netanvil-cli* supports three rate control modes, selected via *--rate-mode*.
-Each mode decides, at every control interval (default 3s, minimum 1s), how many
+Each mode decides, at every control interval (default 3s), how many
 requests-per-second the I/O workers should target for the next interval. This
 page documents the conceptual model and all rate-related flags; see
 *netanvil-cli-test*(1) and *netanvil-cli-leader*(1) for the per-command
@@ -52,7 +52,7 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 	Default: _constant_.
 
 *--control-interval* _DURATION_
-	How often the rate is adjusted, at least 1s. Default: _3s_.
+	How often the rate is adjusted, from 1s to 60s. Default: _3s_.
 
 *--rate-config* _FILE_
 	Load a complete rate configuration from a JSON file. The file should

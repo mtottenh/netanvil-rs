@@ -72,6 +72,8 @@ These were ignored and are errors now:
   together with a plugin that generates them.
 - `--plugin-type` without `--plugin`, and `--event-sample-rate` without
   `--event-log-dir`.
+- A `--control-interval` below one second. `test` and agents used one second instead,
+  only `leader` used the value.
 - Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
@@ -111,6 +113,7 @@ they are, and `get` is not `GET` for a server.
     without one, nothing of the payload would be sent.
   - UDP: `max_sockets`, and a `loss_timeout` other than 1 second, with `sequenced`
     matching or without `expect_response`.
+- A `control_interval` below one second is refused as well.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
   leader and `netanvil-cli test` do.
 - The leader daemon removes passwords and private keys from the tests that older

@@ -89,7 +89,7 @@ graph TB
 ```
 
 The **coordinator** runs on the main thread as a synchronous loop with one tick
-per control interval (at least 1 second). Each tick it drains metrics snapshots from workers, feeds a
+per control interval (1 to 60 seconds). Each tick it drains metrics snapshots from workers, feeds a
 `MetricsSummary` to the rate controller, and sends the resulting target RPS to
 the timer thread. It also handles external commands (from the control API or
 distributed leader) and computes saturation assessments. The coordinator holds

@@ -5,6 +5,7 @@
 //! with the same message. Checks that need the network, the file system or a
 //! plugin runtime happen when the runner prepares the test.
 
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use crate::config::{
@@ -20,9 +21,12 @@ use crate::tcp_spec::{TcpFraming, TcpTestMode};
 /// enough that adding it to an `Instant` cannot overflow.
 const MAX_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
-/// The coordinator reacts to commands once per interval, so this is also the
-/// longest that stopping a test can take.
-const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60);
+/// The control intervals that a test may have. Agents report on windows of one
+/// second, so a leader would find nothing new more often than that. The upper
+/// limit is there because the progress and metrics of a running test are only
+/// updated once per interval.
+const CONTROL_INTERVALS: RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(60);
 
 /// Threads are pinned with `cpu_set_t`, which has room for 1024 CPUs. Some are
 /// left for the timer and coordinator threads.
@@ -87,10 +91,11 @@ impl TestConfig {
             );
         }
         check_duration("duration", self.duration)?;
-        check_duration("control_interval", self.control_interval)?;
-        if self.control_interval > MAX_CONTROL_INTERVAL {
+        if !CONTROL_INTERVALS.contains(&self.control_interval) {
             return fail(format!(
-                "control_interval must not exceed {MAX_CONTROL_INTERVAL:?}, got {:?}",
+                "control_interval must be between {:?} and {:?}, got {:?}",
+                CONTROL_INTERVALS.start(),
+                CONTROL_INTERVALS.end(),
                 self.control_interval
             ));
         }
@@ -718,17 +723,18 @@ mod tests {
         rejects(with(|c| c.duration = Duration::ZERO), "duration");
         rejects(with(|c| c.duration = Duration::MAX), "duration");
         rejects(
-            with(|c| c.control_interval = Duration::ZERO),
-            "control_interval",
-        );
-        rejects(
             with(|c| c.connections.request_timeout = Some(Duration::ZERO)),
             "request_timeout",
         );
-        rejects(
-            with(|c| c.control_interval = Duration::from_secs(300_000_000)),
-            "control_interval",
-        );
+        for millis in [0, 999, 60_001, 300_000_000_000] {
+            rejects(
+                with(|c| c.control_interval = Duration::from_millis(millis)),
+                "control_interval must be between 1s and 60s",
+            );
+        }
+        for secs in [1, 60] {
+            with(|c| c.control_interval = Duration::from_secs(secs)).unwrap();
+        }
         rejects(with(|c| c.num_cores = 100_000), "num_cores");
         rejects(
             with(|c| c.warmup_duration = Some(c.duration)),

@@ -114,6 +114,54 @@ fn a_short_outage_at_any_time_does_not_stop_the_tuning() {
     }
 }
 
+/// A metric that is the same at any rate up to 1000 rps, and then rises either a
+/// lot or steeply. With this many percent of its target at first, and noise.
+#[test]
+fn autotuning_ends_if_the_metric_shows_nothing_until_the_target_is_near() {
+    for (base, rises_to, noise, lag, dt, settled_after) in [
+        // It looks as if the metric does not depend on the rate.
+        (80.0, Some(600.0), 0.1, 0.0, 1.0, 600.0),
+        // The step ends where the metric is flat.
+        (60.0, Some(600.0), 0.0, 10.0, 1.0, 300.0),
+        // The step tests are interrupted by noise.
+        (60.0, None, 0.3, 0.0, 1.0, 500.0),
+    ] {
+        let mut random = Noise(if rises_to.is_some() { 9 } else { 7 });
+        let mut sim = Loop::new(p99_setpoint(100.0, json!({})), dt, 120.0);
+        let mut value = base;
+        let mut tuned_at = f64::MAX;
+        let mut result = Vec::new();
+        while result.len() < (1500.0 / dt) as usize {
+            result.extend(sim.run(30.0, |_, rate, dt| {
+                let end = match rises_to {
+                    _ if rate < 1000.0 => base,
+                    Some(end) => end,
+                    None => base * (rate / 1000.0).powi(6),
+                };
+                let follow = if lag > 0.0 {
+                    1.0 - f64::exp(-dt / lag)
+                } else {
+                    1.0
+                };
+                value += (end - value) * follow;
+                with_p99(window(rate, dt), value * (noise * random.next()).exp())
+            }));
+            let info = sim.controller.controller_info();
+            if info.params["constraints"][2]["state"]["tuning"] == 0.0 {
+                tuned_at = tuned_at.min(result.len() as f64 * dt);
+            }
+        }
+        let case = format!("{base} to {rises_to:?}, noise {noise}, lag {lag} s");
+        assert!(
+            tuned_at <= settled_after,
+            "{case}: tuned after {tuned_at} s"
+        );
+        let late = after(&result, 1100.0);
+        assert_between(&format!("{case}: mean"), mean(&late), 940.0, 1130.0);
+        assert_between(&format!("{case}: lowest"), lowest(&late), 850.0, 1130.0);
+    }
+}
+
 /// As recommended in netanvil-rate-control(7).
 #[test]
 fn the_recommended_gains_are_steady_on_queues() {

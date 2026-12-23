@@ -169,6 +169,50 @@ fn one_event_that_shows_in_several_metrics_leads_to_one_cut() {
     }
 }
 
+/// The number of cuts if `load` has these values and then the last one for good.
+fn cuts_with_loads(limit: Value, extra: Value, loads: &[f64]) -> usize {
+    let mut sim = controller(load_limit(limit), 1000.0, extra, 3.0);
+    let run = sim.run(60.0, |t, rate, dt| {
+        let window = (t / 3.0) as usize;
+        with_load(rate, dt, loads[window.min(loads.len() - 1)])
+    });
+    number_of_cuts(&run)
+}
+
+#[test]
+fn a_very_bad_window_counts_at_once_only_after_another_bad_one() {
+    let limit = json!({ "persistence": 5, "smoother": { "type": "Median", "size": 3 } });
+    let cuts = |loads: &[f64]| cuts_with_loads(limit.clone(), json!({ "floor": null }), loads);
+    assert_eq!(cuts(&[120.0, 90.0, 500.0, 50.0]), 0);
+    assert_eq!(cuts(&[50.0, 50.0, 120.0, 500.0, 50.0]), 1);
+}
+
+#[test]
+fn there_is_no_other_cut_when_only_the_smoothing_remembers_the_trouble() {
+    let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.1 } });
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(3.0) } });
+    assert_eq!(cuts_with_loads(limit, extra, &[900.0, 50.0]), 1);
+}
+
+#[test]
+fn a_metric_that_was_bad_at_the_last_cut_did_not_get_worse_since() {
+    let limit = |name: &str| {
+        let smoother = json!({ "smoother": { "type": "None" } });
+        threshold(name, json!({ "name": name }), 100.0, smoother)
+    };
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    for names in [["load", "other"], ["other", "load"]] {
+        let limits = json!([limit(names[0]), limit(names[1])]);
+        let mut sim = controller(limits, 1000.0, extra.clone(), 3.0);
+        let run = sim.run(27.0, |_, rate, dt| {
+            let mut m = with_load(rate, dt, 400.0);
+            m.external_signals.push(("other".into(), 900.0));
+            m
+        });
+        assert_eq!(number_of_cuts(&run), 1, "{names:?}");
+    }
+}
+
 #[test]
 fn failures_before_a_cut_do_not_cause_another() {
     let mut c = threshold("x", json!("TimeoutFraction"), 0.01, json!({}));

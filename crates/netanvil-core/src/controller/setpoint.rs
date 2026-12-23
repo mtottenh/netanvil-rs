@@ -74,9 +74,6 @@ const MAX_OVERSHOOT: f64 = 10.0;
 /// Where to go after an overshoot, relative to the rate that is estimated to
 /// have hit the target.
 const BELOW_CROSSING: f64 = 0.95;
-/// Two overshoots at rates that differ by less than this are the same one again:
-/// below that rate the metric does not show that it is near.
-const SAME_CROSSING: f64 = 0.15;
 /// Part of the way to the target below which a metric is as good as it gets.
 const SATURATED: f64 = 0.1;
 /// That is only known if it was measured at a rate this much lower.
@@ -172,8 +169,6 @@ struct Overshoot {
     peak: f64,
     /// Requests got no answer at all.
     unanswered: bool,
-    /// Longest p99 meanwhile.
-    latency: Duration,
     /// Median of the latest windows. The configured smoothing may be slow, which
     /// would add to the measured delay.
     recent: Smoother,
@@ -564,7 +559,6 @@ impl SetpointConstraint {
                 wait: delay * 2,
                 peak: 0.0,
                 unanswered: false,
-                latency: Duration::ZERO,
                 recent: Smoother::new(&SmootherConfig::Median { size: 3 }, POLICY_TICK),
             });
             return Some(self.recover(ctx, raw));
@@ -629,8 +623,6 @@ impl SetpointConstraint {
         let recent = overshoot.recent.smooth(raw);
         overshoot.peak = overshoot.peak.max(recent);
         overshoot.unanswered |= self.last_value.is_infinite();
-        let p99 = ctx.summary.latency_p99_ns.map(Duration::from_nanos);
-        overshoot.latency = overshoot.latency.max(p99.unwrap_or_default());
         if overshoot.cut_at.is_none() && recent < 1.0 {
             // It ended without a cut for it, as an outage does that made another
             // constraint cut the rate.
@@ -642,11 +634,9 @@ impl SetpointConstraint {
         }
         if let Some(cut_at) = overshoot.cut_at {
             if recent < overshoot.peak * FALLEN {
-                // If the target was down or got a long backlog, how long that
-                // takes to go away is not the delay of the metric.
+                // How long a target is down is not the delay of the metric.
                 let delay = ctx.now.duration_since(cut_at);
-                let backlog = overshoot.peak >= MAX_OVERSHOOT && delay < overshoot.latency * 3;
-                let measured = !overshoot.unanswered && !backlog;
+                let measured = !overshoot.unanswered;
                 let delay = if measured { delay } else { assumed };
                 if measured {
                     self.approach.delay = delay.mul_f64(SETTLING);
@@ -671,14 +661,10 @@ impl SetpointConstraint {
                 };
                 self.approach.overshoot = None;
                 self.approach.overshoots += 1;
-                let before = self.approach.too_high;
                 if measured {
                     self.approach.too_high = crossing_rate;
                 }
-                let again = |(a, b): (f64, f64)| (a / b).ln().abs() < SAME_CROSSING;
-                if measured && before.zip(crossing_rate).is_some_and(again)
-                    || self.approach.overshoots >= MAX_OVERSHOOTS
-                {
+                if self.approach.overshoots >= MAX_OVERSHOOTS {
                     let rate = crossing_rate.unwrap_or(ctx.rate) * BELOW_CROSSING;
                     self.give_up_steep(ctx, rate);
                     return RateRequest::Hold;

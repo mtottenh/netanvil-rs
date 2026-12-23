@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use netanvil_types::{
 
 use crate::config::{CaptureHeaders, HttpConfig};
 use crate::connect::{Connector, Endpoint, TlsSetup};
+use crate::deadline::Deadlines;
 use crate::error;
 use crate::observed::ObserveConfig;
 use crate::pool::{Checkout, Conn, HttpRequest, Origin, Retry, SendFailure};
@@ -51,6 +53,7 @@ pub struct HttpExecutor {
     connector: Connector,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
     urls: RefCell<HashMap<String, Rc<Target>>>,
+    deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
 }
 
@@ -101,6 +104,7 @@ impl HttpExecutor {
         let tasks = Rc::<Tasks>::default();
         Self {
             connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
+            deadlines: Deadlines::new(config.request_timeout),
             config,
             origins: RefCell::default(),
             urls: RefCell::default(),
@@ -346,10 +350,13 @@ impl RequestExecutor for HttpExecutor {
 
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
         let progress = Progress::new();
-        let timeout = self.config.request_timeout;
-        let error = match compio::time::timeout(timeout, self.run(spec, &progress)).await {
+        let result = {
+            let run = pin!(self.run(spec, &progress));
+            self.deadlines.limit(&self.tasks, run).await
+        };
+        let error = match result {
             Ok(result) => result.err(),
-            Err(_elapsed) => Some(progress.timed_out(timeout)),
+            Err(_elapsed) => Some(progress.timed_out(self.config.request_timeout)),
         };
         progress.into_result(context, error)
     }

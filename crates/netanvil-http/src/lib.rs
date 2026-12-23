@@ -2,6 +2,7 @@
 
 mod config;
 mod connect;
+mod deadline;
 mod error;
 mod executor;
 pub mod generator;

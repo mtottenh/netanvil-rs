@@ -1,11 +1,13 @@
 //! Socket creation.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use compio::driver::op::Connect;
 use compio::driver::ToSharedFd;
-use compio::net::{SocketOpts, TcpStream, UdpSocket};
+use compio::net::{TcpStream, UdpSocket};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::pool::Closing;
 
@@ -15,6 +17,11 @@ use crate::pool::Closing;
 const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 /// How client sockets are created.
+///
+/// None of this waits for anything: sockets are created with plain system calls
+/// rather than through io_uring. A request that is cancelled while the kernel
+/// creates its socket would never learn the descriptor, so nobody would close
+/// it. Like this, the socket has an owner from the start.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
     /// `TCP_NODELAY`. `None` chooses by the kind of traffic: on where requests
@@ -47,66 +54,70 @@ pub fn close_socket<T: 'static>(socket: impl ToSharedFd<T>) -> Option<Closing> {
     }
 }
 
+/// Connect a socket made by [`ConnectOptions::tcp_socket`].
+///
+/// If this is cancelled, the kernel may take a moment to let go of the socket,
+/// which [`close_socket`] waits for. A socket that counts towards a limit thus
+/// has to be with its [`Lease`](crate::Lease) already.
+pub async fn connect(socket: &TcpStream, target: SocketAddr) -> io::Result<()> {
+    let op = Connect::new(socket.to_shared_fd(), SockAddr::from(target));
+    compio::runtime::submit(op).await.0.map(drop)
+}
+
 impl ConnectOptions {
-    /// Open a TCP connection to `target` for requests and replies.
-    pub async fn connect_tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        self.connect_with_nodelay(target, self.nodelay.unwrap_or(true))
-            .await
+    /// A socket to [`connect`] to `target`, for requests and replies.
+    pub fn tcp_socket(&self, target: SocketAddr) -> io::Result<TcpStream> {
+        self.tcp_with_nodelay(target, self.nodelay.unwrap_or(true))
     }
 
-    /// Open a TCP connection to `target` for a stream of data that nothing on
-    /// this side waits for the effect of.
-    pub async fn connect_tcp_stream(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        self.connect_with_nodelay(target, self.nodelay.unwrap_or(false))
-            .await
+    /// A socket to [`connect`] to `target`, for a stream of data that nothing
+    /// on this side waits for the effect of.
+    pub fn tcp_stream_socket(&self, target: SocketAddr) -> io::Result<TcpStream> {
+        self.tcp_with_nodelay(target, self.nodelay.unwrap_or(false))
     }
 
-    async fn connect_with_nodelay(
-        &self,
-        target: SocketAddr,
-        nodelay: bool,
-    ) -> io::Result<TcpStream> {
-        let mut opts = SocketOpts::new().nodelay(nodelay);
-        if let Some(linger) = self.linger {
-            opts = opts.linger(linger);
+    fn tcp_with_nodelay(&self, target: SocketAddr, nodelay: bool) -> io::Result<TcpStream> {
+        let socket = self.socket(target, Type::STREAM, Protocol::TCP)?;
+        socket.set_tcp_nodelay(nodelay)?;
+        if self.linger.is_some() {
+            socket.set_linger(self.linger)?;
         }
-        match self.source_addr {
-            Some(_) => {
-                TcpStream::bind_and_connect_with_options(self.bind_addr(target)?, target, &opts)
-                    .await
-            }
-            None => TcpStream::connect_with_options(target, &opts).await,
-        }
+        TcpStream::from_std(socket.into())
     }
 
-    /// Open a UDP socket connected to `target`.
+    /// A UDP socket connected to `target`.
     ///
     /// A connected socket only receives datagrams from `target`, and reports
     /// ICMP "port unreachable" as an error instead of staying silent.
-    pub async fn connect_udp(&self, target: SocketAddr) -> io::Result<UdpSocket> {
-        let opts = SocketOpts::new()
-            .recv_buffer_size(UDP_SOCKET_BUFFER)
-            .send_buffer_size(UDP_SOCKET_BUFFER);
-        let socket = UdpSocket::bind_with_options(self.bind_addr(target)?, &opts).await?;
-        socket.connect(target).await?;
+    pub fn udp_socket(&self, target: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = self.socket(target, Type::DGRAM, Protocol::UDP)?;
+        socket.set_recv_buffer_size(UDP_SOCKET_BUFFER)?;
+        socket.set_send_buffer_size(UDP_SOCKET_BUFFER)?;
+        // Only notes the address, so this does not block.
+        socket.connect(&target.into())?;
+        UdpSocket::from_std(socket.into())
+    }
+
+    /// A socket bound to the source address, if there is one.
+    fn socket(&self, target: SocketAddr, kind: Type, protocol: Protocol) -> io::Result<Socket> {
+        let source = self.bind_addr(target)?;
+        let socket = Socket::new(Domain::for_address(target), kind, Some(protocol))?;
+        if let Some(source) = source {
+            socket.bind(&source.into())?;
+        }
         Ok(socket)
     }
 
-    /// Local address to bind, always in the family of `target`: a socket of
-    /// one family cannot send to the other.
-    fn bind_addr(&self, target: SocketAddr) -> io::Result<SocketAddr> {
-        let ip = match self.source_addr {
-            Some(ip) if ip.is_ipv4() == target.is_ipv4() => ip,
-            Some(ip) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("source address {ip} and target {target} are of different families"),
-                ))
-            }
-            None if target.is_ipv4() => Ipv4Addr::UNSPECIFIED.into(),
-            None => Ipv6Addr::UNSPECIFIED.into(),
-        };
-        Ok(SocketAddr::new(ip, 0))
+    /// Local address to bind. Has to be in the family of `target`: a socket of
+    /// one family cannot send to the other. `None` leaves it to the kernel.
+    fn bind_addr(&self, target: SocketAddr) -> io::Result<Option<SocketAddr>> {
+        match self.source_addr {
+            Some(ip) if ip.is_ipv4() != target.is_ipv4() => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("source address {ip} and target {target} are of different families"),
+            )),
+            source => Ok(source.map(|ip| SocketAddr::new(ip, 0))),
+        }
     }
 }
 
@@ -118,17 +129,15 @@ mod tests {
         s.parse().unwrap()
     }
 
-    #[test]
-    fn bind_address_follows_target_family() {
+    #[compio::test]
+    async fn sockets_are_of_the_family_of_the_target() {
         let opts = ConnectOptions::default();
-        assert_eq!(
-            opts.bind_addr(addr("10.0.0.1:9")).unwrap(),
-            addr("0.0.0.0:0")
-        );
-        assert_eq!(
-            opts.bind_addr(addr("[2001:db8::1]:9")).unwrap(),
-            addr("[::]:0")
-        );
+        let local = |target| opts.udp_socket(addr(target)).unwrap().local_addr().unwrap();
+        assert!(local("127.0.0.1:9").is_ipv4());
+        // Without IPv6 on this machine, there is nothing to look at.
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            assert!(local("[::1]:9").is_ipv6());
+        }
     }
 
     #[test]
@@ -139,7 +148,7 @@ mod tests {
         };
         assert_eq!(
             opts.bind_addr(addr("127.0.0.1:9")).unwrap(),
-            addr("127.0.0.2:0")
+            Some(addr("127.0.0.2:0"))
         );
         assert!(opts.bind_addr(addr("[::1]:9")).is_err());
     }
@@ -157,8 +166,7 @@ mod tests {
             2 * max.min(UDP_SOCKET_BUFFER)
         };
         let socket = ConnectOptions::default()
-            .connect_udp(addr("127.0.0.1:9"))
-            .await
+            .udp_socket(addr("127.0.0.1:9"))
             .unwrap();
         let socket = socket2::SockRef::from(&socket);
         assert_eq!(socket.recv_buffer_size().unwrap(), allowed("rmem_max"));
@@ -170,10 +178,10 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
 
-        let stream = ConnectOptions::default().connect_tcp(target).await.unwrap();
+        let stream = ConnectOptions::default().tcp_socket(target).unwrap();
         assert!(stream.nodelay().unwrap());
         let opts = ConnectOptions::default();
-        let stream = opts.connect_tcp_stream(target).await.unwrap();
+        let stream = opts.tcp_stream_socket(target).unwrap();
         assert!(!stream.nodelay().unwrap());
 
         let opts = ConnectOptions {
@@ -181,7 +189,8 @@ mod tests {
             linger: Some(Duration::ZERO),
             source_addr: Some("127.0.0.2".parse().unwrap()),
         };
-        let stream = opts.connect_tcp(target).await.unwrap();
+        let stream = opts.tcp_socket(target).unwrap();
+        connect(&stream, target).await.unwrap();
         assert!(!stream.nodelay().unwrap());
         assert_eq!(stream.local_addr().unwrap().ip().to_string(), "127.0.0.2");
         assert_eq!(

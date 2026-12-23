@@ -84,7 +84,7 @@ impl UdpSockets {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
-        let socket = self.connect.connect_udp(target).await;
+        let socket = self.connect.udp_socket(target);
         Ok(vacancy.fill(ExclusiveSocket {
             socket: socket.map_err(classify_connect)?,
             waiting: self.reclaimer.waiting(target),
@@ -110,7 +110,7 @@ impl UdpSockets {
         target: SocketAddr,
         attempt: &Attempt,
     ) -> Result<Checkout<SocketAddr, ExclusiveSocket>, ExecutionError> {
-        if let Some(checkout) = self.pool.try_acquire(&target) {
+        if let Some(checkout) = self.pool.try_acquire(&target).await {
             return Ok(checkout);
         }
         let limit = self.pool.exhausted_limit(&target);

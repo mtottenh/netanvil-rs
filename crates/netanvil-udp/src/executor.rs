@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
@@ -104,21 +103,16 @@ impl<T> PerTarget<T> {
         Self(RefCell::default())
     }
 
-    async fn get_or_open(
+    fn get_or_open(
         &self,
         target: SocketAddr,
         usable: impl Fn(&T) -> bool,
-        open: impl Future<Output = Result<T, ExecutionError>>,
+        open: impl FnOnce() -> Result<T, ExecutionError>,
     ) -> Result<Rc<T>, ExecutionError> {
-        let existing = || self.0.borrow().get(&target).filter(|t| usable(t)).cloned();
-        if let Some(existing) = existing() {
-            return Ok(existing);
+        if let Some(existing) = self.0.borrow().get(&target).filter(|t| usable(t)) {
+            return Ok(existing.clone());
         }
-        let opened = Rc::new(open.await?);
-        // Another request may have been faster.
-        if let Some(existing) = existing() {
-            return Ok(existing);
-        }
+        let opened = Rc::new(open()?);
         self.0.borrow_mut().insert(target, opened.clone());
         Ok(opened)
     }
@@ -240,11 +234,8 @@ impl RequestExecutor for UdpExecutor {
 }
 
 impl UdpExecutor {
-    async fn open(&self, target: SocketAddr) -> Result<UdpSocket, ExecutionError> {
-        self.connect
-            .connect_udp(target)
-            .await
-            .map_err(classify_connect)
+    fn open(&self, target: SocketAddr) -> Result<UdpSocket, ExecutionError> {
+        self.connect.udp_socket(target).map_err(classify_connect)
     }
 
     async fn raw_exchange(
@@ -289,9 +280,8 @@ impl UdpExecutor {
         spec: &UdpRequestSpec,
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
-        let open = self.open(spec.target);
-        let socket = self.outbound.get_or_open(spec.target, |_| true, open);
-        let socket = socket.await?;
+        let open = || self.open(spec.target);
+        let socket = self.outbound.get_or_open(spec.target, |_| true, open)?;
 
         let datagram = Datagram::new(&self.tracker);
         let mut refused = None;
@@ -316,12 +306,12 @@ impl UdpExecutor {
         spec: &UdpRequestSpec,
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
-        let open = async {
-            let socket = self.open(spec.target).await?;
+        let open = || {
+            let socket = self.open(spec.target)?;
             Ok(Channel::open(socket, self.tracker.clone()))
         };
         let usable = |channel: &Channel| !channel.is_closed();
-        let channel = self.channels.get_or_open(spec.target, usable, open).await?;
+        let channel = self.channels.get_or_open(spec.target, usable, open)?;
 
         let datagram = Datagram::new(&self.tracker);
         let seq = datagram.seq;

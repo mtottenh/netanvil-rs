@@ -13,7 +13,5 @@ netanvil-sampling = { workspace = true }
 compio = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }
-tracing = { workspace = true }
-
-[dev-dependencies]
 socket2 = { workspace = true }
+tracing = { workspace = true }

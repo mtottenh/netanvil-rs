@@ -67,8 +67,8 @@ pub(crate) struct Nic {
     pub receive_queues: usize,
     /// The kernel spreads the work of a queue over several CPUs (RPS).
     pub spreads_in_software: bool,
-    /// Its NUMA node and the CPUs of that, if there are several nodes.
-    pub node: Option<(usize, Vec<usize>)>,
+    /// Its NUMA node. Firmware does not always say.
+    pub node: Option<usize>,
     pub interrupts: Vec<u32>,
 }
 
@@ -286,17 +286,8 @@ impl Machine {
                     mask.contains(|c: char| c != ',' && c.is_alphanumeric() && c != '0')
                 })
             }),
-            node: self.number(bus.join("numa_node")).and_then(|node| {
-                let nodes = self.read("sys/devices/system/node/online")?;
-                let several = parse_list(&nodes)?
-                    .iter()
-                    .map(|n| n.clone().count())
-                    .sum::<usize>()
-                    > 1;
-                let cpus = self.read(format!("sys/devices/system/node/node{node}/cpulist"))?;
-                let cpus = parse_list(&cpus)?.into_iter().flatten().collect();
-                several.then_some((node, cpus))
-            }),
+            // -1 if it is not known.
+            node: self.number(bus.join("numa_node")),
             interrupts: interrupts.collect(),
             name,
         })
@@ -641,8 +632,6 @@ Local:
             ("sys/devices/pci/numa_node", "1\n"),
             ("sys/devices/pci/msi_irqs/51", "msix\n"),
             ("sys/devices/pci/msi_irqs/52", "msix\n"),
-            ("sys/devices/system/node/online", "0-1\n"),
-            ("sys/devices/system/node/node1/cpulist", "2-3,6\n"),
             (
                 "sys/class/net/eth0/queues/rx-0/rps_cpus",
                 "00000000,00000000\n",
@@ -659,7 +648,7 @@ Local:
             name: "eth0".into(),
             receive_queues: 2,
             spreads_in_software: false,
-            node: Some((1, vec![2, 3, 6])),
+            node: Some(1),
             interrupts: vec![51, 52],
         };
         assert_eq!(found, expected);
@@ -669,10 +658,6 @@ Local:
         }
         fixture.write("sys/class/net/eth0/queues/rx-1/rps_cpus", "0000,0000c000\n");
         assert!(nic("198.51.100.1").unwrap().spreads_in_software);
-        // One node, or an unknown one.
-        fixture.write("sys/devices/system/node/online", "1\n");
-        assert_eq!(nic("198.51.100.1").unwrap().node, None);
-        fixture.write("sys/devices/system/node/online", "0-1\n");
         fixture.write("sys/devices/pci/numa_node", "-1\n");
         assert_eq!(nic("198.51.100.1").unwrap().node, None);
     }

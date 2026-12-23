@@ -228,9 +228,12 @@ connection, or if there is no local port. All else is a **warning**:
   request and sleeps otherwise, and only if that has no real-time priority, as the
   quota does not apply then. After the test, the number of throttled periods tells
   what really happened.
-- *Interrupts, queues and NUMA nodes of the network device.* These need a high
+- *Interrupts and queues of the network device.* These need a high
   rate to matter, so there is a threshold for each, and nothing is said about
   targets that are not behind a hardware device.
+
+The check for workers on another NUMA node than the network device says nothing
+yet, because the runner does not know which CPUs belong to a node.
 
 Warnings are logged and are part of the result. An agent does not find the rate in
 its configuration, so `prepare` tells it separately what to expect. Its warnings

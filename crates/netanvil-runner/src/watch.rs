@@ -3,7 +3,7 @@
 //! These are hints for tests with a high load. Below that, or if a file that is
 //! needed is missing, there is nothing to say.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ impl Watch {
         time: Duration,
     ) -> Vec<String> {
         let mut warnings = Vec::new();
-        warnings.extend(self.throttled());
+        warnings.extend(self.throttled_since_start().and_then(throttled));
         let interrupts = self.interrupts_since_start();
         let per_second = |count: u64| count as f64 / time.as_secs_f64().max(0.001);
         let all = per_second(interrupts.values().sum());
@@ -78,16 +78,20 @@ impl Watch {
             return warnings;
         };
         let own = nic.interrupts.iter().filter_map(|irq| interrupts.get(irq));
-        warnings.extend(self.interrupted_timer(&nic, per_second(own.sum())));
+        let own = per_second(own.sum());
+        warnings.extend(self.timer.and_then(|cpu| interrupted_timer(&nic, cpu, own)));
         if rate >= EASY_RATE {
-            warnings.extend(self.few_queues(&nic, rate));
-            warnings.extend(self.distant_workers(&nic));
-            warnings.extend(self.wrong_cpu(&nic, received_on_cpu));
+            warnings.extend(few_queues(&nic, self.workers.len(), rate));
+            // Nothing here knows yet which CPUs belong to a node.
+            let node_cpus = None;
+            warnings.extend(distant_workers(&nic, &self.workers, node_cpus));
+            warnings.extend(wrong_cpu(&nic, self.workers.len(), received_on_cpu));
         }
         warnings
     }
 
-    fn throttled(&self) -> Option<String> {
+    /// Of the quota that was used up most often.
+    fn throttled_since_start(&self) -> Option<Throttling> {
         let after = self.machine.throttling();
         let since_start = after.iter().filter_map(|(group, after)| {
             let before = self.throttling.get(group)?;
@@ -96,16 +100,7 @@ impl Watch {
                 throttled: after.throttled.checked_sub(before.throttled)?,
             })
         });
-        let Throttling { periods, throttled } = since_start.max_by_key(|t| t.throttled)?;
-        // Fewer do not even show in the p99.
-        (throttled >= 2 && throttled * 100 >= periods).then(|| {
-            format!(
-                "the kernel stopped this process because it had used up its CPU quota (a cgroup \
-                 limit), in {throttled} of {periods} periods during the test. The latencies \
-                 include that time. Raise or remove the quota (such as the CPU limit of a \
-                 container), or lower the rate"
-            )
-        })
+        since_start.max_by_key(|t| t.throttled)
     }
 
     fn interrupts_since_start(&self) -> HashMap<u32, u64> {
@@ -134,68 +129,87 @@ impl Watch {
         }
         found
     }
+}
 
-    fn interrupted_timer(&self, nic: &Nic, per_second: f64) -> Option<String> {
-        let timer = self.timer?;
-        (per_second >= MANY_INTERRUPTS).then(|| {
-            format!(
-                "{} interrupted CPU {timer} {per_second:.0} times per second. That is the CPU of \
-                 the timer thread, which sends requests late because of it. Move these interrupts \
-                 to other CPUs (/proc/irq/N/smp_affinity_list, and stop irqbalance or exclude \
-                 them there), or keep the test off this CPU with taskset",
-                nic.name
-            )
-        })
-    }
+// --- What to make of these facts -------------------------------------------------
 
-    fn few_queues(&self, nic: &Nic, rate: f64) -> Option<String> {
-        let (queues, workers) = (nic.receive_queues, self.workers.len());
-        let matters = queues > 0 && queues < workers && rate >= EASY_RATE * queues as f64;
-        (matters && !nic.spreads_in_software).then(|| {
-            format!(
-                "{} has {queues} receive queues for {workers} workers, so {queues} CPUs did the \
-                 receive work for {rate:.0} requests per second. If they were busy, that limited \
-                 the test. Use more queues if the device has them (ethtool -L), or let the kernel \
-                 spread the work (/sys/class/net/{}/queues/rx-*/rps_cpus)",
-                nic.name, nic.name
-            )
-        })
-    }
+fn throttled(Throttling { periods, throttled }: Throttling) -> Option<String> {
+    // Fewer do not even show in the p99.
+    (throttled >= 2 && throttled * 100 >= periods).then(|| {
+        format!(
+            "the kernel stopped this process because it had used up its CPU quota (a cgroup \
+             limit), in {throttled} of {periods} periods during the test. The latencies \
+             include that time. Raise or remove the quota (such as the CPU limit of a \
+             container), or lower the rate"
+        )
+    })
+}
 
-    fn distant_workers(&self, nic: &Nic) -> Option<String> {
-        let (node, cpus) = nic.node.as_ref()?;
-        let cpus: HashSet<_> = cpus.iter().collect();
-        let distant = self.workers.iter().flatten();
-        let distant = distant.filter(|cpu| !cpus.contains(cpu)).count();
-        // Otherwise there is nothing better on one machine. The other two are
-        // the timer thread and the coordinator.
-        let would_fit = self.workers.len() + 2 <= cpus.len();
-        (distant > 0 && would_fit).then(|| {
-            format!(
-                "{distant} of {} workers ran on another NUMA node than {}, which is at node \
-                 {node}. Every packet for them crosses between the nodes. All would fit on that \
-                 node: start this program with numactl --cpunodebind={node} --membind={node}",
-                self.workers.len(),
-                nic.name
-            )
-        })
-    }
+/// `per_second` counts what the device made the CPU of the timer thread do.
+fn interrupted_timer(nic: &Nic, timer: usize, per_second: f64) -> Option<String> {
+    (per_second >= MANY_INTERRUPTS).then(|| {
+        format!(
+            "{} interrupted CPU {timer} {per_second:.0} times per second. That is the CPU of \
+             the timer thread, which sends requests late because of it. Move these interrupts \
+             to other CPUs (/proc/irq/N/smp_affinity_list, and stop irqbalance or exclude \
+             them there), or keep the test off this CPU with taskset",
+            nic.name
+        )
+    })
+}
 
-    fn wrong_cpu(&self, nic: &Nic, (hits, misses): (u64, u64)) -> Option<String> {
-        let reads = hits + misses;
-        let matters = self.workers.len() > MANY_WORKERS && reads >= ENOUGH_READS;
-        (matters && hits * 2 < reads).then(|| {
-            format!(
-                "only {:.0}% of the sampled responses arrived on the CPU of the worker that was \
-                 waiting for them. The others cost a wakeup across CPUs. Let {} deliver them to the \
-                 right one: aRFS if its driver has it (ethtool -K {} ntuple on), otherwise RFS \
-                 (net.core.rps_sock_flow_entries and rps_flow_cnt of each queue)",
-                hits as f64 / reads as f64 * 100.0,
-                nic.name,
-                nic.name
-            )
-        })
-    }
+fn few_queues(nic: &Nic, workers: usize, rate: f64) -> Option<String> {
+    let queues = nic.receive_queues;
+    let matters = queues > 0 && queues < workers && rate >= EASY_RATE * queues as f64;
+    (matters && !nic.spreads_in_software).then(|| {
+        format!(
+            "{} has {queues} receive queues for {workers} workers, so {queues} CPUs did the \
+             receive work for {rate:.0} requests per second. If they were busy, that limited \
+             the test. Use more queues if the device has them (ethtool -L), or let the kernel \
+             spread the work (/sys/class/net/{}/queues/rx-*/rps_cpus)",
+            nic.name, nic.name
+        )
+    })
+}
+
+/// `node_cpus` are those of the node of the device. `None` if they are not known
+/// or if there is only one node.
+fn distant_workers(
+    nic: &Nic,
+    workers: &[Option<usize>],
+    node_cpus: Option<&[usize]>,
+) -> Option<String> {
+    let (node, cpus) = (nic.node?, node_cpus?);
+    let placed = workers.iter().flatten();
+    let distant = placed.filter(|cpu| !cpus.contains(cpu)).count();
+    // Otherwise there is nothing better on one machine. The other two are
+    // the timer thread and the coordinator.
+    let would_fit = workers.len() + 2 <= cpus.len();
+    (distant > 0 && would_fit).then(|| {
+        format!(
+            "{distant} of {} workers ran on another NUMA node than {}, which is at node \
+             {node}. Every packet for them crosses between the nodes. All would fit on that \
+             node: start this program with numactl --cpunodebind={node} --membind={node}",
+            workers.len(),
+            nic.name
+        )
+    })
+}
+
+fn wrong_cpu(nic: &Nic, workers: usize, (hits, misses): (u64, u64)) -> Option<String> {
+    let reads = hits + misses;
+    let matters = workers > MANY_WORKERS && reads >= ENOUGH_READS;
+    (matters && hits * 2 < reads).then(|| {
+        format!(
+            "only {:.0}% of the sampled responses arrived on the CPU of the worker that was \
+             waiting for them. The others cost a wakeup across CPUs. Let {} deliver them to the \
+             right one: aRFS if its driver has it (ethtool -K {} ntuple on), otherwise RFS \
+             (net.core.rps_sock_flow_entries and rps_flow_cnt of each queue)",
+            hits as f64 / reads as f64 * 100.0,
+            nic.name,
+            nic.name
+        )
+    })
 }
 
 #[cfg(test)]
@@ -203,8 +217,7 @@ mod tests {
     use super::*;
     use crate::machine::fixture::Fixture;
 
-    /// A machine with two nodes of 16 CPUs each, whose target is behind a device
-    /// at node 1 with two queues. The interrupt of one goes to CPU 0.
+    /// A machine whose target is behind a device at node 1 with two queues. The interrupt of one goes to CPU 0.
     fn machine() -> Fixture {
         let fixture = Fixture::new(&[
             (
@@ -217,8 +230,6 @@ mod tests {
             ("sys/class/net/eth0/device/msi_irqs/52", "msix\n"),
             ("sys/class/net/eth0/queues/rx-0/rps_cpus", "0\n"),
             ("sys/class/net/eth0/queues/rx-1/rps_cpus", "0\n"),
-            ("sys/devices/system/node/online", "0-1\n"),
-            ("sys/devices/system/node/node1/cpulist", "16-31\n"),
             ("proc/self/cgroup", "0::/\n"),
             ("sys/fs/cgroup/cpu.max", "400000 100000\n"),
         ]);
@@ -329,12 +340,29 @@ mod tests {
 
     #[test]
     fn workers_belong_to_the_node_of_the_device_if_they_fit() {
-        let fixture = machine();
-        let distant =
-            |first, workers| after(&start(&fixture, first, workers), FAR, 60_000.0, (0, 0));
-        assert_only(&distant(14, 14), "2 of 14 workers ran on another NUMA node");
-        assert!(distant(16, 14).is_empty());
-        assert!(distant(14, 15).is_empty());
+        let nic = |node| Nic {
+            name: "eth0".into(),
+            receive_queues: 2,
+            spreads_in_software: false,
+            node,
+            interrupts: Vec::new(),
+        };
+        let cpus: Vec<_> = (16..32).collect();
+        let distant = |first: usize, workers| {
+            let workers: Vec<_> = (first..).take(workers).map(Some).collect();
+            distant_workers(&nic(Some(1)), &workers, Some(&cpus))
+        };
+        let warning = distant(14, 14).unwrap();
+        assert!(
+            warning.contains("2 of 14 workers ran on another NUMA node"),
+            "{warning}"
+        );
+        assert_eq!(distant(16, 14), None);
+        assert_eq!(distant(14, 15), None);
+        // Not pinned, or not known.
+        assert_eq!(distant_workers(&nic(Some(1)), &[None], Some(&cpus)), None);
+        assert_eq!(distant_workers(&nic(Some(1)), &[Some(0)], None), None);
+        assert_eq!(distant_workers(&nic(None), &[Some(0)], Some(&cpus)), None);
     }
 
     #[test]

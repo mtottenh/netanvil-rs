@@ -112,10 +112,13 @@ What the kernel does not tell, for example in a container, is not mentioned.
 	interrupts with _/proc/irq/N/smp_affinity_list_, or the test with
 	*taskset*. It can have fewer receive queues than there are workers: use
 	more (*ethtool -L*), or RPS (_/sys/class/net/DEV/queues/rx-\*/rps_cpus_).
-	It can belong to another NUMA node than the workers: use
-	*numactl --cpunodebind*. Responses can arrive on another CPU than that of the worker
+	Responses can arrive on another CPU than that of the worker
 	that waits for them, which is only measured if _health_sample_rate_ is set
 	in the configuration: use aRFS or RFS.
+
+The NUMA node of the network card is not checked. It is in
+_/sys/class/net/DEV/device/numa_node_. If the workers fit on that node, start the
+test with *numactl --cpunodebind=N --membind=N*.
 
 Idle states of CPUs are not checked. If a CPU sleeps deeply between two requests,
 it takes up to some hundred microseconds to wake up, which is part of low

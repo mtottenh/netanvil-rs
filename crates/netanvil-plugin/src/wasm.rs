@@ -22,14 +22,21 @@
 //! The watchdog advances the epoch when a call takes too long. Instances of
 //! other cores notice that too, but carry on.
 //!
+//! Compiling a module cannot be interrupted. The size of modules is limited
+//! instead, and only one is compiled at a time.
+//!
 //! A trap leaves an instance in an unknown state: the program was stopped in
 //! the middle of what it was doing. It is therefore replaced by a new one.
+
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use wasmtime::*;
 
 use netanvil_types::PluginLimits;
 
 use crate::callbacks::Callbacks;
+use crate::compile_cost::check_compile_cost;
 use crate::error::{PluginError, Result};
 use crate::spec::{PluginSetup, PluginSpec, SpecBuilder};
 use crate::types::{
@@ -43,6 +50,10 @@ const DEFAULT_INPUT_BYTES: usize = 65536;
 
 /// More table entries than a large program has functions.
 const MAX_TABLE_ELEMENTS: usize = 1_000_000;
+
+const MAX_MODULE_BYTES: usize = 16 << 20;
+/// Parsing the text format takes a hundred times its size.
+const MAX_MODULE_TEXT_BYTES: usize = 2 << 20;
 
 /// A RequestGenerator backed by a WASM module.
 ///
@@ -463,8 +474,8 @@ impl ResourceLimiter for GuestLimiter {
         // Failing the call instead of the allocation names the reason.
         if desired > self.memory_bytes {
             return Err(Error::msg(format!(
-                "the memory limit of {} bytes is exceeded",
-                self.memory_bytes
+                "the memory limit of {} MiB is exceeded, see --plugin-memory",
+                self.memory_bytes >> 20
             )));
         }
         Ok(true)
@@ -492,10 +503,36 @@ impl ResourceLimiter for GuestLimiter {
     }
 }
 
+/// How long to wait for another compilation in this process.
+const COMPILE_WAIT: Duration = Duration::from_secs(20);
+
+/// Allows one compilation at a time. A caller that has given up on one leaves
+/// it running, and those must not pile up.
+fn compile_turn(wait: Duration) -> Result<MutexGuard<'static, ()>> {
+    static COMPILING: Mutex<()> = Mutex::new(());
+    let deadline = Instant::now() + wait;
+    loop {
+        match COMPILING.try_lock() {
+            Ok(turn) => return Ok(turn),
+            // There is no state that a panic could have damaged.
+            Err(TryLockError::Poisoned(turn)) => return Ok(turn.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                return Err(PluginError::Wasm(
+                    "another module is still being compiled, try again later".into(),
+                ));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
 /// Pre-compile a WASM module. Returns engine + module for creating per-core instances.
 ///
 /// The Engine is thread-safe and holds JIT-compiled native code.
 /// Call `WasmGenerator::new(&engine, &module, targets)` per core.
+///
+/// Refuses modules that would take very long to compile, and waits while
+/// another one is being compiled.
 pub fn compile_wasm_module(wasm_bytes: &[u8]) -> Result<(Engine, Module)> {
     let mut config = Config::new();
     config.cranelift_opt_level(OptLevel::Speed);
@@ -505,8 +542,44 @@ pub fn compile_wasm_module(wasm_bytes: &[u8]) -> Result<(Engine, Module)> {
     config.wasm_threads(false);
 
     let engine = Engine::new(&config).map_err(|e| PluginError::Wasm(format!("engine: {e}")))?;
-    let module = Module::new(&engine, wasm_bytes)
+    let binary = wasm_bytes.starts_with(b"\0asm");
+    let max = if binary {
+        MAX_MODULE_BYTES
+    } else {
+        MAX_MODULE_TEXT_BYTES
+    };
+    if wasm_bytes.len() > max {
+        return Err(PluginError::Wasm(format!(
+            "the module is too large: {} bytes, at most {max} are supported",
+            wasm_bytes.len()
+        )));
+    }
+    let _turn = compile_turn(COMPILE_WAIT)?;
+    // The text format becomes the binary one.
+    let wasm_bytes =
+        wat::parse_bytes(wasm_bytes).map_err(|e| PluginError::Wasm(format!("compile: {e}")))?;
+    check_compile_cost(&wasm_bytes)?;
+    let module = Module::new(&engine, &wasm_bytes)
         .map_err(|e| PluginError::Wasm(format!("compile: {e:#}")))?;
 
     Ok((engine, module))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_module_is_compiled_at_a_time() {
+        let turn = compile_turn(Duration::from_secs(60)).unwrap();
+        let waiting = std::thread::spawn(|| compile_turn(Duration::from_millis(50)).map(drop));
+        let error = waiting.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("still being compiled"), "{error}");
+        // compile_wasm_module() takes its turn, too.
+        let compiling = std::thread::spawn(|| compile_wasm_module(b"(module)").map(drop));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!compiling.is_finished());
+        drop(turn);
+        compiling.join().unwrap().unwrap();
+    }
 }

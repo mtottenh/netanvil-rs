@@ -2739,7 +2739,9 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "wasmparser 0.221.3",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]

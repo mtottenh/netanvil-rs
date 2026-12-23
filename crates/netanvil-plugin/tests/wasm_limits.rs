@@ -16,6 +16,13 @@ const LIMITS: PluginLimits = PluginLimits {
     memory_mb: 16,
 };
 
+/// For tests of something else than time, which may run on a busy machine.
+const PATIENT: PluginLimits = PluginLimits {
+    load_timeout_ms: 60_000,
+    call_timeout_ms: 10_000,
+    memory_mb: 16,
+};
+
 /// Generous, because other tests may keep the machine busy.
 const SOON: Duration = Duration::from_secs(20);
 
@@ -92,9 +99,13 @@ const LOOP: &str = "(loop $l (br $l)) unreachable";
 type Generator = WasmGenerator<HttpRequestSpec>;
 
 fn load(source: &str) -> Result<Generator, PluginError> {
+    load_with(source, LIMITS)
+}
+
+fn load_with(source: &str, limits: PluginLimits) -> Result<Generator, PluginError> {
     common::cap_memory();
     let (engine, module) = compile_wasm_module(source.as_bytes())?;
-    let setup = PluginSetup::new(&["http://target/".into()], ())?.with_limits(LIMITS);
+    let setup = PluginSetup::new(&["http://target/".into()], ())?.with_limits(limits);
     WasmGenerator::with_setup(&engine, &module, setup)
 }
 
@@ -207,9 +218,8 @@ fn endless_recursion_is_an_error() {
     let recurse = "(func $f (param i32) (result i32)
         (i32.add (call $f (local.get 0)) (i32.const 1)))";
     let source = module(&[("generate", "(call $f (i32.const 1))")], recurse);
-    assert!(url(&mut load(&source).unwrap())
-        .unwrap_err()
-        .contains("stack"));
+    let error = url(&mut load_with(&source, PATIENT).unwrap()).unwrap_err();
+    assert!(error.contains("stack"), "{error}");
 }
 
 /// Responses are delivered in a row before the next request is generated.
@@ -350,6 +360,98 @@ fn wasi_has_no_files_and_never_waits() {
 fn threads_are_not_available() {
     let shared = module(&[("memory", "1 1 shared")], "");
     assert!(compile_wasm_module(shared.as_bytes()).is_err());
+}
+
+/// Each of these would take the compiler many seconds or gigabytes.
+#[test]
+fn modules_that_take_long_to_compile_are_refused() {
+    let function = |body: &str| format!("(module (func (local i32) {body}))");
+    let values = "i32 ".repeat(900);
+    let modules = [
+        ("functions", format!("(module {})", "(func)".repeat(30_000))),
+        (
+            "calls",
+            format!(
+                "(module (func (param {}) unreachable) (func unreachable {}))",
+                "i32 ".repeat(40),
+                "(call 0)".repeat(40_000)
+            ),
+        ),
+        (
+            "loops",
+            function(&"(loop (br_if 0 (local.get 0)))".repeat(5_000)),
+        ),
+        (
+            "nested loops",
+            function(&format!(
+                "{}{}",
+                "loop ".repeat(5_000),
+                "end ".repeat(5_000)
+            )),
+        ),
+        (
+            "blocks with many variables",
+            format!(
+                "(module (func (local {}) {}))",
+                "i32 ".repeat(20_000),
+                "(block (br 0))".repeat(5_000)
+            ),
+        ),
+        (
+            "blocks with many operands",
+            function(&format!(
+                "{}{}{}",
+                "local.get 0 ".repeat(10_000),
+                "(block (br 0))".repeat(5_000),
+                "drop ".repeat(10_000)
+            )),
+        ),
+        (
+            "large signatures",
+            format!(
+                "(module {})",
+                format!("(func (param {values}) (result {values}) unreachable)").repeat(100)
+            ),
+        ),
+        (
+            "large jump tables",
+            format!(
+                "(module (func (local {}) {}))",
+                "i32 ".repeat(100),
+                format!("(br_table {} (i32.const 0))", "0 ".repeat(9_000)).repeat(100)
+            ),
+        ),
+    ];
+    for (name, source) in modules {
+        let error = compile_wasm_module(source.as_bytes()).err();
+        let error = error
+            .unwrap_or_else(|| panic!("{name}: accepted"))
+            .to_string();
+        assert!(
+            error.contains("too large or too complex"),
+            "{name}: {error}"
+        );
+    }
+
+    let text = format!("(module){}", " ".repeat(3 << 20));
+    let binary = [&b"\0asm\x01\0\0\0"[..], &vec![0; 17 << 20]].concat();
+    for source in [text.into_bytes(), binary] {
+        let error = compile_wasm_module(&source).err().unwrap().to_string();
+        assert!(error.contains("the module is too large"), "{error}");
+    }
+}
+
+#[test]
+fn large_modules_of_ordinary_code_compile() {
+    let functions = "(func (param i32 i32) (result i32) (local i32 i32)
+        (block (loop
+            (br_if 1 (i32.eqz (local.get 0)))
+            (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+            (local.set 2 (i32.add (local.get 2) (i32.load (local.get 1))))
+            (br 0)))
+        (local.get 2))"
+        .repeat(3_000);
+    compile_wasm_module(format!("(module (memory 1) {functions})").as_bytes()).unwrap();
 }
 
 /// The guests in the repository are built for WASI and work without it.

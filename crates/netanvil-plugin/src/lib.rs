@@ -25,6 +25,7 @@
 //! knows what a plugin may return for each protocol.
 
 pub mod callbacks;
+mod compile_cost;
 pub mod error;
 pub mod hybrid;
 pub mod spec;

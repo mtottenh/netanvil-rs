@@ -20,6 +20,9 @@ tracing = { workspace = true }
 
 # WASM runtime
 wasmtime = "29"
+# The versions that wasmtime uses itself.
+wasmparser = "0.221"
+wat = "1"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

@@ -191,6 +191,9 @@ impl Drop for TimerThreadHandle {
 /// absorb I/O jitter without masking real backpressure.
 pub const FIRE_CHANNEL_CAPACITY: usize = 1024;
 
+/// How long before they are due requests are handed to their worker, at most.
+pub const HANDOUT_LEAD: Duration = Duration::from_millis(1);
+
 /// Final part of every wait that is spent spinning instead of sleeping.
 const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
 

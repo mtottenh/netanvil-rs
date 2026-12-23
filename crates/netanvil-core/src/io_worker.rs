@@ -11,6 +11,10 @@
 //! the timer thread drops and counts them, instead of piling up tasks that
 //! never get to execute. Metrics are reported on a fixed cadence that depends
 //! on neither the arrival of requests nor the absence of overload.
+//!
+//! Requests arrive before they are due. The worker starts each one by its own
+//! clock, so nobody has to wake it at the right moment. Until then they stay in
+//! the channel, all but the next one.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -30,7 +34,7 @@ use netanvil_types::{
 use crate::command::{ScheduledRequest, WorkerControl};
 use crate::in_flight::InFlightLimit;
 use crate::request_tasks::RequestTasks;
-use crate::timer_thread::SendPermit;
+use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 
 /// Limits on one batch of requests started without giving way to the runtime.
 /// The time keeps running requests responsive. The count matches how many tasks
@@ -190,9 +194,27 @@ impl<'a> Inbox<'a> {
         }
     }
 
+    /// Take the next request, due or not.
     fn try_request(&mut self) -> Option<ScheduledRequest> {
         let pending = self.pending_request.take();
         pending.or_else(|| self.request_rx.try_recv().ok())
+    }
+
+    /// Take the next request if it is due. `clock` is a time in the past, and
+    /// brought up to date if that makes a difference.
+    fn try_due(&mut self, clock: &mut Instant) -> Option<ScheduledRequest> {
+        let due = self.next_due()?;
+        if due > *clock {
+            *clock = Instant::now();
+        }
+        (due <= *clock).then(|| self.try_request())?
+    }
+
+    /// When the next request is due, if there is one. Later requests are due
+    /// later: they come in the order of the schedule.
+    fn next_due(&mut self) -> Option<Instant> {
+        self.pending_request = self.try_request();
+        self.pending_request.as_ref().map(|r| r.intended_time)
     }
 
     fn try_control(&mut self) -> Option<WorkerControl> {
@@ -210,14 +232,15 @@ impl<'a> Inbox<'a> {
     }
 
     /// Sleep until a message arrives, a channel closes, the given time is
-    /// reached, a task fails, or nothing is in flight in `limit` any more.
+    /// reached, a task fails, or nothing is in flight in `limit` any more. While
+    /// a request is waiting for its time, others do not matter.
     async fn wait(&mut self, until: Instant, limit: Option<&InFlightLimit>, tasks: &RequestTasks) {
         let mut request = pin!(self.request_rx.recv_async());
         let mut control = pin!(self.control_rx.recv_async());
         let mut timer = pin!(compio::time::sleep_until(until));
 
         poll_fn(|cx| {
-            if self.requests_open {
+            if self.requests_open && self.pending_request.is_none() {
                 if let Poll::Ready(result) = request.as_mut().poll(cx) {
                     self.requests_open = result.is_ok();
                     self.pending_request = result.ok();
@@ -331,7 +354,7 @@ where
                         // The timer thread sends this after its last request, so
                         // what is left to do is already in the channel.
                         inbox.requests_open = false;
-                        drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
+                        drain_deadline.get_or_insert_with(|| drain_until(config.drain_timeout));
                     }
                     WorkerControl::Abort => {
                         drain_deadline = Some(Instant::now());
@@ -376,8 +399,9 @@ where
                 if let Some(targets) = new_targets.take() {
                     self.executor.update_targets(&targets);
                 }
+                let mut clock = now;
                 for _ in 0..MAX_BATCH {
-                    let Some(request) = inbox.try_request() else {
+                    let Some(request) = inbox.try_due(&mut clock) else {
                         break;
                     };
                     self.start_request(request);
@@ -387,11 +411,12 @@ where
                 }
             }
 
-            if inbox.has_request() || new_targets.is_some() {
+            let next_due = inbox.next_due();
+            if new_targets.is_some() || next_due.is_some_and(|due| due <= Instant::now()) {
                 yield_now().await;
             } else {
                 let warmup_end = self.measure_from.filter(|_| self.warming_up);
-                let wake_at = [drain_deadline, warmup_end]
+                let wake_at = [drain_deadline, warmup_end, next_due]
                     .into_iter()
                     .flatten()
                     .fold(next_report, Instant::min);
@@ -400,7 +425,7 @@ where
                 inbox.wait(wake_at, limit, &self.tasks).await;
             }
             if inbox.is_finished() {
-                drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
+                drain_deadline.get_or_insert_with(|| drain_until(config.drain_timeout));
             }
         }
 
@@ -586,6 +611,13 @@ where
             let _ = tx.send(snapshot);
         }
     }
+}
+
+/// When to give up on what is unfinished, if dispatch stops now. The last
+/// requests that were handed out are not due yet. They count, so they have to be
+/// sent, however short the timeout is.
+fn drain_until(timeout: Duration) -> Instant {
+    Instant::now() + HANDOUT_LEAD + timeout
 }
 
 /// Let the runtime run other tasks and process I/O completions once.

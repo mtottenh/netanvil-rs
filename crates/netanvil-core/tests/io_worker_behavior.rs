@@ -916,3 +916,112 @@ fn executor_learns_of_new_targets_after_the_requests_to_old_ones() {
     // Nothing else happens until the next report, which is due in a minute.
     assert!(start.elapsed() < Duration::from_secs(30));
 }
+
+/// A closed fire channel with requests that are due this many milliseconds from
+/// now, although they are there already.
+fn queued_early(due_in_ms: &[u64]) -> (flume::Receiver<ScheduledRequest>, Vec<Instant>) {
+    let (tx, rx) = flume::unbounded();
+    let now = Instant::now();
+    let due = |ms: &u64| now + Duration::from_millis(*ms);
+    let due: Vec<_> = due_in_ms.iter().map(due).collect();
+    for &intended_time in &due {
+        tx.send(ScheduledRequest {
+            intended_time,
+            sent_time: now,
+        })
+        .unwrap();
+    }
+    (rx, due)
+}
+
+#[test]
+fn requests_start_when_they_are_due_and_never_before() {
+    let (fire_rx, due) = queued_early(&[3, 3, 4, 30, 31]);
+    let starts = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = starts.clone();
+    let snapshots = run_worker(
+        |_| {},
+        fire_rx,
+        None,
+        move |_, _| {
+            log.borrow_mut().push(Instant::now());
+            async {}
+        },
+    );
+    assert_eq!(outcomes(&snapshots), (5, 0, 0, 0));
+    let starts = starts.borrow();
+    for (start, due) in starts.iter().zip(&due) {
+        assert!(start >= due, "{:?} too early", *due - *start);
+    }
+    // The wait is no delay of anybody.
+    let sum = |f: fn(&MetricsSnapshot) -> u64| snapshots.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|s| s.timer_delay_sum_ns), 0);
+    let whole = sum(|s| s.total_delay_sum_ns);
+    assert_eq!(
+        sum(|s| s.worker_delay_sum_ns) + sum(|s| s.task_delay_sum_ns),
+        whole
+    );
+    let lateness: Duration = starts.iter().zip(&due).map(|(s, d)| *s - *d).sum();
+    assert!(whole <= lateness.as_nanos() as u64);
+    assert!(sum(|s| s.handout_lead_sum_ns) >= 70_000_000);
+}
+
+#[test]
+fn completions_are_handled_while_the_next_request_waits_for_its_time() {
+    // The first one needs a second turn after it has slept.
+    let (fire_rx, _) = queued_early(&[0, 200]);
+    let start = Instant::now();
+    let ends = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = ends.clone();
+    run_worker(
+        |_| {},
+        fire_rx,
+        None,
+        move |_, _| {
+            let log = log.clone();
+            async move {
+                compio::time::sleep(Duration::from_millis(20)).await;
+                log.borrow_mut().push(start.elapsed());
+            }
+        },
+    );
+    assert!(ends.borrow()[0] < Duration::from_millis(150));
+}
+
+#[test]
+fn a_worker_does_not_give_up_requests_before_they_are_due() {
+    let (fire_rx, due) = queued_early(&[1, 1, 1]);
+    let snapshots = run_worker(
+        |config| {
+            config.drain_timeout = Duration::ZERO;
+            let (control_tx, control_rx) = flume::unbounded();
+            control_tx.send(WorkerControl::Stop).unwrap();
+            config.control_rx = control_rx;
+        },
+        fire_rx,
+        None,
+        |_, _| async {},
+    );
+    let (completed, _, _, abandoned) = outcomes(&snapshots);
+    assert_eq!(completed + abandoned, 3);
+    assert!(snapshots.last().unwrap().window_end >= due[2]);
+}
+
+#[test]
+fn an_abort_counts_requests_that_are_not_due_yet() {
+    let (fire_rx, _) = queued_early(&[0, 500, 501]);
+    let snapshots = run_worker(
+        |config| {
+            let (control_tx, control_rx) = flume::unbounded();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = control_tx.send(WorkerControl::Abort);
+            });
+            config.control_rx = control_rx;
+        },
+        fire_rx,
+        None,
+        |_, _| async {},
+    );
+    assert_eq!(outcomes(&snapshots), (1, 0, 0, 2));
+}

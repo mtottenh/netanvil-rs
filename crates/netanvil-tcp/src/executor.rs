@@ -1,6 +1,6 @@
 //! TCP request executor implementing [`RequestExecutor`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::future::Future;
 use std::io;
@@ -12,15 +12,12 @@ use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
 use netanvil_net::{
     classify_connect, classify_io, invalid_request, Attempt, BufferCache, Checkout, ConnectOptions,
-    Lease, Pool, PoolConfig, StreamReader, REPLY_STALLED,
+    Lease, Pool, PoolConfig, ReusePolicy, StreamReader, REPLY_STALLED,
 };
-use netanvil_sampling::Sampler;
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ConnectionPolicy, ExecutionError, ExecutionResult, RequestContext, RequestExecutor,
 };
-use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
 
 use crate::conn::{Agreement, Drain, Inbound, RrSizes, TcpConn};
 use crate::framing::{self, mismatch_hint};
@@ -96,14 +93,11 @@ impl Default for TcpConfig {
 pub struct TcpExecutor {
     request_timeout: Duration,
     connect: ConnectOptions,
-    policy: ConnectionPolicy,
-    /// Samples how many requests a new connection may carry.
-    lifetime: Option<Sampler<u32>>,
+    reuse: ReusePolicy,
     pool: Pool<Agreement, TcpConn>,
     /// Sizes seen in RR mode so far; `None` before the first request.
     rr_sizes: Cell<Option<RrSizes>>,
     write_buffers: BufferCache,
-    rng: RefCell<SmallRng>,
 }
 
 impl Default for TcpExecutor {
@@ -137,18 +131,10 @@ impl TcpExecutor {
     }
 
     pub fn with_config(config: TcpConfig) -> Self {
-        let lifetime = match &config.policy {
-            ConnectionPolicy::Mixed {
-                connection_lifetime: Some(dist),
-                ..
-            } => Some(Sampler::new(dist).expect("distribution was validated with the config")),
-            _ => None,
-        };
         Self {
             request_timeout: config.request_timeout,
             connect: config.connect,
-            policy: config.policy,
-            lifetime,
+            reuse: ReusePolicy::new(config.policy),
             pool: Pool::new(PoolConfig {
                 max_connections: config.max_connections,
                 max_total: config.max_total_connections,
@@ -156,7 +142,6 @@ impl TcpExecutor {
             }),
             rr_sizes: Cell::new(None),
             write_buffers: BufferCache::new(WRITE_BUFFER),
-            rng: RefCell::new(SmallRng::from_entropy()),
         }
     }
 }
@@ -193,7 +178,7 @@ impl TcpExecutor {
 
         let mut lease = self.checkout(&agreement, attempt).await?;
         let conn = lease.conn();
-        let first = conn.completed == 0;
+        let first = conn.uses.completed == 0;
         let per_request_sizes = agreement.rr_sizes == RrSizes::PerRequest;
         if first && spec.mode != TcpTestMode::Echo {
             // In one write with the payload: with TCP_NODELAY, separate writes
@@ -231,8 +216,8 @@ impl TcpExecutor {
         };
 
         self.write_buffers.give(buf);
-        conn.completed += 1;
-        if spec.mode != TcpTestMode::CRR && self.keeps(conn) {
+        let may_continue = self.reuse.completed(&mut conn.uses);
+        if spec.mode != TcpTestMode::CRR && may_continue {
             lease.release();
         }
         Ok(())
@@ -265,15 +250,10 @@ impl TcpExecutor {
         } else {
             Inbound::Replies(StreamReader::new())
         };
-        let lifetime = self
-            .lifetime
-            .as_ref()
-            .map(|sampler| sampler.sample(&mut self.rng.borrow_mut()));
         Ok(vacancy.fill(TcpConn {
             stream,
             inbound,
-            completed: 0,
-            lifetime,
+            uses: self.reuse.start(),
         }))
     }
 
@@ -311,20 +291,6 @@ impl TcpExecutor {
         };
         self.rr_sizes.set(Some(sizes));
         sizes
-    }
-
-    /// Whether the policy lets `conn` carry another request.
-    fn keeps(&self, conn: &TcpConn) -> bool {
-        match &self.policy {
-            ConnectionPolicy::KeepAlive => true,
-            ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse => false,
-            ConnectionPolicy::Mixed {
-                persistent_ratio, ..
-            } => {
-                !conn.lifetime.is_some_and(|max| conn.completed >= max)
-                    && self.rng.borrow_mut().gen::<f64>() < *persistent_ratio
-            }
-        }
     }
 }
 

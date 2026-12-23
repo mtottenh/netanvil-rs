@@ -1,16 +1,20 @@
 //! DNS request executor implementing [`RequestExecutor`].
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
+use futures::future::{select, Either};
 use netanvil_net::{
-    classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, StreamReader,
+    classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket, Lease, StreamReader,
+    UdpSockets, DEFAULT_MAX_SOCKETS,
 };
 use netanvil_types::dns_spec::DnsRequestSpec;
-use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
+use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
+use netanvil_types::target::Targets;
 use netanvil_types::RequestExecutor;
 
 use crate::counter::{DnsPacketSource, QueryCounter};
@@ -31,6 +35,14 @@ pub struct DnsConfig {
     /// Repeat a query over TCP if the UDP response was truncated, as resolvers
     /// do. Otherwise a truncated response is an error.
     pub tcp_fallback: bool,
+    /// Sockets open at once per core, over all targets. 0 = unlimited.
+    /// [`netanvil_net::socket_budget`] is what this machine allows.
+    pub max_sockets: usize,
+    /// How long a query can count on getting its response once there is no room
+    /// for others: all sockets are taken, or the limit on requests in flight is
+    /// almost reached. Then a query that has waited longer fails with
+    /// [`ClientError::GaveUp`] if one sent this much later has been answered.
+    pub loss_timeout: Duration,
     /// Local address to send from.
     pub source_addr: Option<IpAddr>,
 }
@@ -41,6 +53,8 @@ impl Default for DnsConfig {
             request_timeout: Duration::from_secs(5),
             nxdomain_is_error: false,
             tcp_fallback: true,
+            max_sockets: DEFAULT_MAX_SOCKETS,
+            loss_timeout: Duration::from_secs(1),
             source_addr: None,
         }
     }
@@ -50,7 +64,7 @@ impl Default for DnsConfig {
 ///
 /// Each query has its own connected socket. Like a resolver, it thus uses a
 /// different source port every time, which spreads the load over servers that
-/// distribute it by port. A closed server port is reported immediately, and a
+/// distribute it by port. Their number is limited. A closed server port is reported immediately, and a
 /// late response cannot reach a different query.
 ///
 /// # What counts as an error
@@ -61,11 +75,13 @@ impl Default for DnsConfig {
 /// it does not, the error says why the datagram was not accepted. Over TCP,
 /// where only the server can send, it is an error at once.
 ///
-/// The status of the result is the RCODE. Only NOERROR and, unless configured otherwise, NXDOMAIN are successes; SERVFAIL,
-/// REFUSED and every other code mean that the server did not answer.
+/// The status of the result is the RCODE. Only NOERROR and, unless configured
+/// otherwise, NXDOMAIN are successes; SERVFAIL, REFUSED and every other code
+/// mean that the server did not answer.
 pub struct DnsExecutor {
     config: DnsConfig,
     connect: ConnectOptions,
+    sockets: UdpSockets,
     counter: Rc<QueryCounter>,
     receive_buffers: BufferCache,
 }
@@ -83,11 +99,13 @@ impl DnsExecutor {
     }
 
     pub fn with_config(config: DnsConfig) -> Self {
+        let connect = ConnectOptions {
+            source_addr: config.source_addr,
+            ..Default::default()
+        };
         Self {
-            connect: ConnectOptions {
-                source_addr: config.source_addr,
-                ..Default::default()
-            },
+            sockets: UdpSockets::new(connect.clone(), config.max_sockets, config.loss_timeout),
+            connect,
             counter: Rc::default(),
             receive_buffers: BufferCache::new(MAX_DATAGRAM),
             config,
@@ -119,18 +137,33 @@ impl RequestExecutor for DnsExecutor {
             )
             .await
     }
+
+    fn set_in_flight_limit(&self, limit: Option<usize>) {
+        self.sockets.reclaimer().set_in_flight_limit(limit);
+    }
+
+    fn update_targets(&self, targets: &Targets) {
+        self.sockets
+            .retain(|server| targets.addrs().contains(server));
+    }
 }
 
 impl DnsExecutor {
     async fn query(&self, spec: &DnsRequestSpec, attempt: &Attempt) -> Result<(), ExecutionError> {
         let query = wire::encode_query(spec)?;
-        let (mut response, query) = self.over_udp(spec, query, attempt).await?;
+        let (mut response, query, slot) = self.over_udp(spec, query, attempt).await?;
         if response.truncated {
             if !self.config.tcp_fallback {
                 attempt.status(response.rcode.into());
                 return Err(ExecutionError::Protocol("response truncated".into()));
             }
+            // The TCP connection takes the place of the UDP socket.
+            let _slot = slot.close().await;
+            self.sockets.serve_waiting();
             response = self.over_tcp(spec, &query, attempt).await?;
+        } else {
+            drop(slot);
+            self.sockets.serve_waiting();
         }
 
         attempt.status(response.rcode.into());
@@ -149,28 +182,34 @@ impl DnsExecutor {
         spec: &DnsRequestSpec,
         query: Vec<u8>,
         attempt: &Attempt,
-    ) -> Result<(Response, Vec<u8>), ExecutionError> {
-        let socket = self
-            .connect
-            .connect_udp(spec.server)
-            .await
-            .map_err(classify_connect)?;
+    ) -> Result<(Response, Vec<u8>, Lease<SocketAddr, ExclusiveSocket>), ExecutionError> {
+        let mut lease = self.sockets.acquire(spec.server, attempt).await?;
+        let ExclusiveSocket { socket, waiting } = lease.conn();
         let BufResult(result, query) = socket.send(query).await;
         attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
         let sent = self.counter.sent();
+        let mut give_up = self.sockets.reclaimer().sent(waiting);
 
         let mut buf = self.receive_buffers.take();
         loop {
-            let BufResult(result, returned) = socket.recv(buf).await;
+            let received = match select(pin!(socket.recv(buf)), &mut give_up).await {
+                Either::Left((received, _)) => received,
+                Either::Right((after, _)) => {
+                    sent.given_up();
+                    return Err(ClientError::GaveUp { after }.into());
+                }
+            };
+            let BufResult(result, returned) = received;
             buf = returned;
             let len = result.map_err(|e| classify_io("receive", e))?;
             match wire::check_response(&query, &buf[..len]) {
                 Ok(response) => {
                     sent.answered();
+                    give_up.answered();
                     attempt.first_byte();
                     attempt.received(len as u64);
                     self.receive_buffers.give(buf);
-                    return Ok((response, query));
+                    return Ok((response, query, lease));
                 }
                 Err(e) => attempt.ignored(e.to_string()),
             }

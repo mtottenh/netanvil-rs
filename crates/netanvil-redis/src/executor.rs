@@ -8,13 +8,14 @@ use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
 use compio::net::TcpStream;
 use netanvil_net::{
-    classify_connect, classify_io, probe, Attempt, BufferCache, Checkout, ConnectOptions, Lease,
-    Pool, PoolConfig, Reusable, SocketState, StreamReader,
+    classify_connect, classify_io, close_socket, probe, Attempt, BufferCache, Checkout, Closing,
+    ConnectOptions, Lease, Pool, PoolConfig, Reusable, ReusePolicy, SocketState, StreamReader,
+    Uses,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::RequestExecutor;
+use netanvil_types::{ConnectionPolicy, RequestExecutor};
 
 use crate::resp::{self, RespValue};
 
@@ -38,6 +39,8 @@ pub struct RedisConfig {
     pub max_total_connections: usize,
     /// Close connections that were idle for longer than this.
     pub idle_timeout: Option<Duration>,
+    /// Every new connection costs a handshake, AUTH and SELECT.
+    pub policy: ConnectionPolicy,
     /// Larger replies are an error.
     pub max_response_bytes: usize,
     pub connect: ConnectOptions,
@@ -52,6 +55,7 @@ impl Default for RedisConfig {
             max_connections: 0,
             max_total_connections: 0,
             idle_timeout: None,
+            policy: ConnectionPolicy::KeepAlive,
             max_response_bytes: 64 * 1024 * 1024,
             connect: ConnectOptions::default(),
         }
@@ -73,17 +77,23 @@ impl Default for RedisConfig {
 pub struct RedisExecutor {
     config: RedisConfig,
     pool: Pool<SocketAddr, Conn>,
+    reuse: ReusePolicy,
     write_buffers: BufferCache,
 }
 
 struct Conn {
     stream: TcpStream,
     reader: StreamReader,
+    uses: Uses,
 }
 
 impl Reusable for Conn {
     fn is_reusable(&self) -> bool {
         self.reader.buffered().is_empty() && probe(&self.stream) == SocketState::Quiet
+    }
+
+    fn close(self) -> Option<Closing> {
+        close_socket(self.stream)
     }
 }
 
@@ -108,6 +118,7 @@ impl RedisExecutor {
                 max_total: config.max_total_connections,
                 idle_timeout: config.idle_timeout,
             }),
+            reuse: ReusePolicy::new(config.policy.clone()),
             write_buffers: BufferCache::new(WRITE_BUFFER),
             config,
         }
@@ -147,7 +158,11 @@ impl RedisExecutor {
             .await?;
         // The reply was read completely, so the connection can be used again
         // even if it is an error.
-        lease.release();
+        if self.reuse.completed(&mut lease.conn().uses) {
+            lease.release();
+        } else {
+            drop(lease);
+        }
 
         if let Some(message) = reply.first_error() {
             attempt.status(2);
@@ -179,6 +194,7 @@ impl RedisExecutor {
         let mut lease = vacancy.fill(Conn {
             stream,
             reader: StreamReader::new(),
+            uses: self.reuse.start(),
         });
         if let Some(password) = &self.config.password {
             self.set_up(lease.conn(), "AUTH", password.clone()).await?;
@@ -226,7 +242,7 @@ impl RedisExecutor {
             attempt.sent(len as u64);
         }
 
-        let Conn { stream, reader } = conn;
+        let Conn { stream, reader, .. } = conn;
         let max = self.config.max_response_bytes;
         let read = async {
             if reader.buffered().is_empty() {

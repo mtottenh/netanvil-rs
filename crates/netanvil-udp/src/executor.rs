@@ -7,15 +7,14 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use compio::buf::BufResult;
 use compio::net::UdpSocket;
-use compio::time::timeout_at;
 use futures::future::{select, Either};
 use netanvil_net::{
-    classify_connect, classify_io, probe, Attempt, BufferCache, Checkout, ConnectOptions, Pool,
-    PoolConfig, Reusable, SocketState,
+    classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
+    UdpSockets, DEFAULT_MAX_SOCKETS,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
@@ -24,14 +23,10 @@ use netanvil_types::{
 
 use crate::channel::{Channel, Reply, MAX_DATAGRAM, SEQ_LEN};
 use crate::loss_tracker::{LossTracker, UdpPacketSource};
-use crate::reclaim::{Reclaimer, Waiting};
 use crate::spec::UdpRequestSpec;
 
 /// Initial capacity of the buffers datagrams are assembled in.
 const SEND_BUFFER: usize = 2 * 1024;
-
-/// Fits the usual limit of 1024 file descriptors on machines with a few cores.
-const DEFAULT_MAX_SOCKETS: usize = 128;
 
 /// Configuration of a [`UdpExecutor`].
 #[derive(Debug, Clone)]
@@ -43,13 +38,15 @@ pub struct UdpConfig {
     /// [`UdpMatching::Raw`] requests that expect a reply. 0 = unlimited.
     /// [`netanvil_net::socket_budget`] is what this machine allows.
     pub max_sockets: usize,
-    /// How long a request can count on its socket once all of them are taken.
+    /// How long a request can count on getting its reply once there is no room
+    /// for others: all sockets are taken, or the limit on requests in flight is
+    /// almost reached.
     ///
-    /// When another request needs a socket, the one that has waited longest
-    /// for its reply fails with [`ClientError::GaveUp`] if a request sent this
+    /// When another request needs room, the one that has waited longest for its
+    /// reply fails with [`ClientError::GaveUp`] if a request sent this
     /// much later has been answered already: its reply is then most likely
-    /// lost, but as nobody waited long enough to be sure, it does not count as
-    /// lost. While a target answers nothing at all, only one request per
+    /// lost, but as nobody waited long enough to be sure, it is counted
+    /// separately. While a target answers nothing at all, only one request per
     /// `loss_timeout` is given up, to notice when it comes back.
     ///
     /// A request that does not get a socket within twice this time fails with
@@ -91,27 +88,12 @@ pub struct UdpExecutor {
     connect: ConnectOptions,
     tracker: Rc<RefCell<LossTracker>>,
     /// Sockets with at most one request in flight.
-    exclusive: Pool<SocketAddr, ExclusiveSocket>,
-    /// Requests that have an exclusive socket and wait for the reply.
-    reclaimer: Reclaimer,
+    exclusive: UdpSockets,
     /// Sockets for raw datagrams nobody expects a reply to.
     outbound: PerTarget<UdpSocket>,
     channels: PerTarget<Channel>,
     send_buffers: BufferCache,
     receive_buffers: BufferCache,
-}
-
-struct ExclusiveSocket {
-    socket: UdpSocket,
-    /// The requests to the same target that wait for a reply.
-    waiting: Rc<Waiting>,
-}
-
-impl Reusable for ExclusiveSocket {
-    fn is_reusable(&self) -> bool {
-        // A queued datagram is a second reply to an earlier request.
-        probe(&self.socket) == SocketState::Quiet
-    }
 }
 
 /// Something shared by all requests to a target.
@@ -169,8 +151,8 @@ impl<'a> Datagram<'a> {
     }
 
     /// The request stopped waiting although the reply may still come.
-    fn left_open(&self) {
-        self.tracker.borrow_mut().leave_open(self.seq);
+    fn given_up(&self) {
+        self.tracker.borrow_mut().give_up_early(self.seq);
     }
 
     /// No reply is expected, so there is nothing to give up on.
@@ -205,18 +187,14 @@ impl UdpExecutor {
     }
 
     pub fn with_config(config: UdpConfig) -> Self {
+        let connect = ConnectOptions {
+            source_addr: config.source_addr,
+            ..Default::default()
+        };
         Self {
-            connect: ConnectOptions {
-                source_addr: config.source_addr,
-                ..Default::default()
-            },
+            exclusive: UdpSockets::new(connect.clone(), config.max_sockets, config.loss_timeout),
+            connect,
             tracker: Rc::new(RefCell::new(LossTracker::new())),
-            reclaimer: Reclaimer::new(config.loss_timeout),
-            exclusive: Pool::new(PoolConfig {
-                max_connections: 0,
-                max_total: config.max_sockets,
-                idle_timeout: None,
-            }),
             outbound: PerTarget::new(),
             channels: PerTarget::new(),
             send_buffers: BufferCache::new(SEND_BUFFER),
@@ -248,11 +226,14 @@ impl RequestExecutor for UdpExecutor {
             .await
     }
 
+    fn set_in_flight_limit(&self, limit: Option<usize>) {
+        self.exclusive.reclaimer().set_in_flight_limit(limit);
+    }
+
     fn update_targets(&self, targets: &Targets) {
         let current: HashSet<_> = targets.addrs().iter().copied().collect();
         let keep = |target: &SocketAddr| current.contains(target);
-        self.exclusive.retire(keep);
-        self.reclaimer.retain(keep);
+        self.exclusive.retain(keep);
         self.outbound.retain(keep);
         self.channels.retain(keep);
     }
@@ -271,14 +252,7 @@ impl UdpExecutor {
         spec: &UdpRequestSpec,
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
-        let mut lease = match self.exclusive_socket(spec.target, attempt).await? {
-            Checkout::Reused(lease) => lease,
-            Checkout::Vacant(vacancy) => {
-                let socket = self.open(spec.target).await?;
-                let waiting = self.reclaimer.waiting(spec.target);
-                vacancy.fill(ExclusiveSocket { socket, waiting })
-            }
-        };
+        let mut lease = self.exclusive.acquire(spec.target, attempt).await?;
         let ExclusiveSocket { socket, waiting } = lease.conn();
 
         let datagram = Datagram::new(&self.tracker);
@@ -287,13 +261,13 @@ impl UdpExecutor {
             .map_err(|e| classify_io("send", e))?;
         datagram.sent();
 
-        let mut give_up = self.reclaimer.sent(waiting);
+        let mut give_up = self.exclusive.reclaimer().sent(waiting);
         let received = {
             let receive = pin!(socket.recv(self.receive_buffers.take()));
             match select(receive, &mut give_up).await {
                 Either::Left((received, _)) => received,
                 Either::Right((after, _)) => {
-                    datagram.left_open();
+                    datagram.given_up();
                     return Err(ClientError::GaveUp { after }.into());
                 }
             }
@@ -302,40 +276,12 @@ impl UdpExecutor {
         self.receive_buffers.give(buf);
         let len = result.map_err(|e| classify_io("receive", e))?;
         datagram.answered();
-        give_up.answered(waiting);
+        give_up.answered();
         attempt.first_byte();
         attempt.received(len.min(spec.response_max_bytes) as u64);
         lease.release();
-        self.reclaimer.reclaim(self.exclusive.waiting());
+        self.exclusive.serve_waiting();
         Ok(())
-    }
-
-    /// Get a socket that no other request uses, waiting for one if necessary.
-    async fn exclusive_socket(
-        &self,
-        target: SocketAddr,
-        attempt: &Attempt,
-    ) -> Result<Checkout<SocketAddr, ExclusiveSocket>, ExecutionError> {
-        if let Some(checkout) = self.exclusive.try_acquire(&target) {
-            return Ok(checkout);
-        }
-        let limit = self.exclusive.exhausted_limit(&target);
-        attempt.queued(limit);
-        let start = Instant::now();
-        let mut acquire = pin!(self.exclusive.acquire(&target));
-        let mut waiting = self.exclusive.waiting() + 1;
-        // Replies free sockets while they arrive. In case none do, look again
-        // after a while, but only once: each of many queued requests does.
-        for patience in [1, 2] {
-            self.reclaimer.reclaim(waiting);
-            let until = start + patience * self.config.loss_timeout;
-            if let Ok(checkout) = timeout_at(until, acquire.as_mut()).await {
-                attempt.dequeued();
-                return Ok(checkout);
-            }
-            waiting = self.exclusive.waiting();
-        }
-        Err(ClientError::PoolExhausted { limit }.into())
     }
 
     async fn raw_send(
@@ -405,8 +351,19 @@ impl UdpExecutor {
             };
         };
         datagram.sent();
-        match expectation.reply().await {
+        let reclaimer = self.exclusive.reclaimer();
+        let waiting = reclaimer.waiting(spec.target);
+        let mut give_up = reclaimer.sent(&waiting);
+        let reply = match select(pin!(expectation.reply()), &mut give_up).await {
+            Either::Left((reply, _)) => reply,
+            Either::Right((after, _)) => {
+                datagram.given_up();
+                return Err(ClientError::GaveUp { after }.into());
+            }
+        };
+        match reply {
             Reply::Received(len) => {
+                give_up.answered();
                 attempt.first_byte();
                 attempt.received(len.min(spec.response_max_bytes) as u64);
                 Ok(())

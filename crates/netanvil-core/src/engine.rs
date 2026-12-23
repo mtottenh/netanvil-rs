@@ -637,6 +637,7 @@ where
         });
 
         let executor = (pipeline.executor_factory)(health_counters.clone());
+        executor.set_in_flight_limit(in_flight_limit);
         let new_collector = || {
             let packet_source = executor.packet_counter_source().unwrap_or_default();
             let mut collector = HdrMetricsCollector::with_packet_source(

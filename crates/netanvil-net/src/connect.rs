@@ -4,7 +4,10 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use compio::driver::ToSharedFd;
 use compio::net::{SocketOpts, TcpStream, UdpSocket};
+
+use crate::pool::Closing;
 
 /// Requested UDP socket buffer size. The kernel caps it at `net.core.*mem_max`.
 /// Its default holds only a few hundred small datagrams, so a short scheduling
@@ -26,6 +29,22 @@ pub struct ConnectOptions {
     /// Local address to send from. `None` lets the kernel choose. Must be of
     /// the same family as the target.
     pub source_addr: Option<IpAddr>,
+}
+
+/// Close a socket for [`Reusable::close`](crate::Reusable::close).
+///
+/// Dropping it is not enough to know that it is closed: an operation on it that
+/// was cancelled keeps the file descriptor until the kernel is done with it.
+pub fn close_socket<T: 'static>(socket: impl ToSharedFd<T>) -> Option<Closing> {
+    let fd = socket.to_shared_fd();
+    drop(socket);
+    match fd.try_unwrap() {
+        Ok(fd) => {
+            drop(fd);
+            None
+        }
+        Err(shared) => Some(Box::pin(async { drop(shared.take().await) })),
+    }
 }
 
 impl ConnectOptions {

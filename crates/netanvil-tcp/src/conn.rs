@@ -9,7 +9,7 @@ use compio::buf::BufResult;
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use compio::runtime::JoinHandle;
-use netanvil_net::{probe, Key, Reusable, SocketState, StreamReader};
+use netanvil_net::{close_socket, probe, Closing, Key, Reusable, SocketState, StreamReader, Uses};
 
 use crate::spec::TcpTestMode;
 
@@ -49,10 +49,7 @@ pub(crate) enum RrSizes {
 pub(crate) struct TcpConn {
     pub stream: TcpStream,
     pub inbound: Inbound,
-    /// Requests completed so far.
-    pub completed: u32,
-    /// Close after this many requests.
-    pub lifetime: Option<u32>,
+    pub uses: Uses,
 }
 
 /// What happens with data sent by the server.
@@ -80,6 +77,12 @@ impl Reusable for TcpConn {
             Inbound::Stream(_) => probe(&self.stream) != SocketState::Dead,
             Inbound::Drained(drain) => !drain.is_closed(),
         }
+    }
+
+    fn close(self) -> Option<Closing> {
+        // The task of a drain uses the socket as well.
+        drop(self.inbound);
+        close_socket(self.stream)
     }
 }
 

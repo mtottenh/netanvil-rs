@@ -112,6 +112,11 @@ fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
         }
         Some(ProtocolConfig::Dns(dns)) => {
             let options = dns.clone();
+            let executor_config = netanvil_dns::DnsConfig {
+                request_timeout: timeout,
+                max_sockets: netanvil_net::socket_budget(workers(&config)),
+                ..Default::default()
+            };
             prepare_socket(
                 config,
                 options,
@@ -124,7 +129,7 @@ fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
                     )
                 },
                 || netanvil_dns::DnsNoopTransformer,
-                move || netanvil_dns::DnsExecutor::with_timeout(timeout),
+                move || netanvil_dns::DnsExecutor::with_config(executor_config.clone()),
             )
         }
         Some(ProtocolConfig::Redis(redis)) => {
@@ -136,6 +141,7 @@ fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
                 db: redis.db,
                 max_connections,
                 max_total_connections,
+                policy: config.connections.connection_policy.clone(),
                 ..Default::default()
             };
             prepare_socket(

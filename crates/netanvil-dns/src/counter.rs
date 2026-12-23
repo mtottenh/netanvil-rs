@@ -54,6 +54,12 @@ impl SentQuery<'_> {
         std::mem::forget(self);
     }
 
+    /// Stop waiting before the response can be said to be lost.
+    pub fn given_up(self) {
+        self.end(|d| d.given_up += 1);
+        std::mem::forget(self);
+    }
+
     fn end(&self, count: impl FnOnce(&mut PacketCounterDeltas)) {
         let counter = self.counter;
         if self.generation == counter.generation.get() {
@@ -105,6 +111,9 @@ mod tests {
         drop(source.0.sent());
         let waiting = source.0.sent();
         assert_eq!(counts(&source), (3, 1, 1));
+        source.0.sent().given_up();
+        assert_eq!(source.0.deltas.get().given_up, 1);
+        assert_eq!(counts(&source), (1, 0, 0));
 
         source.flush_outstanding();
         drop(waiting);

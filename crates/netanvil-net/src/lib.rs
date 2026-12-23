@@ -8,6 +8,8 @@
 //!   every path, including timeouts and cancelled tasks.
 //! - [`ConnectOptions`] -- TCP and UDP socket setup.
 //! - [`connection_budget`] -- how many connections a worker may open.
+//! - [`ReusePolicy`] -- which connections may carry another request.
+//! - [`UdpSockets`] -- UDP sockets, and who gives up when there are too few.
 //! - [`StreamReader`] -- buffered reads for framed protocols.
 //! - [`Attempt`] -- turns one request's progress into an `ExecutionResult`.
 //! - [`classify_connect`] / [`classify_io`] -- one mapping from OS errors to
@@ -22,13 +24,19 @@ mod health;
 mod oneshot;
 mod pool;
 mod reader;
+mod reclaim;
+mod reuse;
+mod udp;
 
 pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
-pub use connect::ConnectOptions;
+pub use connect::{close_socket, ConnectOptions};
 pub use descriptors::{connection_budget, raise_descriptor_limit, socket_budget};
 pub use error::{classify_connect, classify_io, invalid_request};
 pub use health::{probe, SocketState};
 pub use oneshot::{oneshot, Receiver, Sender};
-pub use pool::{Checkout, Key, Lease, Pool, PoolConfig, Reusable, Vacancy};
+pub use pool::{Checkout, Closing, Key, Lease, Pool, PoolConfig, Reusable, Vacancy};
 pub use reader::StreamReader;
+pub use reclaim::{GiveUp, Reclaimer, Waiting};
+pub use reuse::{ReusePolicy, Uses};
+pub use udp::{ExclusiveSocket, UdpSockets, DEFAULT_MAX_SOCKETS};

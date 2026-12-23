@@ -2613,6 +2613,7 @@ name = "netanvil-dns"
 version = "0.1.36"
 dependencies = [
  "compio",
+ "futures",
  "netanvil-core",
  "netanvil-metrics",
  "netanvil-net",
@@ -2652,6 +2653,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "netanvil-metrics",
+ "netanvil-net",
  "netanvil-sampling",
  "netanvil-types",
  "rand 0.8.8",
@@ -2687,8 +2689,11 @@ version = "0.1.36"
 dependencies = [
  "compio",
  "libc",
+ "netanvil-sampling",
  "netanvil-types",
+ "rand 0.8.8",
  "socket2",
+ "tracing",
 ]
 
 [[package]]

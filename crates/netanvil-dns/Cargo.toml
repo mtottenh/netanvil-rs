@@ -11,6 +11,7 @@ description = "DNS protocol executor for netanvil-rs load testing"
 netanvil-types = { workspace = true }
 netanvil-net = { workspace = true }
 compio = { workspace = true }
+futures = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]

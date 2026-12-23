@@ -1,10 +1,10 @@
-//! Taking sockets from requests that are unlikely to be answered.
+//! Giving up on requests that are unlikely to be answered, to make room.
 //!
-//! Without sequence numbers, a request occupies a socket until its reply
-//! arrives. If replies get lost, waiting for them until the request timeout
-//! can leave no sockets for requests that would be answered. If the server is
-//! merely slow, on the other hand, giving up on requests early would leave
-//! nothing but failures.
+//! A request whose datagram or reply got lost waits until the request timeout.
+//! Meanwhile it occupies one of a limited number of sockets, and counts
+//! towards the limit on requests in flight. If many do, nothing is left for
+//! requests that would be answered. If the server is merely slow, on the
+//! other hand, giving up on requests early would leave nothing but failures.
 //!
 //! The two are told apart by the order of replies. A request that was sent much
 //! later and has been answered already is evidence that an earlier one will
@@ -20,26 +20,32 @@ use std::sync::Once;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use netanvil_net::{oneshot, Receiver, Sender};
+use crate::oneshot::{oneshot, Receiver, Sender};
 
-/// Requests that wait for a reply on a socket of their own.
-pub(crate) struct Reclaimer {
+/// Requests over UDP that wait for their reply.
+pub struct Reclaimer {
     loss_timeout: Duration,
     targets: RefCell<HashMap<SocketAddr, Rc<Waiting>>>,
-    /// Requests that were told to give up, but still have their socket.
+    /// How many there are.
+    in_flight: Cell<usize>,
+    /// How many there may be before some have to give up.
+    max_in_flight: Cell<usize>,
+    /// Requests that were told to give up, but have not done so yet.
     giving_up: Cell<usize>,
 }
 
 /// Requests to one target.
 #[derive(Default)]
-pub(crate) struct Waiting {
+pub struct Waiting {
     /// In the order they were sent. Answered ones may linger.
     queue: RefCell<VecDeque<Entry>>,
     /// When the latest of the answered requests was sent.
     latest_answered: Cell<Option<Instant>>,
     answered_at: Cell<Option<Instant>>,
-    /// When a socket was last taken without evidence.
+    /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
+    /// No longer a target of the test.
+    retired: Cell<bool>,
 }
 
 struct Entry {
@@ -50,8 +56,9 @@ struct Entry {
 
 /// Held by a request while it waits. Resolves to the time it has waited when
 /// it has to give up.
-pub(crate) struct GiveUp<'a> {
+pub struct GiveUp<'a> {
     owner: &'a Reclaimer,
+    waiting: &'a Waiting,
     since: Instant,
     told: Receiver<()>,
 }
@@ -61,32 +68,54 @@ impl Reclaimer {
         Self {
             loss_timeout,
             targets: RefCell::default(),
+            in_flight: Cell::new(0),
+            max_in_flight: Cell::new(usize::MAX),
             giving_up: Cell::new(0),
         }
     }
 
+    /// The worker does not send more than `limit` requests at once. Stay below
+    /// that: once it is reached, requests are dropped before they get here.
+    pub fn set_in_flight_limit(&self, limit: Option<usize>) {
+        let max = limit.map_or(usize::MAX, |limit| (limit - limit / 4).max(1));
+        self.max_in_flight.set(max);
+    }
+
+    /// The requests to `target`.
     pub fn waiting(&self, target: SocketAddr) -> Rc<Waiting> {
         let mut targets = self.targets.borrow_mut();
         targets.entry(target).or_default().clone()
     }
 
+    /// The targets of the test changed to those that `keep` selects. Requests
+    /// to others are the first to make room.
     pub fn retain(&self, keep: impl Fn(&SocketAddr) -> bool) {
-        self.targets.borrow_mut().retain(|target, _| keep(target));
+        self.targets.borrow_mut().retain(|target, waiting| {
+            waiting.retired.set(!keep(target));
+            !waiting.retired.get() || waiting.oldest().is_some()
+        });
     }
 
-    /// A request was sent.
-    pub fn sent(&self, waiting: &Waiting) -> GiveUp<'_> {
+    /// A request was sent. Others may have to give up because of it.
+    pub fn sent<'a>(&'a self, waiting: &'a Waiting) -> GiveUp<'a> {
         let (give_up, told) = oneshot();
         let since = Instant::now();
         waiting.push(Entry { since, give_up });
+        self.in_flight.set(self.in_flight.get() + 1);
+        self.reclaim(
+            self.in_flight
+                .get()
+                .saturating_sub(self.max_in_flight.get()),
+        );
         GiveUp {
             owner: self,
+            waiting,
             since,
             told,
         }
     }
 
-    /// Free sockets for `needed` requests as far as that is justified.
+    /// Make room for `needed` requests as far as that is justified.
     ///
     /// Called when a request has to wait for a socket, and whenever a reply
     /// arrives while others wait.
@@ -99,7 +128,7 @@ impl Reclaimer {
         while self.giving_up.get() < needed {
             let hopeless = targets
                 .values()
-                .filter(|w| w.is_oldest_hopeless(self.loss_timeout))
+                .filter(|w| w.is_oldest_hopeless(self.loss_timeout, now))
                 .min_by_key(|w| w.oldest());
             // A target that has gone silent provides no evidence, but it may
             // have come back meanwhile. One request at a time finds out.
@@ -120,7 +149,7 @@ impl Reclaimer {
         static WARNED: Once = Once::new();
         WARNED.call_once(|| {
             tracing::warn!(
-                "all UDP sockets are waiting for replies; requests without a reply after {:?} \
+                "too many UDP requests wait for replies; some without a reply after {:?} \
                  are given up to send others, and count as errors of the client",
                 self.loss_timeout
             );
@@ -166,10 +195,15 @@ impl Waiting {
     }
 
     /// Whether a request sent `margin` after the oldest was answered already.
-    fn is_oldest_hopeless(&self, margin: Duration) -> bool {
+    /// A target that gets no more requests cannot provide that evidence, and
+    /// is of no interest any more, so waiting for `margin` is enough there.
+    fn is_oldest_hopeless(&self, margin: Duration, now: Instant) -> bool {
         let Some(oldest) = self.oldest() else {
             return false;
         };
+        if self.retired.get() && oldest + margin <= now {
+            return true;
+        }
         self.latest_answered
             .get()
             .is_some_and(|answered| answered >= oldest + margin)
@@ -186,8 +220,8 @@ impl Waiting {
 
 impl GiveUp<'_> {
     /// The reply arrived.
-    pub fn answered(self, waiting: &Waiting) {
-        waiting.answered(self.since);
+    pub fn answered(self) {
+        self.waiting.answered(self.since);
     }
 }
 
@@ -202,6 +236,7 @@ impl Future for GiveUp<'_> {
 
 impl Drop for GiveUp<'_> {
     fn drop(&mut self) {
+        self.owner.in_flight.set(self.owner.in_flight.get() - 1);
         if !self.told.is_pending() {
             self.owner.giving_up.set(self.owner.giving_up.get() - 1);
         }
@@ -236,7 +271,7 @@ mod tests {
         let (reclaimer, waiting) = setup();
         let early: Vec<_> = (0..4).map(|_| reclaimer.sent(&waiting)).collect();
         // Overtaken, but by too little.
-        reclaimer.sent(&waiting).answered(&waiting);
+        reclaimer.sent(&waiting).answered();
         reclaimer.reclaim(4);
         assert!(early.iter().all(|r| r.told.is_pending()));
 
@@ -247,7 +282,7 @@ mod tests {
         reclaimer.reclaim(4);
         assert!(early.iter().all(|r| r.told.is_pending()));
 
-        late.answered(&waiting);
+        late.answered();
         // No more than needed, whoever asks how often.
         for _ in 0..3 {
             reclaimer.reclaim(2);
@@ -256,6 +291,68 @@ mod tests {
         assert_eq!(told, [true, true, false, false]);
         drop(early);
         assert_eq!(reclaimer.giving_up.get(), 0);
+    }
+
+    fn told(requests: &[GiveUp<'_>]) -> Vec<bool> {
+        requests.iter().map(|r| !r.told.is_pending()).collect()
+    }
+
+    #[test]
+    fn requests_give_up_before_the_in_flight_limit_is_reached() {
+        let (reclaimer, waiting) = setup();
+        reclaimer.set_in_flight_limit(Some(4)); // so 3 may wait
+        let mut early: Vec<_> = (0..2).map(|_| reclaimer.sent(&waiting)).collect();
+        std::thread::sleep(MARGIN);
+        reclaimer.sent(&waiting).answered();
+        // There is evidence, but no need.
+        early.push(reclaimer.sent(&waiting));
+        assert_eq!(told(&early), [false, false, false]);
+        early.push(reclaimer.sent(&waiting));
+        assert_eq!(told(&early), [true, false, false, false]);
+        // The first has not made room yet, but that is already on its way.
+        reclaimer.reclaim(1);
+        assert_eq!(told(&early), [true, false, false, false]);
+        drop(early.remove(0));
+        assert_eq!(
+            (reclaimer.in_flight.get(), reclaimer.giving_up.get()),
+            (3, 0)
+        );
+        early.push(reclaimer.sent(&waiting));
+        assert_eq!(told(&early), [true, false, false, false]);
+    }
+
+    #[test]
+    fn requests_to_removed_targets_make_room_first() {
+        let (reclaimer, waiting) = setup();
+        let (kept, gone) = (
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        );
+        let other = reclaimer.waiting(gone);
+        let requests: Vec<_> = [&waiting, &other, &other, &other]
+            .map(|w| reclaimer.sent(w))
+            .into();
+        reclaimer.retain(|target| *target == kept);
+        reclaimer.reclaim(2);
+        assert_eq!(told(&requests), [false; 4]);
+        std::thread::sleep(MARGIN);
+        reclaimer.reclaim(2);
+        assert_eq!(told(&requests), [false, true, true, false]);
+
+        // Forgotten once nothing waits any more.
+        reclaimer.retain(|target| *target == kept);
+        assert_eq!(reclaimer.targets.borrow().len(), 2);
+        drop(requests);
+        reclaimer.retain(|target| *target == kept);
+        assert_eq!(reclaimer.targets.borrow().len(), 1);
+
+        // A target can come back.
+        let request = reclaimer.sent(&other);
+        reclaimer.targets.borrow_mut().insert(gone, other.clone());
+        reclaimer.retain(|_| true);
+        std::thread::sleep(MARGIN);
+        assert!(!other.is_oldest_hopeless(MARGIN, Instant::now()));
+        drop(request);
     }
 
     #[test]

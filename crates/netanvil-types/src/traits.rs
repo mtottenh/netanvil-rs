@@ -167,6 +167,12 @@ pub trait RequestExecutor {
     /// least once by then.
     fn update_targets(&self, _targets: &Targets) {}
 
+    /// At most `limit` calls of `execute` will run at once; `None` = unlimited.
+    /// Called before the first of them. Further requests are dropped, so an
+    /// executor that lets requests wait for something unlikely should stop that
+    /// before the limit is reached.
+    fn set_in_flight_limit(&self, _limit: Option<usize>) {}
+
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
     fn packet_counter_source(&self) -> Option<Self::PacketSource> {

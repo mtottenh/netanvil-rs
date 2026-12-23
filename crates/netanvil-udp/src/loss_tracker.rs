@@ -1,11 +1,11 @@
 //! Accounting of datagrams that expect a reply.
 //!
 //! Every datagram gets a sequence number when it is about to be sent and is
-//! resolved exactly once: answered, lost, left open, or never sent. A datagram counts as
-//! lost when its request gives up on it, which happens at the request timeout
-//! or when the socket reports the target unreachable, so loss does not depend
-//! on later datagrams being answered. Whatever is still unresolved at the end
-//! of a test is settled by [`LossTracker::flush`].
+//! resolved exactly once: answered, lost, given up early, or never sent. A
+//! datagram counts as lost when its request ends without a reply, which happens
+//! at the request timeout or when the socket reports the target unreachable, so
+//! loss does not depend on later datagrams being answered. Whatever is still
+//! unresolved at the end of a test is settled by [`LossTracker::flush`].
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -25,7 +25,7 @@ enum State {
     Waiting,
     /// Sent without expecting a reply.
     Optional,
-    /// Answered, lost, left open, or never sent.
+    /// Answered, lost, given up early, or never sent.
     Resolved,
 }
 
@@ -108,11 +108,12 @@ impl LossTracker {
         }
     }
 
-    /// Stop waiting for a reply before it can be said to be lost. The datagram
-    /// counts as neither answered nor lost.
-    pub fn leave_open(&mut self, seq: u64) {
+    /// Stop waiting for a reply before it can be said to be lost.
+    pub fn give_up_early(&mut self, seq: u64) {
         if let Some(state) = self.state(seq) {
-            *state = State::Resolved;
+            if std::mem::replace(state, State::Resolved) == State::Waiting {
+                self.deltas.given_up += 1;
+            }
             self.trim();
         }
     }
@@ -295,13 +296,14 @@ mod tests {
     }
 
     #[test]
-    fn datagram_left_open_is_neither_answered_nor_lost() {
+    fn datagram_given_up_early_is_neither_answered_nor_lost() {
         let mut t = LossTracker::new();
         let seq = send(&mut t);
-        t.leave_open(seq);
+        t.give_up_early(seq);
         t.give_up(seq);
         assert_eq!(t.on_receive(seq), Receipt::Stale);
         t.flush();
+        assert_eq!(t.deltas.given_up, 1);
         assert_eq!(counts(&mut t), (1, 0, 0));
         assert!(t.window.is_empty());
     }

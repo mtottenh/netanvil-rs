@@ -9,8 +9,11 @@ description = "Shared per-core connection layer for netanvil-rs protocol executo
 
 [dependencies]
 netanvil-types = { workspace = true }
+netanvil-sampling = { workspace = true }
 compio = { workspace = true }
 libc = { workspace = true }
+rand = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 socket2 = { workspace = true }

@@ -581,7 +581,7 @@ mod tests {
         let mut mode = |mode| {
             tcp.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
                 mode,
-                payload: b"x".to_vec(),
+                request_size: ValueDistribution::Fixed(1),
                 ..Default::default()
             }));
             check_on(&Fixture::new(PORTS).machine(), &tcp, 2).unwrap()
@@ -643,7 +643,6 @@ mod tests {
         let warning = about(Some(4_000), UdpMatching::Raw).unwrap();
         assert!(warning.contains("32000 sockets"), "{warning}");
         assert!(about(Some(3_000), UdpMatching::Raw).is_none());
-        assert!(about(Some(4_000), UdpMatching::Sequenced).is_none());
         assert!(about(None, UdpMatching::Raw).is_none());
         about(Some(4_000), UdpMatching::Raw);
 
@@ -651,15 +650,20 @@ mod tests {
         let warnings = |files| check_on(&fixture.with_open_files(Some(files)), &config, 8).unwrap();
         assert!(warnings(40_000).is_empty());
         assert!(warnings(30_000)[0].contains("only open 29981 more files"));
+
+        // One socket is enough for datagrams that have a number.
+        let mut config = config;
+        let Some(ProtocolConfig::Udp(udp)) = &mut config.protocol else {
+            panic!()
+        };
+        udp.matching = UdpMatching::Sequenced;
+        assert_eq!(needs(&config, 8, (0, 0)).allowed_sockets(), None);
     }
 
     #[test]
     fn a_pool_that_cannot_grow_makes_requests_wait() {
         let mut config = config("tcp://192.0.2.1:9", ConnectionPolicy::KeepAlive, 100.0, 60);
-        config.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
-            payload: b"x".to_vec(),
-            ..Default::default()
-        }));
+        config.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig::default()));
         // 3,000 if none is answered.
         let about = |config: &TestConfig, pool| {
             let needs = needs(config, 2, pool);

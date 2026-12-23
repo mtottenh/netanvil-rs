@@ -9,4 +9,5 @@ license = "MIT"
 description = "Builds LuaJIT so that compiled code can be interrupted"
 
 [dependencies]
+cc = "1"
 original = { package = "luajit-src", git = "https://github.com/mlua-rs/luajit-src-rs.git", rev = "50417b7fab5fc6f0792b06c104d5a30fdec75b81" }

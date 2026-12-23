@@ -2,6 +2,8 @@
 //! agent that gets the same test as a configuration, and how it reports a
 //! distributed test.
 
+mod common;
+
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::process::{Command, Output};
@@ -9,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use common::OutputInTime;
 use netanvil_agent::AgentServer;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
@@ -35,7 +38,7 @@ fn cli(args: &[&str]) -> Output {
         .args(args)
         // The log goes to the same place as the results.
         .env("RUST_LOG", "off")
-        .output()
+        .output_in_time()
         .unwrap()
 }
 
@@ -94,7 +97,7 @@ fn the_scheduler_argument_reaches_the_test() {
             .args(["--scheduler", scheduler])
             .env("RUST_LOG", "netanvil_runner=debug")
             .env("NO_COLOR", "1")
-            .output()
+            .output_in_time()
             .unwrap();
         assert!(output.status.success());
         let log = String::from_utf8_lossy(&output.stdout);
@@ -272,7 +275,7 @@ fn cli_with_limit(ulimit: &str, args: &[&str]) {
         .arg(env!("CARGO_BIN_EXE_netanvil-cli"))
         .args(args)
         .env("RUST_LOG", "off")
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
@@ -442,7 +445,7 @@ fn the_leader_does_not_look_for_agents_behind_a_proxy() {
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env_remove("no_proxy")
         .env_remove("NO_PROXY")
-        .output()
+        .output_in_time()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");

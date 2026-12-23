@@ -19,6 +19,17 @@ pub(crate) fn libraries() -> StdLib {
 /// As in Lua 5.1, a NUL ends a pattern.
 pub(crate) const NUL_ENDS_PATTERN: bool = true;
 
+extern "C" {
+    static netanvil_luajit_checks_hooks: std::ffi::c_char;
+}
+
+/// If this symbol is missing, the program was built without
+/// `third_party/luajit-src` (see `[patch.crates-io]` and Cargo.lock), and could
+/// not stop compiled code.
+// SAFETY: a constant.
+#[used]
+static BUILT_WITH_HOOK_CHECKS: &std::ffi::c_char = unsafe { &netanvil_luajit_checks_hooks };
+
 /// Stops scripts when their time is up.
 pub(crate) struct Interrupts {
     /// The main coroutine.

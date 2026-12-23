@@ -33,6 +33,13 @@ impl Build {
         println!("cargo:rerun-if-env-changed={FLAGS}");
         // Build scripts have a single thread.
         std::env::set_var(FLAGS, format!("{flags} {OPTION}"));
-        self.0.build()
+        let artifacts = self.0.build();
+        // `netanvil-plugin-luajit` needs what this defines. Without this crate,
+        // for example because Cargo.lock names another version, it cannot be
+        // linked. Otherwise the time limit would be lost without an error.
+        cc::Build::new()
+            .file(concat!(env!("CARGO_MANIFEST_DIR"), "/src/marker.c"))
+            .compile("netanvil_luajit_marker");
+        artifacts
     }
 }

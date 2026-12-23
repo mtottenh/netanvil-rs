@@ -69,6 +69,8 @@ pub struct TestOptions {
     /// Invoked when no more requests are sent and the wait for outstanding
     /// ones begins.
     pub on_drain: Option<Box<dyn FnOnce()>>,
+    /// Told which CPUs the threads get, before they are started.
+    pub on_layout: Option<Box<dyn FnOnce(&CoreLayout)>>,
 }
 
 /// Builder for configuring and running a load test with any protocol.
@@ -199,6 +201,12 @@ where
         self
     }
 
+    /// Set a callback for the CPUs that the threads get.
+    pub fn on_layout(mut self, callback: impl FnOnce(&CoreLayout) + 'static) -> Self {
+        self.options.on_layout = Some(Box::new(callback));
+        self
+    }
+
     /// Build and run the test. Blocks until completion.
     ///
     /// Fails if the configuration is unusable, if the workers do not get ready
@@ -215,9 +223,13 @@ where
             send_permit,
             on_window,
             on_drain,
+            on_layout,
         } = self.options;
         let config = self.config;
         let plan = Plan::new(&config, external_commands.is_some())?;
+        if let Some(callback) = on_layout {
+            callback(plan.layout());
+        }
 
         // The controller comes first: if it cannot be built, no thread has to
         // be cleaned up. Its clock stands still until the schedule starts.

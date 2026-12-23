@@ -95,11 +95,16 @@ impl Machine {
         self.read(path)?.trim().parse().ok()
     }
 
-    /// Files that this process has open, and how many it may have.
+    /// Files that this process has open for good, and how many it may have.
     pub(crate) fn open_files(&self) -> Option<(u64, u64)> {
-        let open = fs::read_dir(self.root.join("proc/self/fd")).ok()?.count();
-        // One of them is the directory itself.
-        Some((open.saturating_sub(1) as u64, self.open_file_limit?))
+        let open = fs::read_dir(self.root.join("proc/self/fd")).ok()?.flatten();
+        let stays_open = open.filter(|entry| {
+            let file = fs::read_link(entry.path()).unwrap_or_default();
+            // A connection to an agent may be closed by the time it matters,
+            // and the directory being read here certainly is.
+            !file.starts_with("/proc") && !file.to_string_lossy().starts_with("socket:")
+        });
+        Some((stays_open.count() as u64, self.open_file_limit?))
     }
 
     // --- Ports ---------------------------------------------------------------
@@ -691,7 +696,7 @@ NMI:          7          8   Non-maskable interrupts
     fn this_machine_can_be_read() {
         let machine = Machine::this();
         let (open, limit) = machine.open_files().unwrap();
-        assert!(open > 2 && open < limit, "{open} {limit}");
+        assert!(open > 0 && open < limit, "{open} {limit}");
         assert!(machine.local_ports().unwrap().available() > 0);
         assert!(machine.allows_real_time().is_some());
         assert!(!machine.cpu_groups().is_empty());

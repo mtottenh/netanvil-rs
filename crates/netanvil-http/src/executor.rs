@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING,
 };
@@ -384,28 +384,40 @@ impl RequestExecutor for HttpExecutor {
     }
 }
 
+/// Room for the headers that `exchange` and `address` add.
+const ADDED_HEADERS: usize = 3;
+
 fn build_request(spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> {
-    let body = spec
-        .body
-        .as_deref()
-        .map_or_else(Bytes::new, Bytes::copy_from_slice);
+    let body = spec.body.clone().unwrap_or_default();
     let mut request = Request::new(Full::new(body));
     *request.method_mut() = spec.method.clone();
-    *request.headers_mut() = parse_headers(&spec.headers)?;
+    let shared = spec.shared_headers.as_deref();
+    let count = spec.headers.len() + shared.map_or(0, HeaderMap::len);
+    let mut headers = HeaderMap::try_with_capacity(count + ADDED_HEADERS)
+        .map_err(|_| error::invalid_request("too many headers"))?;
+    parse_headers(&spec.headers, &mut headers)?;
+    for (name, value) in shared.into_iter().flatten() {
+        headers.append(name, value.clone());
+    }
+    *request.headers_mut() = headers;
     Ok(request)
 }
 
-fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, ExecutionError> {
-    // Room for the headers that `address` adds.
-    let mut map = HeaderMap::with_capacity(headers.len() + 2);
+/// Add `headers` to the `parsed` ones.
+pub(crate) fn parse_headers(
+    headers: &[(String, String)],
+    parsed: &mut HeaderMap,
+) -> Result<(), ExecutionError> {
     for (name, value) in headers {
         let invalid = |why: String| error::invalid_request(format!("header '{name}': {why}"));
         let parsed_name =
             HeaderName::from_bytes(name.as_bytes()).map_err(|e| invalid(e.to_string()))?;
         let value = HeaderValue::from_str(value).map_err(|e| invalid(e.to_string()))?;
-        map.append(parsed_name, value);
+        parsed
+            .try_append(parsed_name, value)
+            .map_err(|e| invalid(e.to_string()))?;
     }
-    Ok(map)
+    Ok(())
 }
 
 /// Whether the request is to be the last on its connection.

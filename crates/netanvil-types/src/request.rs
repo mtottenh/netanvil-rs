@@ -1,4 +1,7 @@
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 
 // ---------------------------------------------------------------------------
 // Protocol-generic spec bound
@@ -41,12 +44,17 @@ pub struct RequestContext {
 
 /// What to send. Produced by RequestGenerator, modified by RequestTransformer.
 /// HTTP-specific: carries method, URL, headers, and optional body.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HttpRequestSpec {
     pub method: http::Method,
     pub url: String,
+    /// Headers of this request alone.
     pub headers: Vec<(String, String)>,
-    pub body: Option<Vec<u8>>,
+    /// Headers that many requests have in common, sent after `headers`. They
+    /// are parsed once instead of for every request.
+    pub shared_headers: Option<Rc<http::HeaderMap>>,
+    /// Requests with the same body share it.
+    pub body: Option<Bytes>,
 }
 
 /// What happened. Produced by RequestExecutor, consumed by MetricsCollector.
@@ -73,7 +81,7 @@ pub struct ExecutionResult {
     /// Response body bytes, populated when capture_body is enabled on the executor.
     /// Only captured for a configurable percentage of requests.
     /// Uses `bytes::Bytes` for zero-copy sharing (reference-counted, no memcpy).
-    pub response_body: Option<bytes::Bytes>,
+    pub response_body: Option<Bytes>,
 }
 
 /// Latency breakdown for a single request.

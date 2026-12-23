@@ -123,7 +123,7 @@ impl RequestGenerator for HybridGenerator {
             .config
             .body_template
             .as_ref()
-            .map(|t| self.expand(t, context).into_bytes());
+            .map(|t| self.expand(t, context).into_bytes().into());
 
         self.counter += 1;
 
@@ -132,6 +132,7 @@ impl RequestGenerator for HybridGenerator {
             url,
             headers: self.config.headers.clone(),
             body,
+            ..Default::default()
         })
     }
 }

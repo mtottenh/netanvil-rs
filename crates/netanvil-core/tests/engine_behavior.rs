@@ -341,8 +341,7 @@ impl RequestGenerator for PanickingGenerator {
         Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://mock.test/".into(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         })
     }
 }
@@ -908,8 +907,7 @@ impl RequestGenerator for SlowGenerator {
         Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://localhost/".into(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         })
     }
 }

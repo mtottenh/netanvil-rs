@@ -222,7 +222,7 @@ fn header_transformer_appends_headers() {
         method: http::Method::GET,
         url: "http://example.com".into(),
         headers: vec![("Accept".into(), "text/html".into())],
-        body: None,
+        ..Default::default()
     };
 
     // Noop should not change anything

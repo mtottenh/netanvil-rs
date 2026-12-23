@@ -254,7 +254,7 @@ fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
                 .method
                 .parse()
                 .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
-            let body = config.body.as_ref().map(|body| body.0.clone());
+            let body = config.body.as_ref().map(|body| body.0.clone().into());
             netanvil_http::generator_factory(config.targets.clone(), method, body)
         }
     };

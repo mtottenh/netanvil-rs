@@ -67,7 +67,8 @@ problem. Create a token with:
 	(umask 077; openssl rand -hex 32 > netanvil.token)
 
 With certificates (mTLS), leader and agent authenticate each other and the
-connection is encrypted. *scripts/gen-certs.sh* in the source creates some. If
+connection is encrypted. *scripts/gen-certs.sh* in the source creates some,
+and more when agents are added later. If
 both are configured, a leader needs both.
 
 *--agent-token-file* _PATH_

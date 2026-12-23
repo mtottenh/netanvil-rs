@@ -135,18 +135,36 @@ agents share it, so one that was taken over can control the others. Where that
 matters, use mutual TLS instead of it, or in addition:
 
 ```
-# Certificates for agents at these addresses, and for a leader
-scripts/gen-certs.sh certs 10.0.0.2 10.0.0.3
+# A CA, certificates for a leader, and for an agent at each of these addresses
+scripts/gen-certs.sh certs 10.0.0.2
+scripts/gen-certs.sh certs 10.0.0.3
 
-# Agent
+# Agent at 10.0.0.2
 netanvil-cli agent --listen 9090 --trusted-san leader \
-  --tls-ca certs/ca.crt --tls-cert certs/agent.crt --tls-key certs/agent.key
+  --tls-ca certs/ca.crt --tls-cert certs/agent-10.0.0.2.crt --tls-key certs/agent-10.0.0.2.key
 
 # Leader
-netanvil-cli leader --workers 10.0.0.2:9090 \
+netanvil-cli leader --workers 10.0.0.2:9090,10.0.0.3:9090 \
   --tls-ca certs/ca.crt --tls-cert certs/leader.crt --tls-key certs/leader.key \
   --url https://target.example.com --rps 1000 --duration 30s
 ```
+
+Copy to each machine only what it needs:
+
+| Machine | Files |
+|---|---|
+| Agent at 10.0.0.2 | `ca.crt`, `agent-10.0.0.2.crt`, `agent-10.0.0.2.key` |
+| Leader | `ca.crt`, `leader.crt`, `leader.key` |
+| Nobody else | `ca.key`, which can make a leader of anybody. Keep it in a safe place, it is needed to add agents |
+
+To add an agent later, run the script again in the same directory with the names
+and addresses of that agent. The other machines keep their files. If an agent can
+be reached by several names, give all of them in one run. With `--new-ca` the
+script replaces everything, after which every machine needs new files; the old
+ones are kept in a subdirectory.
+
+Without TLS, everything in a test is readable on the way to the agents. That
+includes `Authorization` headers and Redis passwords for the target.
 
 The API of `leader-server` has the same options with the prefix `--api-tls-`.
 See [Security](docs/architecture.md#security) for who can do what, tokens for

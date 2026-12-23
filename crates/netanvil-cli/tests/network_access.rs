@@ -1,8 +1,9 @@
 //! Runs the real binary: where its services listen, and whom they let in.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -913,8 +914,8 @@ fn an_agent_uses_the_certificates_in_a_test() {
     let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
     let (target, answers) = https_server(&TlsConfig {
         ca_cert: path("ca.crt"),
-        cert: path("agent.crt"),
-        key: path("agent.key"),
+        cert: path("agent-localhost.crt"),
+        key: path("agent-localhost.key"),
     });
     let key = read("leader.key");
     // The middle of the key, which is the same however it is quoted.
@@ -997,15 +998,27 @@ fn an_agent_uses_the_certificates_in_a_test() {
 
 const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
 
+/// Run it for a directory.
+fn gen_certs(dir: &Path, options: &[&str], names: &[&str]) -> Output {
+    let mut script = Command::new(GEN_CERTS);
+    script.args(options).arg(dir).args(names).output().unwrap()
+}
+
+/// The files in a directory and what is in them.
+fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+    let name = |e: &std::fs::DirEntry| e.file_name().into_string().unwrap();
+    entries
+        .map(|e| (name(&e), std::fs::read(e.path()).unwrap_or_default()))
+        .collect()
+}
+
 #[test]
 fn generated_keys_are_private_and_certificates_complete() {
     use std::os::unix::fs::PermissionsExt;
     let outer = tempfile::tempdir().unwrap();
     let dir = outer.path().join("certs");
-    let run = |names: &[&str]| {
-        let mut script = Command::new(GEN_CERTS);
-        script.arg(&dir).args(names).output().unwrap()
-    };
+    let run = |names: &[&str]| gen_certs(&dir, &[], names);
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     for bad in ["999.1.1.1", "agent:9090", "a,DNS:b", ""] {
         let made = run(&["agent.example", bad]);
@@ -1017,16 +1030,15 @@ fn generated_keys_are_private_and_certificates_complete() {
     }
     assert!(!dir.exists());
 
-    assert!(run(&["agent.example", "192.0.2.1", "2001:db8::1"])
-        .status
-        .success());
+    let names = ["agent.example", "192.0.2.1", "2001:db8::1"];
+    assert!(run(&names).status.success());
     assert_eq!(mode(&dir), 0o700);
-    let keys = ["ca.key", "agent.key", "leader.key"].map(|name| dir.join(name));
+    let keys = ["ca.key", "agent-agent.example.key", "leader.key"].map(|name| dir.join(name));
     for key in &keys {
         assert_eq!(mode(key), 0o600);
         std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    assert!(run(&[]).status.success());
+    assert!(run(&names).status.success());
     for key in &keys {
         assert_eq!(mode(key), 0o600, "{key:?}");
     }
@@ -1034,10 +1046,165 @@ fn generated_keys_are_private_and_certificates_complete() {
     let ca = dir.join("ca.crt");
     let verified = Command::new("openssl")
         .args(["verify", "-x509_strict", "-CAfile"])
-        .args([&ca, &ca, &dir.join("agent.crt"), &dir.join("leader.crt")])
+        .args([&ca, &ca])
+        .args([dir.join("agent-agent.example.crt"), dir.join("leader.crt")])
         .output()
         .unwrap();
     assert!(verified.status.success(), "{verified:?}");
+}
+
+/// Whoever has an agent already does not have to touch it for another one.
+#[test]
+fn agents_can_be_added_later() {
+    let outer = tempfile::tempdir().unwrap();
+    let dir = outer.path().join("certs");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let agent = |name: &str| {
+        let args = [
+            "agent",
+            "--listen",
+            "127.0.0.1:0",
+            "--cores",
+            "1",
+            "--trusted-san",
+            "leader",
+        ];
+        let (cert, key) = (path(&format!("{name}.crt")), path(&format!("{name}.key")));
+        let files = [
+            "--tls-ca",
+            &path("ca.crt"),
+            "--tls-cert",
+            &cert,
+            "--tls-key",
+            &key,
+        ];
+        let agent = Running::start(command(&args).args(files));
+        let addr = agent.addr("agent");
+        (agent, addr.replace("127.0.0.1", "localhost"))
+    };
+    let target = recording::http();
+    let url = format!("http://{}/", target.addr);
+    let run = |workers: &str| {
+        let files = [
+            "--tls-ca",
+            &path("ca.crt"),
+            "--tls-cert",
+            &path("leader.crt"),
+        ];
+        command(&["leader", "--workers", workers, "--url", &url, "--rps", "50"])
+            .args(["--duration", "1s", "--tls-key", &path("leader.key")])
+            .args(files)
+            .output()
+            .unwrap()
+    };
+    assert!(gen_certs(&dir, &[], &["one.example"]).status.success());
+    let first = contents(&dir);
+    let (_one, one) = agent("agent-one.example");
+    assert!(gen_certs(&dir, &[], &["two.example"]).status.success());
+    let second = contents(&dir);
+    assert_eq!(second.len(), first.len() + 2);
+    assert!(first.iter().all(|(name, content)| second[name] == *content));
+    let (_two, two) = agent("agent-two.example");
+    let output = run(&format!("{one},{two}"));
+    assert!(output.status.success(), "{output:?}");
+
+    // Whatever fails, nothing is lost.
+    let bin = outer.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let real = std::env::var("PATH").unwrap();
+    let fake = "#!/bin/sh\ncase \"$1\" in \"$FAIL\") echo example failure >&2; exit 1;; esac\n\
+                PATH=${PATH#*:}; exec openssl \"$@\"\n";
+    let fake_path = bin.join("openssl");
+    std::fs::write(&fake_path, fake).unwrap();
+    std::fs::set_permissions(
+        &fake_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let broken = format!("{}:{real}", bin.display());
+    for step in ["req", "x509"] {
+        for options in [&[][..], &["--new-ca"]] {
+            let made = Command::new(GEN_CERTS)
+                .args(options)
+                .arg(&dir)
+                .arg("one.example")
+                .env("PATH", &broken)
+                .env("FAIL", step)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&made.stderr);
+            assert!(
+                !made.status.success() && said.contains("example failure"),
+                "{said}"
+            );
+            assert_eq!(contents(&dir), second, "{step} {options:?}");
+        }
+    }
+
+    // Half a CA is no reason to make another one, nor is none.
+    let away = outer.path().join("away");
+    for files in [&["ca.key"][..], &["ca.crt"], &["ca.key", "ca.crt"]] {
+        std::fs::create_dir_all(&away).unwrap();
+        for file in files {
+            std::fs::rename(dir.join(file), away.join(file)).unwrap();
+        }
+        let before = contents(&dir);
+        let made = gen_certs(&dir, &[], &["three.example"]);
+        assert!(!made.status.success(), "{files:?}: {made:?}");
+        assert_eq!(contents(&dir), before);
+        for file in files {
+            std::fs::rename(away.join(file), dir.join(file)).unwrap();
+        }
+    }
+
+    // Only on request, and the old files are kept.
+    let made = gen_certs(&dir, &["--new-ca"], &["one.example"]);
+    let said = String::from_utf8_lossy(&made.stdout);
+    assert!(
+        made.status.success() && said.contains("EVERY node"),
+        "{made:?}"
+    );
+    let third = contents(&dir);
+    let is_backup = |name: &&String| name.starts_with("old-");
+    let backup = third.keys().find(is_backup).unwrap();
+    assert_eq!(contents(&dir.join(backup)), second);
+    for name in ["ca.crt", "ca.key", "leader.crt", "agent-one.example.crt"] {
+        assert_ne!(third[name], second[name], "{name}");
+    }
+    assert!(
+        !third.contains_key("agent-two.example.crt"),
+        "of no use any more"
+    );
+    assert!(!run(&one).status.success(), "this agent has the old files");
+}
+
+#[test]
+fn unknown_options_of_a_test_are_errors() {
+    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
+    let addr = agent.addr("agent");
+    let good = serde_json::to_value(TestConfig {
+        targets: vec!["https://127.0.0.1:1/".into()],
+        duration: Duration::from_secs(1),
+        tls_client: Some(TlsClientConfig::default()),
+        ..Default::default()
+    })
+    .unwrap();
+    for (object, field) in [
+        ("", "max_request"),
+        ("/tls_client", "client_kex"),
+        ("/connections", "request_time_out"),
+    ] {
+        let mut bad = good.clone();
+        bad.pointer_mut(object).unwrap()[field] = "example".into();
+        let (status, answer) = post(&addr, "/test/start", EXAMPLE, &bad);
+        let error = answer["error"].as_str().unwrap_or_default();
+        assert_eq!(status, 400, "{answer}");
+        assert!(
+            error.contains("unknown field") && error.contains(field),
+            "{error}"
+        );
+    }
+    assert_eq!(post(&addr, "/test/start", EXAMPLE, &good).0, 200);
 }
 
 /// The certificates of `scripts/gen-certs.sh`, which needs openssl.
@@ -1051,12 +1218,16 @@ fn certificates_say_who_may_control_whom() {
         .unwrap();
     assert!(made.status.success(), "{made:?}");
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let file_of = |who: &str| match who {
+        "agent" => "agent-agent.example".to_string(),
+        who => who.to_string(),
+    };
     let (ca, results) = (path("ca.crt"), path("results"));
     let files = |prefix: &str, who: &str| {
         [
             ("ca", ca.clone()),
-            ("cert", path(&format!("{who}.crt"))),
-            ("key", path(&format!("{who}.key"))),
+            ("cert", path(&format!("{}.crt", file_of(who)))),
+            ("key", path(&format!("{}.key", file_of(who)))),
         ]
         .into_iter()
         .flat_map(|(what, path)| [format!("--{prefix}-{what}"), path])

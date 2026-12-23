@@ -372,7 +372,7 @@ mod tests {
                 target.reply_took(longest * MS, Instant::now());
             }
             let after = |queued| {
-                let attempt = attempt(queued * MS, 0 * MS);
+                let attempt = attempt(queued * MS, Duration::ZERO);
                 (attempt.can_be_answered(&target), attempt.start.elapsed())
             };
             let (is_sent, waited) = after(1000 - needed - 10);

@@ -29,52 +29,67 @@ shift || true
 DAYS=3650  # 10 years for dev certs
 
 AGENT_NAMES="DNS:localhost,IP:127.0.0.1"
+byte='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+label='[A-Za-z0-9_]([A-Za-z0-9_-]*[A-Za-z0-9_])?'
 for name in "$@"; do
-    case "$name" in
-        *:*) AGENT_NAMES+=",IP:$name" ;;
-        *[!0-9.]*) AGENT_NAMES+=",DNS:$name" ;;
-        *) AGENT_NAMES+=",IP:$name" ;;
-    esac
+    if [[ $name =~ ^($byte\.){3}$byte$ || $name =~ ^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$ ]]; then
+        AGENT_NAMES+=",IP:$name"
+    elif [[ $name =~ ^(\*\.)?($label\.)*$label$ && $name =~ [^0-9.] ]]; then
+        AGENT_NAMES+=",DNS:$name"
+    else
+        echo "$0: '$name' is neither a host name nor an IP address (without a port)" >&2
+        exit 1
+    fi
 done
 
-# Keys are only for their owner.
+# openssl reports progress as well, which is only of interest if it fails.
+quietly() {
+    local said
+    if ! said=$("$@" 2>&1); then
+        echo "$0: this command failed: $*" >&2
+        echo "$said" >&2
+        exit 1
+    fi
+}
+
+# Sign a request with the CA. Some clients insist on the key identifiers.
+sign() {
+    local name=$1 names=$2 usage=$3
+    printf '%s\n' "subjectAltName=$names" "extendedKeyUsage=$usage" \
+        "keyUsage=critical,digitalSignature" "basicConstraints=critical,CA:FALSE" \
+        "subjectKeyIdentifier=hash" "authorityKeyIdentifier=keyid" > "$OUTDIR/$name.ext"
+    quietly openssl x509 -req -in "$OUTDIR/$name.csr" \
+        -CA "$OUTDIR/ca.crt" -CAkey "$OUTDIR/ca.key" -CAcreateserial \
+        -days "$DAYS" -out "$OUTDIR/$name.crt" -extfile "$OUTDIR/$name.ext"
+}
+
+# Keys are only for their owner. Files that are written over would keep their
+# permissions.
 umask 077
 mkdir -p "$OUTDIR"
+rm -f "$OUTDIR"/{ca,leader,agent}.{key,crt}
 
 echo "==> Generating CA..."
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+quietly openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days "$DAYS" -nodes \
     -keyout "$OUTDIR/ca.key" -out "$OUTDIR/ca.crt" \
     -subj "/CN=netanvil-rs CA" \
-    2>/dev/null
+    -addext "keyUsage=critical,keyCertSign,cRLSign"
 
 # Only for servers: an agent cannot use it to control another one.
 echo "==> Generating agent certificate..."
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+quietly openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -nodes -keyout "$OUTDIR/agent.key" -out "$OUTDIR/agent.csr" \
-    -subj "/CN=netanvil-rs agent" \
-    2>/dev/null
-
-openssl x509 -req -in "$OUTDIR/agent.csr" \
-    -CA "$OUTDIR/ca.crt" -CAkey "$OUTDIR/ca.key" -CAcreateserial \
-    -days "$DAYS" -out "$OUTDIR/agent.crt" \
-    -extfile <(printf "subjectAltName=%s\nextendedKeyUsage=serverAuth\n" "$AGENT_NAMES") \
-    2>/dev/null
+    -subj "/CN=netanvil-rs agent"
+sign agent "$AGENT_NAMES" serverAuth
 
 echo "==> Generating leader certificate..."
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+quietly openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -nodes -keyout "$OUTDIR/leader.key" -out "$OUTDIR/leader.csr" \
-    -subj "/CN=netanvil-rs leader" \
-    2>/dev/null
+    -subj "/CN=netanvil-rs leader"
+sign leader DNS:leader clientAuth
 
-openssl x509 -req -in "$OUTDIR/leader.csr" \
-    -CA "$OUTDIR/ca.crt" -CAkey "$OUTDIR/ca.key" -CAcreateserial \
-    -days "$DAYS" -out "$OUTDIR/leader.crt" \
-    -extfile <(printf "subjectAltName=DNS:leader\nextendedKeyUsage=clientAuth\n") \
-    2>/dev/null
-
-# Clean up CSRs
-rm -f "$OUTDIR"/*.csr "$OUTDIR"/*.srl
+rm -f "$OUTDIR"/{leader,agent}.{csr,ext} "$OUTDIR/ca.srl"
 
 echo ""
 echo "Certificates generated in $OUTDIR/:"

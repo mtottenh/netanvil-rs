@@ -1,14 +1,17 @@
 //! Runs the real binary: where its services listen, and whom they let in.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
+use netanvil_serve::Role;
 use netanvil_test_servers::recording;
 use netanvil_types::config::TlsClientConfig;
-use netanvil_types::{EventLogOutput, TestConfig};
+use netanvil_types::{EventLogOutput, TestConfig, TlsConfig};
 use serde_json::{json, Value};
 
 const EXAMPLE: &str = "example-for-control-only";
@@ -462,13 +465,8 @@ fn a_test_cannot_choose_files_of_an_agent() {
     }
     let mut key = config(None, None);
     key.tls_client = Some(TlsClientConfig {
-        client_cert: None,
-        client_key: None,
         ca_cert: Some(file(dir.path(), "ca.pem", "x")),
-        verify_server: true,
-        sni_override: None,
-        cipher_list: None,
-        disable_session_resumption: false,
+        ..Default::default()
     });
     let (status, answer) = post(&addr, "/test/start", EXAMPLE, &key);
     assert_eq!(status, 400);
@@ -570,12 +568,479 @@ fn everybody_can_ask_whether_a_leader_is_there() {
     assert_eq!(get(&addr, "/agents", None), 401);
 }
 
+/// Everything the services answer to, with who may ask for it. `x` stands for
+/// the ID of a test.
+const AGENT_ROUTES: &[(&str, &str, Role)] = &[
+    ("GET", "/metrics", Role::Metrics),
+    ("GET", "/metrics/prometheus", Role::Metrics),
+    ("GET", "/info", Role::Control),
+    ("GET", "/status", Role::Control),
+    ("PUT", "/rate", Role::Control),
+    ("PUT", "/hold", Role::Control),
+    ("DELETE", "/hold", Role::Control),
+    ("GET", "/controller", Role::Control),
+    ("PUT", "/controller", Role::Control),
+    ("PUT", "/targets", Role::Control),
+    ("PUT", "/headers", Role::Control),
+    ("GET", "/test/result", Role::Control),
+    ("POST", "/test/start", Role::Control),
+    ("PUT", "/signal", Role::Control),
+    ("POST", "/cluster/prepare", Role::Control),
+    ("POST", "/cluster/start", Role::Control),
+    ("POST", "/cluster/rate", Role::Control),
+    ("POST", "/cluster/report", Role::Control),
+    ("POST", "/cluster/stop", Role::Control),
+    ("POST", "/cluster/result", Role::Control),
+    ("POST", "/stop", Role::Control),
+    ("GET", "/no-such-path", Role::Control),
+];
+
+const LEADER_ROUTES: &[(&str, &str, Role)] = &[
+    ("GET", "/health", Role::Nobody),
+    ("GET", "/docs", Role::Nobody),
+    ("GET", "/metrics/prometheus", Role::Metrics),
+    ("GET", "/tests", Role::Control),
+    ("POST", "/tests", Role::Control),
+    ("GET", "/tests/x", Role::Control),
+    ("DELETE", "/tests/x", Role::Control),
+    ("GET", "/tests/x/result", Role::Control),
+    ("GET", "/tests/x/metrics", Role::Control),
+    ("PUT", "/tests/x/rate", Role::Control),
+    ("PUT", "/tests/x/signal", Role::Control),
+    ("PUT", "/tests/x/hold", Role::Control),
+    ("DELETE", "/tests/x/hold", Role::Control),
+    ("GET", "/tests/x/controller", Role::Control),
+    ("PUT", "/tests/x/controller", Role::Control),
+    ("GET", "/agents", Role::Control),
+    ("GET", "/no-such-path", Role::Control),
+];
+
+/// Of a single test. There is no token for metrics alone.
+const TEST_ROUTES: &[(&str, &str, Role)] = &[
+    ("GET", "/docs", Role::Nobody),
+    ("GET", "/metrics", Role::Control),
+    ("GET", "/metrics/prometheus", Role::Control),
+    ("GET", "/status", Role::Control),
+    ("PUT", "/rate", Role::Control),
+    ("PUT", "/hold", Role::Control),
+    ("DELETE", "/hold", Role::Control),
+    ("GET", "/controller", Role::Control),
+    ("PUT", "/controller", Role::Control),
+    ("PUT", "/targets", Role::Control),
+    ("PUT", "/headers", Role::Control),
+    ("PUT", "/signal", Role::Control),
+    ("GET", "/no-such-path", Role::Control),
+    // Ends the process.
+    ("POST", "/stop", Role::Control),
+];
+
+#[test]
+fn every_route_is_only_for_its_role() {
+    let sources = [
+        (
+            AGENT_ROUTES,
+            include_str!("../../netanvil-agent/src/server.rs"),
+        ),
+        (
+            AGENT_ROUTES,
+            include_str!("../../netanvil-agent/src/cluster.rs"),
+        ),
+        (
+            LEADER_ROUTES,
+            include_str!("../../netanvil-distributed/src/leader_api.rs"),
+        ),
+        (
+            TEST_ROUTES,
+            include_str!("../../netanvil-api/src/server.rs"),
+        ),
+    ];
+    for (routes, source) in sources {
+        let paths = source.split(".route(").skip(1);
+        for path in paths.map(|rest| rest.split('"').nth(1).unwrap()) {
+            let path = path.replace("{id}", "x");
+            assert!(
+                routes.iter().any(|r| r.1 == path),
+                "{path} is not in the table"
+            );
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let control = file(dir.path(), "control", EXAMPLE);
+    let metrics = file(dir.path(), "metrics", METRICS);
+    let results = dir.path().join("results");
+    let metrics = ["--metrics-token-file", &metrics, "--metrics-port", "0"];
+    let agent = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+    let agent = Running::start(
+        command(&agent)
+            .args(["--agent-token-file", &control])
+            .args(metrics),
+    );
+    let leader = daemon(results.to_str().unwrap(), "127.0.0.1:0", &metrics);
+    let leader = Running::start(command(&leader).args(["--api-token-file", &control]));
+    let test = ["test", "--url", "http://127.0.0.1:1/", "--rps", "1"];
+    let test = Running::start(
+        command(&test)
+            .args(["--duration", "300s", "--cores", "1", "--api-port", "0"])
+            .args(["--api-token-file", &control]),
+    );
+    for (service, name, routes) in [
+        (&agent, "agent", AGENT_ROUTES),
+        (&leader, "leader API", LEADER_ROUTES),
+        (&test, "control API", TEST_ROUTES),
+    ] {
+        let addr = service.addr(name);
+        for &(method, path, needed) in routes {
+            for (role, token) in [
+                (Role::Nobody, None),
+                (Role::Metrics, Some(METRICS)),
+                (Role::Control, Some(EXAMPLE)),
+            ] {
+                // Nobody has given the token for metrics to a single test.
+                let role = match name {
+                    "control API" if role == Role::Metrics => Role::Nobody,
+                    _ => role,
+                };
+                let status = ask(&addr, method, path, token);
+                let refused = matches!(status, 401 | 403);
+                let what = format!("{name}: {method} {path} with {token:?}: {status}");
+                assert_eq!(refused, role < needed, "{what}");
+                // A role that is allowed gets an answer from the route.
+                assert!(status != 405, "{what}");
+                assert!(
+                    refused
+                        || (status == 404) == (path == "/no-such-path")
+                        || path.starts_with("/tests/x")
+                        || path == "/test/result",
+                    "{what}"
+                );
+            }
+        }
+    }
+    for service in [&agent, &leader] {
+        let addr = service.addr("metrics");
+        for path in ["/metrics", "/metrics/prometheus"] {
+            assert_eq!(ask(&addr, "GET", path, None), 401);
+            assert_eq!(ask(&addr, "GET", path, Some(EXAMPLE)), 401);
+            assert_eq!(ask(&addr, "GET", path, Some(METRICS)), 200);
+            assert_eq!(ask(&addr, "POST", path, Some(METRICS)), 405);
+        }
+        for (method, path, _) in AGENT_ROUTES.iter().chain(LEADER_ROUTES) {
+            if !path.starts_with("/metrics") {
+                let status = ask(&addr, method, path, Some(METRICS));
+                assert!(matches!(status, 404 | 405), "{method} {path}: {status}");
+            }
+        }
+    }
+}
+
+/// The status of the answer to an empty object, or to nothing.
+fn ask(addr: &str, method: &str, path: &str, token: Option<&str>) -> u16 {
+    let method: reqwest::Method = method.parse().unwrap();
+    let has_body = method != "GET" && method != "DELETE";
+    let mut request = client().request(method, format!("http://{addr}{path}"));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if has_body {
+        request = request.json(&json!({}));
+    }
+    request.send().unwrap().status().as_u16()
+}
+
+#[test]
+fn a_leader_cannot_choose_files_of_an_agent() {
+    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
+    let addr = agent.addr("agent");
+    let mut request = PrepareRequest {
+        protocol_version: PROTOCOL_VERSION,
+        release: String::new(),
+        test: TestRef {
+            test_id: "t-1".into(),
+            leader_id: "l-1".into(),
+        },
+        lease_ms: 10_000,
+        config: TestConfig {
+            targets: vec!["http://127.0.0.1:1/".into()],
+            control_trace: Some("trace.jsonl".into()),
+            ..Default::default()
+        },
+    };
+    let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("control_trace"));
+    request.config.control_trace = None;
+    let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[test]
+fn a_token_for_metrics_cannot_control_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let same = file(dir.path(), "token", EXAMPLE);
+    let metrics = ["--metrics-token-file", &same, "--metrics-port", "0"];
+    let agent = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+    let leader = [
+        "leader",
+        "--workers",
+        "127.0.0.1:1",
+        "--url",
+        "http://127.0.0.1:1/",
+    ];
+    let daemon = daemon(results.to_str().unwrap(), "127.0.0.1:0", &[]);
+    for (command, control) in [
+        (&agent[..], "--agent-token-file"),
+        (&leader[..], "--agent-token-file"),
+        (&daemon[..], "--agent-token-file"),
+        (&daemon[..], "--api-token-file"),
+    ] {
+        let error = failure(&[command, &metrics[..], &[control, &same]].concat());
+        assert!(error.contains("must not be the same"), "{error}");
+    }
+}
+
+#[test]
+fn services_say_what_others_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = file(dir.path(), "token", EXAMPLE);
+    let results = dir.path().join("results");
+    let results = results.to_str().unwrap();
+    let log = |args: &[&str], secret_as: &str, service: &str| {
+        let running = Running::start(command(args).args([secret_as, &secret]));
+        let addr = running.addr(service);
+        // The process goes on after the line with the address.
+        let started = Instant::now();
+        let warned = || running.log().contains("WITHOUT ENCRYPTION");
+        while !warned() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (addr, running.log())
+    };
+    let agent = |listen| ["agent", "--cores", "1", "--listen", listen];
+    let (_, said) = log(&agent("127.0.0.1:0"), "--agent-token-file", "agent");
+    assert!(!said.contains("WITHOUT ENCRYPTION"), "{said}");
+    let (_, said) = log(&agent("0"), "--agent-token-file", "agent");
+    assert!(
+        said.contains("WITHOUT ENCRYPTION") && said.contains("--tls-ca"),
+        "{said}"
+    );
+    let (_, said) = log(&daemon(results, "0", &[]), "--api-token-file", "leader API");
+    assert!(
+        said.contains("WITHOUT ENCRYPTION") && said.contains("--api-tls-ca"),
+        "{said}"
+    );
+    let test = [
+        "test",
+        "--url",
+        "http://127.0.0.1:1/",
+        "--rps",
+        "1",
+        "--cores",
+        "1",
+    ];
+    let test = [&test[..], &["--duration", "60s", "--api-port", "0"]].concat();
+    let (addr, said) = log(&test, "--api-token-file", "control API");
+    let line = said
+        .lines()
+        .find(|l| l.contains("WITHOUT ENCRYPTION"))
+        .unwrap();
+    assert!(line.contains(&addr) && !line.contains("--tls-ca"), "{line}");
+
+    // The token of the agents leaves this machine.
+    for (worker, expected) in [("127.0.0.1:1", false), ("192.0.2.1:1", true)] {
+        let results = ["--results-dir", results, "--listen", "127.0.0.1:0"];
+        let args = [&["leader-server", "--workers", worker], &results[..]].concat();
+        let (_, said) = log(&args, "--agent-token-file", "leader API");
+        assert_eq!(said.contains("WITHOUT ENCRYPTION"), expected, "{said}");
+    }
+
+    // Metrics are open unless there is a token. The addresses are real ones.
+    let open = Running::start(command(&agent("0")).args(["--metrics-port", "0"]));
+    let (port, metrics) = (open.addr("agent"), open.addr("metrics"));
+    let started = Instant::now();
+    while !open.log().contains("can read the metrics") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{}",
+            open.log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let said = open.log();
+    assert!(said.contains(&format!("reach {metrics}")) && said.contains("host names"));
+    let port = port.rsplit(':').next().unwrap();
+    assert!(said.contains(&format!("<this machine>:{port}")), "{said}");
+}
+
+/// An HTTPS server that only answers clients with a certificate of its CA.
+/// Returns its address and the number of answers.
+fn https_server(files: &TlsConfig) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let config = netanvil_proto::build_server_config(files).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let answers = Arc::new(AtomicUsize::new(0));
+    let count = answers.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (config, count) = (config.clone(), count.clone());
+            std::thread::spawn(move || {
+                let connection = rustls::ServerConnection::new(config).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, stream);
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                while stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {
+                    if stream.write_all(answer).is_err() {
+                        break;
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    (addr, answers)
+}
+
+/// The CA, certificate and key for a target are part of the test, so an agent
+/// needs no files. Nobody finds them in its log.
+#[test]
+fn an_agent_uses_the_certificates_in_a_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = Command::new(GEN_CERTS).arg(dir.path()).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
+    let (target, answers) = https_server(&TlsConfig {
+        ca_cert: path("ca.crt"),
+        cert: path("agent.crt"),
+        key: path("agent.key"),
+    });
+    let key = read("leader.key");
+    // The middle of the key, which is the same however it is quoted.
+    let secret = &key.lines().nth(2).unwrap()[..24];
+    let config = |tls: TlsClientConfig| TestConfig {
+        targets: vec![format!("https://localhost:{}/", target.port())],
+        duration: Duration::from_secs(1),
+        rate: netanvil_types::RateConfig::Static { rps: 50.0 },
+        num_cores: 1,
+        tls_client: Some(tls),
+        ..Default::default()
+    };
+    let good = TlsClientConfig {
+        ca_cert: Some(read("ca.crt")),
+        client_cert: Some(read("leader.crt")),
+        client_key: Some(key.clone()),
+        ..Default::default()
+    };
+    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+    let agent = Running::start(command(&args).env("RUST_LOG", "trace,wasmtime=off,cranelift=off"));
+    let addr = agent.addr("agent");
+
+    let start = |config: &Value| {
+        let (status, answer) = post(&addr, "/test/start", EXAMPLE, config);
+        assert!(!answer.to_string().contains(secret), "{answer}");
+        status
+    };
+    let good = serde_json::to_value(config(good)).unwrap();
+    // The key where it does not belong, or damaged.
+    let broken = format!("-----BEGIN PRIVATE KEY-----\n{secret}!\n-----END PRIVATE KEY-----\n");
+    let bare: String = key.lines().filter(|l| !l.starts_with('-')).collect();
+    for (field, value) in [
+        ("client_key", broken.into()),
+        ("client_key", bare.clone().into()),
+        ("client_key", json!([key])),
+        ("client_cert", key.clone().into()),
+        ("ca_cert", key.clone().into()),
+        ("ca_cert", bare.into()),
+        ("verify_server", key.clone().into()),
+        ("sni_override", key.clone().into()),
+    ] {
+        let mut bad = good.clone();
+        bad["tls_client"][field] = value;
+        let status = start(&bad);
+        assert!([400, 422].contains(&status), "{field}: {status}");
+    }
+    assert_eq!(answers.load(Ordering::SeqCst), 0);
+
+    assert_eq!(start(&good), 200);
+    let started = Instant::now();
+    while get(&addr, "/test/result", None) != 200 {
+        assert!(started.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let result = client().get(format!("http://{addr}/test/result")).send();
+    let result: Value = result.unwrap().json().unwrap();
+    assert_eq!(result["total_errors"], 0, "{result}");
+    assert!(result["total_requests"].as_u64().unwrap() > 30, "{result}");
+    assert!(answers.load(Ordering::SeqCst) > 30);
+    assert!(!agent.log().contains(secret), "the log contains the key");
+
+    // The same by way of a leader, which reads the files.
+    let before = answers.load(Ordering::SeqCst);
+    let url = format!("https://localhost:{}/", target.port());
+    let output = command(&["leader", "--workers", &addr, "--url", &url, "--rps", "50"])
+        .args(["--duration", "1s", "--target-ca", &path("ca.crt")])
+        .args(["--target-cert", &path("leader.crt")])
+        .args(["--target-key", &path("leader.key")])
+        .arg("--allow-unencrypted-target-key")
+        .output()
+        .unwrap();
+    let said = [output.stdout, output.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    assert!(output.status.success(), "{said}");
+    assert!(!said.contains(secret) && !agent.log().contains(secret));
+    assert!(answers.load(Ordering::SeqCst) > before + 30, "{said}");
+}
+
+const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
+
+#[test]
+fn generated_keys_are_private_and_certificates_complete() {
+    use std::os::unix::fs::PermissionsExt;
+    let outer = tempfile::tempdir().unwrap();
+    let dir = outer.path().join("certs");
+    let run = |names: &[&str]| {
+        let mut script = Command::new(GEN_CERTS);
+        script.arg(&dir).args(names).output().unwrap()
+    };
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for bad in ["999.1.1.1", "agent:9090", "a,DNS:b", ""] {
+        let made = run(&["agent.example", bad]);
+        let said = String::from_utf8_lossy(&made.stderr);
+        assert!(
+            !made.status.success() && said.contains(&format!("'{bad}'")),
+            "{said}"
+        );
+    }
+    assert!(!dir.exists());
+
+    assert!(run(&["agent.example", "192.0.2.1", "2001:db8::1"])
+        .status
+        .success());
+    assert_eq!(mode(&dir), 0o700);
+    let keys = ["ca.key", "agent.key", "leader.key"].map(|name| dir.join(name));
+    for key in &keys {
+        assert_eq!(mode(key), 0o600);
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(run(&[]).status.success());
+    for key in &keys {
+        assert_eq!(mode(key), 0o600, "{key:?}");
+    }
+    // What Python checks as well.
+    let ca = dir.join("ca.crt");
+    let verified = Command::new("openssl")
+        .args(["verify", "-x509_strict", "-CAfile"])
+        .args([&ca, &ca, &dir.join("agent.crt"), &dir.join("leader.crt")])
+        .output()
+        .unwrap();
+    assert!(verified.status.success(), "{verified:?}");
+}
+
 /// The certificates of `scripts/gen-certs.sh`, which needs openssl.
 #[test]
 fn certificates_say_who_may_control_whom() {
     let dir = tempfile::tempdir().unwrap();
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
-    let made = Command::new(script)
+    let made = Command::new(GEN_CERTS)
         .arg(dir.path())
         .args(["agent.example", "192.0.2.1"])
         .output()

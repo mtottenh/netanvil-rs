@@ -323,10 +323,7 @@ impl Timer {
                 Wait::Idle(until) => until,
             };
 
-            let waited = self
-                .breaks
-                .sleeping(|| wait_for_command(cmd_rx, sleep_until, &mut commands_open));
-            match waited {
+            match wait_for_command(cmd_rx, sleep_until, &mut commands_open) {
                 Waited::Command(cmd) => {
                     let commands = std::iter::once(cmd).chain(cmd_rx.try_iter());
                     if let Some(end) = self.handle_commands(commands) {

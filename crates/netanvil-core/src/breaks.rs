@@ -41,7 +41,11 @@ pub struct Breaks {
     /// Sleep owed per time awake. 0 = no breaks.
     rate: f64,
     owed: Duration,
-    awake_since: Instant,
+    /// Time and CPU time up to which `owed` is known.
+    counted: (Instant, Duration),
+    /// There cannot be a break before this time, even if the thread is awake
+    /// until then. Asking for the CPU time is a system call.
+    next_check: Instant,
 }
 
 impl Breaks {
@@ -53,46 +57,54 @@ impl Breaks {
     /// Be awake for at most this share of the time (above 0, at most 1).
     pub fn with_awake_share(share: f64) -> Self {
         assert!(share > 0.0 && share <= 1.0, "not a share: {share}");
+        let now = Instant::now();
         Self {
             rate: (1.0 - share) / share,
             owed: Duration::ZERO,
-            awake_since: Instant::now(),
+            // CPU time of the thread that will use this, which is not
+            // necessarily this one: started by the first check.
+            counted: (now, Duration::MAX),
+            next_check: now,
         }
     }
 
     /// Take a break if one is due.
     pub(crate) fn take_if_due(&mut self) {
-        if self.rate == 0.0 {
+        if self.rate == 0.0 || Instant::now() < self.next_check {
             return;
         }
-        self.count_awake();
+        self.count();
         if self.owed >= BREAK {
-            // Not more than one: after a suspension of the process, all of that
-            // time would count as awake.
+            // Not more than one, however long the last check was ago.
             self.owed = BREAK;
-            self.sleeping(|| std::thread::sleep(BREAK));
+            std::thread::sleep(BREAK);
+            self.count();
         }
+        let missing = BREAK.saturating_sub(self.owed);
+        self.next_check = self.counted.0 + missing.div_f64(self.rate);
     }
 
-    /// Do something that mostly sleeps.
-    pub(crate) fn sleeping<T>(&mut self, wait: impl FnOnce() -> T) -> T {
-        if self.rate == 0.0 {
-            return wait();
-        }
-        self.count_awake();
-        let result = wait();
-        let now = Instant::now();
+    fn count(&mut self) {
+        let (now, cpu) = (Instant::now(), thread_cpu_time());
+        // The kernel's measure of time awake. A clock alone would not do: a wait
+        // that is over at once, or a break cut short, looks like sleep.
+        let awake = cpu.saturating_sub(self.counted.1);
+        let asleep = (now - self.counted.0).saturating_sub(awake);
         // Nothing is saved up for later. The kernel would not do that either.
-        self.owed = self.owed.saturating_sub(now - self.awake_since);
-        self.awake_since = now;
-        result
+        self.owed = (self.owed + awake.mul_f64(self.rate)).saturating_sub(asleep);
+        self.counted = (now, cpu);
     }
+}
 
-    fn count_awake(&mut self) {
-        let now = Instant::now();
-        self.owed += (now - self.awake_since).mul_f64(self.rate);
-        self.awake_since = now;
-    }
+/// CPU time the current thread has used.
+fn thread_cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is valid for writing. This clock always exists.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// The share of the time for which a real-time thread may be awake without
@@ -198,16 +210,18 @@ mod tests {
     fn sleep_that_happens_anyway_replaces_breaks() {
         let mut breaks = Breaks::with_awake_share(0.5);
         for _ in 0..20 {
-            breaks.sleeping(|| std::thread::sleep(Duration::from_millis(1)));
+            std::thread::sleep(Duration::from_millis(1));
+            breaks.take_if_due();
             assert_eq!(breaks.owed, Duration::ZERO);
         }
     }
 
     #[test]
-    fn a_suspension_is_not_made_up_for() {
+    fn there_is_only_one_break_at_a_time() {
         let mut breaks = Breaks::with_awake_share(0.5);
-        breaks.awake_since -= Duration::from_secs(3600);
+        breaks.owed = Duration::from_secs(3600);
+        breaks.counted = (Instant::now(), thread_cpu_time());
         breaks.take_if_due();
-        assert_eq!(breaks.owed, Duration::ZERO);
+        assert!(breaks.owed < BREAK);
     }
 }

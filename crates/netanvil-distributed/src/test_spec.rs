@@ -13,8 +13,8 @@ use netanvil_types::parse::parse_duration;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig, CooldownPolicyConfig,
     FloorPolicyConfig, GainsConfig, HttpVersion, InFlightCap, IncreasePolicyConfig, PluginConfig,
-    ProtocolConfig, RateChangeLimitsConfig, RateConfig, ResponseSignalConfig, SchedulerConfig,
-    SetpointConstraintConfig, TestConfig, WarmupConfig,
+    Protocol, ProtocolConfig, RateChangeLimitsConfig, RateConfig, ResponseSignalConfig,
+    SchedulerConfig, SetpointConstraintConfig, TestConfig, WarmupConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -132,9 +132,10 @@ pub struct TestSpec {
     #[serde(default)]
     pub num_cores: usize,
 
-    /// Per-request timeout as a human-readable string. Default: "30s".
-    #[serde(default = "default_timeout")]
-    pub timeout: String,
+    /// Per-request timeout as a human-readable string. Default: "5s" for UDP
+    /// and DNS, whose datagrams can get lost, otherwise "30s".
+    #[serde(default)]
+    pub timeout: Option<String>,
 
     /// HTTP status codes >= this threshold count as errors. Default: 400.
     #[serde(default = "default_error_threshold")]
@@ -201,10 +202,6 @@ pub struct TestSpec {
 
 fn default_method() -> String {
     "GET".into()
-}
-
-fn default_timeout() -> String {
-    "30s".into()
 }
 
 fn default_error_threshold() -> u16 {
@@ -403,8 +400,17 @@ impl TestSpec {
         let duration = parse_duration(&self.duration)
             .map_err(|e| SpecError(format!("invalid duration: {e}")))?;
 
-        let timeout = parse_duration(&self.timeout)
-            .map_err(|e| SpecError(format!("invalid timeout: {e}")))?;
+        let timeout = match &self.timeout {
+            Some(timeout) => {
+                parse_duration(timeout).map_err(|e| SpecError(format!("invalid timeout: {e}")))?
+            }
+            None => {
+                let explicit = self.protocol.as_ref().map(|p| p.kind());
+                let implied = || Some(Protocol::from_target(self.targets.first()?));
+                let protocol = explicit.or_else(implied).unwrap_or(Protocol::Http);
+                protocol.default_request_timeout()
+            }
+        };
 
         let drain_timeout = self
             .drain_timeout
@@ -764,7 +770,7 @@ mod tests {
             },
             headers: vec![],
             num_cores: 0,
-            timeout: "30s".into(),
+            timeout: None,
             error_status_threshold: 400,
             scheduler: SchedulerConfig::default(),
             http_version: HttpVersion::default(),
@@ -916,7 +922,7 @@ mod tests {
             rate: RateSpecConfig::Static { rps: 500.0 },
             headers: vec![("X-Test".into(), "1".into())],
             num_cores: 4,
-            timeout: "10s".into(),
+            timeout: Some("10s".into()),
             error_status_threshold: 500,
             scheduler: SchedulerConfig::default(),
             http_version: HttpVersion::Http1,

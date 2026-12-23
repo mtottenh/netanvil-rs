@@ -380,6 +380,18 @@ impl Protocol {
         }
     }
 
+    /// The request timeout if the user does not choose one.
+    ///
+    /// Datagrams get lost, and nothing but the timeout tells: a request whose
+    /// reply will never come is outstanding until then. So UDP and DNS have a
+    /// shorter one. Five seconds is also what DNS resolvers wait.
+    pub fn default_request_timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Udp | Self::Dns => 5,
+            Self::Http | Self::Tcp | Self::Redis => 30,
+        })
+    }
+
     /// The protocol implied by a target's scheme. Anything without one of the
     /// socket schemes is treated as HTTP and left for validation to judge.
     pub fn from_target(target: &str) -> Self {

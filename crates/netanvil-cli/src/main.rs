@@ -117,9 +117,10 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Per-request timeout (e.g. "30s", "5s")
-        #[arg(long, default_value = "30s")]
-        timeout: String,
+        /// Per-request timeout (e.g. "10s") [default: 5s for UDP and DNS,
+        /// otherwise 30s]
+        #[arg(long)]
+        timeout: Option<String>,
 
         /// How long to wait for in-flight requests at the end of the test.
         /// Default: slightly more than --timeout, at most 10s.
@@ -446,9 +447,9 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Per-request timeout
-        #[arg(long, default_value = "30s")]
-        timeout: String,
+        /// Per-request timeout [default: 5s for UDP and DNS, otherwise 30s]
+        #[arg(long)]
+        timeout: Option<String>,
 
         /// How long to wait for in-flight requests at the end of the test.
         /// Default: slightly more than --timeout, at most 10s.

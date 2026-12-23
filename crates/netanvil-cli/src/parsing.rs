@@ -459,15 +459,27 @@ pub struct UdpArgs {
     pub udp_loss_timeout: Duration,
 }
 
+/// `--timeout`, or the default of the protocol implied by the first target.
+pub fn request_timeout(timeout: Option<&str>, targets: &[String]) -> Result<Duration> {
+    match timeout {
+        Some(timeout) => parse_duration(timeout).context("invalid --timeout"),
+        None => Ok(implied_protocol(targets).default_request_timeout()),
+    }
+}
+
+fn implied_protocol(targets: &[String]) -> Protocol {
+    targets
+        .first()
+        .map_or(Protocol::Http, |t| Protocol::from_target(t))
+}
+
 /// Build the protocol options for the protocol implied by the first target's
 /// scheme. `None` means HTTP.
 pub fn build_protocol_config(
     targets: &[String],
     args: &ProtocolArgs<'_>,
 ) -> Result<Option<ProtocolConfig>> {
-    let protocol = targets
-        .first()
-        .map_or(Protocol::Http, |t| Protocol::from_target(t));
+    let protocol = implied_protocol(targets);
     let payload = || resolve_payload(args.payload, args.payload_hex, args.payload_file);
     Ok(match protocol {
         Protocol::Http => None,

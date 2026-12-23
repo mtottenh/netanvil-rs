@@ -34,7 +34,7 @@ pub fn run(
     pid_max_rps: f64,
     scheduler: String,
     cores: usize,
-    timeout: String,
+    timeout: Option<String>,
     drain_timeout: Option<String>,
     max_in_flight: InFlightCap,
     headers: Vec<String>,
@@ -79,7 +79,7 @@ pub fn run(
     target: TargetArgs,
 ) -> Result<()> {
     let duration = parse_duration(&duration).context("invalid --duration")?;
-    let timeout = parse_duration(&timeout).context("invalid --timeout")?;
+    let timeout = request_timeout(timeout.as_deref(), &url)?;
     let drain_timeout = drain_timeout
         .as_deref()
         .map(parse_duration)

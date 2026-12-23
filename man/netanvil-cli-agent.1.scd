@@ -41,13 +41,24 @@ see *AUTHENTICATION*.
 	not specified.
 
 *--cores* _N_
-	Number of I/O worker cores. _0_ = auto-detect from available cores.
-	Default: _0_.
+	Number of I/O worker cores. _0_ = one for each available CPU, except for
+	the physical core of the timer thread and one CPU for everything else. On
+	machines with fewer than four cores: all CPUs but two. Default: _0_.
+
+*--cpu-layout* _LAYOUT_
+	CPUs of the threads, for example
+	_timer=0:workers=1-6:coordinator=7_. The coordinator is optional. Every
+	test logs its layout in this form, together with the L3 caches, memory
+	nodes and shared physical cores behind it. By default, the timer thread
+	gets a physical core of its own, and workers get the closest cores first.
+	With *--cores*, only the first CPUs of the workers are used. It is an
+	error if the process may not use one of the CPUs, or if a test needs more
+	workers. Applies to all tests of this agent.
 
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before
 	starting workers. Shields timer and I/O worker cores from scheduling
-	noise by moving other processes to the housekeeping core. Requires
+	noise by moving other processes to the CPU of the coordinator. Requires
 	CAP_SYS_NICE for cross-process migration. Recommended on production
 	load-test hosts where consistent latency measurements matter.
 

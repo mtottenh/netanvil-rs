@@ -218,7 +218,7 @@ fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
     );
     // Good values of another test than the one that was asked for prove nothing.
     verdict.passed &= r.error.is_none() && !r.cancelled;
-    verdict.notes.extend(r.warnings.iter().cloned());
+    verdict.notes.extend(r.rate_warnings.iter().cloned());
     verdict
 }
 
@@ -598,7 +598,7 @@ mod tests {
             nodes: [2, 3].map(node_with_drops).into(),
             cancelled: false,
             error: None,
-            warnings: Vec::new(),
+            rate_warnings: Vec::new(),
         }
     }
 
@@ -610,8 +610,8 @@ mod tests {
             stored.verdict.unwrap().notes
         };
         let mut expected = notes(&result);
-        result.warnings = vec!["the signal is gone".into()];
-        expected.extend(result.warnings.clone());
+        result.rate_warnings = vec!["the signal is gone".into()];
+        expected.extend(result.rate_warnings.clone());
         assert_eq!(notes(&result), expected);
     }
 

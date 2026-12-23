@@ -103,7 +103,7 @@ pub struct TestResult {
     /// What went wrong with the control of the rate. Becomes part of the notes of
     /// the verdict.
     #[serde(skip)]
-    pub warnings: Vec<String>,
+    pub rate_warnings: Vec<String>,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,
     /// Limits of the machine that may have influenced the test, and what can be
@@ -173,7 +173,7 @@ impl TestResult {
             md5_mismatches: counts.md5_mismatches,
             event_log_drops: counts.event_log_drops,
             incomplete,
-            warnings: Vec::new(),
+            rate_warnings: Vec::new(),
             saturation,
             warnings: Vec::new(),
             received_on_cpu: (total.cpu_affinity_hits(), total.cpu_affinity_misses()),

@@ -209,6 +209,9 @@ acted on at once, and so are two windows above the limit in a row, the second of
 them with more than three times the limit. A single window above the limit, before
 smoothing, only stops the growth.
 
+The rate does not grow after a window in which fewer than half of the requests that
+were due have completed, whatever their latency.
+
 After a cut, the next one has to wait until the metrics can show the effect of
 the first. This feedback delay is the control interval plus the p99 latency plus
 the lag of the smoother; _cooldown.feedback_delay_ overrides it for targets that

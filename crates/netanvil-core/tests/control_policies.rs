@@ -188,6 +188,34 @@ fn a_very_bad_window_counts_at_once_only_after_another_bad_one() {
 }
 
 #[test]
+fn a_jump_that_smoothing_hides_at_first_is_answered_with_a_hard_cut_soon() {
+    let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.3 } });
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    let mut sim = controller(load_limit(limit), 1000.0, extra, 1.0);
+    let run = sim.run(20.0, |t, rate, dt| {
+        with_load(rate, dt, if t < 10.0 { 98.0 } else { 1000.0 })
+    });
+    // One cut may take several windows.
+    assert_eq!(state(&sim, "netanvil_arbiter_backoff_count"), Some(2.0));
+    assert!(sim.rate() < 500.0, "{run:?}");
+}
+
+#[test]
+fn a_window_with_few_of_the_requests_that_were_due_does_not_allow_growth() {
+    for (part, grows) in [(0.03, false), (0.4, false), (0.6, true)] {
+        let mut sim = controller(load_limit(json!({})), 1000.0, json!({}), 3.0);
+        sim.run(30.0, |_, rate, dt| with_load(rate, dt, 10.0));
+        let before = sim.rate();
+        sim.run(3.0, |_, rate, dt| {
+            let mut m = with_load(rate, dt, 10.0);
+            m.total_requests = (m.total_requests as f64 * part) as u64;
+            m
+        });
+        assert_eq!(sim.rate() > before, grows, "{part} of the requests");
+    }
+}
+
+#[test]
 fn there_is_no_other_cut_when_only_the_smoothing_remembers_the_trouble() {
     let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.1 } });
     let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(3.0) } });

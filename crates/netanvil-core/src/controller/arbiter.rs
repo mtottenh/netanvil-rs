@@ -43,6 +43,8 @@ const RECOVERY_ALPHA: f64 = 0.3;
 const RECOVERING: f64 = 0.8;
 /// A violation that grew by this factor since the last cut is not waited out...
 const ESCALATING: f64 = 2.0;
+/// Part of the requests of a window that must have completed for the rate to grow.
+const MIN_COMPLETED: f64 = 0.5;
 /// ... if it is not just one bad window.
 const ESCALATING_WINDOWS: u32 = 2;
 
@@ -305,10 +307,17 @@ impl Arbiter {
             .backoff
             .as_ref()
             .is_some_and(|b| now.duration_since(b.waiting_since[slot]) < delay);
+        // What the cut was made for. If smoothing still hid how bad it is, the
+        // cut was too gentle, and another one has to be possible.
+        let worst = severities.iter().copied().fold(0.0, f64::max);
+        let level = match worst >= EXTREME_SEVERITY {
+            true => momentary.iter().copied().fold(worst, f64::max),
+            false => worst,
+        };
         self.backoff = Some(Backoff {
             waiting_since: vec![now; severities.len()],
             peak: momentary.to_vec(),
-            level: momentary.iter().copied().fold(0.0, f64::max),
+            level,
             worse: vec![0; severities.len()],
             escalated,
             floored,
@@ -445,7 +454,8 @@ impl Arbiter {
 
         // ── Growth ──
         // Requires evidence that the target answers, and data for at least one
-        // constraint if there are any.
+        // constraint if there are any. A few answers out of many that were due
+        // prove nothing, also if it was the client that did not get on.
         let informed =
             self.constraints.is_empty() || warming_up || evaluations.iter().any(Option::is_some);
         let ceiling = match self.warmup {
@@ -455,7 +465,10 @@ impl Arbiter {
         if let Some(milestone) = self.ceiling.check_milestone() {
             tracing::info!(progress_pct = milestone, ceiling, "rate ceiling milestone");
         }
-        let grown = if summary.total_requests > 0 && informed && now >= self.cooldown_until {
+        let due = self.rate * summary.window_duration.as_secs_f64();
+        let answers = summary.total_requests as f64;
+        let answering = answers > 0.0 && answers >= MIN_COMPLETED * due;
+        let grown = if answering && informed && now >= self.cooldown_until {
             let limit = self.rate * (1.0 + self.limits.max_increase_pct).powf(growth_ticks(dt));
             self.growth
                 .grow(self.rate, dt)

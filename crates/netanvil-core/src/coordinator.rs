@@ -278,7 +278,7 @@ impl Coordinator {
         let incomplete = self.what_is_missing();
         let total = &self.total_aggregate;
         let mut result = TestResult::new(total, measured_time, saturation, incomplete);
-        result.warnings = self.control.warnings();
+        result.rate_warnings = self.control.warnings();
         if result.generated_nothing() {
             return Err(NetAnvilError::Engine(format!(
                 "no request was sent: the generator failed all {} times",

@@ -154,6 +154,7 @@ impl NodeClient for Cluster {
         world.catch_up();
         let agent = &world.agents[index(addr)];
         Ok(TestReport {
+            warnings: Vec::new(),
             test: request.test.clone(),
             at_ms: agent.prepared.elapsed().as_millis() as u64,
             phase: match (agent.started, agent.ended) {
@@ -258,7 +259,7 @@ fn lead(
             tokio::select! {
                 biased;
                 result = &mut running => {
-                    return (rates, result.expect("the test runs").warnings);
+                    return (rates, result.expect("the test runs").rate_warnings);
                 }
                 () = tokio::time::sleep(INTERVAL) => {
                     let mut world = cluster.0.borrow_mut();

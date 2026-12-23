@@ -488,12 +488,15 @@ fn client_signals(
     let too_few = attempted + tolerance < 0.9 * load.expected;
 
     let late = info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10;
-    let failed = ratio(metrics.counts().client_errors, metrics.total_requests());
+    let counts = metrics.counts();
+    let failed = ratio(counts.not_issued, counts.requests);
+    let gave_up = ratio(counts.client_errors - counts.not_issued, counts.requests);
     present([
         (ClientSignal::TooFewRequests, too_few),
         (ClientSignal::Backpressure, info.backpressure_ratio > 0.01),
         (ClientSignal::LateStarts, late),
         (ClientSignal::Errors, failed > 0.05),
+        (ClientSignal::TooFewConnections, gave_up > 0.05),
     ])
 }
 
@@ -660,18 +663,23 @@ mod tests {
 
     #[test]
     fn requests_that_fail_inside_the_client_do_not_blame_the_server() {
-        let signals = |errors, client_errors| {
+        let signals = |errors, client_errors, not_issued| {
             let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
             snapshot.counts.requests = 100;
             snapshot.counts.errors = errors;
             snapshot.counts.client_errors = client_errors;
+            snapshot.counts.not_issued = not_issued;
             let mut aggregate = AggregateMetrics::new();
             aggregate.merge(&snapshot);
             let info = assess(&on_schedule(100), &aggregate);
             (info.client_signals, info.server_signals)
         };
-        assert_eq!(signals(10, 10), (vec![ClientSignal::Errors], vec![]));
-        assert_eq!(signals(10, 0), (vec![], vec![ServerSignal::Errors]));
+        assert_eq!(signals(10, 10, 10), (vec![ClientSignal::Errors], vec![]));
+        assert_eq!(
+            signals(10, 10, 0),
+            (vec![ClientSignal::TooFewConnections], vec![])
+        );
+        assert_eq!(signals(10, 0, 0), (vec![], vec![ServerSignal::Errors]));
     }
 
     /// Ticks of a second with one worker that is silent after 3 seconds, and

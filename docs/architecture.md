@@ -182,9 +182,11 @@ reported duration and rates cover only the time after the warmup.
 Each tick, and once for the whole test, the load is assessed:
 
 - **Client**: requests are not dispatched at the target rate, are dropped before
-  a worker takes them, start late, or fail inside the client. Or a worker does
-  not report any more, because a plugin call does not return. `client_signals`
-  tells which. Except for the last two, more CPUs or nodes help. While a worker
+  a worker takes them, start late, or fail inside the client. Or there are too
+  few connections for all requests that wait for an answer, which can also be the
+  fault of a server that does not answer. Or a worker does not report any more,
+  because a plugin call does not return. `client_signals` tells which. Except for
+  the last three, more CPUs or nodes help. While a worker
   does not report, and for two ticks after, the server is not judged: requests
   time out and answers look slow because of the worker. For the whole test, only
   what was also seen at other times is held against the server.

@@ -281,8 +281,12 @@ pub enum ClientSignal {
     /// Requests started late: by more than 5 ms on average, or more than 10% of
     /// them by more than 1 ms.
     LateStarts,
-    /// More than 5% of the requests failed inside the client.
+    /// More than 5% of the requests failed inside the client, without involving
+    /// the target.
     Errors,
+    /// More than 5% of the requests got no connection or socket, or lost it to
+    /// another request, because too many others were waiting for an answer.
+    TooFewConnections,
     /// A worker did not report for a while. Most likely a plugin call did not
     /// return.
     UnresponsiveWorker,
@@ -291,7 +295,10 @@ pub enum ClientSignal {
 impl ClientSignal {
     /// Whether more CPUs or nodes can help.
     pub fn is_lack_of_capacity(self) -> bool {
-        !matches!(self, Self::Errors | Self::UnresponsiveWorker)
+        !matches!(
+            self,
+            Self::Errors | Self::TooFewConnections | Self::UnresponsiveWorker
+        )
     }
 
     pub fn describe(self) -> &'static str {
@@ -300,6 +307,10 @@ impl ClientSignal {
             Self::Backpressure => "workers were too busy to take all requests",
             Self::LateStarts => "requests started late",
             Self::Errors => "requests failed inside the client",
+            Self::TooFewConnections => {
+                "too few connections for the number of unanswered requests: the server is slow or \
+                 does not answer, or the limit is too low for the rate"
+            }
             Self::UnresponsiveWorker => {
                 "a worker did not respond for a while, probably because a plugin call took too long"
             }

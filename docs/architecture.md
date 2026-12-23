@@ -135,20 +135,24 @@ of its own:
 | `SaturationDetector` | Load since the last tick, stalls, unresponsive workers | |
 | `Threads` | Waiting for threads and noticing their failures | |
 
-`Limits` are checked every 100 ms, not once per tick, and workers report as often
-if there are any. Requests that are in flight then still complete, so the error
+In a test on one node, `Limits` are checked every 100 ms, not once per tick, and
+workers report as often if there are any. A leader checks them when its agents
+have reported, see [Distributed mode](#distributed-mode). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the
-result. When they are used up, the schedule goes on without sending. Requests
-that were not sent after all (dropped at the in-flight limit or not generated)
-are replaced. The test ends when the last one is complete, but its rates refer to
-the time until the last one was sent.
+result. When they are used up, the schedule goes on without sending. A worker
+that does not send a request after all (dropped at the in-flight limit or not
+generated) gives its permission back at once, so that another one replaces it.
+The test ends when the last request is complete. Its duration and rates refer to
+the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
 
 ### Threads and CPUs
 
 The CPUs the process may use (its affinity mask) are assigned in order: the
 first to the timer thread, then one per I/O worker, then one to the coordinator.
-CPUs in use by another test in the same process are left out.
+CPUs in use by another test in the same process are left out. Processes do not
+know of each other: to run two at the same time, for example two agents, give
+each its own CPUs with `taskset` or a container.
 Threads that do not get a CPU of their own are not pinned. The calling thread
 gets its original affinity back when the test ends.
 
@@ -718,7 +722,14 @@ cluster. The leader enforces them whenever the agents have reported. For
 requests the agent may send in total. The leader never grants more than the
 limit altogether, and grants each agent only what it needs until the next
 requests, so that a slow agent does not keep much of it. What a lost agent has
-not used as of its last report is given to the others.
+not used as of its last report is given to the others. It may have sent more
+since then, at most what it was allowed to, so the limit is exact only as long
+as no agent is lost. A lost agent whose result can be fetched at the end counts
+with all its requests.
+
+The other limits are checked once per control interval, and at least every 3
+seconds. Until then the load goes on: at 1000 failures per second, a test with
+an `autostop_threshold` of 10 can end with several thousand.
 
 ### Sharing the load
 

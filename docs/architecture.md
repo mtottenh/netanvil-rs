@@ -578,12 +578,12 @@ which does not compile if one is added without a decision.
 
 | Field | On an agent | On a leader |
 |-------|-------------|-------------|
-| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Not in `TestSpec` |
+| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Only a name; the agents create it |
 | `control_trace` | Name of a new file in `--artifact-dir`, likewise | The same |
-| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | Not in `TestSpec`, which is stored |
+| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
 | `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |
-| `targets`, `method`, `headers`, `protocol` | Sent to the target, never opened as a file | Passed on |
+| `targets`, `method`, `headers`, `body`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
 
 Fields that do not exist are errors, in a `TestSpec` as well as in a `TestConfig`.
@@ -594,6 +594,12 @@ target unless the connection to its agents is encrypted. Other credentials,
 because most tests with such a header would otherwise not run in a private
 network. Without TLS, whoever can listen there can read them. A token does not
 change that.
+
+**Secrets on the disk of the leader.** Redis passwords, private keys and an
+`external_metrics_url` with a password are only in the memory of the daemon. The
+stored test, which the API also returns, has `[not stored]` in their place.
+Headers and bodies are stored, since they usually are what makes a test
+understandable later. The files are only readable for the user of the daemon.
 
 A name has only letters, digits, `.`, `_` and `-`, and does not begin with a dot.
 The file or directory must not exist, not even as a symbolic link, and is created
@@ -688,6 +694,14 @@ The leader asks for a report once per control interval, or every 3 seconds or
 less if that is longer. The lease is three and a half times as long, but at least
 5 seconds. So an agent may miss some requests.
 
+This is also how long an agent goes on if its leader is gone: 10.5 seconds with the
+default interval, and after that it waits for outstanding requests until the drain
+timeout. `netanvil-cli leader` therefore does not leave at once when it is
+interrupted. It cancels the test, waits for the agents and prints the result. A
+second signal ends it without waiting, and the agents by their lease. The leader
+daemon does not wait: the agents are free again after the same time, or when the
+daemon is back and stops them before its next test.
+
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
@@ -778,6 +792,99 @@ so there is no index that could disagree with them.
 single agent by hand or from a script. Such a test has no lease. While an agent
 belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
 the leader would overwrite the change. `POST /stop` always works.
+
+## Test options
+
+A test can be started in four ways: `netanvil-cli test`, `netanvil-cli leader`,
+`POST /tests` on a leader daemon, and `POST /test/start` on an agent. An option
+must not exist in one and be missing or ignored in another, so there is one path:
+
+```
+arguments of `test`   ─┐
+arguments of `leader` ─┴─ TestArgs ──► TestSpec ──► TestConfig ──► runner, or
+JSON of POST /tests   ───────────────►    │             ▲          leader and agents
+                                          ▼             │
+                                    stored on disk   JSON of POST /test/start
+```
+
+- `TestConfig` is what the runner executes. It is complete: every option is a
+  field of it.
+- `TestSpec` describes the same options for people, with durations as text. It is
+  converted by naming every field on both sides, so a new field does not compile
+  until it is dealt with. What `TestSpec` cannot express does not exist for the
+  command line either.
+- `TestArgs` in the CLI is the only definition of arguments that describe a test.
+  Both commands include it. What else they have is about where to run the test
+  and how to report it. Files are read here, because neither the leader daemon
+  nor an agent opens a file that a test names.
+
+Tests enforce what the compiler cannot. They go through all arguments and all
+fields, and fail for an argument that changes nothing, and for a field that no
+argument reaches and that is not on a short list of exceptions with the reason.
+
+**Options without effect are errors.** An option that does not apply to the
+protocol, the rate mode or the connection policy of the test is refused, since
+the test would otherwise not be the one that was asked for. What the
+configuration alone shows is checked by `TestConfig::validate` for everybody.
+An explicit default value is accepted, as scripts write them out and it is what
+happens anyway.
+
+**Secrets.** The password for Redis comes from a file or the environment, not from
+an argument, which other users of the machine could see. A leader daemon keeps
+passwords and private keys only in memory: the stored spec says `[not stored]` in
+their place. If the leader ends while such a test is queued, the test fails
+instead of running without its credentials.
+
+### Pass or fail
+
+A test has criteria such as `latency-p99 < 200`. They are part of the
+configuration, but unlike the constraints of the rate controller they do not
+influence the load. They are evaluated once, on the final result without the
+warmup: by the CLI for a local test and by the leader, over all nodes, for a
+distributed one. The verdict is part of the result. Every test has the additional
+criterion that at least one request succeeded.
+
+A target that hangs must not pass for a fast one. So requests without an answer
+are failures, whether they timed out, were given up, or were still waiting when
+the drain timeout expired. They are also slower than any percentile. This is the
+rule that the rate controller uses, `Outcome::latency_evidence`: a percentile that
+lies among them has no value, and a criterion without a value is not met.
+Requests that the target turned down only matter if more than half of all requests
+failed, as no latency limit is met then, and those that the client did not issue
+never do.
+
+Requests that were due but never sent all count as failed, because the test did
+not show that the target can handle them. Whether they are also slow depends on
+whose fault it is:
+
+- *At the in-flight limit*: slow. As many requests as the limit allows had no
+  answer, and this one would have waited behind them. Otherwise a target that
+  hangs would only fail the few requests that fill the limit.
+- *A worker was behind (backpressure), or the generator failed*: not slow. Nothing
+  is known about the target.
+
+The verdict has the numbers of each kind and says what can be done, since a limit
+that was set too low for a healthy target has the same effect as one that hangs.
+A worker that is too busy to process the answers it has got also reaches its
+limit. That cannot be told from the requests, but such a test has client signals
+in its saturation assessment.
+
+Whether a test ran and whether it passed are different questions. A test that
+lost an agent, was stopped, or lost records of its event log or control trace is
+not the one that was asked for. Its result has an `error`, and it has not passed,
+whatever the criteria say. The exit codes of `test` and
+`leader` are:
+
+| Code | Meaning |
+|---|---|
+| 0 | The test ran as configured and met all criteria |
+| 1 | The test could not be started or completed. There may be a result, but it is not that of the whole test |
+| 2 | The arguments or the configuration are wrong, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
+| 3 | The test was completed, but did not meet all criteria |
+
+Only the result goes to stdout: a report, or with `--output json` one JSON
+document. The latter is there in all four cases, with an `error` if there was one.
+Everything else goes to stderr.
 
 ## Crate structure
 

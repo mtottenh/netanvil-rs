@@ -108,6 +108,49 @@ impl<T: Default> Default for ValueDistribution<T> {
     }
 }
 
+impl<T: Default + PartialEq> ValueDistribution<T> {
+    /// Whether no other value than zero can come out.
+    pub fn is_zero(&self) -> bool {
+        let zero = T::default();
+        match self {
+            Self::Fixed(value) => *value == zero,
+            Self::Uniform { min, max } => *min == zero && *max == zero,
+            Self::Weighted(entries) => entries.iter().all(|e| e.value == zero),
+            // Their samples are at least 1.
+            Self::Normal { .. }
+            | Self::Exponential { .. }
+            | Self::LogNormal { .. }
+            | Self::Pareto { .. }
+            | Self::Zipf { .. } => false,
+        }
+    }
+}
+
+/// The same distribution, for sizes that can be larger.
+impl From<ValueDistribution<u16>> for ValueDistribution<u32> {
+    fn from(dist: ValueDistribution<u16>) -> Self {
+        use ValueDistribution::*;
+        match dist {
+            Fixed(value) => Fixed(value.into()),
+            Uniform { min, max } => Uniform {
+                min: min.into(),
+                max: max.into(),
+            },
+            Weighted(entries) => Weighted(
+                entries
+                    .into_iter()
+                    .map(|e| WeightedValue::new(e.value.into(), e.weight))
+                    .collect(),
+            ),
+            Normal { mean, stddev } => Normal { mean, stddev },
+            Exponential { mean } => Exponential { mean },
+            LogNormal { mu, sigma } => LogNormal { mu, sigma },
+            Pareto { scale, shape } => Pareto { scale, shape },
+            Zipf { n, exponent } => Zipf { n, exponent },
+        }
+    }
+}
+
 impl<T: PartialOrd + std::fmt::Display> ValueDistribution<T> {
     /// Check that the parameters describe a distribution that can be sampled.
     pub fn validate(&self) -> Result<(), String> {

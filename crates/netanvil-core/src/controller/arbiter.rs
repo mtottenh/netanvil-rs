@@ -608,6 +608,10 @@ impl Arbiter {
 }
 
 impl RateController for Arbiter {
+    fn finish(&mut self) -> Result<(), String> {
+        self.trace.finish()
+    }
+
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision {
         self.tick(summary);
         RateDecision {

@@ -1,113 +1,33 @@
-//! API-facing test specification type.
+//! A test as people describe it.
 //!
-//! `TestSpec` is the JSON body accepted by `POST /tests`. It mirrors
-//! `TestConfig` but uses human-readable duration strings (`"60s"`, `"5m"`)
-//! and omits daemon-level fields (workers, mTLS, metrics port).
-//!
-//! The leader daemon converts `TestSpec` → `TestConfig` by parsing
-//! durations and merging daemon-level defaults.
+//! [`TestSpec`] is the JSON body of `POST /tests` on a leader daemon, and what the
+//! command line is translated to. It has everything that a [`TestConfig`] has,
+//! but durations are text (`"60s"`, `"5m"`).
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use netanvil_types::parse::parse_duration;
-use netanvil_types::{
-    BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig, CooldownPolicyConfig,
-    FloorPolicyConfig, GainsConfig, HttpVersion, InFlightCap, IncreasePolicyConfig, PluginConfig,
-    Protocol, ProtocolConfig, RateChangeLimitsConfig, RateConfig, ResponseSignalConfig,
-    SchedulerConfig, SetpointConstraintConfig, TestConfig, WarmupConfig,
-};
 use serde::{Deserialize, Serialize};
 
-// ---------------------------------------------------------------------------
-// Test ID
-// ---------------------------------------------------------------------------
-
-/// Unique identifier for a test run.
-///
-/// Format: `t-YYYYMMDD-HHMMSS-XXXX` where XXXX is 4 random hex chars.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct TestId(pub String);
-
-impl TestId {
-    /// Generate a new test ID from the current wall-clock time. Two IDs from the
-    /// same second can be equal.
-    pub fn generate() -> Self {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = now.as_secs();
-
-        // Convert to UTC date/time components (no chrono dependency).
-        let (y, m, d, hh, mm, ss) = secs_to_utc(secs);
-        let random = netanvil_proto::cluster::random_id();
-
-        Self(format!(
-            "t-{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{}",
-            &random[..4]
-        ))
-    }
-}
-
-impl std::fmt::Display for TestId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Convert unix timestamp to (year, month, day, hour, minute, second) in UTC.
-fn secs_to_utc(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
-    let ss = secs % 60;
-    let total_mins = secs / 60;
-    let mm = total_mins % 60;
-    let total_hours = total_mins / 60;
-    let hh = total_hours % 24;
-    let mut days = total_hours / 24;
-
-    // Compute year from days since epoch (1970-01-01).
-    let mut year = 1970u64;
-    loop {
-        let days_in_year = if is_leap(year) { 366 } else { 365 };
-        if days < days_in_year {
-            break;
-        }
-        days -= days_in_year;
-        year += 1;
-    }
-
-    // Compute month and day.
-    let leap = is_leap(year);
-    let month_days: [u64; 12] = if leap {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-    let mut month = 1u64;
-    for &md in &month_days {
-        if days < md {
-            break;
-        }
-        days -= md;
-        month += 1;
-    }
-
-    (year, month, days + 1, hh, mm, ss)
-}
-
-fn is_leap(y: u64) -> bool {
-    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
-}
+use crate::config::{
+    without_values, BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig,
+    CooldownPolicyConfig, DnsMode, EventLogOutput, FloorPolicyConfig, GainsConfig, HttpVersion,
+    InFlightCap, IncreasePolicyConfig, PluginConfig, ProtocolConfig, RateChangeLimitsConfig,
+    RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, TestConfig, TlsClientConfig, WarmupConfig,
+};
+use crate::criteria::Criterion;
+use crate::parse::parse_duration;
+use crate::target::has_credentials;
 
 // ---------------------------------------------------------------------------
 // TestSpec
 // ---------------------------------------------------------------------------
 
-/// API-facing test specification. Accepted as the body of `POST /tests`.
+/// Everything about a test. See `docs/architecture.md`, "Test options", for how
+/// it relates to the other forms.
 ///
-/// Duration fields are strings (`"60s"`, `"5m"`, `"500ms"`) for ergonomic
-/// JSON authoring. The leader parses these during `TestSpec::into_config()`.
-///
-/// It is stored on the disk of the leader, and the private key for a target must
-/// never be. If tests with one are to be accepted, it has to be kept elsewhere.
+/// A leader daemon stores it on disk, without its
+/// [secrets](Self::withhold_secrets).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestSpec {
@@ -127,6 +47,10 @@ pub struct TestSpec {
     /// Request headers.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+
+    /// Body of every HTTP request: text, or `{"base64": "..."}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<RequestBody>,
 
     /// Number of worker cores per agent (0 = auto-detect).
     #[serde(default)]
@@ -198,6 +122,126 @@ pub struct TestSpec {
     /// this name, in the directory that the leader has for such files.
     #[serde(default)]
     pub control_trace: Option<String>,
+
+    /// How often the rate is adjusted. Default: "3s".
+    #[serde(default = "default_control_interval")]
+    pub control_interval: String,
+
+    /// Time at the beginning that does not count towards the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_duration: Option<String>,
+
+    /// Stop if the count of refused or failed connections exceeds this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusestop_threshold: Option<u64>,
+
+    /// Stop after this many bytes were received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bytes: Option<u64>,
+
+    /// Whether to wait for outstanding requests at the end. Default: true.
+    #[serde(default = "default_true")]
+    pub graceful_shutdown: bool,
+
+    /// Connections per core and target. 0: unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+
+    /// Limit on opening an HTTP connection. Default: "5s".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout: Option<String>,
+
+    /// Which addresses of an HTTP target to use.
+    #[serde(
+        default,
+        deserialize_with = "without_values::dns_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dns_mode: Option<DnsMode>,
+
+    /// Limit on receiving from HTTP targets, in bits per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_limit_bps: Option<u64>,
+
+    /// TLS settings for https:// targets. Certificates and keys have to be given
+    /// as PEM text.
+    #[serde(
+        default,
+        deserialize_with = "without_values::tls_client",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tls_client: Option<TlsClientConfig>,
+
+    /// Response headers whose values are counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_response_headers: Vec<String>,
+
+    /// Compare response bodies with their Content-MD5 header.
+    #[serde(default)]
+    pub md5_check_enabled: bool,
+
+    /// Log every request (Arrow IPC) in a new directory with this name, in the
+    /// directory that each agent has for such files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_log: Option<EventLogOutput>,
+
+    /// What the result has to be like for the test to pass, for example
+    /// `"latency-p99 < 200"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<Criterion>,
+}
+
+impl Default for TestSpec {
+    /// The same defaults as in JSON.
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            method: default_method(),
+            duration: "10s".into(),
+            rate: RateSpecConfig::Static { rps: 100.0 },
+            headers: Vec::new(),
+            body: None,
+            num_cores: 0,
+            timeout: None,
+            error_status_threshold: default_error_threshold(),
+            scheduler: SchedulerConfig::default(),
+            http_version: HttpVersion::default(),
+            protocol: None,
+            plugin: None,
+            connection_policy: None,
+            external_metrics_url: None,
+            external_metrics_field: None,
+            response_signal_headers: Vec::new(),
+            max_requests: None,
+            autostop_threshold: None,
+            drain_timeout: None,
+            max_in_flight: InFlightCap::default(),
+            health_sample_rate: 0.0,
+            control_trace: None,
+            control_interval: default_control_interval(),
+            warmup_duration: None,
+            refusestop_threshold: None,
+            target_bytes: None,
+            graceful_shutdown: true,
+            max_connections: None,
+            connect_timeout: None,
+            dns_mode: None,
+            bandwidth_limit_bps: None,
+            tls_client: None,
+            tracked_response_headers: Vec::new(),
+            md5_check_enabled: false,
+            event_log: None,
+            criteria: Vec::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_control_interval() -> String {
+    "3s".into()
 }
 
 fn default_method() -> String {
@@ -361,9 +405,9 @@ fn default_smoothing() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct SetpointSpecConstraintConfig {
     pub id: String,
-    pub metric: netanvil_types::MetricRef,
+    pub metric: crate::MetricRef,
     #[serde(default)]
-    pub smoother: Option<netanvil_types::SmootherConfig>,
+    pub smoother: Option<crate::SmootherConfig>,
     pub target: f64,
     #[serde(default)]
     pub gains: GainsSpecConfig,
@@ -373,13 +417,16 @@ pub struct SetpointSpecConstraintConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ConstraintSpecConfig {
-    Threshold(netanvil_types::ThresholdConstraintConfig),
+    Threshold(crate::ThresholdConstraintConfig),
     Setpoint(SetpointSpecConstraintConfig),
 }
 
 // ---------------------------------------------------------------------------
 // Conversion
 // ---------------------------------------------------------------------------
+
+/// Stands for a secret.
+const NOT_STORED: &str = "[not stored]";
 
 /// Error type for TestSpec → TestConfig conversion.
 #[derive(Debug)]
@@ -394,74 +441,136 @@ impl std::fmt::Display for SpecError {
 impl std::error::Error for SpecError {}
 
 impl TestSpec {
-    /// Convert this spec into a `TestConfig`, parsing duration strings
-    /// and filling in daemon-level defaults.
+    /// Parse the durations. The result still has to be
+    /// [validated](TestConfig::validate).
     pub fn into_config(self) -> Result<TestConfig, SpecError> {
-        let duration = parse_duration(&self.duration)
-            .map_err(|e| SpecError(format!("invalid duration: {e}")))?;
-
-        let timeout = match &self.timeout {
-            Some(timeout) => {
-                parse_duration(timeout).map_err(|e| SpecError(format!("invalid timeout: {e}")))?
-            }
-            None => {
-                let explicit = self.protocol.as_ref().map(|p| p.kind());
-                let implied = || Some(Protocol::from_target(self.targets.first()?));
-                let protocol = explicit.or_else(implied).unwrap_or(Protocol::Http);
-                protocol.default_request_timeout()
-            }
-        };
-
-        let drain_timeout = self
-            .drain_timeout
-            .map(|t| parse_duration(&t))
-            .transpose()
-            .map_err(|e| SpecError(format!("invalid drain_timeout: {e}")))?;
-
-        let rate = convert_rate(self.rate)?;
-        rate.validate().map_err(|e| SpecError(e.to_string()))?;
-
-        let mut connections = ConnectionConfig {
-            request_timeout: timeout,
-            max_in_flight_per_core: self.max_in_flight,
-            ..Default::default()
-        };
-        if let Some(policy) = self.connection_policy {
-            connections.connection_policy = policy;
-        }
-
-        Ok(TestConfig {
-            targets: self.targets,
-            method: self.method,
+        // Without `..` on either side, so that a new option cannot be forgotten.
+        let Self {
+            targets,
+            method,
             duration,
             rate,
-            scheduler: self.scheduler,
-            headers: self.headers,
-            num_cores: self.num_cores,
-            connections,
-            control_interval: Duration::from_secs(3),
-            error_status_threshold: self.error_status_threshold,
-            external_metrics_url: self.external_metrics_url,
-            external_metrics_field: self.external_metrics_field,
-            bandwidth_limit_bps: None,
-            warmup_duration: None,
-            max_requests: self.max_requests,
-            autostop_threshold: self.autostop_threshold,
-            refusestop_threshold: None,
-            graceful_shutdown: true,
+            headers,
+            body,
+            num_cores,
+            timeout,
+            error_status_threshold,
+            scheduler,
+            http_version,
+            protocol,
+            plugin,
+            connection_policy,
+            external_metrics_url,
+            external_metrics_field,
+            response_signal_headers,
+            max_requests,
+            autostop_threshold,
             drain_timeout,
-            plugin: self.plugin,
-            protocol: self.protocol,
-            http_version: self.http_version,
-            tls_client: None,
-            target_bytes: None,
-            tracked_response_headers: Vec::new(),
-            md5_check_enabled: false,
-            response_signal_headers: self.response_signal_headers,
-            event_log: None,
-            health_sample_rate: self.health_sample_rate,
-            control_trace: self.control_trace,
+            max_in_flight,
+            health_sample_rate,
+            control_trace,
+            control_interval,
+            warmup_duration,
+            refusestop_threshold,
+            target_bytes,
+            graceful_shutdown,
+            max_connections,
+            connect_timeout,
+            dns_mode,
+            bandwidth_limit_bps,
+            tls_client,
+            tracked_response_headers,
+            md5_check_enabled,
+            event_log,
+            criteria,
+        } = self;
+        let parse = |name: &str, text: String| {
+            parse_duration(&text).map_err(|e| SpecError(format!("invalid {name}: {e}")))
+        };
+        let optional = |name: &str, text: Option<String>| text.map(|t| parse(name, t)).transpose();
+
+        let rate = convert_rate(rate)?;
+        rate.validate().map_err(|e| SpecError(e.to_string()))?;
+        let default = ConnectionConfig::default();
+        Ok(TestConfig {
+            targets,
+            method,
+            duration: parse("duration", duration)?,
+            rate,
+            scheduler,
+            headers,
+            body,
+            num_cores,
+            connections: ConnectionConfig {
+                max_connections_per_core: max_connections,
+                connect_timeout: optional("connect_timeout", connect_timeout)?
+                    .unwrap_or(default.connect_timeout),
+                request_timeout: optional("timeout", timeout)?,
+                connection_policy: connection_policy.unwrap_or(default.connection_policy),
+                dns_mode,
+                max_in_flight_per_core: max_in_flight,
+            },
+            control_interval: parse("control_interval", control_interval)?,
+            error_status_threshold,
+            external_metrics_url,
+            external_metrics_field,
+            bandwidth_limit_bps,
+            warmup_duration: optional("warmup_duration", warmup_duration)?,
+            max_requests,
+            autostop_threshold,
+            refusestop_threshold,
+            graceful_shutdown,
+            drain_timeout: optional("drain_timeout", drain_timeout)?,
+            plugin,
+            protocol,
+            http_version,
+            tls_client,
+            target_bytes,
+            tracked_response_headers,
+            md5_check_enabled,
+            response_signal_headers,
+            event_log,
+            health_sample_rate,
+            control_trace,
+            criteria,
         })
+    }
+
+    /// The fields that must not be written to a disk.
+    fn secrets(&mut self) -> Vec<&mut String> {
+        let mut secrets = Vec::new();
+        if let Some(tls) = &mut self.tls_client {
+            secrets.extend(tls.private_keys(NOT_STORED));
+        }
+        if let Some(ProtocolConfig::Redis(RedisProtocolConfig { password, .. })) =
+            &mut self.protocol
+        {
+            secrets.extend(password);
+        }
+        // Targets with a password are refused, but older releases stored them.
+        let urls = self
+            .external_metrics_url
+            .iter_mut()
+            .chain(&mut self.targets);
+        secrets.extend(urls.filter(|url| **url == NOT_STORED || has_credentials(url)));
+        secrets
+    }
+
+    /// Replace passwords and private keys by a note that they are missing.
+    /// Returns whether there were any.
+    pub fn withhold_secrets(&mut self) -> bool {
+        let mut withheld = false;
+        for secret in self.secrets() {
+            withheld |= *secret != NOT_STORED;
+            *secret = NOT_STORED.into();
+        }
+        withheld
+    }
+
+    /// Whether something was [withheld](Self::withhold_secrets), so that the
+    /// test cannot be run any more.
+    pub fn lacks_secrets(&mut self) -> bool {
+        self.secrets().iter().any(|secret| *secret == NOT_STORED)
     }
 
     /// One-line summary of the test configuration for display in listings.
@@ -550,7 +659,7 @@ fn convert_rate(spec: RateSpecConfig) -> Result<RateConfig, SpecError> {
             };
             let constraints = constraints
                 .into_iter()
-                .map(|c| convert_constraint_spec(c))
+                .map(convert_constraint_spec)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(RateConfig::Adaptive {
                 bounds,
@@ -562,6 +671,80 @@ fn convert_rate(spec: RateSpecConfig) -> Result<RateConfig, SpecError> {
                 floor,
                 rate_change_limits,
             })
+        }
+    }
+}
+
+fn duration_text(d: Duration) -> String {
+    // The shortest text that is read as the same number.
+    format!("{}s", d.as_secs_f64())
+}
+
+/// For configuration files that are written like a [`TestConfig`].
+impl From<RateConfig> for RateSpecConfig {
+    fn from(rate: RateConfig) -> Self {
+        match rate {
+            RateConfig::Static { rps } => Self::Static { rps },
+            RateConfig::Step { steps } => Self::Step {
+                steps: steps
+                    .into_iter()
+                    .map(|(at, rps)| (duration_text(at), rps))
+                    .collect(),
+            },
+            RateConfig::Adaptive {
+                bounds,
+                warmup,
+                initial_rps,
+                constraints,
+                increase,
+                cooldown,
+                floor,
+                rate_change_limits,
+            } => Self::Adaptive {
+                bounds,
+                warmup: warmup.map(|w| WarmupSpecConfig {
+                    rps: w.rps,
+                    duration: duration_text(w.duration),
+                }),
+                initial_rps,
+                constraints: constraints
+                    .into_iter()
+                    .map(|constraint| match constraint {
+                        ConstraintConfig::Threshold(c) => ConstraintSpecConfig::Threshold(c),
+                        ConstraintConfig::Setpoint(c) => {
+                            ConstraintSpecConfig::Setpoint(SetpointSpecConstraintConfig {
+                                id: c.id,
+                                metric: c.metric,
+                                smoother: c.smoother,
+                                target: c.target,
+                                gains: match c.gains {
+                                    GainsConfig::Auto {
+                                        autotune_duration,
+                                        smoothing,
+                                    } => GainsSpecConfig::Auto {
+                                        autotune_duration: duration_text(autotune_duration),
+                                        smoothing,
+                                    },
+                                    GainsConfig::Manual { kp, ki, kd } => {
+                                        GainsSpecConfig::Manual { kp, ki, kd }
+                                    }
+                                },
+                            })
+                        }
+                    })
+                    .collect(),
+                increase,
+                cooldown: cooldown.map(|c| CooldownSpecConfig {
+                    min_ticks: Some(c.min_ticks),
+                    recovery_multiplier: Some(c.recovery_multiplier),
+                    feedback_delay: c.feedback_delay.map(duration_text),
+                }),
+                floor: floor.map(|f| FloorSpecConfig {
+                    fraction: Some(f.fraction),
+                    window: Some(duration_text(f.window)),
+                }),
+                rate_change_limits,
+            },
         }
     }
 }
@@ -602,101 +785,11 @@ fn convert_gains_spec(spec: GainsSpecConfig) -> Result<GainsConfig, SpecError> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Test entry (shared state for the test queue)
-// ---------------------------------------------------------------------------
-
-/// Status of a test in the queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum TestStatus {
-    Queued,
-    Starting,
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-impl TestStatus {
-    /// Whether the test is over.
-    pub fn is_final(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
-    }
-}
-
-impl std::fmt::Display for TestStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Queued => write!(f, "queued"),
-            Self::Starting => write!(f, "starting"),
-            Self::Running => write!(f, "running"),
-            Self::Completed => write!(f, "completed"),
-            Self::Failed => write!(f, "failed"),
-            Self::Cancelled => write!(f, "cancelled"),
-        }
-    }
-}
-
-/// Metadata for a test visible in listings.
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct TestInfo {
-    pub id: TestId,
-    pub status: TestStatus,
-    pub created_at: String,
-    pub started_at: Option<String>,
-    pub completed_at: Option<String>,
-    pub config_summary: String,
-    /// Why the test failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// ISO 8601 timestamp from SystemTime (no chrono dependency).
-pub fn format_timestamp(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let (y, mo, d, h, mi, s) = secs_to_utc(secs);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// As the last release has stored them, with all fields.
-    #[test]
-    fn default_timeout_depends_on_the_protocol() {
-        let timeout = |target: &str, more: serde_json::Value| {
-            let mut spec = serde_json::json!({
-                "targets": [target],
-                "duration": "10s",
-                "rate": { "type": "Static", "rps": 100.0 },
-            });
-            let more = more.as_object().unwrap().clone();
-            spec.as_object_mut().unwrap().extend(more);
-            let spec: TestSpec = serde_json::from_value(spec).unwrap();
-            spec.into_config()
-                .unwrap()
-                .connections
-                .request_timeout
-                .as_secs()
-        };
-        let none = || serde_json::json!({});
-        assert_eq!(timeout("http://localhost", none()), 30);
-        assert_eq!(timeout("tcp://localhost:1", none()), 30);
-        assert_eq!(timeout("udp://localhost:1", none()), 5);
-        assert_eq!(timeout("dns://localhost:1", none()), 5);
-        let explicit = serde_json::json!({ "timeout": "30s" });
-        assert_eq!(timeout("udp://localhost:1", explicit), 30);
-        // The section says it if the target does not.
-        let udp = ProtocolConfig::Udp(Default::default());
-        let udp = serde_json::json!({ "protocol": udp });
-        assert_eq!(timeout("localhost:1", udp), 5);
-    }
-
     #[test]
     fn stored_tests_of_older_releases_can_be_read() {
         let zero = serde_json::json!({"type": "Fixed", "params": 0});
@@ -752,11 +845,8 @@ mod tests {
         parse("scheduler", serde_json::json!({"Poisson": {"seed": 1}})).unwrap();
         for (field, value) in [
             ("max_request", 1.into()),
-            // It would be stored with the test.
-            (
-                "tls_client",
-                serde_json::json!({"client_key": "-----BEGIN PRIVATE KEY-----"}),
-            ),
+            ("tls_client", serde_json::json!({"client_kye": "x"})),
+            ("body", serde_json::json!({"base46": "x"})),
             ("protocol", redis("pasword")),
             ("scheduler", serde_json::json!({"Poisson": {"sed": 1}})),
             (
@@ -765,15 +855,103 @@ mod tests {
             ),
         ] {
             let error = parse(field, value).unwrap_err();
-            assert!(error.contains("unknown field"), "{field}: {error}");
+            let expected = match field {
+                // The error of an untagged enum does not say more.
+                "body" => "did not match",
+                _ => "unknown field",
+            };
+            assert!(error.contains(expected), "{field}: {error}");
         }
     }
 
     #[test]
-    fn test_id_format() {
-        let id = TestId::generate();
-        assert!(id.0.starts_with("t-"), "got: {}", id.0);
-        assert_eq!(id.0.len(), 22, "got: {}", id.0); // t-YYYYMMDD-HHMMSS-XXXX
+    fn the_defaults_are_those_of_json_and_of_the_configuration() {
+        let minimal = serde_json::json!({
+            "targets": [], "duration": "10s", "rate": {"type": "Static", "rps": 100.0},
+        });
+        let minimal: TestSpec = serde_json::from_value(minimal).unwrap();
+        let json = |spec: &TestSpec| serde_json::to_value(spec).unwrap();
+        assert_eq!(json(&minimal), json(&TestSpec::default()));
+
+        let from_spec = serde_json::to_value(minimal.into_config().unwrap()).unwrap();
+        let mut config = serde_json::to_value(TestConfig::default()).unwrap();
+        // These two have to be given.
+        for field in ["duration", "targets"] {
+            config[field] = from_spec[field].clone();
+        }
+        assert_eq!(from_spec, config);
+    }
+
+    #[test]
+    fn stored_specs_have_no_secrets() {
+        let spec = |extra: serde_json::Value| {
+            let mut spec = serde_json::to_value(TestSpec::default()).unwrap();
+            for (name, value) in extra.as_object().unwrap() {
+                spec[name] = value.clone();
+            }
+            serde_json::from_value::<TestSpec>(spec).unwrap()
+        };
+        let key = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n";
+        for extra in [
+            serde_json::json!({"tls_client": {"client_cert": "public", "client_key": key}}),
+            serde_json::json!({"tls_client": {"client_cert": format!("public\n{key}")}}),
+            serde_json::json!({"tls_client": {"ca_cert": key}}),
+            serde_json::json!({"protocol": {"type": "Redis", "password": "c2VjcmV0"}}),
+            serde_json::json!({"external_metrics_url": "http://me:c2VjcmV0@a/"}),
+            serde_json::json!({"targets": ["redis://a:1", "redis://:c2VjcmV0@b:1"]}),
+            serde_json::json!({"targets": ["http://c2VjcmV0@b/"]}),
+        ] {
+            let mut with_secret = spec(extra.clone());
+            assert!(!with_secret.lacks_secrets());
+            assert!(with_secret.withhold_secrets());
+            assert!(!with_secret.withhold_secrets(), "again");
+            let stored = serde_json::to_string(&with_secret).unwrap();
+            assert!(!stored.contains("c2VjcmV0"), "{stored}");
+            let mut stored: TestSpec = serde_json::from_str(&stored).unwrap();
+            assert!(stored.lacks_secrets(), "{extra}");
+        }
+
+        for extra in [
+            serde_json::json!({"tls_client": {"ca_cert": "public"}}),
+            serde_json::json!({"protocol": {"type": "Redis"}}),
+            serde_json::json!({"external_metrics_url": "http://a/"}),
+            serde_json::json!({"targets": ["http://a/@me", "http://a?to=me@b"]}),
+        ] {
+            let mut public = spec(extra);
+            let before = serde_json::to_string(&public).unwrap();
+            assert!(!public.withhold_secrets());
+            assert_eq!(serde_json::to_string(&public).unwrap(), before);
+            assert!(!public.lacks_secrets());
+        }
+    }
+
+    #[test]
+    fn rates_of_a_configuration_can_be_written_as_those_of_a_spec() {
+        let rate = serde_json::json!({"Adaptive": {
+            "bounds": {"min_rps": 1.0, "max_rps": 2000.0},
+            "warmup": {"rps": 5.0, "duration": {"secs": 1, "nanos": 250_000_001}},
+            "initial_rps": 7.0,
+            "constraints": [
+                {"type": "Setpoint", "id": "p99", "metric": "LatencyP99", "target": 5.0,
+                 "gains": {"autotune_duration": {"secs": 3, "nanos": 1}, "smoothing": 0.5}},
+                {"type": "Setpoint", "id": "p50", "metric": "LatencyP50", "target": 5.0,
+                 "gains": {"kp": 0.1, "ki": 0.2, "kd": 0.3}},
+                {"type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0},
+            ],
+            "increase": {"type": "Additive", "increment": 50.0},
+            "cooldown": {"min_ticks": 2, "recovery_multiplier": 1.5,
+                         "feedback_delay": {"secs": 6, "nanos": 0}},
+            "floor": {"fraction": 0.25, "window": {"secs": 60, "nanos": 0}},
+            "rate_change_limits": null,
+        }});
+        let step = serde_json::json!({"Step": {"steps": [[{"secs": 0, "nanos": 0}, 5.0],
+                                                         [{"secs": 9, "nanos": 1}, 6.0]]}});
+        for rate in [rate, step] {
+            let config: RateConfig = serde_json::from_value(rate).unwrap();
+            let expected = serde_json::to_value(&config).unwrap();
+            let converted = convert_rate(config.into()).unwrap();
+            assert_eq!(serde_json::to_value(converted).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -798,24 +976,7 @@ mod tests {
                 floor: None,
                 rate_change_limits: None,
             },
-            headers: vec![],
-            num_cores: 0,
-            timeout: None,
-            error_status_threshold: 400,
-            scheduler: SchedulerConfig::default(),
-            http_version: HttpVersion::default(),
-            protocol: None,
-            plugin: None,
-            connection_policy: None,
-            external_metrics_url: None,
-            external_metrics_field: None,
-            response_signal_headers: vec![],
-            max_requests: None,
-            autostop_threshold: None,
-            drain_timeout: None,
-            max_in_flight: InFlightCap::Auto,
-            health_sample_rate: 0.0,
-            control_trace: None,
+            ..TestSpec::default()
         };
         let summary = spec.summary();
         assert!(summary.contains("Adaptive"), "got: {summary}");
@@ -954,47 +1115,15 @@ mod tests {
             num_cores: 4,
             timeout: Some("10s".into()),
             error_status_threshold: 500,
-            scheduler: SchedulerConfig::default(),
-            http_version: HttpVersion::Http1,
-            protocol: None,
-            plugin: None,
-            connection_policy: None,
-            external_metrics_url: None,
-            external_metrics_field: None,
-            response_signal_headers: vec![],
-            max_requests: None,
-            autostop_threshold: None,
-            drain_timeout: None,
-            max_in_flight: InFlightCap::Auto,
-            health_sample_rate: 0.01,
-            control_trace: None,
+            ..TestSpec::default()
         };
         let config = spec.into_config().unwrap();
         assert_eq!(config.duration, Duration::from_secs(120));
-        assert_eq!(config.connections.request_timeout, Duration::from_secs(10));
+        assert_eq!(config.request_timeout(), Duration::from_secs(10));
         assert_eq!(config.method, "POST");
         assert_eq!(config.num_cores, 4);
         assert_eq!(config.error_status_threshold, 500);
         assert!(matches!(config.rate, RateConfig::Static { rps } if (rps - 500.0).abs() < 0.01));
-    }
-
-    #[test]
-    fn test_format_timestamp() {
-        // 2026-01-01T00:00:00Z = 1767225600
-        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1767225600);
-        assert_eq!(format_timestamp(t), "2026-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn test_secs_to_utc_epoch() {
-        assert_eq!(secs_to_utc(0), (1970, 1, 1, 0, 0, 0));
-    }
-
-    #[test]
-    fn test_secs_to_utc_known_date() {
-        // 2024-02-29T12:30:45Z (leap year) = 1709209845
-        let (y, m, d, h, mi, s) = secs_to_utc(1709209845);
-        assert_eq!((y, m, d, h, mi, s), (2024, 2, 29, 12, 30, 45));
     }
 
     #[test]

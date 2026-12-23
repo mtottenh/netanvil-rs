@@ -1356,18 +1356,27 @@ fn sending_secs(node: &NodeOutcome) -> f64 {
 /// The time of a node lasts until its own next request would have been due. At
 /// its part of the rate, that is later than the next one of all nodes. On
 /// average, their times are as long as this number of requests takes at the
-/// whole rate. But a node can be behind the others, and it sent its last request
-/// one interval before the end of its time.
+/// whole rate. But a node can be behind the others.
 fn time_to_send_all(nodes: &[NodeOutcome]) -> f64 {
     let rate: f64 = nodes.iter().map(|n| n.target_rps).sum();
     let weighted = nodes.iter().map(|n| sending_secs(n) * n.target_rps);
     let average = weighted.sum::<f64>() / rate;
-    let last_sent = nodes.iter().map(|n| match n.target_rps > 0.0 {
-        true => sending_secs(n) - n.target_rps.recip(),
-        false => sending_secs(n),
-    });
     // Without a rate, the average is not a number and does not count.
-    last_sent.fold(average, f64::max)
+    nodes.iter().map(last_sent_secs).fold(average, f64::max)
+}
+
+/// When a node sent its last request: one interval before the end of its time.
+/// But the time of a node that was behind its schedule ends with that request.
+fn last_sent_secs(node: &NodeOutcome) -> f64 {
+    if node.target_rps <= 0.0 {
+        return sending_secs(node);
+    }
+    let interval = node.target_rps.recip();
+    let planned = node.result.counts.requests as f64 * interval;
+    match sending_secs(node) {
+        secs if secs <= planned + interval / 2.0 => secs - interval,
+        secs => secs,
+    }
 }
 
 /// What is known about a node that did not deliver its result.
@@ -1447,17 +1456,22 @@ mod tests {
 
     #[test]
     fn a_few_requests_take_as_long_as_on_one_node() {
-        let time = |nodes: &[(f64, f64)]| {
+        let time = |nodes: &[(f64, f64, u64)]| {
             let nodes = nodes
                 .iter()
-                .map(|&(duration_secs, target_rps)| NodeOutcome {
+                .map(|&(duration_secs, target_rps, requests)| NodeOutcome {
                     id: NodeId("a".into()),
                     addr: "a:1".into(),
                     status: NodeStatus::Completed,
                     error: None,
+                    warnings: Vec::new(),
                     target_rps,
                     result: NodeResult {
                         duration_secs,
+                        counts: Counts {
+                            requests,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 });
@@ -1466,18 +1480,29 @@ mod tests {
         let near = |actual: f64, expected: f64| {
             assert!((actual - expected).abs() < 1e-6, "{actual}, not {expected}");
         };
-        near(time(&[(0.75, 4.0)]), 0.75);
+        near(time(&[(0.75, 4.0, 3)]), 0.75);
         // Two requests at 0.5 rps, and five at 1 rps. All agents begin at once.
         let sixth = 1.0 / 6.0;
-        near(time(&[(6.0, sixth), (6.0, sixth), (0.0, sixth)]), 4.0);
+        near(
+            time(&[(6.0, sixth, 1), (6.0, sixth, 1), (0.0, sixth, 0)]),
+            4.0,
+        );
         let third = 1.0 / 3.0;
-        near(time(&[(6.0, third), (6.0, third), (3.0, third)]), 5.0);
+        near(
+            time(&[(6.0, third, 2), (6.0, third, 2), (3.0, third, 1)]),
+            5.0,
+        );
         // 60 and 20 requests at different rates.
-        near(time(&[(2.0, 30.0), (2.0, 10.0)]), 2.0);
+        near(time(&[(2.0, 30.0, 60), (2.0, 10.0, 20)]), 2.0);
         // One was behind, and one was lost before it had sent anything.
-        near(time(&[(9.0, 10.0), (3.0, 10.0), (0.0, 10.0)]), 8.9);
+        near(
+            time(&[(9.0, 10.0, 30), (3.0, 10.0, 30), (0.0, 10.0, 0)]),
+            9.0,
+        );
+        // One had more to send than the others, and was on time.
+        near(time(&[(9.0, 10.0, 90), (3.0, 10.0, 30)]), 8.9);
         // Paused after the last request.
-        near(time(&[(5.0, 0.0), (4.0, 0.0)]), 5.0);
+        near(time(&[(5.0, 0.0, 9), (4.0, 0.0, 9)]), 5.0);
     }
 
     #[test]

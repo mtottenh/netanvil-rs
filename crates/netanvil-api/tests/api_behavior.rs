@@ -108,7 +108,13 @@ fn with_api_test(
     let shared_state = SharedState::new();
     let (ext_cmd_tx, ext_cmd_rx) = flume::unbounded();
 
-    let server = ControlServer::new(0, shared_state.clone(), ext_cmd_tx).unwrap();
+    let server = ControlServer::new(
+        "127.0.0.1:0",
+        Default::default(),
+        shared_state.clone(),
+        ext_cmd_tx,
+    )
+    .unwrap();
     let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();
 
@@ -220,7 +226,13 @@ fn post_stop_terminates_test_early() {
     let shared_state = SharedState::new();
     let (ext_cmd_tx, ext_cmd_rx) = flume::unbounded();
 
-    let server = ControlServer::new(0, shared_state.clone(), ext_cmd_tx).unwrap();
+    let server = ControlServer::new(
+        "127.0.0.1:0",
+        Default::default(),
+        shared_state.clone(),
+        ext_cmd_tx,
+    )
+    .unwrap();
     let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();
 

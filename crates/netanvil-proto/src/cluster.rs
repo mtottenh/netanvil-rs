@@ -12,13 +12,13 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the messages in this module. Raise it with every change that an
 /// older leader or agent would misunderstand.
+///
+/// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
+/// that they do not know. With another version they say what is wrong.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
-
-/// Largest accepted request body. A test configuration can contain a plugin.
-pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// The shortest lease, so that a brief hiccup does not end a test with a short
 /// control interval.
@@ -81,6 +81,54 @@ pub struct NodeDescription {
     /// The leader's test that occupies the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_with: Option<TestRef>,
+}
+
+/// The part of a [`NodeDescription`] that is the same in all versions.
+#[derive(Deserialize)]
+struct NodeVersion {
+    #[serde(default)]
+    protocol_version: u32,
+    #[serde(default)]
+    release: String,
+}
+
+impl NodeVersion {
+    fn check(&self) -> Result<(), String> {
+        if self.protocol_version == PROTOCOL_VERSION {
+            return Ok(());
+        }
+        let release = match self.release.as_str() {
+            "" => "an older release",
+            release => release,
+        };
+        Err(format!(
+            "it runs {release} with version {} of the cluster protocol, this leader runs \
+             {RELEASE} with version {PROTOCOL_VERSION}; use the same release on all nodes",
+            self.protocol_version
+        ))
+    }
+}
+
+impl NodeDescription {
+    /// Read the answer to `GET /info`. Another version may have other fields, so
+    /// if they cannot be read, the error is about the version first.
+    pub fn read(json: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(json).map_err(|e| {
+            let version = serde_json::from_slice::<NodeVersion>(json);
+            let other = version.ok().and_then(|version| version.check().err());
+            other.unwrap_or_else(|| format!("cannot understand the answer: {e}"))
+        })
+    }
+
+    /// Whether this leader and the agent understand each other.
+    pub fn check_version(&self) -> Result<(), String> {
+        let (protocol_version, release) = (self.protocol_version, self.release.clone());
+        let version = NodeVersion {
+            protocol_version,
+            release,
+        };
+        version.check()
+    }
 }
 
 /// `prepare`: load everything that the test needs.

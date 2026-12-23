@@ -6,10 +6,9 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::header;
+use axum::http::{header, Method};
 use axum::response::IntoResponse;
-use axum::routing::get;
-use axum::Router;
+use netanvil_serve::{Role, Routes, Service};
 
 use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 
@@ -52,20 +51,14 @@ impl LeaderServer {
         Self { state }
     }
 
-    /// Serve metrics on the given port. Async — call from a shared tokio runtime.
-    pub async fn serve(self, port: u16) -> std::io::Result<()> {
-        let addr = format!("0.0.0.0:{port}");
-
-        let app = Router::new()
-            .route("/metrics/prometheus", get(handle_prometheus))
-            .route("/metrics", get(handle_prometheus))
+    /// Serve metrics. Async — call from a shared tokio runtime.
+    pub async fn serve(self, service: Service) -> std::io::Result<()> {
+        let (role, get) = (Role::Metrics, Method::GET);
+        let routes = Routes::default()
+            .add(role, get.clone(), "/metrics/prometheus", handle_prometheus)
+            .add(role, get, "/metrics", handle_prometheus)
             .with_state(self.state);
-
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
-        tracing::info!(port, "leader metrics server listening");
-        axum::serve(listener, app)
-            .await
-            .map_err(|e| std::io::Error::other(format!("leader metrics serve: {e}")))
+        service.serve(routes).await
     }
 }
 

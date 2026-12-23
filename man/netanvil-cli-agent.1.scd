@@ -22,16 +22,18 @@ time and refuses commands of anybody but the leader that started it, except for
 *POST /stop*. If it hears nothing from that leader for a few control intervals,
 it ends the test.
 
-Authentication uses mTLS: the agent presents its certificate and verifies the
-leader's certificate against the configured CA. Only clients whose certificate
-SANs match *--trusted-san* are authorized to issue commands.
+Whoever controls an agent can run code and generate load on its machine. An
+agent without credentials therefore only accepts connections from its own
+machine. To accept a leader elsewhere, give both of them a token or certificates,
+see *AUTHENTICATION*.
 
 # OPTIONS
 
 *--listen* _ADDR_
 	Listen address: a bare port (_9090_) or _addr:port_ (_10.0.0.2:9090_).
-	When only a port is given, the agent binds to _0.0.0.0_. Default:
-	_9090_.
+	When only a port is given, the agent binds to all interfaces if a token
+	or certificates are configured, and to _127.0.0.1_ otherwise. Another
+	address than a loopback one is an error without them. Default: _9090_.
 
 *--node-id* _ID_
 	Human-readable identifier for metrics labels and logging. Must be
@@ -49,11 +51,44 @@ SANs match *--trusted-san* are authorized to issue commands.
 	CAP_SYS_NICE for cross-process migration. Recommended on production
 	load-test hosts where consistent latency measurements matter.
 
-# TLS OPTIONS
+*--artifact-dir* _DIR_
+	Directory in which submitted tests may create files, which is created if
+	necessary. The _control_trace_ and _event_log.output_dir_ of a test are
+	then names of new files in it. Without this option, tests that have one
+	are refused.
 
-mTLS is enabled when all three of *--tls-ca*, *--tls-cert*, and *--tls-key*
-are provided. In mTLS mode, the agent only accepts connections from clients
-whose certificate SAN matches one of *--trusted-san*.
+# AUTHENTICATION
+
+With a token, a leader has to know the same secret. It is sent unencrypted, so
+whoever can listen on the network can use it. An agent that was taken over can
+use it to control all others with the same token. Certificates have neither
+problem. Create a token with:
+
+	(umask 077; openssl rand -hex 32 > netanvil.token)
+
+With certificates (mTLS), leader and agent authenticate each other and the
+connection is encrypted. *scripts/gen-certs.sh* in the source creates some,
+and more when agents are added later. If
+both are configured, a leader needs both.
+
+*--agent-token-file* _PATH_
+	File with the token, which has at least 16 characters. Without this
+	option, the environment variable _NETANVIL_AGENT_TOKEN_ is used if it is
+	set.
+
+*--allow-unauthenticated-remote-control*
+	Accept anybody who can reach the listen address. Only for networks where
+	you trust everybody.
+
+*--allowed-host* _NAMES_
+	Comma-separated list of names by which clients address this agent. As a
+	protection against web pages, an agent without credentials refuses
+	requests to other names than _localhost_ and that of the machine. IP
+	addresses are always accepted. Web pages from these hosts may use the
+	agent. Requests that came through a proxy are refused as well.
+
+mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
+if only some of them are given.
 
 *--tls-ca* _PATH_
 	Path to the CA certificate PEM. Used to verify leader certificates.
@@ -65,32 +100,46 @@ whose certificate SAN matches one of *--trusted-san*.
 	Path to this agent's private key PEM.
 
 *--trusted-san* _NAMES_
-	Comma-separated list of Subject Alternative Names. Only clients whose
-	certificate presents a SAN matching one of these values are authorized
-	to start tests. Requires TLS to be enabled. Example value:
+	Comma-separated list of names in leader certificates. Only clients whose
+	certificate is for one of these host names or IP addresses may use
+	the agent. The case of host names does not matter; there are no
+	wildcards, and names of other kinds in the certificate do not count.
+	Without this option, every certificate of the CA is good for that.
+	Requires TLS to be enabled. Example value:
 	_leader.test.example.com,backup-leader.test.example.com_.
 
 # METRICS OPTIONS
 
 *--metrics-port* _PORT_
-	Plain HTTP port for Prometheus metrics scraping. Exposes only
-	_/metrics/prometheus_ without client-certificate authentication, so
-	scrapers don't need mTLS credentials. Omit to disable.
+	Plain HTTP port for Prometheus metrics scraping, on all interfaces.
+	Exposes only _/metrics_ and _/metrics/prometheus_, to everybody unless
+	there is a metrics token. They show the ID of this agent, which contains
+	its host name unless *--node-id* is used. Omit to disable.
+
+*--metrics-token-file* _PATH_
+	File with a token that is only good for reading metrics, on both ports.
+	Without this option, the environment variable _NETANVIL_METRICS_TOKEN_ is
+	used if it is set. It must differ from the token of the agent.
 
 # ENVIRONMENT
+
+*NETANVIL_AGENT_TOKEN*, *NETANVIL_METRICS_TOKEN*
+	Tokens, if the options for their files are not used.
+	Prefer the file: all child processes inherit the variable, and
+	service managers and crash reports show it.
 
 *RUST_LOG*
 	Log verbosity. See *netanvil-cli*(1).
 
 # EXAMPLES
 
-Simple agent, no TLS, default port:
+Agent for a leader on the same machine, default port:
 
 	netanvil-cli agent
 
 Agent on a specific interface with 16 workers:
 
-	netanvil-cli agent --listen 10.0.0.2:9090 --cores 16 --isolate-cpus
+	netanvil-cli agent --listen 10.0.0.2:9090 --agent-token-file netanvil.token --cores 16 --isolate-cpus
 
 Agent with mTLS and a Prometheus scrape port:
 

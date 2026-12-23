@@ -397,18 +397,20 @@ fn pushed_signals_reach_the_rate_controller() {
 /// An option that only the CLI used to act on.
 #[test]
 fn the_event_log_is_written_by_an_agent() {
-    let agent = Agent::start();
-    let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
+    let mut agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    agent.set_artifact_dir(dir.path().into());
+    let agent = Agent::serve(agent);
+    let server = recording::http();
     let test = TestConfig {
         event_log: Some(EventLogOutput {
-            output_dir: dir.path().to_str().unwrap().into(),
+            output_dir: "events".into(),
             sample_rate: 1.0,
         }),
         ..config("http", &server, None)
     };
     assert_eq!(agent.start_test(&test).0, 200);
     agent.finish();
-    let log = dir.path().join("events_core_0.arrow");
+    let log = dir.path().join("events/events_core_0.arrow");
     assert!(std::fs::metadata(log).unwrap().len() > 0);
 }

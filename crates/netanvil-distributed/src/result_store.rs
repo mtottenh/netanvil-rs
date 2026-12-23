@@ -4,9 +4,13 @@
 //! step with them: the list of all tests is read from these files once, when the
 //! store is opened. A file is replaced as a whole, so after a crash it has
 //! either the old or the new content.
+//!
+//! A test can contain credentials for its target, in headers for example. So the
+//! files are only for the user who runs the leader.
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
@@ -213,7 +217,9 @@ impl ResultStore {
     /// cannot be read is reported and left alone.
     pub fn open(dir: impl Into<PathBuf>, max_results: usize) -> std::io::Result<Self> {
         let dir = dir.into();
-        fs::create_dir_all(&dir)?;
+        let mut new = fs::DirBuilder::new();
+        new.recursive(true).mode(0o700).create(&dir)?;
+        close_to_others(&dir)?;
         let mut index = Vec::new();
         for file in fs::read_dir(&dir)? {
             let path = file?.path();
@@ -324,15 +330,78 @@ fn leader_id(dir: &Path) -> std::io::Result<String> {
     Ok(id)
 }
 
+/// Take permissions away from what older releases have made. The directory only
+/// if nobody else uses it. An empty one, or one that this release has used
+/// before, is as the operator wants it. Older releases left no leader ID.
+fn close_to_others(dir: &Path) -> std::io::Result<()> {
+    let (mut only_ours, mut is_empty) = (true, true);
+    let is_known = dir.join("leader-id").exists();
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name();
+        let name = name.to_str().unwrap_or_default();
+        let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+        let is_ours = matches!(stem, "leader-id" | "index") || stem.starts_with("t-");
+        let is_ours = is_ours && matches!(extension, "" | "json" | "tmp");
+        if is_ours && file.file_type()?.is_file() {
+            restrict(&file.path(), 0o600);
+        }
+        only_ours &= is_ours;
+        is_empty = false;
+    }
+    let is_public = fs::metadata(dir)?.permissions().mode() & 0o1000 != 0;
+    if only_ours && !is_empty && !is_known && !is_public {
+        restrict(dir, 0o700);
+    }
+    Ok(())
+}
+
+fn restrict(path: &Path, allowed: u32) {
+    let restricted = fs::metadata(path).and_then(|file| {
+        let mode = file.permissions().mode() & 0o7777;
+        match mode & !allowed {
+            0 => Ok(()),
+            _ => {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode & allowed))?;
+                let new = mode & allowed;
+                tracing::info!("changed the mode of {path:?} from {mode:o} to {new:o}");
+                Ok(())
+            }
+        }
+    });
+    if let Err(e) = restricted {
+        tracing::warn!("other users may be able to read {path:?}, as its mode stays: {e}");
+    }
+}
+
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    // Releases up to 0.1.36 stored this option with every setpoint. It is an error in new
+    // tests, since the controller no longer needs it.
+    let constraints = entry.pointer_mut("/spec/rate/constraints");
+    for constraint in constraints
+        .and_then(|c| c.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(constraint) = constraint.as_object_mut() {
+            constraint.remove("tracking_gain");
+        }
+    }
+    Ok(serde_json::from_value(entry)?)
 }
 
 /// Replace a file so that it has either the old or the new content, whatever
 /// happens meanwhile.
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let mut file = fs::File::create(&tmp)?;
+    // One that is left from a crash may have other permissions.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut new = fs::OpenOptions::new();
+    let mut file = new.write(true).create_new(true).mode(0o600).open(&tmp)?;
     file.write_all(data)?;
     // Otherwise the new name can reach the disk before the data.
     file.sync_all()?;
@@ -398,6 +467,57 @@ mod tests {
         let loaded = store.load_entry(&test.info.id).unwrap();
         assert_eq!(loaded.result, test.result);
         assert!(store.load_entry(&TestId("../t-1".into())).is_none());
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn only_the_leader_can_read_the_tests() {
+        let outer = tempfile::tempdir().unwrap();
+        let dir = outer.path().join("results");
+        let mut store = ResultStore::open(&dir, 10).unwrap();
+        store.save(&entry(1, TestStatus::Queued)).unwrap();
+        let files = ["t-1.json", "leader-id"].map(|name| dir.join(name));
+        let modes = |dir: &Path| (mode(dir), mode(&files[0]), mode(&files[1]));
+        assert_eq!(modes(&dir), (0o700, 0o600, 0o600));
+
+        // As older releases have left them, which had no leader ID.
+        let open = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let open_all = || {
+            open(&dir, 0o755).unwrap();
+            open(&files[0], 0o644).unwrap();
+            fs::remove_file(&files[1]).unwrap();
+        };
+        open_all();
+        let tmp = dir.join("t-1.tmp");
+        fs::write(&tmp, "").unwrap();
+        open(&tmp, 0o644).unwrap();
+        let mut store = ResultStore::open(&dir, 10).unwrap();
+        assert_eq!(modes(&dir), (0o700, 0o600, 0o600));
+        open(&tmp, 0o644).unwrap();
+        store.save(&entry(1, TestStatus::Completed)).unwrap();
+        assert_eq!(mode(&files[0]), 0o600);
+
+        // The operator has made it like this.
+        let empty = outer.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        open(&empty, 0o750).unwrap();
+        for _ in 0..2 {
+            let mut store = ResultStore::open(&empty, 10).unwrap();
+            store.save(&entry(1, TestStatus::Queued)).unwrap();
+            assert_eq!(mode(&empty), 0o750);
+        }
+
+        // Others may need to get at their files.
+        let other = dir.join("notes.txt");
+        fs::write(&other, "").unwrap();
+        open(&other, 0o644).unwrap();
+        open_all();
+        ResultStore::open(&dir, 10).unwrap();
+        assert_eq!(modes(&dir), (0o755, 0o600, 0o600));
+        assert_eq!(mode(&other), 0o644);
     }
 
     #[test]
@@ -498,6 +618,31 @@ mod tests {
                "latency_p90_ms": 1.0, "latency_p99_ms": 1.0}]}"#;
         let old: StoredTestResult = serde_json::from_str(old).unwrap();
         assert_eq!((old.nodes.len(), old.timeouts), (1, 0));
+    }
+
+    #[test]
+    fn a_removed_option_does_not_hide_a_stored_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.save(&entry(1, TestStatus::Completed)).unwrap();
+        let path = dir.path().join("t-1.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let rate = serde_json::json!({
+            "type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 2.0},
+            "warmup": null, "initial_rps": null,
+            "constraints": [{
+                "type": "Setpoint", "id": "load", "metric": "LatencyP99", "smoother": null,
+                "target": 5.0, "gains": {"kp": 0.1, "ki": 0.1, "kd": 0.0},
+                "tracking_gain": 0.5,
+            }],
+        });
+        stored["spec"]["rate"] = rate.clone();
+        fs::write(&path, stored.to_string()).unwrap();
+        assert_eq!(ids(&ResultStore::open(dir.path(), 10).unwrap()), ["t-1"]);
+        // It is still an error in a new one.
+        stored["spec"]["rate"] = rate;
+        assert!(serde_json::from_value::<TestSpec>(stored["spec"].clone()).is_err());
     }
 
     #[test]

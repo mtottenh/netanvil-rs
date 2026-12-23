@@ -213,7 +213,8 @@ pub struct Coordinator {
     stopped: bool,
     /// Hold state: when Held, controller.update() is skipped.
     hold_state: netanvil_types::HoldState,
-    /// Optional external signal source (pull-based), polled each tick.
+    /// Optional external signal source (pull-based), asked each tick. Must not
+    /// block, or nothing could stop the test meanwhile.
     /// Returns `(signal_name, signal_value)` pairs to inject into MetricsSummary.
     external_signal_source: Option<crate::SignalSourceFn>,
     /// Optional pushed signal source (push-based), read each tick.
@@ -380,7 +381,8 @@ impl Coordinator {
         self.external_command_rx = Some(rx);
     }
 
-    /// Set an external signal source (pull-based), polled each tick.
+    /// Set an external signal source (pull-based), asked each tick. It must
+    /// not block.
     /// Returns `(signal_name, value)` pairs injected into MetricsSummary.
     /// Used for server-reported metrics (e.g. proxy load, queue depth).
     pub fn set_external_signal_source(&mut self, f: impl FnMut() -> Vec<(String, f64)> + 'static) {

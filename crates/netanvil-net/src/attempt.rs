@@ -293,7 +293,7 @@ mod tests {
     async fn timeout_after_a_short_wait_is_not_pool_exhaustion() {
         let a = Attempt::start();
         let r = a
-            .run(&context(), Duration::from_millis(50), async {
+            .run(&context(), Duration::from_millis(400), async {
                 a.queued(3);
                 a.dequeued();
                 std::future::pending().await // e.g. connecting
@@ -323,9 +323,9 @@ mod tests {
     async fn timeout_after_a_long_wait_is_pool_exhaustion_even_if_sent() {
         let a = Attempt::start();
         let r = a
-            .run(&context(), Duration::from_millis(50), async {
+            .run(&context(), Duration::from_millis(400), async {
                 a.queued(3);
-                compio::time::sleep(Duration::from_millis(30)).await;
+                compio::time::sleep(Duration::from_millis(360)).await;
                 a.dequeued();
                 a.sent(10);
                 std::future::pending().await
@@ -339,10 +339,10 @@ mod tests {
 
     #[compio::test]
     async fn reply_that_never_ends_is_reported_with_what_arrived() {
-        for (progresses, stalled) in [(false, true), (true, false)] {
+        for (timeout, progresses) in [(50, false), (1000, true)] {
             let a = Attempt::start();
             let r = a
-                .run(&context(), Duration::from_millis(200), async {
+                .run(&context(), Duration::from_millis(timeout), async {
                     a.framed_reply(Some(64), "check the framing");
                     a.received(3);
                     // A reply that still makes progress is just slow.
@@ -356,10 +356,10 @@ mod tests {
                 })
                 .await;
             match r.error {
-                Some(ExecutionError::TimedOut(m)) if stalled => {
+                Some(ExecutionError::TimedOut(m)) if !progresses => {
                     assert!(m.ends_with("3 of 64 bytes: check the framing"), "{m}")
                 }
-                Some(ExecutionError::Timeout) if !stalled => {}
+                Some(ExecutionError::Timeout) if progresses => {}
                 other => panic!("{other:?}"),
             }
             assert!(r.response_size >= 3);

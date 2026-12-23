@@ -59,7 +59,8 @@ netanvil-cli test --url https://example.com --rps 500 --duration 2m \
 ```
 
 The exit code is 0 if the test met all criteria, 3 if it did not, 1 if it could
-not be completed, and 2 if the arguments are wrong. `leader` works the same.
+not be completed, and 2 if the arguments are wrong or the machine is too small.
+`leader` works the same.
 [docs/migration.md](docs/migration.md) lists what has changed for scripts.
 
 ## Distributed Mode

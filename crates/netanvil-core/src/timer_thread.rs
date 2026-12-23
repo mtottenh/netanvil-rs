@@ -193,6 +193,12 @@ pub const FIRE_CHANNEL_CAPACITY: usize = 1024;
 /// Final part of every wait that is spent spinning instead of sleeping.
 const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
 
+/// The part of a CPU that the timer thread uses at this total rate, at least: it
+/// spins before each request, and never sleeps if they are close together.
+pub fn timer_cpu_share(rps: f64) -> f64 {
+    (rps * SPIN_THRESHOLD.as_secs_f64()).min(1.0)
+}
+
 /// How long the timer may spend on catching up with overdue requests when it is
 /// told to stop. Only reached at rates far beyond what it can dispatch.
 const STOP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);

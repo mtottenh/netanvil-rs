@@ -154,9 +154,10 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   test that failed, _error_ says why, for example which agent rejected it.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
-  cancelled or during which an agent failed. It has the state of each agent,
-  and in _verdict_ whether the test has passed its _criteria_. A test that did
-  not is _completed_ nevertheless.
+  cancelled or during which an agent failed. It has the state of each agent
+  with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in
+  _verdict_ whether the test has passed its _criteria_. A test that did not is
+  _completed_ nevertheless.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
   _Unreachable_ as _state_.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to

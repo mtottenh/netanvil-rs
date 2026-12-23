@@ -296,10 +296,7 @@ where
             };
             Ok((early_commands, placement))
         });
-        let (early_commands, placement) = setup.map_err(|error| {
-            abort_workers(&io_workers);
-            error
-        })?;
+        let (early_commands, placement) = setup.inspect_err(|_| abort_workers(&io_workers))?;
 
         let signals = signals.map(|poller| make_signal_source(poller, plan.control_interval));
         let signals = signals.transpose().map_err(|e| {

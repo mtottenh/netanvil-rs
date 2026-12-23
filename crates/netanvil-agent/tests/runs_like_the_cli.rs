@@ -9,7 +9,7 @@ use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
     BoundsConfig, ConstraintConfig, DnsProtocolConfig, EventLogOutput, ExternalMetricRef,
-    GainsConfig, MetricRef, PluginConfig, PluginType, ProtocolConfig, RateConfig,
+    GainsConfig, MetricRef, PluginConfig, PluginLimits, PluginType, ProtocolConfig, RateConfig,
     RedisProtocolConfig, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig, TestConfig,
     UdpProtocolConfig,
 };
@@ -207,6 +207,58 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     assert_eq!(agent.start_test(&good).0, 200);
     agent.finish();
     assert!(!server.requests().is_empty());
+}
+
+#[test]
+fn the_operator_limits_what_plugins_may_use() {
+    let mut server = AgentServer::new("127.0.0.1:0", 2, None).unwrap();
+    let default = server.max_plugin_limits();
+    assert!((128..=2048).contains(&default.memory_mb), "{default:?}");
+    assert_eq!(default.load_timeout_ms, 30_000);
+    assert_eq!(default.call_timeout_ms, 5_000);
+    let max = PluginLimits {
+        load_timeout_ms: 2_000,
+        call_timeout_ms: 200,
+        memory_mb: 100,
+    };
+    server.set_max_plugin_limits(max);
+    let agent = Agent::serve(server);
+    let target = recording::http();
+    let asks_for = |num_cores, limits| {
+        let mut plugin = lua("function generate() error('no') end");
+        plugin.as_mut().unwrap().limits = limits;
+        TestConfig {
+            num_cores,
+            plugin,
+            ..config("http", &target, None)
+        }
+    };
+    let more_time = PluginLimits {
+        call_timeout_ms: 201,
+        ..max
+    };
+    let more_loading = PluginLimits {
+        load_timeout_ms: 2_001,
+        ..max
+    };
+    let more_memory = PluginLimits {
+        memory_mb: 101,
+        ..max
+    };
+    for (num_cores, limits, expected) in [
+        (1, more_time, "200 ms"),
+        (1, more_loading, "2000 ms"),
+        (1, more_memory, "100 MiB"),
+        (3, max, "200 MiB, but the test asks for 300 MiB"),
+    ] {
+        let (status, error) = agent.start_test(&asks_for(num_cores, limits));
+        assert_eq!(status, 400, "{limits:?}: {error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(agent.is_idle());
+    }
+    // 0 stands for all cores of the agent.
+    assert_eq!(agent.start_test(&asks_for(0, max)), (200, "".into()));
+    agent.finish();
 }
 
 /// A test whose plugin takes `seconds` of CPU time to load.

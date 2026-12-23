@@ -23,13 +23,15 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_types::{
-    ControllerView, HoldCommand, NetAnvilError, NodeId, NodeInfo, NodeState, TestConfig, TlsConfig,
+    ControllerView, HoldCommand, NetAnvilError, NodeId, NodeInfo, NodeState, PluginLimits,
+    TestConfig, TlsConfig,
 };
 
 use netanvil_api::{handlers, SharedState};
 use netanvil_proto::*;
 use netanvil_runner::Hooks;
 
+use crate::capacity::{check_plugin_limits, default_plugin_limits, AbandonedTests};
 use crate::identity;
 
 /// Internal state for agent lifecycle.
@@ -48,16 +50,32 @@ struct AgentInner {
     test: Option<OwningTest>,
     /// How many tests were started, which identifies them.
     tests_started: u64,
+    abandoned: AbandonedTests,
+    /// The most that a test may ask for.
+    max_plugin_limits: PluginLimits,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct OwningTest {
     id: u64,
     /// The configuration is still being prepared: no load is generated yet.
     preparing: bool,
+    /// How long loading the plugin may take.
+    load_timeout: Duration,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AgentInner {
+    /// How many threads of earlier tests cannot be stopped, and take a core or
+    /// more from every other test.
+    fn stuck_threads(&mut self) -> usize {
+        netanvil_core::leftover_threads() + self.abandoned.stuck()
+    }
+
+    fn is_blocked(&mut self) -> bool {
+        self.test.is_none() && self.stuck_threads() > 0
+    }
+
     /// End test `id`. Does nothing if it no longer owns the node.
     fn release(&mut self, id: u64, outcome: Result<TestResult, String>) {
         if self.test.as_ref().is_some_and(|t| t.id == id) {
@@ -169,6 +187,16 @@ impl AgentServer {
     /// Only effective when TLS is enabled.
     pub fn set_trusted_sans(&mut self, sans: Vec<String>) {
         self.trusted_sans = sans;
+    }
+
+    /// The most that a test may ask for as the limits of its plugin. By default,
+    /// the plugins on all cores can use half of the memory.
+    pub fn set_max_plugin_limits(&mut self, limits: PluginLimits) {
+        self.inner.lock().unwrap().max_plugin_limits = limits;
+    }
+
+    pub fn max_plugin_limits(&self) -> PluginLimits {
+        self.inner.lock().unwrap().max_plugin_limits
     }
 
     /// How long a test may take to start, [`AGENT_START_TIMEOUT`] by default.
@@ -313,8 +341,12 @@ fn require_command_tx(
 // --- Handlers ---------------------------------------------------------------
 
 async fn get_status(State(state): State<AgentState>) -> Json<TestStatus> {
-    let inner = state.inner.lock().unwrap();
-    Json(inner.shared_state.get_status())
+    let mut inner = state.inner.lock().unwrap();
+    let mut status = inner.shared_state.get_status();
+    if inner.is_blocked() {
+        status.state = "stuck".into();
+    }
+    Json(status)
 }
 
 async fn get_metrics(State(state): State<AgentState>) -> impl IntoResponse {
@@ -338,12 +370,17 @@ async fn get_metrics_prometheus(State(state): State<AgentState>) -> impl IntoRes
 }
 
 async fn get_info(State(state): State<AgentState>) -> Json<NodeInfo> {
-    let inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap();
+    let blocked = inner.is_blocked();
     Json(NodeInfo {
         id: inner.node_id.clone(),
         addr: inner.listen_addr.clone(),
         cores: inner.cores,
-        state: inner.state,
+        state: if blocked {
+            NodeState::Failed
+        } else {
+            inner.state
+        },
     })
 }
 
@@ -548,12 +585,16 @@ fn make_inner(addr: SocketAddr, cores: usize, node_id: Option<String>) -> Arc<Mu
         last_outcome: None,
         test: None,
         tests_started: 0,
+        abandoned: AbandonedTests::default(),
+        max_plugin_limits: default_plugin_limits(cores),
     }))
 }
 
 /// Why a test was not started.
 enum StartError {
     AlreadyRunning,
+    /// Threads of earlier tests are still running.
+    Blocked(String),
     /// The configuration cannot be run on this node.
     Rejected(String),
     /// The configuration is fine but the test did not come up.
@@ -563,7 +604,7 @@ enum StartError {
 impl StartError {
     fn status(&self) -> StatusCode {
         match self {
-            Self::AlreadyRunning => StatusCode::CONFLICT,
+            Self::AlreadyRunning | Self::Blocked(_) => StatusCode::CONFLICT,
             Self::Rejected(_) => StatusCode::BAD_REQUEST,
             Self::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -572,7 +613,7 @@ impl StartError {
     fn message(&self) -> &str {
         match self {
             Self::AlreadyRunning => "test already running",
-            Self::Rejected(m) | Self::Failed(m) => m,
+            Self::Blocked(m) | Self::Rejected(m) | Self::Failed(m) => m,
         }
     }
 }
@@ -594,6 +635,7 @@ impl From<NetAnvilError> for StartError {
 /// about the test any more, so it must not generate load: see [`StartGuard`].
 async fn start_test(state: &AgentState, config: TestConfig) -> Result<(), StartError> {
     config.validate()?;
+    wait_until_free(&state.inner).await?;
     let started = spawn_test(&state.inner, config)?;
     let mut guard = StartGuard {
         inner: state.inner.clone(),
@@ -618,11 +660,27 @@ async fn start_test(state: &AgentState, config: TestConfig) -> Result<(), StartE
     }
 }
 
+/// Give threads of the previous test a moment to end. If they do not, a new
+/// test would have to share its cores with them.
+async fn wait_until_free(inner: &Mutex<AgentInner>) -> Result<(), StartError> {
+    for _ in 0..100 {
+        if !inner.lock().unwrap().is_blocked() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stuck = inner.lock().unwrap().stuck_threads();
+    Err(StartError::Blocked(format!(
+        "{stuck} threads of earlier tests do not stop, probably because of their plugins; \
+         restart the agent if this does not change"
+    )))
+}
+
 /// Abandons a test on drop, unless `stop` was taken because it started.
 ///
 /// A test that is still preparing loses the node at once, however long its
-/// thread goes on: a plugin may never finish loading. The thread checks that
-/// it still owns the node before it generates load. A test past that point
+/// thread goes on: a plugin may take long to load. The thread checks that it
+/// still owns the node before it generates load. A test past that point
 /// keeps the node until it has stopped.
 struct StartGuard {
     inner: Arc<Mutex<AgentInner>>,
@@ -635,10 +693,14 @@ impl Drop for StartGuard {
     fn drop(&mut self) {
         let Some(stop) = self.stop.take() else { return };
         let mut agent = self.inner.lock().unwrap();
-        match &agent.test {
+        match &mut agent.test {
             Some(test) if test.id == self.id => {
                 tracing::warn!("abandoning a test that did not start: {}", self.reason);
                 if test.preparing {
+                    let load_timeout = test.load_timeout;
+                    if let Some(thread) = test.thread.take() {
+                        agent.abandoned.add(thread, load_timeout);
+                    }
                     agent.release(self.id, Err(self.reason.into()));
                 } else {
                     let _ = stop.send(WorkerCommand::Stop);
@@ -675,12 +737,19 @@ fn spawn_test(
         if config.num_cores == 0 {
             config.num_cores = agent.cores;
         }
+        check_plugin_limits(&config, &agent.max_plugin_limits, agent.cores)
+            .map_err(StartError::Rejected)?;
 
         agent.tests_started += 1;
         let id = agent.tests_started;
         agent.test = Some(OwningTest {
             id,
             preparing: true,
+            load_timeout: config
+                .plugin
+                .as_ref()
+                .map_or(Duration::ZERO, |plugin| plugin.limits.load_timeout()),
+            thread: None,
         });
         agent.state = NodeState::Running;
         agent.shared_state = SharedState::new();
@@ -735,11 +804,21 @@ fn spawn_test(
                 tracing::debug!("deferred metrics reset complete");
             });
         });
-    if let Err(e) = spawned {
-        let reason = format!("spawn test thread: {e}");
-        inner.lock().unwrap().release(id, Err(reason.clone()));
-        return Err(StartError::Failed(reason));
+    let mut agent = inner.lock().unwrap();
+    match spawned {
+        // It may have ended already.
+        Ok(thread) => {
+            if let Some(test) = agent.test.as_mut().filter(|test| test.id == id) {
+                test.thread = Some(thread);
+            }
+        }
+        Err(e) => {
+            let reason = format!("spawn test thread: {e}");
+            agent.release(id, Err(reason.clone()));
+            return Err(StartError::Failed(reason));
+        }
     }
+    drop(agent);
 
     Ok(Started {
         id,
@@ -800,6 +879,8 @@ mod tests {
         agent.test = Some(OwningTest {
             id: 2,
             preparing: true,
+            load_timeout: Duration::ZERO,
+            thread: None,
         });
         agent.state = NodeState::Running;
         assert!(!agent.begin_run(1));

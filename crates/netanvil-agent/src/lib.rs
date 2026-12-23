@@ -4,6 +4,7 @@
 //! a test exactly as the CLI does. This crate owns the lifecycle of the test
 //! and the authentication of clients, nothing protocol-specific.
 
+mod capacity;
 pub mod identity;
 pub mod server;
 

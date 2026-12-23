@@ -279,6 +279,12 @@ pub fn run(
 
     let output_format = output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
     output::print_results(&result, output_format);
+    if result.stuck_threads > 0 {
+        bail!(
+            "{} threads did not stop, so the result is incomplete",
+            result.stuck_threads
+        );
+    }
 
     Ok(())
 }

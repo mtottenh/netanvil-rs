@@ -317,9 +317,78 @@ fn lua_plugins_are_compiled_only_with_plugin_jit() {
         "{compiled} us, {interpreted} us"
     );
 
+    // Compiled loops cannot be interrupted, but the test ends.
+    std::fs::write(&path, "function generate() while true do end end").unwrap();
+    let limits = ["--plugin-load-timeout", "1s", "--drain-timeout", "0s"];
+    let endless = ["--output", "json", "--plugin-jit"];
+    let output = cli(&[&base[..], &load, &limits, &endless].concat());
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the result is incomplete"), "{stderr}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["stuck_threads"], 1, "{result}");
+
     let hybrid = ["--plugin-jit", "--plugin-type", "hybrid"];
     let output = cli(&[&base[..], &hybrid].concat());
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--plugin-jit only works"), "{stderr}");
+}
+
+/// Kills the process when the test is over, however it ends.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn the_agent_command_sets_the_largest_limits_for_plugins() {
+    let _alone = alone();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let agent = port.local_addr().unwrap().to_string();
+    drop(port);
+    let command = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
+        .args(["agent", "--listen", &agent, "--cores", "1"])
+        .args(["--max-plugin-memory", "50"])
+        .args(["--max-plugin-load-timeout", "3s"])
+        .args(["--max-plugin-call-timeout", "300ms"])
+        .env("RUST_LOG", "off")
+        .spawn();
+    let _child = Child(command.unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::net::TcpStream::connect(&agent).is_err() {
+        assert!(Instant::now() < deadline, "the agent does not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugin.lua");
+    std::fs::write(&path, "function generate() error('no') end").unwrap();
+    let plugin = ["--plugin", path.to_str().unwrap()];
+    let base = ["leader", "--workers", &agent, "--url", "http://127.0.0.1:9"];
+    let within = [
+        ["--plugin-memory", "50"],
+        ["--plugin-load-timeout", "3s"],
+        ["--plugin-call-timeout", "300ms"],
+    ];
+    for (changed, value, expected) in [
+        (0, "51", "50 MiB"),
+        (1, "4s", "3000 ms"),
+        (2, "301ms", "300 ms"),
+    ] {
+        let mut limits = within;
+        limits[changed][1] = value;
+        let output = cli(&[&base[..], &plugin, limits.as_flattened()].concat());
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    let short = ["--duration", "1s"];
+    let output = cli(&[&base[..], &plugin, within.as_flattened(), &short].concat());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
 }

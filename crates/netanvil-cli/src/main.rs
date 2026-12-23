@@ -331,6 +331,20 @@ enum Commands {
         #[arg(long)]
         allow_js_plugins: bool,
 
+        /// Most memory in MiB that a test may allow each instance of its plugin
+        /// (one per core). Default: half of the memory divided by the number
+        /// of cores, at least 128 and at most 2048.
+        #[arg(long)]
+        max_plugin_memory: Option<u32>,
+
+        /// Longest --plugin-load-timeout that a test may ask for
+        #[arg(long, default_value = "30s")]
+        max_plugin_load_timeout: String,
+
+        /// Longest --plugin-call-timeout that a test may ask for
+        #[arg(long, default_value = "5s")]
+        max_plugin_call_timeout: String,
+
         /// Path to CA certificate PEM (enables mTLS)
         #[arg(long)]
         tls_ca: Option<String>,
@@ -782,6 +796,9 @@ fn main() -> Result<()> {
             cores,
             #[cfg(feature = "v8")]
             allow_js_plugins,
+            max_plugin_memory,
+            max_plugin_load_timeout,
+            max_plugin_call_timeout,
             tls_ca,
             tls_cert,
             tls_key,
@@ -803,6 +820,9 @@ fn main() -> Result<()> {
                 metrics_port,
                 trusted_san,
                 isolate_cpus,
+                max_plugin_memory,
+                &max_plugin_load_timeout,
+                &max_plugin_call_timeout,
             )?
         }
 

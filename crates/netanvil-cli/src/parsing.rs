@@ -540,17 +540,18 @@ impl PluginArgs {
         let Some(path) = &self.plugin else {
             return Ok(None);
         };
-        let millis = |option: &str, value: &str| -> Result<u64> {
-            let duration = parse_duration(value).context(format!("invalid {option}"))?;
-            Ok(u64::try_from(duration.as_millis())?)
-        };
         let limits = PluginLimits {
-            load_timeout_ms: millis("--plugin-load-timeout", &self.plugin_load_timeout)?,
-            call_timeout_ms: millis("--plugin-call-timeout", &self.plugin_call_timeout)?,
+            load_timeout_ms: parse_millis("--plugin-load-timeout", &self.plugin_load_timeout)?,
+            call_timeout_ms: parse_millis("--plugin-call-timeout", &self.plugin_call_timeout)?,
             memory_mb: self.plugin_memory,
         };
         load_plugin(path, &self.plugin_type, limits).map(Some)
     }
+}
+
+pub fn parse_millis(option: &str, value: &str) -> Result<u64> {
+    let duration = parse_duration(value).context(format!("invalid {option}"))?;
+    Ok(u64::try_from(duration.as_millis())?)
 }
 
 fn load_plugin(path: &str, explicit_type: &str, limits: PluginLimits) -> Result<PluginConfig> {

@@ -158,6 +158,7 @@ _ThroughputSend_, _ThroughputRecv_, _TimeoutFraction_ and
 _InFlightDropFraction_.
 
 ; json: RateConfig
+	```
 	{
 	  "Adaptive": {
 	    "bounds": { "min_rps": 10, "max_rps": 20000 },
@@ -179,6 +180,7 @@ _InFlightDropFraction_.
 	    ]
 	  }
 	}
+	```
 
 The limits on timeouts and dropped requests that the command line adds are not
 added to a file.

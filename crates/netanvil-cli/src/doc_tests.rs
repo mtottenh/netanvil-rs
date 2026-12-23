@@ -194,6 +194,8 @@ struct Indented {
     comment: String,
     /// Each with its line number.
     lines: Vec<(usize, String)>,
+    /// Between ```` ``` ````. Otherwise scdoc joins the lines to one paragraph.
+    is_literal: bool,
 }
 
 fn indented_blocks(text: &str) -> Vec<Indented> {
@@ -206,11 +208,16 @@ fn indented_blocks(text: &str) -> Vec<Indented> {
                     section: section.clone(),
                     comment: std::mem::take(&mut comment),
                     lines: Vec::new(),
+                    is_literal: false,
                 });
                 inside = true;
             }
-            let lines = &mut blocks.last_mut().unwrap().lines;
-            lines.push((i + 1, unescape(indented)));
+            let block = blocks.last_mut().unwrap();
+            if indented.trim_start() == "```" {
+                block.is_literal = true;
+            } else {
+                block.lines.push((i + 1, unescape(indented)));
+            }
             continue;
         }
         inside = false;
@@ -237,11 +244,17 @@ fn manual_examples(file: &str) -> Vec<Example> {
         section,
         comment,
         lines,
+        is_literal,
     } in indented_blocks(&text)
     {
         if comment.starts_with("json:") {
             continue;
         }
+        assert!(
+            section != "EXAMPLES" || lines.len() == 1 || is_literal,
+            "{file}:{}: put these lines between ``` so that they stay separate",
+            lines[0].0
+        );
         // Elsewhere, indented text is mostly the description of an option.
         let lines = lines
             .into_iter()
@@ -1021,10 +1034,17 @@ fn manual_pages_name_all_options_and_no_others() {
     let mut failures = Vec::new();
     for (page, required, mut allowed) in pages {
         allowed.extend(["--help".into(), "--version".into(), "--debug".into()]);
-        let named = named_options(&read(page));
+        let text = read(page);
+        let named = named_options(&text);
+        // That an example uses an option does not describe it.
+        let examples = text.lines().position(|line| line == "# EXAMPLES");
+        let described = examples.unwrap_or(usize::MAX);
         for option in required {
             let is_built_in = option == "--help" || option == "--version";
-            if !is_built_in && !named.iter().any(|(_, name, _)| *name == option) {
+            let is_described = named
+                .iter()
+                .any(|(line, name, _)| *line <= described && *name == option);
+            if !is_built_in && !is_described {
                 failures.push(format!("{page}: {option} is missing"));
             }
         }

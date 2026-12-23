@@ -147,7 +147,8 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   _external_metrics_url_ with _external_metrics_field_, and
   _response_signal_headers_. _max_requests_ is the exact number of requests of all
   agents together. Only if an agent is lost there can be more, because the
-  others replace what it did not report. The other limits for the whole test are checked whenever the
+  others replace what it did not report. With only a few requests per agent, the
+  reported duration is too long and the rate too low. The other limits for the whole test are checked whenever the
   agents have reported, which is once per control interval and at least every 3
   seconds. Until then the load goes on, so the result can exceed them.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,

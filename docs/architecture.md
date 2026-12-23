@@ -144,8 +144,9 @@ result. When they are used up, the schedule goes on without sending. A worker
 that does not send a request after all (dropped at the in-flight limit or not
 generated) gives its permission back at once, so that another one replaces it.
 The test ends when the last request is complete. Its duration and rates refer to
-the time until one more would have been due: 3 requests at 4 rps take 0.75 s. If the timer
-or a worker was behind, they refer to the time until the last one was sent.
+the time until one more would have been due: 3 requests at 4 rps take 0.75 s. If
+the timer or a worker was behind, they refer to the time until the last one was
+sent.
 
 ### Threads and CPUs
 
@@ -736,11 +737,22 @@ cluster. The leader enforces them whenever the agents have reported. For
 `max_requests` it divides the permission: every `start` and `rate` says how many
 requests the agent may send in total. The leader never grants more than the
 limit altogether, and grants each agent only what it needs until the next
-requests, so that a slow agent does not keep much of it. What a lost agent has
+requests, so that a slow agent does not keep much of it. It never takes back what
+it has granted, because it could not know whether the agent has just used it. The
+requests of a few seconds are therefore shared out at the start, and if one agent
+is much slower than the others, a short test takes as long as that one needs for
+its share. What a lost agent has
 not used as of its last report is given to the others. It may have sent more
 since then, at most what it was allowed to, so the limit is exact only as long
 as no agent is lost. A lost agent whose result can be fetched at the end counts
 with all its requests.
+
+The duration of the test is that of the agent that sent for the longest time. If
+`max_requests` ends the test, that includes the time until this agent's next
+request would have been due. Each agent has only a part of the rate, so this is
+longer than the time until the next request of the whole cluster. The rate comes
+out too low if there are only a few requests per agent: two requests at 0.5 per
+second on three agents take 6 seconds by this measure, not 4.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with

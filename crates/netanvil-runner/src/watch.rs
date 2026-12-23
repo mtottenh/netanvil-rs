@@ -164,11 +164,13 @@ fn few_queues(nic: &Nic, workers: usize, rate: f64) -> Option<String> {
     let matters = queues > 0 && queues < workers && rate >= EASY_RATE * queues as f64;
     (matters && !nic.spreads_in_software).then(|| {
         format!(
-            "{} has {queues} receive queues for {workers} workers, so {queues} CPUs did the \
-             receive work for {rate:.0} requests per second. If they were busy, that limited \
-             the test. Use more queues if the device has them (ethtool -L), or let the kernel \
-             spread the work (/sys/class/net/{}/queues/rx-*/rps_cpus)",
-            nic.name, nic.name
+            "{} has {queues} receive queue{} for {workers} workers, so no more than {queues} of \
+             the CPUs did the receive work for {rate:.0} requests per second. If that kept them \
+             busy, it limited the test. Use more queues if the device has them (ethtool -L), or \
+             let the kernel spread the work (/sys/class/net/{}/queues/rx-*/rps_cpus)",
+            nic.name,
+            if queues == 1 { "" } else { "s" },
+            nic.name
         )
     })
 }
@@ -407,5 +409,16 @@ mod tests {
         let about = |targets: &[&str]| after_test_of(&watch, targets, 200_000.0, (0, 0));
         assert!(about(&[FAR, "http://127.0.0.1/"]).is_empty());
         assert_eq!(about(&[FAR, "http://198.51.100.2/"]).len(), 1);
+
+        fixture.write(
+            "proc/net/route",
+            "Iface Destination Gateway Flags RefCnt Use Metric Mask\n\
+             eth0 00000000 010200C0 0003 0 0 0 00000000\n\
+             eth1 0000000A 00000000 0001 0 0 0 000000FF\n",
+        );
+        fixture.write("sys/class/net/eth1/device/numa_node", "1\n");
+        fixture.write("sys/class/net/eth1/queues/rx-0/rps_cpus", "0\n");
+        assert_only(&about(&["http://10.1.2.3/"]), "eth1 has 1 receive queue");
+        assert!(about(&[FAR, "http://10.1.2.3/"]).is_empty());
     }
 }

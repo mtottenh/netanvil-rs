@@ -753,6 +753,12 @@ mod tests {
         assert_eq!(about(10_000.0).len(), 1);
         fixture.write("sys/fs/cgroup/cpu.max", "110000 100000\n");
         assert!(about(100_000.0).is_empty());
+        // Nobody knows whether an adaptive test gets that far.
+        let load = PlannedLoad {
+            is_upper_bound: true,
+            ..config(FAR, ConnectionPolicy::KeepAlive, 20_000.0, 10).planned_load()
+        };
+        assert_eq!(timer_quota(load, 0.5), None);
         // Threads with real-time priority have no quota.
         fixture.write("sys/fs/cgroup/cpu.max", "50000 100000\n");
         fixture.write("proc/self/status", "CapEff:\t0000000000800000\n");

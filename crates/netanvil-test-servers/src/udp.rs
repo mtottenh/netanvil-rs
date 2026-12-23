@@ -24,7 +24,7 @@ use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::protocol;
 use crate::tcp::make_pool;
-use crate::{finish_unless, ServerConfig};
+use crate::{finish_unless, ServerConfig, SHUTDOWN_GRACE};
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -107,6 +107,7 @@ pub fn start_udp_echo_with_config(config: ServerConfig) -> UdpEchoHandle {
                     config.udp_pacing_bps,
                 )
                 .await;
+                compio::time::sleep(SHUTDOWN_GRACE).await;
             });
         })
         .expect("failed to spawn UDP echo server thread");

@@ -20,7 +20,7 @@ use compio::BufResult;
 use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::tcp::make_pool;
-use crate::{finish_unless, ServerConfig};
+use crate::{finish_unless, ServerConfig, SHUTDOWN_GRACE};
 
 /// Handle to a running DNS echo server.
 pub struct DnsEchoHandle {
@@ -88,6 +88,7 @@ pub fn start_dns_echo_with_config(config: ServerConfig) -> DnsEchoHandle {
                     &metrics,
                 )
                 .await;
+                compio::time::sleep(SHUTDOWN_GRACE).await;
             });
         })
         .unwrap();

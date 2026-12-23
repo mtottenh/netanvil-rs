@@ -5,9 +5,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use netanvil_distributed::{LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue};
-use netanvil_types::{ConnectionConfig, SchedulerConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, InFlightCap, SchedulerConfig, TestConfig};
 
+use crate::access::{AgentCredentials, MetricsAccess};
 use crate::parsing::*;
+use crate::target_args::TargetArgs;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -30,14 +32,14 @@ pub fn run(
     pid_constraints: Vec<String>,
     pid_autotune_duration: String,
     cores: usize,
-    timeout: String,
+    timeout: Option<String>,
+    drain_timeout: Option<String>,
+    max_in_flight: InFlightCap,
     headers: Vec<String>,
     error_threshold: u16,
     external_metrics_url: Option<String>,
     external_metrics_field: Option<String>,
-    tls_ca: Option<String>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
+    agents: AgentCredentials,
     http_version: String,
     response_signals: Vec<String>,
     payload: Option<String>,
@@ -59,14 +61,21 @@ pub fn run(
     latency_setpoint: Option<f64>,
     rate_config: Option<String>,
     metrics_port: Option<u16>,
+    metrics_access: MetricsAccess,
     output: String,
     health_sample_rate: f64,
     control_trace: Option<String>,
+    target: TargetArgs,
+    allow_unencrypted_target_key: bool,
 ) -> Result<()> {
     let output_format =
         crate::output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
     let duration = parse_duration(&duration).context("invalid --duration")?;
-    let timeout = parse_duration(&timeout).context("invalid --timeout")?;
+    let timeout = request_timeout(timeout.as_deref(), &url)?;
+    let drain_timeout = drain_timeout
+        .map(|t| parse_duration(&t))
+        .transpose()
+        .context("invalid --drain-timeout")?;
     let autotune_dur =
         parse_duration(&pid_autotune_duration).context("invalid --pid-autotune-duration")?;
     let ramp_warmup_dur = parse_duration(&ramp_warmup).context("invalid --ramp-warmup")?;
@@ -104,24 +113,31 @@ pub fn run(
         },
     )?;
 
-    // Build plugin config: read the file locally and embed it for agents
-    let plugin_config = if let Some(ref plugin_path) = plugin {
-        let ptype = detect_plugin_type(plugin_path, &plugin_type)?;
-        let source =
-            std::fs::read(plugin_path).context(format!("failed to read plugin: {plugin_path}"))?;
-        tracing::info!(
-            plugin = %plugin_path,
-            plugin_type = ?ptype,
-            size = source.len(),
-            "embedding plugin for distribution to agents"
-        );
-        Some(netanvil_types::PluginConfig {
-            plugin_type: ptype,
-            source,
-        })
-    } else {
-        None
-    };
+    // Embedded in the configuration so that agents can load it.
+    let plugin_config = plugin
+        .as_deref()
+        .map(|path| load_plugin(path, &plugin_type))
+        .transpose()?;
+
+    let protocol = build_protocol_config(
+        &url,
+        &ProtocolArgs {
+            payload: payload.as_deref(),
+            payload_hex: payload_hex.as_deref(),
+            payload_file: payload_file.as_deref(),
+            framing: &framing,
+            delimiter: None,
+            no_response,
+            mode: &mode,
+            request_size: request_size.as_deref(),
+            response_size: response_size.as_deref(),
+            latency_us: None,
+            error_rate: None,
+            dns_domains: dns_domains.as_deref(),
+            dns_query_type: &dns_query_type,
+            udp: None,
+        },
+    )?;
 
     let mut config = TestConfig {
         targets: url,
@@ -133,8 +149,10 @@ pub fn run(
         num_cores: cores,
         connections: ConnectionConfig {
             request_timeout: timeout,
+            max_in_flight_per_core: max_in_flight,
             ..Default::default()
         },
+        drain_timeout,
         control_interval: Duration::from_secs(3),
         error_status_threshold: error_threshold,
         external_metrics_url: external_metrics_url.clone(),
@@ -142,79 +160,26 @@ pub fn run(
         bandwidth_limit_bps: None,
         http_version,
         plugin: plugin_config,
+        protocol,
         response_signal_headers: parse_response_signals(&response_signals)?,
         health_sample_rate,
         control_trace,
         ..Default::default()
     };
+    target.apply(&mut config)?;
 
-    // Detect protocol from URLs and populate config.protocol for TCP/UDP
-    let protocol = detect_protocol(&config.targets);
-    match protocol {
-        DetectedProtocol::Tcp => {
-            let tcp_payload = resolve_payload(&payload, &payload_hex, &payload_file)
-                .context("invalid TCP payload")?;
-            let _tcp_mode = parse_tcp_mode(&mode).context("invalid --mode")?;
-            let req_size_dist = match &request_size {
-                Some(s) => parse_u16_distribution(s).context("invalid --request-size")?,
-                None => netanvil_types::ValueDistribution::Fixed(tcp_payload.len() as u16),
-            };
-            let resp_size_dist = match &response_size {
-                Some(s) => parse_u32_distribution(s).context("invalid --response-size")?,
-                None => match &req_size_dist {
-                    netanvil_types::ValueDistribution::Fixed(n) => {
-                        netanvil_types::ValueDistribution::Fixed(*n as u32)
-                    }
-                    _ => netanvil_types::ValueDistribution::Fixed(tcp_payload.len() as u32),
-                },
-            };
-            config.protocol = Some(netanvil_types::ProtocolConfig::Tcp {
-                mode: mode.clone(),
-                payload_hex: encode_hex(&tcp_payload),
-                framing: framing.clone(),
-                request_size: req_size_dist,
-                response_size: resp_size_dist,
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Udp => {
-            let udp_payload = resolve_payload(&payload, &payload_hex, &payload_file)
-                .context("invalid UDP payload")?;
-            config.protocol = Some(netanvil_types::ProtocolConfig::Udp {
-                payload_hex: encode_hex(&udp_payload),
-                expect_response: !no_response,
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Dns => {
-            let domains = dns_domains.as_deref().unwrap_or("example.com");
-            config.protocol = Some(netanvil_types::ProtocolConfig::Dns {
-                domains: domains.to_string(),
-                query_type: dns_query_type.clone(),
-                recursion: true,
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Redis => {
-            config.protocol = Some(netanvil_types::ProtocolConfig::Redis {
-                password: None,
-                db: None,
-                command: "PING".into(),
-                args: vec![],
-            });
-            config.error_status_threshold = 0;
-        }
-        DetectedProtocol::Http => {}
+    let metrics_token = metrics_access.load()?;
+    let (tls, token) = agents.load(&workers, metrics_token.as_ref())?;
+    let is_open = tls.is_none() && token.is_none();
+    if !allow_unencrypted_target_key {
+        netanvil_distributed::check_secrets(&config, tls.is_some()).map_err(|e| {
+            anyhow::anyhow!(
+                "{e}, where anyone on the network can read it. Encrypt the connections to the \
+                 agents with --tls-ca, --tls-cert and --tls-key, or accept the risk with \
+                 --allow-unencrypted-target-key"
+            )
+        })?;
     }
-
-    let tls_config = match (&tls_ca, &tls_cert, &tls_key) {
-        (Some(ca), Some(cert), Some(key)) => Some(netanvil_types::TlsConfig {
-            ca_cert: ca.clone(),
-            cert: cert.clone(),
-            key: key.clone(),
-        }),
-        _ => None,
-    };
 
     let summary = format!(
         "{} {:.0} RPS, {:.0}s, {} target(s)",
@@ -234,6 +199,11 @@ pub fn run(
         "starting distributed test"
     );
 
+    // Before the test, so that it does not run unobserved.
+    let metrics = metrics_port
+        .map(|port| MetricsAccess::listen(port, metrics_token))
+        .transpose()?;
+
     // --- Run through the same TestQueue/scheduler path as daemon mode ---
 
     let leader_metrics = LeaderMetricsState::new();
@@ -243,12 +213,16 @@ pub fn run(
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
 
     let queue = TestQueue::new(store);
-    let test_id = queue.enqueue_config(config, summary);
+    let test_id = queue
+        .enqueue_config(config, summary)
+        .map_err(anyhow::Error::from)?;
 
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {
         workers,
-        tls: tls_config,
+        tls,
+        token,
+        allow_unencrypted_target_key,
         external_metrics_url,
         external_metrics_field,
         agents: Arc::new(Mutex::new(Vec::new())),
@@ -271,12 +245,11 @@ pub fn run(
 
         // Optional Prometheus metrics server.
         let metrics_future = async {
-            if let Some(port) = metrics_port {
-                let server = LeaderServer::new(leader_metrics);
-                let _ = server.serve(port).await;
-            } else {
-                std::future::pending::<()>().await;
+            if let Some(service) = metrics {
+                let served = LeaderServer::new(leader_metrics).serve(service).await;
+                tracing::warn!(?served, "metrics are no longer available");
             }
+            std::future::pending::<()>().await;
         };
         tokio::pin!(metrics_future);
 
@@ -296,8 +269,8 @@ pub fn run(
                             "\r  [{:.1}s] {:.0} RPS target | {} requests | {} errors | {} nodes",
                             progress.elapsed.as_secs_f64(),
                             progress.target_rps,
-                            progress.total_requests,
-                            progress.total_errors,
+                            progress.counts.requests,
+                            progress.counts.errors,
                             progress.active_nodes,
                         );
                     } else if progress.elapsed.saturating_sub(last_log_elapsed)
@@ -307,19 +280,16 @@ pub fn run(
                         tracing::info!(
                             elapsed_secs = format!("{:.1}", progress.elapsed.as_secs_f64()),
                             target_rps = format!("{:.0}", progress.target_rps),
-                            total_requests = progress.total_requests,
-                            total_errors = progress.total_errors,
+                            total_requests = progress.counts.requests,
+                            total_errors = progress.counts.errors,
                             active_nodes = progress.active_nodes,
                             "test progress",
                         );
                     }
                 }
 
-                match status {
-                    Some(netanvil_distributed::TestStatus::Completed)
-                    | Some(netanvil_distributed::TestStatus::Failed)
-                    | Some(netanvil_distributed::TestStatus::Cancelled) => break,
-                    _ => continue,
+                if status.is_some_and(|s| s.is_final()) {
+                    break;
                 }
             }
         };
@@ -336,11 +306,22 @@ pub fn run(
         eprintln!(); // newline after progress
     }
 
-    // Fetch and print results.
-    if let Some(entry) = result_queue.get_entry(&result_test_id) {
-        if let Some(ref result) = entry.result {
-            crate::output::print_stored_results(result, output_format);
+    // A test that lost an agent has a result, too.
+    if let Some(result) = result_queue.get_result(&result_test_id) {
+        crate::output::print_stored_results(&result, output_format);
+    }
+    if let Some(error) = result_queue
+        .get_info(&result_test_id)
+        .and_then(|info| info.error)
+    {
+        if is_open && error.to_lowercase().contains("connection refused") {
+            anyhow::bail!(
+                "the test failed: {error}\n\
+                 Agents that were started without a token or certificates only accept leaders on \
+                 the same machine. Start them with --agent-token-file, and this leader as well."
+            );
         }
+        anyhow::bail!("the test failed: {error}");
     }
 
     Ok(())

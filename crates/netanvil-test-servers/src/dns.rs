@@ -20,7 +20,7 @@ use compio::BufResult;
 use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::tcp::make_pool;
-use crate::ServerConfig;
+use crate::{finish_unless, ServerConfig};
 
 /// Handle to a running DNS echo server.
 pub struct DnsEchoHandle {
@@ -137,10 +137,10 @@ async fn dns_echo_loop_unconnected(
         }
 
         let buf = pool.take();
-        let recv = compio::time::timeout(Duration::from_millis(100), sock.recv_from(buf)).await;
+        let recv = finish_unless(sock.recv_from(buf), || shutdown.load(Ordering::Relaxed)).await;
 
         match recv {
-            Ok(BufResult(Ok((n, peer)), recv_buf)) => {
+            Some(BufResult(Ok((n, peer)), recv_buf)) => {
                 metrics.inc_datagrams_received();
                 metrics.add_bytes_received(n as u64);
                 if n >= 12 {
@@ -158,13 +158,11 @@ async fn dns_echo_loop_unconnected(
                     pool.give(recv_buf);
                 }
             }
-            Ok(BufResult(Err(_), recv_buf)) => {
+            Some(BufResult(Err(_), recv_buf)) => {
                 pool.give(recv_buf);
                 metrics.inc_errors();
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }
@@ -187,10 +185,10 @@ async fn dns_echo_loop_connected(
         }
 
         let buf = pool.take();
-        let recv = compio::time::timeout(Duration::from_millis(100), sock.recv_from(buf)).await;
+        let recv = finish_unless(sock.recv_from(buf), || shutdown.load(Ordering::Relaxed)).await;
 
         match recv {
-            Ok(BufResult(Ok((n, peer)), recv_buf)) => {
+            Some(BufResult(Ok((n, peer)), recv_buf)) => {
                 metrics.inc_datagrams_received();
                 metrics.add_bytes_received(n as u64);
                 let is_known = active_clients.borrow().contains(&peer);
@@ -272,13 +270,11 @@ async fn dns_echo_loop_connected(
                     }
                 }
             }
-            Ok(BufResult(Err(_), recv_buf)) => {
+            Some(BufResult(Err(_), recv_buf)) => {
                 pool.give(recv_buf);
                 metrics.inc_errors();
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }
@@ -302,10 +298,13 @@ async fn handle_connected_dns_client(
         }
 
         let buf = pool.take();
-        let recv_result = compio::time::timeout(Duration::from_millis(500), socket.recv(buf)).await;
+        let recv_result = finish_unless(socket.recv(buf), || {
+            shutdown.load(Ordering::Relaxed) || last_activity.elapsed() > idle_timeout
+        })
+        .await;
 
         match recv_result {
-            Ok(BufResult(Ok(n), recv_buf)) => {
+            Some(BufResult(Ok(n), recv_buf)) => {
                 if n == 0 {
                     pool.give(recv_buf);
                     break;
@@ -328,13 +327,11 @@ async fn handle_connected_dns_client(
                     pool.give(recv_buf);
                 }
             }
-            Ok(BufResult(Err(_), recv_buf)) => {
+            Some(BufResult(Err(_), recv_buf)) => {
                 pool.give(recv_buf);
                 continue;
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }

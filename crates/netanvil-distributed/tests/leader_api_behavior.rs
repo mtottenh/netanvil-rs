@@ -8,12 +8,44 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use netanvil_agent::AgentServer;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
-use netanvil_distributed::{LeaderMetricsState, ResultStore, TestQueue};
+use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
+use netanvil_serve::{Access, Service};
+use netanvil_test_servers::recording;
 
+/// A leader that accepts tests but does not run them.
 fn start_server() -> (String, Arc<LeaderApiState>) {
+    serve(None)
+}
+
+/// A leader and its agent. As in the daemon, one thread does everything.
+fn start_leader_and_agent() -> String {
+    start_leader_with_results().0
+}
+
+/// Same, and the directory with the results.
+fn start_leader_with_results() -> (String, std::path::PathBuf) {
+    let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    std::thread::spawn(move || agent.run());
     let dir = tempfile::tempdir().unwrap();
-    let store = ResultStore::open(dir.path(), 100).unwrap();
+    let addr = serve_in(dir.path(), Some(addr)).0;
+    let path = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    (addr, path)
+}
+
+fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
+    let dir = tempfile::tempdir().unwrap();
+    let served = serve_in(dir.path(), agent);
+    // Keep the tempdir alive by leaking it (tests are short-lived).
+    std::mem::forget(dir);
+    served
+}
+
+fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<LeaderApiState>) {
+    let store = ResultStore::open(dir, 100).unwrap();
     let queue = TestQueue::new(store);
 
     let state = Arc::new(LeaderApiState {
@@ -22,33 +54,36 @@ fn start_server() -> (String, Arc<LeaderApiState>) {
         leader_metrics: LeaderMetricsState::new(),
     });
 
-    // Find a free port by binding to :0.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
-
-    let bind = addr.clone();
+    let service = Service::bind("127.0.0.1:0", Access::default()).unwrap();
+    let addr = service.local_addr().unwrap().to_string();
     let server_state = state.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        let config = QueueConfig {
+            workers: agent.iter().cloned().collect(),
+            tls: None,
+            token: None,
+            allow_unencrypted_target_key: false,
+            external_metrics_url: None,
+            external_metrics_field: None,
+            agents: server_state.agents.clone(),
+            leader_metrics: server_state.leader_metrics.clone(),
+        };
+        let queue = server_state.queue.clone();
         rt.block_on(async {
-            leader_api::serve(&bind, server_state).await.unwrap();
+            let api = leader_api::serve(service, server_state);
+            match agent {
+                Some(_) => tokio::select! {
+                    result = api => result.unwrap(),
+                    _ = queue.run_scheduler(config) => {}
+                },
+                None => api.await.unwrap(),
+            }
         });
     });
-
-    // Wait for the server to be ready.
-    for _ in 0..50 {
-        if TcpStream::connect(&addr).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    // Keep the tempdir alive by leaking it (tests are short-lived).
-    std::mem::forget(dir);
 
     (addr, state)
 }
@@ -159,6 +194,57 @@ fn create_test_with_invalid_duration_returns_400() {
     );
     assert_eq!(status, 400);
     assert_eq!(body["ok"], false);
+}
+
+#[test]
+fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
+    let (addr, _) = start_server();
+    for (body, expected) in [
+        (
+            r#"{"targets": [], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
+            "target",
+        ),
+        (
+            r#"{"targets": ["ftp://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
+            "ftp://x",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": -1}}"#,
+            "rps",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1e-300}}"#,
+            "rps",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Step", "steps": []}}"#,
+            "step",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "method": "GE T",
+                "rate": {"type": "Static", "rps": 1}}"#,
+            "GE T",
+        ),
+    ] {
+        let (status, reply) = post(&addr, "/tests", body);
+        assert_eq!(status, 400, "{body}");
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{error:?} vs {expected:?}");
+    }
+    let (_, list) = get(&addr, "/tests");
+    assert_eq!(list["tests"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn unusable_rates_are_rejected_before_the_test_is_looked_up() {
+    let (addr, _) = start_server();
+    for path in ["/tests/none/rate", "/tests/none/hold"] {
+        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 409), ("500", 409)] {
+            let body = format!(r#"{{"rps": {rps}}}"#);
+            let (status, reply) = http_request(&addr, "PUT", path, Some(&body));
+            assert_eq!(status, expected, "{path} {rps}: {reply}");
+        }
+    }
 }
 
 #[test]
@@ -297,4 +383,124 @@ fn put_signal_on_non_running_test_returns_409() {
     let resp: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
     assert_eq!(status, 409);
     assert_eq!(resp["ok"], false);
+}
+
+fn wait_for_status(addr: &str, id: &str, status: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let (_, info) = get(addr, &format!("/tests/{id}"));
+        if info["status"] == status {
+            return info;
+        }
+        assert!(std::time::Instant::now() < deadline, "{info}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_running_test_can_be_controlled_and_cancelled_twice() {
+    let addr = start_leader_and_agent();
+    let server = recording::http();
+    let spec = format!(
+        r#"{{"targets": ["http://{}/"], "duration": "300s", "num_cores": 1,
+            "rate": {{"type": "Static", "rps": 20}}}}"#,
+        server.addr
+    );
+    let (_, created) = post(&addr, "/tests", &spec);
+    let id = created["test"]["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while server.requests().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let asked = std::time::Instant::now();
+    let (status, controller) = get(&addr, &format!("/tests/{id}/controller"));
+    assert_eq!(status, 200, "{controller}");
+    assert_eq!(controller["controller_type"], "static");
+    let update = r#"{"action": "no_such_action"}"#;
+    let path = format!("/tests/{id}/controller");
+    let (status, _) = http_request(&addr, "PUT", &path, Some(update));
+    assert_eq!(status, 400);
+    let path = format!("/tests/{id}/hold");
+    let (status, _) = http_request(&addr, "PUT", &path, Some(r#"{"rps": 30}"#));
+    assert_eq!(status, 200);
+    let (_, controller) = get(&addr, &format!("/tests/{id}/controller"));
+    assert_eq!(controller["held_rps"], 30.0);
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    let (_, agents) = get(&addr, "/agents");
+    assert_eq!(agents["agents"][0]["state"], "Running");
+    assert!(agents["agents"][0]["last_seen"].is_string());
+
+    let path = format!("/tests/{id}");
+    for _ in 0..3 {
+        let (status, reply) = delete(&addr, &path);
+        assert_eq!((status, &reply["action"]), (200, &"stopping".into()));
+    }
+    assert_eq!(get(&addr, "/health").0, 200);
+    wait_for_status(&addr, &id, "cancelled");
+    let (status, result) = get(&addr, &format!("/tests/{id}/result"));
+    assert_eq!(status, 200);
+    assert!(result["result"]["total_requests"].as_u64().unwrap() > 0);
+    assert_eq!(get(&addr, "/agents").1["agents"][0]["state"], "Idle");
+    assert_eq!(delete(&addr, &path).0, 409);
+}
+
+/// As a list of numbers, this plugin would need more than 8 MB.
+#[test]
+fn a_test_with_a_large_plugin_is_accepted() {
+    let (addr, state) = start_server();
+    let mut source = b"function generate(ctx) return { url = 'http://x/' } end\n-- ".to_vec();
+    source.resize(3 * 1024 * 1024, b'x');
+    let plugin = netanvil_types::PluginConfig {
+        plugin_type: netanvil_types::PluginType::Lua,
+        source,
+    };
+    let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
+    spec["plugin"] = serde_json::to_value(plugin).unwrap();
+    let (status, reply) = post(&addr, "/tests", &spec.to_string());
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(state.queue.list().len(), 1);
+}
+
+/// The leader keeps what it cannot write to the disk.
+#[test]
+fn a_result_that_cannot_be_stored_is_still_available() {
+    for full in [true, false] {
+        let (addr, dir) = start_leader_with_results();
+        let server = recording::http();
+        let spec = serde_json::json!({
+            "targets": [format!("http://{}/", server.addr)],
+            "duration": "1s", "num_cores": 1,
+            "rate": { "type": "Static", "rps": 20.0 },
+        });
+        let (status, body) = post(&addr, "/tests", &spec.to_string());
+        assert_eq!(status, 200, "{body}");
+        let id = body["test"]["id"].as_str().unwrap();
+        wait_for_status(&addr, id, "running");
+        let (status, body) = get(&addr, &format!("/tests/{id}/result"));
+        assert_eq!(
+            (status, &body["error"]),
+            (404, &"test not yet complete".into())
+        );
+        if full {
+            // Nothing can be written, but the old file is there.
+            std::fs::create_dir(dir.join(format!("{id}.tmp"))).unwrap();
+        } else {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        wait_for_status(&addr, id, "completed");
+        let (status, body) = get(&addr, &format!("/tests/{id}/result"));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(
+            body["result"]["total_requests"],
+            server.requests().len() as u64
+        );
+    }
 }

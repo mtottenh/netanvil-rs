@@ -1,0 +1,37 @@
+[package]
+name = "netanvil-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Turns a TestConfig into a running netanvil-rs load test"
+
+[dependencies]
+netanvil-types = { workspace = true }
+netanvil-core = { workspace = true }
+netanvil-net = { workspace = true }
+netanvil-http = { workspace = true }
+netanvil-tcp = { workspace = true }
+netanvil-udp = { workspace = true }
+netanvil-dns = { workspace = true }
+netanvil-redis = { workspace = true }
+netanvil-events = { workspace = true }
+netanvil-plugin = { workspace = true }
+netanvil-plugin-luajit = { workspace = true }
+netanvil-plugin-v8 = { workspace = true, optional = true }
+http = { workspace = true }
+flume = { workspace = true }
+tracing = { workspace = true }
+
+[features]
+# JavaScript plugins. Off by default because V8 is large and slow to build.
+v8 = ["dep:netanvil-plugin-v8"]
+
+[dev-dependencies]
+arrow-array = "58"
+arrow-ipc = "58"
+libc = { workspace = true }
+netanvil-test-servers = { workspace = true }
+postcard = { version = "1", features = ["use-std"] }
+serde_json = { workspace = true }
+tempfile = "3"

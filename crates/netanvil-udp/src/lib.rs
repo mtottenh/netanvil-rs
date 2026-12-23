@@ -1,9 +1,12 @@
 //! UDP executor for the netanvil-rs load testing framework.
 //!
 //! This crate provides a UDP datagram executor, generator, and transformer
-//! that implement the core netanvil-types traits. The executor creates a new
-//! `compio::net::UdpSocket` per request, which is cheap for UDP and avoids
-//! sharing issues when the executor is `Rc`-shared across concurrent tasks.
+//! that implement the core netanvil-types traits.
+//!
+//! By default, datagrams contain exactly the configured payload. Servers that
+//! return the start of each datagram, such as echo servers, can be tested in
+//! [`UdpMatching::Sequenced`] mode, which prepends a sequence number and
+//! needs only one socket per target.
 //!
 //! # Example
 //!
@@ -20,14 +23,16 @@
 //! let transformer = UdpNoopTransformer;
 //! ```
 
+mod channel;
 pub mod executor;
 pub mod generator;
 pub mod loss_tracker;
 pub mod spec;
 pub mod transformer;
 
-pub use executor::UdpExecutor;
+pub use executor::{UdpConfig, UdpExecutor};
 pub use generator::SimpleUdpGenerator;
-pub use loss_tracker::{LossTracker, UdpPacketSource};
+pub use loss_tracker::{LossTracker, Receipt, UdpPacketSource};
+pub use netanvil_types::UdpMatching;
 pub use spec::UdpRequestSpec;
 pub use transformer::UdpNoopTransformer;

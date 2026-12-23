@@ -24,7 +24,7 @@ use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::protocol;
 use crate::tcp::make_pool;
-use crate::ServerConfig;
+use crate::{finish_unless, ServerConfig};
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -311,10 +311,10 @@ async fn udp_echo_loop_unconnected(
 
         let buf = pool.take();
         let recv_result =
-            compio::time::timeout(Duration::from_millis(100), socket.recv_from(buf)).await;
+            finish_unless(socket.recv_from(buf), || shutdown.load(Ordering::Relaxed)).await;
 
         match recv_result {
-            Ok(BufResult(Ok((n, peer)), recv_buf)) => {
+            Some(BufResult(Ok((n, peer)), recv_buf)) => {
                 metrics.inc_datagrams_received();
                 metrics.add_bytes_received(n as u64);
 
@@ -426,7 +426,7 @@ async fn udp_echo_loop_unconnected(
                     }
                 }
             }
-            Ok(BufResult(Err(e), recv_buf)) => {
+            Some(BufResult(Err(e), recv_buf)) => {
                 pool.give(recv_buf);
                 error_count += 1;
                 metrics.inc_errors();
@@ -445,9 +445,7 @@ async fn udp_echo_loop_unconnected(
                 }
                 continue;
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }
@@ -481,10 +479,10 @@ async fn udp_echo_loop_connected(
 
         let buf = pool.take();
         let recv_result =
-            compio::time::timeout(Duration::from_millis(100), socket.recv_from(buf)).await;
+            finish_unless(socket.recv_from(buf), || shutdown.load(Ordering::Relaxed)).await;
 
         match recv_result {
-            Ok(BufResult(Ok((n, peer)), recv_buf)) => {
+            Some(BufResult(Ok((n, peer)), recv_buf)) => {
                 metrics.inc_datagrams_received();
                 metrics.add_bytes_received(n as u64);
                 let is_known = active_clients.borrow().contains(&peer);
@@ -614,7 +612,7 @@ async fn udp_echo_loop_connected(
                     }
                 }
             }
-            Ok(BufResult(Err(e), recv_buf)) => {
+            Some(BufResult(Err(e), recv_buf)) => {
                 pool.give(recv_buf);
                 error_count += 1;
                 metrics.inc_errors();
@@ -633,9 +631,7 @@ async fn udp_echo_loop_connected(
                 }
                 continue;
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }
@@ -755,10 +751,13 @@ async fn handle_udp_echo(
         }
 
         let buf = pool.take();
-        let recv_result = compio::time::timeout(Duration::from_millis(500), socket.recv(buf)).await;
+        let recv_result = finish_unless(socket.recv(buf), || {
+            shutdown.load(Ordering::Relaxed) || last_activity.elapsed() > idle_timeout
+        })
+        .await;
 
         match recv_result {
-            Ok(BufResult(Ok(n), recv_buf)) => {
+            Some(BufResult(Ok(n), recv_buf)) => {
                 if n == 0 {
                     pool.give(recv_buf);
                     break;
@@ -799,13 +798,11 @@ async fn handle_udp_echo(
                     metrics.inc_datagrams_dropped();
                 }
             }
-            Ok(BufResult(Err(_), recv_buf)) => {
+            Some(BufResult(Err(_), recv_buf)) => {
                 pool.give(recv_buf);
                 continue;
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }
@@ -848,10 +845,13 @@ async fn handle_udp_rr(
         }
 
         let buf = pool.take();
-        let recv_result = compio::time::timeout(Duration::from_millis(500), socket.recv(buf)).await;
+        let recv_result = finish_unless(socket.recv(buf), || {
+            shutdown.load(Ordering::Relaxed) || last_activity.elapsed() > idle_timeout
+        })
+        .await;
 
         match recv_result {
-            Ok(BufResult(Ok(n), recv_buf)) => {
+            Some(BufResult(Ok(n), recv_buf)) => {
                 if n == 0 {
                     pool.give(recv_buf);
                     break;
@@ -902,13 +902,11 @@ async fn handle_udp_rr(
                 }
                 metrics.inc_requests_completed();
             }
-            Ok(BufResult(Err(_), recv_buf)) => {
+            Some(BufResult(Err(_), recv_buf)) => {
                 pool.give(recv_buf);
                 continue;
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
     pool.give(resp_buf);
@@ -930,10 +928,13 @@ async fn handle_udp_sink(
         }
 
         let buf = pool.take();
-        let recv_result = compio::time::timeout(Duration::from_millis(500), socket.recv(buf)).await;
+        let recv_result = finish_unless(socket.recv(buf), || {
+            shutdown.load(Ordering::Relaxed) || last_activity.elapsed() > idle_timeout
+        })
+        .await;
 
         match recv_result {
-            Ok(BufResult(Ok(n), recv_buf)) => {
+            Some(BufResult(Ok(n), recv_buf)) => {
                 pool.give(recv_buf);
                 if n == 0 {
                     break;
@@ -942,13 +943,11 @@ async fn handle_udp_sink(
                 metrics.inc_datagrams_received();
                 metrics.add_bytes_received(n as u64);
             }
-            Ok(BufResult(Err(_), recv_buf)) => {
+            Some(BufResult(Err(_), recv_buf)) => {
                 pool.give(recv_buf);
                 continue;
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }
@@ -1048,11 +1047,15 @@ async fn handle_udp_bidir(
                 }
 
                 let buf = pool_ref.take();
-                let recv_result =
-                    compio::time::timeout(Duration::from_millis(500), recv_socket.recv(buf)).await;
+                let recv_result = finish_unless(recv_socket.recv(buf), || {
+                    sd_ref.load(Ordering::Relaxed)
+                        || stop_sink.get()
+                        || last_activity.elapsed() > idle_timeout
+                })
+                .await;
 
                 match recv_result {
-                    Ok(BufResult(Ok(n), recv_buf)) => {
+                    Some(BufResult(Ok(n), recv_buf)) => {
                         pool_ref.give(recv_buf);
                         if n == 0 {
                             stop_sink.set(true);
@@ -1062,14 +1065,12 @@ async fn handle_udp_bidir(
                         m.inc_datagrams_received();
                         m.add_bytes_received(n as u64);
                     }
-                    Ok(BufResult(Err(_), recv_buf)) => {
+                    Some(BufResult(Err(_), recv_buf)) => {
                         pool_ref.give(recv_buf);
                         stop_sink.set(true);
                         break;
                     }
-                    Err(_timeout) => {
-                        continue;
-                    }
+                    None => continue,
                 }
             }
         })

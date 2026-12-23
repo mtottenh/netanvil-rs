@@ -4,7 +4,7 @@
 //! to I/O workers via bounded channels. It runs as a plain `std::thread` with
 //! no async runtime, allowing synchronous spin-loop precision (~1μs).
 //!
-//! See `docs/design/timer-thread.md` for the full design.
+//! See `docs/architecture.md` for how it fits into the engine.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use netanvil_types::{RequestScheduler, ScheduledRequest, TimerCommand};
+use crate::command::{ScheduledRequest, TimerCommand, WorkerControl};
+use crate::scheduler::is_valid_rate;
+use netanvil_types::{NextRequest, RequestScheduler};
 
 /// Shared counters for timer thread activity.
 ///
@@ -42,6 +44,45 @@ impl TimerStats {
     }
 }
 
+/// Until when requests may be sent, for a test that has to be allowed to go on
+/// again and again. Clones share the time.
+///
+/// The timer thread checks it before each request. A process that was suspended
+/// past this time therefore does not send what it has missed.
+#[derive(Debug, Clone)]
+pub struct SendPermit {
+    created: Instant,
+    /// Nanoseconds from `created`.
+    expires: Arc<AtomicU64>,
+}
+
+impl SendPermit {
+    pub fn until(expires: Instant) -> Self {
+        let created = Instant::now();
+        let permit = Self {
+            created,
+            expires: Arc::default(),
+        };
+        permit.extend(expires);
+        permit
+    }
+
+    /// Allow sending until this time, if it was not allowed for longer already.
+    pub fn extend(&self, expires: Instant) {
+        let length = expires.saturating_duration_since(self.created);
+        let nanos = u64::try_from(length.as_nanos()).unwrap_or(u64::MAX);
+        self.expires.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    pub fn expires(&self) -> Instant {
+        self.created + Duration::from_nanos(self.expires.load(Ordering::Relaxed))
+    }
+
+    pub fn has_expired(&self) -> bool {
+        Instant::now() >= self.expires()
+    }
+}
+
 /// Handle for the coordinator to communicate with the timer thread.
 pub struct TimerThreadHandle {
     pub command_tx: flume::Sender<TimerCommand>,
@@ -50,181 +91,373 @@ pub struct TimerThreadHandle {
     pub stats: TimerStats,
 }
 
+impl Drop for TimerThreadHandle {
+    /// Ends the test threads if the coordinator goes away without stopping
+    /// them, for example because a progress callback panicked.
+    fn drop(&mut self) {
+        let _ = self.command_tx.send(TimerCommand::Abort);
+    }
+}
+
 /// Default capacity for bounded fire channels (timer → I/O worker).
 ///
 /// At 100K RPS per worker this provides ~10ms of buffering, enough to
 /// absorb I/O jitter without masking real backpressure.
 pub const FIRE_CHANNEL_CAPACITY: usize = 1024;
 
+/// Final part of every wait that is spent spinning instead of sleeping.
+const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
+
+/// How long the timer may spend on catching up with overdue requests when it is
+/// told to stop. Only reached at rates far beyond what it can dispatch.
+const STOP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The same for a rate change. A controller may send one per tick, so this must
+/// be short compared to a tick, or an overloaded timer would never get to its
+/// other commands.
+const RATE_FLUSH_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// The timer thread's channels to one I/O worker.
+pub struct WorkerLink {
+    /// Hot path, bounded: a full channel means the worker cannot keep up, and
+    /// the request is dropped and counted.
+    pub fire_tx: flume::Sender<ScheduledRequest>,
+    /// Rare control messages, unbounded: sending never blocks the timer, and a
+    /// backlog of fire events cannot delay or displace them.
+    pub control_tx: flume::Sender<WorkerControl>,
+}
+
 /// Run the timer thread loop.
 ///
 /// Owns all schedulers, uses a min-heap to select the next event across
-/// all workers, dispatches `ScheduledRequest::Fire` via bounded channels.
+/// all workers, dispatches [`ScheduledRequest`]s via bounded channels.
 ///
-/// This function blocks until all schedulers are exhausted or a `Stop`
-/// command is received.
+/// Blocks until every schedule has reached its end or a `Stop`/`Abort` command
+/// arrives. Commands are handled while waiting for the next event, so they take
+/// effect immediately even at very low rates. Workers are always told to stop
+/// before this function returns.
+///
+/// Requests that are due when `Stop` arrives are still dispatched: that the
+/// timer did not get to them in time must not make them disappear.
 pub fn timer_loop(
-    mut schedulers: Vec<Box<dyn RequestScheduler>>,
-    fire_txs: Vec<flume::Sender<ScheduledRequest>>,
+    schedulers: Vec<Box<dyn RequestScheduler>>,
+    workers: Vec<WorkerLink>,
     cmd_rx: flume::Receiver<TimerCommand>,
     stats: TimerStats,
 ) {
-    let num_workers = schedulers.len();
-    let mut heap: BinaryHeap<Reverse<(Instant, usize)>> = BinaryHeap::new();
+    timer_loop_with_permit(schedulers, workers, cmd_rx, stats, None);
+}
 
-    tracing::info!(num_workers, "timer thread starting, seeding heap");
+/// Like [`timer_loop`], but ends when the permit has expired. Requests that are
+/// overdue by then are not sent any more and count as dropped.
+pub fn timer_loop_with_permit(
+    schedulers: Vec<Box<dyn RequestScheduler>>,
+    workers: Vec<WorkerLink>,
+    cmd_rx: flume::Receiver<TimerCommand>,
+    stats: TimerStats,
+    permit: Option<SendPermit>,
+) {
+    assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
+    tracing::info!(num_workers = workers.len(), "timer thread starting");
 
-    // Seed the heap with the first event from each scheduler
-    for (i, sched) in schedulers.iter_mut().enumerate() {
-        if let Some(t) = sched.next_request_time() {
-            heap.push(Reverse((t, i)));
-            tracing::trace!(worker = i, "seeded heap with first event");
-        } else {
-            tracing::debug!(
-                worker = i,
-                "scheduler returned None on seed — already exhausted"
-            );
+    let mut timer = Timer {
+        schedulers,
+        workers: workers.into_iter().map(Some).collect(),
+        heap: BinaryHeap::new(),
+        rate_per_worker: None,
+        stats,
+        permit,
+    };
+    let end = timer.run(&cmd_rx);
+
+    tracing::info!(
+        total_dispatched = timer.stats.dispatched.load(Ordering::Relaxed),
+        total_dropped = timer.stats.dropped.load(Ordering::Relaxed),
+        ?end,
+        "timer loop finished, stopping workers"
+    );
+    timer.broadcast(|| match end {
+        End::ScheduleComplete | End::Stopped | End::Expired => WorkerControl::Stop,
+        End::Aborted => WorkerControl::Abort,
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum End {
+    ScheduleComplete,
+    Stopped,
+    /// Sending is not permitted any more.
+    Expired,
+    Aborted,
+}
+
+/// What the timer is currently waiting for.
+enum Wait {
+    /// The next event is due at this time.
+    Event(Instant),
+    /// Nothing is scheduled (paused, or the next event is past the end of the
+    /// test), but a rate change before this time could change that.
+    Idle(Option<Instant>),
+    Complete,
+}
+
+struct Timer {
+    schedulers: Vec<Box<dyn RequestScheduler>>,
+    /// `None` once a worker has disconnected.
+    workers: Vec<Option<WorkerLink>>,
+    /// Next event per worker. Workers without a pending event have no entry.
+    heap: BinaryHeap<Reverse<(Instant, usize)>>,
+    /// As of the last rate update.
+    rate_per_worker: Option<f64>,
+    stats: TimerStats,
+    permit: Option<SendPermit>,
+}
+
+impl Timer {
+    fn run(&mut self, cmd_rx: &flume::Receiver<TimerCommand>) -> End {
+        self.rebuild_heap();
+        let mut commands_open = true;
+
+        loop {
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if let Some(end) = self.handle_command(cmd) {
+                    return end;
+                }
+            }
+
+            let wait = self.next_wait(Instant::now());
+            let sleep_until = match wait {
+                Wait::Complete => return End::ScheduleComplete,
+                Wait::Event(t) => Some(t.checked_sub(SPIN_THRESHOLD).unwrap_or(t)),
+                Wait::Idle(until) => until,
+            };
+
+            match wait_for_command(cmd_rx, sleep_until, &mut commands_open) {
+                Waited::Command(cmd) => {
+                    if let Some(end) = self.handle_command(cmd) {
+                        return end;
+                    }
+                    continue;
+                }
+                // Idle without an end, and nobody left who could change the rate.
+                Waited::Forever => return End::ScheduleComplete,
+                Waited::Elapsed => {}
+            }
+
+            if let Wait::Event(t) = wait {
+                while Instant::now() < t {
+                    std::hint::spin_loop();
+                }
+                if self.has_expired() {
+                    return self.expire();
+                }
+                self.dispatch_next();
+            }
         }
     }
 
-    tracing::info!(heap_size = heap.len(), "heap seeded, entering main loop");
+    fn has_expired(&self) -> bool {
+        self.permit.as_ref().is_some_and(SendPermit::has_expired)
+    }
 
-    loop {
-        // Drain commands (non-blocking)
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                TimerCommand::UpdateRate(rps) => {
-                    let per_worker = rps / num_workers as f64;
-                    tracing::debug!(total_rps = rps, per_worker, "rate update received");
-                    for s in &mut schedulers {
-                        s.update_rate(per_worker);
-                    }
+    fn expire(&mut self) -> End {
+        self.drop_overdue(Instant::now());
+        End::Expired
+    }
+
+    fn next_wait(&self, now: Instant) -> Wait {
+        if let Some(&Reverse((t, _))) = self.heap.peek() {
+            return Wait::Event(t);
+        }
+        // Wait for the last schedule to end; `None` (no end) outranks any time.
+        let mut latest: Option<Option<Instant>> = None;
+        for (scheduler, worker) in self.schedulers.iter().zip(&self.workers) {
+            if worker.is_none() {
+                continue;
+            }
+            if let NextRequest::IdleUntil(until) = scheduler.peek() {
+                if until.is_some_and(|u| u <= now) {
+                    continue;
                 }
-                TimerCommand::UpdateTargets(targets) => {
-                    tracing::debug!(count = targets.len(), "forwarding target update to workers");
-                    for ch in &fire_txs {
-                        // Use blocking send for control messages — these are rare
-                        // and must not be dropped. If the channel is full, this blocks
-                        // briefly until the worker drains a message.
-                        let _ = ch.send(ScheduledRequest::UpdateTargets(targets.clone()));
-                    }
-                }
-                TimerCommand::UpdateMetadata(headers) => {
-                    tracing::debug!(count = headers.len(), "forwarding header update to workers");
-                    for ch in &fire_txs {
-                        let _ = ch.send(ScheduledRequest::UpdateMetadata(headers.clone()));
-                    }
-                }
-                TimerCommand::Stop => {
-                    let total_dispatched = stats.dispatched.load(Ordering::Relaxed);
-                    let total_dropped = stats.dropped.load(Ordering::Relaxed);
-                    tracing::info!(
-                        total_dispatched,
-                        total_dropped,
-                        "stop command received, shutting down"
-                    );
-                    // Use try_send for Stop to avoid deadlock if channel is full
-                    // (e.g., backpressure scenario). Workers also exit when the
-                    // sender is dropped, so dropping fire_txs guarantees shutdown.
-                    for ch in &fire_txs {
-                        let _ = ch.try_send(ScheduledRequest::Stop);
-                    }
-                    return;
-                }
+                latest = Some(match (latest, until) {
+                    (None, u) => u,
+                    (Some(Some(a)), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                });
             }
         }
+        latest.map_or(Wait::Complete, Wait::Idle)
+    }
 
-        // Get next event
-        let Some(Reverse((intended_time, worker_id))) = heap.pop() else {
-            let total_dispatched = stats.dispatched.load(Ordering::Relaxed);
-            let total_dropped = stats.dropped.load(Ordering::Relaxed);
-            tracing::info!(
-                total_dispatched,
-                total_dropped,
-                "heap empty — all schedulers exhausted"
-            );
-            break;
+    fn rebuild_heap(&mut self) {
+        self.heap.clear();
+        for i in 0..self.schedulers.len() {
+            self.push_next(i);
+        }
+    }
+
+    fn push_next(&mut self, worker: usize) {
+        if self.workers[worker].is_none() {
+            return;
+        }
+        if let NextRequest::At(t) = self.schedulers[worker].peek() {
+            self.heap.push(Reverse((t, worker)));
+        }
+    }
+
+    fn handle_command(&mut self, cmd: TimerCommand) -> Option<End> {
+        match cmd {
+            TimerCommand::UpdateRate(rps) => {
+                let per_worker = rps / self.schedulers.len() as f64;
+                tracing::debug!(total_rps = rps, per_worker, "rate update received");
+                let now = Instant::now();
+                if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
+                    // What is overdue was scheduled at the old rate. Computed at
+                    // the new one, its number would be different.
+                    self.flush_overdue(now, RATE_FLUSH_TIMEOUT);
+                    self.rate_per_worker = Some(per_worker);
+                }
+                for s in &mut self.schedulers {
+                    s.update_rate(per_worker, now);
+                }
+                // Pending events have moved.
+                self.rebuild_heap();
+                None
+            }
+            TimerCommand::UpdateTargets(targets) => {
+                tracing::debug!(
+                    count = targets.names().len(),
+                    "forwarding target update to workers"
+                );
+                self.broadcast(|| WorkerControl::UpdateTargets(targets.clone()));
+                None
+            }
+            TimerCommand::UpdateMetadata(headers) => {
+                tracing::debug!(count = headers.len(), "forwarding header update to workers");
+                self.broadcast(|| WorkerControl::UpdateMetadata(headers.clone()));
+                None
+            }
+            TimerCommand::Stop => {
+                self.flush_overdue(Instant::now(), STOP_FLUSH_TIMEOUT);
+                Some(End::Stopped)
+            }
+            TimerCommand::Abort => Some(End::Aborted),
+        }
+    }
+
+    /// Dispatch everything that was due before `now`. What cannot be dispatched
+    /// within `timeout` is counted as dropped.
+    fn flush_overdue(&mut self, now: Instant, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while let Some(&Reverse((t, _))) = self.heap.peek() {
+            if t >= now {
+                return;
+            }
+            if Instant::now() >= deadline || self.has_expired() {
+                break;
+            }
+            self.dispatch_next();
+        }
+        self.drop_overdue(now);
+    }
+
+    fn drop_overdue(&mut self, now: Instant) {
+        let skipped: u64 = self
+            .schedulers
+            .iter_mut()
+            .zip(&self.workers)
+            .filter(|(_, worker)| worker.is_some())
+            .map(|(scheduler, _)| scheduler.skip_overdue(now))
+            .sum();
+        self.rebuild_heap();
+        if skipped > 0 {
+            tracing::warn!(skipped, "too many overdue requests, dropping the rest");
+            self.stats.dropped.fetch_add(skipped, Ordering::Relaxed);
+        }
+    }
+
+    fn broadcast(&self, message: impl Fn() -> WorkerControl) {
+        for worker in self.workers.iter().flatten() {
+            // Fails only if the worker is gone, which its own exit reports.
+            let _ = worker.control_tx.send(message());
+        }
+    }
+
+    /// Send the event at the top of the heap and schedule its successor.
+    fn dispatch_next(&mut self) {
+        let Some(Reverse((_, id))) = self.heap.pop() else {
+            return;
+        };
+        let (Some(worker), Some(intended_time)) =
+            (&self.workers[id], self.schedulers[id].next_request_time())
+        else {
+            return;
         };
 
-        // High-precision sleep
-        precision_sleep_sync(intended_time);
-        let sent_time = Instant::now();
-
-        // Dispatch to worker via bounded channel
-        match fire_txs[worker_id].try_send(ScheduledRequest::Fire {
+        match worker.fire_tx.try_send(ScheduledRequest {
             intended_time,
-            sent_time,
+            sent_time: Instant::now(),
         }) {
             Ok(()) => {
-                let count = stats.dispatched.fetch_add(1, Ordering::Relaxed) + 1;
-                if count % 1000 == 0 {
-                    tracing::debug!(
-                        total_dispatched = count,
-                        total_dropped = stats.dropped.load(Ordering::Relaxed),
-                        heap_size = heap.len(),
-                        "dispatch progress"
-                    );
-                }
+                self.stats.dispatched.fetch_add(1, Ordering::Relaxed);
             }
             Err(flume::TrySendError::Full(_)) => {
-                let dropped = stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                // Log first drop, then at power-of-two intervals to avoid
-                // spamming the log under sustained backpressure.
+                let dropped = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                // Log at power-of-two intervals to avoid spamming the log
+                // under sustained backpressure.
                 if dropped.is_power_of_two() {
                     tracing::warn!(
-                        worker = worker_id,
+                        worker = id,
                         total_dropped = dropped,
                         "backpressure: requests being dropped"
                     );
                 }
             }
             Err(flume::TrySendError::Disconnected(_)) => {
-                tracing::warn!(
-                    worker = worker_id,
-                    "worker channel disconnected, skipping scheduler"
-                );
-                continue;
+                tracing::warn!(worker = id, "worker disconnected, no longer scheduling it");
+                self.workers[id] = None;
             }
         }
-
-        // Advance this worker's scheduler
-        if let Some(next) = schedulers[worker_id].next_request_time() {
-            heap.push(Reverse((next, worker_id)));
-        } else {
-            tracing::debug!(worker = worker_id, "scheduler exhausted");
-        }
-    }
-
-    // Schedulers exhausted — tell all workers to stop.
-    // Use try_send to avoid blocking if the channel is full (backpressure scenario).
-    // Workers will also exit when the channel sender is dropped (recv returns Err).
-    tracing::info!("sending stop to all workers");
-    for ch in &fire_txs {
-        let _ = ch.try_send(ScheduledRequest::Stop);
+        self.push_next(id);
     }
 }
 
-/// Synchronous high-precision sleep.
-///
-/// Uses `std::thread::sleep` for the coarse portion (>50μs remaining),
-/// then spin-loops for the final microseconds. This is safe because the
-/// timer thread owns its core exclusively — no other tasks to starve.
-///
-/// Precision: ~1μs on Linux with a dedicated core.
-pub fn precision_sleep_sync(target: Instant) {
-    let now = Instant::now();
-    if target <= now {
-        return;
-    }
-    let remaining = target - now;
+enum Waited {
+    Command(TimerCommand),
+    Elapsed,
+    /// There is no deadline and no command can arrive any more.
+    Forever,
+}
 
-    // Use nanosleep for the coarse portion (>50μs remaining)
-    if remaining > Duration::from_micros(50) {
-        std::thread::sleep(remaining - Duration::from_micros(50));
+/// Sleep until `deadline`, or until a command arrives.
+fn wait_for_command(
+    cmd_rx: &flume::Receiver<TimerCommand>,
+    deadline: Option<Instant>,
+    commands_open: &mut bool,
+) -> Waited {
+    if deadline.is_some_and(|d| d <= Instant::now()) {
+        return Waited::Elapsed;
     }
-
-    // Spin for the final microseconds
-    while Instant::now() < target {
-        std::hint::spin_loop();
+    if *commands_open {
+        let received = match deadline {
+            Some(d) => cmd_rx.recv_deadline(d),
+            None => cmd_rx
+                .recv()
+                .map_err(|_| flume::RecvTimeoutError::Disconnected),
+        };
+        match received {
+            Ok(cmd) => return Waited::Command(cmd),
+            Err(flume::RecvTimeoutError::Timeout) => return Waited::Elapsed,
+            // An abandoned command channel would make every further wait
+            // return at once, so fall back to plain sleeping from here on.
+            Err(flume::RecvTimeoutError::Disconnected) => *commands_open = false,
+        }
+    }
+    match deadline {
+        Some(d) => {
+            std::thread::sleep(d.saturating_duration_since(Instant::now()));
+            Waited::Elapsed
+        }
+        None => Waited::Forever,
     }
 }

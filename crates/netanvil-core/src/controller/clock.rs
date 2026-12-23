@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Abstraction over time. Controllers store `Arc<dyn Clock>` and use it
-/// for all time queries so shadow validation can inject deterministic time.
+/// for all time queries so tests can inject deterministic time.
 pub trait Clock: Send + Sync {
     /// Returns the current time.
     fn now(&self) -> Instant;
@@ -32,6 +32,12 @@ impl Clock for SystemClock {
 /// Deterministic clock for tests. Time only advances when `advance()` is called.
 pub struct TestClock {
     inner: Mutex<Instant>,
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TestClock {

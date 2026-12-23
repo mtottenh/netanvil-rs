@@ -90,9 +90,12 @@ fn test_dns_multiple_domains() {
 
 #[test]
 fn test_dns_no_server_timeout() {
-    // Target a port with no server — all queries should timeout
+    // A port that was free a moment ago has no server.
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|socket| socket.local_addr())
+        .unwrap();
     let config = TestConfig {
-        targets: vec!["127.0.0.1:19999".to_string()],
+        targets: vec![addr.to_string()],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 10.0 },
         num_cores: 1,
@@ -103,9 +106,9 @@ fn test_dns_no_server_timeout() {
     let result = GenericTestBuilder::new(
         config,
         |_| DnsExecutor::with_timeout(Duration::from_millis(200)),
-        Box::new(|_| {
+        Box::new(move |_| {
             Box::new(SimpleDnsGenerator::new(
-                vec!["127.0.0.1:19999".parse().unwrap()],
+                vec![addr],
                 vec!["example.com".to_string()],
                 DnsQueryType::A,
                 true,
@@ -118,13 +121,8 @@ fn test_dns_no_server_timeout() {
     .run()
     .expect("test run failed");
 
-    // All requests should have timed out (counted as errors since error_status_threshold=0
-    // doesn't classify status-based errors, but timeout IS an error)
     assert!(result.total_requests > 0);
-    assert!(
-        result.total_errors > 0,
-        "expected timeout errors, got 0 errors"
-    );
+    assert_eq!(result.total_errors, result.total_requests);
 }
 
 #[test]
@@ -161,26 +159,10 @@ fn test_dns_lua_plugin() {
 
             let targets = vec![format!("{}", server_addr)];
 
-            // Wrap to inject the real server address since the plugin returns 0.0.0.0:0
-            struct DnsPluginWrapper {
-                inner: LuaJitGenerator<DnsRequestSpec>,
-                server: std::net::SocketAddr,
-            }
-
-            impl RequestGenerator for DnsPluginWrapper {
-                type Spec = DnsRequestSpec;
-
-                fn generate(&mut self, ctx: &netanvil_types::RequestContext) -> DnsRequestSpec {
-                    let mut spec = self.inner.generate(ctx);
-                    spec.server = self.server;
-                    spec
-                }
-            }
-
-            Box::new(DnsPluginWrapper {
-                inner: LuaJitGenerator::new(&script_owned, &targets).expect("LuaJIT init failed"),
-                server: server_addr,
-            }) as Box<dyn RequestGenerator<Spec = DnsRequestSpec>>
+            Box::new(
+                LuaJitGenerator::<DnsRequestSpec>::new(&script_owned, &targets)
+                    .expect("LuaJIT init failed"),
+            ) as Box<dyn RequestGenerator<Spec = DnsRequestSpec>>
         }),
         Box::new(|_| {
             Box::new(DnsNoopTransformer) as Box<dyn RequestTransformer<Spec = DnsRequestSpec>>

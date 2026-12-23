@@ -12,6 +12,7 @@
 //! - Future HTTP/2: streams per connection, messages per stream
 
 use netanvil_types::distribution::ValueDistribution;
+use netanvil_types::Result;
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 
@@ -32,29 +33,29 @@ pub struct LifecycleCounter {
 impl LifecycleCounter {
     /// Create a new counter, sampling the initial limit from `distribution`.
     /// Uses OS entropy for the internal RNG.
-    pub fn new(distribution: ValueDistribution<u32>) -> Self {
-        let sampler = Sampler::new(&distribution);
+    pub fn new(distribution: ValueDistribution<u32>) -> Result<Self> {
+        let sampler = Sampler::new(&distribution)?;
         let mut rng = SmallRng::from_entropy();
         let limit = sampler.sample(&mut rng);
-        Self {
+        Ok(Self {
             sampler,
             count: 0,
             limit,
             rng,
-        }
+        })
     }
 
     /// Create a counter with a deterministic seed for reproducible behavior.
-    pub fn with_seed(distribution: ValueDistribution<u32>, seed: u64) -> Self {
-        let sampler = Sampler::new(&distribution);
+    pub fn with_seed(distribution: ValueDistribution<u32>, seed: u64) -> Result<Self> {
+        let sampler = Sampler::new(&distribution)?;
         let mut rng = SmallRng::seed_from_u64(seed);
         let limit = sampler.sample(&mut rng);
-        Self {
+        Ok(Self {
             sampler,
             count: 0,
             limit,
             rng,
-        }
+        })
     }
 
     /// Increment counter. Returns `true` when the count exceeds the sampled
@@ -91,7 +92,7 @@ mod tests {
 
     #[test]
     fn fixed_fires_after_limit() {
-        let mut lc = LifecycleCounter::new(ValueDistribution::Fixed(3));
+        let mut lc = LifecycleCounter::new(ValueDistribution::Fixed(3)).unwrap();
         assert!(!lc.tick()); // 1
         assert!(!lc.tick()); // 2
         assert!(!lc.tick()); // 3 (limit reached, fires AFTER limit)
@@ -106,7 +107,7 @@ mod tests {
 
     #[test]
     fn fixed_1_fires_after_one() {
-        let mut lc = LifecycleCounter::new(ValueDistribution::Fixed(1));
+        let mut lc = LifecycleCounter::new(ValueDistribution::Fixed(1)).unwrap();
         assert!(!lc.tick()); // 1 (the one allowed request)
         assert!(lc.tick()); // 2 => fires
     }

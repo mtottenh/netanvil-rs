@@ -1,0 +1,808 @@
+//! End-to-end: a `TestConfig` goes in, and the servers record what was sent.
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use arrow_array::{Array, BooleanArray};
+use arrow_ipc::reader::StreamReader;
+use netanvil_core::{TestResult, WorkerCommand};
+use netanvil_runner::{prepare, run, Hooks};
+use netanvil_test_servers::recording::{self, Recording};
+use netanvil_types::{
+    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
+    PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result, TcpFraming,
+    TcpProtocolConfig, TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
+};
+
+/// Tests that generate load run one at a time: they expect every request to be
+/// answered in time, and timer threads with real-time priority may all be pinned
+/// to the same core.
+fn alone() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn config(targets: &[String], protocol: Option<ProtocolConfig>) -> TestConfig {
+    TestConfig {
+        targets: targets.to_vec(),
+        duration: Duration::from_secs(1),
+        // Slow enough that requests do not overlap on a busy machine.
+        rate: RateConfig::Static { rps: 10.0 },
+        num_cores: 1,
+        connections: ConnectionConfig {
+            request_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+        control_interval: Duration::from_secs(1),
+        protocol,
+        ..Default::default()
+    }
+}
+
+fn plugin(plugin_type: PluginType, source: impl Into<Vec<u8>>) -> Option<PluginConfig> {
+    Some(PluginConfig {
+        plugin_type,
+        source: source.into(),
+    })
+}
+
+/// A Lua plugin whose `generate()` returns `table`.
+fn lua(table: &str) -> Option<PluginConfig> {
+    plugin(
+        PluginType::Lua,
+        format!("function generate(ctx) return {table} end"),
+    )
+}
+
+#[track_caller]
+fn run_clean(config: TestConfig) -> TestResult {
+    let result = run(config, Hooks::default()).unwrap();
+    assert!(result.total_requests > 0, "no requests completed");
+    assert_eq!(result.total_errors, 0);
+    result
+}
+
+#[track_caller]
+fn rejects(config: TestConfig, expected: &str) {
+    let error = prepare(config).err().expect("must be rejected").to_string();
+    assert!(error.contains(expected), "{error:?} vs {expected:?}");
+}
+
+fn url(server: &Recording, scheme: &str) -> String {
+    format!("{scheme}://{}", server.addr)
+}
+
+/// Every protocol, natively and with a plugin that names no target.
+#[test]
+fn http_native_and_plugin() {
+    let _alone = alone();
+    let server = recording::http();
+    let base = config(&[format!("{}/native", url(&server, "http"))], None);
+    run_clean(TestConfig {
+        method: "PUT".into(),
+        ..base.clone()
+    });
+    assert_eq!(server.distinct(), ["PUT /native HTTP/1.1"]);
+
+    let server = recording::http();
+    let script = "local t; function init(targets) t = targets[1] end
+        function generate(ctx)
+            return { method = 'POST', url = t .. '/lua', body = 'hello' }
+        end";
+    run_clean(TestConfig {
+        targets: vec![url(&server, "http")],
+        plugin: plugin(PluginType::Lua, script),
+        ..base.clone()
+    });
+    assert_eq!(server.distinct(), ["POST /lua HTTP/1.1 hello"]);
+
+    let server = recording::http();
+    let script = format!(
+        "function configure() return {{
+            method = 'GET',
+            url_patterns = {{ {{ pattern = '{}/hybrid', weight = 1 }} }},
+        }} end",
+        url(&server, "http")
+    );
+    run_clean(TestConfig {
+        targets: vec![],
+        plugin: plugin(PluginType::Hybrid, script),
+        ..base
+    });
+    assert_eq!(server.distinct(), ["GET /hybrid HTTP/1.1"]);
+}
+
+#[test]
+fn tcp_native_and_plugin() {
+    let _alone = alone();
+    let options = TcpProtocolConfig {
+        payload: b"native".to_vec(),
+        framing: TcpFraming::LengthPrefixed { width: 2 },
+        ..Default::default()
+    };
+    let server = recording::tcp_echo();
+    let base = config(
+        &[url(&server, "tcp")],
+        Some(ProtocolConfig::Tcp(options.clone())),
+    );
+    run_clean(base.clone());
+    assert_eq!(server.distinct(), ["\0\u{6}native"]);
+
+    // The plugin supplies the payload; framing still comes from the config.
+    let server = recording::tcp_echo();
+    run_clean(TestConfig {
+        targets: vec![url(&server, "tcp")],
+        plugin: lua("{ payload = 'from lua' }"),
+        ..base
+    });
+    assert_eq!(server.distinct(), ["\0\u{8}from lua"]);
+}
+
+#[test]
+fn tcp_plugin_uses_the_configured_mode() {
+    let _alone = alone();
+    let server = netanvil_test_servers::tcp::start_tcp_echo();
+    let options = TcpProtocolConfig {
+        mode: TcpTestMode::RR,
+        response_size: ValueDistribution::Fixed(1000),
+        ..Default::default()
+    };
+    let result = run_clean(TestConfig {
+        plugin: lua("{ payload = 'ping' }"),
+        ..config(
+            &[format!("tcp://{}", server.addr)],
+            Some(ProtocolConfig::Tcp(options)),
+        )
+    });
+    assert_eq!(
+        result.total_bytes_received,
+        result.total_requests * 1000,
+        "the server must be asked for 1000-byte responses"
+    );
+}
+
+#[test]
+fn udp_native_and_plugin() {
+    let _alone = alone();
+    let server = recording::udp_echo();
+    let options = UdpProtocolConfig {
+        payload: b"native".to_vec(),
+        ..Default::default()
+    };
+    let base = config(&[url(&server, "udp")], Some(ProtocolConfig::Udp(options)));
+    run_clean(base.clone());
+    assert!(server.requests().iter().all(|r| r.ends_with(b"native")));
+
+    let server = recording::udp_echo();
+    run_clean(TestConfig {
+        targets: vec![url(&server, "udp")],
+        plugin: lua("{ payload = 'from lua' }"),
+        ..base
+    });
+    assert_eq!(server.distinct(), ["from lua"]);
+}
+
+#[test]
+fn dns_native_and_plugin() {
+    let _alone = alone();
+    let server = recording::dns();
+    let options = DnsProtocolConfig {
+        domains: vec!["a.example".into(), "b.example".into()],
+        query_type: DnsQueryType::AAAA,
+        recursion: false,
+    };
+    let base = config(&[url(&server, "dns")], Some(ProtocolConfig::Dns(options)));
+    run_clean(base.clone());
+    assert_eq!(
+        server.distinct(),
+        ["a.example 28 false", "b.example 28 false"]
+    );
+
+    // Type and recursion default to the config when the plugin omits them.
+    let server = recording::dns();
+    run_clean(TestConfig {
+        targets: vec![url(&server, "dns")],
+        plugin: lua("{ query_name = 'lua.example' }"),
+        ..base
+    });
+    assert_eq!(server.distinct(), ["lua.example 28 false"]);
+}
+
+#[test]
+fn redis_native_and_plugin() {
+    let _alone = alone();
+    let server = recording::redis();
+    let options = RedisProtocolConfig {
+        password: Some("secret".into()),
+        db: Some(3),
+        command: "SET".into(),
+        args: vec!["k".into(), "v".into()],
+    };
+    let base = config(
+        &[url(&server, "redis")],
+        Some(ProtocolConfig::Redis(options)),
+    );
+    run_clean(base.clone());
+    assert_eq!(server.distinct(), ["AUTH secret", "SELECT 3", "SET k v"]);
+
+    let server = recording::redis();
+    run_clean(TestConfig {
+        targets: vec![url(&server, "redis")],
+        plugin: lua("{ command = 'GET', args = { 'lua' } }"),
+        ..base
+    });
+    assert_eq!(server.distinct(), ["AUTH secret", "GET lua", "SELECT 3"]);
+}
+
+#[test]
+fn connection_policy_applies_to_redis() {
+    let _alone = alone();
+    for policy in [ConnectionPolicy::KeepAlive, ConnectionPolicy::AlwaysNew] {
+        let server = recording::redis();
+        let options = RedisProtocolConfig {
+            command: "PING".into(),
+            ..Default::default()
+        };
+        let mut config = config(
+            &[url(&server, "redis")],
+            Some(ProtocolConfig::Redis(options)),
+        );
+        config.connections.connection_policy = policy.clone();
+        let result = run_clean(config);
+        let expected = match policy {
+            ConnectionPolicy::KeepAlive => 1,
+            _ => result.total_requests as usize,
+        };
+        assert_eq!(server.connections(), expected, "{policy:?}");
+    }
+}
+
+/// A guest that always returns `output`.
+fn wasm_module(output: &[u8]) -> String {
+    let data: String = output.iter().map(|b| format!("\\{b:02x}")).collect();
+    format!(
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 1024) "{data}")
+            (func (export "get_input_buf_ptr") (result i32) i32.const 4096)
+            (func (export "get_output_buf_ptr") (result i32) i32.const 1024)
+            (func (export "init") (param i32) (result i32) i32.const 0)
+            (func (export "update_targets") (param i32) (result i32) i32.const 0)
+            (func (export "generate") (param i32) (result i32) i32.const {}))"#,
+        output.len()
+    )
+}
+
+#[test]
+fn wasm_plugin_reaches_the_configured_or_its_own_target() {
+    let _alone = alone();
+    // The wire form of a UDP request: payload bytes, optional payload text.
+    let request = (Vec::<u8>::new(), Some("from wasm"));
+    let configured = recording::udp_echo();
+    let own = recording::udp_echo();
+    let base = config(
+        &[url(&configured, "udp")],
+        Some(ProtocolConfig::Udp(UdpProtocolConfig::default())),
+    );
+
+    let bytes = postcard::to_stdvec(&request).unwrap();
+    run_clean(TestConfig {
+        plugin: plugin(PluginType::Wasm, wasm_module(&bytes)),
+        ..base.clone()
+    });
+    assert_eq!(configured.distinct(), ["from wasm"]);
+    let before = configured.requests().len();
+
+    let bytes = postcard::to_stdvec(&(request, Some(own.addr.to_string()))).unwrap();
+    run_clean(TestConfig {
+        plugin: plugin(PluginType::Wasm, wasm_module(&bytes)),
+        ..base
+    });
+    assert_eq!(own.distinct(), ["from wasm"]);
+    assert_eq!(configured.requests().len(), before);
+}
+
+#[cfg(feature = "v8")]
+#[test]
+fn js_plugin_reaches_the_configured_target() {
+    let _alone = alone();
+    let server = recording::redis();
+    run_clean(TestConfig {
+        plugin: plugin(
+            PluginType::Js,
+            "function generate(ctx) { return { command: 'ECHO', args: ['js'] }; }",
+        ),
+        ..config(
+            &[url(&server, "redis")],
+            Some(ProtocolConfig::Redis(Default::default())),
+        )
+    });
+    assert_eq!(server.distinct(), ["ECHO js"]);
+}
+
+#[test]
+fn plugin_requests_alternate_between_targets() {
+    let _alone = alone();
+    let servers = [recording::dns(), recording::dns()];
+    run_clean(TestConfig {
+        plugin: lua("{ query_name = 'x' }"),
+        ..config(
+            &servers.each_ref().map(|s| url(s, "dns")),
+            Some(ProtocolConfig::Dns(Default::default())),
+        )
+    });
+    let counts = servers.each_ref().map(|s| s.requests().len());
+    assert!(
+        counts[0] > 1 && counts[0].abs_diff(counts[1]) <= 1,
+        "{counts:?}"
+    );
+}
+
+#[test]
+fn plugin_target_wins_over_the_configured_one() {
+    let _alone = alone();
+    let configured = recording::tcp_echo();
+    let own = recording::tcp_echo();
+    run_clean(TestConfig {
+        plugin: lua(&format!(
+            "{{ payload = 'x', target = 'localhost:{}' }}",
+            own.addr.port()
+        )),
+        ..config(
+            &[url(&configured, "tcp")],
+            Some(ProtocolConfig::Tcp(Default::default())),
+        )
+    });
+    assert!(!own.requests().is_empty());
+    assert!(configured.requests().is_empty());
+}
+
+#[test]
+fn host_name_targets_resolve() {
+    let _alone = alone();
+    let server = recording::tcp_echo();
+    let options = TcpProtocolConfig {
+        payload: b"x".to_vec(),
+        ..Default::default()
+    };
+    run_clean(config(
+        &[format!("tcp://localhost:{}", server.addr.port())],
+        Some(ProtocolConfig::Tcp(options)),
+    ));
+    assert!(!server.requests().is_empty());
+}
+
+/// Runs a plugin whose `generate()` fails on every `period`-th call against
+/// each protocol.
+fn failing_generate(period: u64, check: impl Fn(&str, &Recording, Result<TestResult>)) {
+    let good = [
+        (recording::tcp_echo(), "tcp", "{ payload = 'x' }"),
+        (recording::udp_echo(), "udp", "{ payload = 'x' }"),
+        (recording::dns(), "dns", "{ query_name = 'a.example' }"),
+        (
+            recording::redis(),
+            "redis",
+            "{ command = 'GET', args = {'k'} }",
+        ),
+        (
+            recording::http(),
+            "http",
+            "{ method = 'GET', url = target }",
+        ),
+    ];
+    for (server, scheme, table) in good {
+        let protocol = match scheme {
+            "tcp" => Some(ProtocolConfig::Tcp(Default::default())),
+            "udp" => Some(ProtocolConfig::Udp(Default::default())),
+            "dns" => Some(ProtocolConfig::Dns(Default::default())),
+            "redis" => Some(ProtocolConfig::Redis(Default::default())),
+            _ => None,
+        };
+        let script = format!(
+            "local n, target = 0
+            function init(targets) target = targets[1] end
+            function generate(ctx)
+                n = n + 1
+                if n % {period} == 0 then error('boom') end
+                return {table}
+            end"
+        );
+        let result = run(
+            TestConfig {
+                rate: RateConfig::Static { rps: 20.0 },
+                plugin: plugin(PluginType::Lua, script),
+                ..config(&[url(&server, scheme)], protocol)
+            },
+            Hooks::default(),
+        );
+        check(scheme, &server, result);
+    }
+}
+
+#[test]
+fn a_test_in_which_the_generator_always_fails_has_failed() {
+    let _alone = alone();
+    failing_generate(1, |scheme, server, result| {
+        let error = result.expect_err(scheme).to_string();
+        assert!(error.contains("no request was sent"), "{scheme}: {error}");
+        assert!(server.requests().is_empty(), "{scheme}");
+    });
+}
+
+/// The failures reach no server and are kept apart from what was sent.
+#[test]
+fn generator_failures_do_not_disturb_the_other_requests() {
+    let _alone = alone();
+    failing_generate(2, |scheme, server, result| {
+        let result = result.unwrap();
+        let (sent, failed) = (result.total_requests, result.generator_errors);
+        assert!(failed > 0, "{scheme}");
+        assert_eq!(failed, (sent + failed) / 2, "{scheme}");
+        assert_eq!(result.total_errors, 0, "{scheme}");
+        assert_eq!(server.requests().len() as u64, sent, "{scheme}");
+        assert!(server.distinct().len() <= 1, "{scheme}");
+    });
+}
+
+#[test]
+fn generator_errors_count_towards_the_error_limit() {
+    let _alone = alone();
+    let server = recording::http();
+    let script = "local n, target = 0
+        function init(targets) target = targets[1] end
+        function generate(ctx)
+            n = n + 1
+            if n > 5 then error('boom') end
+            return { method = 'GET', url = target }
+        end";
+    let result = run(
+        TestConfig {
+            duration: Duration::from_secs(60),
+            autostop_threshold: Some(5),
+            plugin: plugin(PluginType::Lua, script),
+            ..config(&[url(&server, "http")], None)
+        },
+        Hooks::default(),
+    )
+    .unwrap();
+    assert!(result.duration < Duration::from_secs(30), "{result:?}");
+    assert_eq!(result.total_errors, 0);
+}
+
+#[test]
+fn unusable_configurations_are_rejected_before_the_start() {
+    let tcp = || Some(ProtocolConfig::Tcp(Default::default()));
+    let target = || vec!["tcp://127.0.0.1:9".to_string()];
+
+    rejects(
+        config(&["tcp://no-such-host.invalid:80".into()], tcp()),
+        "no-such-host.invalid",
+    );
+    rejects(config(&["tcp://127.0.0.1".into()], tcp()), "HOST:PORT");
+    // Nothing but the validation of the whole configuration looks at this.
+    rejects(
+        TestConfig {
+            control_interval: Duration::from_secs(300_000_000),
+            ..config(&target(), tcp())
+        },
+        "control_interval",
+    );
+    for (plugin_type, source, expected) in [
+        (PluginType::Lua, "function generate(", "Lua"),
+        (PluginType::Lua, "x = 1", "generate"),
+        (
+            PluginType::Lua,
+            "function generate() end function init() error('bad init') end",
+            "bad init",
+        ),
+        (PluginType::Wasm, "not wasm", "Wasm"),
+        (PluginType::Hybrid, "x = 1", "hybrid"),
+        #[cfg(not(feature = "v8"))]
+        (PluginType::Js, "function generate() {}", "v8"),
+    ] {
+        rejects(
+            TestConfig {
+                plugin: plugin(plugin_type, source),
+                ..config(&target(), tcp())
+            },
+            expected,
+        );
+    }
+
+    let http = || config(&["http://127.0.0.1:9".into()], None);
+    rejects(
+        TestConfig {
+            plugin: plugin(PluginType::Hybrid, "function configure() return {} end"),
+            ..http()
+        },
+        "url_patterns",
+    );
+    rejects(
+        TestConfig {
+            tls_client: Some(
+                serde_json::from_str(
+                    r#"{"client_cert": "/nonexistent/cert.pem", "client_key": "/nonexistent/key.pem"}"#,
+                )
+                .unwrap(),
+            ),
+            ..http()
+        },
+        "client certificate: neither PEM",
+    );
+    rejects(
+        TestConfig {
+            event_log: Some(EventLogOutput {
+                output_dir: "/dev/null/events".into(),
+                sample_rate: 1.0,
+            }),
+            ..http()
+        },
+        "/dev/null/events",
+    );
+}
+
+/// Loading is checked before the start, but a script can still behave
+/// differently when each core loads its own copy.
+#[test]
+fn a_plugin_that_fails_to_load_on_a_core_fails_the_test() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let script = format!(
+        "local path = '{}'
+        if io.open(path) then error('second load') end
+        io.open(path, 'w'):close()
+        function generate(ctx) return {{ url = 'http://{}/' }} end",
+        dir.path().join("loaded").display(),
+        server.addr
+    );
+    let test = prepare(TestConfig {
+        plugin: plugin(PluginType::Lua, script),
+        ..config(&[url(&server, "http")], None)
+    })
+    .unwrap();
+    let error = test.run(Hooks::default()).unwrap_err().to_string();
+    assert!(error.contains("second load"), "{error}");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_rejected_test_never_signals_readiness() {
+    let _alone = alone();
+    let (tx, rx) = flume::bounded(1);
+    let bad = TestConfig {
+        plugin: lua("{"),
+        ..config(&["http://127.0.0.1:9".into()], None)
+    };
+    assert!(run(bad, Hooks::new().ready(tx)).is_err());
+    assert_eq!(rx.recv(), Err(flume::RecvError::Disconnected));
+}
+
+#[test]
+fn event_log_names_the_protocol() {
+    let _alone = alone();
+    let server = recording::udp_echo();
+    let dir = tempfile::tempdir().unwrap();
+    run_clean(TestConfig {
+        event_log: Some(EventLogOutput {
+            output_dir: dir.path().join("new").to_str().unwrap().into(),
+            sample_rate: 1.0,
+        }),
+        ..config(
+            &[url(&server, "udp")],
+            Some(ProtocolConfig::Udp(Default::default())),
+        )
+    });
+    let log = std::fs::read(dir.path().join("new/events_core_0.arrow")).unwrap();
+    assert!(log.windows(6).any(|w| w == b"udpudp"));
+    assert!(!log.windows(4).any(|w| w == b"http"));
+}
+
+/// The log and the results classify status codes by the same threshold.
+#[test]
+fn event_log_uses_the_configured_error_threshold() {
+    let _alone = alone();
+    let server = recording::http(); // always answers 200
+    for (threshold, is_error) in [(200, true), (201, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let test = TestConfig {
+            error_status_threshold: threshold,
+            event_log: Some(EventLogOutput {
+                output_dir: dir.path().to_str().unwrap().into(),
+                sample_rate: 1.0,
+            }),
+            ..config(&[url(&server, "http")], None)
+        };
+        let result = run(test, Hooks::default()).unwrap();
+        assert_eq!(result.total_errors > 0, is_error);
+
+        let file = std::fs::File::open(dir.path().join("events_core_0.arrow")).unwrap();
+        let mut rows = 0;
+        for batch in StreamReader::try_new(file, None).unwrap() {
+            let batch = batch.unwrap();
+            let column = batch.column_by_name("is_error").unwrap();
+            let column = column.as_any().downcast_ref::<BooleanArray>().unwrap();
+            assert!(column.iter().all(|v| v == Some(is_error)), "{threshold}");
+            rows += batch.num_rows();
+        }
+        assert!(rows > 0);
+    }
+}
+
+/// Both HTTP clients, the usual one and the one behind a bandwidth limit,
+/// accept what validation accepts.
+#[test]
+fn http_targets_may_need_normalization() {
+    let _alone = alone();
+    for bandwidth_limit_bps in [None, Some(1_000_000_000)] {
+        let server = recording::http();
+        // Full-width digits, which mean 127.
+        let target = format!(
+            "http://\u{ff11}\u{ff12}\u{ff17}.0.0.1:{}/",
+            server.addr.port()
+        );
+        run_clean(TestConfig {
+            bandwidth_limit_bps,
+            ..config(&[target], None)
+        });
+        assert!(!server.requests().is_empty());
+    }
+}
+
+#[test]
+fn hooks_connect_the_caller_to_the_test() {
+    let _alone = alone();
+    let server = recording::http();
+    let (command_tx, command_rx) = flume::unbounded();
+    let (ready_tx, ready_rx) = flume::bounded(1);
+    let (seen_tx, seen_rx) = flume::unbounded();
+    let progress_tx = seen_tx.clone();
+
+    // Stop the test from inside, once it has reported progress.
+    let hooks = Hooks::new()
+        .commands(command_rx)
+        .ready(ready_tx)
+        .pushed_signals(move || {
+            let _ = seen_tx.send("signals");
+            vec![("load".into(), 1.0)]
+        })
+        .on_progress(move |_| {
+            let _ = progress_tx.send("progress");
+            let _ = command_tx.send(WorkerCommand::Stop);
+        });
+    let started = std::time::Instant::now();
+    let long = TestConfig {
+        duration: Duration::from_secs(60),
+        ..config(&[url(&server, "http")], None)
+    };
+    run(long, hooks).unwrap();
+
+    assert!(started.elapsed() < Duration::from_secs(30), "stop ignored");
+    assert_eq!(ready_rx.recv(), Ok(()));
+    let seen: Vec<_> = seen_rx.drain().collect();
+    assert!(seen.contains(&"signals") && seen.contains(&"progress"));
+}
+
+#[test]
+fn a_ready_test_waits_for_the_go_ahead() {
+    let _alone = alone();
+    let server = recording::http();
+    let start = |gate, commands| {
+        let test = config(&[url(&server, "http")], None);
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let run = std::thread::spawn(move || {
+            let hooks = Hooks::new()
+                .ready(ready_tx)
+                .start_gate(gate)
+                .commands(commands);
+            run(test, hooks)
+        });
+        ready_rx.recv().unwrap();
+        run
+    };
+
+    // Closing the gate or stopping the test: no load.
+    let (gate_tx, gate_rx) = flume::bounded(1);
+    let cancelled = start(gate_rx, flume::unbounded().1);
+    drop(gate_tx);
+    let error = cancelled.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("cancelled before it started"), "{error}");
+    let (_gate_tx, gate_rx) = flume::bounded(1);
+    let (command_tx, command_rx) = flume::unbounded();
+    let stopped = start(gate_rx, command_rx);
+    command_tx.send(WorkerCommand::Stop).unwrap();
+    let error = stopped.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("stopped before"), "{error}");
+    assert!(server.requests().is_empty());
+
+    let (gate_tx, gate_rx) = flume::bounded(1);
+    let started = start(gate_rx, flume::unbounded().1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(server.requests().is_empty(), "load before the go-ahead");
+    gate_tx.send(()).unwrap();
+    let result = started.join().unwrap().unwrap();
+    // The wait is not part of the test.
+    assert!(result.total_requests >= 8, "{result:?}");
+    assert!(result.duration <= Duration::from_secs(1));
+}
+
+#[test]
+fn windows_and_final_histograms_agree_with_the_totals() {
+    let _alone = alone();
+    let server = recording::http();
+    let (window_tx, window_rx) = flume::unbounded();
+    let (drain_tx, drain_rx) = flume::bounded(1);
+    let hooks = Hooks::new()
+        .on_window(move |window, measured| {
+            let _ = window_tx.send((
+                window.total_requests(),
+                window.histogram().len(),
+                measured.total_requests(),
+            ));
+        })
+        .on_drain(move || drain_tx.send(()).unwrap());
+    let result = run(config(&[url(&server, "http")], None), hooks).unwrap();
+    assert_eq!(drain_rx.try_recv(), Ok(()));
+    let histograms = &result.histograms;
+    assert_eq!(histograms.response_time.len(), result.total_requests);
+    assert_eq!(histograms.service_time.len(), result.total_requests);
+    let windows: Vec<_> = window_rx.drain().collect();
+    assert!(!windows.is_empty());
+    let mut seen = 0;
+    for (requests, samples, measured) in windows {
+        assert_eq!(requests, samples);
+        seen += requests;
+        assert_eq!(measured, seen, "there is no warmup");
+    }
+    assert!(seen > 0 && seen <= result.total_requests);
+}
+
+/// The threshold is about HTTP status codes. A DNS response code is reported in
+/// the same field, but means something else: that a name does not exist is a valid
+/// answer.
+#[test]
+fn the_http_error_threshold_does_not_apply_to_other_protocols() {
+    let _alone = alone();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = format!("dns://{}", socket.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut packet = [0; 512];
+        while let Ok((n, from)) = socket.recv_from(&mut packet) {
+            packet[2] |= 0x80; // a response
+            packet[3] = 3; // no such name
+            let _ = socket.send_to(&packet[..n], from);
+        }
+    });
+    let options = DnsProtocolConfig {
+        domains: vec!["a.example".into()],
+        ..Default::default()
+    };
+    run_clean(TestConfig {
+        error_status_threshold: 3,
+        ..config(&[target], Some(ProtocolConfig::Dns(options)))
+    });
+}
+
+/// The rate controller has to tell a target that hangs from an idle one.
+#[test]
+fn requests_in_flight_are_known_while_nothing_completes() {
+    let _alone = alone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    let (seen_tx, seen_rx) = flume::unbounded();
+    let hooks = Hooks::new().on_progress(move |update| {
+        let window = &update.window;
+        let _ = seen_tx.send((window.in_flight, window.latency_p99_ns));
+    });
+    let hanging = TestConfig {
+        duration: Duration::from_secs(2),
+        drain_timeout: Some(Duration::from_millis(100)),
+        rate: RateConfig::Static { rps: 50.0 },
+        ..config(&[target], None)
+    };
+    run(hanging, hooks).unwrap();
+    let (in_flight, latency) = seen_rx.drain().last().unwrap();
+    assert!(in_flight.unwrap() > 20, "{in_flight:?}");
+    assert_eq!(latency, None);
+}

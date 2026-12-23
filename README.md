@@ -26,7 +26,7 @@ Mode](#distributed-mode) below.
 
 ## Building
 
-Requires Rust 1.75+ and Linux kernel 5.6+ (for io_uring).
+Requires Rust 1.89+ and Linux kernel 5.6+ (for io_uring).
 
 ```
 cargo build --release
@@ -55,10 +55,18 @@ to each agent's CPU core count and aggregating metrics centrally.
 
 ### Running agents
 
+An agent runs whatever its leader sends, plugins included, so it only accepts
+others than programs on its own machine if they have a token or a certificate.
+Create a token once and copy it to every machine that takes part:
+
+```
+(umask 077; openssl rand -hex 32 > netanvil.token)
+```
+
 Start an agent on each worker machine:
 
 ```
-netanvil-cli agent --listen 0.0.0.0:9090
+netanvil-cli agent --listen 9090 --agent-token-file netanvil.token
 ```
 
 Agents expose an HTTP control API and wait for instructions from the leader.
@@ -69,14 +77,14 @@ and `--cores N` to limit the number of I/O worker cores (0 = auto-detect).
 
 ```
 netanvil-cli leader \
-  --workers 10.0.0.2:9090,10.0.0.3:9090 \
+  --workers 10.0.0.2:9090,10.0.0.3:9090 --agent-token-file netanvil.token \
   --url https://target.example.com \
   --rps 5000 --duration 60s
 ```
 
 The leader discovers agents, pushes the test configuration, and prints
 aggregated results when the test finishes. All rate-control modes (static,
-step, pid, ramp, adaptive) work the same as in single-node mode — the leader
+step, adaptive) work the same as in single-node mode — the leader
 runs the controller and distributes the resulting rate across agents each tick.
 
 ### Running as a daemon (server mode)
@@ -84,21 +92,26 @@ runs the controller and distributes the resulting rate across agents each tick.
 For repeated or API-driven tests, run the leader as a long-lived server:
 
 ```
-netanvil-cli server --workers 10.0.0.2:9090,10.0.0.3:9090
+netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 \
+  --agent-token-file netanvil.token --api-token-file api.token
 ```
+
+`api.token` is made in the same way and is for those who may submit tests.
+Without it, the API is only available on the machine of the leader.
 
 Submit tests via the HTTP API:
 
 ```
 curl -X POST http://leader:8080/tests \
+  -H "Authorization: Bearer $(cat api.token)" \
   -H 'Content-Type: application/json' \
-  -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"mode":"static","rps":5000}}'
+  -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"type":"Static","rps":5000}}'
 ```
 
 The server queues tests and runs them sequentially. While a test is running you
 can poll progress, push external signals, freeze/release the rate, or update
 controller parameters through the REST API. See `GET /tests/{id}/metrics` for
-live per-node breakdowns.
+live totals, and `GET /metrics/prometheus` for a per-node breakdown.
 
 Key API endpoints:
 
@@ -117,29 +130,56 @@ Key API endpoints:
 
 ### mTLS
 
-For production deployments, agent–leader communication can be secured with
-mutual TLS:
+A token is sent unencrypted, so whoever can listen on the network can use it. All
+agents share it, so one that was taken over can control the others. Where that
+matters, use mutual TLS instead of it, or in addition:
 
 ```
-# Agent
-netanvil-cli agent --listen 0.0.0.0:9090 \
-  --tls-ca ca.pem --tls-cert agent.pem --tls-key agent-key.pem
+# A CA, certificates for a leader, and for an agent at each of these addresses
+scripts/gen-certs.sh certs 10.0.0.2
+scripts/gen-certs.sh certs 10.0.0.3
+
+# Agent at 10.0.0.2
+netanvil-cli agent --listen 9090 --trusted-san leader \
+  --tls-ca certs/ca.crt --tls-cert certs/agent-10.0.0.2.crt --tls-key certs/agent-10.0.0.2.key
 
 # Leader
-netanvil-cli leader --workers 10.0.0.2:9090 \
-  --tls-ca ca.pem --tls-cert leader.pem --tls-key leader-key.pem \
+netanvil-cli leader --workers 10.0.0.2:9090,10.0.0.3:9090 \
+  --tls-ca certs/ca.crt --tls-cert certs/leader.crt --tls-key certs/leader.key \
   --url https://target.example.com --rps 1000 --duration 30s
 ```
+
+Copy to each machine only what it needs:
+
+| Machine | Files |
+|---|---|
+| Agent at 10.0.0.2 | `ca.crt`, `agent-10.0.0.2.crt`, `agent-10.0.0.2.key` |
+| Leader | `ca.crt`, `leader.crt`, `leader.key` |
+| Nobody else | `ca.key`, which can make a leader of anybody. Keep it in a safe place, it is needed to add agents |
+
+To add an agent later, run the script again in the same directory with the names
+and addresses of that agent. The other machines keep their files. If an agent can
+be reached by several names, give all of them in one run. With `--new-ca` the
+script replaces everything, after which every machine needs new files; the old
+ones are kept in a subdirectory.
+
+Without TLS, everything in a test is readable on the way to the agents. That
+includes `Authorization` headers and Redis passwords for the target.
+
+The API of `leader-server` has the same options with the prefix `--api-tls-`.
+See [Security](docs/architecture.md#security) for who can do what, tokens for
+Prometheus, and what submitted tests may contain.
 
 ### Rate distribution
 
 Each control-loop tick the leader computes a new target RPS (via the configured
-rate controller) and splits it across agents weighted by core count. For
+rate controller) and splits it across agents weighted by the I/O workers they run. For
 example, three agents with 4, 8, and 4 cores receiving a total target of
 1000 RPS would get 250, 500, and 250 RPS respectively.
 
-If an agent becomes unreachable it is marked failed and excluded from future
-ticks. The remaining agents absorb its share of the load.
+An agent that cannot keep up gets less, and the others more. If an agent stops
+answering for about three control intervals, the remaining agents absorb its
+share of the load, and the test is reported as failed together with its result.
 
 ## Documentation
 

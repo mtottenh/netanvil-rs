@@ -3,8 +3,13 @@
 //! These live in netanvil-types so that plugin crates can implement conversion
 //! traits for `DnsRequestSpec` without depending on the executor.
 
+use std::fmt;
 use std::net::SocketAddr;
+use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
+use crate::parse::ParseError;
 use crate::request::ProtocolSpec;
 
 /// Protocol-specific request specification for DNS load testing.
@@ -26,8 +31,9 @@ pub struct DnsRequestSpec {
 
 impl ProtocolSpec for DnsRequestSpec {}
 
-/// DNS query record types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// DNS query record types. Serialized as the record type name (`"AAAA"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum DnsQueryType {
     #[default]
     A, // 1
@@ -74,5 +80,37 @@ impl DnsQueryType {
             "ANY" => Some(Self::ANY),
             _ => None,
         }
+    }
+}
+
+impl fmt::Display for DnsQueryType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Variant names are the record type names.
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl FromStr for DnsQueryType {
+    type Err = ParseError;
+    fn from_str(s: &str) -> Result<Self, ParseError> {
+        Self::from_str_name(s).ok_or_else(|| {
+            ParseError(format!(
+                "unknown DNS query type '{s}' (expected A, AAAA, MX, CNAME, TXT, NS, SOA, PTR, \
+                 SRV or ANY)"
+            ))
+        })
+    }
+}
+
+impl TryFrom<String> for DnsQueryType {
+    type Error = ParseError;
+    fn try_from(s: String) -> Result<Self, ParseError> {
+        s.parse()
+    }
+}
+
+impl From<DnsQueryType> for String {
+    fn from(t: DnsQueryType) -> Self {
+        t.to_string()
     }
 }

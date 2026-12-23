@@ -1,87 +1,67 @@
 use anyhow::{Context, Result};
 
-use netanvil_api::AgentServer;
+use netanvil_agent::AgentServer;
+use netanvil_core::isolation::{self, CoreLayout};
 
-/// Parse a listen address string into a bind address.
-/// Accepts either a bare port ("9090") or addr:port ("10.0.0.2:9090").
-fn parse_listen_addr(listen: &str) -> String {
-    if listen.contains(':') {
-        listen.to_string()
-    } else {
-        format!("0.0.0.0:{listen}")
-    }
-}
+use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     listen: String,
     node_id: Option<String>,
     cores: usize,
-    tls_ca: Option<String>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
     metrics_port: Option<u16>,
-    trusted_san: Vec<String>,
+    access: AgentAccess,
+    metrics_access: MetricsAccess,
+    exposure: Exposure,
     isolate_cpus: bool,
 ) -> Result<()> {
-    let bind_addr = parse_listen_addr(&listen);
+    let artifact_dir = exposure.artifact_dir()?;
+    let metrics_token = metrics_access.load()?;
+    let has_metrics_token = metrics_token.is_some();
+    let access = access.load(exposure, metrics_token.clone())?;
 
-    // Reset affinity before auto-detecting cores. A previous --isolate-cpus
-    // run may have migrated PID 1 to a single housekeeping core, and child
-    // processes inherit that restricted mask.
-    netanvil_core::isolation::reset_affinity();
+    // Before auto-detecting cores: a previous --isolate-cpus run may have
+    // confined PID 1, and therefore this process, to one housekeeping core.
+    isolation::undo_inherited_shield();
 
     let cores = if cores == 0 {
         // Auto-detect: use the I/O worker count (available - 2 reserved for
         // timer + housekeeping), matching what the engine actually uses.
         // This is what gets reported via /info and used by the leader for
         // weight computation and semaphore sizing.
-        std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(2).max(1))
-            .unwrap_or(1)
+        isolation::default_worker_count()
     } else {
         cores
     };
 
-    let mut server = if let (Some(ca), Some(cert), Some(key)) = (tls_ca, tls_cert, tls_key) {
-        let tls = netanvil_types::TlsConfig {
-            ca_cert: ca,
-            cert,
-            key,
-        };
-        tracing::info!(addr = %bind_addr, cores, node_id = node_id.as_deref().unwrap_or("-"), version = crate::VERSION, "starting agent (mTLS)");
-        AgentServer::with_tls(&bind_addr, cores, node_id, &tls)
-            .context(format!("failed to start mTLS agent on {bind_addr}"))?
-    } else {
-        tracing::info!(addr = %bind_addr, cores, node_id = node_id.as_deref().unwrap_or("-"), version = crate::VERSION, "starting agent (plain HTTP)");
-        AgentServer::new(&bind_addr, cores, node_id)
-            .context(format!("failed to start agent on {bind_addr}"))?
-    };
+    tracing::info!(
+        cores,
+        node_id = node_id.as_deref().unwrap_or("-"),
+        version = crate::VERSION,
+        "starting agent"
+    );
+    let mut server = AgentServer::with_access(&listen, cores, node_id, access.clone())
+        .map_err(|e| explain(Kind::Agent, &listen, e))?;
+    announce(Kind::Agent, &listen, server.local_addr()?, &access);
 
     if let Some(port) = metrics_port {
-        server.set_metrics_port(port);
+        let addr = server
+            .serve_metrics(&port.to_string(), metrics_token)
+            .context(format!("failed to serve metrics on port {port}"))?;
+        MetricsAccess::announce(addr, has_metrics_token);
     }
 
-    if !trusted_san.is_empty() {
-        server.set_trusted_sans(trusted_san);
+    if let Some(dir) = artifact_dir {
+        server.set_artifact_dir(dir);
     }
 
     if isolate_cpus {
-        let available = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let num_io = cores;
-        let timer_core = 0usize;
-        let io_core_start = 1usize;
-        let misc_core = if available > num_io + 1 {
-            num_io + 1
-        } else {
-            0
-        };
-        if misc_core != timer_core {
-            let hot_cores: Vec<usize> = std::iter::once(timer_core)
-                .chain(io_core_start..io_core_start + num_io)
-                .collect();
-            let shield = netanvil_core::isolation::shield_hot_cores(&hot_cores, misc_core);
+        // The engine uses the same layout for its threads.
+        let layout = CoreLayout::new(&isolation::allowed_cpus(), cores);
+        if let Some(misc_core) = layout.coordinator {
+            let hot_cores = layout.hot_cpus();
+            let shield = isolation::shield_hot_cores(&hot_cores, misc_core);
             tracing::info!(
                 migrated = shield.migrated,
                 skipped = shield.skipped,
@@ -91,14 +71,9 @@ pub fn run(
                 "shielded hot cores from system threads"
             );
         } else {
-            tracing::debug!(
-                available,
-                "skipping CPU isolation (not enough cores for dedicated housekeeping)"
-            );
+            tracing::debug!("skipping CPU isolation (not enough cores for dedicated housekeeping)");
         }
     }
 
-    server.run(); // blocks until Ctrl+C
-
-    Ok(())
+    server.run().context("the agent cannot continue") // blocks until Ctrl+C
 }

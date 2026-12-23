@@ -17,15 +17,19 @@ impl ProtocolSpec for HttpRequestSpec {}
 /// Context for a single request, created by the worker scheduling loop.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
-    /// Unique request ID (partitioned by core: core_id * MAX + sequence)
+    /// Unique among the requests of one test on one node. The workers take
+    /// turns (`sequence * workers + core_id`), so use `core_id` to tell them
+    /// apart rather than deriving it from this.
     pub request_id: u64,
     /// When this request SHOULD have been sent (for coordinated omission tracking)
     pub intended_time: Instant,
-    /// When the timer thread sent the Fire event (after precision_sleep_sync).
+    /// When the timer thread dispatched the request to the I/O worker.
     pub sent_time: Instant,
-    /// When the I/O worker dequeued the fire event from the channel.
+    /// When the I/O worker took the request from its channel.
     pub actual_time: Instant,
-    /// When generate+transform completed, just before the async task was spawned.
+    /// When the request task started executing. Everything before this point is
+    /// client-side delay. During `generate` and `transform`, which run earlier,
+    /// this equals `actual_time`.
     pub dispatch_time: Instant,
     /// Which core is executing this request
     pub core_id: usize,
@@ -77,6 +81,7 @@ pub struct TimingBreakdown {
     pub tls_handshake: Duration,
     pub time_to_first_byte: Duration,
     pub content_transfer: Duration,
+    /// Service time: from the start of execution to completion.
     pub total: Duration,
 }
 
@@ -89,6 +94,11 @@ pub enum ExecutionError {
     #[error("request timed out")]
     Timeout,
 
+    /// The request timed out, and there is a likelier cause than a slow
+    /// target, for instance a reply whose end was never recognised.
+    #[error("request timed out: {0}")]
+    TimedOut(String),
+
     #[error("HTTP error: {0}")]
     Http(String),
 
@@ -98,6 +108,59 @@ pub enum ExecutionError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    /// The load generator itself could not issue the request. Says nothing
+    /// about the target.
+    #[error("client-side failure: {0}")]
+    Client(#[from] ClientError),
+
     #[error("{0}")]
     Other(String),
+}
+
+impl ExecutionError {
+    /// Whether the request ran into its time limit, whatever is known about the
+    /// cause.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout | Self::TimedOut(_))
+    }
+
+    /// Whether the client is to blame: the request failed before any of it
+    /// reached the target, spent most of its time not getting there
+    /// (`PoolExhausted`), or was not given the time to be answered (`GaveUp`).
+    ///
+    /// Such a request has no response latency. `timing.total` only says how
+    /// long the failure took to detect, so recording it in a latency histogram
+    /// would make an overloaded client or a dead target look fast.
+    ///
+    /// [Timeouts](Self::is_timeout) are not included because they can also
+    /// strike after the request was sent; consumers already have to keep timeouts out of histograms.
+    pub fn failed_before_send(&self) -> bool {
+        matches!(self, Self::Connect(_) | Self::Tls(_) | Self::Client(_))
+    }
+}
+
+/// Reasons the load generator could not issue a request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClientError {
+    /// The request timed out while every connection the pool may open was busy,
+    /// or shortly after it finally got one.
+    #[error("connection pool exhausted (all {limit} in use)")]
+    PoolExhausted { limit: usize },
+
+    /// The request was sent, but had to make room for another before the reply
+    /// arrived. The reply may well have been on its way.
+    #[error("too many requests waiting, gave up on the reply after {after:.1?}")]
+    GaveUp { after: Duration },
+
+    /// No free local port (or local address) for a new connection.
+    #[error("local ports exhausted: {0}")]
+    PortsExhausted(String),
+
+    /// The process or system file descriptor limit was reached.
+    #[error("file descriptors exhausted: {0}")]
+    FdsExhausted(String),
+
+    /// The request cannot be expressed in the selected protocol.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
 }

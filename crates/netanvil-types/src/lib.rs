@@ -3,53 +3,61 @@
 //! This crate defines the contracts between all other crates.
 //! It has no runtime dependency (no compio, no tokio).
 
-pub mod command;
 pub mod config;
 pub mod controller;
-pub mod distributed;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
 pub mod metrics;
 pub mod node;
+pub mod parse;
 pub mod redis_spec;
 pub mod request;
+pub mod signal;
+pub mod submission;
+pub mod target;
 pub mod tcp_spec;
 pub mod traits;
 pub mod udp_spec;
+mod validate;
+mod validation;
 
-pub use command::{ScheduledRequest, TimerCommand, WorkerCommand};
 pub use config::{
     BackoffConfig, BaselineMultiplier, BoundsConfig, CongestionAvoidanceConfig, ConnectionConfig,
-    ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig,
-    EventLogOutput, ExternalConstraintConfig, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
-    HttpVersion, IncreasePolicyConfig, InternalMetric, MetricRef, MissingSignalBehavior,
-    PluginConfig, PluginType, ProtocolConfig, RateChangeLimitsConfig, RateConfig,
-    ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
-    SignalDirection, SmootherConfig, TargetMetric, TestConfig, ThresholdConstraintConfig,
-    ThresholdSource, TlsConfig, WarmupConfig,
+    ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
+    DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
+    HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
+    MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
+    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
+    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
+    TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
-pub use distributed::{MetricsFetcher, NodeCommander, NodeDiscovery, RemoteMetrics};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
-    CpuAffinityCounters, HealthCounters, MetricsSnapshot, MetricsSummary, PacketCounterDeltas,
-    RateDecision, SaturationAssessment, SaturationInfo, TcpHealthCounters, TcpHealthSnapshot,
+    LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
+    SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
+pub use parse::ParseError;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,
+    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext,
+    TimingBreakdown,
 };
+pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use submission::SubmissionPolicy;
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
-    EventRecorder, HttpGenerator, HttpTransformer, MetricsCollector, NoopEventRecorder,
-    NoopPacketSource, PacketCounterSource, RateController, RequestExecutor, RequestGenerator,
-    RequestScheduler, RequestTransformer,
+    EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,
+    NoopEventRecorder, NoopPacketSource, PacketCounterSource, RateController, RequestExecutor,
+    RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
+pub use validation::{check_rps, MAX_RPS, MIN_RPS};
 
 #[cfg(test)]
 mod tests {
@@ -149,29 +157,6 @@ mod tests {
         assert_eq!(parsed.id, info.id);
         assert_eq!(parsed.cores, 8);
         assert_eq!(parsed.state, NodeState::Running);
-    }
-
-    #[test]
-    fn remote_metrics_serde_roundtrip() {
-        let m = RemoteMetrics {
-            node_id: NodeId("agent-1".into()),
-            current_rps: 500.0,
-            target_rps: 500.0,
-            total_requests: 10000,
-            total_errors: 5,
-            error_rate: 0.0005,
-            latency_p50_ms: 2.5,
-            latency_p90_ms: 8.0,
-            latency_p99_ms: 25.0,
-            timeout_count: 0,
-            in_flight_drops: 0,
-            in_flight_count: 0,
-            in_flight_capacity: 0,
-        };
-        let json = serde_json::to_string(&m).unwrap();
-        let parsed: RemoteMetrics = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.total_requests, 10000);
-        assert!((parsed.latency_p99_ms - 25.0).abs() < 0.01);
     }
 
     #[test]

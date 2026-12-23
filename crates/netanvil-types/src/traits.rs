@@ -4,6 +4,7 @@ use std::time::Instant;
 use crate::controller::{ControllerInfo, ControllerType};
 use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
+use crate::target::Targets;
 
 // ---------------------------------------------------------------------------
 // Hot-path traits: per-core, !Send, called at high frequency.
@@ -18,12 +19,47 @@ use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestCont
 ///
 /// Implementations: ConstantRateScheduler, PoissonScheduler
 pub trait RequestScheduler: Send {
-    /// Returns the next intended send time, or None if the test is done.
+    /// When the next request is due, without consuming it.
+    fn peek(&self) -> NextRequest;
+
+    /// Consume the next request and return its intended send time.
+    /// Returns `None` whenever [`peek`](Self::peek) reports `IdleUntil`.
     fn next_request_time(&mut self) -> Option<Instant>;
 
-    /// Update this core's target request rate.
-    fn update_rate(&mut self, rps: f64);
+    /// Change this core's target request rate as of `now`.
+    ///
+    /// The pending request moves accordingly, so callers must `peek` again.
+    /// A rate of 0 pauses the schedule. NaN, infinite and negative rates are
+    /// ignored; implementations must not panic on them.
+    fn update_rate(&mut self, rps: f64, now: Instant);
+
+    /// Give up on all requests due before `now`. Returns how many there were.
+    /// Implementations should not take time proportional to that number.
+    fn skip_overdue(&mut self, now: Instant) -> u64 {
+        let mut skipped = 0;
+        while matches!(self.peek(), NextRequest::At(t) if t < now) {
+            self.next_request_time();
+            skipped += 1;
+        }
+        skipped
+    }
 }
+
+/// Answer of [`RequestScheduler::peek`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextRequest {
+    /// The next request is due at this time.
+    At(Instant),
+    /// Nothing is due at the current rate: the schedule is paused, or the next
+    /// request would fall after its end. A rate change can still produce
+    /// requests until the given time (`None`: indefinitely).
+    IdleUntil(Option<Instant>),
+}
+
+/// Why a [`RequestGenerator`] produced no request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct GenerateError(pub String);
 
 /// Creates protocol-specific request specifications from context.
 ///
@@ -31,7 +67,11 @@ pub trait RequestScheduler: Send {
 pub trait RequestGenerator {
     type Spec: ProtocolSpec;
 
-    fn generate(&mut self, context: &RequestContext) -> Self::Spec;
+    /// Create the next request.
+    ///
+    /// On an error nothing is sent for this slot of the schedule. It is
+    /// counted as a generator error, apart from the errors of the target.
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError>;
 
     /// Called with the result of a completed request.
     ///
@@ -49,8 +89,8 @@ pub trait RequestGenerator {
         false
     }
 
-    /// Replace the target URLs mid-test. Default: no-op.
-    fn update_targets(&mut self, _targets: Vec<String>) {}
+    /// Replace the targets mid-test. Default: no-op.
+    fn update_targets(&mut self, _targets: Targets) {}
 }
 
 /// Modifies requests before execution.
@@ -76,6 +116,18 @@ pub trait RequestTransformer {
 /// mutability and return deltas since the last call.
 pub trait PacketCounterSource: Default {
     fn take_packet_deltas(&self) -> PacketCounterDeltas;
+
+    /// Declare every message still waiting for a reply lost.
+    ///
+    /// Called before the last `take_packet_deltas` of a test: no reply that
+    /// arrives later can be observed, so leaving those messages unaccounted
+    /// would hide a target that stopped answering. Must not count a message
+    /// again when its request ends afterwards.
+    fn flush_outstanding(&self) {}
+
+    /// Stop tracking the messages sent so far, so that what becomes of them is
+    /// not counted. Called when the warmup ends.
+    fn forget_outstanding(&self) {}
 }
 
 /// No-op packet counter source for protocols that don't track packet loss.
@@ -94,6 +146,10 @@ impl PacketCounterSource for NoopPacketSource {
 /// Takes `&self` because it is `Rc`-shared across concurrent spawned tasks
 /// on a single core. Uses interior mutability for connection pool state.
 ///
+/// Implementations report the time from the start of `execute` to completion
+/// as `TimingBreakdown::total`. Time spent waiting before `execute` runs is
+/// measured by the worker and must not be included.
+///
 /// Implementations: HttpExecutor (netanvil-http)
 pub trait RequestExecutor {
     type Spec: ProtocolSpec;
@@ -104,6 +160,18 @@ pub trait RequestExecutor {
         spec: &Self::Spec,
         context: &RequestContext,
     ) -> impl Future<Output = ExecutionResult>;
+
+    /// The targets of the test changed. Requests to other targets may still be
+    /// running; what the executor keeps open for later ones can be closed.
+    /// Every `execute` for a request made before the change has been polled at
+    /// least once by then.
+    fn update_targets(&self, _targets: &Targets) {}
+
+    /// At most `limit` calls of `execute` will run at once; `None` = unlimited.
+    /// Called before the first of them. Further requests are dropped, so an
+    /// executor that lets requests wait for something unlikely should stop that
+    /// before the limit is reached.
+    fn set_in_flight_limit(&self, _limit: Option<usize>) {}
 
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
@@ -118,7 +186,23 @@ pub trait RequestExecutor {
 /// Implementations: HdrMetricsCollector (netanvil-metrics)
 pub trait MetricsCollector {
     fn record(&self, result: &ExecutionResult);
+    /// Count a request that was never sent because `generate()` failed. It is
+    /// not a completed request: it must not affect request counts, error
+    /// counts or latencies.
+    fn record_generator_error(&self, error: &GenerateError);
+    /// Return everything recorded since the previous snapshot and start a new
+    /// window.
     fn snapshot(&self) -> MetricsSnapshot;
+    /// Count messages still waiting for a reply as lost, see
+    /// [`PacketCounterSource::flush_outstanding`]. Default: there are none.
+    fn flush_outstanding(&self) {}
+    /// Do not count what becomes of the messages sent so far, see
+    /// [`PacketCounterSource::forget_outstanding`]. Default: there are none.
+    fn forget_outstanding(&self) {}
+    /// Take back a snapshot whose contents have been consumed, so that its
+    /// buffers can be reused. Its histograms must already be empty, see
+    /// [`MetricsSnapshot::clear_histograms`]. Default: drop it.
+    fn recycle(&self, _spent: MetricsSnapshot) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -129,17 +213,23 @@ pub trait MetricsCollector {
 // ---------------------------------------------------------------------------
 
 impl RequestScheduler for Box<dyn RequestScheduler> {
+    fn peek(&self) -> NextRequest {
+        (**self).peek()
+    }
     fn next_request_time(&mut self) -> Option<Instant> {
         (**self).next_request_time()
     }
-    fn update_rate(&mut self, rps: f64) {
-        (**self).update_rate(rps)
+    fn skip_overdue(&mut self, now: Instant) -> u64 {
+        (**self).skip_overdue(now)
+    }
+    fn update_rate(&mut self, rps: f64, now: Instant) {
+        (**self).update_rate(rps, now)
     }
 }
 
 impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     type Spec = G::Spec;
-    fn generate(&mut self, context: &RequestContext) -> Self::Spec {
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError> {
         (**self).generate(context)
     }
     fn on_response(&mut self, result: &ExecutionResult) {
@@ -148,7 +238,7 @@ impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     fn wants_responses(&self) -> bool {
         (**self).wants_responses()
     }
-    fn update_targets(&mut self, targets: Vec<String>) {
+    fn update_targets(&mut self, targets: Targets) {
         (**self).update_targets(targets)
     }
 }
@@ -211,7 +301,7 @@ pub type HttpGenerator = dyn RequestGenerator<Spec = HttpRequestSpec>;
 pub type HttpTransformer = dyn RequestTransformer<Spec = HttpRequestSpec>;
 
 // ---------------------------------------------------------------------------
-// Control-plane trait: runs in coordinator, called at ~10-100Hz.
+// Control-plane trait: runs in coordinator, called once per control interval.
 // ---------------------------------------------------------------------------
 
 /// Pure computation: metrics summary in, rate decision out.
@@ -223,15 +313,12 @@ pub trait RateController {
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision;
     fn current_rate(&self) -> f64;
 
-    /// Override the target rate externally (e.g. from the control API).
-    /// The controller should adopt this as its new baseline.
-    /// Default: no-op (controller ignores external overrides).
-    fn set_rate(&mut self, _rps: f64) {}
-
-    /// Dynamically adjust the upper RPS bound.
-    /// Used by the Arbiter's progressive ceiling.
-    /// Default: no-op (controllers without max_rps ignore this).
-    fn set_max_rps(&mut self, _max_rps: f64) {}
+    /// Called when the coordinator stops holding the rate and hands control
+    /// back. `rps` is the rate the workers were actually running at.
+    /// Feedback controllers must continue from it instead of from the rate they
+    /// last chose. Default: no-op, for controllers whose schedule or fixed rate
+    /// stays authoritative.
+    fn resume_from(&mut self, _rps: f64) {}
 
     /// Return controller-specific state as key-value pairs for Prometheus.
     /// The distributed coordinator includes these in progress updates so
@@ -253,7 +340,6 @@ pub trait RateController {
     }
 
     /// Return the name of the binding constraint from the last tick.
-    /// Used by shadow validation to diagnose divergences between controllers.
     /// Default: None (controller doesn't track binding constraints).
     fn last_binding(&self) -> Option<&str> {
         None

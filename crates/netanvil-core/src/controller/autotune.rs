@@ -1,346 +1,662 @@
-//! Autotuning logic for PID rate controllers.
+//! Finding PI gains by measuring how the target responds.
 //!
-//! Provides the exploration state machine and Cohen-Coon gain computation.
-//! Used by the Arbiter's exploration phase for auto-tuning PID constraints.
-//!
-//! PID math (gain scheduling, PID state, step computation) lives in
-//! [`super::pid_math`] and is re-exported here for backwards compatibility.
+//! A [`StepTest`] runs near the setpoint, where the gains will be used: it holds
+//! the rate until the metric is steady, lowers the rate by one step, and records
+//! the response. Stepping down keeps the test safe. The response is described by
+//! a first-order lag with dead time ([`ProcessModel`]), and the SIMC rules turn
+//! that into gains ([`simc_gains`]).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use netanvil_types::{MetricsSummary, TargetMetric};
+use netanvil_types::POLICY_TICK;
 
-// Re-export PID math used by controllers and tests.
-pub use super::pid_math::{extract_metric, gain_schedule, GainMultipliers, PidState};
+use super::smoothing::median;
 
-// ---------------------------------------------------------------------------
-// Exploration state machine
-// ---------------------------------------------------------------------------
+/// Step in ln(rate): at least 14% down, up to 33% if the metric is noisy.
+const MIN_STEP: f64 = 0.15;
+const MAX_STEP: f64 = 0.40;
+/// Steady windows averaged to get the starting point: at least this many, and
+/// at least this long. A shorter look would take the slow end of an earlier
+/// change for steady.
+const BASELINE_SAMPLES: usize = 5;
+const BASELINE_SPAN: Duration = POLICY_TICK.saturating_mul(4);
+/// A noisy metric is averaged for longer, until the starting point is known this
+/// well relative to its value, or the samples run out.
+const BASELINE_ACCURACY: f64 = 0.03;
+const MAX_BASELINE_SAMPLES: usize = 60;
+/// The response is observed for at least this long, so that a few noisy windows
+/// do not pass for a complete one.
+const MIN_RESPONSE: Duration = POLICY_TICK.saturating_mul(4);
+/// The response is given at least this many control intervals, and this long.
+/// The test ends earlier if the response is complete.
+const MIN_INTERVALS: u32 = 12;
+const MIN_LIMIT: Duration = POLICY_TICK.saturating_mul(MIN_INTERVALS);
+/// ... and at least this many feedback delays, because it has to be seen to have
+/// ended.
+const MIN_DELAYS: u32 = 3;
+/// A response that has begun is followed for up to this many times the limit. An
+/// incomplete one hides both how strong and how slow the target reacts, and
+/// gains derived from it can be unstable.
+const MAX_EXTENSION: u32 = 4;
+/// Uncertainty of the response, relative to its size, that is good enough.
+const ACCURACY: f64 = 0.15;
+/// Limit of the change in ln(rate) that is derived from the fitted model alone.
+const MAX_CORRECTION: f64 = 0.2;
+/// Metric relative to target outside of which a test would not tell anything
+/// about the behaviour near the target, or would be unsafe to continue.
+const USEFUL_RANGE: std::ops::Range<f64> = 0.4..2.0;
 
-/// Per-metric data collected during the exploration phase.
-#[derive(Debug, Clone)]
-pub struct MetricExploration {
-    pub metric: TargetMetric,
-    pub target_value: f64,
-    pub baseline_measurements: Vec<f64>,
-    pub step_measurements: Vec<(u32, f64)>, // (tick_offset, value)
-    pub dead_time_detected: Option<u32>,    // tick when metric first moved
-}
-
-impl MetricExploration {
-    pub fn new(metric: TargetMetric, target_value: f64) -> Self {
-        Self {
-            metric,
-            target_value,
-            baseline_measurements: Vec::new(),
-            step_measurements: Vec::new(),
-            dead_time_detected: None,
-        }
-    }
-
-    pub fn baseline_mean(&self) -> f64 {
-        if self.baseline_measurements.is_empty() {
-            return 0.0;
-        }
-        self.baseline_measurements.iter().sum::<f64>() / self.baseline_measurements.len() as f64
-    }
-
-    pub fn noise_threshold(&self) -> f64 {
-        let mean = self.baseline_mean();
-        (mean * 0.05).max(1.0)
-    }
-}
-
-/// State of the exploration phase.
-#[derive(Debug)]
-pub enum ExplorationPhase {
-    /// Measuring baseline metric at reduced rate.
-    Baseline { start_tick: u32 },
-    /// Applied step, waiting for metric response.
-    StepResponse {
-        step_tick: u32,
-        baseline_rate: f64,
-        step_rate: f64,
-    },
-    /// Exploration complete — gains computed.
-    Complete,
-    /// Exploration failed — use conservative defaults.
-    Failed,
-}
-
-/// Result of computing gains from exploration data.
-#[derive(Debug, Clone, Copy)]
-pub struct ComputedGains {
+/// PID gains; see [`netanvil_types::GainsConfig`] for the law and units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gains {
     pub kp: f64,
     pub ki: f64,
     pub kd: f64,
-    pub dead_time_ticks: u32,
 }
 
-/// Manages the exploration phase for one or more metrics.
-pub struct ExplorationManager {
-    pub phase: ExplorationPhase,
-    pub metrics: Vec<MetricExploration>,
-    pub tick_count: u32,
-    pub control_interval: Duration,
-    pub autotune_duration: Duration,
-    pub initial_rps: f64,
+/// First-order-plus-dead-time description of how the metric follows the rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessModel {
+    /// Change of the metric, relative to its target, per change in ln(rate).
+    pub gain: f64,
+    /// Seconds.
+    pub time_constant: f64,
+    /// Seconds.
+    pub dead_time: f64,
 }
 
-impl ExplorationManager {
+/// What the controller itself adds to the loop, in seconds.
+#[derive(Debug, Clone, Copy)]
+pub struct LoopTiming {
+    pub interval: f64,
+    pub filter_time_constant: f64,
+    pub filter_dead_time: f64,
+}
+
+/// SIMC tuning for a PI controller, with the closed-loop time constant equal to
+/// the dead time (Skogestad's recommendation for a fast but robust loop: the
+/// plant's gain may be about three times higher before it becomes unstable).
+pub fn simc_gains(model: &ProcessModel, timing: &LoopTiming) -> Gains {
+    // Half rule: of two lags, half of the smaller one counts as dead time.
+    let slow = model.time_constant.max(timing.filter_time_constant);
+    let fast = model.time_constant.min(timing.filter_time_constant);
+    let lag = slow + fast / 2.0;
+    let dead = model.dead_time + timing.filter_dead_time + timing.interval + fast / 2.0;
+
+    let kp = lag / (model.gain * 2.0 * dead);
+    // The second term keeps slow, almost integrating plants from taking forever
+    // to remove an error.
+    let ki = (1.0 / (model.gain * 2.0 * dead)).max(kp / (8.0 * dead));
+    Gains { kp, ki, kd: 0.0 }
+}
+
+/// Gains to use when nothing is known but the `dead_time` of the target: they
+/// assume that it reacts strongly.
+pub fn fallback_gains(dead_time: Duration, timing: &LoopTiming) -> Gains {
+    let model = ProcessModel {
+        gain: 5.0,
+        time_constant: 0.0,
+        dead_time: dead_time.as_secs_f64(),
+    };
+    simc_gains(&model, timing)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    /// Keep going; the rate must be this for the next window.
+    Running {
+        rate: f64,
+    },
+    Done(ProcessModel),
+    /// Something else changed the rate or the data stopped. Worth a retry.
+    Interrupted(&'static str),
+    /// The target cannot be identified this way.
+    Failed(&'static str),
+}
+
+enum Stage {
+    Baseline {
+        /// Windows ending before this may still show an earlier rate.
+        valid_from: Instant,
+        values: Vec<f64>,
+    },
+    Stepping {
+        since: Instant,
+    },
+    Response {
+        since: Instant,
+        /// Seconds since the step, and response in the expected direction.
+        points: Vec<(f64, f64)>,
+    },
+}
+
+pub struct StepTest {
+    base_rate: f64,
+    step: f64,
+    /// +1 if the metric rises with the rate, -1 if it falls.
+    sign: f64,
+    interval: Duration,
+    limit: Duration,
+    base: f64,
+    noise: f64,
+    /// Standard error of `base`.
+    base_error: f64,
+    stage: Stage,
+}
+
+impl StepTest {
     pub fn new(
-        metrics: Vec<MetricExploration>,
-        initial_rps: f64,
-        autotune_duration: Duration,
-        control_interval: Duration,
+        rate: f64,
+        rises_with_rate: bool,
+        now: Instant,
+        delay: Duration,
+        interval: Duration,
+        limit: Duration,
     ) -> Self {
         Self {
-            phase: ExplorationPhase::Baseline { start_tick: 0 },
-            metrics,
-            tick_count: 0,
-            control_interval,
-            autotune_duration,
-            initial_rps,
+            base_rate: rate,
+            step: 0.0,
+            sign: if rises_with_rate { 1.0 } else { -1.0 },
+            interval,
+            limit: limit
+                .max(interval * MIN_INTERVALS)
+                .max(delay * MIN_DELAYS)
+                .max(MIN_LIMIT),
+            base: 0.0,
+            noise: 0.0,
+            base_error: 0.0,
+            stage: Stage::Baseline {
+                valid_from: now + delay,
+                values: Vec::new(),
+            },
         }
     }
 
-    /// Returns exploration progress as a fraction [0.0, 1.0].
-    pub fn exploration_progress(&self) -> f64 {
-        let total_ticks = if self.control_interval.as_secs_f64() > 0.0 {
-            (self.autotune_duration.as_secs_f64() / self.control_interval.as_secs_f64()) as u32
-        } else {
-            1
-        };
-        if total_ticks == 0 {
-            return 1.0;
+    /// How long the response has been waited for.
+    pub fn waited(&self, now: Instant) -> Duration {
+        match self.stage {
+            Stage::Response { since, .. } => now.duration_since(since),
+            _ => Duration::ZERO,
         }
-        (self.tick_count as f64 / total_ticks as f64).min(1.0)
     }
 
-    /// Returns the rate to use this tick, or None if exploration is done.
-    pub fn tick(&mut self, summary: &MetricsSummary) -> Option<f64> {
-        self.tick_count += 1;
+    /// The rate at which the test started, near the setpoint.
+    pub fn base_rate(&self) -> f64 {
+        self.base_rate
+    }
 
-        // Read current values for all metrics
-        let values: Vec<f64> = self
-            .metrics
-            .iter()
-            .map(|m| extract_metric(&m.metric, summary))
-            .collect();
+    /// The rate that meets the target according to `model`. The metric was close
+    /// to the target at the start, so this is a small correction.
+    pub fn target_rate(&self, model: &ProcessModel) -> f64 {
+        let correction = self.sign * (1.0 - self.base) / model.gain;
+        self.base_rate * correction.clamp(-MAX_CORRECTION, MAX_CORRECTION).exp()
+    }
 
-        match &self.phase {
-            ExplorationPhase::Baseline { start_tick } => {
-                let start_tick = *start_tick;
-                // Collect baseline at 50% of initial rate
-                for (i, &val) in values.iter().enumerate() {
-                    self.metrics[i].baseline_measurements.push(val);
+    fn test_rate(&self) -> f64 {
+        self.base_rate * (-self.step).exp()
+    }
+
+    /// Whether the rate has been stepped yet.
+    pub fn has_stepped(&self) -> bool {
+        !matches!(self.stage, Stage::Baseline { .. })
+    }
+
+    /// Process one window: `rate` was applied during it and `value` is the raw
+    /// metric relative to its target, if it was measured.
+    pub fn observe(&mut self, now: Instant, rate: f64, value: Option<f64>) -> Progress {
+        if value.is_some_and(|v| v >= USEFUL_RANGE.end) {
+            return Progress::Interrupted("the metric rose far above the target");
+        }
+        let at = |wanted: f64| (rate / wanted - 1.0).abs() < 0.01;
+
+        if let Stage::Stepping { since } = self.stage {
+            if at(self.test_rate()) {
+                // The rate has been in effect since the start of this window.
+                self.stage = Stage::Response {
+                    since: now.checked_sub(self.interval).unwrap_or(now),
+                    points: Vec::new(),
+                };
+            } else if now.duration_since(since) > self.interval * 5 {
+                return Progress::Interrupted("the test rate was not reached");
+            }
+        }
+
+        let test_rate = self.test_rate();
+        match &mut self.stage {
+            Stage::Stepping { .. } => Progress::Running { rate: test_rate },
+            Stage::Baseline { valid_from, values } => {
+                if !at(self.base_rate) {
+                    return Progress::Interrupted("the rate was changed during the test");
                 }
-
-                let baseline_ticks = self.baseline_duration_ticks();
-                if self.tick_count - start_tick >= baseline_ticks {
-                    let baseline_rate = self.initial_rps * 0.5;
-                    let step_rate = self.initial_rps;
-
-                    tracing::info!(
-                        baseline_rate,
-                        step_rate,
-                        tick = self.tick_count,
-                        "autotuning: baseline complete, applying step"
-                    );
-
-                    self.phase = ExplorationPhase::StepResponse {
-                        step_tick: self.tick_count,
-                        baseline_rate,
-                        step_rate,
-                    };
-                    Some(step_rate)
-                } else {
-                    Some(self.initial_rps * 0.5)
+                if now > *valid_from {
+                    values.extend(value);
+                }
+                // Not a single noisy window, but several.
+                let latest = &values[values.len().saturating_sub(3)..];
+                if latest.len() == 3 && median(latest.iter().copied()) < USEFUL_RANGE.start {
+                    return Progress::Interrupted("the metric fell far below the target");
+                }
+                let span = BASELINE_SPAN.as_secs_f64() / self.interval.as_secs_f64();
+                let wanted = BASELINE_SAMPLES.max(span.ceil() as usize);
+                let steady = values.len() >= wanted && {
+                    let (mean, dev) = mean_and_dev(values);
+                    let part = values.len() / 3 + 1;
+                    let drift = mean_and_dev(&values[values.len() - part..]).0
+                        - mean_and_dev(&values[..part]).0;
+                    self.base = mean;
+                    self.noise = dev;
+                    self.base_error = dev / (values.len() as f64).sqrt();
+                    // The noise that is left in the difference of two averages.
+                    let expected = dev * (2.0 * (2.0 / part as f64).sqrt()).min(1.0);
+                    mean > 0.0 && drift.abs() <= (0.02 * mean).max(expected)
+                };
+                let accurate = self.base_error <= BASELINE_ACCURACY * self.base
+                    || values.len() >= wanted.max(MAX_BASELINE_SAMPLES);
+                if values.len() >= wanted && !steady {
+                    // The oldest value is the first to describe the past.
+                    values.remove(0);
+                }
+                if steady && accurate {
+                    self.step = (8.0 * self.noise / self.base).clamp(MIN_STEP, MAX_STEP);
+                    self.stage = Stage::Stepping { since: now };
+                    let rate = self.test_rate();
+                    return Progress::Running { rate };
+                }
+                let patience = self
+                    .limit
+                    .max(self.interval * 2 * MAX_BASELINE_SAMPLES as u32);
+                if now.saturating_duration_since(*valid_from) > patience {
+                    return Progress::Failed("the metric does not settle at a constant rate");
+                }
+                Progress::Running {
+                    rate: self.base_rate,
                 }
             }
-
-            ExplorationPhase::StepResponse {
-                step_tick,
-                baseline_rate: _,
-                step_rate: _,
-            } => {
-                let step_tick = *step_tick;
-
-                for (i, &val) in values.iter().enumerate() {
-                    let tick_offset = self.tick_count - step_tick;
-                    self.metrics[i].step_measurements.push((tick_offset, val));
-
-                    // Detect dead time: metric moves beyond noise threshold from baseline
-                    if self.metrics[i].dead_time_detected.is_none() {
-                        let baseline = self.metrics[i].baseline_mean();
-                        let threshold = self.metrics[i].noise_threshold();
-                        if (val - baseline).abs() > threshold {
-                            self.metrics[i].dead_time_detected = Some(tick_offset);
-                        }
-                    }
+            Stage::Response { since, points } => {
+                if !at(test_rate) {
+                    return Progress::Interrupted("the rate was changed during the test");
                 }
-
-                let max_step_ticks = self.step_duration_ticks();
-                let elapsed = self.tick_count - step_tick;
-
-                // Check if all metrics have settled
-                let settled = self.metrics.iter().all(|m| {
-                    m.step_measurements.len() >= 3 && {
-                        let recent: Vec<f64> = m
-                            .step_measurements
-                            .iter()
-                            .rev()
-                            .take(3)
-                            .map(|(_, v)| *v)
-                            .collect();
-                        let spread = recent.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-                            - recent.iter().cloned().fold(f64::INFINITY, f64::min);
-                        spread < m.noise_threshold()
-                    }
-                });
-
-                if elapsed >= max_step_ticks || settled {
-                    self.phase = ExplorationPhase::Complete;
-                    None
-                } else {
-                    Some(self.initial_rps)
+                let elapsed = now.duration_since(*since);
+                if let Some(v) = value {
+                    points.push((elapsed.as_secs_f64(), self.sign * (self.base - v)));
                 }
+                self.judge(elapsed)
+                    .unwrap_or(Progress::Running { rate: test_rate })
             }
-
-            ExplorationPhase::Complete | ExplorationPhase::Failed => None,
         }
     }
 
-    /// Compute gains for a specific metric after exploration completes.
-    pub fn compute_gains_for(&self, metric_idx: usize) -> ComputedGains {
-        let m = &self.metrics[metric_idx];
-        let baseline_value = m.baseline_mean();
-        let baseline_rate = self.initial_rps * 0.5;
-        let step_rate = self.initial_rps;
-
-        let final_value = m
-            .step_measurements
-            .last()
-            .map(|(_, v)| *v)
-            .unwrap_or(baseline_value);
-
-        let delta_metric = final_value - baseline_value;
-        let delta_rate = step_rate - baseline_rate;
-
-        // System gain K = delta_metric / delta_rate
-        let system_gain = if delta_rate.abs() > 1.0 {
-            delta_metric / delta_rate
-        } else {
-            0.0
+    /// Decide whether the response is complete.
+    fn judge(&self, elapsed: Duration) -> Option<Progress> {
+        let out_of_time = elapsed >= self.limit;
+        let Stage::Response { points, .. } = &self.stage else {
+            return None;
         };
-
-        if system_gain.abs() < 1e-9 {
-            tracing::warn!(
-                metric = ?m.metric,
-                delta_metric,
-                delta_rate,
-                "autotuning: metric did not respond to step, using conservative defaults"
-            );
-            return CONSERVATIVE_GAINS;
+        let n = points.len();
+        let part = n / 3;
+        if part == 0 {
+            return out_of_time.then_some(Progress::Interrupted("too few measurements"));
         }
+        let mean =
+            |points: &[(f64, f64)]| points.iter().map(|p| p.1).sum::<f64>() / points.len() as f64;
+        // Compare the last third with the one before, so that the check adapts
+        // to how slow the response is.
+        let end = mean(&points[n - part..]);
+        let change = end - mean(&points[n - 2 * part..n - part]);
+        // Both thirds and the baseline are averages; this is the noise in them.
+        let uncertainty = (self.noise.powi(2) / part as f64 + self.base_error.powi(2)).sqrt();
+        // Until the response stands out from the noise, a flat signal only means
+        // that the dead time has not passed yet.
+        let visible = (2.0 * uncertainty).max(0.02 * self.base);
+        let last_chance = elapsed >= self.limit * MAX_EXTENSION;
+        // Before the end, noise that looks like a change only costs time. At
+        // the end it would discard the test, so allow for more of it.
+        let deviations = if last_chance { 3.0 } else { 1.5 };
+        let settled = points[n - 1].0 >= MIN_RESPONSE.as_secs_f64()
+            && change.abs() <= (0.07 * end.abs()).max(deviations * uncertainty);
 
-        // Dead time in ticks
-        let dead_time_ticks = m.dead_time_detected.unwrap_or(3).max(1);
+        if end > visible {
+            // More time makes the averages better. If they are still inaccurate
+            // at the end, the fit is worth more than no knowledge at all: it
+            // allows for its own error, so noise makes the gains lower. But a
+            // response that is not complete says nothing about its size.
+            if settled && (last_chance || uncertainty <= ACCURACY * end) {
+                return Some(Progress::Done(self.fit(points, end, uncertainty)));
+            }
+            return last_chance
+                .then_some(Progress::Failed("the response of the metric is too slow"));
+        }
+        out_of_time.then_some(Progress::Failed(if end < -visible {
+            "the metric moves against the expected direction"
+        } else {
+            "the metric does not respond to the rate"
+        }))
+    }
 
-        // Time constant: tick where metric reaches 63.2% of final change
-        let target_63pct = baseline_value + 0.632 * delta_metric;
-        let time_constant_ticks = m
-            .step_measurements
-            .iter()
-            .find(|(_, v)| {
-                if delta_metric > 0.0 {
-                    *v >= target_63pct
-                } else {
-                    *v <= target_63pct
+    /// Fit by the area method (Astrom and Hagglund), which averages over all
+    /// points and therefore copes with noise better than reading off when the
+    /// response crosses certain levels.
+    fn fit(&self, points: &[(f64, f64)], end: f64, uncertainty: f64) -> ProcessModel {
+        // Integral of the response from the step to `until`.
+        let area = |until: f64| {
+            let mut sum = 0.0;
+            let mut previous = (0.0, 0.0);
+            for &(t, y) in points {
+                if t > until {
+                    let y = previous.1 + (y - previous.1) * (until - previous.0) / (t - previous.0);
+                    return sum + (until - previous.0) * (y + previous.1) / 2.0;
                 }
-            })
-            .map(|(tick, _)| *tick)
-            .unwrap_or(dead_time_ticks * 2)
-            .max(1);
+                sum += (t - previous.0) * (y + previous.1) / 2.0;
+                previous = (t, y);
+            }
+            sum
+        };
+        let total = points[points.len() - 1].0;
+        // Dead time plus time constant.
+        let residence = (total - area(total) / end).clamp(0.0, total);
+        let time_constant = (std::f64::consts::E * area(residence) / end).clamp(0.0, residence);
+        // The residence time is the difference of two long times, which noise in
+        // the averages behind them shifts by this much. A dead time that is
+        // taken for too short makes the loop unstable, so count it as such.
+        let n = points.len() as f64;
+        let timing_error = total * self.noise / end * (1.0 / n + 3.0 / n).sqrt();
 
-        compute_cohen_coon_gains(m.target_value, dead_time_ticks, time_constant_ticks)
-    }
-
-    fn baseline_duration_ticks(&self) -> u32 {
-        let ticks = 500u64 / self.control_interval.as_millis().max(1) as u64;
-        (ticks as u32).max(3)
-    }
-
-    fn step_duration_ticks(&self) -> u32 {
-        let baseline_ms = 500u64;
-        let total_ms = self.autotune_duration.as_millis() as u64;
-        let step_ms = total_ms.saturating_sub(baseline_ms).max(1000);
-        let ticks = step_ms / self.control_interval.as_millis().max(1) as u64;
-        (ticks as u32).max(5)
+        // Latency curves bend upwards, so the slope between the two test rates
+        // is lower than the slope at the target. Extrapolating in log-log space
+        // gets closer. Err on the side of a high gain, which makes the loop
+        // slower rather than unstable.
+        let end = end + uncertainty;
+        let slope = end / self.step;
+        let after = self.base - self.sign * end;
+        let elasticity = if after > 0.0 {
+            self.sign * (self.base / after).ln() / self.step
+        } else {
+            slope
+        };
+        ProcessModel {
+            gain: slope.max(elasticity).max(0.5),
+            time_constant,
+            dead_time: residence - time_constant + timing_error,
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cohen-Coon gain computation
-// ---------------------------------------------------------------------------
+fn mean_and_dev(values: &[f64]) -> (f64, f64) {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+    (mean, var.sqrt())
+}
 
-/// Conservative fallback gains — slow but stable for any system.
-pub const CONSERVATIVE_GAINS: ComputedGains = ComputedGains {
-    kp: 0.02,
-    ki: 0.001,
-    kd: 0.01,
-    dead_time_ticks: 3,
-};
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Compute PID gains from dead time and time constant using adapted Cohen-Coon.
-///
-/// Gains are normalized for our PID formulation where:
-///   output = kp * error + ki * integral + kd * derivative
-///   adjustment = (output * 0.05).clamp(-0.20, 0.20)
-///   new_rps = current_rps * (1 + adjustment)
-pub fn compute_cohen_coon_gains(
-    target_value: f64,
-    dead_time_ticks: u32,
-    time_constant_ticks: u32,
-) -> ComputedGains {
-    let r = (dead_time_ticks as f64 / time_constant_ticks as f64).clamp(0.1, 2.0);
-    let typical_error = (target_value * 0.5).max(1.0);
+    const DT: Duration = Duration::from_secs(1);
 
-    // Base Kp: normalized so kp * typical_error ≈ 2-3 (producing 10-15% adjustment)
-    let base_kp = (1.5 / typical_error) * (1.0 + 0.5 / r);
+    /// Run a test against a plant with `value = (rate / 1000)^gain`, a lag and
+    /// a dead time in whole windows, and additive noise from `noise`.
+    fn identify(gain: f64, lag: f64, dead: usize, noise: impl Fn(usize) -> f64) -> Progress {
+        let mut now = Instant::now();
+        let mut rate = 1000.0;
+        let mut test = StepTest::new(rate, gain > 0.0, now, DT * 10, DT, DT * 60);
+        let mut history = vec![rate; dead + 1];
+        let mut y: f64 = 1.0;
+        for i in 0..400 {
+            now += DT;
+            history.push(rate);
+            let effective: f64 = history[history.len() - 1 - dead];
+            let goal = (effective / 1000.0).powf(gain);
+            y += (goal - y) * (1.0 - (-1.0 / lag.max(1e-3)).exp());
+            match test.observe(now, rate, Some(y + noise(i))) {
+                Progress::Running { rate: next } => rate = next,
+                end => return end,
+            }
+        }
+        panic!("step test did not end");
+    }
 
-    // Ki from Cohen-Coon integral time
-    let ti_denom = 1.0 - 0.39 * r;
-    let ti = if ti_denom.abs() > 0.01 {
-        (dead_time_ticks as f64 * (2.5 - 2.0 * r) / ti_denom).max(dead_time_ticks as f64)
-    } else {
-        dead_time_ticks as f64 * 5.0 // fallback: slow integral
-    };
-    let base_ki = base_kp / ti;
+    fn model(progress: Progress) -> ProcessModel {
+        match progress {
+            Progress::Done(model) => model,
+            other => panic!("expected a model, got {other:?}"),
+        }
+    }
 
-    // Kd from Cohen-Coon derivative time (clamp to >= 0)
-    let td_denom = 1.0 - 0.81 * r;
-    let td = if td_denom.abs() > 0.01 {
-        dead_time_ticks as f64 * (0.37 - r) / td_denom
-    } else {
-        0.0
-    };
-    let base_kd = if td > 0.0 { base_kp * td } else { 0.0 };
+    #[test]
+    fn identifies_gain_lag_and_dead_time() {
+        for (gain, lag, dead) in [(1.0, 0.0, 0), (1.0, 5.0, 5), (3.0, 8.0, 2), (-1.0, 5.0, 3)] {
+            let m = model(identify(gain, lag, dead, |_| 0.0));
+            let expected = f64::abs(gain);
+            assert!(
+                (m.gain / expected - 1.0).abs() < 0.25,
+                "gain {gain} lag {lag} dead {dead}: {m:?}"
+            );
+            assert!(
+                (m.time_constant - lag).abs() < 1.0 + 0.3 * lag,
+                "gain {gain} lag {lag} dead {dead}: {m:?}"
+            );
+            assert!(
+                (m.dead_time - dead as f64).abs() < 1.5,
+                "gain {gain} lag {lag} dead {dead}: {m:?}"
+            );
+        }
+    }
 
-    tracing::info!(
-        dead_time_ticks,
-        time_constant_ticks,
-        r,
-        base_kp,
-        base_ki,
-        base_kd,
-        "autotuning: computed Cohen-Coon gains"
-    );
+    #[test]
+    fn waits_for_a_dead_time_longer_than_the_settling_check() {
+        let m = model(identify(1.0, 0.0, 15, |_| 0.0));
+        assert!((m.dead_time - 15.0).abs() < 1.5, "{m:?}");
+    }
 
-    ComputedGains {
-        kp: base_kp,
-        ki: base_ki,
-        kd: base_kd,
-        dead_time_ticks,
+    #[test]
+    fn noise_widens_the_step_and_does_not_break_the_fit() {
+        let noise = |i: usize| 0.05 * [0.9, -1.0, 0.3, -0.6, 1.0, -0.4, -0.2][i % 7];
+        let m = model(identify(1.0, 4.0, 2, noise));
+        assert!((0.5..2.0).contains(&m.gain), "{m:?}");
+    }
+
+    #[test]
+    fn unidentifiable_targets_are_reported() {
+        assert!(matches!(
+            identify(1e-6, 0.0, 0, |_| 0.0),
+            Progress::Failed(_)
+        ));
+        // Expected to rise with the rate, but falls.
+        let mut now = Instant::now();
+        let mut rate = 1000.0;
+        let mut test = StepTest::new(rate, true, now, DT, DT, DT * 10);
+        let end = loop {
+            now += DT;
+            match test.observe(now, rate, Some(1000.0 / rate)) {
+                Progress::Running { rate: next } => rate = next,
+                end => break end,
+            }
+        };
+        assert!(matches!(end, Progress::Failed(_)), "{end:?}");
+    }
+
+    #[test]
+    fn a_foreign_rate_change_interrupts() {
+        let mut now = Instant::now();
+        let mut test = StepTest::new(1000.0, true, now, DT, DT, DT * 10);
+        now += DT;
+        let end = test.observe(now, 500.0, Some(1.0));
+        assert!(matches!(end, Progress::Interrupted(_)), "{end:?}");
+    }
+
+    #[test]
+    fn simc_matches_the_published_rules() {
+        let timing = LoopTiming {
+            interval: 1.0,
+            filter_time_constant: 0.0,
+            filter_dead_time: 0.0,
+        };
+        let model = ProcessModel {
+            gain: 2.0,
+            time_constant: 6.0,
+            dead_time: 2.0,
+        };
+        // Kc = T / (K (lambda + theta)) with lambda = theta = 2 + 1; Ti = T.
+        let g = simc_gains(&model, &timing);
+        assert!((g.kp - 0.5).abs() < 1e-9);
+        assert!((g.ki - 0.5 / 6.0).abs() < 1e-9);
+        // Slow plant: Ti = 4 (lambda + theta) = 24.
+        let slow = ProcessModel {
+            time_constant: 600.0,
+            ..model
+        };
+        let g = simc_gains(&slow, &timing);
+        assert!((g.kp / g.ki - 24.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simc_counts_the_filter_of_the_controller() {
+        let model = ProcessModel {
+            gain: 1.0,
+            time_constant: 4.0,
+            dead_time: 2.0,
+        };
+        // A slower filter becomes the main lag; half of the target's is dead
+        // time: T = 10 + 2, theta = 2 + 3 + 1 + 2.
+        let g = simc_gains(
+            &model,
+            &LoopTiming {
+                interval: 1.0,
+                filter_time_constant: 10.0,
+                filter_dead_time: 3.0,
+            },
+        );
+        assert!((g.kp - 12.0 / 16.0).abs() < 1e-9, "{g:?}");
+        assert!((g.ki - 1.0 / 16.0).abs() < 1e-9, "{g:?}");
+    }
+
+    #[test]
+    fn fallback_gains_keep_a_strongly_reacting_target_stable() {
+        let timing = LoopTiming {
+            interval: 1.0,
+            filter_time_constant: 0.0,
+            filter_dead_time: 0.0,
+        };
+        let g = fallback_gains(Duration::from_secs(9), &timing);
+        // Integral control of a gain of 5 behind 10 s of delay.
+        assert_eq!(g.kp, 0.0);
+        assert!((g.ki * 5.0 * 10.0 - 0.5).abs() < 1e-9, "{g:?}");
+    }
+
+    #[test]
+    fn a_curved_response_is_extrapolated_to_the_target() {
+        // Latency of a queue at 90% load: 1 / (1 - load) has elasticity 9 there,
+        // but falls by less over a step of 14%.
+        let mut now = Instant::now();
+        let mut rate = 900.0;
+        let mut test = StepTest::new(rate, true, now, DT, DT, DT * 60);
+        let m = loop {
+            now += DT;
+            let value = 0.1 / (1.0 - rate / 1000.0);
+            match test.observe(now, rate, Some(value)) {
+                Progress::Running { rate: next } => rate = next,
+                end => break model(end),
+            }
+        };
+        let slope = (1.0 - 0.1 / (1.0 - rate / 1000.0)) / (900.0f64 / rate).ln();
+        assert!(m.gain > slope * 1.3, "{m:?}, slope {slope}");
+    }
+
+    #[test]
+    fn a_metric_far_above_the_target_ends_the_test() {
+        for windows in [3, 14] {
+            let mut now = Instant::now();
+            let mut rate = 1000.0;
+            let mut test = StepTest::new(rate, true, now, DT, DT, DT * 60);
+            for _ in 0..windows {
+                now += DT;
+                match test.observe(now, rate, Some(rate / 1000.0)) {
+                    Progress::Running { rate: next } => rate = next,
+                    end => panic!("{end:?}"),
+                }
+            }
+            let end = test.observe(now + DT, rate, Some(2.5));
+            assert!(matches!(end, Progress::Interrupted(_)), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_metric_far_below_the_target_ends_the_baseline() {
+        let mut now = Instant::now();
+        let mut test = StepTest::new(1000.0, true, now, DT, DT, DT * 60);
+        let ends: Vec<bool> = [0.9, 0.3, 0.9, 0.9, 0.3, 0.3]
+            .into_iter()
+            .map(|value| {
+                now += DT;
+                let progress = test.observe(now, 1000.0, Some(value));
+                matches!(progress, Progress::Interrupted(_))
+            })
+            .collect();
+        // One noisy window does not.
+        assert_eq!(ends, [false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_noisy_baseline_is_averaged_for_longer() {
+        let windows_until_step = |noise: f64| {
+            let mut now = Instant::now();
+            let mut test = StepTest::new(1000.0, true, now, DT, DT, DT * 60);
+            (1..200usize)
+                .find(|i| {
+                    now += DT;
+                    let value = 1.0 + noise * [1.0, -1.0, 0.7, -0.7][i % 4];
+                    test.observe(now, 1000.0, Some(value));
+                    test.has_stepped()
+                })
+                .unwrap()
+        };
+        assert!(windows_until_step(0.01) <= 14);
+        assert!(windows_until_step(0.2) >= 30);
+        assert!(windows_until_step(0.5) <= 62);
+    }
+
+    #[test]
+    fn a_response_still_under_way_at_the_time_limit_is_awaited() {
+        // Half of the response is visible after the limit of 60 s.
+        let m = model(identify(3.0, 10.0, 52, |_| 0.0));
+        assert!((2.7..4.0).contains(&m.gain), "{m:?}");
+        assert!(m.dead_time > 47.0, "{m:?}");
+    }
+
+    #[test]
+    fn a_noisy_response_is_averaged_for_longer_and_then_used_with_caution() {
+        let noise = |i: usize| 0.23 * [1.0, -1.0, 0.7, -0.7][i % 4];
+        let windows = std::cell::Cell::new(0);
+        let counted = |i: usize| {
+            windows.set(i + 1);
+            noise(i)
+        };
+        model(identify(1.5, 0.0, 0, counted));
+        assert!(windows.get() < 200, "{} windows", windows.get());
+        // Too weak to be measured well: watched for 240 s after the
+        // baseline. The gain covers the uncertainty.
+        let m = model(identify(0.5, 0.0, 0, counted));
+        assert!(windows.get() >= 250, "{} windows", windows.get());
+        assert!((0.58..0.75).contains(&m.gain), "{m:?}");
+    }
+
+    #[test]
+    fn a_response_that_never_settles_is_not_used() {
+        // Drifts away linearly after the step, so any fit would be a guess.
+        let mut now = Instant::now();
+        let mut rate = 1000.0;
+        let mut test = StepTest::new(rate, true, now, DT, DT, DT * 60);
+        let mut drift = 0.0;
+        let end = loop {
+            now += DT;
+            drift += if test.has_stepped() { 0.002 } else { 0.0 };
+            match test.observe(now, rate, Some(1.0 - drift)) {
+                Progress::Running { rate: next } => rate = next,
+                end => break end,
+            }
+        };
+        assert!(matches!(end, Progress::Failed(_)), "{end:?}");
+        assert!(test.waited(now) >= DT * 240);
     }
 }

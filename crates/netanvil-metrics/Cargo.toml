@@ -7,6 +7,10 @@ license.workspace = true
 description = "HDR histogram metrics collection and aggregation"
 
 [dependencies]
+tracing = { workspace = true }
 netanvil-types = { workspace = true }
 hdrhistogram = { workspace = true }
+serde = { workspace = true }
+libc = { workspace = true }
 md5 = "0.7"
+base64 = "0.22"

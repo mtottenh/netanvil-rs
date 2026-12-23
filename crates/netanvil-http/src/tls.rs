@@ -1,10 +1,6 @@
-//! TLS connector construction from `TlsClientConfig` using rustls.
-//!
-//! Builds a `compio::tls::TlsConnector` backed by a pre-configured
-//! `rustls::ClientConfig`. Supports client certificates, custom CAs,
-//! server verification control, cipher suite filtering, and session
-//! resumption control.
+//! TLS client settings: from [`TlsClientConfig`] to rustls.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -15,21 +11,20 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureSc
 
 use netanvil_types::config::{HttpVersion, TlsClientConfig};
 
-/// Build a `compio::tls::TlsConnector` from a [`TlsClientConfig`].
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Everything about TLS that can be set up before connecting: trusted roots,
+/// client certificate, cipher suites and the protocols offered through ALPN.
 ///
-/// Uses rustls with the ring crypto provider. The returned connector
-/// can be passed to [`ThrottledConnector::with_tls`] for use in the
-/// HTTP executor pipeline.
+/// This reads files and parses every trusted certificate, which takes many
+/// milliseconds. Do it once per test and not on an I/O worker.
 ///
-/// The `http_version` parameter controls ALPN protocol negotiation:
-/// - `Http1` → `["http/1.1"]`
-/// - `Http2` → `["h2"]`
-/// - `Auto` → `["h2", "http/1.1"]`
-/// - `Http2c` → empty (cleartext, no TLS needed)
-pub fn build_tls_connector(
+/// ALPN offers what `http_version` allows: `h2` for either HTTP/2 setting,
+/// `h2` and `http/1.1` for `Auto`, else `http/1.1`.
+pub fn build_tls_config(
     config: &TlsClientConfig,
     http_version: HttpVersion,
-) -> Result<compio::tls::TlsConnector, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<ClientConfig, BoxError> {
     // --- Crypto provider (with optional cipher filtering) ---
     let provider = if let Some(ref cipher_str) = config.cipher_list {
         let mut provider = default_provider();
@@ -53,60 +48,75 @@ pub fn build_tls_connector(
     };
 
     // --- Client authentication ---
-    let mut client_config =
-        if let (Some(cert_path), Some(key_path)) = (&config.client_cert, &config.client_key) {
-            let cert_pem = std::fs::read(cert_path)
-                .map_err(|e| format!("reading client cert '{}': {}", cert_path, e))?;
-            let key_pem = std::fs::read(key_path)
-                .map_err(|e| format!("reading client key '{}': {}", key_path, e))?;
+    let mut client_config = match (&config.client_cert, &config.client_key) {
+        (Some(cert), Some(key)) => {
+            let cert_pem = read_pem("client certificate", cert)?;
+            let key_pem = read_pem("client key", key)?;
 
-            let certs: Vec<CertificateDer<'static>> =
-                rustls_pemfile::certs(&mut &cert_pem[..]).collect::<Result<Vec<_>, _>>()?;
-            if certs.is_empty() {
-                return Err("no certificates found in client cert PEM file".into());
-            }
-
-            let key = rustls_pemfile::private_key(&mut &key_pem[..])?
-                .ok_or("no private key found in client key PEM file")?;
+            let certs = parse_certs("client certificate", &cert_pem)?;
+            // The parser's error can quote the key.
+            let key = rustls_pemfile::private_key(&mut &key_pem[..])
+                .map_err(|_| "client key: malformed PEM data")?
+                .ok_or("client key: no private key in the PEM data")?;
 
             builder_with_roots.with_client_auth_cert(certs, key)?
-        } else {
-            builder_with_roots.with_no_client_auth()
-        };
+        }
+        (None, None) => builder_with_roots.with_no_client_auth(),
+        _ => return Err("client cert and client key must be given together".into()),
+    };
 
     // --- Session resumption ---
     if config.disable_session_resumption {
         client_config.resumption = rustls::client::Resumption::disabled();
     }
 
+    if let Some(name) = &config.sni_override {
+        ServerName::try_from(name.as_str()).map_err(|_| "server name (SNI): not a valid name")?;
+    }
+
     // --- ALPN ---
     client_config.alpn_protocols = match http_version {
         HttpVersion::Http1 => vec![b"http/1.1".to_vec()],
-        HttpVersion::Http2 => vec![b"h2".to_vec()],
+        HttpVersion::Http2 | HttpVersion::Http2c => vec![b"h2".to_vec()],
         HttpVersion::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        HttpVersion::Http2c => vec![], // cleartext h2c — no TLS, no ALPN
     };
 
-    Ok(compio::tls::TlsConnector::from(Arc::new(client_config)))
+    Ok(client_config)
+}
+
+fn parse_certs(what: &str, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, BoxError> {
+    // The file may contain a key as well, which the parser's error can quote.
+    let certs = rustls_pemfile::certs(&mut &pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| format!("{what}: malformed PEM data"))?;
+    if certs.is_empty() {
+        return Err(format!("{what}: no certificates in the PEM data").into());
+    }
+    Ok(certs)
+}
+
+/// PEM data given either as a path or as the text itself. What is neither may
+/// be a key in the wrong format, so the error does not repeat it.
+fn read_pem<'a>(what: &str, source: &'a str) -> Result<Cow<'a, [u8]>, BoxError> {
+    if TlsClientConfig::is_inline_pem(source) {
+        Ok(source.as_bytes().into())
+    } else {
+        std::fs::read(source)
+            .map(Cow::from)
+            .map_err(|e| format!("{what}: neither PEM text nor a readable file: {e}").into())
+    }
 }
 
 /// Build a root certificate store from config or system roots.
-fn build_root_store(
-    config: &TlsClientConfig,
-) -> Result<rustls::RootCertStore, Box<dyn std::error::Error + Send + Sync>> {
+fn build_root_store(config: &TlsClientConfig) -> Result<rustls::RootCertStore, BoxError> {
     let mut root_store = rustls::RootCertStore::empty();
 
     if let Some(ca_path) = &config.ca_cert {
-        let ca_pem =
-            std::fs::read(ca_path).map_err(|e| format!("reading CA cert '{}': {}", ca_path, e))?;
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut &ca_pem[..]).collect::<Result<Vec<_>, _>>()?;
-        if certs.is_empty() {
-            return Err(format!("no certificates found in CA PEM file '{}'", ca_path).into());
-        }
+        let ca_pem = read_pem("CA certificate", ca_path)?;
+        let certs = parse_certs("CA certificate", &ca_pem)?;
         let (added, _ignored) = root_store.add_parsable_certificates(certs);
         if added == 0 {
-            return Err(format!("no valid CA certificates in '{}'", ca_path).into());
+            return Err("no valid certificates in the CA PEM data".into());
         }
     } else {
         // Load system root certificates
@@ -179,18 +189,18 @@ const CIPHER_MAP: &[(&str, CipherSuite)] = &[
 fn filter_cipher_suites(
     available: &[rustls::SupportedCipherSuite],
     cipher_str: &str,
-) -> Result<Vec<rustls::SupportedCipherSuite>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<rustls::SupportedCipherSuite>, BoxError> {
     let requested: Vec<&str> = cipher_str.split(':').map(|s| s.trim()).collect();
 
     // Map OpenSSL names to rustls CipherSuite variants
     let mut matched_suites: Vec<CipherSuite> = Vec::new();
-    let mut unknown: Vec<&str> = Vec::new();
+    let mut unknown = 0;
 
     for req in &requested {
         if let Some((_, suite)) = CIPHER_MAP.iter().find(|(openssl, _)| openssl == req) {
             matched_suites.push(*suite);
         } else {
-            unknown.push(req);
+            unknown += 1;
         }
     }
 
@@ -204,17 +214,16 @@ fn filter_cipher_suites(
     if filtered.is_empty() {
         let available_names: Vec<String> = CIPHER_MAP.iter().map(|(o, _)| o.to_string()).collect();
         return Err(format!(
-            "no supported cipher suites match '{}'. Available ciphers: {}",
-            cipher_str,
+            "cipher list: no supported cipher suites match. Available ciphers: {}",
             available_names.join(", ")
         )
         .into());
     }
 
-    if !unknown.is_empty() {
+    if unknown > 0 {
         tracing::warn!(
-            "ignoring unsupported cipher(s): {}. Only modern AEAD suites are available.",
-            unknown.join(", ")
+            "ignoring {unknown} unsupported cipher(s) in the cipher list. Only modern AEAD \
+             suites are available."
         );
     }
 

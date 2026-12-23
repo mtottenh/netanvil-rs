@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::PluginError;
+
 /// Serializable version of RequestContext for passing to plugins.
 /// Instant fields are replaced with elapsed_ns (nanoseconds since test start).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,24 +28,18 @@ pub struct PluginHttpRequestSpec {
 }
 
 impl PluginHttpRequestSpec {
-    /// Convert to the real HttpRequestSpec type.
-    pub fn into_http_request_spec(self) -> netanvil_types::HttpRequestSpec {
-        let method = match self.method.to_uppercase().as_str() {
-            "GET" => http::Method::GET,
-            "POST" => http::Method::POST,
-            "PUT" => http::Method::PUT,
-            "DELETE" => http::Method::DELETE,
-            "PATCH" => http::Method::PATCH,
-            "HEAD" => http::Method::HEAD,
-            "OPTIONS" => http::Method::OPTIONS,
-            other => http::Method::from_bytes(other.as_bytes()).unwrap_or(http::Method::GET),
-        };
-        netanvil_types::HttpRequestSpec {
+    /// Convert to the real HttpRequestSpec type. Methods are case-insensitive;
+    /// custom ones are allowed as long as they are valid HTTP tokens.
+    pub fn into_http_request_spec(self) -> Result<netanvil_types::HttpRequestSpec, PluginError> {
+        let method = self.method.to_uppercase().parse().map_err(|_| {
+            PluginError::InvalidResponse(format!("invalid HTTP method '{}'", self.method))
+        })?;
+        Ok(netanvil_types::HttpRequestSpec {
             method,
             url: self.url,
             headers: self.headers,
             body: self.body,
-        }
+        })
     }
 }
 
@@ -110,19 +106,6 @@ impl RawContext {
         // (_pad is explicitly zeroed in from_context).
         unsafe { &*(self as *const Self as *const [u8; 24]) }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Protocol-generic plugin output conversion.
-// ---------------------------------------------------------------------------
-
-/// Construct a protocol-specific spec from postcard-encoded bytes (WASM output).
-///
-/// Each protocol implements this for its spec type. The WASM generator calls
-/// `S::from_postcard_bytes()` instead of hardcoding `PluginHttpRequestSpec`.
-pub trait FromPostcard: netanvil_types::ProtocolSpec + Sized {
-    fn from_postcard_bytes(bytes: &[u8]) -> std::result::Result<Self, crate::error::PluginError>;
-    fn fallback() -> Self;
 }
 
 /// Plugin response configuration — what data the plugin needs in `on_response`.
@@ -230,8 +213,8 @@ pub struct ResponseVarData {
 
 /// Serializable version of TcpRequestSpec returned by plugins.
 ///
-/// Plugins only control the payload — target, framing, and mode come from
-/// test configuration and are filled in by the generator or transformer.
+/// Framing, mode and sizes come from the test configuration. An optional
+/// `target` string may follow this struct on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginTcpSpec {
     /// Payload bytes or UTF-8 string to send.
@@ -243,47 +226,14 @@ pub struct PluginTcpSpec {
     pub payload_str: Option<String>,
 }
 
-impl FromPostcard for netanvil_types::TcpRequestSpec {
-    fn from_postcard_bytes(bytes: &[u8]) -> std::result::Result<Self, crate::error::PluginError> {
-        let plugin_spec: PluginTcpSpec = postcard::from_bytes(bytes)
-            .map_err(|e| crate::error::PluginError::InvalidResponse(format!("postcard: {e}")))?;
-
-        let payload = match plugin_spec.payload_str {
-            Some(s) => s.into_bytes(),
-            None => plugin_spec.payload,
-        };
-
-        Ok(netanvil_types::TcpRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            payload,
-            framing: netanvil_types::TcpFraming::Raw,
-            expect_response: true,
-            response_max_bytes: 65536,
-            mode: netanvil_types::TcpTestMode::Echo,
-            request_size: 0,
-            response_size: 0,
-            latency_us: None,
-            error_rate: None,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::TcpRequestSpec {
-            target: "127.0.0.1:0".parse().unwrap(),
-            payload: vec![],
-            framing: netanvil_types::TcpFraming::Raw,
-            expect_response: true,
-            response_max_bytes: 65536,
-            mode: netanvil_types::TcpTestMode::Echo,
-            request_size: 0,
-            response_size: 0,
-            latency_us: None,
-            error_rate: None,
-        }
+impl PluginTcpSpec {
+    pub(crate) fn into_payload(self) -> Vec<u8> {
+        self.payload_str.map_or(self.payload, String::into_bytes)
     }
 }
 
-/// Serializable DNS query spec returned by plugins.
+/// Serializable DNS query spec returned by plugins. An optional `target`
+/// string may follow this struct on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginDnsSpec {
     pub query_name: String,
@@ -303,40 +253,10 @@ fn default_true() -> bool {
     true
 }
 
-impl FromPostcard for netanvil_types::DnsRequestSpec {
-    fn from_postcard_bytes(bytes: &[u8]) -> std::result::Result<Self, crate::error::PluginError> {
-        let plugin: PluginDnsSpec = postcard::from_bytes(bytes)
-            .map_err(|e| crate::error::PluginError::InvalidResponse(format!("postcard: {e}")))?;
-
-        let query_type = netanvil_types::DnsQueryType::from_str_name(&plugin.query_type)
-            .unwrap_or(netanvil_types::DnsQueryType::A);
-
-        Ok(netanvil_types::DnsRequestSpec {
-            server: "0.0.0.0:0".parse().unwrap(),
-            query_name: plugin.query_name,
-            query_type,
-            recursion: plugin.recursion,
-            dnssec: plugin.dnssec,
-            txid: 0,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::DnsRequestSpec {
-            server: "127.0.0.1:53".parse().unwrap(),
-            query_name: "error.invalid".into(),
-            query_type: netanvil_types::DnsQueryType::A,
-            recursion: true,
-            dnssec: false,
-            txid: 0,
-        }
-    }
-}
-
 /// Serializable UDP datagram spec returned by plugins.
 ///
-/// Plugins only control the payload — target and response settings come from
-/// test configuration.
+/// Response settings come from the test configuration. An optional `target`
+/// string may follow this struct on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginUdpSpec {
     /// Payload bytes to send.
@@ -348,124 +268,19 @@ pub struct PluginUdpSpec {
     pub payload_str: Option<String>,
 }
 
-impl FromPostcard for netanvil_types::UdpRequestSpec {
-    fn from_postcard_bytes(bytes: &[u8]) -> std::result::Result<Self, crate::error::PluginError> {
-        let plugin_spec: PluginUdpSpec = postcard::from_bytes(bytes)
-            .map_err(|e| crate::error::PluginError::InvalidResponse(format!("postcard: {e}")))?;
-
-        let payload = match plugin_spec.payload_str {
-            Some(s) => s.into_bytes(),
-            None => plugin_spec.payload,
-        };
-
-        Ok(netanvil_types::UdpRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            payload,
-            expect_response: true,
-            response_max_bytes: 65536,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::UdpRequestSpec {
-            target: "127.0.0.1:0".parse().unwrap(),
-            payload: vec![],
-            expect_response: true,
-            response_max_bytes: 65536,
-        }
+impl PluginUdpSpec {
+    pub(crate) fn into_payload(self) -> Vec<u8> {
+        self.payload_str.map_or(self.payload, String::into_bytes)
     }
 }
 
 /// Serializable Redis command spec returned by plugins.
 ///
-/// Plugins return `{command, args}` — target, auth, and db come from
-/// test configuration and are filled in by the generator or transformer.
+/// Auth and database come from the test configuration. An optional `target`
+/// string may follow this struct on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginRedisSpec {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-}
-
-impl FromPostcard for netanvil_types::RedisRequestSpec {
-    fn from_postcard_bytes(bytes: &[u8]) -> std::result::Result<Self, crate::error::PluginError> {
-        let plugin: PluginRedisSpec = postcard::from_bytes(bytes)
-            .map_err(|e| crate::error::PluginError::InvalidResponse(format!("postcard: {e}")))?;
-
-        Ok(netanvil_types::RedisRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            command: plugin.command,
-            args: plugin.args,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::RedisRequestSpec {
-            target: "127.0.0.1:6379".parse().unwrap(),
-            command: "PING".into(),
-            args: vec![],
-        }
-    }
-}
-
-impl FromPostcard for netanvil_types::HttpRequestSpec {
-    fn from_postcard_bytes(bytes: &[u8]) -> std::result::Result<Self, crate::error::PluginError> {
-        let plugin_spec: PluginHttpRequestSpec = postcard::from_bytes(bytes)
-            .map_err(|e| crate::error::PluginError::InvalidResponse(format!("postcard: {e}")))?;
-        Ok(plugin_spec.into_http_request_spec())
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::HttpRequestSpec {
-            method: http::Method::GET,
-            url: "http://error.invalid".into(),
-            headers: vec![],
-            body: None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_postcard_invalid_bytes_returns_error() {
-        let bad = &[0xFF, 0xFF, 0xFF];
-        assert!(netanvil_types::HttpRequestSpec::from_postcard_bytes(bad).is_err());
-        assert!(netanvil_types::TcpRequestSpec::from_postcard_bytes(bad).is_err());
-        assert!(netanvil_types::DnsRequestSpec::from_postcard_bytes(bad).is_err());
-        assert!(netanvil_types::UdpRequestSpec::from_postcard_bytes(bad).is_err());
-        assert!(netanvil_types::RedisRequestSpec::from_postcard_bytes(bad).is_err());
-    }
-
-    #[test]
-    fn from_postcard_udp_with_payload_str() {
-        let spec = PluginUdpSpec {
-            payload: vec![],
-            payload_str: Some("HELLO".into()),
-        };
-        let bytes = postcard::to_allocvec(&spec).unwrap();
-        let result = netanvil_types::UdpRequestSpec::from_postcard_bytes(&bytes).unwrap();
-        assert_eq!(result.payload, b"HELLO");
-        assert!(result.expect_response);
-    }
-
-    #[test]
-    fn from_postcard_udp_with_raw_payload() {
-        let spec = PluginUdpSpec {
-            payload: vec![0xCA, 0xFE],
-            payload_str: None,
-        };
-        let bytes = postcard::to_allocvec(&spec).unwrap();
-        let result = netanvil_types::UdpRequestSpec::from_postcard_bytes(&bytes).unwrap();
-        assert_eq!(result.payload, vec![0xCA, 0xFE]);
-    }
-
-    #[test]
-    fn from_postcard_udp_fallback() {
-        let fallback = netanvil_types::UdpRequestSpec::fallback();
-        assert!(fallback.payload.is_empty());
-        assert!(fallback.expect_response);
-    }
 }

@@ -18,7 +18,9 @@ use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt16Array, UI
 use arrow_ipc::reader::StreamReader;
 
 use netanvil_events::{EventSchemaBuilder, TimeAnchor};
-use netanvil_types::{EventRecorder, ExecutionError, ExecutionResult, TimingBreakdown};
+use netanvil_types::{
+    ClientError, EventRecorder, ExecutionError, ExecutionResult, TimingBreakdown,
+};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -270,6 +272,22 @@ fn explicit_flush_writes_partial_batch() {
     assert_eq!(batches.len(), 2, "expected 2 batches from 2 flushes");
     assert_eq!(batches[0].num_rows(), 3);
     assert_eq!(batches[1].num_rows(), 1);
+}
+
+#[test]
+fn flushed_records_are_on_disk_while_the_recorder_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().to_str().unwrap();
+    let schema = EventSchemaBuilder::new("http").with_all().build();
+    let recorder =
+        netanvil_events::ArrowEventRecorder::new(0, &schema, output_dir, TimeAnchor::now())
+            .unwrap();
+    recorder.record(&make_simple_result(1, 200));
+    recorder.flush();
+
+    let batches = read_arrow_file(&format!("{output_dir}/events_core_0.arrow"));
+    assert_eq!(total_rows(&batches), 1);
+    drop(recorder);
 }
 
 #[test]
@@ -549,6 +567,28 @@ fn error_classification_respects_threshold() {
         None,
     ));
 
+    let client_errors = [
+        (ClientError::PoolExhausted { limit: 1 }, "pool_exhausted"),
+        (
+            ClientError::GaveUp {
+                after: Duration::ZERO,
+            },
+            "gave_up",
+        ),
+        (
+            ClientError::PortsExhausted(String::new()),
+            "ports_exhausted",
+        ),
+        (ClientError::FdsExhausted(String::new()), "fds_exhausted"),
+        (
+            ClientError::InvalidRequest(String::new()),
+            "invalid_request",
+        ),
+    ];
+    for (error, _) in client_errors.clone() {
+        recorder.record(&make_result(5, None, 0, 0, 0, Some(error.into()), None));
+    }
+
     drop(recorder);
 
     let path = format!("{}/events_core_0.arrow", dir.path().display());
@@ -572,6 +612,10 @@ fn error_classification_respects_threshold() {
     assert_eq!(kinds.value(1), "");
     assert_eq!(kinds.value(2), "");
     assert_eq!(kinds.value(3), "timeout");
+    for (row, (_, kind)) in (4..).zip(client_errors) {
+        assert!(errors.value(row));
+        assert_eq!(kinds.value(row), kind);
+    }
 }
 
 #[test]
@@ -636,10 +680,10 @@ fn per_core_files_are_independent() {
     let recorder_0 = factory(0);
     let recorder_1 = factory(1);
 
-    recorder_0.record(&make_simple_result(0 * 1_000_000_000 + 1, 200));
-    recorder_0.record(&make_simple_result(0 * 1_000_000_000 + 2, 200));
+    recorder_0.record(&make_simple_result(1, 200));
+    recorder_0.record(&make_simple_result(2, 200));
 
-    recorder_1.record(&make_simple_result(1 * 1_000_000_000 + 1, 404));
+    recorder_1.record(&make_simple_result(3, 404));
 
     drop(recorder_0);
     drop(recorder_1);
@@ -650,7 +694,7 @@ fn per_core_files_are_independent() {
     assert_eq!(total_rows(&batches_0), 2);
     assert_eq!(total_rows(&batches_1), 1);
 
-    // Core IDs are derived from request_id (request_id / 1_000_000_000)
+    // The core is the recorder's; request IDs do not encode it.
     let core_ids_0 = col_u16(&batches_0[0], "core_id");
     assert_eq!(core_ids_0.value(0), 0);
     assert_eq!(core_ids_0.value(1), 0);
@@ -694,11 +738,13 @@ fn timestamps_are_epoch_microseconds() {
         intended.value(0)
     );
 
-    // scheduling_delay_us should be 0 since intended == actual in our test fixture
-    let delay = col_u64(batch, "scheduling_delay_us");
-    assert_eq!(
-        delay.value(0),
-        0,
-        "delay should be 0 when intended == actual"
-    );
+    // Every scheduling-delay component should be 0, since the fixture uses the
+    // same instant for intended, sent, actual and dispatch times.
+    for column in ["timer_lag_us", "channel_transit_us", "dispatch_gap_us"] {
+        assert_eq!(
+            col_u64(batch, column).value(0),
+            0,
+            "{column} should be 0 when intended == actual"
+        );
+    }
 }

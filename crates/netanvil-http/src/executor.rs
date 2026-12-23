@@ -1,549 +1,453 @@
-use std::time::{Duration, Instant};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
-use netanvil_types::config::{HttpVersion, TlsClientConfig};
+use bytes::{Bytes, BytesMut};
+use http::header::{
+    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING,
+};
+use http::uri::Authority;
+use http::{Method, Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Incoming};
+use hyper::Response;
+use netanvil_types::config::HttpVersion;
+use netanvil_types::target::Targets;
 use netanvil_types::{
     ExecutionError, ExecutionResult, HttpRequestSpec, RequestContext, RequestExecutor,
-    TimingBreakdown,
 };
 
-use crate::connector::{Identity, ThrottledConnector, WrapTcp};
-use crate::tls::build_tls_connector;
+use crate::config::{CaptureHeaders, HttpConfig};
+use crate::connect::{Connector, Endpoint, TlsSetup};
+use crate::error;
+use crate::observed::ObserveConfig;
+use crate::pool::{Checkout, Conn, HttpRequest, Origin, Retry, SendFailure};
+use crate::progress::Progress;
+use crate::tasks::Tasks;
 
-type HyperClient<W> =
-    hyper_util::client::legacy::Client<ThrottledConnector<W>, http_body_util::Full<bytes::Bytes>>;
+/// Parsed URLs to remember. Tests usually cycle through a few.
+const MAX_PARSED_URLS: usize = 1024;
 
-/// The underlying HTTP client — either the standard cyper client or our
-/// custom throttled hyper client. Using an enum avoids `Option` juggling
-/// and makes the active variant explicit.
-enum HttpClient<W: WrapTcp = Identity> {
-    /// Standard cyper client — zero overhead, used when no bandwidth limit.
-    Standard(cyper::Client),
-    /// Custom hyper client with per-socket SO_RCVBUF / TCP_WINDOW_CLAMP
-    /// tuning and token-bucket read throttling.
-    Throttled(HyperClient<W>),
+/// How often to send a request again because its HTTP/2 connection ended before
+/// the server processed it. Requests that wait for one of a server's few
+/// streams can meet the end of several connections in a row.
+const MAX_DECLINED: u32 = 32;
+
+/// How long to wait before each time a request is sent again that an HTTP/2
+/// server refused. A server that refuses streams is usually overloaded, and
+/// this adds to the configured load, so there are only two more attempts.
+const REFUSED_BACKOFF: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(100)];
+
+/// HTTP executor on hyper's connections over compio sockets.
+///
+/// Each core has its own, with its own connections. The executor opens them
+/// itself rather than leaving that to a client library, so that every request
+/// can say how long its name resolution, TCP connect and TLS handshake took,
+/// and what went wrong in which of them.
+pub struct HttpExecutor {
+    config: Arc<HttpConfig>,
+    connector: Connector,
+    origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
+    urls: RefCell<HashMap<String, Rc<Target>>>,
+    tasks: Rc<Tasks>,
 }
 
-/// HTTP executor using cyper (compio + hyper bridge).
-///
-/// Each core gets its own `HttpExecutor` instance. The underlying `cyper::Client`
-/// uses `Arc` internally so `clone()` is cheap, but each core's executor is
-/// independent — no cross-core connection sharing.
-///
-/// Generic over `W: WrapTcp` which determines the inner TCP stream type.
-/// Default `W = Identity` gives plain `TcpStream` (zero overhead).
-/// Use `W = Observe` for health sampling via linked io_uring SQEs.
-///
-/// When bandwidth throttling is enabled, a custom hyper client is used instead
-/// of cyper, with per-socket `SO_RCVBUF` / `TCP_WINDOW_CLAMP` tuning and a
-/// token-bucket rate limiter on the read path. This creates real TCP
-/// backpressure — the server sees the client's receive window shrinking.
-pub struct HttpExecutor<W: WrapTcp = Identity> {
-    client: HttpClient<W>,
-    request_timeout: Duration,
-    /// When true, response headers are captured in ExecutionResult.
-    capture_headers: bool,
-    /// When true, response body is captured in ExecutionResult.
-    capture_body: bool,
-    /// Percentage of requests for which body is captured (0-100).
-    /// Only used when `capture_body` is true.
-    capture_body_pct: u32,
+/// Scheme and authority. Targets that differ in either share no connections.
+type OriginKey = (bool, Authority);
+
+/// A URL, taken apart.
+struct Target {
+    /// With scheme and authority, as HTTP/2 needs it.
+    absolute: Uri,
+    /// What follows the method in an HTTP/1 request.
+    request_target: Uri,
+    host_header: HeaderValue,
+    origin: Rc<Origin>,
 }
 
-impl Default for HttpExecutor<Identity> {
+impl Default for HttpExecutor {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl HttpExecutor<Identity> {
+impl HttpExecutor {
     pub fn new() -> Self {
-        Self {
-            client: HttpClient::Standard(cyper::Client::new()),
-            request_timeout: Duration::from_secs(30),
-            capture_headers: false,
-            capture_body: false,
-            capture_body_pct: 0,
-        }
+        Self::with_config(HttpConfig::default())
     }
 
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self {
-            client: HttpClient::Standard(cyper::Client::new()),
+        Self::with_config(HttpConfig {
             request_timeout: timeout,
-            capture_headers: false,
-            capture_body: false,
-            capture_body_pct: 0,
-        }
-    }
-
-    /// Create an executor with bandwidth throttling.
-    ///
-    /// `bandwidth_bps` is the target read rate in **bits** per second.
-    /// Combined with OS-level socket tuning, this creates real TCP-level
-    /// backpressure on the server.
-    pub fn with_bandwidth_limit(bandwidth_bps: u64, timeout: Duration) -> Self {
-        let connector = ThrottledConnector::new(Some(bandwidth_bps));
-        let client = hyper_util::client::legacy::Client::builder(cyper_core::CompioExecutor)
-            .set_host(true)
-            .timer(cyper_core::CompioTimer)
-            .build(connector);
-        Self {
-            client: HttpClient::Throttled(client),
-            request_timeout: timeout,
-            capture_headers: false,
-            capture_body: false,
-            capture_body_pct: 0,
-        }
-    }
-
-    /// Create an executor with HTTP version pinning and optional bandwidth throttling.
-    ///
-    /// When `http_version != Http1`, forces the ThrottledConnector path to
-    /// get ALPN and hyper builder control, even without explicit TLS config.
-    pub fn with_http_version(
-        http_version: HttpVersion,
-        bandwidth_bps: Option<u64>,
-        timeout: Duration,
-    ) -> Self {
-        if http_version == HttpVersion::Http1 && bandwidth_bps.is_none() {
-            return Self::with_timeout(timeout);
-        }
-
-        let connector = ThrottledConnector::new(bandwidth_bps);
-        let mut builder = hyper_util::client::legacy::Client::builder(cyper_core::CompioExecutor);
-        builder.set_host(true);
-        builder.timer(cyper_core::CompioTimer);
-        apply_http_version(&mut builder, http_version);
-        let client = builder.build(connector);
-        Self {
-            client: HttpClient::Throttled(client),
-            request_timeout: timeout,
-            capture_headers: false,
-            capture_body: false,
-            capture_body_pct: 0,
-        }
-    }
-
-    /// Create an executor with TLS configuration and optional bandwidth throttling.
-    pub fn with_tls_config(
-        tls_config: &TlsClientConfig,
-        bandwidth_bps: Option<u64>,
-        timeout: Duration,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::with_tls_and_version(tls_config, bandwidth_bps, timeout, HttpVersion::Http1)
-    }
-
-    /// Create an executor with TLS configuration, bandwidth throttling, and HTTP version.
-    pub fn with_tls_and_version(
-        tls_config: &TlsClientConfig,
-        bandwidth_bps: Option<u64>,
-        timeout: Duration,
-        http_version: HttpVersion,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let compio_tls = build_tls_connector(tls_config, http_version)?;
-        let connector = ThrottledConnector::with_tls(
-            bandwidth_bps,
-            compio_tls,
-            tls_config.sni_override.clone(),
-        );
-        let mut builder = hyper_util::client::legacy::Client::builder(cyper_core::CompioExecutor);
-        builder.set_host(true);
-        builder.timer(cyper_core::CompioTimer);
-        apply_http_version(&mut builder, http_version);
-        let client = builder.build(connector);
-        Ok(Self {
-            client: HttpClient::Throttled(client),
-            request_timeout: timeout,
-            capture_headers: false,
-            capture_body: false,
-            capture_body_pct: 0,
+            ..Default::default()
         })
     }
 
-    /// Create an executor with connection settings from TestConfig.
-    ///
-    /// Handles noreuse (fd leaking), dns_mode (address family filtering),
-    /// and HTTP version pinning, all of which require the ThrottledConnector
-    /// path even without bandwidth limits.
-    pub fn with_connection_config(
-        tls_config: Option<&TlsClientConfig>,
-        bandwidth_bps: Option<u64>,
-        timeout: Duration,
-        noreuse: bool,
-        dns_mode: Option<netanvil_types::config::DnsMode>,
-        http_version: HttpVersion,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let needs_custom_connector = tls_config.is_some()
-            || bandwidth_bps.is_some()
-            || noreuse
-            || dns_mode.is_some()
-            || http_version != HttpVersion::Http1;
+    /// An executor on its own. The files its TLS settings refer to are read,
+    /// on this thread, when the first `https://` URL is requested. To avoid
+    /// that, or for several cores, use an
+    /// [`HttpExecutorFactory`](crate::HttpExecutorFactory).
+    pub fn with_config(config: HttpConfig) -> Self {
+        Self::with_tls_setup(Arc::new(config), None, None)
+    }
 
-        if !needs_custom_connector {
-            return Ok(Self::with_timeout(timeout));
+    pub(crate) fn with_tls_setup(
+        config: Arc<HttpConfig>,
+        tls: Option<TlsSetup>,
+        observe: Option<ObserveConfig>,
+    ) -> Self {
+        let tasks = Rc::<Tasks>::default();
+        Self {
+            connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
+            config,
+            origins: RefCell::default(),
+            urls: RefCell::default(),
+            tasks,
+        }
+    }
+
+    fn target(&self, url: &str) -> Result<Rc<Target>, ExecutionError> {
+        if let Some(target) = self.urls.borrow().get(url) {
+            return Ok(target.clone());
+        }
+        let target = Rc::new(self.parse(url)?);
+        let mut urls = self.urls.borrow_mut();
+        if urls.len() >= MAX_PARSED_URLS {
+            urls.clear();
+        }
+        urls.insert(url.to_owned(), target.clone());
+        Ok(target)
+    }
+
+    fn parse(&self, url: &str) -> Result<Target, ExecutionError> {
+        let invalid = |why: String| error::invalid_request(format!("URL '{url}': {why}"));
+        let absolute = match url.parse::<Uri>() {
+            // `Uri` lets other characters pass, but they must be encoded.
+            Ok(uri) if url.is_ascii() => uri,
+            // The lenient parser encodes characters that a browser would.
+            _ => url::Url::parse(url)
+                .map_err(|e| invalid(e.to_string()))?
+                .as_str()
+                .parse::<Uri>()
+                .map_err(|e| invalid(e.to_string()))?,
+        };
+        let https = match absolute.scheme_str() {
+            Some("http") => false,
+            Some("https") => true,
+            _ => return Err(invalid("expected http:// or https://".into())),
+        };
+        let authority = absolute
+            .authority()
+            .ok_or_else(|| invalid("missing host".into()))?;
+        if authority.as_str().contains('@') {
+            return Err(invalid(
+                "credentials in URLs are not sent; use an Authorization header".into(),
+            ));
+        }
+        let host = authority.host();
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        if bare_host.is_empty() {
+            return Err(invalid("missing host".into()));
+        }
+        let default_port = if https { 443 } else { 80 };
+        let port = match authority.port() {
+            Some(port) => port.as_u16(),
+            // The parser lets numbers pass that do not fit.
+            None => match authority.as_str().rsplit_once(host) {
+                Some((_, "" | ":")) => default_port,
+                _ => return Err(invalid("invalid port".into())),
+            },
+        };
+        let host_header = if port == default_port {
+            HeaderValue::from_str(host)
+        } else {
+            HeaderValue::from_str(&format!("{host}:{port}"))
+        };
+
+        let key = (https, authority.clone());
+        let mut origins = self.origins.borrow_mut();
+        let origin = origins.entry(key).or_insert_with(|| {
+            let endpoint = Endpoint {
+                https,
+                host: bare_host.to_owned(),
+                port,
+            };
+            let is_h2 = matches!(
+                self.config.http_version,
+                HttpVersion::Http2 | HttpVersion::Http2c
+            );
+            Origin::new(
+                endpoint,
+                self.config.max_connections,
+                is_h2,
+                self.tasks.clone(),
+            )
+        });
+        let path = match absolute.path_and_query().map_or("", |path| path.as_str()) {
+            path if path.starts_with('/') => path.to_owned(),
+            query => format!("/{query}"),
+        };
+        let request_target: Uri = path.parse().map_err(|e| invalid(format!("{e}")))?;
+        let mut parts = absolute.clone().into_parts();
+        parts.path_and_query = request_target.path_and_query().cloned();
+        let absolute = Uri::from_parts(parts).map_err(|e| invalid(e.to_string()))?;
+        Ok(Target {
+            request_target,
+            host_header: host_header.map_err(|e| invalid(e.to_string()))?,
+            origin: origin.clone(),
+            absolute,
+        })
+    }
+
+    async fn run(&self, spec: &HttpRequestSpec, progress: &Progress) -> Result<(), ExecutionError> {
+        let target = self.target(&spec.url)?;
+        let is_head = spec.method == Method::HEAD;
+        let (response, conn) = self.exchange(&target, spec, progress).await?;
+        self.receive(response, is_head, progress).await?;
+        if self.config.abandon_connections {
+            target.origin.abandon(conn);
+        } else {
+            target.origin.finished(conn);
+        }
+        Ok(())
+    }
+
+    /// Send the request and wait for the head of the response.
+    async fn exchange(
+        &self,
+        target: &Target,
+        spec: &HttpRequestSpec,
+        progress: &Progress,
+    ) -> Result<(Response<Incoming>, Conn), ExecutionError> {
+        let mut request = build_request(spec)?;
+        let origin = &target.origin;
+        let is_last_use = asks_to_close(request.headers());
+        let mut declined = 0;
+        let mut backoff = REFUSED_BACKOFF.iter();
+        loop {
+            let checkout = if self.config.abandon_connections {
+                origin.acquire_new(progress).await
+            } else if is_last_use {
+                origin.acquire_last_use(progress).await
+            } else {
+                origin.acquire(progress).await?
+            };
+            let (mut conn, is_reused) = match checkout {
+                Checkout::Reused(conn) => (conn, true),
+                Checkout::Open(permit) => {
+                    let exclusive = is_last_use || self.config.abandon_connections;
+                    let connect = self.connector.connect(&origin.endpoint, progress);
+                    // In a box because it is large and rarely needed.
+                    let conn = Box::pin(permit.open(origin, exclusive, connect)).await?;
+                    (conn, false)
+                }
+            };
+            address(&mut request, target, conn.is_h2())?;
+            progress.sending(conn.written());
+            let SendFailure { error, retry } = match conn.send(request).await {
+                Ok(response) => return Ok((response, conn)),
+                Err(failure) => failure,
+            };
+            request = match retry {
+                // The server closed the idle connection just before it was
+                // picked. That is a normal part of keep-alive, not a failure
+                // of this request.
+                Retry::Unsent(unsent) if is_reused => *unsent,
+                // The same for HTTP/2, where the server can also say so after
+                // the request was sent.
+                Retry::Declined if declined < MAX_DECLINED => {
+                    declined += 1;
+                    build_request(spec)?
+                }
+                Retry::Declined => return Err(error::declined_repeatedly(&error)),
+                Retry::Refused => {
+                    let Some(delay) = backoff.next() else {
+                        return Err(error::declined_repeatedly(&error));
+                    };
+                    // Other requests may use the connection meanwhile.
+                    drop(conn);
+                    compio::time::sleep(*delay).await;
+                    build_request(spec)?
+                }
+                Retry::Unsent(_) | Retry::No => return Err(error),
+            };
+        }
+    }
+
+    async fn receive(
+        &self,
+        response: Response<Incoming>,
+        is_head: bool,
+        progress: &Progress,
+    ) -> Result<(), ExecutionError> {
+        progress.response_head(response.status().as_u16());
+        match &self.config.capture.headers {
+            CaptureHeaders::None => {}
+            CaptureHeaders::Named(names) => progress.capture_headers(
+                names
+                    .iter()
+                    .flat_map(|name| {
+                        let values = response.headers().get_all(name).into_iter();
+                        values.map(move |value| text(name, value))
+                    })
+                    .collect(),
+            ),
+            CaptureHeaders::All => {
+                let headers = response.headers().iter();
+                progress.capture_headers(headers.map(|(k, v)| text(k, v)).collect());
+            }
         }
 
-        let mut connector = match tls_config {
-            Some(tls) => {
-                let compio_tls = build_tls_connector(tls, http_version)?;
-                ThrottledConnector::with_tls(bandwidth_bps, compio_tls, tls.sni_override.clone())
+        // The headers of these describe a body that is not there. Without this,
+        // an empty one would be compared with its checksum.
+        let is_bodiless = is_head
+            || matches!(
+                response.status(),
+                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            );
+        let capture = self.config.capture.body && !is_bodiless;
+        let mut body = response.into_body();
+        let mut captured = BytesMut::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| error::exchange(&e))?;
+            if let Some(data) = frame.data_ref() {
+                progress.body_chunk(data.len());
+                if capture {
+                    captured.extend_from_slice(data);
+                }
             }
-            None => ThrottledConnector::new(bandwidth_bps),
-        };
-
-        connector.set_noreuse(noreuse);
-        connector.set_dns_mode(dns_mode);
-
-        build_throttled_executor(connector, timeout, noreuse, http_version)
+        }
+        if capture {
+            progress.capture_body(captured.freeze());
+        }
+        Ok(())
     }
 }
 
-impl<W: WrapTcp> HttpExecutor<W> {
-    /// Create an executor with connection settings and a custom TCP wrapper.
-    ///
-    /// Same as `with_connection_config` but takes a `W: WrapTcp` to
-    /// transform the `TcpStream` before TLS/throttle wrapping.
-    /// Always uses the ThrottledConnector path (never the Standard cyper client).
-    pub fn with_connection_config_wrapped(
-        tls_config: Option<&TlsClientConfig>,
-        bandwidth_bps: Option<u64>,
-        timeout: Duration,
-        noreuse: bool,
-        dns_mode: Option<netanvil_types::config::DnsMode>,
-        http_version: HttpVersion,
-        wrapper: W,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
-    where
-        W::Stream: Unpin,
-    {
-        let base_connector = match tls_config {
-            Some(tls) => {
-                let compio_tls = build_tls_connector(tls, http_version)?;
-                ThrottledConnector::with_tls(bandwidth_bps, compio_tls, tls.sni_override.clone())
-            }
-            None => ThrottledConnector::new(bandwidth_bps),
-        };
-
-        let mut connector = base_connector.with_wrapper(wrapper);
-        connector.set_noreuse(noreuse);
-        connector.set_dns_mode(dns_mode);
-
-        build_throttled_executor(connector, timeout, noreuse, http_version)
-    }
-
-    /// Enable response header and/or body capture.
-    ///
-    /// When headers are captured, `ExecutionResult.response_headers` is populated.
-    /// When body is captured, `ExecutionResult.response_body` is populated for
-    /// `body_pct`% of requests (0 = never, 100 = always).
-    pub fn enable_capture(&mut self, headers: bool, body_pct: u32) {
-        self.capture_headers = headers;
-        self.capture_body = body_pct > 0;
-        self.capture_body_pct = body_pct.min(100);
+impl Drop for HttpExecutor {
+    fn drop(&mut self) {
+        // Connection tasks refer to their origin, which would otherwise keep
+        // the idle connections, and so those tasks, alive.
+        for origin in self.origins.borrow().values() {
+            origin.close();
+        }
+        self.tasks.close();
     }
 }
 
-/// Build an HttpExecutor from a fully-configured connector.
-fn build_throttled_executor<W: WrapTcp>(
-    connector: ThrottledConnector<W>,
-    timeout: Duration,
-    noreuse: bool,
-    http_version: HttpVersion,
-) -> Result<HttpExecutor<W>, Box<dyn std::error::Error + Send + Sync>>
-where
-    W::Stream: Unpin,
-{
-    let mut builder = hyper_util::client::legacy::Client::builder(cyper_core::CompioExecutor);
-    builder.set_host(true);
-    builder.timer(cyper_core::CompioTimer);
-    apply_http_version(&mut builder, http_version);
-
-    if noreuse {
-        builder.pool_max_idle_per_host(0);
-    }
-
-    let client = builder.build(connector);
-    Ok(HttpExecutor {
-        client: HttpClient::Throttled(client),
-        request_timeout: timeout,
-        capture_headers: false,
-        capture_body: false,
-        capture_body_pct: 0,
-    })
-}
-
-impl<W: WrapTcp> RequestExecutor for HttpExecutor<W>
-where
-    W::Stream: Unpin,
-{
+impl RequestExecutor for HttpExecutor {
     type Spec = HttpRequestSpec;
     type PacketSource = netanvil_types::NoopPacketSource;
 
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
-        let start = Instant::now();
+        let progress = Progress::new();
+        let timeout = self.config.request_timeout;
+        let error = match compio::time::timeout(timeout, self.run(spec, &progress)).await {
+            Ok(result) => result.err(),
+            Err(_elapsed) => Some(progress.timed_out(timeout)),
+        };
+        progress.into_result(context, error)
+    }
 
-        // Only capture body for the configured percentage of requests
-        let should_capture_body = self.capture_body
-            && (self.capture_body_pct >= 100
-                || (context.request_id % 100) < self.capture_body_pct as u64);
-
-        let result = compio::time::timeout(self.request_timeout, async {
-            match &self.client {
-                HttpClient::Standard(c) => {
-                    do_execute_cyper(c, spec, start, self.capture_headers, should_capture_body)
-                        .await
-                }
-                HttpClient::Throttled(c) => {
-                    do_execute_throttled(c, spec, start, self.capture_headers, should_capture_body)
-                        .await
-                }
+    fn update_targets(&self, targets: &Targets) {
+        let current = targets.names().iter().filter_map(|t| self.target(t).ok());
+        let current: HashSet<_> = current.map(|t| Rc::as_ptr(&t.origin)).collect();
+        let is_current = |origin: &Rc<Origin>| current.contains(&Rc::as_ptr(origin));
+        // A generator may still send to another URL, which then opens a
+        // connection again.
+        self.urls.borrow_mut().retain(|_, t| is_current(&t.origin));
+        self.origins.borrow_mut().retain(|_, origin| {
+            let keep = is_current(origin);
+            if !keep {
+                origin.close();
             }
-        })
-        .await;
-
-        let bytes_sent = spec.body.as_ref().map_or(0, |b| b.len() as u64);
-
-        match result {
-            Ok(Ok(http_result)) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing: http_result.timing,
-                status: Some(http_result.status),
-                bytes_sent,
-                response_size: http_result.response_size,
-                error: None,
-                response_headers: http_result.headers,
-                response_body: http_result.body,
-            },
-            Ok(Err(err)) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(err),
-                response_headers: None,
-                response_body: None,
-            },
-            Err(_timeout) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(ExecutionError::Timeout),
-                response_headers: None,
-                response_body: None,
-            },
-        }
+            keep
+        });
     }
 }
 
-/// Result from a single HTTP request execution.
-struct HttpResult {
-    status: u16,
-    response_size: u64,
-    timing: TimingBreakdown,
-    /// Response headers (only when capture_headers is true).
-    headers: Option<Vec<(String, String)>>,
-    /// Response body bytes (only when capture_body is true).
-    body: Option<bytes::Bytes>,
+fn build_request(spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> {
+    let body = spec
+        .body
+        .as_deref()
+        .map_or_else(Bytes::new, Bytes::copy_from_slice);
+    let mut request = Request::new(Full::new(body));
+    *request.method_mut() = spec.method.clone();
+    *request.headers_mut() = parse_headers(&spec.headers)?;
+    Ok(request)
 }
 
-/// Execute a request using the standard cyper client (no throttling).
-async fn do_execute_cyper(
-    client: &cyper::Client,
-    spec: &HttpRequestSpec,
-    start: Instant,
-    capture_headers: bool,
-    capture_body: bool,
-) -> Result<HttpResult, ExecutionError> {
-    let mut builder = client
-        .request(spec.method.clone(), spec.url.as_str())
-        .map_err(|e| ExecutionError::Connect(e.to_string()))?;
-
-    for (name, value) in &spec.headers {
-        builder = builder
-            .header(name.as_str(), value.as_str())
-            .map_err(|e| ExecutionError::Http(e.to_string()))?;
+fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, ExecutionError> {
+    let mut map = HeaderMap::with_capacity(headers.len() + 1);
+    for (name, value) in headers {
+        let invalid = |why: String| error::invalid_request(format!("header '{name}': {why}"));
+        let parsed_name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|e| invalid(e.to_string()))?;
+        let value = HeaderValue::from_str(value).map_err(|e| invalid(e.to_string()))?;
+        map.append(parsed_name, value);
     }
+    Ok(map)
+}
 
-    if let Some(body) = &spec.body {
-        builder = builder.body(body.clone());
-    }
-
-    let request_sent = Instant::now();
-    let response = builder.send().await.map_err(categorize_cyper_error)?;
-
-    let ttfb = request_sent.elapsed();
-    let status = response.status().as_u16();
-
-    let headers = if capture_headers {
-        Some(
-            response
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect(),
-        )
-    } else {
-        None
-    };
-
-    let body_start = Instant::now();
-    let body_bytes = response
-        .bytes()
-        .await
-        .map_err(|e| ExecutionError::Http(e.to_string()))?;
-    let content_transfer = body_start.elapsed();
-    let response_size = body_bytes.len() as u64;
-
-    let total = start.elapsed();
-
-    Ok(HttpResult {
-        status,
-        response_size,
-        timing: TimingBreakdown {
-            dns_lookup: Duration::ZERO,
-            tcp_connect: Duration::ZERO,
-            tls_handshake: Duration::ZERO,
-            time_to_first_byte: ttfb,
-            content_transfer,
-            total,
-        },
-        headers,
-        body: if capture_body { Some(body_bytes) } else { None },
+/// Whether the request is to be the last on its connection.
+fn asks_to_close(headers: &HeaderMap) -> bool {
+    headers.get_all(CONNECTION).iter().any(|value| {
+        String::from_utf8_lossy(value.as_bytes())
+            .split(',')
+            .any(|option| option.trim().eq_ignore_ascii_case("close"))
     })
 }
 
-/// Execute a request using the throttled hyper client.
-async fn do_execute_throttled<W: WrapTcp>(
-    client: &HyperClient<W>,
-    spec: &HttpRequestSpec,
-    start: Instant,
-    capture_headers: bool,
-    capture_body: bool,
-) -> Result<HttpResult, ExecutionError>
-where
-    W::Stream: Unpin,
-{
-    use http_body_util::BodyExt;
-
-    let mut builder = hyper::Request::builder()
-        .method(spec.method.clone())
-        .uri(&spec.url);
-
-    for (name, value) in &spec.headers {
-        builder = builder.header(name.as_str(), value.as_str());
+/// Address the request the way the protocol of its connection wants it.
+fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) -> Result<(), ExecutionError> {
+    if is_h2 {
+        // HTTP/2 has neither of these headers. Not reusing the connection is up
+        // to us, and the host is part of the address.
+        request.headers_mut().remove(CONNECTION);
+        let host = request.headers_mut().remove(HOST);
+        *request.uri_mut() = match host.filter(|_| request.method() != Method::CONNECT) {
+            Some(host) => with_authority(&target.absolute, &host)?,
+            None => target.absolute.clone(),
+        };
+        return Ok(());
     }
-
-    let body_bytes = match &spec.body {
-        Some(b) => bytes::Bytes::from(b.clone()),
-        None => bytes::Bytes::new(),
-    };
-    let request = builder
-        .body(http_body_util::Full::new(body_bytes))
-        .map_err(|e| ExecutionError::Http(e.to_string()))?;
-
-    let request_sent = Instant::now();
-    let response = client
-        .request(request)
-        .await
-        .map_err(categorize_hyper_error)?;
-
-    let ttfb = request_sent.elapsed();
-    let status = response.status().as_u16();
-
-    let headers = if capture_headers {
-        Some(
-            response
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect(),
-        )
+    *request.uri_mut() = if request.method() == Method::CONNECT {
+        let authority = target.absolute.authority().expect("checked when parsed");
+        Uri::from(authority.clone())
     } else {
-        None
+        target.request_target.clone()
     };
-
-    let body_start = Instant::now();
-    let body_bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| ExecutionError::Http(e.to_string()))?
-        .to_bytes();
-    let content_transfer = body_start.elapsed();
-    let response_size = body_bytes.len() as u64;
-
-    let total = start.elapsed();
-
-    Ok(HttpResult {
-        status,
-        response_size,
-        timing: TimingBreakdown {
-            dns_lookup: Duration::ZERO,
-            tcp_connect: Duration::ZERO,
-            tls_handshake: Duration::ZERO,
-            time_to_first_byte: ttfb,
-            content_transfer,
-            total,
-        },
-        headers,
-        body: if capture_body { Some(body_bytes) } else { None },
-    })
-}
-
-/// Configure the hyper client builder for the requested HTTP version.
-fn apply_http_version(
-    builder: &mut hyper_util::client::legacy::Builder,
-    http_version: HttpVersion,
-) {
-    match http_version {
-        HttpVersion::Http1 => {}
-        HttpVersion::Http2 | HttpVersion::Http2c => {
-            builder.http2_only(true);
-        }
-        HttpVersion::Auto => {}
+    // Always there, so that a server never has to guess whether a body follows.
+    let length = request.body().size_hint().exact().unwrap_or(0);
+    let headers = request.headers_mut();
+    if !headers.contains_key(TRANSFER_ENCODING) {
+        headers
+            .entry(CONTENT_LENGTH)
+            .or_insert_with(|| match length {
+                0 => HeaderValue::from_static("0"),
+                n => n.into(),
+            });
     }
+    headers
+        .entry(HOST)
+        .or_insert_with(|| target.host_header.clone());
+    Ok(())
 }
 
-fn categorize_cyper_error(err: cyper::Error) -> ExecutionError {
-    let msg = err.to_string();
-    categorize_error_msg(&msg)
+fn with_authority(uri: &Uri, host: &HeaderValue) -> Result<Uri, ExecutionError> {
+    let mut parts = uri.clone().into_parts();
+    let authority = Authority::try_from(host.as_bytes())
+        .map_err(|e| error::invalid_request(format!("Host header {host:?}: {e}")))?;
+    parts.authority = Some(authority);
+    Uri::from_parts(parts).map_err(|e| error::invalid_request(e.to_string()))
 }
 
-fn categorize_hyper_error(err: hyper_util::client::legacy::Error) -> ExecutionError {
-    let msg = err.to_string();
-    categorize_error_msg(&msg)
-}
-
-fn categorize_error_msg(msg: &str) -> ExecutionError {
-    let lower = msg.to_lowercase();
-    if lower.contains("connect") || lower.contains("refused") || lower.contains("dns") {
-        ExecutionError::Connect(msg.to_string())
-    } else if lower.contains("tls") || lower.contains("ssl") || lower.contains("certificate") {
-        ExecutionError::Tls(msg.to_string())
-    } else if lower.contains("timeout") {
-        ExecutionError::Timeout
-    } else {
-        ExecutionError::Http(msg.to_string())
-    }
+fn text(name: &HeaderName, value: &HeaderValue) -> (String, String) {
+    let value = String::from_utf8_lossy(value.as_bytes());
+    (name.as_str().to_owned(), value.into_owned())
 }

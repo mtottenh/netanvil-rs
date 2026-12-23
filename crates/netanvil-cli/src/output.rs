@@ -1,5 +1,6 @@
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::StoredTestResult;
+use netanvil_types::SaturationAssessment;
 
 /// Output format for test results.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,18 +48,54 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
             eprintln!("─── Distributed Test Results ───");
             eprintln!("  Duration:       {:.1}s", result.duration_secs);
             eprintln!("  Total requests: {}", result.total_requests);
-            eprintln!("  Total errors:   {}", result.total_errors);
+            eprintln!(
+                "  Total errors:   {} ({} timeouts)",
+                result.total_errors, result.timeouts
+            );
+            if result.generator_errors > 0 {
+                eprintln!(
+                    "  Not generated:  {} (generate() failed, nothing sent)",
+                    result.generator_errors
+                );
+            }
+            if result.in_flight_drops > 0 {
+                eprintln!(
+                    "  Dropped:        {} (in-flight limit reached, not sent)",
+                    result.in_flight_drops
+                );
+            }
+            if result.abandoned_requests > 0 {
+                eprintln!(
+                    "  Abandoned:      {} (no answer when the drain timeout expired)",
+                    result.abandoned_requests
+                );
+            }
+            if let Some(loss) = result.packets.describe_loss() {
+                eprintln!("  Packet loss:    {loss}");
+            }
             eprintln!("  Avg RPS:        {:.1}", result.request_rate);
             eprintln!("  Error rate:     {:.4}%", result.error_rate * 100.0);
             eprintln!("  Latency p50:    {:.2}ms", result.latency_p50_ms);
             eprintln!("  Latency p90:    {:.2}ms", result.latency_p90_ms);
             eprintln!("  Latency p99:    {:.2}ms", result.latency_p99_ms);
+            eprintln!(
+                "  Service time:   p50 {:.2}ms, p90 {:.2}ms, p99 {:.2}ms",
+                result.service_time_p50_ms, result.service_time_p90_ms, result.service_time_p99_ms
+            );
+            eprintln!(
+                "  Throughput:     {:.1} Mbps sent, {:.1} Mbps received",
+                result.throughput_send_mbps, result.throughput_recv_mbps
+            );
+            eprintln!("  Saturation:     {}", saturation(result.saturation));
             eprintln!("  Nodes:          {}", result.nodes.len());
             for node in &result.nodes {
                 eprintln!(
                     "    {}: {} reqs, {:.1} RPS, p99={:.2}ms",
                     node.node_id, node.total_requests, node.current_rps, node.latency_p99_ms,
                 );
+                if let Some(error) = &node.error {
+                    eprintln!("      {}: {error}", node.status);
+                }
             }
             eprintln!("────────────────────────────────");
         }
@@ -66,5 +103,14 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
             let json = serde_json::to_string_pretty(result).expect("serialize StoredTestResult");
             println!("{json}");
         }
+    }
+}
+
+fn saturation(assessment: SaturationAssessment) -> &'static str {
+    match assessment {
+        SaturationAssessment::Healthy => "none",
+        SaturationAssessment::ClientSaturated => "client (add cores or agents)",
+        SaturationAssessment::ServerSaturated => "server",
+        SaturationAssessment::BothSaturated => "client and server",
     }
 }

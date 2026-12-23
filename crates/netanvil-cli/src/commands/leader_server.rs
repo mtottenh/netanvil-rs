@@ -5,28 +5,32 @@ use anyhow::{Context, Result};
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
-use netanvil_types::TlsConfig;
+use netanvil_serve::Service;
+use netanvil_types::SubmissionPolicy;
 
+use crate::access::{
+    announce, explain, AgentCredentials, ApiAccess, Exposure, Kind, MetricsAccess,
+};
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     listen: String,
     workers: Vec<String>,
     results_dir: String,
     max_results: usize,
     metrics_port: Option<u16>,
-    tls_ca: Option<String>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
+    metrics_access: MetricsAccess,
+    agents: AgentCredentials,
+    access: ApiAccess,
+    exposure: Exposure,
+    no_submitted_metrics_url: bool,
     external_metrics_url: Option<String>,
     external_metrics_field: Option<String>,
 ) -> Result<()> {
-    let tls_config = match (&tls_ca, &tls_cert, &tls_key) {
-        (Some(ca), Some(cert), Some(key)) => Some(TlsConfig {
-            ca_cert: ca.clone(),
-            cert: cert.clone(),
-            key: key.clone(),
-        }),
-        _ => None,
-    };
+    let artifact_dir = exposure.artifact_dir()?;
+    let metrics_token = metrics_access.load()?;
+    let access = access.load(exposure, metrics_token.clone())?;
+    let (tls, token) = agents.load(&workers, metrics_token.as_ref())?;
 
     tracing::info!(
         listen = %listen,
@@ -34,20 +38,30 @@ pub fn run(
         results_dir = %results_dir,
         max_results,
         metrics_port = metrics_port.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
-        mtls = tls_config.is_some(),
+        mtls = tls.is_some(),
+        token = token.is_some(),
         version = crate::VERSION,
         "starting leader daemon"
     );
+
+    // Nothing else is touched if somebody else could use the leader.
+    let api =
+        Service::bind(&listen, access.clone()).map_err(|e| explain(Kind::LeaderApi, &listen, e))?;
+    let metrics = metrics_port
+        .map(|port| MetricsAccess::listen(port, metrics_token))
+        .transpose()?;
+    announce(Kind::LeaderApi, &listen, api.local_addr()?, &access);
 
     // Open result store.
     let store = ResultStore::open(&results_dir, max_results)
         .context(format!("failed to open results directory: {results_dir}"))?;
 
-    let loaded = store.load_index();
+    let loaded = store.list();
     tracing::info!(stored_tests = loaded.len(), "loaded test history from disk");
 
     // Create test queue.
-    let queue = TestQueue::new(store);
+    let policy = SubmissionPolicy::for_leader(artifact_dir, !no_submitted_metrics_url);
+    let queue = TestQueue::with_policy(store, policy);
 
     // Shared metrics state — used by both the dedicated metrics server
     // and the API server's /metrics/prometheus endpoint.
@@ -62,7 +76,9 @@ pub fn run(
 
     let queue_config = QueueConfig {
         workers: workers.clone(),
-        tls: tls_config,
+        tls,
+        token,
+        allow_unencrypted_target_key: false,
         external_metrics_url,
         external_metrics_field,
         agents: state.agents.clone(),
@@ -79,10 +95,10 @@ pub fn run(
 
     rt.block_on(async move {
         let scheduler = queue.run_scheduler(queue_config);
-        let api = netanvil_distributed::leader_api::serve(&listen, state);
+        let api = netanvil_distributed::leader_api::serve(api, state);
 
-        if let Some(port) = metrics_port {
-            let metrics = LeaderServer::new(leader_metrics).serve(port);
+        if let Some(service) = metrics {
+            let metrics = LeaderServer::new(leader_metrics).serve(service);
             tokio::select! {
                 _ = scheduler => {},
                 result = api => { result.context("leader API server failed")?; },

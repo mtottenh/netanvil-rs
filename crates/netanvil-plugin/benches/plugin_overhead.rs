@@ -65,7 +65,10 @@ impl NativeGenerator {
 impl RequestGenerator for NativeGenerator {
     type Spec = netanvil_types::HttpRequestSpec;
 
-    fn generate(&mut self, ctx: &RequestContext) -> netanvil_types::HttpRequestSpec {
+    fn generate(
+        &mut self,
+        ctx: &RequestContext,
+    ) -> Result<netanvil_types::HttpRequestSpec, netanvil_types::GenerateError> {
         let idx = (self.counter as usize) % self.targets.len();
         let url = format!(
             "{}?seq={}&core={}",
@@ -76,7 +79,7 @@ impl RequestGenerator for NativeGenerator {
             ctx.request_id, self.counter, ctx.core_id
         );
         self.counter += 1;
-        netanvil_types::HttpRequestSpec {
+        Ok(netanvil_types::HttpRequestSpec {
             method: http::Method::GET,
             url,
             headers: vec![
@@ -84,7 +87,7 @@ impl RequestGenerator for NativeGenerator {
                 ("X-Request-ID".into(), format!("{}", ctx.request_id)),
             ],
             body: Some(body.into_bytes()),
-        }
+        })
     }
 }
 
@@ -100,7 +103,7 @@ fn bench_native(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -117,7 +120,7 @@ fn bench_wasm(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -132,7 +135,7 @@ fn bench_luajit(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -147,7 +150,7 @@ fn bench_rhai(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -178,14 +181,14 @@ fn bench_hybrid(c: &mut Criterion) {
         ),
     };
 
-    let mut gen = HybridGenerator::new(config);
+    let mut gen = HybridGenerator::new(config).unwrap();
     let mut id = 0u64;
 
     c.bench_function("hybrid_generate", |b| {
         b.iter(|| {
             id += 1;
             let ctx = make_context(id);
-            black_box(gen.generate(&ctx));
+            black_box(gen.generate(&ctx).unwrap());
         })
     });
 }
@@ -244,7 +247,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(native_gen.generate(&ctx));
+                black_box(native_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -257,7 +260,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(wasm_gen.generate(&ctx));
+                black_box(wasm_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -269,7 +272,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(lua_gen.generate(&ctx));
+                black_box(lua_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -281,7 +284,7 @@ fn bench_throughput(c: &mut Criterion) {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(rhai_gen.generate(&ctx));
+                black_box(rhai_gen.generate(&ctx).unwrap());
             }
         })
     });
@@ -303,12 +306,12 @@ fn bench_throughput(c: &mut Criterion) {
             r#"{"request_id":{request_id},"seq":{seq},"core_id":{core_id}}"#.into(),
         ),
     };
-    let mut hybrid_gen = HybridGenerator::new(config);
+    let mut hybrid_gen = HybridGenerator::new(config).unwrap();
     group.bench_function("hybrid_1000", |b| {
         b.iter(|| {
             for i in 0..1000u64 {
                 let ctx = make_context(i);
-                black_box(hybrid_gen.generate(&ctx));
+                black_box(hybrid_gen.generate(&ctx).unwrap());
             }
         })
     });

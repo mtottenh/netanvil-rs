@@ -1,0 +1,752 @@
+//! Validation of [`TestConfig`].
+//!
+//! Everything that can be judged from the configuration alone is judged here,
+//! so that the CLI, the leader and the agent reject the same configurations
+//! with the same message. Checks that need the network, the file system or a
+//! plugin runtime happen when the runner prepares the test.
+
+use std::time::Duration;
+
+use crate::config::{
+    ConnectionPolicy, PluginType, Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig,
+    TestConfig,
+};
+use crate::error::{NetAnvilError, Result};
+use crate::target::check_target;
+use crate::tcp_spec::TcpFraming;
+
+/// Upper bound on configured durations. Far beyond any real test, and small
+/// enough that adding it to an `Instant` cannot overflow.
+const MAX_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+/// The coordinator reacts to commands once per interval, so this is also the
+/// longest that stopping a test can take.
+const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Threads are pinned with `cpu_set_t`, which has room for 1024 CPUs. Some are
+/// left for the timer and coordinator threads.
+const MAX_CORES: usize = 1000;
+
+/// The lowest rate above zero, one request in about twelve days. With a much
+/// lower one the time between requests does not fit in a `Duration`.
+pub const MIN_RPS: f64 = 1e-6;
+
+/// The highest rate. Schedulers count in nanoseconds, so requests cannot be
+/// closer together than one.
+pub const MAX_RPS: f64 = 1e9;
+
+/// Largest payload that fits in one UDP datagram over IPv4.
+const MAX_UDP_PAYLOAD: usize = 65_507;
+
+fn fail<T>(message: impl Into<String>) -> Result<T> {
+    Err(NetAnvilError::Config(message.into()))
+}
+
+fn check_duration(name: &str, d: Duration) -> Result<()> {
+    if d.is_zero() {
+        return fail(format!("{name} must be greater than zero"));
+    }
+    if d > MAX_DURATION {
+        return fail(format!("{name} is too large: {d:?}"));
+    }
+    Ok(())
+}
+
+/// Check a requested rate: 0, which pauses the load, or a rate that the
+/// schedulers can keep.
+pub fn check_rps(name: &str, rps: f64) -> Result<()> {
+    if rps == 0.0 || (MIN_RPS..=MAX_RPS).contains(&rps) {
+        Ok(())
+    } else {
+        fail(format!(
+            "{name} must be 0 or between {MIN_RPS} and {MAX_RPS}, got {rps}"
+        ))
+    }
+}
+
+fn check_fraction(name: &str, v: f64) -> Result<()> {
+    if (0.0..=1.0).contains(&v) {
+        Ok(())
+    } else {
+        fail(format!("{name} must be between 0.0 and 1.0, got {v}"))
+    }
+}
+
+impl TestConfig {
+    /// Check the configuration, returning an error that names the offending
+    /// field and value.
+    pub fn validate(&self) -> Result<()> {
+        let protocol = self.protocol_kind();
+        self.validate_targets(protocol)?;
+        self.validate_rates()?;
+        self.rate.validate()?;
+        check_duration("duration", self.duration)?;
+        check_duration("control_interval", self.control_interval)?;
+        if self.control_interval > MAX_CONTROL_INTERVAL {
+            return fail(format!(
+                "control_interval must not exceed {MAX_CONTROL_INTERVAL:?}, got {:?}",
+                self.control_interval
+            ));
+        }
+        if self.num_cores > MAX_CORES {
+            return fail(format!(
+                "num_cores must not exceed {MAX_CORES}, got {}",
+                self.num_cores
+            ));
+        }
+        if let Some(d) = self.warmup_duration {
+            if d > MAX_DURATION {
+                return fail(format!("warmup_duration is too large: {d:?}"));
+            }
+            if !d.is_zero() && d >= self.duration {
+                return fail(format!(
+                    "warmup_duration of {d:?} leaves nothing to measure in a test of {:?}",
+                    self.duration
+                ));
+            }
+        }
+        if self.external_metrics_url.is_some() != self.external_metrics_field.is_some() {
+            return fail("external_metrics_url and external_metrics_field must be given together");
+        }
+        if let Some(url) = &self.external_metrics_url {
+            // Not repeated, as it can contain a password.
+            let parsed = url::Url::parse(url);
+            let parsed =
+                parsed.map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return fail("external_metrics_url must be an http or https URL");
+            }
+        }
+        self.validate_connections()?;
+
+        if let Some(plugin) = &self.plugin {
+            if plugin.source.is_empty() {
+                return fail("plugin source is empty");
+            }
+            if plugin.plugin_type != PluginType::Wasm
+                && std::str::from_utf8(&plugin.source).is_err()
+            {
+                return fail("plugin source is not valid UTF-8 text");
+            }
+            if plugin.plugin_type == PluginType::Hybrid && protocol != Protocol::Http {
+                return fail(format!(
+                    "hybrid plugins only support HTTP, but the test protocol is {protocol}"
+                ));
+            }
+        }
+
+        check_fraction("health_sample_rate", self.health_sample_rate)?;
+        if let Some(log) = &self.event_log {
+            if log.output_dir.is_empty() {
+                return fail("event_log.output_dir must not be empty");
+            }
+            check_fraction("event_log.sample_rate", log.sample_rate)?;
+        }
+
+        match &self.protocol {
+            None => self.validate_http(),
+            Some(options) => {
+                if self.health_sample_rate > 0.0 {
+                    return fail(format!(
+                        "health_sample_rate is only supported for HTTP, but the test protocol is \
+                         {protocol}"
+                    ));
+                }
+                self.validate_protocol(options)
+            }
+        }
+    }
+
+    /// The limits on every rate in the configuration. Whether they make sense
+    /// together is for `RateConfig::validate` to judge.
+    fn validate_rates(&self) -> Result<()> {
+        match &self.rate {
+            RateConfig::Static { rps } => check_rps("rate.rps", *rps),
+            RateConfig::Step { steps } => steps
+                .iter()
+                .try_for_each(|(at, rps)| check_rps(&format!("rate: rps of step {at:?}"), *rps)),
+            RateConfig::Adaptive {
+                bounds,
+                warmup,
+                initial_rps,
+                ..
+            } => {
+                check_rps("rate.bounds.min_rps", bounds.min_rps)?;
+                check_rps("rate.bounds.max_rps", bounds.max_rps)?;
+                if let Some(w) = warmup {
+                    check_rps("rate.warmup.rps", w.rps)?;
+                }
+                initial_rps.map_or(Ok(()), |rps| check_rps("rate.initial_rps", rps))
+            }
+        }
+    }
+
+    fn validate_targets(&self, protocol: Protocol) -> Result<()> {
+        // An HTTP plugin returns full URLs, so it can work without targets.
+        // The socket protocols always need an address to fall back on.
+        if self.targets.is_empty() && !(protocol == Protocol::Http && self.plugin.is_some()) {
+            return fail("at least one target is required");
+        }
+        for target in &self.targets {
+            let implied = Protocol::from_target(target);
+            if protocol == Protocol::Http && implied != Protocol::Http {
+                return fail(format!(
+                    "target '{target}' needs a '{implied}' protocol section, but none is configured"
+                ));
+            }
+            check_target(target, protocol)?;
+        }
+        Ok(())
+    }
+
+    fn validate_connections(&self) -> Result<()> {
+        let c = &self.connections;
+        check_duration("connections.request_timeout", c.request_timeout)?;
+        check_duration("connections.connect_timeout", c.connect_timeout)?;
+        if let ConnectionPolicy::Mixed {
+            persistent_ratio,
+            connection_lifetime,
+        } = &c.connection_policy
+        {
+            check_fraction("connection_policy.persistent_ratio", *persistent_ratio)?;
+            if let Some(dist) = connection_lifetime {
+                dist.validate().map_err(|e| {
+                    NetAnvilError::Config(format!("connection_policy.connection_lifetime: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_http(&self) -> Result<()> {
+        if self.method.parse::<http::Method>().is_err() {
+            return fail(format!("invalid HTTP method '{}'", self.method));
+        }
+        let signals = self.response_signal_headers.iter().map(|s| &s.header);
+        for name in self.tracked_response_headers.iter().chain(signals) {
+            if name.parse::<http::HeaderName>().is_err() {
+                return fail(format!("invalid response header name '{name}'"));
+            }
+        }
+        for (name, value) in &self.headers {
+            if name.parse::<http::HeaderName>().is_err() {
+                return fail(format!("invalid header name '{name}'"));
+            }
+            if value.parse::<http::HeaderValue>().is_err() {
+                return fail(format!("invalid value for header '{name}'"));
+            }
+        }
+        if self.bandwidth_limit_bps == Some(0) {
+            return fail("bandwidth_limit_bps must be greater than zero");
+        }
+        let limit = self.connections.max_connections_per_core.unwrap_or(0);
+        if limit > 0
+            && matches!(
+                self.connections.connection_policy,
+                ConnectionPolicy::NoReuse
+            )
+        {
+            return fail(
+                "a connection limit does not work with the no-reuse policy: connections stay \
+                 open, so no request could be sent once the limit is reached",
+            );
+        }
+        if let Some(tls) = &self.tls_client {
+            if tls.client_cert.is_some() != tls.client_key.is_some() {
+                return fail("tls_client: client_cert and client_key must be given together");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_protocol(&self, options: &ProtocolConfig) -> Result<()> {
+        // Ignoring these would test something else than was asked for.
+        if self.tls_client.is_some() {
+            return fail("tls_client is only supported for HTTP");
+        }
+        if self.connections.dns_mode.is_some() {
+            return fail("connections.dns_mode is only supported for HTTP");
+        }
+        // A plugin replaces the generated request, so the options describing
+        // that request are only required without one.
+        let has_plugin = self.plugin.is_some();
+        match options {
+            ProtocolConfig::Tcp(tcp) => validate_tcp(tcp),
+            ProtocolConfig::Udp(udp) if udp.payload.len() > MAX_UDP_PAYLOAD => fail(format!(
+                "udp: payload is {} bytes, the maximum is {MAX_UDP_PAYLOAD}",
+                udp.payload.len()
+            )),
+            ProtocolConfig::Udp(udp) => {
+                if udp.max_sockets == Some(0) {
+                    return fail("udp: max_sockets must be at least 1");
+                }
+                check_duration("udp: loss_timeout", udp.loss_timeout)
+            }
+            ProtocolConfig::Dns(dns) => {
+                if dns.domains.is_empty() && !has_plugin {
+                    return fail("dns: at least one domain is required");
+                }
+                dns.domains.iter().try_for_each(|d| validate_domain(d))
+            }
+            ProtocolConfig::Redis(redis) if redis.command.trim().is_empty() && !has_plugin => {
+                fail("redis: command must not be empty")
+            }
+            ProtocolConfig::Redis(_) => Ok(()),
+        }
+    }
+}
+
+fn validate_tcp(tcp: &TcpProtocolConfig) -> Result<()> {
+    let config = |e: String| NetAnvilError::Config(format!("tcp: {e}"));
+    tcp.framing.validate().map_err(config)?;
+    tcp.request_size
+        .validate()
+        .map_err(|e| config(format!("request_size: {e}")))?;
+    tcp.response_size
+        .validate()
+        .map_err(|e| config(format!("response_size: {e}")))?;
+    if let TcpFraming::LengthPrefixed { width } = tcp.framing {
+        let max = (1u64 << (8 * u32::from(width))) - 1;
+        if tcp.payload.len() as u64 > max {
+            return fail(format!(
+                "tcp: payload of {} bytes does not fit a {width}-byte length prefix",
+                tcp.payload.len()
+            ));
+        }
+    }
+    match tcp.error_rate {
+        Some(rate) if rate > 10_000 => fail(format!(
+            "tcp: error_rate is per 10,000 requests and must not exceed 10000, got {rate}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn validate_domain(domain: &str) -> Result<()> {
+    let name = domain.strip_suffix('.').unwrap_or(domain);
+    // "." alone is the root zone, which is a valid name to query.
+    if domain == "." {
+        return Ok(());
+    }
+    if name.is_empty() || name.len() > 253 {
+        return fail(format!("dns: invalid domain name '{domain}'"));
+    }
+    match name.split('.').find(|l| l.is_empty() || l.len() > 63) {
+        Some(label) => fail(format!(
+            "dns: invalid domain name '{domain}': label '{label}' must be 1 to 63 bytes"
+        )),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::*;
+    use crate::distribution::ValueDistribution;
+    use crate::dns_spec::DnsQueryType;
+
+    fn with(edit: impl FnOnce(&mut TestConfig)) -> Result<()> {
+        let mut config = TestConfig::default();
+        edit(&mut config);
+        config.validate()
+    }
+
+    fn tcp(edit: impl FnOnce(&mut TcpProtocolConfig)) -> Result<()> {
+        let mut options = TcpProtocolConfig::default();
+        edit(&mut options);
+        with(|c| {
+            c.targets = vec!["tcp://127.0.0.1:9".into()];
+            c.protocol = Some(ProtocolConfig::Tcp(options));
+        })
+    }
+
+    #[track_caller]
+    fn rejects(result: Result<()>, expected: &str) {
+        let err = result.expect_err("must be rejected").to_string();
+        assert!(
+            err.contains(expected),
+            "{err:?} should mention {expected:?}"
+        );
+    }
+
+    #[test]
+    fn http_only_options_are_rejected_elsewhere() {
+        let udp = |edit: fn(&mut TestConfig)| {
+            with(|c| {
+                c.targets = vec!["udp://127.0.0.1:9".into()];
+                c.protocol = Some(ProtocolConfig::Udp(Default::default()));
+                edit(c);
+            })
+        };
+        udp(|_| {}).unwrap();
+        rejects(
+            udp(|c| c.tls_client = Some(Default::default())),
+            "tls_client",
+        );
+        let v4 = |c: &mut TestConfig| c.connections.dns_mode = Some(DnsMode::V4);
+        rejects(udp(v4), "dns_mode");
+        with(v4).unwrap();
+    }
+
+    #[test]
+    fn a_connection_limit_needs_a_policy_that_frees_connections() {
+        let check = |policy: ConnectionPolicy, limit| {
+            with(|c| {
+                c.connections.connection_policy = policy;
+                c.connections.max_connections_per_core = limit;
+            })
+        };
+        check(ConnectionPolicy::NoReuse, None).unwrap();
+        check(ConnectionPolicy::NoReuse, Some(0)).unwrap();
+        rejects(check(ConnectionPolicy::NoReuse, Some(5)), "no-reuse");
+        check(ConnectionPolicy::AlwaysNew, Some(5)).unwrap();
+    }
+
+    #[test]
+    fn response_header_names_are_checked() {
+        let track = |name: &str| with(|c| c.tracked_response_headers = vec![name.into()]);
+        track("X-Cache").unwrap();
+        rejects(track("X Cache"), "'X Cache'");
+        let signal = |header: &str| {
+            with(|c| {
+                c.response_signal_headers = vec![ResponseSignalConfig {
+                    header: header.into(),
+                    signal_name: None,
+                    aggregation: Default::default(),
+                }]
+            })
+        };
+        signal("X-Load").unwrap();
+        rejects(signal(""), "response header name");
+    }
+
+    #[test]
+    fn default_config_is_valid() {
+        TestConfig::default().validate().unwrap();
+        tcp(|_| {}).unwrap();
+    }
+
+    #[test]
+    fn targets() {
+        rejects(with(|c| c.targets.clear()), "at least one target");
+        rejects(with(|c| c.targets = vec!["nope".into()]), "'nope'");
+        rejects(
+            with(|c| c.targets = vec!["tcp://127.0.0.1:1".into()]),
+            "'tcp' protocol section",
+        );
+        rejects(
+            with(|c| {
+                c.targets = vec!["http://127.0.0.1:1".into()];
+                c.protocol = Some(ProtocolConfig::Redis(Default::default()));
+            }),
+            "expected 'redis'",
+        );
+        // Host names are accepted without being looked up.
+        with(|c| {
+            c.targets = vec!["redis://no-such-host.invalid:6379".into()];
+            c.protocol = Some(ProtocolConfig::Redis(Default::default()));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn durations_and_rates() {
+        rejects(with(|c| c.duration = Duration::ZERO), "duration");
+        rejects(with(|c| c.duration = Duration::MAX), "duration");
+        rejects(
+            with(|c| c.control_interval = Duration::ZERO),
+            "control_interval",
+        );
+        rejects(
+            with(|c| c.connections.request_timeout = Duration::ZERO),
+            "request_timeout",
+        );
+        rejects(
+            with(|c| c.control_interval = Duration::from_secs(300_000_000)),
+            "control_interval",
+        );
+        rejects(with(|c| c.num_cores = 100_000), "num_cores");
+        rejects(
+            with(|c| c.warmup_duration = Some(c.duration)),
+            "nothing to measure",
+        );
+        let static_rate = |rps| with(|c| c.rate = RateConfig::Static { rps });
+        let steps = |rps| {
+            with(|c| {
+                c.rate = RateConfig::Step {
+                    steps: vec![(Duration::ZERO, rps), (Duration::from_secs(1), 5.0)],
+                }
+            })
+        };
+        for rps in [1e-300, -1.0, 1e10, f64::NAN, f64::INFINITY] {
+            rejects(static_rate(rps), "rps");
+            rejects(steps(rps), "rps");
+        }
+        for rps in [0.0, MIN_RPS, MAX_RPS] {
+            static_rate(rps).unwrap();
+            steps(rps).unwrap();
+        }
+        rejects(
+            with(|c| c.rate = RateConfig::Step { steps: vec![] }),
+            "step",
+        );
+    }
+
+    #[test]
+    fn http_options() {
+        rejects(with(|c| c.method = "GE T".into()), "GE T");
+        rejects(
+            with(|c| c.headers = vec![("bad name".into(), "x".into())]),
+            "bad name",
+        );
+        rejects(
+            with(|c| c.headers = vec![("x".into(), "a\nb".into())]),
+            "header 'x'",
+        );
+        rejects(
+            with(|c| c.bandwidth_limit_bps = Some(0)),
+            "bandwidth_limit_bps",
+        );
+        rejects(with(|c| c.health_sample_rate = 1.5), "health_sample_rate");
+        rejects(
+            with(|c| c.health_sample_rate = f64::NAN),
+            "health_sample_rate",
+        );
+    }
+
+    #[test]
+    fn external_metrics_need_a_url_and_a_field() {
+        let given = |url: bool, field: bool| {
+            with(|c| {
+                c.external_metrics_url = url.then(|| "http://127.0.0.1/load".into());
+                c.external_metrics_field = field.then(|| "load".into());
+            })
+        };
+        assert!(given(true, true).is_ok());
+        rejects(given(true, false), "external_metrics_field");
+        rejects(given(false, true), "external_metrics_url");
+        for url in ["127.0.0.1/load", "file:///load", "http://"] {
+            let bad = with(|c| {
+                c.external_metrics_url = Some(url.into());
+                c.external_metrics_field = Some("load".into());
+            });
+            rejects(bad, "external_metrics_url");
+        }
+    }
+
+    #[test]
+    fn plugin_source_is_compact_in_json() {
+        let source: Vec<u8> = (0..=255).cycle().take(30_000).collect();
+        let plugin = PluginConfig {
+            plugin_type: PluginType::Wasm,
+            source: source.clone(),
+        };
+        let json = serde_json::to_string(&plugin).unwrap();
+        assert!(json.len() < source.len() * 3 / 2, "{}", json.len());
+        let read = |json: &str| serde_json::from_str::<PluginConfig>(json);
+        assert_eq!(read(&json).unwrap().source, source);
+        let array = r#"{"plugin_type": "Lua", "source": [97, 98]}"#;
+        assert_eq!(read(array).unwrap().source, b"ab");
+        for bad in [r#""a b""#, "[256]", "5"] {
+            let json = format!(r#"{{"plugin_type": "Lua", "source": {bad}}}"#);
+            assert!(read(&json).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plugins() {
+        let plugin = |plugin_type, source: &[u8]| {
+            Some(PluginConfig {
+                plugin_type,
+                source: source.to_vec(),
+            })
+        };
+        rejects(with(|c| c.plugin = plugin(PluginType::Lua, b"")), "empty");
+        rejects(
+            with(|c| c.plugin = plugin(PluginType::Lua, b"\xff")),
+            "UTF-8",
+        );
+        rejects(
+            with(|c| {
+                c.targets = vec!["udp://127.0.0.1:1".into()];
+                c.protocol = Some(ProtocolConfig::Udp(UdpProtocolConfig {
+                    payload: vec![],
+                    ..Default::default()
+                }));
+                c.plugin = plugin(PluginType::Hybrid, b"x");
+            }),
+            "hybrid",
+        );
+        with(|c| {
+            c.targets.clear();
+            c.plugin = plugin(PluginType::Lua, b"x");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn tcp_options() {
+        rejects(
+            tcp(|t| {
+                t.framing = TcpFraming::LengthPrefixed { width: 1 };
+                t.payload = vec![0; 256];
+            }),
+            "length prefix",
+        );
+        tcp(|t| {
+            t.framing = TcpFraming::LengthPrefixed { width: 4 };
+            t.payload = vec![0; 256];
+        })
+        .unwrap();
+        rejects(
+            tcp(|t| t.request_size = ValueDistribution::Uniform { min: 9, max: 1 }),
+            "request_size",
+        );
+        rejects(tcp(|t| t.error_rate = Some(10_001)), "error_rate");
+        rejects(tcp(|t| t.framing = TcpFraming::FixedSize(0)), "fixed size");
+    }
+
+    #[test]
+    fn unsampleable_distributions_are_rejected_with_the_config() {
+        let bad = ValueDistribution::Normal {
+            mean: f64::NAN,
+            stddev: 1.0,
+        };
+        rejects(tcp(|t| t.response_size = bad), "response_size");
+        rejects(
+            with(|c| {
+                c.connections.connection_policy = ConnectionPolicy::Mixed {
+                    persistent_ratio: 0.5,
+                    connection_lifetime: Some(ValueDistribution::Exponential { mean: 0.0 }),
+                }
+            }),
+            "connection_lifetime",
+        );
+    }
+
+    #[test]
+    fn udp_dns_and_redis_options() {
+        let run = |target: &str, protocol| {
+            with(|c| {
+                c.targets = vec![target.into()];
+                c.protocol = Some(protocol);
+            })
+        };
+        rejects(
+            run(
+                "udp://127.0.0.1:1",
+                ProtocolConfig::Udp(UdpProtocolConfig {
+                    payload: vec![0; MAX_UDP_PAYLOAD + 1],
+                    ..Default::default()
+                }),
+            ),
+            "udp",
+        );
+        rejects(
+            run(
+                "udp://127.0.0.1:1",
+                ProtocolConfig::Udp(UdpProtocolConfig {
+                    max_sockets: Some(0),
+                    ..Default::default()
+                }),
+            ),
+            "max_sockets",
+        );
+        rejects(
+            run(
+                "udp://127.0.0.1:1",
+                ProtocolConfig::Udp(UdpProtocolConfig {
+                    loss_timeout: Duration::ZERO,
+                    ..Default::default()
+                }),
+            ),
+            "loss_timeout",
+        );
+        let dns = |domains: &[&str]| {
+            run(
+                "dns://127.0.0.1:53",
+                ProtocolConfig::Dns(DnsProtocolConfig {
+                    domains: domains.iter().map(|s| s.to_string()).collect(),
+                    query_type: DnsQueryType::A,
+                    recursion: true,
+                }),
+            )
+        };
+        dns(&["example.com", "example.com.", "."]).unwrap();
+        rejects(dns(&[]), "domain");
+        rejects(dns(&["a..b"]), "a..b");
+        rejects(dns(&[&"x".repeat(64)]), "63 bytes");
+        rejects(
+            run(
+                "redis://127.0.0.1:1",
+                ProtocolConfig::Redis(RedisProtocolConfig {
+                    command: " ".into(),
+                    ..Default::default()
+                }),
+            ),
+            "command",
+        );
+    }
+
+    #[test]
+    fn debug_output_does_not_contain_the_redis_password() {
+        let options = ProtocolConfig::Redis(RedisProtocolConfig {
+            password: Some("hunter2".into()),
+            ..Default::default()
+        });
+        let text = format!("{options:?}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("redacted") && text.contains("PING"), "{text}");
+    }
+
+    #[test]
+    fn protocol_json_uses_the_documented_strings() {
+        let json = r#"{"type":"Tcp","mode":"stream","payload_hex":"0aFF","framing":"delimiter",
+            "request_size":{"type":"Fixed","params":4},
+            "response_size":{"type":"Fixed","params":8}}"#;
+        let parsed: ProtocolConfig = serde_json::from_str(json).unwrap();
+        let ProtocolConfig::Tcp(tcp) = &parsed else {
+            panic!("expected TCP, got {parsed:?}");
+        };
+        assert_eq!(tcp.payload, [0x0a, 0xff]);
+        assert_eq!(tcp.framing, TcpFraming::Delimiter(b"\r\n".to_vec()));
+        assert!(tcp.expect_response);
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value["mode"], "sink");
+        assert_eq!(value["payload_hex"], "0aff");
+        assert_eq!(value["framing"], "delimiter:\\r\\n");
+        assert_eq!(
+            serde_json::from_value::<ProtocolConfig>(value).unwrap(),
+            parsed
+        );
+
+        let dns: ProtocolConfig = serde_json::from_str(
+            r#"{"type":"Dns","domains":"a.com, b.com","query_type":"aaaa","recursion":false}"#,
+        )
+        .unwrap();
+        let value = serde_json::to_value(&dns).unwrap();
+        assert_eq!(value["domains"], "a.com,b.com");
+        assert_eq!(value["query_type"], "AAAA");
+    }
+
+    #[test]
+    fn unknown_protocol_strings_fail_to_deserialize() {
+        for (field, value) in [
+            ("mode", "ech"),
+            ("framing", "rawr"),
+            ("payload_hex", "0g"),
+            ("payload_hex", "abc"),
+        ] {
+            let mut json =
+                serde_json::to_value(ProtocolConfig::Tcp(TcpProtocolConfig::default())).unwrap();
+            json[field] = value.into();
+            let err = serde_json::from_value::<ProtocolConfig>(json).unwrap_err();
+            assert!(!err.to_string().is_empty(), "{field}={value}");
+        }
+        assert!(serde_json::from_str::<ProtocolConfig>(
+            r#"{"type":"Dns","domains":"a.com","query_type":"AAAAA","recursion":true}"#
+        )
+        .is_err());
+    }
+}

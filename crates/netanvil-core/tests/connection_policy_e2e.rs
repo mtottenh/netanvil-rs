@@ -3,12 +3,14 @@
 //! With AlwaysNew, the server should see many distinct source ports (new connections).
 //! With KeepAlive, the server should see connection reuse (fewer source ports).
 
+mod common;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use netanvil_core::run_test;
+use common::run_test;
 use netanvil_http::HttpExecutor;
 use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
 

@@ -3,18 +3,20 @@
 //! Provides embeddable TCP, UDP, and DNS echo servers that use the same
 //! thread-per-core, io_uring architecture as the load generator.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::metrics::{ServerMetricsSummary, WorkerMetrics};
+use crate::metrics::{ServerMetricsSummary, WorkerMetrics, WorkerSnapshot};
 use crate::reporter::ReportMode;
 
 pub mod bufpool;
 pub mod dns;
 pub mod metrics;
 pub mod protocol;
+pub mod recording;
 pub mod reporter;
 pub mod tcp;
 pub mod udp;
@@ -147,6 +149,11 @@ impl TestServer {
     pub fn metrics_snapshot(&self) -> ServerMetricsSummary {
         let snapshots: Vec<_> = self.worker_metrics.iter().map(|m| m.snapshot()).collect();
         ServerMetricsSummary::from_snapshots(&snapshots)
+    }
+
+    /// The metrics of each worker, to see how the load is distributed.
+    pub fn worker_snapshots(&self) -> Vec<WorkerSnapshot> {
+        self.worker_metrics.iter().map(|m| m.snapshot()).collect()
     }
 }
 
@@ -508,6 +515,30 @@ fn bind_udp_reuse_port(addr: SocketAddr, buf_size: usize) -> std::io::Result<std
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     Ok(socket.into())
+}
+
+/// How often a server loop that waits for input checks whether to stop.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Wait for `operation`, giving up only once `stop` returns true.
+///
+/// A plain timeout around an accept or receive that is retried afterwards is
+/// not equivalent: cancelling an operation that completes at the same moment
+/// loses its result, which resets a connection or drops a datagram the client
+/// rightly expects an answer to.
+pub(crate) async fn finish_unless<T>(
+    operation: impl Future<Output = T>,
+    stop: impl Fn() -> bool,
+) -> Option<T> {
+    let mut operation = std::pin::pin!(operation);
+    loop {
+        // Only the reference is dropped when the time is up.
+        match compio::time::timeout(STOP_CHECK_INTERVAL, operation.as_mut()).await {
+            Ok(output) => return Some(output),
+            Err(_elapsed) if stop() => return None,
+            Err(_elapsed) => {}
+        }
+    }
 }
 
 /// Create a connected UDP socket bound to `local_port` and connected to `peer`.

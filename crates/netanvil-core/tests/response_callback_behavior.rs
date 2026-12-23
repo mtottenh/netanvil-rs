@@ -3,16 +3,19 @@
 //! Validates that generators which opt into response callbacks receive
 //! ExecutionResult deliveries via the io_worker response channel.
 
+mod common;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig};
-use netanvil_core::NoopTransformer;
+use netanvil_core::io_worker::{io_worker_loop, WorkerMetrics};
+use netanvil_core::ScheduledRequest;
+use netanvil_http::NoopTransformer;
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
-    EventRecorder, ExecutionResult, HttpRequestSpec, MetricsCollector, NoopEventRecorder,
-    RequestContext, RequestExecutor, RequestGenerator, ScheduledRequest, TimingBreakdown,
+    EventRecorder, ExecutionResult, HttpRequestSpec, NoopEventRecorder, RequestContext,
+    RequestExecutor, RequestGenerator, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,13 +82,16 @@ impl ResponseCapturingGenerator {
 impl RequestGenerator for ResponseCapturingGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, _ctx: &RequestContext) -> HttpRequestSpec {
-        HttpRequestSpec {
+    fn generate(
+        &mut self,
+        _ctx: &RequestContext,
+    ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
+        Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: self.targets.first().cloned().unwrap_or_default(),
             headers: vec![],
             body: None,
-        }
+        })
     }
 
     fn on_response(&mut self, result: &ExecutionResult) {
@@ -109,13 +115,16 @@ struct NoResponseGenerator;
 impl RequestGenerator for NoResponseGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, _ctx: &RequestContext) -> HttpRequestSpec {
-        HttpRequestSpec {
+    fn generate(
+        &mut self,
+        _ctx: &RequestContext,
+    ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
+        Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://localhost".into(),
             headers: vec![],
             body: None,
-        }
+        })
     }
 
     // Default: wants_responses() returns false, on_response is no-op
@@ -138,7 +147,7 @@ fn response_callbacks_receive_statuses() {
         let now = Instant::now();
         for _ in 0..10 {
             fire_tx
-                .send(ScheduledRequest::Fire {
+                .send(ScheduledRequest {
                     intended_time: now,
                     sent_time: now,
                 })
@@ -146,7 +155,7 @@ fn response_callbacks_receive_statuses() {
         }
         // Give async tasks time to execute before sending Stop
         std::thread::sleep(Duration::from_millis(100));
-        fire_tx.send(ScheduledRequest::Stop).unwrap();
+        drop(fire_tx);
     });
 
     // Wrap generator in shared state so we can inspect after the worker exits.
@@ -162,13 +171,16 @@ fn response_callbacks_receive_statuses() {
     impl RequestGenerator for Wrapper {
         type Spec = HttpRequestSpec;
 
-        fn generate(&mut self, _ctx: &RequestContext) -> HttpRequestSpec {
-            HttpRequestSpec {
+        fn generate(
+            &mut self,
+            _ctx: &RequestContext,
+        ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
+            Ok(HttpRequestSpec {
                 method: http::Method::GET,
                 url: "http://localhost".into(),
                 headers: vec![],
                 body: None,
-            }
+            })
         }
 
         fn on_response(&mut self, result: &ExecutionResult) {
@@ -193,22 +205,16 @@ fn response_callbacks_receive_statuses() {
         };
         let transformer = Rc::new(NoopTransformer);
         let executor = Rc::new(MockExecutor::new(200));
-        let metrics = Rc::new(HdrMetricsCollector::new(400, vec![], false));
+        let metrics = WorkerMetrics::without_warmup(HdrMetricsCollector::new(400, vec![], false));
 
         io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_secs(60),
-                graceful_shutdown: true,
-            },
+            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60)),
             generator,
             transformer,
             executor,
             metrics,
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+            Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
         )
         .await;
     });
@@ -216,10 +222,8 @@ fn response_callbacks_receive_statuses() {
     let statuses = captured_statuses.borrow();
     let count = callback_count.get();
 
-    // We should have received some response callbacks.
-    // Not necessarily all 10 because the worker may exit before all
-    // spawned tasks complete, but at least some should have been delivered.
-    assert!(count > 0, "expected at least 1 response callback, got 0");
+    // The worker completes all requests and delivers their results before it exits.
+    assert_eq!(count, 10);
     assert!(
         statuses.iter().all(|&s| s == 200),
         "all captured statuses should be 200, got {:?}",
@@ -237,13 +241,13 @@ fn no_response_generator_has_zero_overhead() {
     let now = Instant::now();
     for _ in 0..5 {
         fire_tx
-            .send(ScheduledRequest::Fire {
+            .send(ScheduledRequest {
                 intended_time: now,
                 sent_time: now,
             })
             .unwrap();
     }
-    fire_tx.send(ScheduledRequest::Stop).unwrap();
+    drop(fire_tx);
 
     rt.block_on(async {
         let generator = NoResponseGenerator;
@@ -253,22 +257,16 @@ fn no_response_generator_has_zero_overhead() {
 
         let transformer = Rc::new(NoopTransformer);
         let executor = Rc::new(MockExecutor::new(200));
-        let metrics = Rc::new(HdrMetricsCollector::new(400, vec![], false));
+        let metrics = WorkerMetrics::without_warmup(HdrMetricsCollector::new(400, vec![], false));
 
         io_worker_loop(
-            IoWorkerConfig {
-                fire_rx,
-                metrics_tx,
-                core_id: 0,
-                metrics_interval: Duration::from_secs(60),
-                graceful_shutdown: true,
-            },
+            common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60)),
             generator,
             transformer,
             executor,
             metrics,
             Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
-            Rc::new(netanvil_core::in_flight::InFlightLimit::new(0)),
+            Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
         )
         .await;
 

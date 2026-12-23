@@ -4,16 +4,18 @@
 //! A test server reports a "load" metric that scales with received requests.
 //! The PID controller targets load=70 and must adapt the rate accordingly.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::run_test;
+use common::{http_test, run_test};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConstraintConfig, ExternalMetricRef, GainsConfig,
-    InternalMetric, MetricRef, RateConfig, SetpointConstraintConfig, TestConfig, WarmupConfig,
+    InternalMetric, MetricRef, RateConfig, SetpointConstraintConfig, TestConfig,
 };
 
 /// Test server that:
@@ -121,10 +123,9 @@ fn pid_controller_adapts_rate_based_on_external_server_load() {
                 target: 70.0,
                 gains: GainsConfig::Manual {
                     kp: 0.3,
-                    ki: 0.01,
+                    ki: 0.1,
                     kd: 0.1,
                 },
-                tracking_gain: 0.5,
             })],
             increase: None,
             cooldown: None,
@@ -172,6 +173,57 @@ fn pid_controller_adapts_rate_based_on_external_server_load() {
     assert!(total > 500, "server should have received requests: {total}");
 }
 
+/// The loop that asks for signals is also the one that stops the test.
+#[test]
+fn an_endless_answer_does_not_hold_up_the_control_loop() {
+    use std::io::{Read, Write};
+    let (server_addr, _) = start_signal_server();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_addr = listener.local_addr().unwrap();
+    let (asked_tx, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = asked_tx.send(());
+            std::thread::spawn(move || {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                while stream.write_all(b" ").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        }
+    });
+    let config = |url: String| TestConfig {
+        targets: vec![format!("http://{server_addr}/")],
+        duration: Duration::from_secs(6),
+        rate: RateConfig::Static { rps: 20.0 },
+        num_cores: 1,
+        control_interval: Duration::from_secs(1),
+        external_metrics_url: Some(url),
+        external_metrics_field: Some("load".into()),
+        ..Default::default()
+    };
+    let ticks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let run = |url: String| {
+        let ticks = ticks.clone();
+        http_test(config(url), |_| {
+            HttpExecutor::with_timeout(Duration::from_secs(5))
+        })
+        .on_progress(move |_| ticks.set(ticks.get() + 1))
+        .run()
+    };
+    run(format!("http://{metrics_addr}/")).unwrap();
+    asked.try_recv().expect("the endpoint was asked");
+    // There is time for six, or for three if each waits for an answer.
+    assert!(ticks.get() >= 4, "{} ticks", ticks.get());
+
+    let error = run(format!("https://{metrics_addr}/")).unwrap_err();
+    assert!(
+        error.to_string().contains("external_metrics_url"),
+        "{error}"
+    );
+}
+
 #[test]
 fn pid_without_external_signal_generates_requests() {
     let (server_addr, _) = start_signal_server();
@@ -193,10 +245,9 @@ fn pid_without_external_signal_generates_requests() {
                 target: 100.0,
                 gains: GainsConfig::Manual {
                     kp: 0.1,
-                    ki: 0.01,
+                    ki: 0.05,
                     kd: 0.05,
                 },
-                tracking_gain: 0.5,
             })],
             increase: None,
             cooldown: None,

@@ -42,9 +42,20 @@ compio is thread-per-core: each I/O worker runs its own event loop on a pinned
 core. Tasks are `!Send`, so per-core state uses `Rc<RefCell<...>>` instead of
 `Arc<Mutex<...>>`. Cross-core communication goes through `flume` channels.
 
-For HTTP, the executor uses cyper (a compio-to-hyper bridge) for HTTP/1.1 and
-HTTP/2 support. A local fork of compio adds linked SQE support for io_uring
-(see the `[patch.crates-io]` section in the workspace `Cargo.toml`).
+For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
+on compio sockets. It opens and pools the connections itself: that way each
+request can report how long its name resolution, TCP connect and TLS handshake
+took and which of them failed, and connection limits and policies are exact. TLS
+is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
+nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
+certificates and trusted roots are loaded once, when the test is prepared.
+Requests that need the same host name at the same time share one lookup. HTTP/1.1 connections carry one request at a time and are reused most
+recently used first. All HTTP/2 requests of a core to one target share one
+connection.
+
+compio comes from a fork with linked SQE support for io_uring (see the
+`[patch.crates-io]` section in the workspace `Cargo.toml`), which
+`netanvil-test-server` uses.
 
 ## Thread model
 
@@ -52,13 +63,13 @@ A running test has three kinds of threads:
 
 ```mermaid
 graph TB
-    subgraph coord["Coordinator (main thread, ~10-100Hz)"]
+    subgraph coord["Coordinator (main thread, one tick per control interval)"]
         RC["RateController"]
         AM["AggregateMetrics"]
         SD["SaturationDetection"]
     end
 
-    subgraph timer["Timer Thread (core 0, spin-loop)"]
+    subgraph timer["Timer Thread (own core, spin-loop)"]
         HEAP["Min-heap of<br/>per-worker schedulers"]
     end
 
@@ -69,36 +80,112 @@ graph TB
     end
 
     coord -- "UpdateRate / Stop" --> timer
-    timer -- "Fire(intended_time)<br/>bounded channel" --> W0
-    timer -- "Fire" --> W1
-    timer -- "Fire" --> WN
+    timer -- "ScheduledRequest<br/>bounded channel" --> W0
+    timer -- "ScheduledRequest" --> W1
+    timer -- "ScheduledRequest" --> WN
     W0 -- "MetricsSnapshot" --> coord
     W1 -- "MetricsSnapshot" --> coord
     WN -- "MetricsSnapshot" --> coord
 ```
 
-The **coordinator** runs on the main thread as a synchronous `sleep`-loop at
-10–100 Hz. Each tick it drains metrics snapshots from workers, feeds a
+The **coordinator** runs on the main thread as a synchronous loop with one tick
+per control interval (at least 1 second). Each tick it drains metrics snapshots from workers, feeds a
 `MetricsSummary` to the rate controller, and sends the resulting target RPS to
 the timer thread. It also handles external commands (from the control API or
 distributed leader) and computes saturation assessments. The coordinator holds
 a `Box<dyn RateController>`, selected at startup based on CLI flags or config.
 
-The **timer thread** is pinned to core 0 and runs a synchronous spin-loop with
-no async runtime. It owns one `RequestScheduler` per I/O worker and maintains
-a min-heap of the next fire time for each. When a fire time arrives, it sends
-a `ScheduledRequest::Fire(intended_time)` through a bounded channel (capacity
-1024, roughly 10 ms of buffering at 100K RPS). If the channel is full, the
-event is dropped and an atomic counter is incremented — the coordinator reads
-this counter each tick for backpressure detection.
+The **timer thread** runs without an async runtime. It owns one
+`RequestScheduler` per I/O worker and keeps a min-heap of the next request time
+of each. It sleeps on its command channel until shortly before the next request
+is due and spins for the rest, so dispatch is precise and commands still take
+effect immediately at low rates. When a request is due, it sends a
+`ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
+buffering at 100K RPS). If the channel is full, the request is dropped and an
+atomic counter is incremented — the coordinator reads this counter each tick
+for backpressure detection. Target updates, header updates and stop messages use
+a separate unbounded channel per worker, so an overloaded worker cannot block
+the timer thread.
 
-Each **I/O worker** is pinned to a core and runs a compio event loop. On
-receiving a fire event, it calls the request generator, applies the
-transformer, then spawns a compio task to execute the request and record
-metrics. Generation and transformation are synchronous (run on the event
-loop); execution and recording are async (run as `!Send` tasks on the same
-core). Hundreds of requests can be in-flight concurrently on a single core
+Each **I/O worker** runs a compio event loop. On receiving a request, it calls
+the generator, applies the transformer, then spawns a compio task to execute the
+request and record metrics. Generation and transformation are synchronous (run on
+the event loop); execution and recording are async (run as `!Send` tasks on the
+same core). Hundreds of requests can be in-flight concurrently on a single core
 without blocking the event loop.
+
+The worker starts requests in small batches and gives way to the runtime after
+each. It takes no further requests until all tasks of the last batch have run.
+An overloaded worker therefore keeps completing requests, and the excess stays
+in the bounded channel, where it is dropped and counted. Metrics snapshots go out
+on a fixed cadence, whether requests arrive or not.
+
+### Threads and CPUs
+
+The CPUs the process may use (its affinity mask) are assigned in order: the
+first to the timer thread, then one per I/O worker, then one to the coordinator.
+Threads that do not get a CPU of their own are not pinned. The calling thread
+gets its original affinity back when the test ends.
+
+### Life of a test
+
+1. The configuration is validated and the rate controller is built.
+2. The workers start and build their pipelines. The schedule starts only when
+   all of them are ready, so setup time is not measured. Constant-rate workers
+   are staggered by a fraction of their interval; Poisson workers have
+   independent random streams. The test fails if the workers are not ready
+   after 30 seconds, if it is stopped before that, or if whoever asked for a
+   ready signal is gone.
+3. The timer thread dispatches requests until the test ends or is stopped. If it
+   is behind then, it first dispatches everything that is already due.
+4. Workers complete what was dispatched. After the drain timeout (default:
+   slightly more than the request timeout, at most 10 seconds), unfinished
+   requests are cancelled and reported as abandoned, and connections are closed.
+   UDP and DNS datagrams without a reply by then count as lost.
+
+Every dispatched request ends up in exactly one of three counters: completed,
+dropped at the in-flight limit, or abandoned. A panic while executing a request
+counts as an error of that request. If a worker (including its metrics) or the
+timer thread itself fails, the other threads are stopped at once and the test
+returns an error.
+
+Requests that were due during the configured warmup period reach the rate
+controller but are left out of the results, however late they complete. The
+reported duration and rates cover only the time after the warmup.
+
+### Saturation
+
+Each tick, and once for the whole test, the load is assessed:
+
+- **Client**: requests are not dispatched at the target rate, are dropped before
+  a worker takes them, or start late. More CPUs or nodes help.
+- **Server**: errors, a high service time, drops at the in-flight limit, no
+  answers for much longer than usual while requests pile up, or (for the whole
+  test) more than 5% of the requests unfinished at the end. `server_signals`
+  tells which. More client capacity does not help.
+
+Two of these signals can have a harmless cause. A slow but healthy server
+reaches the in-flight limit if rate × latency exceeds it, so if that is the only
+signal, the report and a one-time warning say so and suggest a higher limit.
+Requests can also be unfinished because the drain timeout is short compared to
+the latency.
+
+### In-flight limit
+
+Each worker limits its concurrent requests. Requests beyond the limit are
+dropped and counted, which bounds memory when a target stops answering. The
+default allows for rate × request timeout / workers, but at least 1,024 and at
+most 4,096 per worker. A stalled HTTP request takes about 40 KB, so that is up
+to 170 MB per worker. If the rate can be changed from outside, the upper bound
+applies. `unlimited` turns the limit off.
+
+Over UDP, a request whose datagram got lost would count towards the limit until
+it times out. Therefore UDP and DNS have a request timeout of 5 seconds by default
+instead of 30, and their executors learn the limit through
+`RequestExecutor::set_in_flight_limit()`. From three quarters of it, they give up
+on requests that are unlikely to be answered (`netanvil_net::Reclaimer`): those
+overtaken by the reply to a request sent a second later. They are counted
+separately from lost datagrams, so packet loss is a range when there are any.
 
 ## Request pipeline
 
@@ -106,7 +193,9 @@ Each I/O worker runs the same pipeline per request:
 
 1. **Generate** — `RequestGenerator::generate()` produces a protocol-specific
    request spec (HTTP, TCP, UDP, DNS, or Redis). Generators may be native Rust
-   or a plugin runtime (Lua, WASM, V8, Rhai).
+   or a plugin runtime (Lua, WASM, V8, Rhai). When a generator returns an error,
+   the worker counts it with `MetricsCollector::record_generator_error()` and
+   sends nothing; the remaining steps are skipped.
 
 2. **Transform** — `RequestTransformer::transform()` modifies the spec. Used
    for injecting headers, applying connection policies, or bandwidth
@@ -116,8 +205,25 @@ Each I/O worker runs the same pipeline per request:
    response. Returns an `ExecutionResult` with timing breakdown, status, and
    any error.
 
-4. **Record** — `MetricsCollector::record()` logs the result into an HDR
-   histogram and increments counters.
+4. **Record** — `MetricsCollector::record()` logs the result into two HDR
+   histograms, one sample each, and increments counters.
+
+The histograms answer different questions:
+
+- **Response time** runs from the intended send time to completion. This is what
+  is reported as "latency". It includes delays inside the client, so it is free
+  of coordinated omission.
+- **Service time** runs from the start of execution to completion. It shows the
+  target alone. A large gap between the two means that the client is the
+  bottleneck.
+
+Rate controllers use the response time. If the client cannot keep up, a further
+increase would not reach the target, so backing off is the safe reaction; the
+service time would look healthy and invite an increase. Values above one hour
+are recorded as one hour and counted. Timeouts and requests that failed before
+they were sent, for example because the target refused the connection, are
+counted, but are in neither histogram: their duration says nothing about how fast
+the target answers.
 
 All four traits are defined in `netanvil-types`. They are `!Send` (except
 `RequestScheduler`, which must be `Send` because schedulers are created on the
@@ -131,29 +237,56 @@ The coordinator selects a rate controller at startup. The controller receives a
 `MetricsSummary` each tick and returns a `RateDecision` (target RPS and next
 update interval). Implementations in `netanvil-core/src/controller/`:
 
-- **Static** — constant RPS, supports external `set_rate()` from the API.
+- **Static** — constant RPS, adjustable from the API.
 - **Step** — time-based rate changes from a predefined schedule.
-- **PID** — single-metric feedback loop (e.g. hold p99 latency at 200 ms).
-- **Autotuning PID** — runs a Cohen-Coon step-response exploration phase to
-  compute gains automatically.
-- **Composite PID** — multiple constraints (latency, error rate, external
-  signals), each running an independent PID loop. The minimum rate wins.
-  Non-binding constraints decay their integral to prevent windup.
-- **Adaptive (ramp)** — warmup phase to learn baseline latency, then ramps up
-  until a threshold or error limit is hit.
+- **Adaptive** (`Arbiter`) — raises the rate until a constraint objects.
+
+`build_rate_controller` validates the `RateConfig` and returns an error for one
+that cannot work.
+
+Each constraint of the adaptive controller watches one metric and returns a
+request: allow growth, slow it down, hold, cut by a factor, or track a rate. The
+arbiter applies the lowest one and owns everything that concerns the rate as a
+whole: growth, cooldown, rate-change limits, the known-good floor, and waiting
+for one feedback delay between cuts. There are two kinds of constraints:
+
+- **Threshold** — additive or multiplicative increase and multiplicative
+  decrease around a limit, which is absolute or a multiple of the latency
+  measured during warmup.
+- **Setpoint** — a PID loop in velocity form on the logarithm of the rate,
+  starting from the rate that was actually applied. It therefore has no
+  integral that could wind up while another constraint is in control. Gains are
+  configured, or derived from the response to a step of the rate near the
+  setpoint (SIMC rules).
+
+The error, timeout and drop fractions are judged by an exact binomial test on as
+many recent windows as it takes to be conclusive (`evidence.rs`). At a few
+requests per second a single failure is above any useful limit, and cutting the
+rate for it would make the next one look worse still.
+
+Policies are defined in time, not in control ticks, so the control interval does
+not change what a configuration means. Measurements that a window does not
+contain are `None` in `MetricsSummary`: a controller holds the rate through short
+gaps and never raises it without evidence that the target is healthy.
+`ControlTiming` tells it how old measurements are and how long a request may take.
+`tests/closed_loop_control.rs` and `tests/closed_loop_robustness.rs` run the
+controllers against simulated targets, and `tests/any_valid_config.rs` checks
+random configurations with random metrics.
 
 External signals can feed into the rate controller via two paths: a pull-based
 HTTP poller (`--response-signal`) or push-based delivery through `PUT /signal`
 on the control API. Both inject named values into `MetricsSummary` for
-controllers targeting `TargetMetric::External`.
+constraints with an external metric. A pushed value stays current for 9 seconds
+(`SignalStore`).
 
 ## Saturation detection
 
 Each coordinator tick, the system classifies the test state as `Healthy`,
 `ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
 detected from backpressure drops (fire channel full), scheduling delay
-(intended vs actual time divergence), and rate achievement ratio. Server
-saturation is detected from error rate and latency spikes.
+(from the intended time to the start of execution), and too few dispatched
+requests. Server saturation is detected from failed, slow, withheld and
+unanswered requests, see [Saturation](#saturation).
 
 ## Protocols
 
@@ -162,15 +295,19 @@ implementations (generator, transformer, executor) in its own crate:
 
 | Protocol | Crate | Executor |
 |----------|-------|----------|
-| HTTP/1.1, HTTP/2 | `netanvil-http` | cyper + hyper |
+| HTTP/1.1, HTTP/2 | `netanvil-http` | hyper on compio sockets, rustls |
 | TCP | `netanvil-tcp` | compio-net, with framing (raw, length-prefix, delimiter, fixed) |
 | UDP | `netanvil-udp` | compio-net, with loss tracking |
-| DNS | `netanvil-dns` | UDP-based, wire-format encoding/decoding |
+| DNS | `netanvil-dns` | UDP with TCP retry, wire-format encoding/decoding |
 | Redis | `netanvil-redis` | TCP-based RESP protocol |
 
 The protocol is selected by the URL scheme (`http://`, `tcp://`, `udp://`,
-`dns://`, `redis://`). The CLI and harness crate handle protocol detection and
-wiring the correct generator/transformer/executor factories.
+`dns://`, `redis://`). `netanvil-runner` is the only place that chooses the
+generator, transformer and executor for a `TestConfig`. The CLI's `test`
+command and the agent both call it, so a configuration runs the same way in
+either. Before the test counts as started it validates the configuration,
+resolves host names, and loads the plugin and TLS files; any failure is
+returned to the caller.
 
 ## Plugin system
 
@@ -178,6 +315,9 @@ Plugins implement `RequestGenerator` and replace the default native generator.
 The I/O worker does not know whether generation is native or scripted — it
 calls `generator.generate(context)` either way. Plugins are instantiated
 per-core (one instance per I/O worker) to maintain the shared-nothing model.
+Every runtime reads the script's output through the `OutputFields` trait and
+every protocol turns that output into its request through `PluginSpec`, so a new
+runtime supports all protocols at once.
 
 | Runtime | Crate | Notes |
 |---------|-------|-------|
@@ -192,88 +332,398 @@ See [plugins.md](plugins.md) for the user-facing plugin guide.
 
 ## Control API
 
-The `netanvil-api` crate provides an axum-based HTTP server in two modes:
+There are two axum-based HTTP servers:
 
-**Standalone control server** — started with `--api-port` during a local test.
-Exposes live metrics, mid-test rate changes, target/header updates, and signal
+**Standalone control server** (`netanvil-api`) — started with `--api-port`
+during a local test. Exposes live metrics, mid-test rate changes, target/header updates, and signal
 injection.
 
-**Agent server** — started with `netanvil-cli agent`. A long-lived process
-that accepts test commands from a distributed leader or manual operator. Same
-endpoints, plus `POST /test/start` and `POST /stop` for lifecycle management.
+**Agent server** (`netanvil-agent`) — started with `netanvil-cli agent`. A long-lived process
+that accepts tests from a distributed leader or a manual operator. Same
+endpoints, plus `POST /test/start` and `POST /stop` for operators and
+`POST /cluster/...` for leaders (see [Distributed testing](#distributed-testing)).
+`POST /test/start` answers once the test is running: 400 with the reason if the
+configuration cannot run on this node, 409 if a test is already running. A test
+that is not running after 30 seconds, or whose client goes away before that, is
+abandoned: it generates no load and the node is free for the next one. A panic
+ends the test, not the agent. After a failure `GET /test/result` returns 404 with
+the reason.
 
 Key endpoints: `GET /metrics`, `GET /metrics/prometheus`, `PUT /rate`,
 `PUT /targets`, `PUT /headers`, `PUT /signal`, `GET /info`, `GET /status`.
-TLS with client certificate verification is supported for distributed
-deployments.
+Rates sent to `PUT /rate` and `PUT /hold` must be 0, which pauses the load, or
+within the limits that apply to a test configuration.
+Who may use them, and from where, is described under [Security](#security).
 
 The API and test engine communicate through `Arc<Mutex<SharedState>>`. The
 coordinator writes metrics and status each tick via its progress callback; API
 handlers read from it. Push signals flow the other direction.
 
+## Security
+
+Whoever controls an agent decides what it sends, to whom and how much, and can
+run plugin code on it. A leader passes tests and plugins on to its agents, so
+whoever controls the leader controls them all. The services are therefore closed
+unless the operator opens them.
+
+### Threat model
+
+| Who | What they can do | What stops them |
+|-----|------------------|-----------------|
+| Somebody on the network without credentials | Connect to every open port | Services without credentials listen on loopback only. Otherwise each request needs a client certificate or a token. Limits apply before authentication |
+| A web site that the operator visits | Make the browser send requests to loopback, also with DNS rebinding | `Host`, `Origin` and content type are checked. No CORS headers are sent |
+| Somebody who may read metrics | Hold the metrics token | It is not accepted for anything else, and must differ from the other tokens |
+| Somebody who may submit tests | Generate any load, run plugins | Trusted with that. But a test cannot name files on the leader or an agent |
+| Somebody who listens on the network | Read and repeat what is sent unencrypted, tokens included | Only mTLS. A token over plain HTTP causes a warning |
+| An agent that was taken over | Answer the leader with anything, use the credentials it knows | Size limits, no redirects. Its certificate must not be good for control. **A token does not help here**, see below |
+| Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader |
+
+Not covered: other users of the same machine can use a service on loopback that
+has no token. What a plugin may do within an agent is described in
+[plugins.md](plugins.md). Somebody with valid credentials can exhaust the
+resources of an agent or a leader; that is close to what the program is for.
+
+### Services and roles
+
+All services are run by `netanvil-serve`, so the rules are the same everywhere
+and there is one place to check them.
+
+| Role | May | Obtained by |
+|------|-----|-------------|
+| none | `GET /health` and `/docs` | |
+| metrics | also `GET /metrics` and `/metrics/prometheus` | metrics token |
+| control | everything | client certificate, token, or both if both are configured |
+
+A route can only be added together with its method and role, and each service can
+list its routes. A test compares these lists with a table and tries every route
+with every role. Unknown paths need the control role.
+
+| Service | Token of the control role | Certificates |
+|---------|---------------------------|--------------|
+| `agent` | `--agent-token-file` | `--tls-*`, `--trusted-san` |
+| `leader`, `leader-server` towards agents | the same `--agent-token-file` | `--tls-*` |
+| API of `leader-server` | `--api-token-file` | `--api-tls-*`, `--api-trusted-san` |
+| `test --api-port` | `--api-token-file` | |
+
+The two tokens are different because the people who submit tests need not be able
+to talk to the agents directly. Tokens are read from a file, or from the
+environment variables `NETANVIL_AGENT_TOKEN`, `NETANVIL_API_TOKEN` and
+`NETANVIL_METRICS_TOKEN`. They are not accepted as arguments, which every user of
+the machine can see. They have at least 16 characters, are compared in constant
+time, and are never logged, stored or part of `Debug` output. A file is better
+than a variable, which all child processes inherit and which ends up in crash
+reports and in the listings of service managers and containers.
+
+**One token for all agents.** The leader sends the same token to each of its
+agents, so an agent that was taken over can control all others. Certificates
+solve this: each side proves who it is without giving away anything that would
+let the other side pose as it. Use them, with `--trusted-san`, if the agents do
+not trust each other.
+
+**mTLS** authenticates both sides: the agent verifies the leader's certificate,
+and the leader that of the agent, including its name. Without `--trusted-san`
+every certificate of the CA gives control, so an agent that was taken over could
+control the others, unless its certificate is for servers only (extended key
+usage), like those of `scripts/gen-certs.sh`. The agent warns about that. The API
+of the leader is new in this respect and requires `--api-trusted-san`.
+
+A trusted name is compared with the host names (without regard to case) and IP
+addresses among the subject alternative names of the certificate. There are no
+wildcards. Names of other kinds, like e-mail addresses and URIs, do not count,
+because a CA may check them less strictly.
+
+**A token over plain HTTP** on a network is accepted with a warning at the start
+of both sides. It keeps out everybody who cannot listen in, which is most of what
+is gained on a private network. If it were refused, the way out would be the flag
+that turns authentication off.
+
+**Metrics.** Prometheus gets a metrics token, or a separate port:
+`--metrics-port` serves metrics and nothing else over plain HTTP. It needs the
+metrics token if there is one, and is open otherwise, with a warning. The port is
+only there if the operator asks for it. What it shows are numbers and the IDs of
+agents, which contain their host names unless `--node-id` is used. As its clients
+have not proven anything, it accepts only `GET` and `HEAD`, reads no bodies, and an
+open port closes each connection after one answer.
+
+### Where services listen
+
+An address is given as a port or as address and port. A port alone means all
+interfaces if there are credentials, and loopback with a warning if there are
+none; that is also the default. An address that is not loopback without
+credentials is an error that says how to create a token. For an agent or
+`leader-server`, `--allow-unauthenticated-remote-control` overrides both.
+
+If only some of the flags for certificates are given, or `--trusted-san` without
+them, the program does not start.
+
+### Requests from browsers and proxies
+
+These checks come first, on every service that can change something:
+
+- Without credentials, the `Host` must be an IP address, `localhost` or the name
+  of the machine, or one from `--allowed-host`. An attacker's name that resolves
+  to loopback is none of these. An IP address is harmless, as no name was
+  resolved. With credentials a browser gets nowhere, so the name does not matter.
+- Without credentials, a request that has gone through a proxy (`Forwarded`,
+  `X-Forwarded-*`, `X-Real-IP`, `Via`) is refused. To the service, everybody who
+  can reach the proxy seems to be on this machine. A proxy that adds none of these
+  is not noticed, so a service behind one needs a token.
+- An `Origin` must be the same as the `Host` or an allowed one.
+- A body must be declared as `application/json`, which a page from elsewhere
+  cannot do without asking first.
+
+The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
+script is not of the same origin as the API.
+
+### Limits before authentication
+
+| What | Limit |
+|------|-------|
+| Connections per service | 256, and 64 from one address other than loopback |
+| Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
+| Body | Not read before authentication; then 64 MB within 60 seconds. Never read for metrics |
+
+### What a submitted test may contain
+
+Every field of `TestConfig` is accounted for in `netanvil_types::submission`,
+which does not compile if one is added without a decision.
+
+| Field | On an agent | On a leader |
+|-------|-------------|-------------|
+| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Not in `TestSpec` |
+| `control_trace` | Name of a new file in `--artifact-dir`, likewise | The same |
+| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | Not in `TestSpec`, which is stored |
+| `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
+| `plugin.source` | The code itself, never a path | Passed on |
+| `targets`, `method`, `headers`, `protocol` | Sent to the target, never opened as a file | Passed on |
+| everything else | Numbers, switches and names of headers and signals | Passed on |
+
+Fields that do not exist are errors, in a `TestSpec` as well as in a `TestConfig`.
+
+**Secrets on the way to the agents.** A leader does not send a private key for a
+target unless the connection to its agents is encrypted. Other credentials,
+`Authorization` headers and Redis passwords for example, are sent in any case,
+because most tests with such a header would otherwise not run in a private
+network. Without TLS, whoever can listen there can read them. A token does not
+change that.
+
+A name has only letters, digits, `.`, `_` and `-`, and does not begin with a dot.
+The file or directory must not exist, not even as a symbolic link, and is created
+in one step. So a test cannot leave the directory or replace anything. The
+command line can still name any path, since that is the user's own.
+
+**Requests on behalf of a submitter.** An agent sends requests to any target, so
+`external_metrics_url` adds nothing there. The leader may be in a network that the
+agents cannot reach. Whoever submits a test can make it send `GET` requests there.
+They cannot choose the method, headers or body, redirects are not followed, at
+most 1 MB is read, and all they learn is one number from a JSON object. This is
+accepted for somebody with the control role. An operator who does not want it can
+turn it off with `--no-submitted-metrics-url`; the URL from the leader's own
+command line works regardless.
+
 ## Distributed testing
 
-Multiple nodes can coordinate as a test cluster without modifying any core
-types. The pattern is recursive: a `DistributedCoordinator` wraps remote agent
-nodes the same way the local `Coordinator` wraps I/O workers.
+A leader runs one test on several agents. The pattern is recursive: the
+`DistributedCoordinator` controls agents the same way the local `Coordinator`
+controls I/O workers. It feeds the merged measurements of all agents to one rate
+controller and splits the resulting rate between them.
 
 ```mermaid
-graph TB
-    subgraph leader["Leader Node"]
-        DC["DistributedCoordinator"]
-        DRC["RateController"]
-        DC --- DRC
+sequenceDiagram
+    participant L as Leader
+    participant A as Agent (each)
+    L->>A: GET /info (protocol version, ID, cores)
+    L->>A: prepare (test, configuration, lease)
+    loop until every agent is ready
+        L->>A: report
+        A-->>L: preparing ... ready
     end
-
-    subgraph agents["Agent Nodes"]
-        A["Agent A<br/>(full local stack)"]
-        B["Agent B<br/>(full local stack)"]
-        C["Agent C<br/>(full local stack)"]
+    L->>A: start (rate)
+    loop every control interval
+        L->>A: report
+        A-->>L: running, window n, totals, histograms
+        L->>A: rate (n, rps)
     end
-
-    DC -- "POST /test/start, PUT /rate" --> A
-    DC -- "POST /test/start, PUT /rate" --> B
-    DC -- "POST /test/start, PUT /rate" --> C
-    A -- "GET /metrics" --> DC
-    B -- "GET /metrics" --> DC
-    C -- "GET /metrics" --> DC
+    L->>A: stop (unless the test ran its full time)
+    loop until every agent has finished
+        L->>A: report
+        A-->>L: draining ... finished
+    end
+    L->>A: result
+    A-->>L: exact totals, histograms, error
 ```
 
-Each tick the leader discovers nodes, fetches metrics from each agent,
-aggregates them (conservative: max of percentiles across nodes), runs its rate
-controller on the aggregate, and distributes the resulting RPS to agents
-weighted by core count. The distributed layer is defined by three traits
-(`NodeDiscovery`, `MetricsFetcher`, `NodeCommander`) in `netanvil-types`, with
-HTTP implementations in `netanvil-distributed`. mTLS variants exist for
-secured clusters.
+### Requests
+
+The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
+`/cluster/<command>` on the agent.
+
+| Command | Carries, besides the test | Effect |
+|---------|---------------------------|--------|
+| `prepare` | protocol version, `TestConfig`, lease | Load everything the test needs. Answers at once; progress shows in reports |
+| `start` | sequence number, rps, time of the last report received | Generate load. Only accepted when ready |
+| `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
+| `report` | time of the last report received | Return phase, latest window and running totals |
+| `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
+| `result` | | Return the outcome. Only accepted when finished |
+
+**Identity.** Every request names the test and the leader that owns it. An agent
+refuses a command for a test it is not running, and refuses to prepare a second
+one. It says whose test it is busy with. So a late command of a previous test, a
+restarted agent and a second leader are all noticed instead of being mixed up.
+Refusals have a machine-readable code besides the message.
+
+**Version.** `GET /info` states the version of this protocol, and `prepare` names
+the one that the leader speaks. If they differ, the test fails with a message
+that names both nodes' releases. The leader reads the version before anything else
+in the answer. A new field of `TestConfig` needs a new version too, because agents
+refuse fields that they do not know. All nodes should run the same release.
+
+**Order.** `start` and `rate` carry increasing sequence numbers, and an agent
+refuses one that is not newer than the last. Reports number the agent's
+measurement windows, so the leader can tell a repeated or outdated report from a
+new window in which nothing happened.
+
+**Lease.** An agent only sends requests as long as it has a lease. Each report
+says when it was written, on the agent's clock. `start`, `rate` and `report` tell
+the agent which report the leader has received last, and the lease runs from the
+time of that one. The leader gives an agent up when it has received no report for
+the length of the lease, and shares its load out among the others.
+
+The agent therefore always stops first, whatever goes missing: commands, answers,
+or only one of them. That a command arrives proves nothing about the way back, so
+it does not renew the lease by itself. An agent whose lease has ended does not
+come back into the test. If its process was suspended meanwhile, it does not send
+what it has missed either; within the lease it does, like any open-loop test.
+
+The leader asks for a report once per control interval, or every 3 seconds or
+less if that is longer. The lease is three and a half times as long, but at least
+5 seconds. So an agent may miss some requests.
+
+**Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
+ready once every I/O worker has built its generator, so the time that a plugin
+takes to load is not part of the test. The leader's clock starts when all agents
+are ready and it tells them to start. If an agent does not confirm that, its
+report tells whether it has started, and otherwise it is told again. If one agent
+cannot be started, the test ends with an error, and with a result, since the
+others did generate load. An agent can end a test in any phase; it is `finished`
+then, and the report carries the reason. A finished test does not occupy the agent, but
+its result stays available until the next one is prepared.
+
+**Deadlines.** The leader talks to all agents at once and gives each exchange at
+most a third of the time between two reports. A slow agent costs the others that long per
+tick and no more. How long agents may load (30 seconds) and drain (the drain
+timeout, about 10 seconds by default) bounds the waits before and after the
+load. The leader starts the next queued test only when every agent that it
+started has finished or can no longer be reached.
+
+### Measurements
+
+Reports contain running totals since the start of the test, including the
+histograms of response and service times. The leader subtracts the previous
+report, so nothing is lost when a report is missed. `NodeWindows` does this for
+every agent and merges the results; percentiles for the rate controller, for live
+metrics and for the final result come from merged histograms. The time covered by
+a window is measured by the agent, so rates do not depend on when the leader
+asks. If no agent has a new window, the rate controller is not consulted.
+
+A histogram travels as the base64 text of the HdrHistogram V2 format, which only
+spends space on the range of values that occurred. Agents measure in windows of
+one second, whatever the control interval of the test.
+
+Response header signals are extracted by the agents and combined by the leader
+according to their aggregation; a maximum is that of the latest one-second
+window. Signals from outside (`--external-metrics-url`,
+`PUT /tests/{id}/signal`) go to the leader only.
+
+`max_requests`, the error thresholds and `target_bytes` apply to the whole
+cluster. The leader enforces them, once per control interval like a local test,
+and does not pass them on.
+
+### Sharing the load
+
+An agent's weight is the number of I/O workers it runs. An agent that reports
+itself saturated gets what it has shown it can do, and the others take the rest
+as long as they are not saturated themselves. A share that is too small to
+schedule is a rate of 0.
+
+### How a test ends
+
+Every agent has to take part. If one cannot be reached, has the wrong version,
+shares its ID with another or cannot run the configuration, the test fails before
+any load is generated, and the error names each such agent and its reason.
+Running on fewer nodes than asked for would give results that look valid but are
+not comparable.
+
+If an agent fails or is lost later, the others go on and take over its load, but
+the test counts as failed: `completed` means that every agent ran the test to its
+end. The result is kept and shows what became of each agent. For a lost agent it
+contains the totals of its last report, or its final result if it can be reached
+again by the end. When no agent is left the test ends at once.
+
+A cancelled test is `cancelled`, also with the result so far. A test in which the
+generator failed every time and nothing was sent has failed.
+
+The leader stores each change of a test's status before acting on it. After a
+restart it runs the tests that were still queued, and marks one that was running
+as failed. `GET /info` names the test that an agent is busy with. If that is an
+earlier one of the same leader, which has kept its ID, the leader ends it before
+the next test. Every test is one file in
+the results directory. The list of tests is read from these files at the start,
+so there is no index that could disagree with them.
+
+### Operating an agent without a leader
+
+`POST /test/start` and the other endpoints of the agent's API are for running a
+single agent by hand or from a script. Such a test has no lease. While an agent
+belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
+the leader would overwrite the change. `POST /stop` always works.
 
 ## Crate structure
 
 ```
-netanvil-types          Traits and data types. Zero runtime dependencies.
+netanvil-types          Traits, data types, TestConfig parsing and validation.
+netanvil-proto          Leader/agent messages and mTLS setup.
 netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
-netanvil-http           HTTP executor (compio + cyper + hyper).
+netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
+netanvil-net            Connection pool, buffered reads and error classification
+                        shared by the TCP, UDP, DNS and Redis executors. HTTP
+                        only uses the last.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
-netanvil-api            Control API server (axum, standalone + agent mode).
+netanvil-serve          How network services listen, authenticate and limit clients.
+netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).
 netanvil-plugin-luajit  LuaJIT per-request generator.
 netanvil-plugin-lua54   Lua 5.4 per-request generator (excluded from default build).
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
-netanvil-test-servers   Embeddable TCP/UDP/DNS echo servers for testing.
-netanvil-harness        Test orchestration, config building, protocol detection.
+netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
+netanvil-runner         Turns a TestConfig into a running test.
+netanvil-agent          Remotely controlled node: runs tests on request.
 netanvil-cli            CLI entry point.
 ```
 
-Dependencies flow downward: `cli` depends on everything, `core` depends on
-`types` and `metrics`, protocol crates depend on `types`, plugin crates depend
-on `types` and `plugin`. The dependency graph is in the workspace `Cargo.toml`.
+Dependencies flow in one direction:
+
+```
+types ── metrics ── core
+           └─────── proto
+core, protocol crates, plugin crates, events ── runner
+core, proto, serve ── api
+runner, api, proto, serve ── agent
+core, metrics, proto, serve ── distributed
+everything ── cli
+```
+
+`netanvil-distributed` must not depend on `runner` or on any protocol or plugin
+crate: the leader only validates and forwards a test. `cargo tree -p
+netanvil-distributed -e normal` shows whether that holds.
 
 ## Extension points
 
@@ -281,18 +731,19 @@ Every feature is a trait implementation, a decorator, or a new coordinator
 layer:
 
 - New rate control strategy → `impl RateController`
-- New protocol → generator + transformer + executor in a new crate
-- New plugin runtime → `impl RequestGenerator` in a new crate
+- New protocol → generator + transformer + executor in a new crate, a
+  `ProtocolConfig` variant, and an arm in `netanvil-runner`
+- New plugin runtime → `impl RequestGenerator` for every `PluginSpec` in a new crate
 - New scheduling discipline → `impl RequestScheduler`
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`
-- New node discovery → `impl NodeDiscovery`
+- New transport between leader and agents → `impl NodeClient`
 
 ## Design decisions
 
 | Decision | Choice | Why |
 |----------|--------|-----|
-| Async runtime | compio | Thread-per-core, io_uring, hyper bridge via cyper |
+| Async runtime | compio | Thread-per-core, io_uring |
 | Timer thread model | Dedicated spin-loop thread | Timing precision independent of I/O load |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
 | Control plane | Synchronous main-thread loop | 10–100 Hz loop does not need async |
@@ -302,13 +753,15 @@ layer:
 | Type erasure boundary | Channel between coordinator and workers | Coordinator does not know worker generic types |
 | Backpressure | Bounded channels + atomic drop counters | Detects saturation without adding overhead to the fire path |
 | Plugin model | Per-core instances via factory closure | Preserves shared-nothing; plugins are just `RequestGenerator` |
-| Distributed communication | HTTP + optional mTLS | Trait-abstracted; can be replaced with gRPC or gossip later |
+| Distributed communication | HTTP with a token and/or mTLS, leader polls | Behind the `NodeClient` trait; agents need no connection back to the leader |
 
 ## Open questions
 
-1. **cyper maturity.** The compio-to-hyper bridge is pre-1.0. Connection
-   pooling, HTTP/2 multiplexing, and TLS session resumption under high
-   concurrency need ongoing validation.
+1. **HTTP/2 on one connection.** All HTTP/2 requests of a core to one target
+   share a connection, so beyond the server's stream limit they queue in the
+   client. The wait counts as latency, but nothing says that it happened. When
+   the server ends the connection or refuses streams, requests that it did not
+   process are sent again (see `netanvil-protocols(7)`).
 
 2. **io_uring completion latency.** Under extreme load, io_uring completion
    processing in I/O workers may delay `recv_async()`, increasing the gap

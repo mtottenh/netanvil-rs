@@ -29,7 +29,9 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--http-version* _VERSION_
 	_1.1_ (default), _2_ (h2 over TLS), _2c_ (h2 cleartext), or _auto_ (ALPN
-	negotiation). Default: _1.1_.
+	negotiation). Default: _1.1_. With _2_, a server that does not agree to
+	HTTP/2 is an error. All HTTP/2 requests of a core to one target share a
+	connection.
 
 *-H*, *--header* _NAME: VALUE_ (repeatable)
 	Add a header to every request. Example:
@@ -37,8 +39,13 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--connection-policy* _POLICY_
 	_keepalive_ (default): reuse connections across requests. _always-new_:
-	open a fresh connection per request. _mixed_: reuse a fraction
-	controlled by *--persistent-ratio*.
+	open a fresh connection per request and close it afterwards. _no-reuse_:
+	open a fresh connection per request and leave the old ones open, which
+	needs a high file descriptor limit and cannot be combined with
+	*--max-connections*; for TCP and Redis the same as _always-new_. _mixed_: reuse a fraction controlled by
+	*--persistent-ratio*. For https:// targets, _always-new_ and _no-reuse_ do
+	a full TLS handshake every time. To measure resumed handshakes, use
+	_mixed_ with *--persistent-ratio* _0_ instead.
 
 *--persistent-ratio* _FRACTION_
 	For *mixed* policy only: fraction (0.0-1.0) of requests that reuse
@@ -60,11 +67,66 @@ Multiple *--url* arguments select round-robin across targets.
 	(_56k_, _384k_, _1m_, _10m_) or raw bps (_56000_).
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_.
+	Per-request timeout. Default: _5s_ for UDP and DNS, where a lost
+	datagram leaves nothing else to end the request, otherwise _30s_.
+
+*--connect-timeout* _DURATION_
+	Limit on opening a connection: name resolution, TCP connect and TLS
+	handshake together. Default: _5s_.
+
+*--max-connections* _N_
+	Connections per core and target, for HTTP, TCP and Redis. A request that
+	finds all of them busy waits for one, and the wait is part of its
+	latency. If most of the request timeout is spent waiting, the request fails with a
+	client-side error rather than as a timeout of the target. _0_ =
+	unlimited. Default: unlimited for HTTP, _100_ for TCP and Redis.
+
+*--dns-mode* _MODE_
+	Which addresses of the target to connect to: _v4_ or _v6_ only, or
+	_prefer-v4_ or _prefer-v6_ to try those first. Default: all, in the
+	order of the resolver.
+
+*--target-ca* _PATH_
+	PEM file with the CA certificates to trust for https:// targets, instead
+	of those of the system.
+
+*--target-cert* _PATH_, *--target-key* _PATH_
+	PEM files with a client certificate and its private key.
+
+*--target-sni* _NAME_
+	Name to send as SNI and to expect in the certificate, instead of the
+	host in the URL. The Host header stays the same.
+
+*--target-insecure*
+	Do not verify certificates.
+
+The *--target-* files are read by the command that starts the test and sent to
+the agents with it. A leader refuses to send a private key to agents over
+unencrypted connections; see *netanvil-cli-leader*(1).
+
+TLS connections to targets use TLS 1.2 or 1.3 with ECDHE key exchange and
+AES-GCM or ChaCha20-Poly1305. Targets that only offer TLS 1.0 or 1.1, CBC cipher
+suites, or key exchange without ECDHE (RSA or DHE) cannot be tested: the
+handshake fails.
 
 *--error-threshold* _CODE_
 	HTTP status codes >= this value count as errors. _0_ = transport errors
 	only. Default: _400_.
+
+Details of what counts as a failure, and what is counted:
+
+- A response may arrive before the request is sent completely, for example a
+  413. The request is then a success. The rest of its body is still sent for
+  250 ms, and then the connection is closed. What is sent after the response
+  counts towards the bytes sent of the next request on that connection, if there
+  is one.
+- A response without a length ends with the connection. Over TLS, the server
+  must announce that with close_notify, or the response counts as cut off.
+- A request that an HTTP/2 server did not process, because it ended the
+  connection, is sent again on another one, up to 32 times. One that it refuses
+  (REFUSED_STREAM) is sent again twice, after 10 and 100 ms, so such a server
+  can see up to three times the configured rate. The time all of this takes is
+  part of the latency.
 
 # TCP OPTIONS
 
@@ -73,10 +135,23 @@ in *PAYLOADS* and *FRAMING* below. They also accept *--mode*, *--no-response*,
 and request/response size distributions for the multi-mode wire protocol used
 by *netanvil-test-server*(1).
 
+The connection limit applies per core and target. All targets together are
+limited to the core's share of half the open files limit (*ulimit -n*), whose
+soft limit is raised to the hard limit at startup. A request that finds all
+connections busy waits for one, and the wait is part of its latency. If most of the request timeout is spent waiting, the request fails with
+a client-side error rather than as a timeout of the target. Running out of local
+ports or file descriptors is reported as a client-side error as well.
+
+_TCP_NODELAY_ is set on connections in modes where requests wait for replies. It
+is not set for *stream* and *bidir*, where it would send every chunk in a packet
+of its own and only cost throughput.
+
 ## Test modes (--mode)
 
 *echo* (default)
-	Send payload, read echoed response, measure round-trip.
+	Send payload, read echoed response, measure round-trip. With *raw*
+	framing, the response has to be as long as the request. A shorter or
+	longer one is an error that says how many bytes arrived.
 
 *rr*
 	Request-response mode: send request, read response of a potentially
@@ -99,7 +174,10 @@ by *netanvil-test-server*(1).
 
 *--request-size* _SPEC_, *--response-size* _SPEC_
 	Payload size distribution for *rr*, *source*, and *bidir* modes. See
-	*SIZE DISTRIBUTIONS* below.
+	*SIZE DISTRIBUTIONS* below. In *rr* mode with sizes that vary, each
+	request carries a 6-byte prefix with its sizes, which requires a
+	*netanvil-test-server*(1) of the same or a later version. An older one
+	is reported as such.
 
 *--no-response*
 	Fire-and-forget: don't wait for a response. Useful for UDP or TCP write
@@ -118,17 +196,66 @@ by *netanvil-test-server*(1).
 UDP targets (_udp://HOST:PORT_) accept the same payload flags as TCP.
 *--no-response* is especially useful for pure-send UDP workloads.
 
+Datagrams contain exactly the configured payload. A request that expects a reply
+has a socket to itself until the reply arrives. A datagram without a reply within
+*--timeout* is counted as lost. At the end of the test, so is one without a reply
+when *--drain-timeout* expires. The summary shows the resulting packet loss.
+
+The number of requests that can wait for a reply is limited by the number of
+sockets (see *--udp-max-sockets*) and by *--max-in-flight*. To make room for
+others when there are too many, a request may be given up once a request sent
+*--udp-loss-timeout* later has been answered, because its own reply is then
+unlikely to come. This is a client-side error. Whether such a datagram was lost is
+not known, so packet loss is shown as a range: from none of them to all of them. A
+server that is slow but answers in order is never cut off. While a server does
+not answer at all, one request is given up per *--udp-loss-timeout*, to notice
+when it comes back.
+
+When all sockets are taken, further requests wait for one, and the wait is part
+of their latency. After twice the *--udp-loss-timeout* they fail with a
+client-side error. When *--max-in-flight* is reached, requests are not sent. This
+still happens if more than about three quarters of that number get lost within
+the *--udp-loss-timeout*: with the default limit of at most 4096 per core, at more
+than 3000 lost datagrams per second and core. Lower *--udp-loss-timeout* or raise
+*--max-in-flight* in this case.
+
+*--udp-matching* _MODE_
+	How replies are matched to requests. Default: _raw_.
+	- _raw_: one socket per request in flight, works with any service
+	- _sequenced_: datagrams start with an 8-byte sequence number, which the
+	  server has to return at the start of its reply, as an echo server
+	  does. Needs only one socket per target, and recognises late and
+	  duplicate replies.
+
+*--udp-max-sockets* _N_
+	Maximum number of sockets per core with _raw_ matching. Default: the
+	core's share of half the open files limit (*ulimit -n*), at most 4096.
+
+*--udp-loss-timeout* _DURATION_
+	How long a request can count on getting its reply when there is no room
+	for others.
+	Default: _1s_.
+
 # DNS OPTIONS
 
 DNS targets (_dns://HOST:PORT_) issue DNS queries and measure response time.
+Queries without a response are counted as lost or given up, as described for UDP
+above, with the default limits.
 
 *--dns-domains* _LIST_
 	Comma-separated list of domain names to query. Queries are issued
-	round-robin across the list.
+	round-robin across the list. With several servers, each one is asked for
+	every name.
 
 *--dns-query-type* _TYPE_
 	Query type: _A_, _AAAA_, _MX_, _CNAME_, _TXT_, _NS_, _SOA_, _PTR_,
 	_SRV_, or _ANY_. Default: _A_.
+
+A response has to carry the transaction ID and the question of the query. Other
+datagrams are ignored; if nothing else arrives until the timeout, the error says
+why they were not accepted.
+Response codes other than NOERROR and NXDOMAIN, such as SERVFAIL and REFUSED,
+count as errors. Truncated responses are requested again over TCP.
 
 # PAYLOADS
 
@@ -149,11 +276,16 @@ TCP and UDP protocols accept exactly one of the following payload sources:
 TCP targets support pluggable framing:
 
 *--framing* _MODE_
-	- *raw*: no framing; bytes flow both ways unstructured (default).
+	- *raw*: no framing (default). A response ends after as many bytes as
+	  were sent, so this only suits echo servers.
 	- *length-prefix:1*, *length-prefix:2*, *length-prefix:4*: prefix each
 	  frame with a big-endian length of 1, 2, or 4 bytes.
 	- *delimiter*: frames are separated by *--delimiter* bytes.
-	- *fixed:N*: every frame is exactly _N_ bytes.
+	- *fixed:N*: every frame is exactly _N_ bytes. Shorter payloads are padded
+	  with zeros.
+
+	Requests whose payload the framing cannot represent fail: longer than the
+	length prefix or the fixed size allows, or containing the delimiter.
 
 *--delimiter* _BYTES_
 	Delimiter for *delimiter* framing. Backslash escapes accepted

@@ -29,8 +29,8 @@
 
 use std::time::Duration;
 
-use netanvil_core::TestBuilder;
-use netanvil_http::HttpExecutor;
+use netanvil_core::GenericTestBuilder;
+use netanvil_http::{transformer_factory, HttpExecutor};
 use netanvil_types::{HttpRequestSpec, RateConfig, RequestContext, RequestGenerator, TestConfig};
 
 // ---------------------------------------------------------------------------
@@ -67,7 +67,10 @@ impl ApiWorkloadGenerator {
 impl RequestGenerator for ApiWorkloadGenerator {
     type Spec = HttpRequestSpec;
 
-    fn generate(&mut self, ctx: &RequestContext) -> HttpRequestSpec {
+    fn generate(
+        &mut self,
+        ctx: &RequestContext,
+    ) -> Result<HttpRequestSpec, netanvil_types::GenerateError> {
         let user_id = self.user_id_base + (self.counter % 1000);
         let request_num = self.counter;
         self.counter += 1;
@@ -86,7 +89,7 @@ impl RequestGenerator for ApiWorkloadGenerator {
             ctx.intended_time.elapsed().as_nanos(),
         );
 
-        HttpRequestSpec {
+        Ok(HttpRequestSpec {
             method: http::Method::POST,
             url,
             headers: vec![
@@ -94,18 +97,18 @@ impl RequestGenerator for ApiWorkloadGenerator {
                 ("X-Request-ID".into(), format!("{}", ctx.request_id)),
             ],
             body: Some(body.into_bytes()),
-        }
+        })
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
-        if let Some(url) = targets.into_iter().next() {
+    fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
+        if let Some(url) = targets.into_names().into_iter().next() {
             self.base_url = url;
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Main: wire everything together using TestBuilder
+// Main: wire everything together using GenericTestBuilder
 // ---------------------------------------------------------------------------
 
 fn main() {
@@ -139,19 +142,22 @@ fn main() {
         "starting custom generator load test"
     );
 
-    // Use TestBuilder with a custom generator factory.
-    //
-    // The factory is called once per core. Each core gets its own
+    // The generator factory is called once per core. Each core gets its own
     // ApiWorkloadGenerator with a disjoint user ID range.
-    let result = TestBuilder::new(
+    let transformers = transformer_factory(
+        config.headers.clone(),
+        config.connections.connection_policy.clone(),
+    );
+    let result = GenericTestBuilder::new(
         config,
         // Executor factory: one HTTP client per core
         |_| HttpExecutor::with_timeout(Duration::from_secs(30)),
+        Box::new(move |core_id| {
+            Box::new(ApiWorkloadGenerator::new(target_url.clone(), core_id))
+                as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
+        }),
+        transformers,
     )
-    .generator_factory(move |core_id| {
-        Box::new(ApiWorkloadGenerator::new(target_url.clone(), core_id))
-            as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
-    })
     .on_progress(|update| {
         eprint!(
             "\r  [{:.1}s] {:.0}/{:.0} RPS | {} requests | {} errors | p99={:.1}ms",
@@ -160,7 +166,7 @@ fn main() {
             update.target_rps,
             update.total_requests,
             update.total_errors,
-            update.window.latency_p99_ns as f64 / 1_000_000.0,
+            update.window.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0,
         );
     })
     .run()

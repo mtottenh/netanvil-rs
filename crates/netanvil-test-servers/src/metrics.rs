@@ -101,7 +101,7 @@ impl WorkerMetrics {
 
     /// Record a `getsockopt(TCP_INFO)` observation.
     ///
-    /// Mirrors the field extraction from `netanvil_types::TcpHealthCounters::record()`.
+    /// Mirrors the field extraction from `netanvil_metrics::TcpHealthCounters::record()`.
     #[inline]
     pub fn record_tcp_info(&self, info: &libc::tcp_info) {
         let rtt = info.tcpi_rtt as u64;

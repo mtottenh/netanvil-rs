@@ -1,17 +1,20 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
-use netanvil_types::{ControllerView, HoldCommand, WorkerCommand};
+use axum::Json;
+use netanvil_core::WorkerCommand;
+use netanvil_serve::{Access, Role, Route, Routes, Service};
+use netanvil_types::{ControllerView, HoldCommand};
 use utoipa::OpenApi;
-use utoipa_scalar::{Scalar, Servable};
+use utoipa_scalar::Scalar;
 
 use crate::handlers;
-use crate::types::*;
+use crate::state::SharedState;
+use netanvil_proto::*;
 
 /// Handle to a running control server. Drop to shut down.
 pub struct ControlServerHandle {
@@ -32,23 +35,32 @@ pub struct ControlState {
 /// - `flume::Sender<WorkerCommand>` for injecting commands
 /// - `SharedState` (Arc<Mutex>) for reading live metrics
 pub struct ControlServer {
-    port: u16,
+    service: Service,
     shared_state: SharedState,
     command_tx: flume::Sender<WorkerCommand>,
 }
 
 impl ControlServer {
-    /// Create a new control server that will listen on the given port.
+    /// Listen on a port, or an address and a port, for clients that `access`
+    /// lets in. See [`Access::listen`].
+    ///
+    /// Requests are answered once the server is spawned.
     pub fn new(
-        port: u16,
+        bind_addr: &str,
+        access: Access,
         shared_state: SharedState,
         command_tx: flume::Sender<WorkerCommand>,
     ) -> std::io::Result<Self> {
         Ok(Self {
-            port,
+            service: Service::bind(bind_addr, access)?,
             shared_state,
             command_tx,
         })
+    }
+
+    /// The address that the server listens on.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.service.local_addr()
     }
 
     /// Spawn the server on a background thread.
@@ -72,14 +84,8 @@ impl ControlServer {
                 command_tx: self.command_tx,
             };
 
-            let app = control_router(state);
-
-            let addr = format!("0.0.0.0:{}", self.port);
-            let listener = tokio::net::TcpListener::bind(&addr)
-                .await
-                .expect("bind control API");
-            tracing::info!("Control API listening on {addr}");
-            axum::serve(listener, app).await.expect("control API serve");
+            let served = self.service.serve(routes().with_state(state)).await;
+            served.expect("control API serve");
         });
     }
 }
@@ -101,22 +107,33 @@ impl ControlServer {
 )]
 pub struct ControlApiDoc;
 
-/// Build the control API router. Exported so AgentServer can nest it.
-pub fn control_router(state: ControlState) -> Router {
-    Router::new()
-        .route("/status", get(get_status))
-        .route("/metrics", get(get_metrics))
-        .route("/metrics/prometheus", get(get_metrics_prometheus))
-        .route("/rate", put(put_rate))
-        .route("/hold", put(put_hold).delete(delete_hold))
-        .route("/controller", get(get_controller).put(put_controller))
-        .route("/targets", put(put_targets))
-        .route("/headers", put(put_headers))
-        .route("/signal", put(put_signal))
-        .route("/stop", post(post_stop))
-        .merge(Scalar::with_url("/docs", ControlApiDoc::openapi()))
+/// What the control API answers to.
+pub fn route_list() -> Vec<Route> {
+    routes().list().to_vec()
+}
+
+fn routes() -> Routes<ControlState> {
+    use Role::{Control, Metrics};
+    Routes::default()
+        .page("/docs", Scalar::new(ControlApiDoc::openapi()).to_html())
+        .add(Metrics, Method::GET, "/metrics", get_metrics)
+        .add(
+            Metrics,
+            Method::GET,
+            "/metrics/prometheus",
+            get_metrics_prometheus,
+        )
+        .add(Control, Method::GET, "/status", get_status)
+        .add(Control, Method::PUT, "/rate", put_rate)
+        .add(Control, Method::PUT, "/hold", put_hold)
+        .add(Control, Method::DELETE, "/hold", delete_hold)
+        .add(Control, Method::GET, "/controller", get_controller)
+        .add(Control, Method::PUT, "/controller", put_controller)
+        .add(Control, Method::PUT, "/targets", put_targets)
+        .add(Control, Method::PUT, "/headers", put_headers)
+        .add(Control, Method::PUT, "/signal", put_signal)
+        .add(Control, Method::POST, "/stop", post_stop)
         .fallback(handle_not_found)
-        .with_state(state)
 }
 
 async fn handle_not_found() -> impl IntoResponse {
@@ -174,38 +191,35 @@ async fn get_metrics_prometheus(State(state): State<ControlState>) -> impl IntoR
 
 #[utoipa::path(put, path = "/rate",
     request_body = UpdateRateRequest,
-    responses((status = 200, body = ApiResponse)),
+    responses((status = 200, body = ApiResponse), (status = 400, body = ApiResponse)),
     tag = "control")]
 async fn put_rate(
     State(state): State<ControlState>,
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = json_or_error(body)?;
-    tracing::warn!(
-        rps = body.rps,
-        "PUT /rate is deprecated, use PUT /hold instead"
-    );
+    let rps = handlers::accept_rate(&json_or_error(body)?)?;
+    tracing::warn!(rps, "PUT /rate is deprecated, use PUT /hold instead");
     let _ = state
         .command_tx
-        .send(WorkerCommand::Hold(HoldCommand::Hold(body.rps)));
+        .send(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
 
 #[utoipa::path(put, path = "/hold",
     request_body = UpdateRateRequest,
-    responses((status = 200, description = "Hold rate response")),
+    responses((status = 200, description = "Hold rate response"), (status = 400, body = ApiResponse)),
     tag = "control")]
 async fn put_hold(
     State(state): State<ControlState>,
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
-    let body = json_or_error(body)?;
+    let rps = handlers::accept_rate(&json_or_error(body)?)?;
     let _ = state
         .command_tx
-        .send(WorkerCommand::Hold(HoldCommand::Hold(body.rps)));
+        .send(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(serde_json::json!({
         "ok": true,
-        "held_rps": body.rps,
+        "held_rps": rps,
         "controller_paused": true,
     })))
 }
@@ -300,16 +314,12 @@ async fn put_targets(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    if body.targets.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiResponse::error("targets must not be empty")),
-        )
-            .into_response();
-    }
-    let _ = state
-        .command_tx
-        .send(WorkerCommand::UpdateTargets(body.targets));
+    let targets = match handlers::accept_targets(state.shared_state.protocol(), body.targets).await
+    {
+        Ok(targets) => targets,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ApiResponse::error(e))).into_response(),
+    };
+    let _ = state.command_tx.send(WorkerCommand::UpdateTargets(targets));
     Json(ApiResponse::success()).into_response()
 }
 

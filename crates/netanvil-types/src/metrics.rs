@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
+use serde::{Deserialize, Serialize};
 
 /// Per-core metrics snapshot. Sent from worker to coordinator.
 /// Contains an HDR histogram and counters for a time window.
@@ -10,8 +11,16 @@ use hdrhistogram::Histogram;
 /// must travel over the network (distributed coordinator).
 #[derive(Debug, Clone)]
 pub struct MetricsSnapshot {
-    /// HDR histogram of latencies (nanoseconds)
+    /// Response times in nanoseconds: from the intended send time to completion.
+    /// Includes all client-side delay, so it is free of coordinated omission.
+    /// One sample per completed request; timeouts are only counted.
     pub latency_histogram: Histogram<u64>,
+    /// Service times in nanoseconds: from the start of execution to completion.
+    /// Same requests as `latency_histogram`, without the client-side delay.
+    pub service_time_histogram: Histogram<u64>,
+    /// Response times beyond the histogram range. They are recorded as the
+    /// largest trackable value, so percentiles that reach it are lower bounds.
+    pub latency_overflow_count: u64,
     /// Total requests completed in this window
     pub total_requests: u64,
     /// Total errors in this window
@@ -31,10 +40,11 @@ pub struct MetricsSnapshot {
     // channel_transit = T_dequeue - T_send (message sitting in flume channel)
     pub channel_transit_sum_ns: u64,
     pub channel_transit_max_ns: u64,
-    // dispatch_gap = T_exec_start - T_dequeue (generate+transform+compio spawn)
+    // dispatch_gap = T_exec_start - T_dequeue (generate+transform+wait for the
+    // spawned task's first poll)
     pub dispatch_gap_sum_ns: u64,
     pub dispatch_gap_max_ns: u64,
-    // Total delay = T_dispatch - T_intended (sum of all three components per request)
+    // Total delay = T_exec_start - T_intended (sum of all three components per request)
     pub total_delay_sum_ns: u64,
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
@@ -74,26 +84,107 @@ pub struct MetricsSnapshot {
     /// Protocol-level messages declared lost (sent but no response observed
     /// within the tracking window).
     pub packets_lost: u64,
+    /// Protocol-level messages the client stopped waiting for too early to
+    /// tell whether a response would have come.
+    pub packets_given_up: u64,
     /// Requests that completed due to timeout. Tracked separately from
     /// total_errors because timeout "latency" should not be in the histogram.
     pub timeout_count: u64,
+    /// Requests that were never sent because the generator failed to produce
+    /// them. Not part of `total_requests` or `total_errors`.
+    pub generator_errors: u64,
     /// Requests declined by the per-core in-flight limit this window.
     pub in_flight_drops: u64,
     /// Current in-flight request count at snapshot time.
     pub in_flight_count: u64,
     /// Per-core in-flight capacity (0 = unlimited).
     pub in_flight_capacity: u64,
+    /// Dispatched requests without an outcome when the worker exited. Only set
+    /// in a worker's final snapshot.
+    pub abandoned_requests: u64,
+    /// Whether this covers requests scheduled during the warmup, which do not
+    /// belong to the results.
+    pub warmup: bool,
+}
+
+impl MetricsSnapshot {
+    /// Empty all histograms, keeping their buffers, so that the snapshot can be
+    /// handed back through `MetricsCollector::recycle`.
+    pub fn clear_histograms(&mut self) {
+        self.latency_histogram.reset();
+        self.service_time_histogram.reset();
+        self.response_size_histogram.reset();
+    }
 }
 
 /// Protocol-level packet counter deltas for a metrics window.
 ///
 /// Returned by [`PacketCounterSource::take_packet_deltas()`] for protocols
 /// that track packet-level statistics (UDP loss, TCP retransmits, etc.).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketCounterDeltas {
     pub sent: u64,
     pub received: u64,
     pub lost: u64,
+    /// The client stopped waiting too early to tell whether these are lost.
+    pub given_up: u64,
+}
+
+impl PacketCounterDeltas {
+    /// The fraction of messages that got no response, among those that were
+    /// answered, lost or given up. `None` if there are none, as in tests of
+    /// other protocols.
+    pub fn loss(&self) -> Option<LossRange> {
+        let ended = self.received + self.lost + self.given_up;
+        let share = |n: u64| n as f64 / ended as f64;
+        (ended > 0).then(|| LossRange {
+            min: share(self.lost),
+            max: share(self.lost + self.given_up),
+        })
+    }
+
+    /// [`loss`](Self::loss) for people, with the numbers it is based on.
+    pub fn describe_loss(&self) -> Option<String> {
+        let loss = self.loss()?;
+        let ended = self.received + self.lost + self.given_up;
+        let mut text = format!("{loss} ({} of {ended} datagrams got no reply", self.lost);
+        if self.given_up > 0 {
+            text += &format!("; gave up early on {}", self.given_up);
+        }
+        Some(text + ")")
+    }
+}
+
+impl std::ops::AddAssign for PacketCounterDeltas {
+    fn add_assign(&mut self, other: Self) {
+        self.sent += other.sent;
+        self.received += other.received;
+        self.lost += other.lost;
+        self.given_up += other.given_up;
+    }
+}
+
+/// Bounds of a packet loss ratio. They differ if the client gave up on
+/// messages that may or may not have been answered later.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LossRange {
+    /// If all messages that were given up would have been answered.
+    pub min: f64,
+    /// If none of them would.
+    pub max: f64,
+}
+
+impl std::fmt::Display for LossRange {
+    /// As a percentage, or two if they do not round to the same number.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let percent = |ratio: f64| format!("{:.2}%", ratio * 100.0);
+        let (min, max) = (percent(self.min), percent(self.max));
+        if min == max {
+            write!(f, "{min}")
+        } else {
+            write!(f, "{min} to {max}")
+        }
+    }
 }
 
 /// Accumulator for a single numeric signal extracted from response headers.
@@ -103,114 +194,6 @@ pub struct ResponseSignalAccumulator {
     pub count: u64,
     pub max: f64,
     pub last: f64,
-}
-
-/// Shared CPU affinity observation counters.
-///
-/// Produced by connection health sampling (`ObservedTcpStream` writes),
-/// consumed by the metrics collector (`snapshot()` reads and resets).
-/// Both live on the same core — `Cell` is sufficient.
-pub struct CpuAffinityCounters {
-    pub hits: std::cell::Cell<u64>,
-    pub misses: std::cell::Cell<u64>,
-    pub unknown: std::cell::Cell<u64>,
-}
-
-impl CpuAffinityCounters {
-    pub fn new() -> Self {
-        Self {
-            hits: std::cell::Cell::new(0),
-            misses: std::cell::Cell::new(0),
-            unknown: std::cell::Cell::new(0),
-        }
-    }
-
-    /// Record a single observation.
-    #[inline]
-    pub fn record(&self, incoming_cpu: i32, worker_cpu: usize) {
-        if incoming_cpu < 0 {
-            self.unknown.set(self.unknown.get() + 1);
-        } else if incoming_cpu as usize == worker_cpu {
-            self.hits.set(self.hits.get() + 1);
-        } else {
-            self.misses.set(self.misses.get() + 1);
-        }
-    }
-
-    /// Read and reset all counters. Returns (hits, misses, unknown).
-    pub fn drain(&self) -> (u64, u64, u64) {
-        let result = (self.hits.get(), self.misses.get(), self.unknown.get());
-        self.hits.set(0);
-        self.misses.set(0);
-        self.unknown.set(0);
-        result
-    }
-}
-
-impl Default for CpuAffinityCounters {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Shared TCP health observation counters from sampled getsockopt(TCP_INFO).
-///
-/// Same thread-per-core model as `CpuAffinityCounters` — `Cell` is sufficient.
-pub struct TcpHealthCounters {
-    pub rtt_sum_us: std::cell::Cell<u64>,
-    pub rtt_count: std::cell::Cell<u64>,
-    pub rtt_max_us: std::cell::Cell<u64>,
-    pub retransmits: std::cell::Cell<u64>,
-    pub lost: std::cell::Cell<u64>,
-}
-
-impl TcpHealthCounters {
-    pub fn new() -> Self {
-        Self {
-            rtt_sum_us: std::cell::Cell::new(0),
-            rtt_count: std::cell::Cell::new(0),
-            rtt_max_us: std::cell::Cell::new(0),
-            retransmits: std::cell::Cell::new(0),
-            lost: std::cell::Cell::new(0),
-        }
-    }
-
-    /// Record a TCP_INFO observation.
-    #[inline]
-    pub fn record(&self, info: &libc::tcp_info) {
-        let rtt = info.tcpi_rtt as u64;
-        self.rtt_sum_us.set(self.rtt_sum_us.get() + rtt);
-        self.rtt_count.set(self.rtt_count.get() + 1);
-        if rtt > self.rtt_max_us.get() {
-            self.rtt_max_us.set(rtt);
-        }
-        self.retransmits
-            .set(self.retransmits.get() + info.tcpi_total_retrans as u64);
-        self.lost.set(self.lost.get() + info.tcpi_lost as u64);
-    }
-
-    /// Read and reset all counters.
-    pub fn drain(&self) -> TcpHealthSnapshot {
-        let snap = TcpHealthSnapshot {
-            rtt_sum_us: self.rtt_sum_us.get(),
-            rtt_count: self.rtt_count.get(),
-            rtt_max_us: self.rtt_max_us.get(),
-            retransmits: self.retransmits.get(),
-            lost: self.lost.get(),
-        };
-        self.rtt_sum_us.set(0);
-        self.rtt_count.set(0);
-        self.rtt_max_us.set(0);
-        self.retransmits.set(0);
-        self.lost.set(0);
-        snap
-    }
-}
-
-impl Default for TcpHealthCounters {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Snapshot of TCP health counters for a metrics window.
@@ -223,30 +206,39 @@ pub struct TcpHealthSnapshot {
     pub lost: u64,
 }
 
-/// Bundle of per-core health counter references.
+/// Derived metrics summary for the RateController, for one control window.
 ///
-/// Passed from the engine to the executor factory so the executor
-/// and the metrics collector share the same counters.
-#[derive(Clone)]
-pub struct HealthCounters {
-    pub affinity: std::rc::Rc<CpuAffinityCounters>,
-    pub tcp_health: std::rc::Rc<TcpHealthCounters>,
-}
-
-/// Derived metrics summary for the RateController.
+/// Values that a window may not contain are `Option`s: `None` means "not
+/// measured", which a controller must never read as zero.
 ///
 /// This type lives in netanvil-types so RateController doesn't depend on
 /// hdrhistogram. The coordinator computes this from AggregateMetrics
 /// (which lives in netanvil-metrics).
+///
+/// The `latency_*` fields hold response times, measured from the intended send
+/// time. When the client itself is saturated they rise even if the target is
+/// fast. Controllers use them on purpose: more load than the client can send on
+/// schedule cannot be measured, so backing off is right, whereas service times
+/// would look healthy and invite an increase. `SaturationInfo` tells the two
+/// causes apart, and `service_time_*` shows the target on its own.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MetricsSummary {
+    /// Requests that completed (successfully or not) in this window. This is
+    /// the sample count behind `error_rate` and `timeout_count`: when it is 0
+    /// they carry no information.
     pub total_requests: u64,
     pub total_errors: u64,
+    /// Fraction of completed requests that failed.
     pub error_rate: f64,
     pub request_rate: f64,
-    pub latency_p50_ns: u64,
-    pub latency_p90_ns: u64,
-    pub latency_p99_ns: u64,
+    /// Latency percentiles. `None` if no latency was recorded in the window.
+    pub latency_p50_ns: Option<u64>,
+    pub latency_p90_ns: Option<u64>,
+    pub latency_p99_ns: Option<u64>,
+    /// Service time percentiles: latency without client-side delay.
+    pub service_time_p50_ns: Option<u64>,
+    pub service_time_p90_ns: Option<u64>,
+    pub service_time_p99_ns: Option<u64>,
     /// Window duration in milliseconds (serialized from `Duration`).
     #[serde(serialize_with = "serialize_duration_ms")]
     pub window_duration: Duration,
@@ -254,10 +246,10 @@ pub struct MetricsSummary {
     pub bytes_sent: u64,
     /// Total bytes received during this window.
     pub bytes_received: u64,
-    /// Send throughput in bytes per second.
-    pub throughput_send_bps: f64,
-    /// Receive throughput in bytes per second.
-    pub throughput_recv_bps: f64,
+    /// Send throughput in bytes per second. `None` if it is not measured.
+    pub throughput_send_bps: Option<f64>,
+    /// Receive throughput in bytes per second. `None` if it is not measured.
+    pub throughput_recv_bps: Option<f64>,
     /// External signals from the system under test.
     /// E.g. `[("load", 82.5)]` from a server-reported load metric.
     /// Injected by the coordinator from an external source (HTTP poll, push, etc.).
@@ -265,8 +257,14 @@ pub struct MetricsSummary {
     /// Requests that completed due to timeout in this window.
     /// Timeouts are excluded from the latency histogram.
     pub timeout_count: u64,
+    /// Requests that could not be generated in this window. They are part of
+    /// neither `total_requests` nor `error_rate`.
+    pub generator_errors: u64,
     /// Requests declined by the per-core in-flight limit this window.
     pub in_flight_drops: u64,
+    /// Requests outstanding at the end of the window, `None` if unknown.
+    /// Tells an idle target from one that has stopped answering.
+    pub in_flight: Option<u64>,
 }
 
 fn serialize_duration_ms<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
@@ -283,7 +281,8 @@ pub struct RateDecision {
 ///
 /// Distinguishes between client bottleneck (can't generate fast enough),
 /// server bottleneck (can't handle the load), or both.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SaturationInfo {
     /// Requests the timer thread dropped this window (fire channel full).
     pub backpressure_drops: u64,
@@ -297,11 +296,12 @@ pub struct SaturationInfo {
     pub channel_transit_mean_ns: u64,
     /// Max channel transit time in nanoseconds.
     pub channel_transit_max_ns: u64,
-    /// Mean dispatch gap in nanoseconds (T_exec_start - T_dequeue).
+    /// Mean dispatch gap in nanoseconds (T_exec_start - T_dequeue): request
+    /// generation plus the wait until the request task first runs.
     pub dispatch_gap_mean_ns: u64,
     /// Max dispatch gap in nanoseconds.
     pub dispatch_gap_max_ns: u64,
-    /// Mean total scheduling delay in nanoseconds (T_dispatch - T_intended).
+    /// Mean total scheduling delay in nanoseconds (T_exec_start - T_intended).
     pub scheduling_delay_mean_ns: u64,
     /// Max total scheduling delay in nanoseconds.
     pub scheduling_delay_max_ns: u64,
@@ -329,23 +329,44 @@ pub struct SaturationInfo {
     /// Current number of in-flight requests across all cores.
     #[serde(default)]
     pub in_flight_count: u64,
-    /// Per-core in-flight capacity (0 = unlimited).
+    /// In-flight capacity summed across all cores (0 = unlimited).
     #[serde(default)]
     pub in_flight_capacity: u64,
+    /// Why the server counts as saturated. Empty if it does not.
+    #[serde(default)]
+    pub server_signals: Vec<ServerSignal>,
+}
+
+impl SaturationInfo {
+    /// Whether the in-flight limit is all that speaks against the server. It may
+    /// then just be slow, and the limit too low for the rate.
+    pub fn only_in_flight_limit(&self) -> bool {
+        self.server_signals == [ServerSignal::InFlightLimit]
+    }
+}
+
+/// An observation that the server does not keep up.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ServerSignal {
+    /// More than 5% of the requests failed.
+    Errors,
+    /// The p99 service time exceeds 5 seconds.
+    SlowResponses,
+    /// The in-flight limit was reached: requests were not sent, because too many
+    /// others were unanswered.
+    InFlightLimit,
+    /// Nothing was answered for much longer than answers took before, while
+    /// more and more requests were waiting.
+    NoResponses,
+    /// More than 5% of the requests were unfinished at the end of the test.
+    /// Also happens if the drain timeout is short compared to the latency.
+    Unfinished,
 }
 
 /// Classification of where the bottleneck is.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    utoipa::ToSchema,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum SaturationAssessment {
     /// All signals healthy — generating at target rate, no backpressure.
     #[default]
@@ -356,4 +377,34 @@ pub enum SaturationAssessment {
     ServerSaturated,
     /// Both client and server are struggling.
     BothSaturated,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_loss_is_a_range_if_requests_were_given_up() {
+        let packets = |received, lost, given_up| PacketCounterDeltas {
+            sent: 100,
+            received,
+            lost,
+            given_up,
+        };
+        let text = |p: PacketCounterDeltas| p.describe_loss();
+        assert_eq!(text(packets(0, 0, 0)), None);
+        assert_eq!(
+            text(packets(90, 10, 0)).unwrap(),
+            "10.00% (10 of 100 datagrams got no reply)"
+        );
+        assert_eq!(
+            text(packets(90, 2, 8)).unwrap(),
+            "2.00% to 10.00% (2 of 100 datagrams got no reply; gave up early on 8)"
+        );
+        // Datagrams that are still on their way say nothing about loss.
+        assert_eq!(
+            packets(8, 1, 1).loss(),
+            Some(LossRange { min: 0.1, max: 0.2 })
+        );
+    }
 }

@@ -8,10 +8,6 @@ use serde::{Deserialize, Serialize};
 pub enum ControllerType {
     Static,
     Step,
-    Pid,
-    PidAutotune,
-    CompositePid,
-    Ramp,
     Arbiter,
 }
 

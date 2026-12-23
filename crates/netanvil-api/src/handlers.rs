@@ -1,4 +1,35 @@
-use crate::types::*;
+use netanvil_proto::{ApiResponse, UpdateRateRequest};
+use netanvil_types::Protocol;
+use netanvil_types::{check_rps, target::Targets};
+
+use crate::state::SharedState;
+
+/// Check the targets of an update request for the running protocol.
+///
+/// Host names of the socket protocols are resolved here, off the request
+/// path, because a lookup would stall an I/O worker.
+pub async fn accept_targets(protocol: Protocol, targets: Vec<String>) -> Result<Targets, String> {
+    if targets.is_empty() {
+        return Err("targets must not be empty".into());
+    }
+    tokio::task::spawn_blocking(move || Targets::resolve(targets, protocol))
+        .await
+        .map_err(|e| format!("target lookup failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// Check the body of a rate or hold request: 0 pauses the load.
+pub fn accept_rate(
+    request: &UpdateRateRequest,
+) -> Result<f64, (axum::http::StatusCode, axum::Json<ApiResponse>)> {
+    match check_rps("rps", request.rps) {
+        Ok(()) => Ok(request.rps),
+        Err(e) => Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(ApiResponse::error(e.to_string())),
+        )),
+    }
+}
 
 /// Build Prometheus text exposition body from shared state.
 pub fn build_prometheus_body(state: &SharedState) -> String {
@@ -53,6 +84,15 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     out.push_str(&format!(
         "netanvil_errors_total{label} {}\n",
         m.total_errors
+    ));
+
+    out.push_str(
+        "# HELP netanvil_generator_errors_total Requests never sent because the generator failed.\n",
+    );
+    out.push_str("# TYPE netanvil_generator_errors_total counter\n");
+    out.push_str(&format!(
+        "netanvil_generator_errors_total{label} {}\n",
+        m.generator_errors
     ));
 
     // Throughput counters
@@ -116,6 +156,21 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
         "netanvil_latency_nanoseconds_sum{label} {:.3}\n",
         approx_sum
     ));
+
+    // Latency without client-side delay, of the latest window
+    for (name, ms) in [
+        ("p50", m.service_time_p50_ms),
+        ("p90", m.service_time_p90_ms),
+        ("p99", m.service_time_p99_ms),
+    ] {
+        let metric = format!("netanvil_service_time_{name}_seconds");
+        out.push_str(&format!(
+            "# HELP {metric} Service time {name}: latency without the wait inside the client.\n\
+             # TYPE {metric} gauge\n\
+             {metric}{label} {:.6}\n",
+            ms / 1000.0
+        ));
+    }
 
     // Saturation / client health metrics
     let s = &m.saturation;
@@ -269,7 +324,34 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
             "netanvil_packets_lost_total{label} {}\n",
             m.packets_lost
         ));
+
+        out.push_str("# HELP netanvil_packets_given_up_total Protocol messages the client stopped waiting for before they counted as lost.\n");
+        out.push_str("# TYPE netanvil_packets_given_up_total counter\n");
+        out.push_str(&format!(
+            "netanvil_packets_given_up_total{label} {}\n",
+            m.packets_given_up
+        ));
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn targets_are_checked_for_the_running_protocol() {
+        let accept = |protocol, target: &str| accept_targets(protocol, vec![target.into()]);
+
+        let http = accept(Protocol::Http, "http://example.com/a").await;
+        assert_eq!(http.unwrap().names(), ["http://example.com/a"]);
+        let udp = accept(Protocol::Udp, "udp://localhost:80").await.unwrap();
+        assert_eq!(udp.names(), ["udp://localhost:80"]);
+        assert!(udp.addrs()[0].ip().is_loopback());
+
+        assert!(accept(Protocol::Http, "tcp://127.0.0.1:80").await.is_err());
+        assert!(accept(Protocol::Tcp, "127.0.0.1").await.is_err());
+        assert!(accept_targets(Protocol::Http, vec![]).await.is_err());
+    }
 }

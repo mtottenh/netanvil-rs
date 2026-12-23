@@ -3,7 +3,7 @@
 //! Validates that connection lifecycle policies correctly add or omit
 //! the `Connection: close` header based on the configured policy.
 
-use netanvil_core::{ConnectionPolicyTransformer, NoopTransformer};
+use netanvil_http::{ConnectionPolicyTransformer, NoopTransformer};
 use netanvil_types::{
     ConnectionPolicy, CountDistribution, HttpRequestSpec, RequestContext, RequestTransformer,
 };
@@ -263,7 +263,7 @@ fn normal_lifetime_clusters_around_mean() {
 
 #[test]
 fn connection_policy_preserves_inner_transformer_headers() {
-    use netanvil_core::HeaderTransformer;
+    use netanvil_http::HeaderTransformer;
 
     let inner = Box::new(HeaderTransformer::new(vec![(
         "X-Custom".into(),
@@ -285,7 +285,7 @@ fn connection_policy_preserves_inner_transformer_headers() {
 
 #[test]
 fn connection_policy_forwards_update_metadata_to_inner() {
-    use netanvil_core::HeaderTransformer;
+    use netanvil_http::HeaderTransformer;
 
     let inner = Box::new(HeaderTransformer::new(vec![(
         "X-Original".into(),

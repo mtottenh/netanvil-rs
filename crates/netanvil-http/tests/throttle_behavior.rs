@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use compio::io::AsyncRead;
 use netanvil_http::throttle::{compute_socket_opts, MaybeThrottled, ThrottledStream};
-use netanvil_http::HttpExecutor;
+use netanvil_http::{HttpConfig, HttpExecutor};
 use netanvil_types::{HttpRequestSpec, RequestContext, RequestExecutor};
 
 // ---------------------------------------------------------------------------
@@ -211,6 +211,14 @@ fn start_test_server() -> (SocketAddr, std::thread::JoinHandle<()>) {
     (addr, handle)
 }
 
+fn throttled(bandwidth_bps: u64, request_timeout: Duration) -> HttpExecutor {
+    HttpExecutor::with_config(HttpConfig {
+        request_timeout,
+        bandwidth_bps: Some(bandwidth_bps),
+        ..Default::default()
+    })
+}
+
 fn make_context() -> RequestContext {
     let now = Instant::now();
     RequestContext {
@@ -233,7 +241,7 @@ fn bandwidth_limited_request_succeeds() {
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
 
     rt.block_on(async {
-        let executor = HttpExecutor::with_bandwidth_limit(1_000_000, Duration::from_secs(10));
+        let executor = throttled(1_000_000, Duration::from_secs(10));
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/payload-small", addr),
@@ -246,6 +254,36 @@ fn bandwidth_limited_request_succeeds() {
         assert_eq!(result.status, Some(200), "should get 200 OK");
         assert!(result.error.is_none(), "no error: {:?}", result.error);
         assert_eq!(result.response_size, 8 * 1024, "should get 8KB response");
+    });
+}
+
+/// Loopback has segments larger than the receive window of a slow connection.
+#[test]
+fn slow_connections_get_the_bandwidth_they_are_allowed() {
+    let (addr, _server) = start_test_server();
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(async {
+        for bandwidth in [384_000, 1_000_000] {
+            let executor = throttled(bandwidth, Duration::from_secs(30));
+            let spec = HttpRequestSpec {
+                method: http::Method::GET,
+                url: format!("http://{}/payload-large", addr),
+                headers: vec![],
+                body: None,
+            };
+            let start = Instant::now();
+            let mut bits = 0;
+            for _ in 0..(bandwidth / 250_000).max(2) {
+                let result = executor.execute(&spec, &make_context()).await;
+                assert!(result.error.is_none(), "{:?}", result.error);
+                bits += result.response_size * 8;
+            }
+            let ratio = bits as f64 / start.elapsed().as_secs_f64() / bandwidth as f64;
+            assert!(
+                (0.85..1.15).contains(&ratio),
+                "{bandwidth} bit/s: {ratio:.2}"
+            );
+        }
     });
 }
 
@@ -279,7 +317,7 @@ fn bandwidth_limited_transfer_is_slower_than_unlimited() {
         let unlimited_total = r1.timing.total;
 
         // Limited to 80 kbps (10 KB/s)
-        let limited = HttpExecutor::with_bandwidth_limit(80_000, Duration::from_secs(30));
+        let limited = throttled(80_000, Duration::from_secs(30));
         let r2 = limited.execute(&spec, &make_context()).await;
         assert_eq!(r2.status, Some(200));
         assert_eq!(r2.response_size, 64 * 1024);

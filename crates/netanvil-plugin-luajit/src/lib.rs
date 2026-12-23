@@ -5,24 +5,24 @@
 //!
 //! Also provides `config_from_lua` for the hybrid approach (Lua config → native execution).
 
-use std::marker::PhantomData;
-
 use mlua::prelude::*;
 
 use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::hybrid::{GeneratorConfig, WeightedPattern};
-use netanvil_plugin::types::{PluginHttpRequestSpec, PluginRequestContext, ResponseConfig};
+use netanvil_plugin::spec::{wrong_type, OutputFields, PluginSetup, PluginSpec, SpecBuilder};
+use netanvil_plugin::types::{PluginRequestContext, ResponseConfig};
 
 /// A RequestGenerator backed by LuaJIT.
 ///
 /// The Lua script must define a global function `generate(ctx)` that receives
 /// a table with fields `{request_id, core_id, is_sampled, session_id}` and
-/// returns a table `{method, url, headers, body}`.
+/// returns a table with the fields of the protocol (see
+/// [`netanvil_plugin::spec`]).
 ///
 /// Optionally:
 /// - `init(targets)` — called once with the target URL list
 /// - `update_targets(targets)` — called to update targets mid-test
-pub struct LuaJitGenerator<S: FromLuaPlugin> {
+pub struct LuaJitGenerator<S: PluginSpec> {
     lua: Lua,
     /// Persistent context table — reused every call to avoid GC allocation.
     ctx_table: LuaTable,
@@ -34,12 +34,17 @@ pub struct LuaJitGenerator<S: FromLuaPlugin> {
     has_on_response: bool,
     /// What response data the plugin needs.
     response_cfg: ResponseConfig,
-    _phantom: PhantomData<S>,
+    specs: SpecBuilder<S>,
 }
 
-impl<S: FromLuaPlugin> LuaJitGenerator<S> {
-    /// Create a new LuaJitGenerator from Lua source code.
+impl<S: PluginSpec> LuaJitGenerator<S> {
+    /// Create a new LuaJitGenerator with default protocol options.
     pub fn new(script: &str, targets: &[String]) -> Result<Self> {
+        Self::with_setup(script, PluginSetup::new(targets, S::Config::default())?)
+    }
+
+    /// Create a new LuaJitGenerator from Lua source code.
+    pub fn with_setup(script: &str, setup: PluginSetup<S>) -> Result<Self> {
         let lua = Lua::new();
 
         lua.load(script)
@@ -47,9 +52,12 @@ impl<S: FromLuaPlugin> LuaJitGenerator<S> {
             .map_err(|e| PluginError::Lua(format!("script load: {e}")))?;
 
         let globals = lua.globals();
+        globals
+            .get::<LuaFunction>("generate")
+            .map_err(|_| PluginError::Lua("script must define generate(ctx)".into()))?;
         if let Ok(init_fn) = globals.get::<LuaFunction>("init") {
             let targets_table = lua
-                .create_sequence_from(targets.iter().map(|s| s.as_str()))
+                .create_sequence_from(setup.targets().iter().map(|s| s.as_str()))
                 .map_err(|e| PluginError::Lua(format!("create targets table: {e}")))?;
             init_fn
                 .call::<()>(targets_table)
@@ -132,7 +140,7 @@ impl<S: FromLuaPlugin> LuaJitGenerator<S> {
             headers_table,
             has_on_response,
             response_cfg,
-            _phantom: PhantomData,
+            specs: SpecBuilder::new(setup),
         })
     }
 
@@ -211,26 +219,26 @@ impl<S: FromLuaPlugin> LuaJitGenerator<S> {
     }
 }
 
-impl<S: FromLuaPlugin> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
+impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
     type Spec = S;
 
-    fn generate(&mut self, context: &netanvil_types::RequestContext) -> S {
+    fn generate(
+        &mut self,
+        context: &netanvil_types::RequestContext,
+    ) -> std::result::Result<S, netanvil_types::GenerateError> {
         let plugin_ctx = PluginRequestContext::from(context);
 
         // Reuse persistent table — avoids GC allocation per call.
         self.update_ctx_table(&plugin_ctx);
 
-        let generate_fn: LuaFunction = self
+        let result = self
             .lua
             .globals()
-            .get("generate")
-            .expect("Lua script must define generate()");
-
-        let result_table: LuaTable = generate_fn
-            .call(self.ctx_table.clone())
-            .expect("Lua generate() call failed");
-
-        S::from_lua_table(&result_table).unwrap_or_else(|_| S::fallback())
+            .get::<LuaFunction>("generate")
+            .and_then(|generate| generate.call::<LuaTable>(self.ctx_table.clone()))
+            .map_err(|e| PluginError::Lua(format!("generate(): {e}")))
+            .and_then(|table| self.specs.from_fields(&mut LuaFields(&table)));
+        Ok(result?)
     }
 
     fn on_response(&mut self, result: &netanvil_types::ExecutionResult) {
@@ -250,7 +258,9 @@ impl<S: FromLuaPlugin> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
         self.has_on_response
     }
 
-    fn update_targets(&mut self, targets: Vec<String>) {
+    fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
+        self.specs.update_targets(targets.addrs());
+        let targets = targets.names();
         if let Ok(update_fn) = self.lua.globals().get::<LuaFunction>("update_targets") {
             if let Ok(table) = self
                 .lua
@@ -262,199 +272,53 @@ impl<S: FromLuaPlugin> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Protocol-generic Lua plugin output conversion.
-// ---------------------------------------------------------------------------
+/// Reads the table a script's `generate()` returned.
+struct LuaFields<'a>(&'a LuaTable);
 
-/// Construct a protocol-specific spec from a Lua table.
-///
-/// Each protocol implements this for its spec type. The LuaJIT generator calls
-/// `S::from_lua_table()` instead of hardcoding the HTTP field extraction.
-pub trait FromLuaPlugin: netanvil_types::ProtocolSpec + Sized {
-    fn from_lua_table(table: &LuaTable) -> std::result::Result<Self, PluginError>;
-    fn fallback() -> Self;
-}
-
-impl FromLuaPlugin for netanvil_types::HttpRequestSpec {
-    fn from_lua_table(table: &LuaTable) -> std::result::Result<Self, PluginError> {
-        let method: String = table
-            .get("method")
-            .map_err(|e| PluginError::InvalidResponse(format!("method: {e}")))?;
-        let url: String = table
-            .get("url")
-            .map_err(|e| PluginError::InvalidResponse(format!("url: {e}")))?;
-
-        let headers: Vec<(String, String)> = match table.get::<LuaTable>("headers") {
-            Ok(h) => {
-                let mut headers = Vec::new();
-                for pair in h.sequence_values::<LuaTable>().flatten() {
-                    if let (Ok(k), Ok(v)) = (pair.get::<String>(1), pair.get::<String>(2)) {
-                        headers.push((k, v));
-                    }
-                }
-                headers
-            }
-            Err(_) => Vec::new(),
-        };
-
-        let body: Option<Vec<u8>> = match table.get::<LuaValue>("body") {
-            Ok(LuaValue::String(s)) => Some(s.as_bytes().to_vec()),
-            _ => None,
-        };
-
-        let plugin_spec = PluginHttpRequestSpec {
-            method,
-            url,
-            headers,
-            body,
-        };
-        Ok(plugin_spec.into_http_request_spec())
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::HttpRequestSpec {
-            method: http::Method::GET,
-            url: "http://error.invalid".into(),
-            headers: vec![],
-            body: None,
-        }
+impl LuaFields<'_> {
+    /// The field as `T`, with nil meaning absent.
+    fn get<T: FromLua>(&self, key: &str, expected: &str) -> Result<Option<T>> {
+        self.0
+            .get::<Option<T>>(key)
+            .map_err(|_| wrong_type(key, expected))
     }
 }
 
-impl FromLuaPlugin for netanvil_types::TcpRequestSpec {
-    fn from_lua_table(table: &LuaTable) -> std::result::Result<Self, PluginError> {
-        // Plugin returns {payload = "..."} — target/framing/mode come from config.
-        let payload: Vec<u8> = if let Ok(s) = table.get::<String>("payload") {
-            s.into_bytes()
-        } else if let Ok(LuaValue::String(s)) = table.get::<LuaValue>("payload") {
-            s.as_bytes().to_vec()
-        } else {
-            vec![]
-        };
-
-        Ok(netanvil_types::TcpRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            payload,
-            framing: netanvil_types::TcpFraming::Raw,
-            expect_response: true,
-            response_max_bytes: 65536,
-            mode: netanvil_types::TcpTestMode::Echo,
-            request_size: 0,
-            response_size: 0,
-            latency_us: None,
-            error_rate: None,
-        })
+impl OutputFields for LuaFields<'_> {
+    fn string(&mut self, key: &str) -> Result<Option<String>> {
+        self.get(key, "a UTF-8 string")
     }
 
-    fn fallback() -> Self {
-        netanvil_types::TcpRequestSpec {
-            target: "127.0.0.1:0".parse().unwrap(),
-            payload: vec![],
-            framing: netanvil_types::TcpFraming::Raw,
-            expect_response: true,
-            response_max_bytes: 65536,
-            mode: netanvil_types::TcpTestMode::Echo,
-            request_size: 0,
-            response_size: 0,
-            latency_us: None,
-            error_rate: None,
+    fn bytes(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        let bytes = self.get::<LuaString>(key, "a string")?;
+        Ok(bytes.map(|s| s.as_bytes().to_vec()))
+    }
+
+    fn boolean(&mut self, key: &str) -> Result<Option<bool>> {
+        // Lua's own conversion would accept anything as a truth value.
+        match self.get(key, "a boolean")? {
+            None => Ok(None),
+            Some(LuaValue::Boolean(b)) => Ok(Some(b)),
+            Some(_) => Err(wrong_type(key, "a boolean")),
         }
     }
-}
 
-impl FromLuaPlugin for netanvil_types::DnsRequestSpec {
-    fn from_lua_table(table: &LuaTable) -> std::result::Result<Self, PluginError> {
-        let query_name: String = table
-            .get("query_name")
-            .map_err(|e| PluginError::InvalidResponse(format!("query_name: {e}")))?;
-        let query_type_str: String = table.get("query_type").unwrap_or_else(|_| "A".into());
-        // Use LuaValue to distinguish nil (missing) from false (explicit).
-        let recursion: bool = match table.get::<LuaValue>("recursion") {
-            Ok(LuaValue::Boolean(b)) => b,
-            _ => true, // default: recursion enabled
+    fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>> {
+        self.get(key, "a list of strings")
+    }
+
+    fn pairs(&mut self, key: &str) -> Result<Option<Vec<(String, String)>>> {
+        let expected = "a list of {name, value} pairs";
+        let Some(list) = self.get::<Vec<Vec<String>>>(key, expected)? else {
+            return Ok(None);
         };
-        let dnssec: bool = match table.get::<LuaValue>("dnssec") {
-            Ok(LuaValue::Boolean(b)) => b,
-            _ => false, // default: DNSSEC disabled
-        };
-
-        let query_type = netanvil_types::DnsQueryType::from_str_name(&query_type_str)
-            .unwrap_or(netanvil_types::DnsQueryType::A);
-
-        Ok(netanvil_types::DnsRequestSpec {
-            server: "0.0.0.0:0".parse().unwrap(),
-            query_name,
-            query_type,
-            recursion,
-            dnssec,
-            txid: 0,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::DnsRequestSpec {
-            server: "127.0.0.1:53".parse().unwrap(),
-            query_name: "error.invalid".into(),
-            query_type: netanvil_types::DnsQueryType::A,
-            recursion: true,
-            dnssec: false,
-            txid: 0,
-        }
-    }
-}
-
-impl FromLuaPlugin for netanvil_types::RedisRequestSpec {
-    fn from_lua_table(table: &LuaTable) -> std::result::Result<Self, PluginError> {
-        let command: String = table
-            .get("command")
-            .map_err(|e| PluginError::InvalidResponse(format!("command: {e}")))?;
-
-        let args: Vec<String> = match table.get::<LuaTable>("args") {
-            Ok(t) => t.sequence_values::<String>().flatten().collect(),
-            Err(_) => vec![],
-        };
-
-        Ok(netanvil_types::RedisRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            command,
-            args,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::RedisRequestSpec {
-            target: "127.0.0.1:6379".parse().unwrap(),
-            command: "PING".into(),
-            args: vec![],
-        }
-    }
-}
-
-impl FromLuaPlugin for netanvil_types::UdpRequestSpec {
-    fn from_lua_table(table: &LuaTable) -> std::result::Result<Self, PluginError> {
-        let payload: Vec<u8> = if let Ok(s) = table.get::<String>("payload") {
-            s.into_bytes()
-        } else if let Ok(LuaValue::String(s)) = table.get::<LuaValue>("payload") {
-            s.as_bytes().to_vec()
-        } else {
-            vec![]
-        };
-
-        Ok(netanvil_types::UdpRequestSpec {
-            target: "0.0.0.0:0".parse().unwrap(),
-            payload,
-            expect_response: true,
-            response_max_bytes: 65536,
-        })
-    }
-
-    fn fallback() -> Self {
-        netanvil_types::UdpRequestSpec {
-            target: "127.0.0.1:0".parse().unwrap(),
-            payload: vec![],
-            expect_response: true,
-            response_max_bytes: 65536,
-        }
+        list.into_iter()
+            .map(|pair| match <[String; 2]>::try_from(pair) {
+                Ok([name, value]) => Ok((name, value)),
+                Err(_) => Err(wrong_type(key, expected)),
+            })
+            .collect::<Result<_>>()
+            .map(Some)
     }
 }
 
@@ -477,7 +341,10 @@ pub fn config_from_lua(script: &str) -> Result<GeneratorConfig> {
         .call(())
         .map_err(|e| PluginError::Lua(format!("configure() call: {e}")))?;
 
-    let method: String = table.get("method").unwrap_or_else(|_| "GET".into());
+    let mut fields = LuaFields(&table);
+    let method = fields.string("method")?.unwrap_or_else(|| "GET".into());
+    let headers = fields.pairs("headers")?.unwrap_or_default();
+    let body_template = fields.string("body_template")?;
 
     let url_patterns: Vec<WeightedPattern> = {
         let patterns_table: LuaTable = table
@@ -489,26 +356,14 @@ pub fn config_from_lua(script: &str) -> Result<GeneratorConfig> {
             let pattern: String = entry
                 .get("pattern")
                 .map_err(|e| PluginError::Lua(format!("missing pattern: {e}")))?;
-            let weight: f64 = entry.get("weight").unwrap_or(1.0);
+            let weight: f64 = entry
+                .get::<Option<f64>>("weight")
+                .map_err(|_| wrong_type("weight", "a number"))?
+                .unwrap_or(1.0);
             patterns.push(WeightedPattern { pattern, weight });
         }
         patterns
     };
-
-    let headers: Vec<(String, String)> = match table.get::<LuaTable>("headers") {
-        Ok(h) => {
-            let mut headers = Vec::new();
-            for pair in h.sequence_values::<LuaTable>().flatten() {
-                let k: String = pair.get(1).unwrap_or_default();
-                let v: String = pair.get(2).unwrap_or_default();
-                headers.push((k, v));
-            }
-            headers
-        }
-        Err(_) => Vec::new(),
-    };
-
-    let body_template: Option<String> = table.get("body_template").ok();
 
     Ok(GeneratorConfig {
         url_patterns,

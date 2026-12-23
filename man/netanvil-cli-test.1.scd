@@ -39,15 +39,15 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 # TEST DURATION AND RATE
 
 *--rps* _N_
-	Target requests per second (initial RPS for *pid*/*ramp*/*adaptive*
-	modes). Default: _100_.
+	Target requests per second (warmup RPS, at most 100, for *adaptive*
+	mode). Default: _100_.
 
 *--duration* _DURATION_
-	Test duration. Accepts _10s_, _1m_, _500ms_. Default: _10s_.
+	Test duration: a number with the unit _ms_, _s_, _m_ or _h_, such as
+	_500ms_, _10s_ or _1h_. Without a unit it is in seconds. Default: _10s_.
 
 *--rate-mode* _MODE_
-	Rate control mode: _static_ (default), _step_, _pid_, _ramp_,
-	_adaptive_. See *netanvil-rate-control*(7) for the full flag set.
+	Rate control mode: _static_ (default), _step_, _adaptive_. See *netanvil-rate-control*(7) for the full flag set.
 
 *--scheduler* _DISCIPLINE_
 	_constant_ (default) or _poisson_. See *netanvil-rate-control*(7).
@@ -69,7 +69,20 @@ The following rate-mode flags are documented in full in
 	Default: _0_.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_.
+	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
+
+*--drain-timeout* _DURATION_
+	How long to wait for in-flight requests at the end of the test.
+	Requests that are still unfinished then are reported as abandoned.
+	Default: slightly more than *--timeout*, at most _10s_.
+
+*--max-in-flight* _LIMIT_
+	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
+	Requests beyond the limit are dropped and counted in the results.
+	_auto_ allows for as many as the rate and *--timeout* can produce, between
+	1024 and 4096. Default: _auto_.
+	Raise it for a slow server at a high rate: about rate × latency / cores
+	requests are in flight on each core.
 
 # PROTOCOL OPTIONS
 
@@ -78,11 +91,17 @@ Summary:
 
 	*HTTP*: *--method*, *-H*/*--header*, *--http-version*,
 	*--connection-policy*, *--persistent-ratio*, *--conn-lifetime*,
-	*--bandwidth*, *--error-threshold*
+	*--bandwidth*, *--error-threshold*, *--connect-timeout*,
+	*--dns-mode*, *--target-ca*, *--target-cert*, *--target-key*,
+	*--target-sni*, *--target-insecure*
+
+	*HTTP, TCP and Redis*: *--max-connections*
 
 	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
 	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
 	*--response-size*, *--chunk-size*, *--latency-us*, *--error-rate*
+
+	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
 
 	*DNS*: *--dns-domains*, *--dns-query-type*
 
@@ -94,8 +113,17 @@ Summary:
 
 *--api-port* _PORT_
 	Enable the HTTP control API on this port. Allows mid-test rate changes,
-	target updates, plugin reloads, and live metrics polling via curl. See
-	the *netanvil-api* crate for endpoint documentation.
+	target updates, and live metrics polling via curl. See _/docs_ on that
+	port for the endpoints. Only programs on this machine can use it unless
+	there is a token.
+
+*--api-token-file* _PATH_
+	File with a token of at least 16 characters. The control API is then
+	available on all interfaces, to clients that send
+	_Authorization: Bearer <token>_. Without this option, the environment
+	variable _NETANVIL_API_TOKEN_ is used if it is set. The token is sent
+	unencrypted. On networks with strangers, use an SSH tunnel to this machine
+	instead.
 
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
@@ -106,9 +134,9 @@ Summary:
 	_1.0_. Lower values reduce disk I/O at high RPS.
 
 *--health-sample-rate* _FRACTION_
-	Fraction (0.0-1.0) of TCP reads to piggyback with getsockopt for
-	SO_INCOMING_CPU observation. Uses io_uring linked SQEs to atomically
-	read the value after recv. Requires kernel >= 6.7. Default: _0.0_.
+	Fraction (0.0-1.0) of HTTP socket reads after which to look at the
+	connection: which CPU received the data (SO_INCOMING_CPU) and the state
+	of TCP (TCP_INFO: round-trip time, retransmits). Default: _0.0_.
 
 *--control-trace* _FILE_
 	Record per-tick controller decisions to a JSONL file (adaptive mode
@@ -130,7 +158,7 @@ Adaptive with a latency ceiling and error cap:
 
 PID holding p99 at 150ms, traces written for analysis:
 
-	netanvil-cli test --url http://target:8080/ --rate-mode pid --pid-metric latency-p99 --pid-target 150 --control-trace /tmp/trace.jsonl --duration 2m
+	netanvil-cli test --url http://target:8080/ --rate-mode adaptive --latency-setpoint 150 --control-trace /tmp/trace.jsonl --duration 2m
 
 TCP request-response against a netanvil test server:
 
@@ -144,7 +172,7 @@ Live control API on port 8080 -- start the test in the background then poll:
 
 	netanvil-cli test --url http://target:8080/ --api-port 8080 --duration 1h
 	curl http://localhost:8080/metrics
-	curl -X POST http://localhost:8080/rate -d '{"rps": 5000}'
+	curl -X PUT http://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
 
 # SEE ALSO
 

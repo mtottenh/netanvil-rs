@@ -1,0 +1,595 @@
+//! The life of a test on this node, whoever started it.
+//!
+//! preparing -> ready -> running -> draining -> finished. The test runs on a
+//! thread of its own. The latest test is kept after it has finished, so that its
+//! outcome can be fetched, and is replaced by the next one.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use netanvil_api::SharedState;
+use netanvil_core::{SendPermit, TestResult, WorkerCommand};
+use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
+use netanvil_runner::Hooks;
+use netanvil_types::{NetAnvilError, NodeId, NodeState, SubmissionPolicy, TestConfig};
+
+use crate::progress::Progress;
+
+/// How long metrics stay visible after a test, for the last scrapes.
+const METRICS_LINGER: Duration = Duration::from_secs(5);
+
+/// This node and its latest test. Shared by all handlers.
+#[derive(Clone)]
+pub(crate) struct Agent {
+    node: Arc<Mutex<Node>>,
+    /// How long a test may take until it is ready.
+    pub start_timeout: Duration,
+    /// What tests may do on this machine.
+    pub policy: SubmissionPolicy,
+}
+
+pub(crate) struct Node {
+    pub id: NodeId,
+    pub listen_addr: String,
+    pub cores: usize,
+    /// Tells apart agents with the same ID.
+    pub instance: String,
+    pub shared_state: SharedState,
+    pub test: Option<Test>,
+    /// How many tests were started, which numbers them.
+    tests_started: u64,
+}
+
+/// The latest test.
+pub(crate) struct Test {
+    number: u64,
+    /// `None` for a test that was started by hand.
+    pub owner: Option<Owner>,
+    pub phase: TestPhase,
+    /// The configuration is still being prepared, and the thread cannot be told
+    /// to stop: a plugin may never finish loading.
+    loading: bool,
+    pub workers: usize,
+    pub commands: flume::Sender<WorkerCommand>,
+    /// Lets the ready test begin. `None` if it begins by itself.
+    gate: Option<flume::Sender<()>>,
+    /// Sequence number of the last rate command.
+    pub last_seq: u64,
+    pub progress: Progress,
+    /// Why this node ended the test, if it did so on its own account.
+    abandoned_because: Option<String>,
+    /// Present once finished.
+    pub outcome: Option<Outcome>,
+}
+
+/// The leader that a test belongs to.
+pub(crate) struct Owner {
+    pub test: TestRef,
+    pub lease: Duration,
+    /// When this node accepted the test. Its reports count from then.
+    pub accepted: Instant,
+    /// Lasts until the lease ends.
+    permit: SendPermit,
+}
+
+impl Owner {
+    fn new(test: TestRef, lease: Duration) -> Self {
+        let accepted = Instant::now();
+        Self {
+            test,
+            lease,
+            accepted,
+            permit: SendPermit::until(accepted + lease),
+        }
+    }
+}
+
+/// A test that failed can still have a result.
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    pub result: Option<TestResult>,
+    pub error: Option<String>,
+}
+
+impl Node {
+    pub fn state(&self) -> NodeState {
+        match self.active_test() {
+            Some(_) => NodeState::Running,
+            None => NodeState::Idle,
+        }
+    }
+
+    /// The test that occupies this node.
+    pub fn active_test(&self) -> Option<&Test> {
+        self.test.as_ref().filter(|t| !t.is_finished())
+    }
+
+    /// Test `number`, unless it has been replaced or has finished.
+    fn unfinished(&mut self, number: u64) -> Option<&mut Test> {
+        self.test
+            .as_mut()
+            .filter(|t| t.number == number && !t.is_finished())
+    }
+}
+
+impl Test {
+    pub fn is_finished(&self) -> bool {
+        self.phase == TestPhase::Finished
+    }
+
+    /// Whose test this is, for messages.
+    pub fn describe(&self) -> String {
+        match &self.owner {
+            Some(owner) => owner.test.to_string(),
+            None => "a test that was started by hand".into(),
+        }
+    }
+
+    /// The leader has received the report from this time after the test was
+    /// accepted. Has no effect once the lease has ended.
+    pub fn renew_lease(&mut self, heard: Duration) {
+        if self.lease_has_ended() {
+            return;
+        }
+        if let Some(owner) = &self.owner {
+            // Not longer than a report from now would.
+            let heard = heard.min(owner.accepted.elapsed());
+            owner.permit.extend(owner.accepted + heard + owner.lease);
+        }
+    }
+
+    /// Whether this node stopped sending because its leader is gone.
+    pub fn lease_has_ended(&self) -> bool {
+        self.owner.as_ref().is_some_and(|o| o.permit.has_expired())
+    }
+
+    /// End the test if its lease has ended. One that has already stopped
+    /// sending needs no lease.
+    pub fn check_lease(&mut self) {
+        let Some(owner) = &self.owner else { return };
+        let lease = owner.lease;
+        if self.phase < TestPhase::Draining && self.lease_has_ended() {
+            self.abandon(format!("no contact with the leader for {lease:?}"));
+        }
+    }
+
+    /// Whether this node is ending the test on its own account.
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned_because.is_some()
+    }
+
+    fn finish(&mut self, outcome: Outcome) {
+        self.phase = TestPhase::Finished;
+        self.gate = None;
+        self.outcome = Some(Outcome {
+            error: self.abandoned_because.take().or(outcome.error),
+            ..outcome
+        });
+    }
+
+    /// End the test. It takes until the end of the drain to finish, but one that
+    /// is still loading frees the node at once.
+    pub fn stop(&mut self) {
+        if self.is_finished() {
+            return;
+        }
+        if self.loading {
+            // A leader knows that it has stopped the test. Whoever started one
+            // by hand still waits for it.
+            let error = match self.owner {
+                Some(_) => None,
+                None => Some("stopped before the test started".into()),
+            };
+            self.finish(Outcome {
+                result: None,
+                error,
+            });
+        } else {
+            let _ = self.commands.send(WorkerCommand::Stop);
+        }
+    }
+
+    /// Like [`stop`](Self::stop), but the test counts as failed.
+    pub fn abandon(&mut self, reason: impl Into<String>) {
+        if self.is_finished() || self.is_abandoned() {
+            return;
+        }
+        let reason = reason.into();
+        tracing::warn!(%reason, "ending the test");
+        self.abandoned_because = Some(reason);
+        self.stop();
+    }
+
+    /// Let the ready test begin. False if it is not waiting for that.
+    pub fn begin(&mut self) -> bool {
+        if self.phase != TestPhase::Ready {
+            return false;
+        }
+        let begun = self.gate.take().is_some_and(|gate| gate.send(()).is_ok());
+        if begun {
+            self.phase = TestPhase::Running;
+        }
+        begun
+    }
+}
+
+/// Why a test was not started.
+pub(crate) enum StartError {
+    /// By whom.
+    Busy(String),
+    /// The configuration cannot be run on this node.
+    Rejected(String),
+    /// The configuration is fine but the test did not come up.
+    Failed(String),
+}
+
+impl From<NetAnvilError> for StartError {
+    fn from(e: NetAnvilError) -> Self {
+        match e {
+            NetAnvilError::Config(_) => Self::Rejected(e.to_string()),
+            _ => Self::Failed(e.to_string()),
+        }
+    }
+}
+
+/// A test that is being prepared on its thread.
+pub(crate) struct Launched {
+    pub number: u64,
+    /// Dropped without a message when the test ends before it is ready.
+    ready: flume::Receiver<()>,
+    /// Receives the error of a test that failed.
+    error: flume::Receiver<NetAnvilError>,
+}
+
+impl Agent {
+    pub fn new(id: NodeId, listen_addr: String, cores: usize, start_timeout: Duration) -> Self {
+        let shared_state = SharedState::new();
+        shared_state.set_node_id(id.0.clone());
+        Self {
+            node: Arc::new(Mutex::new(Node {
+                id,
+                listen_addr,
+                cores,
+                instance: random_id(),
+                shared_state,
+                test: None,
+                tests_started: 0,
+            })),
+            start_timeout,
+            policy: SubmissionPolicy::for_agent(None),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Node> {
+        self.node.lock().unwrap()
+    }
+
+    /// Start a test by hand and wait until it generates load.
+    ///
+    /// When the wait ends early, because of the timeout or because the client
+    /// went away and this future was dropped, nobody knows about the test any
+    /// more, so it must not generate load.
+    pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
+        config.validate()?;
+        self.policy.check(&config)?;
+        let launched = self.launch(config, None)?;
+        let mut guard = AbandonOnDrop {
+            agent: self,
+            number: Some(launched.number),
+        };
+        let result = self.await_ready(launched).await;
+        guard.number = None;
+        result
+    }
+
+    /// Prepare a test for a leader, which has to start it and to confirm a
+    /// report at least once per `lease`. Returns at once.
+    pub fn prepare(
+        &self,
+        config: TestConfig,
+        test: TestRef,
+        lease: Duration,
+    ) -> Result<(), StartError> {
+        config.validate()?;
+        self.policy.check(&config)?;
+        let launched = self.launch(config, Some(Owner::new(test, lease)))?;
+        let number = launched.number;
+        let agent = self.clone();
+        tokio::spawn(async move {
+            // A failure is part of the outcome that the leader asks for.
+            let _ = agent.await_ready(launched).await;
+        });
+        tokio::spawn(self.clone().watch_lease(number));
+        Ok(())
+    }
+
+    /// End test `number` when its lease does.
+    async fn watch_lease(self, number: u64) {
+        loop {
+            let expires = {
+                let mut node = self.lock();
+                let Some(test) = node.unfinished(number) else {
+                    return;
+                };
+                test.check_lease();
+                if test.phase >= TestPhase::Draining || test.is_abandoned() {
+                    return;
+                }
+                let Some(owner) = &test.owner else { return };
+                owner.permit.expires()
+            };
+            tokio::time::sleep_until(expires.into()).await;
+        }
+    }
+
+    /// Wait until a launched test is ready. Abandons it at the timeout.
+    async fn await_ready(&self, launched: Launched) -> Result<(), StartError> {
+        let Launched {
+            number,
+            ready,
+            error,
+        } = launched;
+        match tokio::time::timeout(self.start_timeout, ready.recv_async()).await {
+            Ok(Ok(())) => {
+                if let Some(test) = self.lock().unfinished(number) {
+                    test.phase = match test.gate {
+                        Some(_) => TestPhase::Ready,
+                        None => TestPhase::Running,
+                    };
+                }
+                Ok(())
+            }
+            Ok(Err(_)) => Err(match error.recv_async().await {
+                Ok(e) => e.into(),
+                Err(_) => StartError::Failed("the test ended during startup".into()),
+            }),
+            Err(_) => {
+                let reason = "test startup timed out";
+                if let Some(test) = self.lock().unfinished(number) {
+                    test.abandon(reason);
+                }
+                Err(StartError::Failed(reason.into()))
+            }
+        }
+    }
+
+    fn launch(&self, mut config: TestConfig, owner: Option<Owner>) -> Result<Launched, StartError> {
+        let (command_tx, command_rx) = flume::unbounded();
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let (error_tx, error_rx) = flume::bounded(1);
+        let progress = Progress::default();
+        let (gate_tx, gate_rx) = match &owner {
+            Some(_) => {
+                let (tx, rx) = flume::bounded(1);
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
+
+        let permit = owner.as_ref().map(|o| o.permit.clone());
+        let (number, shared_state) = {
+            let mut node = self.lock();
+            if let Some(test) = node.active_test() {
+                return Err(StartError::Busy(test.describe()));
+            }
+            self.policy.create_artifacts(&mut config)?;
+            // Override auto-detect with the core count computed at startup: CPU
+            // isolation may since have restricted this process to one core.
+            if config.num_cores == 0 {
+                config.num_cores = node.cores;
+            }
+            node.tests_started += 1;
+            node.shared_state = SharedState::new();
+            node.shared_state.set_node_id(node.id.0.clone());
+            node.shared_state.set_protocol(config.protocol_kind());
+            node.test = Some(Test {
+                number: node.tests_started,
+                owner,
+                phase: TestPhase::Preparing,
+                loading: true,
+                workers: config.num_cores,
+                commands: command_tx,
+                gate: gate_tx,
+                last_seq: 0,
+                progress: progress.clone(),
+                abandoned_because: None,
+                outcome: None,
+            });
+            (node.tests_started, node.shared_state.clone())
+        };
+
+        let agent = self.clone();
+        let run = move || {
+            let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
+            let (windows, updates) = (recorder.clone(), shared_state.clone());
+            let draining = agent.clone();
+            let mut hooks = Hooks::new()
+                .on_window(move |window, measured| windows.on_window(window, measured))
+                .on_progress(move |update| {
+                    updates.update_from_progress(update);
+                    recorder.on_progress(update);
+                })
+                .on_drain(move || {
+                    if let Some(test) = draining.lock().unfinished(number) {
+                        test.phase = TestPhase::Draining;
+                    }
+                })
+                .commands(command_rx)
+                .pushed_signals(move || signals.pushed_signals())
+                .ready(ready_tx);
+            if let Some(permit) = permit {
+                hooks = hooks.send_permit(permit);
+            }
+            if let Some(gate) = gate_rx {
+                hooks = hooks.start_gate(gate);
+            }
+            // False if the test was abandoned while it was loading.
+            let begin_run = || match agent.lock().unfinished(number) {
+                Some(test) => {
+                    test.loading = false;
+                    true
+                }
+                None => false,
+            };
+            let Some(result) = run_unless_abandoned(config, hooks, begin_run) else {
+                return;
+            };
+            agent.record_outcome(number, result, &error_tx);
+            // Gone at once if the next test starts earlier.
+            std::thread::sleep(METRICS_LINGER);
+            shared_state.reset_metrics();
+        };
+        let spawned = std::thread::Builder::new()
+            .name("netanvil-agent-test".into())
+            .spawn(run);
+        if let Err(e) = spawned {
+            let error = format!("spawn test thread: {e}");
+            if let Some(test) = self.lock().unfinished(number) {
+                test.finish(Outcome {
+                    result: None,
+                    error: Some(error.clone()),
+                });
+            }
+            return Err(StartError::Failed(error));
+        }
+        Ok(Launched {
+            number,
+            ready: ready_rx,
+            error: error_rx,
+        })
+    }
+
+    fn record_outcome(
+        &self,
+        number: u64,
+        result: netanvil_types::Result<TestResult>,
+        error_tx: &flume::Sender<NetAnvilError>,
+    ) {
+        match &result {
+            Ok(r) => tracing::info!(
+                total_requests = r.total_requests,
+                total_errors = r.total_errors,
+                "test completed"
+            ),
+            Err(e) => tracing::error!("test failed: {e}"),
+        }
+        let (outcome, error) = match result {
+            Ok(result) => (
+                Outcome {
+                    result: Some(result),
+                    error: None,
+                },
+                None,
+            ),
+            Err(e) => (
+                Outcome {
+                    result: None,
+                    error: Some(e.to_string()),
+                },
+                Some(e),
+            ),
+        };
+        if let Some(test) = self.lock().unfinished(number) {
+            test.finish(outcome);
+        }
+        // Only now, so that a client told of a failure finds the node idle.
+        if let Some(e) = error {
+            let _ = error_tx.send(e);
+        }
+    }
+}
+
+/// Abandons a test that was started by hand when its client goes away.
+struct AbandonOnDrop<'a> {
+    agent: &'a Agent,
+    number: Option<u64>,
+}
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        let Some(number) = self.number else { return };
+        if let Some(test) = self.agent.lock().unfinished(number) {
+            test.abandon("the client that started the test went away");
+        }
+    }
+}
+
+/// Prepare and run a test. `begin_run` is asked in between; `None` means that
+/// it said no.
+///
+/// A panic becomes an error: an agent has to survive whatever a configuration
+/// provokes and be ready for the next test.
+fn run_unless_abandoned(
+    config: TestConfig,
+    hooks: Hooks,
+    begin_run: impl FnOnce() -> bool,
+) -> Option<netanvil_types::Result<TestResult>> {
+    let run = || match netanvil_runner::prepare(config) {
+        Err(e) => Some(Err(e)),
+        Ok(test) => begin_run().then(|| test.run(hooks)),
+    };
+    // Unwind safety: the closure and its hooks share the node and the live
+    // metrics with the server. Both are behind mutexes that are only held to
+    // copy values in and out. Everything else is dropped by unwinding.
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown reason");
+        Some(Err(NetAnvilError::Other(format!(
+            "the test panicked: {message}"
+        ))))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_becomes_an_error() {
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let outcome = run_unless_abandoned(config.clone(), Hooks::new(), || panic!("boom {}", 1));
+        let error = outcome.unwrap().unwrap_err().to_string();
+        assert!(error.contains("boom 1"), "{error}");
+
+        assert!(run_unless_abandoned(config, Hooks::new(), || false).is_none());
+    }
+
+    #[test]
+    fn a_test_that_has_been_replaced_cannot_change_its_successor() {
+        let agent = Agent::new(
+            NodeId("a".into()),
+            "127.0.0.1:1".into(),
+            1,
+            Duration::from_secs(1),
+        );
+        // Rejected when it is prepared.
+        let config = TestConfig {
+            targets: vec!["udp://127.0.0.1".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            agent.launch(config, None),
+            Ok(Launched { number: 1, .. })
+        ));
+        assert!(agent.lock().unfinished(2).is_none());
+        let (error_tx, _error_rx) = flume::bounded(1);
+        let stale = Err(NetAnvilError::Other("stale".into()));
+        agent.record_outcome(7, stale, &error_tx);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while agent.lock().active_test().is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let node = agent.lock();
+        let outcome = node.test.as_ref().unwrap().outcome.as_ref().unwrap();
+        assert!(!outcome.error.as_ref().unwrap().contains("stale"));
+        assert_eq!(node.state(), NodeState::Idle);
+    }
+}

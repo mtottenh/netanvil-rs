@@ -12,13 +12,15 @@
 //! Run with: cargo test -p netanvil-core --test scale_test --release -- --nocapture
 //! (release mode is important for realistic numbers)
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::run_test;
-use netanvil_http::HttpExecutor;
+use common::run_test;
+use netanvil_http::{HttpConfig, HttpExecutor};
 use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
 
 fn start_fast_server() -> (SocketAddr, Arc<AtomicU64>) {
@@ -79,7 +81,7 @@ fn run_at_rate(
         rate: RateConfig::Static { rps: target_rps },
         num_cores,
         connections: ConnectionConfig {
-            max_connections_per_core: 500,
+            max_connections_per_core: Some(500),
             request_timeout: Duration::from_secs(10),
             ..Default::default()
         },
@@ -87,10 +89,12 @@ fn run_at_rate(
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
-    .unwrap();
+    let http = HttpConfig {
+        request_timeout: config.connections.request_timeout,
+        max_connections: config.connections.max_connections_per_core.unwrap_or(0),
+        ..Default::default()
+    };
+    let result = run_test(config, move |_| HttpExecutor::with_config(http.clone())).unwrap();
 
     let achieved_rps = result.total_requests as f64 / result.duration.as_secs_f64();
     ScaleResult {

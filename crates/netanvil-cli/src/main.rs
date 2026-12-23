@@ -1,9 +1,11 @@
 use anyhow::Result;
 use clap::Parser;
 
+mod access;
 mod commands;
 mod output;
 mod parsing;
+mod target_args;
 
 /// Build version string: "0.1.14 (abc1234)" or "0.1.14 (abc1234-dirty)".
 pub const VERSION: &str = concat!(
@@ -101,7 +103,8 @@ enum Commands {
         #[arg(long = "pid-constraint", num_args = 1)]
         pid_constraints: Vec<String>,
 
-        /// Autotuning exploration duration (e.g. "3s", "5s").
+        /// How long autotuning may wait for the target to respond (e.g. "60s").
+        /// Raised to 12 control intervals and to 36s if shorter.
         /// Only used when PID gains are not manually specified.
         #[arg(long, default_value = "3s")]
         pid_autotune_duration: String,
@@ -114,9 +117,21 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Per-request timeout (e.g. "30s", "5s")
-        #[arg(long, default_value = "30s")]
-        timeout: String,
+        /// Per-request timeout (e.g. "10s") [default: 5s for UDP and DNS,
+        /// otherwise 30s]
+        #[arg(long)]
+        timeout: Option<String>,
+
+        /// How long to wait for in-flight requests at the end of the test.
+        /// Default: slightly more than --timeout, at most 10s.
+        #[arg(long)]
+        drain_timeout: Option<String>,
+
+        /// Maximum concurrent requests per core: "auto", "unlimited" or a
+        /// number. Requests beyond the limit are dropped and counted. Auto
+        /// allows for the rate and timeout, between 1024 and 4096.
+        #[arg(long, default_value = "auto")]
+        max_in_flight: netanvil_types::InFlightCap,
 
         /// Add a header to every request (format: "Name: Value"). Repeatable.
         #[arg(long = "header", short = 'H', num_args = 1)]
@@ -126,7 +141,8 @@ enum Commands {
         #[arg(long, default_value = "400")]
         error_threshold: u16,
 
-        /// Connection policy: "keepalive", "always-new", or "mixed"
+        /// Connection policy: "keepalive", "always-new", "no-reuse" (a new
+        /// connection per request while the old ones stay open), or "mixed"
         #[arg(long, default_value = "keepalive")]
         connection_policy: String,
 
@@ -145,9 +161,13 @@ enum Commands {
         output: String,
 
         /// Enable HTTP control API on this port (e.g. 8080). Allows mid-test
-        /// rate changes, target updates, and live metrics via curl.
+        /// rate changes, target updates, and live metrics via curl. Only
+        /// reachable from this machine unless a token is configured.
         #[arg(long)]
         api_port: Option<u16>,
+
+        #[command(flatten)]
+        api_token: access::ApiToken,
 
         /// HTTP version: "1.1" (default), "2" (h2 over TLS), "2c" (h2 cleartext),
         /// "auto" (ALPN negotiation). Only applies to HTTP targets.
@@ -275,9 +295,9 @@ enum Commands {
         event_sample_rate: f64,
 
         // ── Connection health flags ──
-        /// Fraction of TCP reads to sample for CPU affinity observation (0.0-1.0).
-        /// Uses io_uring linked SQEs to atomically read SO_INCOMING_CPU after recv.
-        /// Requires kernel >= 6.7. Default: 0.0 (disabled).
+        /// Fraction of HTTP socket reads after which to sample the connection
+        /// (0.0-1.0): the CPU that received the data (SO_INCOMING_CPU) and the
+        /// state of the TCP connection (TCP_INFO). Default: 0.0 (disabled).
         #[arg(long, default_value = "0.0")]
         health_sample_rate: f64,
 
@@ -298,12 +318,19 @@ enum Commands {
         /// Server truncates responses at this rate, causing client-side errors.
         #[arg(long)]
         error_rate: Option<u32>,
+
+        #[command(flatten)]
+        udp: parsing::UdpArgs,
+
+        #[command(flatten)]
+        target: target_args::TargetArgs,
     },
 
     /// Run as a remotely controllable agent node
     Agent {
         /// Address to listen on: a port (9090) or addr:port (10.0.0.2:9090).
-        /// When only a port is given, binds to 0.0.0.0.
+        /// When only a port is given, binds to all interfaces if a token or
+        /// certificates are configured, and to 127.0.0.1 otherwise.
         #[arg(long, default_value = "9090")]
         listen: String,
 
@@ -316,30 +343,21 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Path to CA certificate PEM (enables mTLS)
-        #[arg(long)]
-        tls_ca: Option<String>,
-
-        /// Path to this agent's certificate PEM
-        #[arg(long)]
-        tls_cert: Option<String>,
-
-        /// Path to this agent's private key PEM
-        #[arg(long)]
-        tls_key: Option<String>,
-
-        /// Plain HTTP port for Prometheus metrics scraping.
+        /// Plain HTTP port for Prometheus metrics scraping, on all interfaces.
         /// When running with mTLS, Prometheus can scrape this port
-        /// without client certificates. Only serves /metrics/prometheus.
+        /// without client certificates. Only serves metrics. Requires the
+        /// metrics token if there is one.
         #[arg(long)]
         metrics_port: Option<u16>,
 
-        /// Trusted Subject Alternative Names (SANs) from leader certificates.
-        /// When specified, only clients presenting a certificate with a SAN
-        /// matching one of these values are authorized. Comma-separated.
-        /// Requires TLS to be enabled.
-        #[arg(long, value_delimiter = ',')]
-        trusted_san: Vec<String>,
+        #[command(flatten)]
+        access: access::AgentAccess,
+
+        #[command(flatten)]
+        metrics_access: access::MetricsAccess,
+
+        #[command(flatten)]
+        exposure: access::Exposure,
 
         /// Migrate system threads off hot-path CPU cores before starting.
         /// Shields timer and I/O worker cores from scheduling noise by
@@ -420,7 +438,8 @@ enum Commands {
         #[arg(long = "pid-constraint", num_args = 1)]
         pid_constraints: Vec<String>,
 
-        /// Autotuning exploration duration
+        /// How long autotuning may wait for the target to respond.
+        /// Raised to 12 control intervals and to 36s if shorter.
         #[arg(long, default_value = "3s")]
         pid_autotune_duration: String,
 
@@ -428,9 +447,20 @@ enum Commands {
         #[arg(long, default_value = "0")]
         cores: usize,
 
-        /// Per-request timeout
-        #[arg(long, default_value = "30s")]
-        timeout: String,
+        /// Per-request timeout [default: 5s for UDP and DNS, otherwise 30s]
+        #[arg(long)]
+        timeout: Option<String>,
+
+        /// How long to wait for in-flight requests at the end of the test.
+        /// Default: slightly more than --timeout, at most 10s.
+        #[arg(long)]
+        drain_timeout: Option<String>,
+
+        /// Maximum concurrent requests per core of each agent: "auto",
+        /// "unlimited" or a number. Requests beyond the limit are dropped and
+        /// counted. Auto allows for the rate and timeout, between 1024 and 4096.
+        #[arg(long, default_value = "auto")]
+        max_in_flight: netanvil_types::InFlightCap,
 
         /// Headers to add to every request
         #[arg(long = "header", short = 'H', num_args = 1)]
@@ -448,17 +478,8 @@ enum Commands {
         #[arg(long)]
         external_metrics_field: Option<String>,
 
-        /// Path to CA certificate PEM (enables mTLS for agent communication)
-        #[arg(long)]
-        tls_ca: Option<String>,
-
-        /// Path to leader's certificate PEM
-        #[arg(long)]
-        tls_cert: Option<String>,
-
-        /// Path to leader's private key PEM
-        #[arg(long)]
-        tls_key: Option<String>,
+        #[command(flatten)]
+        agents: access::AgentCredentials,
 
         /// HTTP version: "1.1" (default), "2" (h2 over TLS), "2c" (h2 cleartext),
         /// "auto" (ALPN negotiation). Only applies to HTTP targets.
@@ -565,25 +586,39 @@ enum Commands {
         #[arg(long)]
         metrics_port: Option<u16>,
 
+        #[command(flatten)]
+        metrics_access: access::MetricsAccess,
+
         /// Output format: "text" (human-readable to stderr) or "json" (machine-readable to stdout)
         #[arg(long, default_value = "text")]
         output: String,
 
-        /// Fraction of TCP reads to sample for CPU affinity observation (0.0-1.0).
-        /// Uses io_uring linked SQEs to atomically read SO_INCOMING_CPU after recv.
-        /// Requires kernel >= 6.7 on agents. Default: 0.0 (disabled).
+        /// Fraction of HTTP socket reads after which to sample the connection
+        /// (0.0-1.0): the CPU that received the data (SO_INCOMING_CPU) and the
+        /// state of the TCP connection (TCP_INFO). Default: 0.0 (disabled).
         #[arg(long, default_value = "0.0")]
         health_sample_rate: f64,
 
         /// Record per-tick controller decisions to a structured JSONL file.
         #[arg(long)]
         control_trace: Option<String>,
+
+        #[command(flatten)]
+        target: target_args::TargetArgs,
+
+        /// Send the private key of --target-key to the agents even if the
+        /// connections to them are not encrypted (no --tls-ca, --tls-cert and
+        /// --tls-key), so that anyone on the network can read it
+        #[arg(long)]
+        allow_unencrypted_target_key: bool,
     },
 
     /// Run as a persistent leader daemon with HTTP API and test queue
     LeaderServer {
-        /// HTTP API listen address (e.g., "0.0.0.0:8080")
-        #[arg(long, default_value = "0.0.0.0:8080")]
+        /// Listen address of the HTTP API: a port (8080) or addr:port.
+        /// When only a port is given, binds to all interfaces if a token or
+        /// certificates are configured, and to 127.0.0.1 otherwise.
+        #[arg(long, default_value = "8080")]
         listen: String,
 
         /// Agent addresses (host:port), comma-separated
@@ -604,17 +639,22 @@ enum Commands {
         #[arg(long)]
         metrics_port: Option<u16>,
 
-        /// Path to CA certificate PEM for mTLS agent communication
-        #[arg(long)]
-        tls_ca: Option<String>,
+        #[command(flatten)]
+        metrics_access: access::MetricsAccess,
 
-        /// Path to leader's certificate PEM
-        #[arg(long)]
-        tls_cert: Option<String>,
+        #[command(flatten)]
+        agents: access::AgentCredentials,
 
-        /// Path to leader's private key PEM
+        #[command(flatten)]
+        access: access::ApiAccess,
+
+        #[command(flatten)]
+        exposure: access::Exposure,
+
+        /// Refuse submitted tests that have an external metrics URL, which the
+        /// leader would have to poll. The one given here is used regardless.
         #[arg(long)]
-        tls_key: Option<String>,
+        no_submitted_metrics_url: bool,
 
         /// Optional URL to poll for external metrics
         #[arg(long)]
@@ -646,6 +686,11 @@ fn main() -> Result<()> {
 
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
+    // Connections are limited to what this allows, so go on with less.
+    if let Err(e) = netanvil_runner::raise_descriptor_limit() {
+        tracing::debug!("cannot raise the limit on open files: {e}");
+    }
+
     match cli.command {
         Commands::Test {
             url,
@@ -666,6 +711,8 @@ fn main() -> Result<()> {
             scheduler,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             pid_constraints,
@@ -675,6 +722,7 @@ fn main() -> Result<()> {
             conn_lifetime,
             output,
             api_port,
+            api_token,
             http_version,
             bandwidth,
             response_signals,
@@ -704,6 +752,8 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            udp,
+            target,
         } => commands::test::run(
             url,
             plugin,
@@ -723,6 +773,8 @@ fn main() -> Result<()> {
             scheduler,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             pid_constraints,
@@ -732,6 +784,7 @@ fn main() -> Result<()> {
             conn_lifetime,
             output,
             api_port,
+            api_token,
             http_version,
             bandwidth,
             response_signals,
@@ -760,27 +813,27 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            udp,
+            target,
         )?,
 
         Commands::Agent {
             listen,
             node_id,
             cores,
-            tls_ca,
-            tls_cert,
-            tls_key,
             metrics_port,
-            trusted_san,
+            access,
+            metrics_access,
+            exposure,
             isolate_cpus,
         } => commands::agent::run(
             listen,
             node_id,
             cores,
-            tls_ca,
-            tls_cert,
-            tls_key,
             metrics_port,
-            trusted_san,
+            access,
+            metrics_access,
+            exposure,
             isolate_cpus,
         )?,
 
@@ -805,13 +858,13 @@ fn main() -> Result<()> {
             pid_autotune_duration,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             external_metrics_url,
             external_metrics_field,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            agents,
             http_version,
             response_signals,
             payload,
@@ -835,9 +888,12 @@ fn main() -> Result<()> {
             latency_setpoint,
             rate_config,
             metrics_port,
+            metrics_access,
             output,
             health_sample_rate,
             control_trace,
+            target,
+            allow_unencrypted_target_key,
         } => commands::leader::run(
             workers,
             url,
@@ -859,13 +915,13 @@ fn main() -> Result<()> {
             pid_autotune_duration,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             external_metrics_url,
             external_metrics_field,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            agents,
             http_version,
             response_signals,
             payload,
@@ -887,9 +943,12 @@ fn main() -> Result<()> {
             latency_setpoint,
             rate_config,
             metrics_port,
+            metrics_access,
             output,
             health_sample_rate,
             control_trace,
+            target,
+            allow_unencrypted_target_key,
         )?,
 
         Commands::LeaderServer {
@@ -898,9 +957,11 @@ fn main() -> Result<()> {
             results_dir,
             max_results,
             metrics_port,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            metrics_access,
+            agents,
+            access,
+            exposure,
+            no_submitted_metrics_url,
             external_metrics_url,
             external_metrics_field,
         } => commands::leader_server::run(
@@ -909,9 +970,11 @@ fn main() -> Result<()> {
             results_dir,
             max_results,
             metrics_port,
-            tls_ca,
-            tls_cert,
-            tls_key,
+            metrics_access,
+            agents,
+            access,
+            exposure,
+            no_submitted_metrics_url,
             external_metrics_url,
             external_metrics_field,
         )?,

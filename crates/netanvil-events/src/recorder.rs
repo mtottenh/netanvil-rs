@@ -15,7 +15,7 @@ use arrow_schema::Schema;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
-use netanvil_types::{EventRecorder, ExecutionError, ExecutionResult};
+use netanvil_types::{ClientError, EventRecorder, ExecutionError, ExecutionResult};
 
 use crate::anchor::TimeAnchor;
 use crate::schema::{ConstantValue, EventSchema};
@@ -56,6 +56,8 @@ struct OptionalBuilders {
 /// Accumulates per-request records in typed Arrow builders and periodically
 /// flushes them as record batches to an IPC stream file.
 pub struct ArrowEventRecorder {
+    /// The worker this recorder belongs to.
+    core_id: u16,
     writer: RefCell<StreamWriter<BufWriter<std::fs::File>>>,
     common: RefCell<CommonBuilders>,
     optional: RefCell<OptionalBuilders>,
@@ -179,6 +181,7 @@ impl ArrowEventRecorder {
         let sample_rng = SmallRng::seed_from_u64(core_id as u64 ^ 0xDEADBEEF_CAFEBABE);
 
         Ok(Self {
+            core_id: core_id as u16,
             writer: RefCell::new(writer),
             common: RefCell::new(common),
             optional: RefCell::new(optional),
@@ -311,8 +314,7 @@ impl EventRecorder for ArrowEventRecorder {
         {
             let mut c = self.common.borrow_mut();
             c.request_id.append_value(result.request_id);
-            c.core_id
-                .append_value((result.request_id / 1_000_000_000) as u16);
+            c.core_id.append_value(self.core_id);
             c.timestamp_us.append_value(timestamp_us);
             c.status.append_value(result.status.unwrap_or(0));
             c.protocol.append_value(&self.protocol);
@@ -432,6 +434,11 @@ impl EventRecorder for ArrowEventRecorder {
 
     fn flush(&self) {
         self.flush_batch();
+        // Requests that never finish keep the recorder alive, so writing to
+        // disk cannot be left to `Drop`.
+        if let Err(e) = self.writer.borrow_mut().flush() {
+            tracing::warn!("event recorder: failed to flush: {e}");
+        }
     }
 }
 
@@ -448,10 +455,17 @@ fn error_kind_str(err: &Option<ExecutionError>) -> &'static str {
     match err {
         None => "",
         Some(ExecutionError::Connect(_)) => "connect",
-        Some(ExecutionError::Timeout) => "timeout",
+        Some(ExecutionError::Timeout | ExecutionError::TimedOut(_)) => "timeout",
         Some(ExecutionError::Http(_)) => "http",
         Some(ExecutionError::Tls(_)) => "tls",
         Some(ExecutionError::Protocol(_)) => "protocol",
+        Some(ExecutionError::Client(e)) => match e {
+            ClientError::PoolExhausted { .. } => "pool_exhausted",
+            ClientError::GaveUp { .. } => "gave_up",
+            ClientError::PortsExhausted(_) => "ports_exhausted",
+            ClientError::FdsExhausted(_) => "fds_exhausted",
+            ClientError::InvalidRequest(_) => "invalid_request",
+        },
         Some(ExecutionError::Other(_)) => "other",
     }
 }

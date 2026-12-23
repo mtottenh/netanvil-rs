@@ -10,22 +10,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Find the built binary. Cargo puts it in target/debug/ during tests.
-fn binary_path() -> std::path::PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current_exe")
-        .parent()
-        .expect("parent of test binary")
-        .parent()
-        .expect("parent of deps/")
-        .to_path_buf();
-    path.push("netanvil-test-server");
-    assert!(
-        path.exists(),
-        "binary not found at {:?} — run `cargo build -p netanvil-test-servers` first",
-        path
-    );
-    path
+/// The binary that Cargo built for these tests.
+fn binary_path() -> &'static std::path::Path {
+    std::path::Path::new(env!("CARGO_BIN_EXE_netanvil-test-server"))
 }
 
 /// Parse "TCP test server listening on 127.0.0.1:<port>" from a stderr line.
@@ -274,7 +261,7 @@ fn test_symlink_tcp_echo() {
     let _ = std::fs::remove_file(&symlink_path); // clean up from prior run
 
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&bin, &symlink_path).expect("failed to create symlink");
+    std::os::unix::fs::symlink(bin, &symlink_path).expect("failed to create symlink");
 
     #[cfg(not(unix))]
     {

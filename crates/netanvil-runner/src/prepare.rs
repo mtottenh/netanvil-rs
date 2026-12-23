@@ -1,0 +1,415 @@
+//! Choosing and checking the components of a test.
+
+use http::HeaderName;
+use netanvil_core::{
+    EventRecorderFactory, GenericGeneratorFactory, GenericTestBuilder, GenericTransformerFactory,
+    HealthCounters, TestResult,
+};
+use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
+use netanvil_plugin::PluginSpec;
+use netanvil_types::target::Targets;
+use netanvil_types::{
+    ConnectionPolicy, EventLogOutput, NetAnvilError, Protocol, ProtocolConfig, RequestExecutor,
+    RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
+};
+
+use crate::plugin;
+use crate::Hooks;
+
+/// Limit per core and target for TCP and Redis when none is configured.
+const DEFAULT_MAX_CONNECTIONS: usize = 100;
+
+/// A test that is ready to run.
+pub struct PreparedTest {
+    start: Box<dyn FnOnce(Hooks) -> Result<TestResult> + Send>,
+}
+
+impl PreparedTest {
+    /// Run the test, blocking until it completes.
+    pub fn run(self, hooks: Hooks) -> Result<TestResult> {
+        (self.start)(hooks)
+    }
+}
+
+/// Check a configuration and load everything the test needs.
+///
+/// Blocks on DNS and on reading files.
+pub fn prepare(config: TestConfig) -> Result<PreparedTest> {
+    config.validate()?;
+    tracing::debug!(
+        protocol = %config.protocol_kind(),
+        scheduler = ?config.scheduler,
+        connections = ?config.connections,
+        "preparing test"
+    );
+    assemble_for_protocol(config)
+}
+
+fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
+    let timeout = config.connections.request_timeout;
+    match config.protocol.clone() {
+        None => prepare_http(config),
+        Some(ProtocolConfig::Tcp(tcp)) => {
+            let options = tcp.clone();
+            let native = move |targets| {
+                let mut generator = netanvil_tcp::SimpleTcpGenerator::new(
+                    targets,
+                    tcp.payload.clone(),
+                    tcp.framing.clone(),
+                    tcp.expect_response,
+                )
+                .with_mode(tcp.mode)
+                .with_request_size_dist(tcp.request_size.clone())
+                .with_response_size_dist(tcp.response_size.clone());
+                if let Some(us) = tcp.latency_us {
+                    generator = generator.with_latency_us(us);
+                }
+                if let Some(rate) = tcp.error_rate {
+                    generator = generator.with_error_rate(rate);
+                }
+                generator
+            };
+            let (max_connections, max_total_connections) = connection_limits(&config);
+            let executor_config = netanvil_tcp::TcpConfig {
+                request_timeout: timeout,
+                max_connections,
+                max_total_connections,
+                policy: config.connections.connection_policy.clone(),
+                ..Default::default()
+            };
+            prepare_socket(
+                config,
+                options,
+                native,
+                || netanvil_tcp::TcpNoopTransformer,
+                move || netanvil_tcp::TcpExecutor::with_config(executor_config.clone()),
+            )
+        }
+        Some(ProtocolConfig::Udp(udp)) => {
+            let options = udp.clone();
+            let executor_config = netanvil_udp::UdpConfig {
+                request_timeout: timeout,
+                matching: udp.matching,
+                max_sockets: udp
+                    .max_sockets
+                    .unwrap_or_else(|| netanvil_net::socket_budget(workers(&config))),
+                loss_timeout: udp.loss_timeout,
+                ..Default::default()
+            };
+            prepare_socket(
+                config,
+                options,
+                move |targets| {
+                    netanvil_udp::SimpleUdpGenerator::new(
+                        targets,
+                        udp.payload.clone(),
+                        udp.expect_response,
+                    )
+                },
+                || netanvil_udp::UdpNoopTransformer,
+                move || netanvil_udp::UdpExecutor::with_config(executor_config.clone()),
+            )
+        }
+        Some(ProtocolConfig::Dns(dns)) => {
+            let options = dns.clone();
+            let executor_config = netanvil_dns::DnsConfig {
+                request_timeout: timeout,
+                max_sockets: netanvil_net::socket_budget(workers(&config)),
+                ..Default::default()
+            };
+            prepare_socket(
+                config,
+                options,
+                move |targets| {
+                    netanvil_dns::SimpleDnsGenerator::new(
+                        targets,
+                        dns.domains.clone(),
+                        dns.query_type,
+                        dns.recursion,
+                    )
+                },
+                || netanvil_dns::DnsNoopTransformer,
+                move || netanvil_dns::DnsExecutor::with_config(executor_config.clone()),
+            )
+        }
+        Some(ProtocolConfig::Redis(redis)) => {
+            let options = redis.clone();
+            let (max_connections, max_total_connections) = connection_limits(&config);
+            let executor_config = netanvil_redis::RedisConfig {
+                request_timeout: timeout,
+                password: redis.password.clone(),
+                db: redis.db,
+                max_connections,
+                max_total_connections,
+                policy: config.connections.connection_policy.clone(),
+                ..Default::default()
+            };
+            prepare_socket(
+                config,
+                options,
+                move |targets| {
+                    netanvil_redis::SimpleRedisGenerator::new(
+                        targets,
+                        redis.command.clone(),
+                        redis.args.clone(),
+                    )
+                },
+                || netanvil_redis::RedisNoopTransformer,
+                move || netanvil_redis::RedisExecutor::with_config(executor_config.clone()),
+            )
+        }
+    }
+}
+
+/// The workers are pinned by the time they create their executors, and cannot
+/// tell any more how many of them share the limits of the process.
+fn workers(config: &TestConfig) -> usize {
+    netanvil_core::isolation::worker_count(config.num_cores)
+}
+
+/// Connections per core: to each target, and in total.
+fn connection_limits(config: &TestConfig) -> (usize, usize) {
+    let per_target = config.connections.max_connections_per_core;
+    let per_target = per_target.unwrap_or(DEFAULT_MAX_CONNECTIONS);
+    let total = netanvil_net::connection_budget(workers(config));
+    if per_target > total {
+        tracing::warn!(
+            "max_connections_per_core is {per_target}, but the limit on open files only allows \
+             {total} connections per core; raise it with ulimit -n"
+        );
+    }
+    (per_target, total)
+}
+
+/// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for
+/// what a plugin leaves out; without a plugin, `native` makes the generator.
+fn prepare_socket<S, G, T, E>(
+    mut config: TestConfig,
+    options: S::Config,
+    native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
+    transformer: impl Fn() -> T + Send + Sync + 'static,
+    executor: impl Fn() -> E + Send + Sync + 'static,
+) -> Result<PreparedTest>
+where
+    S: PluginSpec,
+    G: RequestGenerator<Spec = S> + 'static,
+    T: RequestTransformer<Spec = S> + 'static,
+    E: RequestExecutor<Spec = S> + 'static,
+{
+    // The threshold classifies HTTP status codes. These protocols report
+    // failures as errors and have no such codes.
+    config.error_status_threshold = 0;
+
+    let generators: GenericGeneratorFactory<S> = match &config.plugin {
+        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?.factory,
+        None => {
+            let targets = Targets::resolve(config.targets.clone(), S::PROTOCOL)?;
+            Box::new(move |_| Box::new(native(targets.addrs().to_vec())))
+        }
+    };
+    assemble(
+        config,
+        move |_| executor(),
+        generators,
+        Box::new(move |_| Box::new(transformer())),
+    )
+}
+
+fn tls_settings(config: &TestConfig) -> TlsClientConfig {
+    let mut tls = config.tls_client.clone().unwrap_or_default();
+    // These policies are there to measure what a new client costs the server.
+    // Resumed handshakes skip most of that.
+    tls.disable_session_resumption |= matches!(
+        config.connections.connection_policy,
+        ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse
+    );
+    tls
+}
+
+fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
+    let mut capture = capture_for_metrics(&config);
+    let generators = match &config.plugin {
+        Some(plugin) => {
+            let generators = plugin::http_factory(plugin, &config.targets)?;
+            if generators.wants_responses {
+                capture = Capture {
+                    headers: CaptureHeaders::All,
+                    body: true,
+                };
+            }
+            generators.factory
+        }
+        None => {
+            let method = config
+                .method
+                .parse()
+                .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
+            netanvil_http::generator_factory(config.targets.clone(), method)
+        }
+    };
+    let transformers = netanvil_http::transformer_factory(
+        config.headers.clone(),
+        config.connections.connection_policy.clone(),
+    );
+
+    let connections = &config.connections;
+    let executors = HttpExecutorFactory::new(HttpConfig {
+        request_timeout: connections.request_timeout,
+        connect_timeout: connections.connect_timeout,
+        max_connections: connections.max_connections_per_core.unwrap_or(0),
+        abandon_connections: matches!(connections.connection_policy, ConnectionPolicy::NoReuse),
+        dns_mode: connections.dns_mode.clone(),
+        http_version: config.http_version,
+        bandwidth_bps: config.bandwidth_limit_bps,
+        tls: tls_settings(&config),
+        capture,
+    });
+    // A plugin may request https:// URLs that are not among the targets. If
+    // the system has no trusted roots, only those requests fail.
+    let uses_tls = config.targets.iter().any(|t| {
+        t.get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    });
+    if uses_tls || config.tls_client.is_some() {
+        executors
+            .require_tls()
+            .map_err(|e| invalid(format!("TLS settings for the target: {e}")))?;
+    }
+
+    let sample_rate = config.health_sample_rate;
+    let executor = move |health: Option<HealthCounters>| {
+        executors.executor(health.map(|counters| ObserveConfig {
+            sample_rate,
+            counters,
+        }))
+    };
+    assemble(config, executor, generators, transformers)
+}
+
+/// The parts of responses that the metrics collectors look at.
+fn capture_for_metrics(config: &TestConfig) -> Capture {
+    let signals = config.response_signal_headers.iter().map(|s| &s.header);
+    let tracked = config.tracked_response_headers.iter();
+    let mut names: Vec<_> = signals
+        .chain(tracked)
+        .map(|name| name.parse().expect("checked by validate()"))
+        .collect();
+    if config.md5_check_enabled {
+        names.push(CONTENT_MD5);
+    }
+    // A header that is asked for twice must not be counted twice.
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    names.dedup();
+    Capture {
+        headers: if names.is_empty() {
+            CaptureHeaders::None
+        } else {
+            CaptureHeaders::Named(names)
+        },
+        body: config.md5_check_enabled,
+    }
+}
+
+const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
+
+/// The last step, common to every protocol.
+fn assemble<E, F>(
+    config: TestConfig,
+    executor: F,
+    generators: GenericGeneratorFactory<E::Spec>,
+    transformers: GenericTransformerFactory<E::Spec>,
+) -> Result<PreparedTest>
+where
+    E: RequestExecutor + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
+{
+    let protocol = config.protocol_kind();
+    if let Some(log) = &config.event_log {
+        std::fs::create_dir_all(&log.output_dir).map_err(|e| {
+            invalid(format!(
+                "cannot create event log directory '{}': {e}",
+                log.output_dir
+            ))
+        })?;
+    }
+
+    Ok(PreparedTest {
+        start: Box::new(move |hooks| {
+            let recorder = hooks.event_recorder.or_else(|| {
+                let log = config.event_log.as_ref()?;
+                Some(event_log(log, protocol, config.error_status_threshold))
+            });
+            let mut builder = GenericTestBuilder::new(config, executor, generators, transformers);
+            if let Some(callback) = hooks.on_progress {
+                builder = builder.on_progress(callback);
+            }
+            if let Some(commands) = hooks.commands {
+                builder = builder.external_commands(commands);
+            }
+            if let Some(source) = hooks.pushed_signals {
+                builder = builder.pushed_signal_source(source);
+            }
+            if let Some(factory) = recorder {
+                builder = builder.event_recorder_factory(factory);
+            }
+            if let Some(tx) = hooks.ready {
+                builder = builder.ready_signal(tx);
+            }
+            if let Some(rx) = hooks.start_gate {
+                builder = builder.start_gate(rx);
+            }
+            if let Some(permit) = hooks.send_permit {
+                builder = builder.send_permit(permit);
+            }
+            if let Some(callback) = hooks.on_window {
+                builder = builder.on_window(callback);
+            }
+            if let Some(callback) = hooks.on_drain {
+                builder = builder.on_drain(callback);
+            }
+            builder.run()
+        }),
+    })
+}
+
+/// Created when the test starts because timestamps are relative to an anchor.
+fn event_log(
+    log: &EventLogOutput,
+    protocol: Protocol,
+    error_status_threshold: u16,
+) -> EventRecorderFactory {
+    netanvil_events::EventSchemaBuilder::new(protocol.name())
+        .with_errors(error_status_threshold)
+        .with_all()
+        .sample_rate(log.sample_rate)
+        .build()
+        .into_factory(log.output_dir.clone(), netanvil_events::TimeAnchor::now())
+}
+
+fn invalid(message: impl Into<String>) -> NetAnvilError {
+    NetAnvilError::Config(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policies_that_open_a_connection_per_request_do_full_handshakes() {
+        let resumes = |connection_policy, disable_session_resumption| {
+            let mut config = TestConfig {
+                tls_client: Some(TlsClientConfig {
+                    disable_session_resumption,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            config.connections.connection_policy = connection_policy;
+            !tls_settings(&config).disable_session_resumption
+        };
+        assert!(resumes(ConnectionPolicy::KeepAlive, false));
+        assert!(!resumes(ConnectionPolicy::KeepAlive, true));
+        assert!(!resumes(ConnectionPolicy::AlwaysNew, false));
+        assert!(!resumes(ConnectionPolicy::NoReuse, false));
+    }
+}

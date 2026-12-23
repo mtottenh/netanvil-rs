@@ -3,9 +3,13 @@
 //! Time: the watchdog sets a hook that raises an error at the next
 //! instruction, over and over if the script catches it. LuaJIT allows that
 //! from another thread, but compiled code does not look at hooks. The JIT
-//! compiler therefore stays off: it only starts when the `jit` library is
-//! loaded. Library functions that take long without executing instructions
+//! compiler therefore stays off unless asked for: it only starts when the
+//! `jit` library is loaded. Library functions that take long without executing instructions
 //! are replaced in `sandbox.lua`.
+//!
+//! This is not complete. Rebuilding a hash table happens inside a single
+//! instruction, and takes quadratic time if a script has chosen the keys so
+//! that they collide. That can hold up the thread for minutes.
 //!
 //! Memory: the allocator of the state refuses what is over the limit.
 //!
@@ -45,10 +49,15 @@ impl Sandbox {
     pub(crate) fn load<R>(
         script: &str,
         limits: PluginLimits,
+        jit: bool,
         init: impl FnOnce(&Lua) -> Result<R>,
     ) -> Result<(Self, R)> {
-        // Not JIT: see above. The base library includes coroutines.
-        let libraries = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT | StdLib::OS;
+        // The base library includes coroutines.
+        let mut libraries =
+            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT | StdLib::OS;
+        if jit {
+            libraries |= StdLib::JIT;
+        }
         let lua = Lua::new_with(libraries, LuaOptions::default()).map_err(lua_error("setup"))?;
         lua.set_memory_limit(limits.memory_bytes())
             .map_err(lua_error("setup"))?;
@@ -105,6 +114,15 @@ impl Sandbox {
             .watch
             .run(limit, call, || self.clear_hook())
             .unwrap_or(Err(PluginError::TimeLimit { call: name, limit }));
+        let result = result.map_err(|e| match e {
+            PluginError::Lua(message) if message.contains("not enough memory") => {
+                let limit = self.limits.memory_mb;
+                PluginError::Lua(format!(
+                    "{message} (the limit is {limit} MiB, see --plugin-memory)"
+                ))
+            }
+            e => e,
+        });
         if out_of_memory {
             // Otherwise the garbage could make the next calls fail as well.
             let _ = self.lua.gc_collect();
@@ -286,7 +304,7 @@ mod tests {
             load_timeout_ms: 60_000,
             ..Default::default()
         };
-        let (sandbox, ()) = Sandbox::load("", limits, |_| Ok(())).unwrap();
+        let (sandbox, ()) = Sandbox::load("", limits, false, |_| Ok(())).unwrap();
         let replaced: LuaFunction = sandbox.lua.load(REPORT).into_function().unwrap();
         let native = Lua::new();
         let native: LuaFunction = native.load(REPORT).into_function().unwrap();

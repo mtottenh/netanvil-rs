@@ -1,12 +1,13 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
 use netanvil_types::{
-    ConnectionConfig, EventLogOutput, InFlightCap, ProtocolConfig, RateConfig, TestConfig,
+    ConnectionConfig, EventLogOutput, InFlightCap, PluginType, ProtocolConfig, RateConfig,
+    TestConfig,
 };
 
 use crate::output;
@@ -16,6 +17,7 @@ use crate::parsing::*;
 pub fn run(
     url: Vec<String>,
     plugin: PluginArgs,
+    plugin_jit: bool,
     method: String,
     rps: f64,
     duration: String,
@@ -149,6 +151,15 @@ pub fn run(
     // The script belongs to the user of this process.
     #[cfg(feature = "v8")]
     netanvil_runner::allow_js_plugins();
+    if plugin_jit {
+        if !plugin
+            .as_ref()
+            .is_some_and(|p| p.plugin_type == PluginType::Lua)
+        {
+            bail!("--plugin-jit only works with plugins of the type lua");
+        }
+        netanvil_runner::compile_lua_plugins();
+    }
 
     let config = TestConfig {
         targets: url,

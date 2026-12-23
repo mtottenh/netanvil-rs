@@ -1,8 +1,8 @@
 //! LuaJIT plugin runtime for netanvil-rs.
 //!
 //! Provides `LuaJitGenerator` — a `RequestGenerator` backed by LuaJIT via mlua.
-//! Scripts are interpreted, not compiled, so that they can be interrupted (see
-//! `sandbox`).
+//! Scripts are interpreted unless the setup says otherwise, because compiled
+//! ones cannot be interrupted (see `sandbox`).
 //!
 //! Also provides `config_from_lua` for the hybrid approach (Lua config → native execution).
 
@@ -50,7 +50,7 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
 
     /// Create a new LuaJitGenerator from Lua source code.
     pub fn with_setup(script: &str, setup: PluginSetup<S>) -> Result<Self> {
-        let (sandbox, responses) = Sandbox::load(script, setup.limits(), |lua| {
+        let (sandbox, responses) = Sandbox::load(script, setup.limits(), setup.lua_jit(), |lua| {
             if function(lua, "generate")?.is_none() {
                 return Err(PluginError::Lua("script must define generate(ctx)".into()));
             }
@@ -281,7 +281,7 @@ impl OutputFields for LuaFields<'_> {
 /// The script must define a `configure()` function returning a table with:
 /// `{method, url_patterns: [{pattern, weight}], headers: [[k,v]], body_template}`.
 pub fn config_from_lua(script: &str, limits: PluginLimits) -> Result<GeneratorConfig> {
-    let (_, config) = Sandbox::load(script, limits, |lua| {
+    let (_, config) = Sandbox::load(script, limits, false, |lua| {
         let configure = function(lua, "configure")?
             .ok_or_else(|| PluginError::Lua("script must define configure()".into()))?;
         let table: LuaTable = configure.call(()).map_err(lua_error("configure()"))?;

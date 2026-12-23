@@ -1,5 +1,6 @@
 //! Generator factories for plugins.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use netanvil_core::GenericGeneratorFactory;
@@ -33,7 +34,7 @@ impl LoadFailure {
 
 /// Whether JavaScript plugins may run in this process.
 #[cfg(feature = "v8")]
-static JS_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static JS_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// Accept JavaScript plugins from now on.
 ///
@@ -43,7 +44,20 @@ static JS_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// owns the process. The other plugin runtimes need no such permission.
 #[cfg(feature = "v8")]
 pub fn allow_js_plugins() {
-    JS_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
+    JS_ALLOWED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the Lua scripts of `Lua` plugins are compiled.
+static LUA_JIT: AtomicBool = AtomicBool::new(false);
+
+/// Compile Lua plugins from now on, which makes long computations faster.
+///
+/// Compiled code cannot be interrupted: a script with an endless loop then
+/// blocks its thread for good. So this is for processes where whoever starts
+/// the tests also owns the process, like
+/// `allow_js_plugins`.
+pub fn compile_lua_plugins() {
+    LUA_JIT.store(true, Ordering::Relaxed);
 }
 
 /// Build the generator factory for a plugin, for any protocol.
@@ -59,7 +73,8 @@ pub(crate) fn factory<S: PluginSpec>(
     let load_error = |e| load_error(plugin.plugin_type, e);
     let setup = PluginSetup::<S>::new(targets, config)
         .map_err(load_error)?
-        .with_limits(plugin.limits);
+        .with_limits(plugin.limits)
+        .with_lua_jit(LUA_JIT.load(Ordering::Relaxed));
     match plugin.plugin_type {
         PluginType::Lua => {
             let script = script(plugin)?;
@@ -74,14 +89,12 @@ pub(crate) fn factory<S: PluginSpec>(
             })
         }
         #[cfg(feature = "v8")]
-        PluginType::Js if !JS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed) => {
-            Err(PluginError::Init(
-                "JavaScript plugins are not allowed here, because their limits cannot be \
+        PluginType::Js if !JS_ALLOWED.load(Ordering::Relaxed) => Err(PluginError::Init(
+            "JavaScript plugins are not allowed here, because their limits cannot be \
                  enforced reliably; start the agent with --allow-js-plugins if you trust \
                  everybody who can submit tests to it"
-                    .into(),
-            ))
-        }
+                .into(),
+        )),
         #[cfg(feature = "v8")]
         PluginType::Js => {
             let script = script(plugin)?;

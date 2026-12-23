@@ -133,6 +133,7 @@ pub struct PluginSetup<S: PluginSpec> {
     targets: Targets,
     config: S::Config,
     limits: PluginLimits,
+    lua_jit: bool,
 }
 
 impl<S: PluginSpec> Clone for PluginSetup<S> {
@@ -141,6 +142,7 @@ impl<S: PluginSpec> Clone for PluginSetup<S> {
             targets: self.targets.clone(),
             config: self.config.clone(),
             limits: self.limits,
+            lua_jit: self.lua_jit,
         }
     }
 }
@@ -153,12 +155,24 @@ impl<S: PluginSpec> PluginSetup<S> {
                 .map_err(|e| PluginError::Init(e.to_string()))?,
             config,
             limits: PluginLimits::default(),
+            lua_jit: false,
         })
     }
 
     pub fn with_limits(mut self, limits: PluginLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Compile Lua scripts. They run faster, but the time limit no longer
+    /// applies to them: compiled loops cannot be interrupted.
+    pub fn with_lua_jit(mut self, compile: bool) -> Self {
+        self.lua_jit = compile;
+        self
+    }
+
+    pub fn lua_jit(&self) -> bool {
+        self.lua_jit
     }
 
     pub fn limits(&self) -> PluginLimits {

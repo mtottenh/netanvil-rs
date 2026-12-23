@@ -63,14 +63,6 @@ pub struct StoredTestResult {
     /// Requests without an outcome when the drain timeout expired.
     #[serde(default)]
     pub abandoned_requests: u64,
-    /// Datagrams of UDP and DNS tests: sent, answered, and given up without an
-    /// answer.
-    #[serde(default)]
-    pub packets_sent: u64,
-    #[serde(default)]
-    pub packets_received: u64,
-    #[serde(default)]
-    pub packets_lost: u64,
     pub duration_secs: f64,
     pub request_rate: f64,
     pub error_rate: Option<f64>,
@@ -167,9 +159,6 @@ impl StoredTestResult {
             generator_errors: r.counts.generator_errors,
             in_flight_drops: r.counts.in_flight_drops,
             abandoned_requests: r.abandoned_requests,
-            packets_sent: r.counts.packets_sent,
-            packets_received: r.counts.packets_received,
-            packets_lost: r.counts.packets_lost,
             duration_secs: secs,
             request_rate: per_second(r.counts.requests, secs),
             error_rate: r.counts.error_rate(),

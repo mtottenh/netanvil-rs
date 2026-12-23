@@ -156,6 +156,9 @@ mod tests {
             latency_buckets: Vec::new(),
             latency_sum_ns: 0.0,
             saturation: Default::default(),
+            packets_sent: 0,
+            packets_received: 0,
+            packets_lost: 0,
         });
     }
 

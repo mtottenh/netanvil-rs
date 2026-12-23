@@ -22,6 +22,10 @@ pub struct ProgressUpdate {
     pub latency_sum_ns: f64,
     /// Client/server saturation assessment for this tick.
     pub saturation: SaturationInfo,
+    /// Protocol-level packet counters (cumulative): (sent, received, lost).
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    pub packets_lost: u64,
 }
 
 /// Standard Prometheus latency bucket boundaries in nanoseconds.

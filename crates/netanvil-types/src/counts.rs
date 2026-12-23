@@ -33,11 +33,6 @@ pub struct Counts {
     pub in_flight_drops: u64,
     pub bytes_sent: u64,
     pub bytes_received: u64,
-    /// Datagrams of UDP and DNS tests: sent, answered, and given up without an
-    /// answer. Not all that were sent expect one.
-    pub packets_sent: u64,
-    pub packets_received: u64,
-    pub packets_lost: u64,
     /// Responses whose body did not have the MD5 that they claimed.
     pub md5_mismatches: u64,
     /// Requests missing in the event log because it could not be written fast
@@ -79,13 +74,6 @@ impl Counts {
         (self.requests > 0).then(|| self.errors as f64 / self.requests as f64)
     }
 
-    /// The fraction of datagrams that got no reply, among those with a known
-    /// outcome. `None` if there are none, as in tests of other protocols.
-    pub fn packet_loss(&self) -> Option<f64> {
-        let settled = self.packets_received + self.packets_lost;
-        (settled > 0).then(|| self.packets_lost as f64 / settled as f64)
-    }
-
     fn combine(self, other: Self, f: impl Fn(u64, u64) -> Option<u64>) -> Option<Self> {
         Some(Self {
             requests: f(self.requests, other.requests)?,
@@ -100,9 +88,6 @@ impl Counts {
             in_flight_drops: f(self.in_flight_drops, other.in_flight_drops)?,
             bytes_sent: f(self.bytes_sent, other.bytes_sent)?,
             bytes_received: f(self.bytes_received, other.bytes_received)?,
-            packets_sent: f(self.packets_sent, other.packets_sent)?,
-            packets_received: f(self.packets_received, other.packets_received)?,
-            packets_lost: f(self.packets_lost, other.packets_lost)?,
             md5_mismatches: f(self.md5_mismatches, other.md5_mismatches)?,
             event_log_drops: f(self.event_log_drops, other.event_log_drops)?,
         })

@@ -67,6 +67,14 @@ pub struct MetricsSnapshot {
     /// the latest observation of each connection.
     pub tcp_segments_sent: u64,
     pub tcp_retransmits: u64,
+    /// Protocol-level messages sent this window (datagrams, transactions, queries).
+    /// Distinct from `total_requests` which counts completed request/response cycles.
+    pub packets_sent: u64,
+    /// Protocol-level responses received this window.
+    pub packets_received: u64,
+    /// Protocol-level messages declared lost (sent but no response observed
+    /// within the tracking window).
+    pub packets_lost: u64,
     /// Current in-flight request count at snapshot time.
     pub in_flight_count: u64,
     /// Per-core in-flight capacity (0 = unlimited).

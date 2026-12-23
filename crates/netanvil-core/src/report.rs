@@ -142,17 +142,6 @@ impl fmt::Display for Report<'_> {
             )?;
         }
 
-        if let Some(loss) = r.counts.packet_loss() {
-            writeln!(f)?;
-            writeln!(
-                f,
-                "  Packet loss:     {:>10.2}% ({} of {} datagrams got no reply)",
-                loss * 100.0,
-                r.packets_lost,
-                r.packets_received + r.packets_lost
-            )?;
-        }
-
         // Show throughput if any bytes were transferred
         if r.total_bytes_sent > 0 || r.total_bytes_received > 0 {
             writeln!(f)?;

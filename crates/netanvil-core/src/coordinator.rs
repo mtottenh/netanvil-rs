@@ -394,6 +394,7 @@ impl Coordinator {
 
         if let Some(callback) = &mut self.on_progress {
             let elapsed = self.start_time.elapsed();
+            let packets = self.total_aggregate.packet_counters();
             callback(&ProgressUpdate {
                 elapsed,
                 remaining: self.test_duration.saturating_sub(elapsed),
@@ -404,6 +405,9 @@ impl Coordinator {
                 latency_buckets: progress::latency_buckets(&self.total_aggregate),
                 latency_sum_ns: progress::latency_sum_ns(&self.total_aggregate),
                 saturation,
+                packets_sent: packets.0,
+                packets_received: packets.1,
+                packets_lost: packets.2,
             });
         }
 

@@ -311,10 +311,10 @@ impl TestConfig {
             return fail(format!("{name} is only supported for HTTP"));
         }
         let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
-        if !keeps_alive && options.kind() != Protocol::Tcp {
-            return fail("connections.connection_policy is only supported for HTTP and TCP");
-        }
         let connectionless = matches!(options.kind(), Protocol::Udp | Protocol::Dns);
+        if connectionless && !keeps_alive {
+            return fail("connections.connection_policy is not supported for UDP and DNS");
+        }
         if connectionless && connections.max_connections_per_core.is_some() {
             return fail("connections.max_connections_per_core is not supported for UDP and DNS");
         }
@@ -521,11 +521,7 @@ mod tests {
                 None,
                 None,
             ),
-            (
-                ProtocolConfig::Redis(Default::default()),
-                Some("connection_policy"),
-                None,
-            ),
+            (ProtocolConfig::Redis(Default::default()), None, None),
             (
                 ProtocolConfig::Udp(Default::default()),
                 Some("connection_policy"),

@@ -420,12 +420,13 @@ const RULES: &[(For, &[&str])] = &[
     ),
     (For::Native(HTTP), &["method"]),
     (
-        For::Protocols(&[Protocol::Http, Protocol::Tcp]),
-        &["connection_policy", "persistent_ratio", "conn_lifetime"],
-    ),
-    (
         For::Protocols(&[Protocol::Http, Protocol::Tcp, Protocol::Redis]),
-        &["max_connections"],
+        &[
+            "max_connections",
+            "connection_policy",
+            "persistent_ratio",
+            "conn_lifetime",
+        ],
     ),
     (
         For::With("connection_policy", "mixed"),
@@ -1372,16 +1373,16 @@ mod tests {
         ("--redis-db 3", "", "redis"),
         ("--redis-password-file @file", "", "redis"),
         ("--max-connections 5", "", "http tcp redis"),
-        ("--connection-policy always-new", "", "http tcp"),
+        ("--connection-policy always-new", "", "http tcp redis"),
         (
             "--persistent-ratio 0.1",
             "--connection-policy mixed",
-            "http tcp",
+            "http tcp redis",
         ),
         (
             "--conn-lifetime fixed:5",
             "--connection-policy mixed",
-            "http tcp",
+            "http tcp redis",
         ),
         ("--target-ca @cert", "", "https"),
         ("--target-cert @cert", "--target-key @key", "https"),

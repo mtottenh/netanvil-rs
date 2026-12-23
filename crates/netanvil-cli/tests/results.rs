@@ -660,6 +660,25 @@ fn options_reach_the_target_through_the_leader() {
     assert!(sent.starts_with(b"ping;"), "{sent:?}");
 }
 
+#[test]
+fn redis_connections_follow_the_policy() {
+    let _alone = alone();
+    let connections = |policy: &str| {
+        let server = recording::redis();
+        let ended = run(&format!(
+            "test --url redis://{} --rps 20 --duration 1s --cores 1 --connection-policy {policy}",
+            server.addr
+        ));
+        assert_eq!(ended.code, 0, "{policy}: {}", ended.stderr);
+        (server.connections(), server.requests().len())
+    };
+    let (each, requests) = connections("always-new");
+    assert!(requests > 10);
+    assert_eq!(each, requests);
+    let (shared, requests) = connections("keepalive");
+    assert!(shared < requests, "{shared} connections for {requests}");
+}
+
 /// Each agent has its own log.
 #[test]
 fn agents_write_event_logs_for_the_leader() {

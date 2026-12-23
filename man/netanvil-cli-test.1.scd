@@ -107,8 +107,15 @@ Summary:
 
 *--api-port* _PORT_
 	Enable the HTTP control API on this port. Allows mid-test rate changes,
-	target updates, plugin reloads, and live metrics polling via curl. See
-	the *netanvil-api* crate for endpoint documentation.
+	target updates, and live metrics polling via curl. See _/docs_ on that
+	port for the endpoints. Only programs on this machine can use it unless
+	there is a token.
+
+*--api-token-file* _PATH_
+	File with a token of at least 16 characters. The control API is then
+	available on all interfaces, to clients that send
+	_Authorization: Bearer <token>_. Without this option, the environment
+	variable _NETANVIL_API_TOKEN_ is used if it is set.
 
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
@@ -157,7 +164,7 @@ Live control API on port 8080 -- start the test in the background then poll:
 
 	netanvil-cli test --url http://target:8080/ --api-port 8080 --duration 1h
 	curl http://localhost:8080/metrics
-	curl -X POST http://localhost:8080/rate -d '{"rps": 5000}'
+	curl -X PUT http://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
 
 # SEE ALSO
 

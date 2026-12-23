@@ -331,8 +331,7 @@ Key endpoints: `GET /metrics`, `GET /metrics/prometheus`, `PUT /rate`,
 `PUT /targets`, `PUT /headers`, `PUT /signal`, `GET /info`, `GET /status`.
 Rates sent to `PUT /rate` and `PUT /hold` must be 0, which pauses the load, or
 within the limits that apply to a test configuration.
-TLS with client certificate verification is supported for distributed
-deployments.
+Who may use them, and from where, is described under [Security](#security).
 
 The API and test engine communicate through `Arc<Mutex<SharedState>>`. The
 coordinator writes metrics and status each tick via its progress callback; API
@@ -409,10 +408,10 @@ the operator asks for it, and what it shows are numbers and the IDs of agents.
 ### Where services listen
 
 An address is given as a port or as address and port. A port alone means all
-interfaces if there are credentials, and loopback if there are none; that is also
-the default. An address that is not loopback without credentials is an error that
-says how to create a token. `--allow-unauthenticated-remote-control` overrides
-this.
+interfaces if there are credentials, and loopback with a warning if there are
+none; that is also the default. An address that is not loopback without
+credentials is an error that says how to create a token. For an agent or
+`leader-server`, `--allow-unauthenticated-remote-control` overrides both.
 
 If only some of the flags for certificates are given, or `--trusted-san` without
 them, the program does not start.
@@ -639,6 +638,7 @@ netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
+netanvil-serve          How network services listen, authenticate and limit clients.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).
@@ -657,9 +657,9 @@ Dependencies flow in one direction:
 types ── metrics ── core
            └─────── proto
 core, protocol crates, plugin crates, events ── runner
-core, proto ── api
-runner, api, proto ── agent
-core, metrics, proto ── distributed
+core, proto, serve ── api
+runner, api, proto, serve ── agent
+core, metrics, proto, serve ── distributed
 everything ── cli
 ```
 
@@ -695,7 +695,7 @@ layer:
 | Type erasure boundary | Channel between coordinator and workers | Coordinator does not know worker generic types |
 | Backpressure | Bounded channels + atomic drop counters | Detects saturation without adding overhead to the fire path |
 | Plugin model | Per-core instances via factory closure | Preserves shared-nothing; plugins are just `RequestGenerator` |
-| Distributed communication | HTTP + optional mTLS, leader polls | Behind the `NodeClient` trait; agents need no connection back to the leader |
+| Distributed communication | HTTP with a token and/or mTLS, leader polls | Behind the `NodeClient` trait; agents need no connection back to the leader |
 
 ## Open questions
 

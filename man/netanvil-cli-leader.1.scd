@@ -112,10 +112,19 @@ the target and feed a JSON field into the controller as a constraint input.
 	JSON field to extract from the response. A constraint in
 	*--rate-config* uses it as _"metric": { "name": "FIELD" }_.
 
-# TLS OPTIONS
+# AUTHENTICATION OPTIONS
 
-mTLS is enabled when all three of *--tls-ca*, *--tls-cert*, and *--tls-key*
-are provided. Both the leader and every agent must be configured consistently.
+Agents on other machines require a token or certificates, see
+*netanvil-cli-agent*(1).
+
+*--agent-token-file* _PATH_
+	File with the token that the agents require. Without this option, the
+	environment variable _NETANVIL_AGENT_TOKEN_ is used if it is set. The
+	token is sent unencrypted unless mTLS is used, too.
+
+mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
+if only some of them are given. The certificate of an agent has to be valid for
+the address in *--workers*.
 
 *--tls-ca* _PATH_
 	CA certificate PEM used to verify agent certificates.
@@ -134,7 +143,12 @@ are provided. Both the leader and every agent must be configured consistently.
 *--metrics-port* _PORT_
 	Port for the leader's aggregated Prometheus metrics endpoint. Serves
 	_/metrics/prometheus_ with cluster-level aggregates so a single scrape
-	target covers the whole test.
+	target covers the whole test. Accepts everybody unless there is a metrics
+	token.
+
+*--metrics-token-file* _PATH_
+	File with the token for *--metrics-port*. Without this option, the
+	environment variable _NETANVIL_METRICS_TOKEN_ is used if it is set.
 
 *--health-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of TCP reads on each agent to sample for
@@ -162,7 +176,7 @@ Agents stop by themselves if the leader disappears.
 
 Distributed static test across three agents:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --url http://target:8080/ --rps 15000 --duration 5m
+	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --agent-token-file netanvil.token --url http://target:8080/ --rps 15000 --duration 5m
 
 Distributed adaptive test with latency ceiling, TLS enabled:
 

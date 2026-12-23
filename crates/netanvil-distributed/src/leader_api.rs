@@ -224,6 +224,7 @@ async fn get_result(
         "completed_at": info.completed_at,
         "result": result,
         "error": info.error,
+        "not_stored": info.not_stored,
     }))
     .into_response()
 }
@@ -463,6 +464,11 @@ async fn cancel_test(
     match state.queue.cancel(&id) {
         CancelResult::Cancelled => {
             Json(serde_json::json!({"ok": true, "action": "cancelled"})).into_response()
+        }
+        CancelResult::NotForGood(why) => {
+            let error = format!("cancelled, but that could not be stored: {why}");
+            let body = serde_json::json!({"ok": false, "action": "cancelled", "error": error});
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
         }
         CancelResult::Stopping => {
             Json(serde_json::json!({"ok": true, "action": "stopping"})).into_response()

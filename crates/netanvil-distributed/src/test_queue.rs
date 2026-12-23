@@ -39,8 +39,8 @@ struct QueueInner {
     pending: VecDeque<QueueEntry>,
     /// Currently running test (at most one).
     running: Option<RunningTest>,
-    /// Finished tests that are not in the store.
-    unstored: Vec<(TestInfo, Option<StoredTestResult>)>,
+    /// Finished tests that are not in the store, or not in their latest state.
+    unstored: Vec<Finished>,
     store: ResultStore,
     next_number: u64,
 }
@@ -63,6 +63,14 @@ impl QueueEntry {
             number: self.number,
         })
     }
+}
+
+/// What is left of a test that is only in memory.
+struct Finished {
+    info: TestInfo,
+    spec: Option<TestSpec>,
+    result: Option<StoredTestResult>,
+    number: u64,
 }
 
 struct RunningTest {
@@ -114,7 +122,7 @@ impl TestQueue {
     /// Same, but `policy` decides which tests are accepted by
     /// [`enqueue`](Self::enqueue).
     pub fn with_policy(mut store: ResultStore, policy: SubmissionPolicy) -> Self {
-        let mut pending = VecDeque::new();
+        let (mut pending, mut unstored) = (VecDeque::new(), Vec::new());
         for info in store.list().into_iter().filter(|i| !i.status.is_final()) {
             let Some(mut entry) = store.load_entry(&info.id) else {
                 continue;
@@ -134,19 +142,27 @@ impl TestQueue {
                     Err(e) => e,
                 }
             } else {
-                "the leader ended while the test was running".into()
+                "the leader ended while the test was running, or could not store its result".into()
             };
             tracing::warn!(test_id = %info.id, "the test has failed: {error}");
             entry.info.status = TestStatus::Failed;
             entry.info.completed_at = Some(format_timestamp(SystemTime::now()));
             entry.info.error = Some(error);
-            save(&mut store, &entry);
+            entry.info.not_stored = save_final(&mut store, &entry).err().map(|e| e.why);
+            if entry.info.not_stored.is_some() {
+                unstored.push(Finished {
+                    info: entry.info,
+                    spec: Some(entry.spec),
+                    result: None,
+                    number: entry.number,
+                });
+            }
         }
         let queue = Self {
             inner: Arc::new(Mutex::new(QueueInner {
                 pending,
                 running: None,
-                unstored: Vec::new(),
+                unstored,
                 next_number: store.next_number(),
                 store,
             })),
@@ -200,6 +216,7 @@ impl TestQueue {
                 config_summary,
                 error: None,
                 invalid: false,
+                not_stored: None,
             },
             config,
             spec,
@@ -232,17 +249,26 @@ impl TestQueue {
         Some((info, self.get_result(id)))
     }
 
-    /// Get the stored entry (including result) for a test. A test that could not
-    /// be stored has none, or an outdated one.
+    /// Get everything that is stored about a test, or would be if that had not
+    /// failed.
     pub fn get_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
-        self.inner.lock().unwrap().store.load_entry(id)
+        let inner = self.inner.lock().unwrap();
+        match inner.unstored(id) {
+            Some(test) => Some(StoredTestEntry {
+                info: test.info.clone(),
+                spec: test.spec.clone()?,
+                result: test.result.clone(),
+                number: test.number,
+            }),
+            None => inner.store.load_entry(id),
+        }
     }
 
     /// Get the result of a finished test.
     pub fn get_result(&self, id: &TestId) -> Option<StoredTestResult> {
         let inner = self.inner.lock().unwrap();
-        match inner.unstored.iter().find(|(info, _)| info.id == *id) {
-            Some((_, result)) => result.clone(),
+        match inner.unstored(id) {
+            Some(test) => test.result.clone(),
             None => inner.store.load_entry(id)?.result,
         }
     }
@@ -316,11 +342,12 @@ impl TestQueue {
     /// Cancel a queued or running test.
     pub fn cancel(&self, id: &TestId) -> CancelResult {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(pos) = inner.pending.iter().position(|e| e.info.id == *id) {
-            if let Some(entry) = inner.pending.remove(pos) {
-                inner.finish(entry, TestStatus::Cancelled, None, None);
-            }
-            return CancelResult::Cancelled;
+        let position = inner.pending.iter().position(|e| e.info.id == *id);
+        if let Some(entry) = position.and_then(|p| inner.pending.remove(p)) {
+            return match inner.finish(entry, TestStatus::Cancelled, None, None) {
+                Err(e) if e.can_run_again => CancelResult::NotForGood(e.why),
+                _ => CancelResult::Cancelled,
+            };
         }
         if let Some(running) = inner.running(id) {
             let _ = running.commands.send(LeaderCommand::Cancel);
@@ -364,7 +391,7 @@ impl TestQueue {
     fn fail_first(&self, id: &TestId, error: String) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.take_first(id) {
-            inner.finish(entry, TestStatus::Failed, None, Some(error));
+            let _ = inner.finish(entry, TestStatus::Failed, None, Some(error));
         }
     }
 
@@ -419,8 +446,10 @@ impl TestQueue {
             entry.info.started_at = Some(format_timestamp(SystemTime::now()));
             // Before anything happens: after a crash, this test must not be
             // mistaken for one that can still be run.
-            if let Some(stored) = entry.stored(None) {
-                save(&mut inner.store, &stored);
+            if let Some(Err(e)) = entry.stored(None).map(|s| inner.store.save(&s)) {
+                let error = format!("not started, as that could not be stored: {e}");
+                let _ = inner.finish(entry, TestStatus::Failed, None, Some(error));
+                return;
             }
             inner.running = Some(RunningTest {
                 entry,
@@ -462,7 +491,7 @@ impl TestQueue {
                 (TestStatus::Failed, None, Some(why))
             }
         };
-        inner.finish(running.entry, status, result, error);
+        let _ = inner.finish(running.entry, status, result, error);
     }
 }
 
@@ -477,12 +506,16 @@ impl QueueInner {
         self.running.as_ref().filter(|r| r.entry.info.id == *id)
     }
 
+    fn unstored(&self, id: &TestId) -> Option<&Finished> {
+        self.unstored.iter().find(|t| t.info.id == *id)
+    }
+
     fn list(&self) -> Vec<TestInfo> {
         // The state in memory is newer than the stored one.
         let running = self.running.iter().map(|r| &r.entry.info);
         let mut tests: Vec<TestInfo> = running
             .chain(self.pending.iter().map(|e| &e.info))
-            .chain(self.unstored.iter().map(|(info, _)| info))
+            .chain(self.unstored.iter().map(|t| &t.info))
             .cloned()
             .collect();
         let mut all = self.store.list();
@@ -499,13 +532,15 @@ impl QueueInner {
         self.list().into_iter().find(|i| i.id == *id)
     }
 
+    /// The test is over, whether that could be stored or not. What could not be
+    /// stored is known until the leader ends.
     fn finish(
         &mut self,
         mut entry: QueueEntry,
         status: TestStatus,
         result: Option<StoredTestResult>,
         error: Option<String>,
-    ) {
+    ) -> Result<(), NotStored> {
         let info = &mut entry.info;
         match (&error, &result) {
             (Some(error), _) => tracing::error!(test_id = %info.id, %status, "test ended: {error}"),
@@ -521,29 +556,55 @@ impl QueueInner {
         info.status = status;
         info.completed_at = Some(format_timestamp(SystemTime::now()));
         info.error = error;
-        let stored = entry
-            .stored(result.clone())
-            .is_some_and(|stored| save(&mut self.store, &stored));
-        if !stored {
-            const KEPT: usize = 100;
-            if self.unstored.len() >= KEPT {
-                self.unstored.remove(0);
-            }
-            self.unstored.push((entry.info, result));
+        let stored = match entry.stored(result.clone()) {
+            Some(stored) => match save_final(&mut self.store, &stored) {
+                Ok(()) => return Ok(()),
+                Err(e) => Err(e),
+            },
+            None => Ok(()),
+        };
+        entry.info.not_stored = stored.as_ref().err().map(|e| e.why.clone());
+        const KEPT: usize = 100;
+        if self.unstored.len() >= KEPT {
+            self.unstored.remove(0);
         }
+        self.unstored.push(Finished {
+            info: entry.info,
+            spec: entry.spec,
+            result,
+            number: entry.number,
+        });
+        stored
     }
 }
 
-/// Returns false if that failed, which is logged. The test itself is not
-/// affected by a full disk.
-fn save(store: &mut ResultStore, entry: &StoredTestEntry) -> bool {
-    match store.save(entry) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(test_id = %entry.info.id, "cannot store the test: {e}");
-            false
-        }
-    }
+/// The final state of a test could not be stored.
+struct NotStored {
+    why: String,
+    /// The disk still says that the test is queued.
+    can_run_again: bool,
+}
+
+/// Store a finished test. If that fails, for example because the disk is full,
+/// it is at least made sure that the next leader does not run the test again.
+/// Removing a file needs no space.
+fn save_final(store: &mut ResultStore, entry: &StoredTestEntry) -> Result<(), NotStored> {
+    let id = &entry.info.id;
+    let Err(e) = store.save(entry) else {
+        return Ok(());
+    };
+    let (why, can_run_again) = match store.forget_queued(id) {
+        Ok(()) => (e.to_string(), false),
+        Err(also) => (
+            format!(
+                "{e}; the leader will run this test when it is started again, as its file \
+                 cannot be removed: {also}"
+            ),
+            true,
+        ),
+    };
+    tracing::error!(test_id = %id, "cannot store how the test ended: {why}");
+    Err(NotStored { why, can_run_again })
 }
 
 fn checked_config(mut spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
@@ -559,10 +620,12 @@ fn checked_config(mut spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestC
 }
 
 /// Result of attempting to cancel a test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelResult {
     /// Test was queued and has been removed.
     Cancelled,
+    /// Same, but only until the leader is started again, for this reason.
+    NotForGood(String),
     /// Test is running; stop signal sent (will complete shortly).
     Stopping,
     /// Test has already completed/failed/cancelled.

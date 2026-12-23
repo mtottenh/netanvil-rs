@@ -786,6 +786,12 @@ the next test. Every test is one file in
 the results directory. The list of tests is read from these files at the start,
 so there is no index that could disagree with them.
 
+If the disk is full, a test whose start cannot be stored fails without being
+started. A test that ended keeps its final state in memory. If the disk still says
+that it is queued, its file is removed, which needs no space: nobody expects a test
+to run that was cancelled or has failed. A client that cancels a test gets an error
+if not even that works.
+
 ### Operating an agent without a leader
 
 `POST /test/start` and the other endpoints of the agent's API are for running a

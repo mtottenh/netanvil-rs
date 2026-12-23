@@ -1,0 +1,275 @@
+//! Taking sockets from requests that are unlikely to be answered.
+//!
+//! Without sequence numbers, a request occupies a socket until its reply
+//! arrives. If replies get lost, waiting for them until the request timeout
+//! can leave no sockets for requests that would be answered. If the server is
+//! merely slow, on the other hand, giving up on requests early would leave
+//! nothing but failures.
+//!
+//! The two are told apart by the order of replies. A request that was sent much
+//! later and has been answered already is evidence that an earlier one will
+//! not be. A server that answers slowly, but in order, never provides it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Once;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use netanvil_net::{oneshot, Receiver, Sender};
+
+/// Requests that wait for a reply on a socket of their own.
+pub(crate) struct Reclaimer {
+    loss_timeout: Duration,
+    targets: RefCell<HashMap<SocketAddr, Rc<Waiting>>>,
+    /// Requests that were told to give up, but still have their socket.
+    giving_up: Cell<usize>,
+}
+
+/// Requests to one target.
+#[derive(Default)]
+pub(crate) struct Waiting {
+    /// In the order they were sent. Answered ones may linger.
+    queue: RefCell<VecDeque<Entry>>,
+    /// When the latest of the answered requests was sent.
+    latest_answered: Cell<Option<Instant>>,
+    answered_at: Cell<Option<Instant>>,
+    /// When a socket was last taken without evidence.
+    probed_at: Cell<Option<Instant>>,
+}
+
+struct Entry {
+    since: Instant,
+    /// Tells the request to give up. Abandoned once the reply arrived.
+    give_up: Sender<()>,
+}
+
+/// Held by a request while it waits. Resolves to the time it has waited when
+/// it has to give up.
+pub(crate) struct GiveUp<'a> {
+    owner: &'a Reclaimer,
+    since: Instant,
+    told: Receiver<()>,
+}
+
+impl Reclaimer {
+    pub fn new(loss_timeout: Duration) -> Self {
+        Self {
+            loss_timeout,
+            targets: RefCell::default(),
+            giving_up: Cell::new(0),
+        }
+    }
+
+    pub fn waiting(&self, target: SocketAddr) -> Rc<Waiting> {
+        let mut targets = self.targets.borrow_mut();
+        targets.entry(target).or_default().clone()
+    }
+
+    pub fn retain(&self, keep: impl Fn(&SocketAddr) -> bool) {
+        self.targets.borrow_mut().retain(|target, _| keep(target));
+    }
+
+    /// A request was sent.
+    pub fn sent(&self, waiting: &Waiting) -> GiveUp<'_> {
+        let (give_up, told) = oneshot();
+        let since = Instant::now();
+        waiting.push(Entry { since, give_up });
+        GiveUp {
+            owner: self,
+            since,
+            told,
+        }
+    }
+
+    /// Free sockets for `needed` requests as far as that is justified.
+    ///
+    /// Called when a request has to wait for a socket, and whenever a reply
+    /// arrives while others wait.
+    pub fn reclaim(&self, needed: usize) {
+        if needed <= self.giving_up.get() {
+            return;
+        }
+        let now = Instant::now();
+        let targets = self.targets.borrow();
+        while self.giving_up.get() < needed {
+            let hopeless = targets
+                .values()
+                .filter(|w| w.is_oldest_hopeless(self.loss_timeout))
+                .min_by_key(|w| w.oldest());
+            // A target that has gone silent provides no evidence, but it may
+            // have come back meanwhile. One request at a time finds out.
+            let chosen = hopeless.or_else(|| {
+                let silent = |w: &&Rc<Waiting>| w.is_silent(self.loss_timeout, now);
+                let silent = targets.values().find(silent)?;
+                silent.probed_at.set(Some(now));
+                Some(silent)
+            });
+            let Some(chosen) = chosen else {
+                return;
+            };
+            self.take_from(chosen);
+        }
+    }
+
+    fn take_from(&self, waiting: &Waiting) {
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "all UDP sockets are waiting for replies; requests without a reply after {:?} \
+                 are given up to send others, and count as errors of the client",
+                self.loss_timeout
+            );
+        });
+        let entry = waiting.queue.borrow_mut().pop_front();
+        if let Some(entry) = entry {
+            self.giving_up.set(self.giving_up.get() + 1);
+            let _ = entry.give_up.send(());
+        }
+    }
+}
+
+impl Waiting {
+    fn push(&self, entry: Entry) {
+        let mut queue = self.queue.borrow_mut();
+        // Answered requests are only removed from the front. Behind a request
+        // whose reply is lost they pile up, so remove them all now and then.
+        if queue.len() >= 64 && queue.len() == queue.capacity() {
+            queue.retain(|e| !e.give_up.is_abandoned());
+            // Grow if that did not help much, or this would be repeated soon.
+            if queue.len() > queue.capacity() / 2 {
+                let more = queue.capacity();
+                queue.reserve(more);
+            }
+        }
+        queue.push_back(entry);
+    }
+
+    /// The reply to a request sent at `since` arrived.
+    fn answered(&self, since: Instant) {
+        self.answered_at.set(Some(Instant::now()));
+        self.latest_answered
+            .set(self.latest_answered.get().max(Some(since)));
+    }
+
+    /// When the request that has waited longest was sent.
+    fn oldest(&self) -> Option<Instant> {
+        let mut queue = self.queue.borrow_mut();
+        while queue.front()?.give_up.is_abandoned() {
+            queue.pop_front();
+        }
+        Some(queue.front()?.since)
+    }
+
+    /// Whether a request sent `margin` after the oldest was answered already.
+    fn is_oldest_hopeless(&self, margin: Duration) -> bool {
+        let Some(oldest) = self.oldest() else {
+            return false;
+        };
+        self.latest_answered
+            .get()
+            .is_some_and(|answered| answered >= oldest + margin)
+    }
+
+    /// Whether nothing at all has happened for `duration`.
+    fn is_silent(&self, duration: Duration, now: Instant) -> bool {
+        let long_ago = |at: Instant| at + duration <= now;
+        self.oldest().is_some_and(long_ago)
+            && self.answered_at.get().is_none_or(long_ago)
+            && self.probed_at.get().is_none_or(long_ago)
+    }
+}
+
+impl GiveUp<'_> {
+    /// The reply arrived.
+    pub fn answered(self, waiting: &Waiting) {
+        waiting.answered(self.since);
+    }
+}
+
+impl Future for GiveUp<'_> {
+    type Output = Duration;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Duration> {
+        let since = self.since;
+        Pin::new(&mut self.told).poll(cx).map(|_| since.elapsed())
+    }
+}
+
+impl Drop for GiveUp<'_> {
+    fn drop(&mut self) {
+        if !self.told.is_pending() {
+            self.owner.giving_up.set(self.owner.giving_up.get() - 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARGIN: Duration = Duration::from_millis(20);
+
+    fn setup() -> (Reclaimer, Rc<Waiting>) {
+        let reclaimer = Reclaimer::new(MARGIN);
+        let waiting = reclaimer.waiting("127.0.0.1:1".parse().unwrap());
+        (reclaimer, waiting)
+    }
+
+    #[test]
+    fn answered_requests_do_not_pile_up_behind_a_lost_one() {
+        let (reclaimer, waiting) = setup();
+        let _lost = reclaimer.sent(&waiting);
+        for _ in 0..100_000 {
+            drop(reclaimer.sent(&waiting));
+        }
+        assert!(waiting.queue.borrow().len() <= 128);
+        assert!(waiting.oldest().is_some());
+    }
+
+    #[test]
+    fn only_requests_overtaken_by_others_are_given_up() {
+        let (reclaimer, waiting) = setup();
+        let early: Vec<_> = (0..4).map(|_| reclaimer.sent(&waiting)).collect();
+        // Overtaken, but by too little.
+        reclaimer.sent(&waiting).answered(&waiting);
+        reclaimer.reclaim(4);
+        assert!(early.iter().all(|r| r.told.is_pending()));
+
+        std::thread::sleep(MARGIN);
+        let late = reclaimer.sent(&waiting);
+        // In time, and in order: the server is just slow.
+        waiting.answered_at.set(Some(Instant::now()));
+        reclaimer.reclaim(4);
+        assert!(early.iter().all(|r| r.told.is_pending()));
+
+        late.answered(&waiting);
+        // No more than needed, whoever asks how often.
+        for _ in 0..3 {
+            reclaimer.reclaim(2);
+        }
+        let told: Vec<_> = early.iter().map(|r| !r.told.is_pending()).collect();
+        assert_eq!(told, [true, true, false, false]);
+        drop(early);
+        assert_eq!(reclaimer.giving_up.get(), 0);
+    }
+
+    #[test]
+    fn silent_target_is_probed_with_one_socket_at_a_time() {
+        let (reclaimer, waiting) = setup();
+        let requests: Vec<_> = (0..4).map(|_| reclaimer.sent(&waiting)).collect();
+        let told = || requests.iter().filter(|r| !r.told.is_pending()).count();
+        reclaimer.reclaim(4);
+        assert_eq!(told(), 0);
+        for probes in 1..3 {
+            std::thread::sleep(MARGIN);
+            reclaimer.reclaim(4);
+            reclaimer.reclaim(4);
+            assert_eq!(told(), probes);
+        }
+    }
+}

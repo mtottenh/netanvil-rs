@@ -26,6 +26,7 @@ mod plugin;
 mod prepare;
 
 use netanvil_core::{EventRecorderFactory, ProgressUpdate, TestResult, WorkerCommand};
+pub use netanvil_net::raise_descriptor_limit;
 use netanvil_types::{Result, TestConfig};
 
 pub use prepare::{prepare, PreparedTest};

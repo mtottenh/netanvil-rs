@@ -27,11 +27,13 @@ mod channel;
 pub mod executor;
 pub mod generator;
 pub mod loss_tracker;
+mod reclaim;
 pub mod spec;
 pub mod transformer;
 
-pub use executor::{UdpConfig, UdpExecutor, UdpMatching};
+pub use executor::{UdpConfig, UdpExecutor};
 pub use generator::SimpleUdpGenerator;
 pub use loss_tracker::{LossTracker, Receipt, UdpPacketSource};
+pub use netanvil_types::UdpMatching;
 pub use spec::UdpRequestSpec;
 pub use transformer::UdpNoopTransformer;

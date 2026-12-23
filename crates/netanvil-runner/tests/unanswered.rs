@@ -1,18 +1,19 @@
 //! End-to-end: what a result says about targets that do not answer, and that
 //! requests reach the target they are for.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use netanvil_core::{Report, TestResult};
+use netanvil_core::{Report, TestResult, WorkerCommand};
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, ProtocolConfig, RateConfig, RedisProtocolConfig,
+    ConnectionConfig, DnsProtocolConfig, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
     TcpProtocolConfig, TestConfig, UdpProtocolConfig,
 };
 
@@ -26,7 +27,7 @@ fn tcp() -> ProtocolConfig {
 fn udp() -> ProtocolConfig {
     ProtocolConfig::Udp(UdpProtocolConfig {
         payload: b"ping".to_vec(),
-        expect_response: true,
+        ..Default::default()
     })
 }
 
@@ -77,9 +78,13 @@ fn with_timeout(config: TestConfig) -> TestConfig {
 /// One at a time: tests pin their timer thread to the same CPU, and would
 /// starve each other.
 fn result_of(config: TestConfig) -> TestResult {
+    result_with(config, Hooks::new())
+}
+
+fn result_with(config: TestConfig, hooks: Hooks) -> TestResult {
     static RUNNING: Mutex<()> = Mutex::new(());
     let _alone = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    run(config, Hooks::default()).unwrap()
+    run(config, hooks).unwrap()
 }
 
 /// `(sent, received, lost)`
@@ -219,6 +224,72 @@ fn a_silent_stream_server_shows_up_in_the_result() {
         assert_eq!((result.total_requests, result.total_errors), (100, 100));
         assert_eq!(result.latency_max, Duration::ZERO);
     }
+}
+
+/// The reason for a timeout may be known. It is still a timeout.
+#[test]
+fn timeouts_with_an_explanation_have_no_latency() {
+    let incomplete = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    while stream.read(&mut [0; 512]).is_ok_and(|n| n > 0) {
+                        let _ = stream.write_all(b"po");
+                    }
+                });
+            }
+        });
+        addr
+    };
+    // Returns the query itself, which is not a response.
+    let (not_a_response, _) = udp_dropping_every(u64::MAX);
+    for (addr, protocol) in [(incomplete, tcp()), (not_a_response, dns())] {
+        let result = result_of(with_timeout(config(&[addr], protocol)));
+        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(result.latency_max, Duration::ZERO);
+    }
+}
+
+#[test]
+fn connections_to_removed_targets_are_closed_during_the_test() {
+    let closed_at = Arc::new(Mutex::new(None));
+    let removed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed_at = closed_at.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 512];
+            while let Ok(n @ 1..) = stream.read(&mut buf) {
+                let _ = stream.write_all(&buf[..n]);
+            }
+            *closed_at.lock().unwrap() = Some(Instant::now());
+        });
+        addr
+    };
+    let kept = recording::tcp_echo();
+    let mut config = config(&[removed], tcp());
+    config.duration = Duration::from_secs(3);
+    config.connections.max_connections_per_core = 1;
+    let (tx, rx) = flume::unbounded();
+    let updates = std::thread::spawn({
+        let kept = kept.addr.to_string();
+        move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let targets = Targets::resolve(vec![kept], Protocol::Tcp).unwrap();
+            tx.send(WorkerCommand::UpdateTargets(targets)).unwrap();
+        }
+    });
+    let result = result_with(config, Hooks::new().commands(rx));
+    let end = Instant::now();
+    updates.join().unwrap();
+    assert_eq!(result.total_errors, 0);
+    assert!(!kept.requests().is_empty());
+    let closed_at = closed_at.lock().unwrap().expect("never closed");
+    assert!(end - closed_at > Duration::from_secs(1));
 }
 
 #[test]

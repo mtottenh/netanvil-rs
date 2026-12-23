@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
+use crate::parse::ParseError;
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 fn default_true() -> bool {
@@ -226,6 +227,21 @@ pub struct UdpProtocolConfig {
     pub payload: Vec<u8>,
     /// Whether to wait for a response datagram.
     pub expect_response: bool,
+    #[serde(default)]
+    pub matching: UdpMatching,
+    /// Sockets open at once per core, over all targets, for requests that
+    /// expect a response and are matched [raw](UdpMatching::Raw). `None`
+    /// divides half of the file descriptor limit among the cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sockets: Option<usize>,
+    /// How long a request can count on its socket once all of them are taken.
+    /// After that, it may have to give up so that another can be sent.
+    #[serde(default = "default_udp_loss_timeout")]
+    pub loss_timeout: Duration,
+}
+
+fn default_udp_loss_timeout() -> Duration {
+    Duration::from_secs(1)
 }
 
 impl Default for UdpProtocolConfig {
@@ -233,6 +249,41 @@ impl Default for UdpProtocolConfig {
         Self {
             payload: Vec::new(),
             expect_response: true,
+            matching: UdpMatching::default(),
+            max_sockets: None,
+            loss_timeout: default_udp_loss_timeout(),
+        }
+    }
+}
+
+/// How UDP replies are matched to requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UdpMatching {
+    /// Datagrams contain exactly the payload of the request. Since nothing in
+    /// a reply says what it answers, a request that expects one has a socket
+    /// of its own until it arrives.
+    ///
+    /// This is the default because it works with any service.
+    #[default]
+    Raw,
+    /// Datagrams start with an 8-byte big-endian sequence number, which the
+    /// server must return at the start of its reply, as an echo server does.
+    /// All requests to a target share one socket, so this scales to far more
+    /// requests in flight and recognises late and duplicate replies.
+    Sequenced,
+}
+
+impl std::str::FromStr for UdpMatching {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, ParseError> {
+        match s.to_lowercase().as_str() {
+            "raw" => Ok(Self::Raw),
+            "sequenced" => Ok(Self::Sequenced),
+            _ => Err(ParseError(format!(
+                "unknown UDP matching '{s}' (expected raw or sequenced)"
+            ))),
         }
     }
 }
@@ -570,7 +621,8 @@ pub enum TargetMetric {
 pub struct ConnectionConfig {
     /// Maximum concurrent connections per core. TCP and Redis apply it to each
     /// target separately, so that a stalled target does not take connections
-    /// away from the others.
+    /// away from the others. All targets together are limited to a core's
+    /// share of half the file descriptor limit.
     pub max_connections_per_core: usize,
     /// TCP connect timeout
     pub connect_timeout: Duration,

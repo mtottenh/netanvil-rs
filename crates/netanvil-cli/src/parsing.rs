@@ -17,8 +17,8 @@ use netanvil_types::{
     DnsProtocolConfig, GainsConfig, HttpVersion, InternalMetric, MetricRef, PluginConfig,
     PluginType, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig,
     SchedulerConfig, SetpointConstraintConfig, SignalAggregation, TargetMetric, TcpFraming,
-    TcpProtocolConfig, TcpTestMode, ThresholdConstraintConfig, ThresholdSource, UdpProtocolConfig,
-    ValueDistribution, WarmupConfig,
+    TcpProtocolConfig, TcpTestMode, ThresholdConstraintConfig, ThresholdSource, UdpMatching,
+    UdpProtocolConfig, ValueDistribution, WarmupConfig,
 };
 
 pub fn parse_header(s: &str) -> Result<(String, String)> {
@@ -433,6 +433,28 @@ pub struct ProtocolArgs<'a> {
     pub error_rate: Option<u32>,
     pub dns_domains: Option<&'a str>,
     pub dns_query_type: &'a str,
+    /// `None` where the command does not have these flags.
+    pub udp: Option<&'a UdpArgs>,
+}
+
+/// The flags that control how UDP replies are waited for.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UdpArgs {
+    /// How UDP replies are matched to requests: "raw" (default; one socket per
+    /// request in flight) or "sequenced" (datagrams start with an 8-byte
+    /// sequence number that the server has to return, e.g. an echo server)
+    #[arg(long, default_value = "raw")]
+    pub udp_matching: UdpMatching,
+
+    /// Maximum number of UDP sockets per core with raw matching
+    /// (default: the core's share of half the open files limit, up to 4096)
+    #[arg(long, value_name = "N")]
+    pub udp_max_sockets: Option<usize>,
+
+    /// Once all UDP sockets are taken, requests may be given up when they have
+    /// waited this long for a reply (e.g. "500ms")
+    #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
+    pub udp_loss_timeout: Duration,
 }
 
 /// Build the protocol options for the protocol implied by the first target's
@@ -448,10 +470,19 @@ pub fn build_protocol_config(
     Ok(match protocol {
         Protocol::Http => None,
         Protocol::Tcp => Some(ProtocolConfig::Tcp(build_tcp_config(payload()?, args)?)),
-        Protocol::Udp => Some(ProtocolConfig::Udp(UdpProtocolConfig {
-            payload: payload()?,
-            expect_response: !args.no_response,
-        })),
+        Protocol::Udp => {
+            let mut udp = UdpProtocolConfig {
+                payload: payload()?,
+                expect_response: !args.no_response,
+                ..Default::default()
+            };
+            if let Some(args) = args.udp {
+                udp.matching = args.udp_matching;
+                udp.max_sockets = args.udp_max_sockets;
+                udp.loss_timeout = args.udp_loss_timeout;
+            }
+            Some(ProtocolConfig::Udp(udp))
+        }
         Protocol::Dns => Some(ProtocolConfig::Dns(DnsProtocolConfig {
             domains: split_list(args.dns_domains.unwrap_or("example.com")),
             query_type: args
@@ -937,6 +968,7 @@ mod tests {
             error_rate: None,
             dns_domains: None,
             dns_query_type: "A",
+            udp: None,
         }
     }
 

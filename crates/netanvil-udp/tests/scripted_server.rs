@@ -1,15 +1,20 @@
 //! Executor behaviour against servers that misbehave in a controlled way.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, PacketCounterSource, RequestContext,
+    ClientError, ExecutionError, ExecutionResult, PacketCounterSource, Protocol, RequestContext,
     RequestExecutor, RequestGenerator,
 };
 use netanvil_udp::{SimpleUdpGenerator, UdpConfig, UdpExecutor, UdpMatching, UdpRequestSpec};
@@ -195,7 +200,12 @@ async fn payload_is_sent_as_is_unless_sequenced() {
 async fn silent_server_is_total_loss() {
     for matching in BOTH {
         let server = silent_server();
-        let executor = executor(matching, 1000);
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_secs(1),
+            matching,
+            max_sockets: 200,
+            ..Default::default()
+        });
         let spec = spec(server.addr, b"ping");
         for r in join_all((0..200).map(|_| run(&executor, &spec))).await {
             assert!(matches!(r.error, Some(ExecutionError::Timeout)));
@@ -392,8 +402,6 @@ async fn lost_replies_do_not_take_sockets_from_other_requests() {
         ..Default::default()
     });
     let spec = spec(server.addr, b"ping");
-    let (mut answered, mut lost) = (0, 0);
-    let start = Instant::now();
     // More tasks than sockets, and more losses than sockets.
     let tasks = join_all((0..16).map(|_| async {
         let mut results = Vec::new();
@@ -402,24 +410,165 @@ async fn lost_replies_do_not_take_sockets_from_other_requests() {
         }
         results
     }));
+    let (mut answered, mut given_up, mut lost) = (0, 0, 0);
+    let start = Instant::now();
     for r in tasks.await.into_iter().flatten() {
         match r.error {
             None => answered += 1,
-            Some(ExecutionError::Timeout) => {
-                assert!(r.timing.total >= Duration::from_millis(100));
-                lost += 1;
+            // Nobody waited long enough to call it lost.
+            Some(ExecutionError::Client(ClientError::GaveUp { after })) => {
+                assert!(after >= Duration::from_millis(100));
+                given_up += 1;
             }
+            // The last ones, whose sockets nobody needs any more.
+            Some(ExecutionError::Timeout) => lost += 1,
             other => panic!("{other:?}"),
         }
     }
-    assert!(
-        answered >= 260 && lost >= 26,
-        "{answered} answered, {lost} lost"
-    );
-    assert_eq!(counts(&executor), (answered + lost, answered, lost));
-    // Four rounds of losing every socket take 4 x 100 ms; only then nobody
-    // needs the last ones any more, and they are held until the timeout.
+    assert!(answered >= 260 && given_up >= 18, "{answered} {given_up}");
+    let sent = answered + given_up + lost;
+    assert_eq!(counts(&executor), (sent, answered, lost));
     assert!(start.elapsed() < Duration::from_secs(12));
+}
+
+/// Answers every datagram `delay` after it arrived.
+fn slow_server(delay: Duration) -> Server {
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, UdpSocket, SocketAddr)>();
+    std::thread::spawn(move || {
+        for (due, socket, peer) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            socket.send_to(b"pong", peer).unwrap();
+        }
+    });
+    serve(move |s, peer, _, _| {
+        let due = Instant::now() + delay;
+        tx.send((due, s.try_clone().unwrap(), peer)).unwrap();
+    })
+}
+
+#[compio::test]
+async fn slow_replies_are_neither_given_up_nor_lost_when_sockets_run_out() {
+    let server = slow_server(Duration::from_millis(300));
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(10),
+        loss_timeout: Duration::from_millis(200),
+        max_sockets: 12,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    // 60 requests per second, but the sockets are only enough for 40.
+    let tasks = join_all((0..120).map(|i| {
+        let (executor, spec) = (&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_secs_f64(f64::from(i) / 60.0)).await;
+            run(executor, spec).await
+        }
+    }));
+    let (mut answered, mut given_up) = (0, 0);
+    for r in tasks.await {
+        match r.error {
+            None => answered += 1,
+            Some(ExecutionError::Client(ClientError::GaveUp { .. })) => given_up += 1,
+            Some(ExecutionError::Client(ClientError::PoolExhausted { limit: 12 })) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    // One is given up before the first reply has shown that the server is
+    // alive; a few more if this machine is too busy to answer in time.
+    assert!(answered >= 70 && given_up <= 5, "{answered} {given_up}");
+    assert_eq!(counts(&executor).2, 0);
+}
+
+#[compio::test]
+async fn sockets_become_available_soon_after_a_server_comes_back() {
+    let back = Arc::new(AtomicUsize::new(0));
+    let is_back = back.clone();
+    let server = serve(move |s, peer, data, _| {
+        if is_back.load(SeqCst) > 0 {
+            s.send_to(data, peer).unwrap();
+        }
+    });
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_millis(100),
+        max_sockets: 4,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let mut stuck: FuturesUnordered<_> = (0..4).map(|_| run(&executor, &spec)).collect();
+    let others = async {
+        compio::time::sleep(Duration::from_millis(300)).await;
+        back.store(1, SeqCst);
+        let start = Instant::now();
+        while run(&executor, &spec).await.error.is_some() {}
+        start.elapsed()
+    };
+    let mut others = pin!(others);
+    let recovery = loop {
+        futures::select_biased! {
+            elapsed = others.as_mut().fuse() => break elapsed,
+            r = stuck.select_next_some() => assert!(matches!(
+                r.error,
+                Some(ExecutionError::Client(ClientError::GaveUp { .. }))
+            )),
+        }
+    };
+    assert!(recovery < Duration::from_secs(10), "{recovery:?}");
+}
+
+/// Counts how often a future is polled.
+struct Polls<F>(F, usize);
+
+impl<F: Future + Unpin> Future for Polls<F> {
+    type Output = usize;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<usize> {
+        self.1 += 1;
+        Pin::new(&mut self.0).poll(cx).map(|_| self.1)
+    }
+}
+
+#[compio::test]
+async fn queued_requests_are_not_woken_for_each_other() {
+    let server = silent_server();
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(1),
+        loss_timeout: Duration::from_millis(200),
+        max_sockets: 40,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let tasks: FuturesUnordered<_> = (0..240)
+        .map(|i| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                // Those with a socket become overdue one after the other.
+                compio::time::sleep(Duration::from_millis(i.min(40))).await;
+                Polls(Box::pin(run(executor, spec)), 0).await
+            }
+        })
+        .collect();
+    let polls: Vec<usize> = tasks.collect().await;
+    let most = polls.iter().max().unwrap();
+    assert!(*most <= 8, "polled {most} times");
+}
+
+#[compio::test]
+async fn sockets_of_removed_targets_are_closed() {
+    for matching in BOTH {
+        let (removed, kept) = (echo_server(), echo_server());
+        let executor = executor(matching, 5000);
+        for server in [&removed, &kept] {
+            run_ok(&executor, &spec(server.addr, b"ping")).await;
+        }
+        let targets = Targets::resolve(vec![kept.addr.to_string()], Protocol::Udp).unwrap();
+        executor.update_targets(&targets);
+        // One that comes back starts over, with another local port.
+        for server in [&removed, &kept] {
+            run_ok(&executor, &spec(server.addr, b"ping")).await;
+        }
+        assert_eq!((removed.clients(), kept.clients()), (2, 1), "{matching:?}");
+    }
 }
 
 #[compio::test]
@@ -449,8 +598,8 @@ async fn running_out_of_sockets_is_reported_long_before_the_timeout() {
     });
     let spec = spec(server.addr, b"ping");
     let tasks: FuturesUnordered<_> = (0..10).map(|_| run(&executor, &spec)).collect();
-    // Most take a socket over from an earlier one. The last two that do would
-    // wait for the request timeout.
+    // One takes over a socket from an earlier one, to see whether the server is
+    // still silent. It and the other earlier one wait for the request timeout.
     let start = Instant::now();
     let results: Vec<_> = tasks.take(8).collect().await;
     assert!(start.elapsed() < Duration::from_secs(20));

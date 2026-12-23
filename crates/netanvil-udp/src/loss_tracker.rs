@@ -1,7 +1,7 @@
 //! Accounting of datagrams that expect a reply.
 //!
 //! Every datagram gets a sequence number when it is about to be sent and is
-//! resolved exactly once: answered, lost, or never sent. A datagram counts as
+//! resolved exactly once: answered, lost, left open, or never sent. A datagram counts as
 //! lost when its request gives up on it, which happens at the request timeout
 //! or when the socket reports the target unreachable, so loss does not depend
 //! on later datagrams being answered. Whatever is still unresolved at the end
@@ -25,7 +25,7 @@ enum State {
     Waiting,
     /// Sent without expecting a reply.
     Optional,
-    /// Answered, lost, or never sent.
+    /// Answered, lost, left open, or never sent.
     Resolved,
 }
 
@@ -104,6 +104,15 @@ impl LossTracker {
             if let Some(state) = self.state(seq) {
                 *state = State::Resolved;
             }
+            self.trim();
+        }
+    }
+
+    /// Stop waiting for a reply before it can be said to be lost. The datagram
+    /// counts as neither answered nor lost.
+    pub fn leave_open(&mut self, seq: u64) {
+        if let Some(state) = self.state(seq) {
+            *state = State::Resolved;
             self.trim();
         }
     }
@@ -283,6 +292,18 @@ mod tests {
         t.on_receive(seq);
         t.give_up(seq);
         assert_eq!(counts(&mut t), (1, 1, 0));
+    }
+
+    #[test]
+    fn datagram_left_open_is_neither_answered_nor_lost() {
+        let mut t = LossTracker::new();
+        let seq = send(&mut t);
+        t.leave_open(seq);
+        t.give_up(seq);
+        assert_eq!(t.on_receive(seq), Receipt::Stale);
+        t.flush();
+        assert_eq!(counts(&mut t), (1, 0, 0));
+        assert!(t.window.is_empty());
     }
 
     #[test]

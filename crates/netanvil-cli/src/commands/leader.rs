@@ -126,6 +126,7 @@ pub fn run(
             error_rate: None,
             dns_domains: dns_domains.as_deref(),
             dns_query_type: &dns_query_type,
+            udp: None,
         },
     )?;
 

@@ -73,21 +73,34 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                 }
                 generator
             };
-            let max_connections = config.connections.max_connections_per_core;
-            let policy = config.connections.connection_policy.clone();
+            let (max_connections, max_total_connections) = connection_limits(&config);
+            let executor_config = netanvil_tcp::TcpConfig {
+                request_timeout: timeout,
+                max_connections,
+                max_total_connections,
+                policy: config.connections.connection_policy.clone(),
+                ..Default::default()
+            };
             prepare_socket(
                 config,
                 options,
                 native,
                 || netanvil_tcp::TcpNoopTransformer,
-                move || {
-                    netanvil_tcp::TcpExecutor::with_pool(timeout, max_connections, policy.clone())
-                },
+                move || netanvil_tcp::TcpExecutor::with_config(executor_config.clone()),
                 failure,
             )
         }
         Some(ProtocolConfig::Udp(udp)) => {
             let options = udp.clone();
+            let executor_config = netanvil_udp::UdpConfig {
+                request_timeout: timeout,
+                matching: udp.matching,
+                max_sockets: udp
+                    .max_sockets
+                    .unwrap_or_else(|| netanvil_net::socket_budget(workers(&config))),
+                loss_timeout: udp.loss_timeout,
+                ..Default::default()
+            };
             prepare_socket(
                 config,
                 options,
@@ -99,7 +112,7 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
                     )
                 },
                 || netanvil_udp::UdpNoopTransformer,
-                move || netanvil_udp::UdpExecutor::with_timeout(timeout),
+                move || netanvil_udp::UdpExecutor::with_config(executor_config.clone()),
                 failure,
             )
         }
@@ -123,11 +136,13 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
         }
         Some(ProtocolConfig::Redis(redis)) => {
             let options = redis.clone();
+            let (max_connections, max_total_connections) = connection_limits(&config);
             let executor_config = netanvil_redis::RedisConfig {
                 request_timeout: timeout,
                 password: redis.password.clone(),
                 db: redis.db,
-                max_connections: config.connections.max_connections_per_core,
+                max_connections,
+                max_total_connections,
                 ..Default::default()
             };
             prepare_socket(
@@ -146,6 +161,25 @@ fn assemble_for_protocol(config: TestConfig, failure: &LoadFailure) -> Result<Pr
             )
         }
     }
+}
+
+/// The workers are pinned by the time they create their executors, and cannot
+/// tell any more how many of them share the limits of the process.
+fn workers(config: &TestConfig) -> usize {
+    netanvil_core::isolation::worker_count(config.num_cores)
+}
+
+/// Connections per core: to each target, and in total.
+fn connection_limits(config: &TestConfig) -> (usize, usize) {
+    let per_target = config.connections.max_connections_per_core;
+    let total = netanvil_net::connection_budget(workers(config));
+    if per_target > total {
+        tracing::warn!(
+            "max_connections_per_core is {per_target}, but the limit on open files only allows \
+             {total} connections per core; raise it with ulimit -n"
+        );
+    }
+    (per_target, total)
 }
 
 /// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for

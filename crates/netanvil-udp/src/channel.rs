@@ -237,4 +237,24 @@ mod tests {
         assert!(matches!(current.reply().await, Reply::Received(SEQ_LEN)));
         assert!(channel.take_error().is_none());
     }
+
+    /// Left to the event loop one by one, queued replies would come in more
+    /// slowly than a busy server sends them.
+    #[compio::test]
+    async fn queued_replies_are_received_in_one_go() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = socket.local_addr().unwrap();
+        let tracker = Rc::new(RefCell::new(LossTracker::new()));
+        let channel = Channel::open(socket, tracker.clone());
+        let mut expected: Vec<_> = (0..BURST as u64)
+            .map(|_| channel.expect(tracker.borrow_mut().reserve()))
+            .collect();
+        for e in &expected {
+            server.send_to(&e.seq.to_be_bytes(), client).unwrap();
+        }
+        expected.remove(0).reply().await;
+        let received = tracker.borrow_mut().take_deltas().received;
+        assert_eq!(received, BURST as u64);
+    }
 }

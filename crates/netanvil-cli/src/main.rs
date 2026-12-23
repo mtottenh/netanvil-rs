@@ -310,6 +310,9 @@ enum Commands {
         /// Server truncates responses at this rate, causing client-side errors.
         #[arg(long)]
         error_rate: Option<u32>,
+
+        #[command(flatten)]
+        udp: parsing::UdpArgs,
     },
 
     /// Run as a remotely controllable agent node
@@ -659,6 +662,11 @@ fn main() -> Result<()> {
 
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
+    // Connections are limited to what this allows, so go on with less.
+    if let Err(e) = netanvil_runner::raise_descriptor_limit() {
+        tracing::debug!("cannot raise the limit on open files: {e}");
+    }
+
     match cli.command {
         Commands::Test {
             url,
@@ -719,6 +727,7 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            udp,
         } => commands::test::run(
             url,
             plugin,
@@ -777,6 +786,7 @@ fn main() -> Result<()> {
             control_trace,
             latency_us,
             error_rate,
+            udp,
         )?,
 
         Commands::Agent {

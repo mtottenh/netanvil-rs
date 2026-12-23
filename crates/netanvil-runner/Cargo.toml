@@ -9,6 +9,7 @@ description = "Turns a TestConfig into a running netanvil-rs load test"
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
+netanvil-net = { workspace = true }
 netanvil-http = { workspace = true }
 netanvil-tcp = { workspace = true }
 netanvil-udp = { workspace = true }

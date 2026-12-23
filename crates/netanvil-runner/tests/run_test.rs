@@ -154,7 +154,7 @@ fn udp_native_and_plugin() {
     let server = recording::udp_echo();
     let options = UdpProtocolConfig {
         payload: b"native".to_vec(),
-        expect_response: true,
+        ..Default::default()
     };
     let base = config(&[url(&server, "udp")], Some(ProtocolConfig::Udp(options)));
     run_clean(base.clone());

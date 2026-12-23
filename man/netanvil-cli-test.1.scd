@@ -97,6 +97,8 @@ Summary:
 	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
 	*--response-size*, *--chunk-size*, *--latency-us*, *--error-rate*
 
+	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
+
 	*DNS*: *--dns-domains*, *--dns-query-type*
 
 # OBSERVABILITY OPTIONS

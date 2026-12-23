@@ -7,13 +7,11 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::time::{Duration, Instant};
 
-use netanvil_core::GenericTestBuilder;
 use netanvil_runner::{run, Hooks};
 use netanvil_types::{
     ConnectionConfig, DnsProtocolConfig, ProtocolConfig, RateConfig, RedisProtocolConfig,
-    TcpProtocolConfig, TestConfig, UdpProtocolConfig,
+    TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
-use netanvil_udp::{SimpleUdpGenerator, UdpConfig, UdpExecutor, UdpMatching, UdpNoopTransformer};
 
 /// Answers each read or datagram with what came in, or not at all.
 fn servers(answers: bool) -> (SocketAddr, SocketAddr) {
@@ -68,30 +66,6 @@ fn config(target: SocketAddr, protocol: ProtocolConfig) -> TestConfig {
     }
 }
 
-/// Numbered datagrams have a background task per target that reads replies.
-fn run_sequenced_udp(config: TestConfig, target: SocketAddr) -> netanvil_core::TestResult {
-    GenericTestBuilder::new(
-        config,
-        |_| {
-            UdpExecutor::with_config(UdpConfig {
-                request_timeout: Duration::from_secs(30),
-                matching: UdpMatching::Sequenced,
-                ..Default::default()
-            })
-        },
-        Box::new(move |_| {
-            Box::new(SimpleUdpGenerator::new(
-                vec![target],
-                b"ping".to_vec(),
-                true,
-            ))
-        }),
-        Box::new(|_| Box::new(UdpNoopTransformer)),
-    )
-    .run()
-    .unwrap()
-}
-
 /// What the open file descriptors refer to, such as `socket:[1234]`.
 fn open_fds() -> Vec<String> {
     std::fs::read_dir("/proc/self/fd")
@@ -107,10 +81,16 @@ fn repeated_tests_leave_no_file_descriptors_open() {
         payload: b"ping".to_vec(),
         ..Default::default()
     });
-    let udp = ProtocolConfig::Udp(UdpProtocolConfig {
-        payload: b"ping".to_vec(),
-        expect_response: true,
-    });
+    let udp = |matching| {
+        ProtocolConfig::Udp(UdpProtocolConfig {
+            payload: b"ping".to_vec(),
+            matching,
+            ..Default::default()
+        })
+    };
+    let raw = udp(UdpMatching::Raw);
+    // Has a background task per target that reads replies.
+    let sequenced = udp(UdpMatching::Sequenced);
     let dns = ProtocolConfig::Dns(DnsProtocolConfig {
         domains: vec!["a.example".into()],
         ..Default::default()
@@ -126,16 +106,12 @@ fn repeated_tests_leave_no_file_descriptors_open() {
             ("tcp", tcp_addr, &tcp),
             ("redis", tcp_addr, &redis),
             ("dns", udp_addr, &dns),
-            ("udp", udp_addr, &udp),
-            ("sequenced udp", udp_addr, &udp),
+            ("udp", udp_addr, &raw),
+            ("sequenced udp", udp_addr, &sequenced),
         ] {
             for _ in 0..3 {
                 let config = config(addr, protocol.clone());
-                let result = if name == "sequenced udp" {
-                    run_sequenced_udp(config, addr)
-                } else {
-                    run(config, Hooks::default()).unwrap()
-                };
+                let result = run(config, Hooks::default()).unwrap();
                 assert_eq!(result.total_errors, 0, "{name}");
                 let unanswered = if answers { 0 } else { 40 };
                 assert_eq!(result.abandoned_requests, unanswered, "{name}");

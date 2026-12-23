@@ -73,9 +73,10 @@ in *PAYLOADS* and *FRAMING* below. They also accept *--mode*, *--no-response*,
 and request/response size distributions for the multi-mode wire protocol used
 by *netanvil-test-server*(1).
 
-The connection limit applies per core and target. A request that finds all
-connections to its target busy waits for one, and the wait is part of its
-latency. If most of the request timeout is spent waiting, the request fails with
+The connection limit applies per core and target. All targets together are
+limited to the core's share of half the open files limit (*ulimit -n*), whose
+soft limit is raised to the hard limit at startup. A request that finds all
+connections busy waits for one, and the wait is part of its latency. If most of the request timeout is spent waiting, the request fails with
 a client-side error rather than as a timeout of the target. Running out of local
 ports or file descriptors is reported as a client-side error as well.
 
@@ -138,11 +139,30 @@ has a socket to itself until the reply arrives. A datagram without a reply withi
 *--timeout* is counted as lost. At the end of the test, so is one without a reply
 when *--drain-timeout* expires. The summary shows the resulting packet loss.
 
-The number of sockets per core is bounded by its share of half the file
-descriptor limit (*ulimit -n*), and by 4096. When all are taken, a request that
-has waited more than one second for its reply is counted as lost early, to free
-its socket for another one. A request that does not get a socket within two
-seconds fails with a client-side error.
+The number of sockets is limited, see *--udp-max-sockets*. When all are taken,
+further requests wait for one, and the wait is part of their latency. After twice
+the *--udp-loss-timeout* they fail with a client-side error. To free sockets, a
+request may be given up once a request sent *--udp-loss-timeout* later has been
+answered, because its own reply is then unlikely to come. This is a client-side
+error too, and does not count as packet loss. A server that is slow but answers
+in order is thus never cut off. While a server does not answer at all, one
+request is given up per *--udp-loss-timeout*, to notice when it comes back.
+
+*--udp-matching* _MODE_
+	How replies are matched to requests. Default: _raw_.
+	- _raw_: one socket per request in flight, works with any service
+	- _sequenced_: datagrams start with an 8-byte sequence number, which the
+	  server has to return at the start of its reply, as an echo server
+	  does. Needs only one socket per target, and recognises late and
+	  duplicate replies.
+
+*--udp-max-sockets* _N_
+	Maximum number of sockets per core with _raw_ matching. Default: the
+	core's share of half the open files limit (*ulimit -n*), at most 4096.
+
+*--udp-loss-timeout* _DURATION_
+	How long a request can count on its socket when all are taken.
+	Default: _1s_.
 
 # DNS OPTIONS
 

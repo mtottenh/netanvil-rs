@@ -132,6 +132,75 @@ fn a_metrics_service_can_be_open_or_not() {
     assert_eq!(status(closed, "GET /metrics", METRICS, ""), 200);
 }
 
+/// Nobody has to prove anything there, so nobody may cost much.
+#[test]
+fn a_metrics_service_reads_no_bodies() {
+    let head = |headers: &str| {
+        let length = "Content-Length: 60000000\r\n";
+        format!("POST /metrics HTTP/1.1\r\nHost: x\r\n{headers}{JSON}{length}\r\n")
+    };
+    let secret = token("example-for-metrics");
+    for (token, headers) in [(None, ""), (secret, METRICS)] {
+        let service = Service::bind_metrics("127.0.0.1:0", token).unwrap();
+        let addr = start(service, |_| ());
+        // The body never comes, but the answer does.
+        let started = Instant::now();
+        let answer = exchange(addr, &head(headers));
+        assert!(answer.contains(" 405 "), "{answer}");
+        let other = head(headers).replace("/metrics", "/other");
+        assert!(exchange(addr, &other).contains(" 405 "));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    // The same for those who can only read metrics of another service.
+    let addr = service(protected());
+    let answer = exchange(addr, &head(METRICS));
+    assert!(answer.contains(" 405 "), "{answer}");
+}
+
+#[test]
+fn an_open_metrics_service_gives_nobody_more_time() {
+    let patience = Duration::from_secs(1);
+    let open = |keep: bool| {
+        let service = Service::bind_metrics("127.0.0.1:0", None).unwrap();
+        let addr = start(service, |s| s.guard.limits.unproven = patience);
+        let started = Instant::now();
+        let end = if keep { "" } else { "\r\n" };
+        let answer = exchange(addr, &format!("GET /metrics HTTP/1.1\r\nHost: x\r\n{end}"));
+        (answer, started.elapsed())
+    };
+    // This client would like to stay.
+    let (answer, took) = open(false);
+    assert!(
+        answer.contains(" 200 ") && took < patience,
+        "{answer} {took:?}"
+    );
+    // And this one never comes to an end.
+    assert!(open(true).1 < Duration::from_secs(10));
+}
+
+#[test]
+fn an_open_service_is_not_for_proxies() {
+    let open = service(Access::default());
+    let closed = service(protected());
+    let forced = service(Access {
+        allow_unauthenticated_remote_control: true,
+        ..Default::default()
+    });
+    for header in [
+        "Forwarded: for=192.0.2.1",
+        "X-Forwarded-For: 192.0.2.1",
+        "x-forwarded-proto: https",
+        "X-Real-IP: 192.0.2.1",
+        "Via: 1.1 proxy",
+    ] {
+        let header = format!("{header}\r\n");
+        assert_eq!(status(open, "GET /see", &header, ""), 403, "{header}");
+        assert_eq!(status(forced, "GET /see", &header, ""), 200);
+        let headers = format!("{CONTROL}{header}");
+        assert_eq!(status(closed, "GET /see", &headers, ""), 200);
+    }
+}
+
 #[test]
 fn an_open_service_only_answers_to_names_of_this_machine() {
     let addr = service(Access {

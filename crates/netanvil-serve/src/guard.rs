@@ -14,6 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+use crate::identity::San;
 use crate::limits::Limits;
 use crate::{Access, Role};
 
@@ -24,8 +25,9 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Default)]
 pub(crate) struct Peer {
     /// Names in the client's certificate.
-    pub sans: Arc<Vec<String>>,
-    /// Whether a request of this connection had the credentials it needed.
+    pub sans: Arc<Vec<San>>,
+    /// Whether a request of this connection had the credentials it needed, or
+    /// may control a service for which the operator requires none.
     pub proven: Arc<AtomicBool>,
 }
 
@@ -88,6 +90,19 @@ impl Guard {
                 format!("unknown host name {host:?}: use the IP address, or --allowed-host {host}"),
             ));
         }
+        if self.is_open_only_here() {
+            // Everybody who can reach the proxy would seem to be on this machine.
+            if let Some(name) = headers.keys().find(|name| is_from_proxy(name)) {
+                return Err(refusal(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the header {name} says that this request came through a proxy, but \
+                         without a token or certificates only programs on this machine may use \
+                         this service"
+                    ),
+                ));
+            }
+        }
         for origin in headers.get_all(header::ORIGIN) {
             let origin = origin.to_str().ok().and_then(|o| o.split_once("://"));
             let origin = origin.and_then(|(_, o)| o.parse::<Authority>().ok());
@@ -108,6 +123,12 @@ impl Guard {
         Ok(())
     }
 
+    /// Whether nothing but its address protects this service.
+    fn is_open_only_here(&self) -> bool {
+        let anybody = self.access.allow_unauthenticated_remote_control;
+        !self.access.is_protected() && !self.only_metrics && !anybody
+    }
+
     fn is_allowed(&self, host: &str) -> bool {
         let allowed = &self.access.allowed_hosts;
         allowed.iter().any(|name| name.eq_ignore_ascii_case(host))
@@ -126,6 +147,9 @@ fn refuse((status, message): Refusal) -> Response {
     // The rest of the request has not been read.
     let headers = response.headers_mut();
     headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    }
     if status == StatusCode::UNAUTHORIZED {
         let scheme = HeaderValue::from_static("Bearer");
         headers.insert(header::WWW_AUTHENTICATE, scheme);
@@ -139,6 +163,16 @@ fn host(request: &Request) -> Option<Authority> {
     let host: Authority = hosts.next()?.to_str().ok()?.parse().ok()?;
     let same = request.uri().authority().map_or(true, |a| *a == host);
     (hosts.next().is_none() && same && !host.as_str().contains('@')).then_some(host)
+}
+
+/// Whether proxies add this header.
+fn is_from_proxy(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    matches!(name, "forwarded" | "via" | "x-real-ip") || name.starts_with("x-forwarded-")
+}
+
+fn is_read_only(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
 }
 
 fn has_body(request: &Request) -> bool {
@@ -174,17 +208,28 @@ pub(crate) async fn identify(
     if let Err(e) = guard.check_browser(&request) {
         return refuse(e);
     }
+    if guard.only_metrics && !is_read_only(request.method()) {
+        return refuse(not_read_only());
+    }
     let peer = request
         .extensions()
         .get::<Peer>()
         .cloned()
         .unwrap_or_default();
     let role = guard.access.role(&peer.sans, bearer(request.headers()));
-    if role > Role::Nobody {
+    // Of an open service for metrics, every client is a stranger.
+    let is_stranger = guard.only_metrics && !guard.access.is_protected();
+    if role > Role::Nobody && !is_stranger {
         peer.proven.store(true, Ordering::Relaxed);
     }
     request.extensions_mut().insert(role);
-    next.run(request).await
+    let mut response = next.run(request).await;
+    if is_stranger {
+        // They get no time to spare.
+        let close = HeaderValue::from_static("close");
+        response.headers_mut().insert(header::CONNECTION, close);
+    }
+    response
 }
 
 /// Let only clients pass that have the role.
@@ -198,13 +243,21 @@ pub(crate) async fn require(
     if role < needed {
         return refuse(missing(&guard, role, &request));
     }
-    if matches!(*request.method(), Method::GET | Method::HEAD) {
+    if is_read_only(request.method()) {
         return next.run(request).await;
+    }
+    if needed < Role::Control {
+        return refuse(not_read_only());
     }
     match read_body(request, &guard.limits).await {
         Ok(request) => next.run(request).await,
         Err(e) => refuse(e),
     }
+}
+
+fn not_read_only() -> Refusal {
+    let message = "metrics can only be read, with GET or HEAD";
+    refusal(StatusCode::METHOD_NOT_ALLOWED, message)
 }
 
 /// Why a client has no higher role.

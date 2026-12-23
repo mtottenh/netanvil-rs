@@ -21,4 +21,5 @@ tracing = { workspace = true }
 x509-parser = "0.16"
 
 [dev-dependencies]
+rcgen = "0.13"
 tempfile = "3"

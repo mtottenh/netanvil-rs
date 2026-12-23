@@ -4,6 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::Arc;
 
+use crate::identity::San;
 use crate::Token;
 
 /// What a client may do. Each role includes the ones before it.
@@ -20,8 +21,8 @@ pub enum Role {
 pub struct Access {
     /// Requires clients to have a certificate of a certain CA.
     pub tls: Option<Arc<rustls::ServerConfig>>,
-    /// Names, one of which has to be in the certificate of whoever may control
-    /// the service. Empty: every certificate will do.
+    /// Host names and IP addresses, one of which has to be in the certificate of
+    /// whoever may control the service. Empty: every certificate will do.
     pub trusted_sans: Vec<String>,
     /// Required for control, in addition to a certificate if both are set.
     pub token: Option<Token>,
@@ -40,11 +41,14 @@ impl Access {
     }
 
     /// The role of a client with this certificate and token.
-    pub(crate) fn role(&self, sans: &[String], token: Option<&str>) -> Role {
+    pub(crate) fn role(&self, sans: &[San], token: Option<&str>) -> Role {
         let is = |secret: &Token| token.is_some_and(|given| secret.matches(given));
         let trusted = self.tls.is_none()
             || self.trusted_sans.is_empty()
-            || sans.iter().any(|san| self.trusted_sans.contains(san));
+            || self
+                .trusted_sans
+                .iter()
+                .any(|name| sans.contains(&San::parse(name)));
         if trusted && self.token.as_ref().map_or(true, is) {
             Role::Control
         } else if self.metrics_token.as_ref().is_some_and(is) {
@@ -61,6 +65,15 @@ impl Access {
     /// Fails with [`io::ErrorKind::PermissionDenied`] if somebody else could
     /// control the service then.
     pub fn listen(&self, address: &str) -> io::Result<TcpListener> {
+        if let (Some(control), Some(metrics)) = (&self.token, &self.metrics_token) {
+            // Whoever reads metrics could control the service.
+            if control.matches(metrics.reveal()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the token for metrics must not be the same as the one for control",
+                ));
+            }
+        }
         let may_be_remote = self.is_protected() || self.allow_unauthenticated_remote_control;
         let any = match may_be_remote {
             true => Ipv4Addr::UNSPECIFIED,
@@ -166,6 +179,16 @@ mod tests {
             ..with_token()
         };
         assert!(metrics_only.listen("0.0.0.0:0").is_err());
+    }
+
+    #[test]
+    fn one_token_cannot_be_for_both() {
+        let same = Access {
+            metrics_token: token("example-for-control"),
+            ..with_token()
+        };
+        let error = same.listen("127.0.0.1:0").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

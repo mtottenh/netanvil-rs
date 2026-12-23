@@ -164,6 +164,33 @@ fn outcomes(snapshots: &[MetricsSnapshot]) -> (u64, u64, u64, u64) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn workers_take_turns_in_the_request_id_space() {
+    let ids = |core_id| {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = seen.clone();
+        run_worker(
+            move |config| {
+                config.core_id = core_id;
+                config.num_workers = 4;
+            },
+            queued(3),
+            None,
+            move |_, id| {
+                record.borrow_mut().push(id);
+                async {}
+            },
+        );
+        let mut ids = seen.borrow().clone();
+        ids.sort_unstable();
+        ids
+    };
+    // No per-core range that a long run could overflow into the next one.
+    assert_eq!(ids(0), [0, 4, 8]);
+    assert_eq!(ids(1), [1, 5, 9]);
+    assert_eq!(ids(3), [3, 7, 11]);
+}
+
+#[test]
 fn io_worker_fires_requests_from_channel() {
     // Send N Fire messages from another thread, verify N requests are executed.
     let (fire_tx, fire_rx) = flume::bounded::<ScheduledRequest>(128);
@@ -745,4 +772,31 @@ fn returned_snapshots_reach_the_collector() {
     config.recycle_rx = recycle_rx;
     assert_eq!(run_with_spy(config, false), 3);
     driver.join().unwrap();
+}
+
+#[test]
+fn the_first_window_does_not_include_the_setup_time() {
+    let (control_tx, control_rx) = flume::unbounded();
+    let (fire_tx, fire_rx) = flume::bounded(1);
+    let driver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        control_tx
+            .send(WorkerControl::Start {
+                at: start,
+                measure_from: start,
+            })
+            .unwrap();
+        fire_tx.send(due_now()).unwrap();
+        start
+    });
+    let snapshots = run_worker(
+        |config| config.control_rx = control_rx,
+        fire_rx,
+        None,
+        |_, _| std::future::ready(()),
+    );
+    let start = driver.join().unwrap();
+    assert_eq!(outcomes(&snapshots).0, 1);
+    assert!(snapshots[0].window_start >= start);
 }

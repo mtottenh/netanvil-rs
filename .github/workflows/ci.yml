@@ -56,3 +56,38 @@ jobs:
       - run: |
           sudo prlimit --pid $$ --memlock=unlimited --nofile=65536:65536
           cargo test --locked --no-fail-fast
+
+  # A workspace build unifies features, which can hide that a crate does not
+  # compile by itself.
+  crates-alone:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          crates=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.workspace_default_members as $default
+              | .packages[] | select(.id | IN($default[])) | .name')
+          test -n "$crates"
+          for crate in $crates; do
+            echo "::group::$crate"
+            cargo check --locked -p "$crate" --all-targets
+            echo "::endgroup::"
+          done
+
+  minimum-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the minimum Rust version from Cargo.toml
+        id: msrv
+        shell: bash
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install ${{ steps.msrv.outputs.version }} --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +${{ steps.msrv.outputs.version }} check --locked

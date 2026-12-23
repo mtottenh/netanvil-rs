@@ -347,3 +347,24 @@ fn a_rate_too_low_to_matter_does_not_lose_the_remaining_wait() {
     let next = scheduler.next_request_time().unwrap() - start;
     assert!(next.abs_diff(Duration::from_secs(1)) < Duration::from_micros(1));
 }
+
+#[test]
+fn skipping_overdue_requests_counts_each_once() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let duration = Some(Duration::from_secs(2));
+
+    let mut scheduler = ConstantRateScheduler::new(100.0, start, duration);
+    assert_eq!(scheduler.skip_overdue(start), 0);
+    // Due at 0, 10, .. 990. The one at 1000 is not overdue yet.
+    assert_eq!(scheduler.skip_overdue(at(1000)), 100);
+    let next = scheduler.next_request_time().unwrap();
+    assert!((next - start).abs_diff(Duration::from_secs(1)) < Duration::from_micros(1));
+    // Nothing is due after the end, however late it is.
+    assert_eq!(scheduler.skip_overdue(at(60_000)), 99);
+    assert_eq!(scheduler.next_request_time(), None);
+    assert_eq!(scheduler.skip_overdue(at(60_000)), 0);
+
+    let mut paused = ConstantRateScheduler::new(0.0, start, duration);
+    assert_eq!(paused.skip_overdue(at(1000)), 0);
+}

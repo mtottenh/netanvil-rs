@@ -2,6 +2,7 @@
 name = "netanvil-plugin-luajit"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "LuaJIT plugin runtime for netanvil-rs"

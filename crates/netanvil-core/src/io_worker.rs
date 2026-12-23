@@ -60,6 +60,9 @@ pub struct IoWorkerConfig {
     /// Consumed snapshots coming back for buffer reuse.
     pub recycle_rx: flume::Receiver<MetricsSnapshot>,
     pub core_id: usize,
+    /// How many workers the test runs, with core IDs `0..num_workers`. They
+    /// take turns in the request ID space, so that IDs cannot collide.
+    pub num_workers: usize,
     pub metrics_interval: Duration,
     /// How long to wait for outstanding requests after dispatch has stopped.
     /// Zero abandons them immediately.
@@ -120,6 +123,7 @@ pub async fn io_worker_loop<G, T, E, M>(
     let tasks = Rc::new(RequestTasks::default());
     let worker = Worker {
         core_id,
+        num_workers: config.num_workers,
         generator,
         transformer,
         executor,
@@ -253,6 +257,7 @@ impl<M> Phase<M> {
 
 struct Worker<G: RequestGenerator, T, E, M> {
     core_id: usize,
+    num_workers: usize,
     generator: G,
     transformer: Rc<T>,
     executor: Rc<E>,
@@ -427,7 +432,10 @@ where
 
         let dequeued = Instant::now();
         let mut context = RequestContext {
-            request_id: self.core_id as u64 * 1_000_000_000 + self.request_seq,
+            // Interleaved rather than a range per core: any number of requests
+            // stays unique, and IDs stay small enough for scripts that hold
+            // them in a double.
+            request_id: self.request_seq * self.num_workers as u64 + self.core_id as u64,
             intended_time: request.intended_time,
             sent_time: request.sent_time,
             actual_time: dequeued,
@@ -452,11 +460,11 @@ where
         let executor = self.executor.clone();
         let event_recorder = self.event_recorder.clone();
         let response_tx = self.responses.as_ref().map(|(tx, _)| tx.clone());
-        let tasks = self.tasks.clone();
 
-        self.tasks.spawn(async move {
+        self.tasks.spawn(|key| async move {
             // First of all, so that the wait for the first poll is measured.
             context.dispatch_time = Instant::now();
+            let task = key.started();
 
             let execution = async { executor.execute(&spec, &context).await };
             let result = match catch_panic(execution).await {
@@ -469,7 +477,7 @@ where
                 event_recorder.record(&result);
             }));
             if let Err(payload) = recorded {
-                tasks.fail(payload);
+                task.fail(payload);
                 return;
             }
             outstanding.set(outstanding.get() - 1);

@@ -75,6 +75,10 @@ impl RequestScheduler for PoissonScheduler {
     fn update_rate(&mut self, rps: f64, now: Instant) {
         self.pacer.update_rate(rps, now);
     }
+
+    fn skip_overdue(&mut self, now: Instant) -> u64 {
+        self.pacer.skip_overdue(now)
+    }
 }
 
 /// SplitMix64 finalizer over (seed, worker): neighbouring inputs give

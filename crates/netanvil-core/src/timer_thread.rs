@@ -71,7 +71,12 @@ const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
 
 /// How long the timer may spend on catching up with overdue requests when it is
 /// told to stop. Only reached at rates far beyond what it can dispatch.
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+const STOP_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The same for a rate change. A controller may send one per tick, so this must
+/// be short compared to a tick, or an overloaded timer would never get to its
+/// other commands.
+const RATE_FLUSH_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// The timer thread's channels to one I/O worker.
 pub struct WorkerLink {
@@ -108,7 +113,7 @@ pub fn timer_loop(
         schedulers,
         workers: workers.into_iter().map(Some).collect(),
         heap: BinaryHeap::new(),
-        rate_per_worker: 0.0,
+        rate_per_worker: None,
         stats,
     };
     let end = timer.run(&cmd_rx);
@@ -149,7 +154,7 @@ struct Timer {
     /// Next event per worker. Workers without a pending event have no entry.
     heap: BinaryHeap<Reverse<(Instant, usize)>>,
     /// As of the last rate update.
-    rate_per_worker: f64,
+    rate_per_worker: Option<f64>,
     stats: TimerStats,
 }
 
@@ -239,12 +244,11 @@ impl Timer {
                 let per_worker = rps / self.schedulers.len() as f64;
                 tracing::debug!(total_rps = rps, per_worker, "rate update received");
                 let now = Instant::now();
-                if rps == 0.0 {
-                    // Pausing would forget what is overdue.
-                    self.flush_overdue(now);
-                }
-                if is_valid_rate(per_worker) {
-                    self.rate_per_worker = per_worker;
+                if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
+                    // What is overdue was scheduled at the old rate. Computed at
+                    // the new one, its number would be different.
+                    self.flush_overdue(now, RATE_FLUSH_TIMEOUT);
+                    self.rate_per_worker = Some(per_worker);
                 }
                 for s in &mut self.schedulers {
                     s.update_rate(per_worker, now);
@@ -267,7 +271,7 @@ impl Timer {
                 None
             }
             TimerCommand::Stop => {
-                self.flush_overdue(Instant::now());
+                self.flush_overdue(Instant::now(), STOP_FLUSH_TIMEOUT);
                 Some(End::Stopped)
             }
             TimerCommand::Abort => Some(End::Aborted),
@@ -275,9 +279,9 @@ impl Timer {
     }
 
     /// Dispatch everything that was due before `now`. What cannot be dispatched
-    /// in reasonable time is counted as dropped.
-    fn flush_overdue(&mut self, now: Instant) {
-        let deadline = Instant::now() + FLUSH_TIMEOUT;
+    /// within `timeout` is counted as dropped.
+    fn flush_overdue(&mut self, now: Instant, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         while let Some(&Reverse((t, _))) = self.heap.peek() {
             if t >= now {
                 return;
@@ -287,17 +291,17 @@ impl Timer {
             }
             self.dispatch_next();
         }
-        let skipped: f64 = self
-            .heap
-            .iter()
-            .map(|Reverse((t, _))| now.saturating_duration_since(*t).as_secs_f64())
-            .map(|overdue| (overdue * self.rate_per_worker).ceil())
+        let skipped: u64 = self
+            .schedulers
+            .iter_mut()
+            .zip(&self.workers)
+            .filter(|(_, worker)| worker.is_some())
+            .map(|(scheduler, _)| scheduler.skip_overdue(now))
             .sum();
-        if skipped > 0.0 {
+        self.rebuild_heap();
+        if skipped > 0 {
             tracing::warn!(skipped, "too many overdue requests, dropping the rest");
-            self.stats
-                .dropped
-                .fetch_add(skipped as u64, Ordering::Relaxed);
+            self.stats.dropped.fetch_add(skipped, Ordering::Relaxed);
         }
     }
 

@@ -655,7 +655,7 @@ fn per_core_files_are_independent() {
     recorder_0.record(&make_simple_result(1, 200));
     recorder_0.record(&make_simple_result(2, 200));
 
-    recorder_1.record(&make_simple_result(1_000_000_000 + 1, 404));
+    recorder_1.record(&make_simple_result(3, 404));
 
     drop(recorder_0);
     drop(recorder_1);
@@ -666,7 +666,7 @@ fn per_core_files_are_independent() {
     assert_eq!(total_rows(&batches_0), 2);
     assert_eq!(total_rows(&batches_1), 1);
 
-    // Core IDs are derived from request_id (request_id / 1_000_000_000)
+    // The core is the recorder's; request IDs do not encode it.
     let core_ids_0 = col_u16(&batches_0[0], "core_id");
     assert_eq!(core_ids_0.value(0), 0);
     assert_eq!(core_ids_0.value(1), 0);

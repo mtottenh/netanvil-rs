@@ -1012,6 +1012,10 @@ function response_config()     -- returns { headers = bool, body = bool }: what 
 
 **ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil)
 
+`request_id` is unique, but the cores take turns in one numbering, so on one core
+`ctx.request_id % N` can pick the same target every time. Count with a variable
+of your own to rotate through targets.
+
 **Return table** (shape depends on protocol detected from `--url`):
 
 HTTP (`http://`, `https://`):
@@ -1083,7 +1087,7 @@ like any other failure of `on_response`.
 
   | Offset | Type   | Field        | Description                              |
   |--------|--------|--------------|------------------------------------------|
-  | 0      | u64    | request_id   | Unique request ID (partitioned by core)  |
+  | 0      | u64    | request_id   | Unique request ID; workers take turns, so see core_id for the core  |
   | 8      | u32    | core_id      | Which core is executing (0-based)        |
   | 12     | u8     | flags        | Bit 0: is_sampled, Bit 1: has_session_id |
   | 13     | [u8;3] | _pad         | Alignment padding                        |

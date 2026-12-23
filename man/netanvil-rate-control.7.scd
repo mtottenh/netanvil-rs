@@ -240,15 +240,16 @@ seconds, also for the latency of queues. After an outage during the tuning, it c
 take 5 to 10 minutes. It takes longer the slower the target is. In simulations it
 took:
 
-- up to 5 minutes with a dead time of 15s and a lag of 5s
-- up to 7 minutes (430s) with a dead time of 15s and a lag of 10s
-- up to 8.5 minutes (500s) with a dead time of 5s and a lag of 20s
-- up to 10 minutes with a dead time of 30s and a lag of 5s
+- up to 5.5 minutes with a dead time of 15s and a lag of 5s
+- up to 7.5 minutes with a dead time of 15s and a lag of 10s
+- up to 14 minutes with a dead time of 5s and a lag of 20s, if the metric depends
+  only weakly on the rate
+- up to 12 minutes with a dead time of 30s and a lag of 5s
 
 Make the test longer than that, set _cooldown.feedback_delay_ to the known delay
 to avoid an overshoot, or give the gains explicitly. With gains from a metric
 that varies by 20% from window to window at an interval of 3s, it typically takes
-2 minutes, and up to 7, to follow a capacity that halves or doubles.
+2 to 3 minutes, and up to 11, to follow a capacity that halves or doubles.
 
 ## Policies
 

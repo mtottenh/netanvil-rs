@@ -27,6 +27,9 @@ impl RateController for JumpingRate {
     fn current_rate(&self) -> f64 {
         self.0
     }
+    fn warnings(&self) -> Vec<String> {
+        vec!["a signal was missing".into()]
+    }
 }
 
 /// The far ends of the coordinator's channels, for one worker.
@@ -340,6 +343,13 @@ fn result_of(report: MetricsSnapshot) -> netanvil_core::TestResult {
     fake.thread_exits(None);
     fake.thread_exits(None);
     fake.coordinator.run().unwrap()
+}
+
+#[test]
+fn warnings_about_the_rate_are_notes_of_the_verdict() {
+    let verdict = result_of(snapshot(5)).judge(&[]);
+    assert!(verdict.passed);
+    assert_eq!(verdict.notes, ["a signal was missing"]);
 }
 
 #[test]

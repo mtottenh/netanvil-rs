@@ -24,7 +24,9 @@ pub fn read_answer(status: u16, body: &[u8], field: &str) -> Result<f64, String>
         return Err(format!("the answer has the HTTP status {status}"));
     }
     if body.len() > MAX_SIGNAL_BYTES {
-        return Err(format!("the answer is longer than {MAX_SIGNAL_BYTES} bytes"));
+        return Err(format!(
+            "the answer is longer than {MAX_SIGNAL_BYTES} bytes"
+        ));
     }
     if body.trim_ascii().is_empty() {
         return Err("the answer is empty".into());

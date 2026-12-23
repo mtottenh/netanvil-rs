@@ -253,6 +253,57 @@ fn engine_step_rate_changes_throughput() {
     );
 }
 
+/// Not only when the next window ends, which here is the end of the test.
+#[test]
+fn steps_take_effect_at_their_time() {
+    let secs = Duration::from_secs;
+    let config = TestConfig {
+        duration: secs(3),
+        control_interval: secs(3),
+        rate: RateConfig::Step {
+            steps: vec![(secs(0), 50.0), (secs(1), 500.0), (secs(2), 50.0)],
+        },
+        ..one_second_at(1.0)
+    };
+    let result = run_test(config, |_| MockExecutor::instant()).unwrap();
+    // A delay of 40 ms would be 20 requests.
+    let requests = result.total_requests;
+    assert!((580..=620).contains(&requests), "{requests}");
+    // That is also what is considered to have been due.
+    let achieved = result.saturation.rate_achievement;
+    assert!((0.95..1.05).contains(&achieved), "{achieved}");
+}
+
+#[test]
+fn commands_do_not_wait_for_the_end_of_a_window() {
+    let config = TestConfig {
+        duration: Duration::from_secs(60),
+        control_interval: Duration::from_secs(60),
+        ..one_second_at(0.0)
+    };
+    let (tx, rx) = flume::unbounded();
+    let (ready_tx, ready_rx) = flume::bounded(1);
+    let sender = std::thread::spawn(move || {
+        ready_rx.recv().unwrap();
+        for (rps, millis) in [(100.0, 1000), (0.0, 1000)] {
+            tx.send(WorkerCommand::Hold(netanvil_types::HoldCommand::Hold(rps)))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(millis));
+        }
+        tx.send(WorkerCommand::Stop).unwrap();
+    });
+    let start = std::time::Instant::now();
+    let result = http_test(config, |_| MockExecutor::instant())
+        .external_commands(rx)
+        .ready_signal(ready_tx)
+        .run()
+        .unwrap();
+    sender.join().unwrap();
+    let requests = result.total_requests;
+    assert!((80..=110).contains(&requests), "{requests}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
 // ---------------------------------------------------------------------------
 // Shutdown accounting
 // ---------------------------------------------------------------------------

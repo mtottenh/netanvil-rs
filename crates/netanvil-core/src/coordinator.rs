@@ -300,8 +300,10 @@ impl Coordinator {
         (!missing.is_empty()).then(|| missing.join("; "))
     }
 
-    /// Wait for the next tick, or fail as soon as a thread does. Returns early
-    /// with true if a limit is reached.
+    /// Wait for the next tick, or fail as soon as a thread does. Meanwhile,
+    /// commands and the schedule of the rate controller take effect. Returns
+    /// early with true if a limit is reached, and with false if a command has
+    /// stopped the test.
     fn wait_until(&mut self, deadline: Instant) -> Result<bool> {
         loop {
             let mut wake_at = deadline;
@@ -311,12 +313,27 @@ impl Coordinator {
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
             }
-            self.threads.sleep_until(wake_at)?;
-            if !self.warmup_ended && self.measure_from <= wake_at {
+            if let Some(change) = self.control.next_change() {
+                wake_at = wake_at.min(change);
+            }
+            let commands = self.external_command_rx.as_ref();
+            match self.threads.sleep_until(wake_at, commands)? {
+                Some(Ok(command)) => {
+                    self.handle_external_command(command);
+                    if self.stopped {
+                        return Ok(false);
+                    }
+                }
+                Some(Err(_)) => self.external_command_rx = None,
+                None => {}
+            }
+            self.change_rate();
+            let now = Instant::now();
+            if !self.warmup_ended && self.measure_from <= now {
                 self.warmup_ended = true;
                 self.saturation.end_warmup(&self.timer_handle.stats);
             }
-            if wake_at >= deadline {
+            if now >= deadline {
                 return Ok(false);
             }
             self.collect();
@@ -452,6 +469,17 @@ impl Coordinator {
             }
         };
         let _ = self.timer_handle.command_tx.send(forward);
+    }
+
+    /// Apply a change of the rate that does not depend on measurements.
+    fn change_rate(&mut self) {
+        let previous = self.control.rate();
+        let rps = self.control.update(None);
+        if rps != previous {
+            tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
+            self.saturation.change_target(Instant::now(), rps);
+            self.set_rate(rps);
+        }
     }
 
     /// The timer thread distributes the total rate to the workers.

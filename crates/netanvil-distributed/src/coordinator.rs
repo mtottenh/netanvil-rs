@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::{join, join_all, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
+use netanvil_core::clock::Clock;
 use netanvil_core::control_loop::{override_signals, ControlLoop};
 use netanvil_core::Limits;
 use netanvil_metrics::LatencyHistograms;
@@ -276,7 +277,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let trace = config.control_trace.clone();
         let timing = control_timing(&config);
         let new_controller = move |start| {
-            let clock = netanvil_core::clock::system_clock();
+            let clock = Arc::new(RuntimeClock);
             netanvil_core::build_rate_controller(&rate, &timing, start, clock, trace.as_deref())
         };
         Self {
@@ -731,10 +732,16 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 tracing::info!("test cancelled");
                 return End::Stop;
             }
+            let change = self.control.next_change().map(Instant::from_std);
             tokio::select! {
                 biased;
                 Ok(command) = commands.recv_async() => self.obey(command),
                 _ = tokio::time::sleep_until(end) => return End::TimeUp,
+                _ = tokio::time::sleep_until(change.unwrap_or(end)), if change.is_some() => {
+                    let previous = self.control.rate();
+                    self.control.update(None);
+                    self.send_rates(previous, length / 3).await;
+                }
                 _ = ticker.tick() => {
                     count += 1;
                     self.tick(length, count % heartbeats == 0).await;
@@ -799,6 +806,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         } else {
             self.control.update(None);
         }
+        self.send_rates(previous, limit).await;
+    }
+
+    /// Tell every agent its share of the rate, which was `previous` until now.
+    /// Waits for the answers for up to `limit`.
+    async fn send_rates(&mut self, previous: f64, limit: Duration) {
         let rps = self.control.rate();
         if (rps - previous).abs() > 0.01 {
             tracing::info!(
@@ -1329,6 +1342,15 @@ async fn within<T>(
     tokio::time::timeout(limit, answer)
         .await
         .unwrap_or_else(|_| Err(NodeError::NoAnswer(format!("no answer within {limit:?}"))))
+}
+
+/// The time that the runtime goes by.
+struct RuntimeClock;
+
+impl Clock for RuntimeClock {
+    fn now(&self) -> std::time::Instant {
+        Instant::now().into_std()
+    }
 }
 
 /// What the leader's rate controller has to expect.

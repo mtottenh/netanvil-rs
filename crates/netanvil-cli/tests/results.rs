@@ -411,6 +411,22 @@ fn a_target_that_stops_answering_does_not_pass() {
     }
 }
 
+/// The interval at which measurements are evaluated has nothing to do with it.
+#[test]
+fn steps_take_effect_at_their_time() {
+    let _alone = alone();
+    let server = recording::http();
+    let more = "--rate-mode step --steps 0s:50,1s:500,2s:50 --duration 3s --output json";
+    for args in both_ways(&server, "") {
+        let args = args.replace("--rps 50 --duration 1s", more);
+        let ended = run(&args);
+        assert_eq!(ended.code, 0, "{args}: {}", ended.stderr);
+        // 600, and 50 for each 0.1 s that the changes are late.
+        let requests = ended.json()["total_requests"].as_u64().unwrap();
+        assert!((540..=660).contains(&requests), "{args}: {requests}");
+    }
+}
+
 /// Once as many requests are waiting as the limit allows, the others are not
 /// sent. They must not be forgotten.
 #[test]

@@ -598,6 +598,48 @@ async fn the_clock_starts_when_every_agent_is_ready() {
     assert_eq!(seen.highest_rate(), 100.0);
 }
 
+/// Agents get a new rate when it is due, not when the leader asks how they are
+/// doing. One that does not answer delays that for the others by a second.
+#[tokio::test(start_paused = true)]
+async fn steps_take_effect_at_their_time() {
+    let steps = [(0.0, 50.0), (0.5, 500.0), (2.0, 100.0), (4.2, 200.0)];
+    let rate = netanvil_types::RateConfig::Step {
+        steps: steps.map(|(at, rps)| (secs(at), rps)).into(),
+    };
+    let silent = Fake {
+        silent: 2.5..100.0,
+        ..agent("b")
+    };
+    for (second, delay) in [(agent("b"), 0.0), (silent, 0.8)] {
+        let cluster = Cluster::of(&[agent("a"), second]);
+        let config = TestConfig {
+            rate: rate.clone(),
+            ..config(6)
+        };
+        let addrs = cluster.0.borrow().keys().cloned().collect();
+        let test = TestRef {
+            test_id: "t".into(),
+            leader_id: "l".into(),
+        };
+        let leader = DistributedCoordinator::new(cluster.clone(), addrs, config, test);
+        run(&cluster, leader).await;
+        let a = cluster.get("a");
+        let mut changes: Vec<(f64, f64)> = Vec::new();
+        for (at, rps) in &a.rates {
+            if changes.last().map_or(true, |(_, last)| last != rps) {
+                let at = at.duration_since(a.started.unwrap());
+                changes.push((at.as_secs_f64(), *rps));
+            }
+        }
+        assert_eq!(changes.len(), 4, "{changes:?}");
+        for ((at, rps), (due, total)) in changes.iter().zip(steps) {
+            assert_eq!(*rps, total / 2.0, "{changes:?}");
+            let late = if due > 4.0 { delay } else { 0.0 };
+            assert!((at - due - late).abs() < 0.01, "{changes:?}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_result_has_what_happened_after_the_last_report() {
     let slow = Fake {

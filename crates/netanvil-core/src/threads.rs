@@ -12,8 +12,9 @@ use crate::handle::{ThreadEvent, ThreadExit};
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 pub(crate) struct Threads {
-    /// Reports when a worker or the timer thread ends.
-    events: flume::Receiver<ThreadEvent>,
+    /// Reports when a worker or the timer thread ends. `None` if nobody is left
+    /// who could.
+    events: Option<flume::Receiver<ThreadEvent>>,
     /// Those that have not ended yet.
     running: usize,
     /// When to stop waiting for them. Set once they were told to end.
@@ -23,20 +24,47 @@ pub(crate) struct Threads {
 impl Threads {
     pub fn new(events: flume::Receiver<ThreadEvent>, count: usize) -> Self {
         Self {
-            events,
+            events: Some(events),
             running: count,
             give_up_at: None,
         }
     }
 
-    /// Sleep until `deadline`, or fail as soon as a thread does.
-    pub fn sleep_until(&mut self, deadline: Instant) -> Result<()> {
-        while let Some(exit) = self.next_exit(deadline) {
-            exit_result(&exit)?;
+    /// Sleep until `deadline`, or fail as soon as a thread does. Returns early
+    /// with a command if there is one, and with an error if there cannot be any
+    /// more.
+    pub fn sleep_until<T>(
+        &mut self,
+        deadline: Instant,
+        commands: Option<&flume::Receiver<T>>,
+    ) -> Result<Option<std::result::Result<T, flume::RecvError>>> {
+        enum Wake<T> {
+            Event(std::result::Result<ThreadEvent, flume::RecvError>),
+            Command(std::result::Result<T, flume::RecvError>),
         }
-        // Returns early if all threads have ended.
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        Ok(())
+        loop {
+            if self.events.is_none() && commands.is_none() {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                return Ok(None);
+            }
+            let mut selector = flume::Selector::new();
+            if let Some(events) = &self.events {
+                selector = selector.recv(events, Wake::Event);
+            }
+            if let Some(commands) = commands {
+                selector = selector.recv(commands, Wake::Command);
+            }
+            match selector.wait_deadline(deadline) {
+                Ok(Wake::Command(command)) => return Ok(Some(command)),
+                Ok(Wake::Event(Ok(ThreadEvent::WorkerReady))) => {}
+                Ok(Wake::Event(Ok(ThreadEvent::Exited(exit)))) => {
+                    self.running = self.running.saturating_sub(1);
+                    exit_result(&exit)?;
+                }
+                Ok(Wake::Event(Err(_))) => self.events = None,
+                Err(flume::select::SelectError::Timeout) => return Ok(None),
+            }
+        }
     }
 
     /// Wait until all threads have ended, which can take them `drain_timeout`.
@@ -67,7 +95,7 @@ impl Threads {
     /// The next thread that ends before `deadline`, however it ended.
     fn next_exit(&mut self, deadline: Instant) -> Option<ThreadExit> {
         loop {
-            match self.events.recv_deadline(deadline) {
+            match self.events.as_ref()?.recv_deadline(deadline) {
                 Ok(ThreadEvent::WorkerReady) => {}
                 Ok(ThreadEvent::Exited(exit)) => {
                     self.running = self.running.saturating_sub(1);

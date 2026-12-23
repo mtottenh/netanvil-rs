@@ -72,6 +72,12 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 	(_s_, _ms_, _m_).
 	A rate of 0 pauses the load until the next step.
 
+	The rate changes at these times, whatever *--control-interval* is. With
+	*netanvil-cli-leader*(1), each agent changes its rate when the message of
+	the leader arrives, so that is late by the latency of the network. An
+	agent that does not answer can delay a change for the others by up to a
+	second. One that misses the message gets the next within a few seconds.
+
 # ADAPTIVE MODE
 
 Adaptive mode raises the rate until a constraint objects. Each constraint

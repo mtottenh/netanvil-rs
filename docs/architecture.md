@@ -702,6 +702,24 @@ second signal ends it without waiting, and the agents by their lease. The leader
 daemon does not wait: the agents are free again after the same time, or when the
 daemon is back and stops them before its next test.
 
+**Changes of the rate.** A rate controller with a schedule says when its output
+changes next (`RateController::next_change`). Both coordinators wake up at that time and
+only apply the rate; the window of the measurements goes on. On one node, the
+timer thread has the new rate within about a millisecond. In a cluster, agents do
+not know the schedule: each changes its rate when the request of the leader
+arrives. How late that is depends on:
+
+- the latency of the network, for every change. Agents differ by as much as their
+  latencies do.
+- agents that do not answer. The leader handles one round of requests at a time,
+  and waits at most a third of the time between two reports for the answers. So
+  a change can be late by that, at most a second, for all agents.
+- lost requests. The rate is sent again after each report, so an agent that has
+  missed a change gets it with the next one, normally within 3 seconds.
+
+The start has the same uncertainty: the schedule begins when the leader tells the
+agents to start.
+
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents

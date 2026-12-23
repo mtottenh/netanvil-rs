@@ -2,7 +2,8 @@
 //! exit code says.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::ops::RangeInclusive;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -131,7 +132,7 @@ fn a_test_against_a_dead_server_does_not_pass() {
         let ended = run(&args);
         assert_eq!(ended.code, 3, "{}", ended.stderr);
         let result = ended.json();
-        assert_eq!(result["total_requests"], result["total_errors"]);
+        assert_eq!(result["total_requests"], result["total_errors"], "{result}");
         assert_eq!(result["verdict"]["passed"], false);
     }
 }
@@ -297,7 +298,6 @@ fn arguments_that_would_be_ignored_or_cannot_work_are_wrong() {
             "leader --workers 127.0.0.1:1 --control-interval 999ms".into(),
             "control_interval must be between 1s and 60s",
         ),
-    ] {
         (
             "test --max-requests 0".into(),
             "(--max-requests) must be at least 1; leave it out for no limit",
@@ -311,6 +311,7 @@ fn arguments_that_would_be_ignored_or_cannot_work_are_wrong() {
             "leader --workers 127.0.0.1:1 --max-bytes 0".into(),
             "(--max-bytes) must be",
         ),
+    ] {
         let ended = run(&format!(
             "{command} --url http://{} --output json",
             server.addr
@@ -889,51 +890,70 @@ fn redis_commands_and_passwords_reach_the_server_but_not_the_output() {
     }
 }
 
-/// What arrives on both sides of a proxy.
-#[derive(Default)]
-struct Traffic {
-    connections: AtomicU64,
-    to_server: AtomicU64,
-    to_client: AtomicU64,
-    /// Directions that are not over yet.
-    open: AtomicU64,
+/// What went through a proxy on one connection.
+#[derive(Debug, Default)]
+struct Connection {
+    /// The first bytes from the client.
+    start: Vec<u8>,
+    to_server: u64,
+    to_client: u64,
+    /// Directions that have ended.
+    ended: u8,
 }
 
-fn count(mut from: TcpStream, mut to: TcpStream, bytes: &AtomicU64) {
+type Connections = Arc<Mutex<Vec<Connection>>>;
+
+/// Pass on what arrives, and count it even if the receiver is already gone. A
+/// server may go on without end, so not forever.
+fn pass_on(mut from: TcpStream, mut to: TcpStream, count: impl Fn(&[u8])) {
     let mut buf = vec![0; 64 * 1024];
+    let mut in_vain = 0;
     while let Ok(n @ 1..) = from.read(&mut buf) {
-        bytes.fetch_add(n as u64, SeqCst);
-        if to.write_all(&buf[..n]).is_err() {
+        count(&buf[..n]);
+        if in_vain > 0 || to.write_all(&buf[..n]).is_err() {
+            in_vain += n;
+        }
+        if in_vain > 4 << 20 {
             break;
         }
     }
     let _ = to.shutdown(Shutdown::Write);
 }
 
-fn counting_proxy(server: SocketAddr) -> (SocketAddr, Arc<Traffic>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+fn counting_proxy(server: SocketAddr) -> (SocketAddr, Connections) {
+    // Of this process only. With 127.0.0.1, the port may just have been that of
+    // another server, whose clients would be counted if they still try.
+    let [_, high, middle, low] = std::process::id().to_be_bytes();
+    let own = Ipv4Addr::new(127, high + 1, middle, low);
+    let listener = TcpListener::bind((own, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
-    let traffic = Arc::new(Traffic::default());
-    let seen = traffic.clone();
+    let connections = Connections::default();
+    let all = connections.clone();
     std::thread::spawn(move || {
-        for client in listener.incoming() {
+        for (i, client) in listener.incoming().enumerate() {
             let client = client.unwrap();
             let server = TcpStream::connect(server).unwrap();
-            seen.connections.fetch_add(1, SeqCst);
-            seen.open.fetch_add(2, SeqCst);
+            all.lock().unwrap().push(Connection::default());
             let (client2, server2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-            let (up, down) = (seen.clone(), seen.clone());
+            let (up, down) = (all.clone(), all.clone());
             std::thread::spawn(move || {
-                count(client, server, &up.to_server);
-                up.open.fetch_sub(1, SeqCst);
+                pass_on(client, server, |data| {
+                    let this = &mut up.lock().unwrap()[i];
+                    let missing = 16 - this.start.len();
+                    this.start.extend(data.iter().take(missing));
+                    this.to_server += data.len() as u64;
+                });
+                up.lock().unwrap()[i].ended += 1;
             });
             std::thread::spawn(move || {
-                count(server2, client2, &down.to_client);
-                down.open.fetch_sub(1, SeqCst);
+                pass_on(server2, client2, |data| {
+                    down.lock().unwrap()[i].to_client += data.len() as u64;
+                });
+                down.lock().unwrap()[i].ended += 1;
             });
         }
     });
-    (addr, traffic)
+    (addr, connections)
 }
 
 /// Sizes used to be ignored in some modes, which then transferred nothing. What
@@ -943,8 +963,8 @@ fn as_many_bytes_arrive_as_the_sizes_say() {
     let _alone = alone();
     let server = netanvil_test_servers::tcp::start_tcp_echo();
     let agent = start_agent(None);
-    // Per request: the least and the most that has to arrive at the server and
-    // at the client.
+    // Per request: the least and the most that has to arrive at the server, and
+    // that has to come back.
     for (args, up, down) in [
         ("stream --request-size 3000", 3000..=3000, 0..=0),
         ("stream", 65_535..=65_535, 0..=0),
@@ -955,12 +975,13 @@ fn as_many_bytes_arrive_as_the_sizes_say() {
             500..=500,
         ),
         ("bidir", 65_535..=65_535, 65_535..=65_535),
-        ("maerts", 0..=0, 65_535..=65_535),
+        // The server does not stop after as much as was asked for.
+        ("maerts", 0..=0, 65_535..=u64::MAX),
         ("rr --request-size uniform:100,200", 100..=206, 100..=206),
         ("crr --request-size 7", 7..=7, 7..=7),
     ] {
         for how in ["test".into(), format!("leader --workers {agent}")] {
-            let (addr, traffic) = counting_proxy(server.addr);
+            let (addr, connections) = counting_proxy(server.addr);
             let args = format!(
                 "{how} --url tcp://{addr} --rps 20 --duration 1s --cores 1 --output json \
                  --mode {args}"
@@ -969,24 +990,37 @@ fn as_many_bytes_arrive_as_the_sizes_say() {
             assert_eq!(ended.code, 0, "{args}: {}", ended.stderr);
             let result = ended.json();
             assert_eq!(result["total_errors"], 0, "{args}: {result}");
+            assert_eq!(result["abandoned_requests"], 0, "{args}: {result}");
             let requests = result["total_requests"].as_u64().unwrap();
             assert!(requests > 10, "{args}: {result}");
 
+            let is_right = |bytes: u64, each: &RangeInclusive<u64>| {
+                let most = each.end().saturating_mul(requests);
+                (each.start() * requests..=most).contains(&bytes)
+            };
+            let is_complete = |connections: &[Connection]| {
+                let sum = |bytes: fn(&Connection) -> u64| connections.iter().map(bytes).sum();
+                // Each connection begins with a header of 10 bytes.
+                connections
+                    .iter()
+                    .all(|c| c.ended == 2 && c.start.starts_with(&[0xF0, 10]))
+                    && is_right(sum(|c| c.to_server - 10), &up)
+                    && is_right(sum(|c| c.to_client), &down)
+            };
             // An agent closes its connections a moment after the result.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while traffic.open.load(SeqCst) > 0 && std::time::Instant::now() < deadline {
+            loop {
+                let connections = connections.lock().unwrap();
+                if is_complete(&connections) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{args}: {requests} requests with {up:?} bytes up and {down:?} down, but \
+                     {connections:?}"
+                );
+                drop(connections);
                 std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            // At the start of a connection is a header.
-            let headers = 10 * traffic.connections.load(SeqCst);
-            let sent = traffic.to_server.load(SeqCst) - headers;
-            let received = traffic.to_client.load(SeqCst);
-            let expected = up.start() * requests..=up.end() * requests;
-            assert!(expected.contains(&sent), "{args}: {sent}, not {expected:?}");
-            let least = down.start() * requests;
-            assert!(received >= least, "{args}: {received}, not {least}");
-            if *down.end() == 0 {
-                assert_eq!(received, 0, "{args}");
             }
         }
     }

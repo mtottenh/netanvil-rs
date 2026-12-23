@@ -50,6 +50,8 @@ impl Server {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
+                // Like real servers. Otherwise answers can wait 40 ms for an ACK.
+                tcp.set_nodelay(true).unwrap();
                 let number = accepted.fetch_add(1, Ordering::SeqCst);
                 let seen = seen.clone();
                 tokio::spawn(async move {

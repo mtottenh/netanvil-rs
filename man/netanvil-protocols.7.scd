@@ -206,12 +206,12 @@ The number of requests that can wait for a reply is limited by the number of
 sockets (see *--udp-max-sockets*) and by *--max-in-flight*. To make room for
 others when there are too many, a request may be given up once a request sent
 *--udp-loss-timeout* later has been answered, and it has waited well beyond the
-usual time, because its own reply is then unlikely to come. This is a client-side error. Whether such a datagram was lost is
-not known, so packet loss is shown as a range: from none of them to all of them. A
-server that is slow but answers in order is never cut off. While a server does
-not answer at all, a request is given up now and then to notice when it comes
-back: one per *--udp-loss-timeout*, or up to 16 if the server usually answers
-fast.
+usual time, because its own reply is then unlikely to come. This is a client-side
+error. Whether such a datagram was lost is not known, so packet loss is shown as a
+range: from none of them to all of them. A server that is slow but answers in
+order is not cut off. While a server does not answer at all, a request is given up
+now and then to notice when it comes back: one per *--udp-loss-timeout*, or up to
+16 if the server usually answers fast.
 
 When all sockets are taken, further requests wait for one, and the wait is part
 of their latency. They fail with a client-side error after twice the

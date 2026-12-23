@@ -112,6 +112,9 @@ enum Commands {
         test: Box<test_args::TestArgs>,
 
         #[command(flatten)]
+        _cpus: cpu_args::NoCpuArgs,
+
+        #[command(flatten)]
         output: output::OutputArgs,
 
         #[command(flatten)]
@@ -300,6 +303,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
         Commands::Leader {
             workers,
             test,
+            _cpus: _,
             output,
             agents,
             allow_unencrypted_target_key,
@@ -368,6 +372,8 @@ mod tests {
             ("test", &["output"][..]),
             ("test", &["api_port", "api_token_file"]),
             ("test", &["cpu_layout"]),
+            // Only to say where it belongs.
+            ("leader", &["cpu_layout"]),
             ("leader", &["output"]),
             ("leader", &["workers", "tls_ca", "tls_cert", "tls_key"]),
             (
@@ -386,7 +392,7 @@ mod tests {
         let count = |name| options(cli.find_subcommand(name).unwrap()).len() - shared.len();
         assert_eq!(
             (count("test"), count("leader")),
-            (4, 9),
+            (4, 10),
             "a new option of its own?"
         );
     }

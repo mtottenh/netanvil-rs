@@ -28,7 +28,7 @@ pub fn run(
     if api_port.is_none() {
         api_token.check_unused().map_err(Failure::usage)?;
     }
-    cpus.apply().map_err(Failure::usage)?;
+    cpus.apply(config.num_cores).map_err(Failure::usage)?;
     describe(&config);
 
     let criteria = config.criteria.clone();

@@ -148,12 +148,12 @@ the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
 
 ### Threads and CPUs
 
-`netanvil-topology` reads from `/sys/devices/system` which CPUs are threads of one
-physical core, and which last-level cache (usually L3), NUMA domain, socket and
-kind each core belongs to. Linux and `numactl` call a NUMA domain a *node*. Kinds
-of cores differ in speed, like the performance and efficiency cores of a laptop.
-There is no order between these groups: some servers have several L3 caches in a
-NUMA domain, others several NUMA domains on one L3 cache.
+`netanvil-topology` reads from `/sys/devices` which CPUs are threads of one physical
+core, and which last-level cache (usually L3), NUMA domain, socket and kind each
+core belongs to. Linux and `numactl` call a NUMA domain a *node*. Kinds of cores
+differ in speed, like the performance and efficiency cores of a laptop. There is no
+order between these groups: some servers have several L3 caches in a NUMA domain,
+others several NUMA domains on one L3 cache.
 
 `placement.rs` decides from this what runs where. It only assigns CPUs that the
 process may use (its affinity mask):
@@ -206,8 +206,10 @@ CPU layout: timer=0:workers=1-8:coordinator=9
 ```
 
 The first line has the format of `--cpu-layout`, which replaces the layout for all
-tests of a process. It is not part of the test configuration, because it is about
-one machine, not about the test. A layout that is not possible is an error.
+tests of a process. A layout that is not possible is an error. It is not part of
+the test configuration, because it is about one machine, not about the test. So
+`test` and `agent` have this option, and `leader` says that it belongs to the
+agents.
 
 If it is not known which CPUs share a core, each counts as one and the order is
 numeric, because most machines number the second threads last. Anything else that

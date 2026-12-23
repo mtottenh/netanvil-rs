@@ -63,9 +63,10 @@ see *AUTHENTICATION*.
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before
 	starting workers. Shields timer and I/O worker cores from scheduling
-	noise by moving other processes to the CPU of the coordinator. Requires
-	CAP_SYS_NICE for cross-process migration. Recommended on production
-	load-test hosts where consistent latency measurements matter.
+	noise by moving other processes to the CPU of the coordinator. If there is
+	a *--cpu-layout*, it has to have one. Requires CAP_SYS_NICE for
+	cross-process migration. Recommended on production load-test hosts where
+	consistent latency measurements matter.
 
 *--artifact-dir* _DIR_
 	Directory in which submitted tests may create files, which is created if

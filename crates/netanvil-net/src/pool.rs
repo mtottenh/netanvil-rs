@@ -887,6 +887,22 @@ mod tests {
         }
     }
 
+    /// The same if the connection was in use, and a request waits that needs
+    /// another kind.
+    #[compio::test]
+    async fn a_connection_of_another_kind_is_closed_before_its_slot_is_used() {
+        let (pool, shared) = pool(1);
+        shared.slow_close.set(true);
+        let lease = open(&pool, "a", Conn::new(1, &shared));
+        let mut other = pin!(pool.acquire(&"a2"));
+        assert!(poll(other.as_mut()).is_pending());
+        lease.release();
+        assert!(poll(other.as_mut()).is_pending());
+        assert_eq!((shared.alive.get(), pool.open()), (1, 1));
+        assert!(matches!(other.await, Checkout::Vacant(_)));
+        assert_eq!(shared.alive.get(), 0);
+    }
+
     #[compio::test]
     async fn slot_is_free_once_the_connection_is_really_closed() {
         let (pool, shared) = pool(1);

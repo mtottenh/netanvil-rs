@@ -124,11 +124,15 @@ a separate unbounded channel per worker, so an overloaded worker cannot block
 the timer thread.
 
 Each **I/O worker** runs a compio event loop. On receiving a request, it calls
-the generator, applies the transformer, then spawns a compio task to execute the
-request and record metrics. Generation and transformation are synchronous (run on
-the event loop); execution and recording are async (run as `!Send` tasks on the
-same core). Hundreds of requests can be in-flight concurrently on a single core
-without blocking the event loop.
+the generator, applies the transformer, then gives the request to a compio task,
+which executes it and records its metrics. A task that is done waits for another
+request, so there are as many as requests were in flight at once. Generation and
+transformation are synchronous (run on the event loop); execution and recording
+are async (run as `!Send` tasks on the same core). Hundreds of requests can be
+in-flight concurrently on a single core without blocking the event loop. The
+kernel does not interrupt the worker for every finished operation; it hands over
+the results when the worker asks for more, which it does all the time
+(`coop_taskrun`, from Linux 5.19).
 
 The worker starts requests in small batches and gives way to the runtime after
 each. It takes no further requests until all tasks of the last batch have run.
@@ -319,7 +323,7 @@ are recorded as one hour and counted.
 All four traits are defined in `netanvil-types`. They are `!Send` (except
 `RequestScheduler`, which must be `Send` because schedulers are created on the
 main thread and moved to the timer thread). The traits use `&self` with
-interior mutability where shared across spawned tasks (executor, metrics) and
+interior mutability where shared across request tasks (executor, metrics) and
 `&mut self` where owned exclusively (generator).
 
 ## Rate control

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use http::HeaderName;
 use netanvil_types::config::{DnsMode, HttpVersion, TlsClientConfig};
+use netanvil_types::ConnectionPolicy;
 
 use crate::connect::{load_tls, TlsSetup};
 use crate::executor::HttpExecutor;
@@ -23,9 +24,11 @@ pub struct HttpConfig {
     ///
     /// HTTP/2 requests share a single connection per target.
     pub max_connections: usize,
-    /// Open a connection for every request, and leave it open and unused
-    /// afterwards until the executor is dropped or the server closes it.
-    pub abandon_connections: bool,
+    /// How many requests a connection carries. With `NoReuse`, connections stay
+    /// open until the executor is dropped or the server closes them.
+    ///
+    /// A request that has a `Connection: close` header is always the last.
+    pub connection_policy: ConnectionPolicy,
     /// Which addresses of a host name to use, and in which order.
     pub dns_mode: Option<DnsMode>,
     pub http_version: HttpVersion,
@@ -42,7 +45,7 @@ impl Default for HttpConfig {
             request_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(5),
             max_connections: 0,
-            abandon_connections: false,
+            connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,
             http_version: HttpVersion::default(),
             bandwidth_bps: None,

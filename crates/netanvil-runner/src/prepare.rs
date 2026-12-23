@@ -194,7 +194,7 @@ fn connection_limits(config: &TestConfig) -> (usize, usize) {
 /// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for
 /// what a plugin leaves out; without a plugin, `native` makes the generator.
 fn prepare_socket<S, G, T, E>(
-    mut config: TestConfig,
+    config: TestConfig,
     options: S::Config,
     native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
     transformer: impl Fn() -> T + Send + Sync + 'static,
@@ -206,10 +206,6 @@ where
     T: RequestTransformer<Spec = S> + 'static,
     E: RequestExecutor<Spec = S> + 'static,
 {
-    // The threshold classifies HTTP status codes. These protocols report
-    // failures as errors and have no such codes.
-    config.error_status_threshold = 0;
-
     let generators: GenericGeneratorFactory<S> = match &config.plugin {
         Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?.factory,
         None => {

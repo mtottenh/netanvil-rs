@@ -173,11 +173,7 @@ pub fn run(
     }
 
     let info = info.context("the test is not known any more")?;
-    let error = match info.status {
-        // The signal came too late to change anything.
-        TestStatus::Completed => None,
-        _ => info.error.map(|error| explain(&error, is_open)),
-    };
+    let error = info.error.map(|error| explain(&error, is_open));
     let error = match error {
         // Whoever stopped the test needs to know what else went wrong.
         Some(error) if was_interrupted.get() => {

@@ -90,15 +90,23 @@ The following rate-mode flags are documented in full in
 	- _latency-pN_ and _service-time-pN_: any percentile, such as
 	  _latency-p99.9_, in milliseconds. The service time does not include the
 	  time that a request waited inside of the client.
-	- _error-rate_: percent of the completed requests
+	- _error-rate_: failed requests in percent of all that were due and not
+	  dropped
 	- _rps_: completed requests per second
 	- _throughput-send_, _throughput-recv_: in Mbps
 	- _requests_, _successful-requests_, _failed-requests_, _timeouts_,
 	  _dropped-requests_, _abandoned-requests_, _generator-errors_: numbers
 
-	A criterion about something that was not measured is not met, for example
-	about the latency if no request succeeded. At least one successful request
-	is always required.
+	Requests that were abandoned at the end of the test or that the plugin
+	did not generate have failed, like those with an error.
+
+	Latencies are those of successful requests. A request that got no answer
+	counts as slower than any of them: with 2% of these, there is no
+	_latency-p99_, and a criterion about it is not met. Requests that the
+	target turned down, with an error or by refusing the connection, only
+	count for _error-rate_.
+
+	At least one successful request is always required.
 
 *--warmup* _DURATION_
 	Time at the beginning that does not count towards the result. Default:
@@ -106,9 +114,10 @@ The following rate-mode flags are documented in full in
 
 *--max-requests* _N_, *--max-errors* _N_, *--max-refused* _N_, *--max-bytes* _N_
 	Stop the test before the end of *--duration* after this many requests,
-	errors, failed attempts to connect, or received bytes. They are checked
-	when the rate is adjusted, so there can be more. This does not make the
-	test fail; use *--require* for that.
+	errors, failed attempts to connect, or received bytes. The number of
+	requests is exact. The others are checked while requests are in flight, so
+	there can be more. This does not make the test fail; use *--require* for
+	that.
 
 *--drain-timeout* _DURATION_
 	How long to wait for in-flight requests at the end of the test.
@@ -126,10 +135,8 @@ Summary:
 	*--target-key*, *--target-sni*, *--target-insecure*,
 	*--target-ciphers*, *--target-no-resumption*
 
-	*HTTP, TCP and Redis*: *--max-connections*
-
-	*HTTP and TCP*: *--connection-policy*, *--persistent-ratio*,
-	*--conn-lifetime*
+	*HTTP, TCP and Redis*: *--max-connections*, *--connection-policy*,
+	*--persistent-ratio*, *--conn-lifetime*
 
 	*HTTP, TCP and UDP*: *--payload*, *--payload-hex*, *--payload-file*
 
@@ -146,7 +153,7 @@ Summary:
 	*--redis-password-file*
 
 An option that has no effect on the test is an error, for example one for another
-protocol than that of the target.
+protocol than that of the target, unless it is given with its default value.
 
 # OBSERVABILITY OPTIONS
 
@@ -171,7 +178,8 @@ protocol than that of the target.
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
 	_events\_core\_N.arrow_ for post-test statistical analysis. If the disk
-	cannot keep up, events are left out, and the results say how many.
+	cannot keep up, events are left out. The results then say how many, and
+	the command ends with status 1.
 
 *--event-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of requests to include in the event log. Default:
@@ -184,7 +192,8 @@ protocol than that of the target.
 
 *--control-trace* _FILE_
 	Record per-tick controller decisions to a JSONL file (adaptive mode
-	only). See *netanvil-rate-control*(7).
+	only). See *netanvil-rate-control*(7). If it cannot be written
+	completely, the command ends with status 1.
 
 # EXIT STATUS
 

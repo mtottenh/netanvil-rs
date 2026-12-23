@@ -103,10 +103,8 @@ Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 	*--target-key*, *--target-sni*, *--target-insecure*,
 	*--target-ciphers*, *--target-no-resumption*
 
-	*HTTP, TCP and Redis*: *--max-connections*
-
-	*HTTP and TCP*: *--connection-policy*, *--persistent-ratio*,
-	*--conn-lifetime*
+	*HTTP, TCP and Redis*: *--max-connections*, *--connection-policy*,
+	*--persistent-ratio*, *--conn-lifetime*
 
 	*HTTP, TCP and UDP*: *--payload*, *--payload-hex*, *--payload-file*
 
@@ -123,7 +121,7 @@ Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 	*--redis-password-file*
 
 An option that has no effect on the test is an error, for example one for another
-protocol than that of the target.
+protocol than that of the target, unless it is given with its default value.
 
 # EXTERNAL METRICS
 

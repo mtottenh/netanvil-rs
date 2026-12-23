@@ -57,7 +57,8 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 *--rate-config* _FILE_
 	Load a complete rate configuration from a JSON file. The file should
 	contain a serialized *RateConfig::Adaptive* object. Used with *--rate-mode
-	adaptive*, together with no other rate flag. Use for complex
+	adaptive* and the _Adaptive_ configuration only, together with no other
+	rate flag. Use for complex
 	constraint arrangements that are tedious to express on the command line.
 	Unknown fields and values that make no sense are errors.
 
@@ -275,7 +276,8 @@ the new limit after a sudden loss of capacity.
 # EXTERNAL SIGNALS
 
 The controller can consume signals from HTTP response headers as an additional
-metric source.
+metric source. A limit or setpoint for a signal that nothing provides is an
+error. With *--api-port*, it is only a warning, as the signal can be pushed.
 
 *--response-signal* _SPEC_ (repeatable)
 	Extract a numeric value from a response header. Format: _Name_ or

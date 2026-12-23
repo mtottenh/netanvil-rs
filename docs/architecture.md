@@ -797,8 +797,9 @@ argument reaches and that is not on a short list of exceptions with the reason.
 **Options without effect are errors.** An option that does not apply to the
 protocol, the rate mode or the connection policy of the test is refused, since
 the test would otherwise not be the one that was asked for. What the
-configuration alone shows is checked by `TestConfig::validate` for everybody. A
-default value that was given explicitly is only visible in the arguments.
+configuration alone shows is checked by `TestConfig::validate` for everybody.
+An explicit default value is accepted, as scripts write them out and it is what
+happens anyway.
 
 **Secrets.** The password for Redis comes from a file or the environment, not from
 an argument, which other users of the machine could see. A leader daemon keeps
@@ -813,11 +814,20 @@ configuration, but unlike the constraints of the rate controller they do not
 influence the load. They are evaluated once, on the final result without the
 warmup: by the CLI for a local test and by the leader, over all nodes, for a
 distributed one. The verdict is part of the result. Every test has the additional
-criterion that at least one request succeeded. A criterion about something that
-was not measured, such as the latency when no request succeeded, is not met.
+criterion that at least one request succeeded.
+
+A target that hangs must not pass for a fast one. So requests without an answer
+are failures, whether they timed out, were given up, or were still waiting when
+the drain timeout expired. They are also slower than any percentile. This is the
+rule that the rate controller uses, `Outcome::latency_evidence`: a percentile that
+lies among them has no value, and a criterion without a value is not met.
+Requests that the target turned down only do this if nothing else happened, and
+those that the client did not issue never.
 
 Whether a test ran and whether it passed are different questions. A test that
-lost an agent has failed, whatever its verdict is. The exit codes of `test` and
+lost an agent, was stopped, or lost records of its event log or control trace is
+not the one that was asked for. Its result has an `error`, and it has not passed,
+whatever the criteria say. The exit codes of `test` and
 `leader` are:
 
 | Code | Meaning |

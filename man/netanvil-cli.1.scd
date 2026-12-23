@@ -71,11 +71,13 @@ document, also if the arguments are wrong or the test cannot run. In addition to
 the measurements it has:
 
 *verdict*
-	Whether the test was completed and has _passed_, and the _criteria_ with the measured
-	_actual_ values. Missing if there is no result.
+	Whether the test was completed and has _passed_, and the _criteria_ with
+	the measured _actual_ values. If there is none, _reason_ says why. Missing
+	if there is no result.
 
 *error*
-	Why the test could not be started or completed. Missing if it was.
+	Why the test could not be started, or why the result is not complete.
+	Missing if there is no such problem.
 
 A process that is ended by a signal writes nothing.
 
@@ -88,7 +90,8 @@ A process that is ended by a signal writes nothing.
 *1*
 	The test could not be started or completed, or the result could not be
 	written. If there is a result, it is not that of the test that was asked
-	for, for example because an agent was lost.
+	for, for example because an agent was lost, the test was stopped, or the
+	event log or control trace has gaps.
 
 *2*
 	The arguments or the configuration are wrong. Nothing was sent to the

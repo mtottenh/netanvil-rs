@@ -5,6 +5,13 @@ something are not listed.
 
 ## Unreleased
 
+**Agents, leader daemons and control APIs need a token or certificates to listen on
+a network.** Without either, they only accept connections from the same machine, so
+a cluster that was started without these does not find its agents any more. Give
+agents and leader the same `--agent-token-file`, or use mTLS. The leader daemon
+and control API have `--api-token-file`. To go on without either, start agents with
+`--allow-unauthenticated-remote-control`.
+
 ### Scripts that use `test` or `leader`
 
 - **Text results go to stdout.** They used to go to stderr. JSON results stay on
@@ -15,6 +22,10 @@ something are not listed.
 - **There are more exit codes**: 2 for wrong arguments or a wrong configuration,
   which used to be 1, and 3 for a test that did not meet its criteria.
 - **A test in which no request succeeded ends with 3.** It used to end with 0.
+- **A test that was stopped through its control API ends with 1**, and so does one
+  whose event log or control trace could not be written completely.
+- The time limit for UDP and DNS requests is 5 seconds unless `--timeout` or
+  `request_timeout` says something else. It was 30 seconds.
 - With `--output json`, there is a document even if the test could not run. It
   then only has an `error`. All results have a new field `verdict`, and those of
   tests that failed have an `error`.
@@ -28,17 +39,31 @@ something are not listed.
 | `--rate-mode ramp` | `--rate-mode adaptive`, which takes the same `--ramp-*` options |
 | `--pid-min-rps`, `--pid-max-rps`, `--pid-autotune-duration` | `--min-rps`, `--max-rps`, `--autotune-duration`. The old names still work |
 | `--pid-constraint` | `--limit`. The old name still works, and now has an effect |
+| `--rate-config FILE` without `--rate-mode` | The same with `--rate-mode adaptive`. The file was ignored. It has to contain an `Adaptive` configuration |
+| `--url host:port`, without a scheme | Add `http://`. Other protocols always needed a scheme |
+| `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. All requests failed. Redis takes `--redis-password-file` |
 | `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
 
 These were ignored and are errors now:
 
 - Options for another protocol than that of the target, such as `--method` with
-  `tcp://` or `--payload` with `dns://`, even with their default values.
+  `tcp://` or `--payload` with `dns://`. With their default value, they are
+  accepted.
 - Options for another rate mode, such as `--latency-limit` without `--rate-mode
   adaptive`, `--rps` with `--rate-mode step`, or any of them with `--rate-config`.
 - `--persistent-ratio` and `--conn-lifetime` without `--connection-policy mixed`,
   `--delimiter` without `--framing delimiter`, and options that describe requests
   together with a plugin that generates them.
+- `--plugin-type` without `--plugin`, and `--event-sample-rate` without
+  `--event-log-dir`.
+- Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
+  other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
+  `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
+  `maerts`, and `--error-rate` other than with `rr` and `crr`.
+- `--target-*` without an `https://` target or a plugin.
+- `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
+  limit of one's own that takes their place.
+- A limit or setpoint for an `external:` signal that nothing provides.
 - More than one of `--payload`, `--payload-hex` and `--payload-file`.
 
 These were ignored and have an effect now:
@@ -47,7 +72,8 @@ These were ignored and have an effect now:
 - `--delimiter` of `leader`.
 
 `--mode stream`, `maerts` and `bidir` without a size and payload transfer 65,535
-bytes per request instead of none.
+bytes per request instead of none. The modes `echo`, `rr` and `crr` without a
+payload and size are errors, as such a test would transfer nothing.
 
 HTTP methods in lower case, such as `--method get`, are errors. They were sent as
 they are, and `get` is not `GET` for a server.
@@ -56,6 +82,10 @@ they are, and `get` is not `GET` for a server.
 
 - The errors above also apply to JSON: `TestConfig` and `TestSpec` with options that
   the protocol does not have are refused.
+- Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
+  leader and `netanvil-cli test` do.
+- The leader daemon removes passwords and private keys from the tests that older
+  releases have stored.
 - Queued tests that contain a password or a private key fail if the leader daemon
   is restarted, as those are no longer stored.
 - Leader and agents have to be of the same release.

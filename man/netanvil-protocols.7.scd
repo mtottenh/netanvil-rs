@@ -200,21 +200,28 @@ of its own and only cost throughput.
 	Bytes to receive per request, in all modes but *echo* and *stream*.
 	Default: the request size, or _65535_ for *maerts*.
 
+	With a plugin, the default request size is that of the payload it
+	generates. As this is not known in advance, *rr* and *crr* need
+	*--response-size* or *--request-size*, and *bidir* reads _65535_ bytes.
+
+	A test that would neither send nor receive anything is an error.
+
 	In *rr* mode with sizes that vary, each request carries a 6-byte prefix
 	with its sizes, which requires a *netanvil-test-server*(1) of the same or
 	a later version. An older one is reported as such.
 
 *--no-response*
-	Fire-and-forget: don't wait for a response. Useful for UDP or TCP write
-	benchmarks.
+	Fire-and-forget: don't wait for a response. For UDP, and for TCP in
+	*echo* mode.
 
 *--latency-us* _MICROSECONDS_
 	Request server-side latency injection (requires v2 protocol header
 	support on the server). The server inserts a delay before each response.
+	For the modes *rr*, *crr* and *maerts*.
 
 *--error-rate* _PER_10000_
 	Request server-side error injection rate. The server truncates responses
-	at this rate, causing client-side errors.
+	at this rate, causing client-side errors. For the modes *rr* and *crr*.
 
 # UDP OPTIONS
 
@@ -258,8 +265,9 @@ than 3000 lost datagrams per second and core. Lower *--udp-loss-timeout* or rais
 
 *--udp-loss-timeout* _DURATION_
 	How long a request can count on getting its reply when there is no room
-	for others.
-	Default: _1s_.
+	for others. Default: _1s_.
+
+The last two are for _raw_ matching of requests that expect a reply.
 
 # DNS OPTIONS
 

@@ -4,7 +4,10 @@
 //! a test exactly as the CLI does. This crate owns the lifecycle of the test
 //! and the authentication of clients, nothing protocol-specific.
 
+mod cluster;
 pub mod identity;
+mod lifecycle;
+mod progress;
 pub mod server;
 
 pub use identity::{CertExtractingAcceptor, ClientIdentity, SanVerifierLayer};

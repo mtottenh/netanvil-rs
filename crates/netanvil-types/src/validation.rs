@@ -98,6 +98,15 @@ impl TestConfig {
             if d > MAX_DURATION {
                 return fail(format!("warmup_duration is too large: {d:?}"));
             }
+            if !d.is_zero() && d >= self.duration {
+                return fail(format!(
+                    "warmup_duration of {d:?} leaves nothing to measure in a test of {:?}",
+                    self.duration
+                ));
+            }
+        }
+        if self.external_metrics_url.is_some() != self.external_metrics_field.is_some() {
+            return fail("external_metrics_url and external_metrics_field must be given together");
         }
         self.validate_connections()?;
 
@@ -449,6 +458,10 @@ mod tests {
             "control_interval",
         );
         rejects(with(|c| c.num_cores = 100_000), "num_cores");
+        rejects(
+            with(|c| c.warmup_duration = Some(c.duration)),
+            "nothing to measure",
+        );
         let static_rate = |rps| with(|c| c.rate = RateConfig::Static { rps });
         let steps = |rps| {
             with(|c| {
@@ -491,6 +504,38 @@ mod tests {
             with(|c| c.health_sample_rate = f64::NAN),
             "health_sample_rate",
         );
+    }
+
+    #[test]
+    fn external_metrics_need_a_url_and_a_field() {
+        let given = |url: bool, field: bool| {
+            with(|c| {
+                c.external_metrics_url = url.then(|| "http://127.0.0.1/load".into());
+                c.external_metrics_field = field.then(|| "load".into());
+            })
+        };
+        assert!(given(true, true).is_ok());
+        rejects(given(true, false), "external_metrics_field");
+        rejects(given(false, true), "external_metrics_url");
+    }
+
+    #[test]
+    fn plugin_source_is_compact_in_json() {
+        let source: Vec<u8> = (0..=255).cycle().take(30_000).collect();
+        let plugin = PluginConfig {
+            plugin_type: PluginType::Wasm,
+            source: source.clone(),
+        };
+        let json = serde_json::to_string(&plugin).unwrap();
+        assert!(json.len() < source.len() * 3 / 2, "{}", json.len());
+        let read = |json: &str| serde_json::from_str::<PluginConfig>(json);
+        assert_eq!(read(&json).unwrap().source, source);
+        let array = r#"{"plugin_type": "Lua", "source": [97, 98]}"#;
+        assert_eq!(read(array).unwrap().source, b"ab");
+        for bad in [r#""a b""#, "[256]", "5"] {
+            let json = format!(r#"{{"plugin_type": "Lua", "source": {bad}}}"#);
+            assert!(read(&json).is_err(), "{bad}");
+        }
     }
 
     #[test]

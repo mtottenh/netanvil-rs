@@ -4,6 +4,7 @@
 mod common;
 
 use std::future::Future;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -102,8 +103,7 @@ async fn burst(executor: &HttpExecutor, spec: &HttpRequestSpec, n: usize) -> Vec
     join_all((0..n).map(|_| send(executor, spec.clone()))).await
 }
 
-/// The first requests are sent before the server's limit is known, so it
-/// refuses most of them. Later, others wait while the connection ends.
+/// Most requests wait for a stream while the connection ends.
 #[test]
 fn requests_wait_for_streams_across_connections() {
     let answer = |_, reply| async {
@@ -132,22 +132,78 @@ fn requests_wait_for_streams_across_connections() {
     }
 }
 
+/// Sending again adds to the load of a server that has too much of it.
 #[test]
-fn a_server_that_always_declines_is_an_error_that_says_so() {
+fn a_server_that_always_refuses_gets_few_more_requests() {
     let server = Server::new(10, usize::MAX, |_, mut reply| async move {
         reply.send_reset(Reason::REFUSED_STREAM);
     });
+    let start = std::time::Instant::now();
     block_on(async {
-        let result = send(&executor(20_000), get(server.url())).await;
-        match result.error {
-            Some(ExecutionError::Http(e)) => {
-                assert!(e.contains("declined the request 33 times"), "{e}");
-                assert!(e.contains("refused"), "{e}");
+        for result in burst(&executor(20_000), &get(server.url()), 50).await {
+            match result.error {
+                Some(ExecutionError::Http(e)) => {
+                    assert!(e.contains("declined the request repeatedly"), "{e}");
+                    assert!(e.contains("refused"), "{e}");
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
         }
     });
     assert_eq!(server.accepted(), 1);
+    assert_eq!(server.seen.lock().unwrap().len(), 3 * 50);
+    assert!(start.elapsed() >= Duration::from_millis(110));
+}
+
+/// Unknown until the server has said it, but then it was never exceeded.
+#[test]
+fn a_new_connection_does_not_exceed_the_stream_limit() {
+    let server = Server::new(3, usize::MAX, |_, reply| async {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        ok(reply).await
+    });
+    block_on(async {
+        let start = std::time::Instant::now();
+        let results = burst(&executor(20_000), &get(server.url()), 90).await;
+        results.iter().for_each(assert_ok);
+        // One at a time would take longer than three.
+        assert!(start.elapsed() < Duration::from_secs(5));
+    });
+    assert_eq!(server.seen.lock().unwrap().len(), 90);
+}
+
+/// Only the end of a healthy connection proves that a request was not
+/// processed. One that reports an error may have ended all requests.
+#[test]
+fn requests_are_only_repeated_after_a_connection_without_errors() {
+    const ENHANCE_YOUR_CALM: u8 = 11;
+    for (code, is_repeated) in [(0, true), (ENHANCE_YOUR_CALM, false)] {
+        let server = raw_server(move |_, mut stream| {
+            let settings = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+            // GOAWAY; the last stream that was processed is 0, so none.
+            let mut goaway = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            goaway[16] = code;
+            let mut buf = [0; 4096];
+            let mut received = Vec::new();
+            stream.write_all(&settings).unwrap();
+            // The frame that opens the first stream: HEADERS, END_STREAM and
+            // END_HEADERS.
+            while !received.windows(6).any(|w| w == [1, 5, 0, 0, 0, 1]) {
+                match stream.read(&mut buf).unwrap() {
+                    0 => return,
+                    n => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            stream.write_all(&goaway).unwrap();
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        block_on(async {
+            let result = send(&executor(5000), get(server.url())).await;
+            let error = result.error.unwrap().to_string();
+            assert_eq!(error.contains("repeatedly"), is_repeated, "{error}");
+        });
+        assert_eq!(server.accepted(), if is_repeated { 33 } else { 1 });
+    }
 }
 
 /// Other resets may come after the server acted on the request.

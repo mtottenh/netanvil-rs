@@ -112,6 +112,21 @@ handshake fails.
 	HTTP status codes >= this value count as errors. _0_ = transport errors
 	only. Default: _400_.
 
+Details of what counts as a failure, and what is counted:
+
+- A response may arrive before the request is sent completely, for example a
+  413. The request is then a success. The rest of its body is still sent for
+  250 ms, and then the connection is closed. What is sent after the response
+  counts towards the bytes sent of the next request on that connection, if there
+  is one.
+- A response without a length ends with the connection. Over TLS, the server
+  must announce that with close_notify, or the response counts as cut off.
+- A request that an HTTP/2 server did not process, because it ended the
+  connection, is sent again on another one, up to 32 times. One that it refuses
+  (REFUSED_STREAM) is sent again twice, after 10 and 100 ms, so such a server
+  can see up to three times the configured rate. The time all of this takes is
+  part of the latency.
+
 # TCP OPTIONS
 
 TCP targets (_tcp://HOST:PORT_) use the payload and framing system described

@@ -1,5 +1,6 @@
 //! End-to-end: a `TestConfig` goes in, and the servers record what was sent.
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use arrow_array::{Array, BooleanArray};
@@ -9,9 +10,17 @@ use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     ConnectionConfig, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginType,
-    ProtocolConfig, RateConfig, RedisProtocolConfig, TcpFraming, TcpProtocolConfig, TcpTestMode,
-    TestConfig, UdpProtocolConfig, ValueDistribution,
+    ProtocolConfig, RateConfig, RedisProtocolConfig, Result, TcpFraming, TcpProtocolConfig,
+    TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
 };
+
+/// Tests that generate load run one at a time: they expect every request to be
+/// answered in time, and timer threads with real-time priority may all be pinned
+/// to the same core.
+fn alone() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn config(targets: &[String], protocol: Option<ProtocolConfig>) -> TestConfig {
     TestConfig {
@@ -66,6 +75,7 @@ fn url(server: &Recording, scheme: &str) -> String {
 /// Every protocol, natively and with a plugin that names no target.
 #[test]
 fn http_native_and_plugin() {
+    let _alone = alone();
     let server = recording::http();
     let base = config(&[format!("{}/native", url(&server, "http"))], None);
     run_clean(TestConfig {
@@ -104,6 +114,7 @@ fn http_native_and_plugin() {
 
 #[test]
 fn tcp_native_and_plugin() {
+    let _alone = alone();
     let options = TcpProtocolConfig {
         payload: b"native".to_vec(),
         framing: TcpFraming::LengthPrefixed { width: 2 },
@@ -129,6 +140,7 @@ fn tcp_native_and_plugin() {
 
 #[test]
 fn tcp_plugin_uses_the_configured_mode() {
+    let _alone = alone();
     let server = netanvil_test_servers::tcp::start_tcp_echo();
     let options = TcpProtocolConfig {
         mode: TcpTestMode::RR,
@@ -151,6 +163,7 @@ fn tcp_plugin_uses_the_configured_mode() {
 
 #[test]
 fn udp_native_and_plugin() {
+    let _alone = alone();
     let server = recording::udp_echo();
     let options = UdpProtocolConfig {
         payload: b"native".to_vec(),
@@ -171,6 +184,7 @@ fn udp_native_and_plugin() {
 
 #[test]
 fn dns_native_and_plugin() {
+    let _alone = alone();
     let server = recording::dns();
     let options = DnsProtocolConfig {
         domains: vec!["a.example".into(), "b.example".into()],
@@ -196,6 +210,7 @@ fn dns_native_and_plugin() {
 
 #[test]
 fn redis_native_and_plugin() {
+    let _alone = alone();
     let server = recording::redis();
     let options = RedisProtocolConfig {
         password: Some("secret".into()),
@@ -237,6 +252,7 @@ fn wasm_module(output: &[u8]) -> String {
 
 #[test]
 fn wasm_plugin_reaches_the_configured_or_its_own_target() {
+    let _alone = alone();
     // The wire form of a UDP request: payload bytes, optional payload text.
     let request = (Vec::<u8>::new(), Some("from wasm"));
     let configured = recording::udp_echo();
@@ -266,6 +282,7 @@ fn wasm_plugin_reaches_the_configured_or_its_own_target() {
 #[cfg(feature = "v8")]
 #[test]
 fn js_plugin_reaches_the_configured_target() {
+    let _alone = alone();
     let server = recording::redis();
     run_clean(TestConfig {
         plugin: plugin(
@@ -282,6 +299,7 @@ fn js_plugin_reaches_the_configured_target() {
 
 #[test]
 fn plugin_requests_alternate_between_targets() {
+    let _alone = alone();
     let servers = [recording::dns(), recording::dns()];
     run_clean(TestConfig {
         plugin: lua("{ query_name = 'x' }"),
@@ -299,6 +317,7 @@ fn plugin_requests_alternate_between_targets() {
 
 #[test]
 fn plugin_target_wins_over_the_configured_one() {
+    let _alone = alone();
     let configured = recording::tcp_echo();
     let own = recording::tcp_echo();
     run_clean(TestConfig {
@@ -317,6 +336,7 @@ fn plugin_target_wins_over_the_configured_one() {
 
 #[test]
 fn host_name_targets_resolve() {
+    let _alone = alone();
     let server = recording::tcp_echo();
     let options = TcpProtocolConfig {
         payload: b"x".to_vec(),
@@ -330,9 +350,8 @@ fn host_name_targets_resolve() {
 }
 
 /// Runs a plugin whose `generate()` fails on every `period`-th call against
-/// each protocol, and checks that the failures reach no server and are kept
-/// apart from the requests that were sent.
-fn failing_generate(period: u64) {
+/// each protocol.
+fn failing_generate(period: u64, check: impl Fn(&str, &Recording, Result<TestResult>)) {
     let good = [
         (recording::tcp_echo(), "tcp", "{ payload = 'x' }"),
         (recording::udp_echo(), "udp", "{ payload = 'x' }"),
@@ -372,25 +391,59 @@ fn failing_generate(period: u64) {
                 ..config(&[url(&server, scheme)], protocol)
             },
             Hooks::default(),
-        )
-        .unwrap();
-        let (sent, failed) = (result.total_requests, result.generator_errors);
-        assert!(failed > 0, "{scheme}");
-        assert_eq!(failed, (sent + failed) / period, "{scheme}");
-        assert_eq!(result.total_errors, 0, "{scheme}");
-        assert_eq!(server.requests().len() as u64, sent, "{scheme}");
-        assert!(server.distinct().len() <= 1, "{scheme}");
+        );
+        check(scheme, &server, result);
     }
 }
 
 #[test]
-fn a_generator_that_always_fails_sends_nothing() {
-    failing_generate(1);
+fn a_test_in_which_the_generator_always_fails_has_failed() {
+    let _alone = alone();
+    failing_generate(1, |scheme, server, result| {
+        let error = result.expect_err(scheme).to_string();
+        assert!(error.contains("no request was sent"), "{scheme}: {error}");
+        assert!(server.requests().is_empty(), "{scheme}");
+    });
+}
+
+/// The failures reach no server and are kept apart from what was sent.
+#[test]
+fn generator_failures_do_not_disturb_the_other_requests() {
+    let _alone = alone();
+    failing_generate(2, |scheme, server, result| {
+        let result = result.unwrap();
+        let (sent, failed) = (result.total_requests, result.generator_errors);
+        assert!(failed > 0, "{scheme}");
+        assert_eq!(failed, (sent + failed) / 2, "{scheme}");
+        assert_eq!(result.total_errors, 0, "{scheme}");
+        assert_eq!(server.requests().len() as u64, sent, "{scheme}");
+        assert!(server.distinct().len() <= 1, "{scheme}");
+    });
 }
 
 #[test]
-fn generator_failures_do_not_disturb_the_other_requests() {
-    failing_generate(2);
+fn generator_errors_count_towards_the_error_limit() {
+    let _alone = alone();
+    let server = recording::http();
+    let script = "local n, target = 0
+        function init(targets) target = targets[1] end
+        function generate(ctx)
+            n = n + 1
+            if n > 5 then error('boom') end
+            return { method = 'GET', url = target }
+        end";
+    let result = run(
+        TestConfig {
+            duration: Duration::from_secs(60),
+            autostop_threshold: Some(5),
+            plugin: plugin(PluginType::Lua, script),
+            ..config(&[url(&server, "http")], None)
+        },
+        Hooks::default(),
+    )
+    .unwrap();
+    assert!(result.duration < Duration::from_secs(30), "{result:?}");
+    assert_eq!(result.total_errors, 0);
 }
 
 #[test]
@@ -469,6 +522,7 @@ fn unusable_configurations_are_rejected_before_the_start() {
 /// differently when each core loads its own copy.
 #[test]
 fn a_plugin_that_fails_to_load_on_a_core_fails_the_test() {
+    let _alone = alone();
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let script = format!(
@@ -491,6 +545,7 @@ fn a_plugin_that_fails_to_load_on_a_core_fails_the_test() {
 
 #[test]
 fn a_rejected_test_never_signals_readiness() {
+    let _alone = alone();
     let (tx, rx) = flume::bounded(1);
     let bad = TestConfig {
         plugin: lua("{"),
@@ -502,6 +557,7 @@ fn a_rejected_test_never_signals_readiness() {
 
 #[test]
 fn event_log_names_the_protocol() {
+    let _alone = alone();
     let server = recording::udp_echo();
     let dir = tempfile::tempdir().unwrap();
     run_clean(TestConfig {
@@ -522,6 +578,7 @@ fn event_log_names_the_protocol() {
 /// The log and the results classify status codes by the same threshold.
 #[test]
 fn event_log_uses_the_configured_error_threshold() {
+    let _alone = alone();
     let server = recording::http(); // always answers 200
     for (threshold, is_error) in [(200, true), (201, false)] {
         let dir = tempfile::tempdir().unwrap();
@@ -553,6 +610,7 @@ fn event_log_uses_the_configured_error_threshold() {
 /// accept what validation accepts.
 #[test]
 fn http_targets_may_need_normalization() {
+    let _alone = alone();
     for bandwidth_limit_bps in [None, Some(1_000_000_000)] {
         let server = recording::http();
         // Full-width digits, which mean 127.
@@ -570,6 +628,7 @@ fn http_targets_may_need_normalization() {
 
 #[test]
 fn hooks_connect_the_caller_to_the_test() {
+    let _alone = alone();
     let server = recording::http();
     let (command_tx, command_rx) = flume::unbounded();
     let (ready_tx, ready_rx) = flume::bounded(1);
@@ -599,4 +658,127 @@ fn hooks_connect_the_caller_to_the_test() {
     assert_eq!(ready_rx.recv(), Ok(()));
     let seen: Vec<_> = seen_rx.drain().collect();
     assert!(seen.contains(&"signals") && seen.contains(&"progress"));
+}
+
+#[test]
+fn a_ready_test_waits_for_the_go_ahead() {
+    let _alone = alone();
+    let server = recording::http();
+    let start = |gate, commands| {
+        let test = config(&[url(&server, "http")], None);
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let run = std::thread::spawn(move || {
+            let hooks = Hooks::new()
+                .ready(ready_tx)
+                .start_gate(gate)
+                .commands(commands);
+            run(test, hooks)
+        });
+        ready_rx.recv().unwrap();
+        run
+    };
+
+    // Closing the gate or stopping the test: no load.
+    let (gate_tx, gate_rx) = flume::bounded(1);
+    let cancelled = start(gate_rx, flume::unbounded().1);
+    drop(gate_tx);
+    let error = cancelled.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("cancelled before it started"), "{error}");
+    let (_gate_tx, gate_rx) = flume::bounded(1);
+    let (command_tx, command_rx) = flume::unbounded();
+    let stopped = start(gate_rx, command_rx);
+    command_tx.send(WorkerCommand::Stop).unwrap();
+    let error = stopped.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("stopped before"), "{error}");
+    assert!(server.requests().is_empty());
+
+    let (gate_tx, gate_rx) = flume::bounded(1);
+    let started = start(gate_rx, flume::unbounded().1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(server.requests().is_empty(), "load before the go-ahead");
+    gate_tx.send(()).unwrap();
+    let result = started.join().unwrap().unwrap();
+    // The wait is not part of the test.
+    assert!(result.total_requests >= 8, "{result:?}");
+    assert!(result.duration <= Duration::from_secs(1));
+}
+
+#[test]
+fn windows_and_final_histograms_agree_with_the_totals() {
+    let _alone = alone();
+    let server = recording::http();
+    let (window_tx, window_rx) = flume::unbounded();
+    let (drain_tx, drain_rx) = flume::bounded(1);
+    let hooks = Hooks::new()
+        .on_window(move |window, measured| {
+            let _ = window_tx.send((
+                window.total_requests(),
+                window.histogram().len(),
+                measured.total_requests(),
+            ));
+        })
+        .on_drain(move || drain_tx.send(()).unwrap());
+    let result = run(config(&[url(&server, "http")], None), hooks).unwrap();
+    assert_eq!(drain_rx.try_recv(), Ok(()));
+    let histograms = &result.histograms;
+    assert_eq!(histograms.response_time.len(), result.total_requests);
+    assert_eq!(histograms.service_time.len(), result.total_requests);
+    let windows: Vec<_> = window_rx.drain().collect();
+    assert!(!windows.is_empty());
+    let mut seen = 0;
+    for (requests, samples, measured) in windows {
+        assert_eq!(requests, samples);
+        seen += requests;
+        assert_eq!(measured, seen, "there is no warmup");
+    }
+    assert!(seen > 0 && seen <= result.total_requests);
+}
+
+/// The threshold is about HTTP status codes. A DNS response code is reported in
+/// the same field, but means something else.
+#[test]
+fn the_http_error_threshold_does_not_apply_to_other_protocols() {
+    let _alone = alone();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = format!("dns://{}", socket.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut packet = [0; 512];
+        while let Ok((n, from)) = socket.recv_from(&mut packet) {
+            packet[2] |= 0x80; // a response
+            packet[3] = 5; // refused
+            let _ = socket.send_to(&packet[..n], from);
+        }
+    });
+    let options = DnsProtocolConfig {
+        domains: vec!["a.example".into()],
+        ..Default::default()
+    };
+    run_clean(TestConfig {
+        error_status_threshold: 5,
+        ..config(&[target], Some(ProtocolConfig::Dns(options)))
+    });
+}
+
+/// The rate controller has to tell a target that hangs from an idle one.
+#[test]
+fn requests_in_flight_are_known_while_nothing_completes() {
+    let _alone = alone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    let (seen_tx, seen_rx) = flume::unbounded();
+    let hooks = Hooks::new().on_progress(move |update| {
+        let window = &update.window;
+        let _ = seen_tx.send((window.in_flight, window.latency_p99_ns));
+    });
+    let hanging = TestConfig {
+        duration: Duration::from_secs(2),
+        drain_timeout: Some(Duration::from_millis(100)),
+        rate: RateConfig::Static { rps: 50.0 },
+        ..config(&[target], None)
+    };
+    run(hanging, hooks).unwrap();
+    let (in_flight, latency) = seen_rx.drain().last().unwrap();
+    assert!(in_flight.unwrap() > 20, "{in_flight:?}");
+    assert_eq!(latency, None);
 }

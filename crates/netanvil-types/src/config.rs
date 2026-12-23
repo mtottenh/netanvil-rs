@@ -102,7 +102,7 @@ pub struct TestConfig {
     /// TLS configuration for load traffic connections to the target.
     /// When set, all HTTPS connections use the specified client certs,
     /// verification settings, SNI, and cipher preferences.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::tls_client")]
     pub tls_client: Option<TlsClientConfig>,
     /// Stop when cumulative bytes received reaches this threshold.
     #[serde(default)]
@@ -403,6 +403,8 @@ pub struct PluginConfig {
     /// Which plugin runtime to use.
     pub plugin_type: PluginType,
     /// Plugin source: script text (for Lua/hybrid) or WASM binary bytes.
+    /// Base64 text in JSON; an array of numbers is accepted as well.
+    #[serde(with = "crate::parse::base64_string")]
     pub source: Vec<u8>,
 }
 
@@ -636,7 +638,7 @@ pub struct ConnectionConfig {
     pub connection_policy: ConnectionPolicy,
     /// Which addresses of an HTTP target to connect to, and in which order.
     /// When unset, all of them, in the order of the resolver.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::dns_mode")]
     pub dns_mode: Option<DnsMode>,
     /// Maximum concurrent in-flight requests per I/O core. When at capacity,
     /// new requests are dropped (not queued) and counted as in-flight drops.
@@ -832,30 +834,30 @@ pub enum ConnectionPolicy {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TlsClientConfig {
     /// Client certificate (leaf + optional chain).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::text")]
     pub client_cert: Option<String>,
     /// Client private key (PKCS#1, PKCS#8 or SEC1).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::text")]
     pub client_key: Option<String>,
     /// CA certificate for server verification. When set with
     /// `verify_server: true`, only this CA is trusted.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::text")]
     pub ca_cert: Option<String>,
     /// Whether to verify the server's certificate. Default: true.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "without_values::boolean")]
     pub verify_server: bool,
     /// Name to send as SNI and to expect in the server's certificate,
     /// instead of the host of the URL. The Host header is not affected.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::text")]
     pub sni_override: Option<String>,
     /// OpenSSL-style cipher string. Filters rustls cipher suites to
     /// only those matching. Only modern AEAD suites are available;
     /// legacy ciphers (RC4, DES, CBC) will produce an error.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::text")]
     pub cipher_list: Option<String>,
     /// Disable TLS session resumption. When true, every connection
     /// performs a full handshake (equivalent to legacy `-ctxreset 0`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "without_values::boolean")]
     pub disable_session_resumption: bool,
 }
 
@@ -871,6 +873,69 @@ impl Default for TlsClientConfig {
             cipher_list: None,
             disable_session_resumption: false,
         }
+    }
+}
+
+/// Reads settings that someone may confuse with a private key. serde's errors
+/// quote what they do not expect, and an agent sends them back.
+mod without_values {
+    use super::{DnsMode, TlsClientConfig};
+    use serde::de::value::MapAccessDeserializer;
+    use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
+
+    fn read<'de, D, T>(deserializer: D, expected: &str) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        T::deserialize(deserializer).map_err(|_| unexpected(expected))
+    }
+
+    fn unexpected<E: Error>(expected: &str) -> E {
+        E::custom(format_args!("invalid value, expected {expected}"))
+    }
+
+    pub fn boolean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        read(deserializer, "true or false")
+    }
+
+    pub fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+        read(deserializer, "a string")
+    }
+
+    pub fn dns_mode<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DnsMode>, D::Error> {
+        read(deserializer, "V4, V6, PreferV4 or PreferV6")
+    }
+
+    /// The errors of the fields are kept.
+    pub fn tls_client<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<TlsClientConfig>, D::Error> {
+        struct Settings;
+
+        impl<'de> Visitor<'de> for Settings {
+            type Value = Option<TlsClientConfig>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("TLS settings")
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                Err(unexpected("an object"))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                TlsClientConfig::deserialize(MapAccessDeserializer::new(map)).map(Some)
+            }
+        }
+
+        deserializer.deserialize_any(Settings)
     }
 }
 
@@ -1666,6 +1731,53 @@ mod tests {
             .unwrap()
             .remove("max_connections_per_core");
         assert_eq!(limit(&json), None);
+    }
+
+    /// A key can end up in any field.
+    #[test]
+    fn errors_about_tls_settings_do_not_repeat_values() {
+        let read = |tls: serde_json::Value, dns_mode: serde_json::Value| {
+            let mut json = serde_json::to_value(TestConfig::default()).unwrap();
+            json["tls_client"] = tls;
+            json["connections"]["dns_mode"] = dns_mode;
+            serde_json::from_str::<TestConfig>(&json.to_string()).map_err(|e| e.to_string())
+        };
+        let null = serde_json::Value::Null;
+        let key = "MIIEvQIBADANBgkqhkiG9w0B";
+        for (tls, dns_mode, expected) in [
+            (key.into(), null.clone(), "expected an object"),
+            (
+                serde_json::json!({"verify_server": key}),
+                null.clone(),
+                "true or false",
+            ),
+            (
+                serde_json::json!({"disable_session_resumption": key}),
+                null.clone(),
+                "true or false",
+            ),
+            (
+                serde_json::json!({"client_key": 12345678}),
+                null.clone(),
+                "expected a string",
+            ),
+            (null.clone(), key.into(), "expected V4"),
+        ] {
+            let error = read(tls, dns_mode).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("line 1 column"), "{error}");
+            assert!(
+                !error.contains(&key[..8]) && !error.contains("12345678"),
+                "{error}"
+            );
+        }
+        assert!(read(null.clone(), "V6".into())
+            .unwrap()
+            .tls_client
+            .is_none());
+        let tls = serde_json::json!({"cipher_list": "a", "verify_server": false});
+        let config = read(tls, null).unwrap();
+        assert!(matches!(config.tls_client, Some(tls) if !tls.verify_server));
     }
 
     #[test]

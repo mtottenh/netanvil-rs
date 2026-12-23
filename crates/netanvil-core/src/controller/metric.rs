@@ -110,7 +110,15 @@ fn internal(
         InternalMetric::LatencyP50 => latency_ms(ctx, s.latency_p50_ns, 0.50, evidence),
         InternalMetric::LatencyP90 => latency_ms(ctx, s.latency_p90_ns, 0.90, evidence),
         InternalMetric::LatencyP99 => latency_ms(ctx, s.latency_p99_ns, 0.99, evidence),
-        InternalMetric::ErrorRate => fraction(s.error_rate * total, total, 100.0),
+        InternalMetric::ErrorRate => {
+            // A request that could not be generated was due and failed.
+            let ungenerated = s.generator_errors as f64;
+            fraction(
+                s.error_rate * total + ungenerated,
+                total + ungenerated,
+                100.0,
+            )
+        }
         InternalMetric::TimeoutFraction => fraction(s.timeout_count as f64, total, 1.0),
         InternalMetric::InFlightDropFraction => {
             let attempted = ctx.rate * s.window_duration.as_secs_f64();
@@ -162,6 +170,25 @@ mod tests {
             },
             limit,
         )
+    }
+
+    #[test]
+    fn requests_that_cannot_be_generated_are_errors() {
+        let error_rate = |total_requests, generator_errors| {
+            let summary = MetricsSummary {
+                total_requests,
+                error_rate: 0.5,
+                generator_errors,
+                ..Default::default()
+            };
+            read(
+                MetricRef::Internal(InternalMetric::ErrorRate),
+                summary,
+                None,
+            )
+        };
+        assert_eq!(error_rate(100, 100), Reading::Value(75.0));
+        assert_eq!(error_rate(0, 100), Reading::Value(100.0));
     }
 
     #[test]

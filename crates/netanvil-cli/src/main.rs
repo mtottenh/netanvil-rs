@@ -453,6 +453,17 @@ enum Commands {
         #[arg(long, default_value = "30s")]
         timeout: String,
 
+        /// How long to wait for in-flight requests at the end of the test.
+        /// Default: slightly more than --timeout, at most 10s.
+        #[arg(long)]
+        drain_timeout: Option<String>,
+
+        /// Maximum concurrent requests per core of each agent: "auto",
+        /// "unlimited" or a number. Requests beyond the limit are dropped and
+        /// counted. Auto allows for the rate and timeout, between 1024 and 4096.
+        #[arg(long, default_value = "auto")]
+        max_in_flight: netanvil_types::InFlightCap,
+
         /// Headers to add to every request
         #[arg(long = "header", short = 'H', num_args = 1)]
         headers: Vec<String>,
@@ -848,6 +859,8 @@ fn main() -> Result<()> {
             pid_autotune_duration,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             external_metrics_url,
@@ -904,6 +917,8 @@ fn main() -> Result<()> {
             pid_autotune_duration,
             cores,
             timeout,
+            drain_timeout,
+            max_in_flight,
             headers,
             error_threshold,
             external_metrics_url,

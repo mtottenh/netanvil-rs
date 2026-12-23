@@ -57,9 +57,9 @@ pub(crate) fn declined(e: &hyper::Error) -> Option<Declined> {
 }
 
 /// The server kept refusing to process the request.
-pub(crate) fn declined_repeatedly(times: u32, last: &ExecutionError) -> ExecutionError {
+pub(crate) fn declined_repeatedly(last: &ExecutionError) -> ExecutionError {
     ExecutionError::Http(format!(
-        "the server declined the request {times} times without processing it, last with: {last}"
+        "the server declined the request repeatedly without processing it, last with: {last}"
     ))
 }
 

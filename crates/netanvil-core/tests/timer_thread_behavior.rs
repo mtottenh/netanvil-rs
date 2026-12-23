@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use netanvil_core::timer_thread::{self, TimerStats, WorkerLink, FIRE_CHANNEL_CAPACITY};
 use netanvil_core::ConstantRateScheduler;
 use netanvil_core::PoissonScheduler;
-use netanvil_core::{ScheduledRequest, TimerCommand, WorkerControl};
+use netanvil_core::{ScheduledRequest, SendPermit, TimerCommand, WorkerControl};
 use netanvil_types::RequestScheduler;
 
 struct TestTimer {
@@ -604,6 +604,15 @@ fn run_scheduler(
     commands: Vec<TimerCommand>,
     capacity: usize,
 ) -> (usize, u64) {
+    run_with_permit(scheduler, commands, capacity, None)
+}
+
+fn run_with_permit(
+    scheduler: ConstantRateScheduler,
+    commands: Vec<TimerCommand>,
+    capacity: usize,
+    permit: Option<SendPermit>,
+) -> (usize, u64) {
     let (fire_tx, fire_rx) = flume::bounded(capacity);
     let (control_tx, _control_rx) = flume::unbounded();
     let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -615,7 +624,8 @@ fn run_scheduler(
         fire_tx,
         control_tx,
     };
-    timer_thread::timer_loop(vec![Box::new(scheduler)], vec![link], cmd_rx, stats.clone());
+    let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(scheduler)];
+    timer_thread::timer_loop_with_permit(schedulers, vec![link], cmd_rx, stats.clone(), permit);
     let dropped = stats.dropped.load(std::sync::atomic::Ordering::Relaxed);
     (fire_rx.drain().count(), dropped)
 }
@@ -688,4 +698,38 @@ fn requests_after_the_end_of_the_schedule_are_not_counted_as_dropped() {
     let scheduler = ConstantRateScheduler::new(1e9, start, Some(second));
     let (_, dropped) = run_scheduler(scheduler, vec![TimerCommand::Stop], 10);
     assert!((0.99e9..1.01e9).contains(&(dropped as f64)), "{dropped}");
+}
+
+/// As after a suspension of the process: a second of requests is overdue.
+#[test]
+fn overdue_requests_are_not_sent_without_permission() {
+    let second = Duration::from_secs(1);
+    let overdue = || ConstantRateScheduler::new(100.0, Instant::now() - second, Some(second));
+    for commands in [
+        vec![],
+        vec![TimerCommand::UpdateRate(5.0)],
+        vec![TimerCommand::Stop],
+    ] {
+        let expired = SendPermit::until(Instant::now());
+        let (sent, dropped) = run_with_permit(overdue(), commands.clone(), 1000, Some(expired));
+        assert_eq!((sent, dropped), (0, 100));
+
+        let valid = SendPermit::until(Instant::now() + 60 * second);
+        let (sent, dropped) = run_with_permit(overdue(), commands, 1000, Some(valid));
+        assert_eq!(sent as u64 + dropped, 100);
+        assert!(sent > 0);
+    }
+}
+
+#[test]
+fn sending_ends_when_the_permit_does() {
+    let start = Instant::now();
+    let permit = SendPermit::until(start + Duration::from_millis(100));
+    permit.extend(start + Duration::from_millis(300));
+    // Does not shorten it.
+    permit.extend(start + Duration::from_millis(200));
+    let scheduler = ConstantRateScheduler::new(100.0, start, None);
+    let (sent, _) = run_with_permit(scheduler, vec![], 1000, Some(permit));
+    assert!((28..=31).contains(&sent), "{sent}");
+    assert!(start.elapsed() >= Duration::from_millis(290));
 }

@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
-use netanvil_metrics::AggregateMetrics;
+use netanvil_metrics::{AggregateMetrics, LatencyHistograms};
 use netanvil_types::{
     MetricsSnapshot, MetricsSummary, NetAnvilError, RateController, RateDecision, Result,
     SaturationAssessment, SaturationInfo,
@@ -202,6 +202,10 @@ pub struct Coordinator {
     start_time: Instant,
     /// Optional callback invoked each tick with live progress.
     on_progress: Option<crate::ProgressCallback>,
+    /// Receives the measurements of each tick, before `on_progress`.
+    on_window: Option<crate::WindowCallback>,
+    /// Called when the wait for outstanding requests begins.
+    on_drain: Option<Box<dyn FnOnce()>>,
     /// Optional external command channel (from API server, distributed leader, etc.).
     /// Drained each tick; commands converted to TimerCommands and forwarded.
     external_command_rx: Option<flume::Receiver<WorkerCommand>>,
@@ -220,7 +224,7 @@ pub struct Coordinator {
     last_timer_dropped: u64,
     /// Stop after this many total requests.
     max_requests: Option<u64>,
-    /// Stop if cumulative errors exceed this.
+    /// Stop if this many requests failed, or could not be generated.
     autostop_threshold: Option<u64>,
     /// Stop if cumulative refused connections exceed this.
     refusestop_threshold: Option<u64>,
@@ -297,6 +301,8 @@ impl Coordinator {
             control_interval,
             start_time,
             on_progress: None,
+            on_window: None,
+            on_drain: None,
             external_command_rx: None,
             stopped: false,
             hold_state: netanvil_types::HoldState::Released,
@@ -355,6 +361,17 @@ impl Coordinator {
     /// Set a callback that receives live progress updates each tick.
     pub fn on_progress(&mut self, f: impl FnMut(&ProgressUpdate) + 'static) {
         self.on_progress = Some(Box::new(f));
+    }
+
+    /// Set a callback that receives what was measured in each tick, and what was
+    /// measured since the end of the warmup.
+    pub fn on_window(&mut self, f: impl FnMut(&AggregateMetrics, &AggregateMetrics) + 'static) {
+        self.on_window = Some(Box::new(f));
+    }
+
+    /// Set a callback for the moment when no more requests are sent.
+    pub fn on_drain(&mut self, f: impl FnOnce() + 'static) {
+        self.on_drain = Some(Box::new(f));
     }
 
     /// Set an external command channel. Commands received here are forwarded
@@ -457,8 +474,18 @@ impl Coordinator {
         );
 
         self.stop_workers();
+        if let Some(callback) = self.on_drain.take() {
+            callback();
+        }
         self.await_drain()?;
-        Ok(self.collect_final_metrics(measured_time))
+        let result = self.collect_final_metrics(measured_time);
+        if result.generated_nothing() {
+            return Err(NetAnvilError::Engine(format!(
+                "no request was sent: the generator failed all {} times",
+                result.generator_errors
+            )));
+        }
+        Ok(result)
     }
 
     /// Sleep until `deadline`, or fail as soon as a thread does.
@@ -627,6 +654,10 @@ impl Coordinator {
 
         // Distribute to workers via timer thread
         self.distribute_rate(decision.target_rps);
+
+        if let Some(callback) = &mut self.on_window {
+            callback(&self.tick_aggregate, &self.total_aggregate);
+        }
 
         // Emit progress update
         if let Some(ref mut callback) = self.on_progress {
@@ -824,9 +855,11 @@ impl Coordinator {
             }
         }
         if let Some(threshold) = self.autostop_threshold {
-            if self.total_aggregate.total_errors() >= threshold {
+            let generator_errors = self.total_aggregate.generator_errors();
+            if self.total_aggregate.total_errors() + generator_errors >= threshold {
                 tracing::warn!(
                     errors = self.total_aggregate.total_errors(),
+                    generator_errors,
                     threshold,
                     "autostop: error threshold exceeded"
                 );
@@ -909,6 +942,7 @@ impl Coordinator {
             service_time_p90: Duration::from_nanos(service.value_at_quantile(0.90)),
             service_time_p99: Duration::from_nanos(service.value_at_quantile(0.99)),
             service_time_max: Duration::from_nanos(service.max()),
+            timeouts: self.total_aggregate.timeout_count(),
             abandoned_requests: self.total_aggregate.abandoned_requests(),
             packets_sent,
             packets_received,
@@ -924,6 +958,10 @@ impl Coordinator {
             throughput_send_mbps: bytes_sent as f64 * 8.0 / secs / 1_000_000.0,
             throughput_recv_mbps: bytes_received as f64 * 8.0 / secs / 1_000_000.0,
             saturation,
+            histograms: LatencyHistograms {
+                response_time: hist.clone(),
+                service_time: service.clone(),
+            },
         }
     }
 }

@@ -58,6 +58,16 @@ pub struct TestResult {
     /// Requests that were sent or queued, but had no outcome when the drain
     /// timeout expired. Not part of `total_requests`.
     pub abandoned_requests: u64,
+    /// Datagrams sent in UDP and DNS tests. 0 for other protocols.
+    pub packets_sent: u64,
+    /// Datagrams that were answered.
+    pub packets_received: u64,
+    /// Datagrams whose reply did not arrive within the request timeout, or
+    /// until the drain timeout expired. The latter also count as abandoned
+    /// requests, but not as errors. Unlike `packets_sent`, this does not
+    /// include datagrams nobody expected a reply to, or that a test without a
+    /// drain left unanswered.
+    pub packets_lost: u64,
     pub request_rate: f64,
     /// `None` if no request has completed.
     pub error_rate: Option<f64>,
@@ -106,7 +116,7 @@ impl TestResult {
             total_requests: counts.requests,
             total_errors: counts.errors,
             generator_errors: counts.generator_errors,
-            duration: duration,
+            duration,
             latency_p50: response(0.50),
             latency_p90: response(0.90),
             latency_p99: response(0.99),
@@ -122,6 +132,9 @@ impl TestResult {
             broken: counts.broken(),
             client_errors: counts.client_errors,
             abandoned_requests: total.abandoned_requests(),
+            packets_sent: counts.packets_sent,
+            packets_received: counts.packets_received,
+            packets_lost: counts.packets_lost,
             request_rate: counts.requests as f64 / secs,
             error_rate: counts.error_rate(),
             total_bytes_sent: counts.bytes_sent,

@@ -380,7 +380,12 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
 
     fn snapshot(&self) -> MetricsSnapshot {
         let now = Instant::now();
-        let pkt_deltas = self.packet_source.take_packet_deltas();
+        let packets = self.packet_source.take_packet_deltas();
+        self.update_counts(|counts| {
+            counts.packets_sent += packets.sent;
+            counts.packets_received += packets.received;
+            counts.packets_lost += packets.lost;
+        });
 
         let spare = self.spares.borrow_mut().pop();
         let window = self
@@ -428,9 +433,6 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             tcp_rtt_max_us: tcp_snap.rtt_max_us,
             tcp_segments_sent: tcp_snap.segments_sent,
             tcp_retransmits: tcp_snap.retransmits,
-            packets_sent: pkt_deltas.sent,
-            packets_received: pkt_deltas.received,
-            packets_lost: pkt_deltas.lost,
             // Stamped by the I/O worker before sending, like some of the counts.
             in_flight_count: 0,
             in_flight_capacity: 0,

@@ -46,9 +46,6 @@ pub struct AggregateMetrics {
     tcp_segments_sent: u64,
     tcp_retransmits: u64,
     // Protocol-level packet tracking (composable: sum)
-    packets_sent: u64,
-    packets_received: u64,
-    packets_lost: u64,
     // Requests without an outcome (composable: sum)
     abandoned_requests: u64,
 }
@@ -83,9 +80,6 @@ impl AggregateMetrics {
             tcp_rtt_max_us: 0,
             tcp_segments_sent: 0,
             tcp_retransmits: 0,
-            packets_sent: 0,
-            packets_received: 0,
-            packets_lost: 0,
             abandoned_requests: 0,
         }
     }
@@ -170,9 +164,6 @@ impl AggregateMetrics {
         self.tcp_retransmits += snapshot.tcp_retransmits;
 
         // Merge protocol-level packet counters
-        self.packets_sent += snapshot.packets_sent;
-        self.packets_received += snapshot.packets_received;
-        self.packets_lost += snapshot.packets_lost;
 
         self.abandoned_requests += snapshot.abandoned_requests;
     }
@@ -205,15 +196,7 @@ impl AggregateMetrics {
         self.tcp_rtt_max_us = 0;
         self.tcp_segments_sent = 0;
         self.tcp_retransmits = 0;
-        self.packets_sent = 0;
-        self.packets_received = 0;
-        self.packets_lost = 0;
         self.abandoned_requests = 0;
-    }
-
-    /// Protocol-level packet counters: (sent, received, lost).
-    pub fn packet_counters(&self) -> (u64, u64, u64) {
-        (self.packets_sent, self.packets_received, self.packets_lost)
     }
 
     /// Compute derived metrics for the RateController.
@@ -412,9 +395,6 @@ mod tests {
             tcp_rtt_max_us: 0,
             tcp_segments_sent: 0,
             tcp_retransmits: 0,
-            packets_sent: 0,
-            packets_received: 0,
-            packets_lost: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,
             abandoned_requests: 0,

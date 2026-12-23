@@ -102,6 +102,13 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
                     eprintln!("    {count:>10} {value}");
                 }
             }
+            if result.packets_received + result.packets_lost > 0 {
+                eprintln!(
+                    "  Packet loss:    {} of {} datagrams got no reply",
+                    result.packets_lost,
+                    result.packets_received + result.packets_lost
+                );
+            }
             if result.md5_mismatches > 0 {
                 eprintln!("  MD5 mismatches: {}", result.md5_mismatches);
             }

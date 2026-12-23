@@ -150,6 +150,12 @@ fn distributed_udp_test_with_two_agents() {
         "expected >20 UDP requests across 2 agents, got {total}"
     );
 
+    let counts = result.counts;
+    assert!(counts.packets_sent >= total, "{counts:?}");
+    assert!(counts.packets_received > 0, "{counts:?}");
+    let by_node = result.nodes.iter().map(|n| n.result.counts.packets_sent);
+    assert_eq!(by_node.sum::<u64>(), counts.packets_sent);
+
     assert!(
         result.nodes.len() == 2,
         "expected metrics from 2 nodes, got {}",

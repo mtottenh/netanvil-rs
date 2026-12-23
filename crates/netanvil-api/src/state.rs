@@ -99,9 +99,9 @@ impl SharedState {
             latency_buckets: update.latency_buckets.clone(),
             latency_sum_ns: update.latency_sum_ns,
             saturation: update.saturation.clone(),
-            packets_sent: update.packets_sent,
-            packets_received: update.packets_received,
-            packets_lost: update.packets_lost,
+            packets_sent: counts.packets_sent,
+            packets_received: counts.packets_received,
+            packets_lost: counts.packets_lost,
             timeout_count: counts.timeouts,
             rejected: counts.rejected,
             not_connected: counts.not_connected,
@@ -187,9 +187,6 @@ mod tests {
             latency_buckets: vec![(5e6, 100), (1e7, 500), (f64::INFINITY, 9488)],
             latency_sum_ns: 9.5e10,
             saturation: SaturationInfo::default(),
-            packets_sent: 0,
-            packets_received: 0,
-            packets_lost: 0,
         }
     }
 

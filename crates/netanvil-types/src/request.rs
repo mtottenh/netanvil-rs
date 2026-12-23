@@ -167,7 +167,8 @@ pub enum Outcome {
     Success,
     /// The target answered with an error.
     Rejected,
-    /// There was no connection to the target, for example because it refused.
+    /// There was no usable connection to the target, for example because it
+    /// refused or the TLS handshake failed.
     NotConnected,
     /// There was no complete answer in time.
     TimedOut,
@@ -188,15 +189,12 @@ impl ExecutionResult {
                 }
                 _ => Outcome::Success,
             },
-            Some(ExecutionError::Connect(_)) => Outcome::NotConnected,
+            Some(ExecutionError::Connect(_) | ExecutionError::Tls(_)) => Outcome::NotConnected,
             Some(ExecutionError::Timeout | ExecutionError::TimedOut(_)) => Outcome::TimedOut,
             Some(ExecutionError::Client(_)) => Outcome::ClientError,
             Some(ExecutionError::Other(_)) if self.status.is_some() => Outcome::Rejected,
             Some(
-                ExecutionError::Http(_)
-                | ExecutionError::Tls(_)
-                | ExecutionError::Protocol(_)
-                | ExecutionError::Other(_),
+                ExecutionError::Http(_) | ExecutionError::Protocol(_) | ExecutionError::Other(_),
             ) => Outcome::Broken,
         }
     }
@@ -250,7 +248,7 @@ mod tests {
                 ClientError::PoolExhausted { limit: 1 }.into(),
                 Outcome::ClientError,
             ),
-            (ExecutionError::Tls("bad".into()), Outcome::Broken),
+            (ExecutionError::Tls("bad".into()), Outcome::NotConnected),
             (ExecutionError::Protocol("bad".into()), Outcome::Broken),
         ] {
             assert_eq!(outcome(None, Some(error), 400), expected);

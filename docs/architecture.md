@@ -239,9 +239,9 @@ which `ExecutionResult::outcome()` derives in one place:
 |---------|---------|---------|
 | `Success` | The target answered as it should | Recorded |
 | `Rejected` | The target answered with an error, e.g. a status at or above `error_status_threshold`, or SERVFAIL | None |
-| `NotConnected` | No connection to the target, e.g. refused | None |
+| `NotConnected` | No usable connection to the target: refused, or a failed TLS handshake | None |
 | `TimedOut` | No complete answer within the request timeout | None |
-| `Broken` | The exchange failed: connection reset, TLS or protocol error | None |
+| `Broken` | The exchange failed: connection reset or protocol error | None |
 | `ClientError` | The load generator could not issue the request | None |
 
 All but `Success` are errors. All but `Success` and `Rejected` are *unanswered*.

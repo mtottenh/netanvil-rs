@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 
+use crate::counts::{Counts, HeaderCounts, SignalValues};
+
 /// Per-core metrics snapshot. Sent from worker to coordinator.
 /// Contains an HDR histogram and counters for a time window.
 ///
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub struct MetricsSnapshot {
     /// Response times in nanoseconds: from the intended send time to completion.
     /// Includes all client-side delay, so it is free of coordinated omission.
-    /// One sample per completed request; timeouts are only counted.
+    /// One sample per successful request; failures are only counted.
     pub latency_histogram: Histogram<u64>,
     /// Service times in nanoseconds: from the start of execution to completion.
     /// Same requests as `latency_histogram`, without the client-side delay.
@@ -21,14 +23,8 @@ pub struct MetricsSnapshot {
     /// Response times beyond the histogram range. They are recorded as the
     /// largest trackable value, so percentiles that reach it are lower bounds.
     pub latency_overflow_count: u64,
-    /// Total requests completed in this window
-    pub total_requests: u64,
-    /// Total errors in this window
-    pub total_errors: u64,
-    /// Total bytes sent
-    pub bytes_sent: u64,
-    /// Total bytes received
-    pub bytes_received: u64,
+    /// What became of the requests that completed in this window.
+    pub counts: Counts,
     /// Window start time
     pub window_start: Instant,
     /// Window end time
@@ -49,17 +45,13 @@ pub struct MetricsSnapshot {
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
     pub total_delay_count_over_1ms: u64,
-    /// Response header value distribution. Maps (header_name, header_value) -> count.
-    /// Used for tracking response header distributions (e.g., X-Cache hit/miss).
-    pub header_value_counts:
-        std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
+    /// Distributions of the tracked response headers (e.g., X-Cache hit/miss).
+    pub header_counts: HeaderCounts,
     /// HDR histogram of response sizes (bytes).
     pub response_size_histogram: Histogram<u64>,
-    /// Number of MD5 mismatches detected in this window.
-    pub md5_mismatches: u64,
-    /// Numeric signal values extracted from response headers this window.
-    /// Maps signal_name → (sum, count, max, last) for aggregation.
-    pub response_signals: std::collections::HashMap<String, ResponseSignalAccumulator>,
+    /// Numeric values extracted from response headers this window, by signal
+    /// name.
+    pub response_signals: std::collections::HashMap<String, SignalValues<Instant>>,
     /// CPU affinity hits: sampled reads where RX CPU matches worker CPU.
     pub cpu_affinity_hits: u64,
     /// CPU affinity misses: sampled reads where RX CPU differs from worker CPU.
@@ -72,10 +64,10 @@ pub struct MetricsSnapshot {
     pub tcp_rtt_count: u64,
     /// Maximum TCP RTT observed in microseconds.
     pub tcp_rtt_max_us: u64,
-    /// Total TCP retransmits observed (summed across samples).
+    /// TCP segments sent, and those of them that were retransmissions, up to
+    /// the latest observation of each connection.
+    pub tcp_segments_sent: u64,
     pub tcp_retransmits: u64,
-    /// Total TCP lost segments observed.
-    pub tcp_lost: u64,
     /// Protocol-level messages sent this window (datagrams, transactions, queries).
     /// Distinct from `total_requests` which counts completed request/response cycles.
     pub packets_sent: u64,
@@ -87,14 +79,6 @@ pub struct MetricsSnapshot {
     /// Protocol-level messages the client stopped waiting for too early to
     /// tell whether a response would have come.
     pub packets_given_up: u64,
-    /// Requests that completed due to timeout. Tracked separately from
-    /// total_errors because timeout "latency" should not be in the histogram.
-    pub timeout_count: u64,
-    /// Requests that were never sent because the generator failed to produce
-    /// them. Not part of `total_requests` or `total_errors`.
-    pub generator_errors: u64,
-    /// Requests declined by the per-core in-flight limit this window.
-    pub in_flight_drops: u64,
     /// Current in-flight request count at snapshot time.
     pub in_flight_count: u64,
     /// Per-core in-flight capacity (0 = unlimited).
@@ -187,23 +171,14 @@ impl std::fmt::Display for LossRange {
     }
 }
 
-/// Accumulator for a single numeric signal extracted from response headers.
-#[derive(Debug, Clone, Default)]
-pub struct ResponseSignalAccumulator {
-    pub sum: f64,
-    pub count: u64,
-    pub max: f64,
-    pub last: f64,
-}
-
 /// Snapshot of TCP health counters for a metrics window.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpHealthSnapshot {
     pub rtt_sum_us: u64,
     pub rtt_count: u64,
     pub rtt_max_us: u64,
+    pub segments_sent: u64,
     pub retransmits: u64,
-    pub lost: u64,
 }
 
 /// Derived metrics summary for the RateController, for one control window.
@@ -224,14 +199,16 @@ pub struct TcpHealthSnapshot {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MetricsSummary {
     /// Requests that completed (successfully or not) in this window. This is
-    /// the sample count behind `error_rate` and `timeout_count`: when it is 0
-    /// they carry no information.
+    /// the sample count behind the counters of failures: when it is 0 they
+    /// carry no information.
     pub total_requests: u64,
     pub total_errors: u64,
-    /// Fraction of completed requests that failed.
-    pub error_rate: f64,
+    /// Fraction of completed requests that failed. `None` if none completed.
+    pub error_rate: Option<f64>,
     pub request_rate: f64,
-    /// Latency percentiles. `None` if no latency was recorded in the window.
+    /// Latency percentiles of the successful requests. `None` if there were
+    /// none in the window. Requests that were not answered would have to be
+    /// counted as slower than any other, see `unanswered_count`.
     pub latency_p50_ns: Option<u64>,
     pub latency_p90_ns: Option<u64>,
     pub latency_p99_ns: Option<u64>,
@@ -254,9 +231,16 @@ pub struct MetricsSummary {
     /// E.g. `[("load", 82.5)]` from a server-reported load metric.
     /// Injected by the coordinator from an external source (HTTP poll, push, etc.).
     pub external_signals: Vec<(String, f64)>,
-    /// Requests that completed due to timeout in this window.
-    /// Timeouts are excluded from the latency histogram.
+    /// Requests that completed due to timeout in this window. Part of
+    /// `unanswered_count`.
     pub timeout_count: u64,
+    /// Requests that waited, or were sent, and got no answer: timeouts, broken
+    /// exchanges, and those that the client gave up for lack of connections.
+    /// Part of `total_errors`.
+    pub unanswered_count: u64,
+    /// Requests that failed in the client without involving the target. Part of
+    /// `total_errors`.
+    pub not_issued_count: u64,
     /// Requests that could not be generated in this window. They are part of
     /// neither `total_requests` nor `error_rate`.
     pub generator_errors: u64,
@@ -316,7 +300,8 @@ pub struct SaturationInfo {
     pub tcp_rtt_mean_ms: f64,
     /// Max TCP RTT in milliseconds from sampled TCP_INFO.
     pub tcp_rtt_max_ms: f64,
-    /// Ratio of retransmitted to total segments observed.
+    /// Fraction of the segments sent on the observed connections that were
+    /// retransmissions.
     pub tcp_retransmit_ratio: f64,
     /// Overall assessment.
     pub assessment: SaturationAssessment,
@@ -335,6 +320,9 @@ pub struct SaturationInfo {
     /// Why the server counts as saturated. Empty if it does not.
     #[serde(default)]
     pub server_signals: Vec<ServerSignal>,
+    /// Why the client counts as saturated. Empty if it does not.
+    #[serde(default)]
+    pub client_signals: Vec<ClientSignal>,
 }
 
 impl SaturationInfo {
@@ -345,11 +333,74 @@ impl SaturationInfo {
     }
 }
 
+/// An observation that the client does not keep up.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClientSignal {
+    /// Fewer than 90% of the requests that were due were dispatched.
+    TooFewRequests,
+    /// More than 1% of the requests were dropped, because a worker was behind.
+    Backpressure,
+    /// Requests started late: by more than 5 ms on average, or more than 10% of
+    /// them by more than 1 ms.
+    LateStarts,
+    /// More than 5% of the requests failed inside the client, without involving
+    /// the target.
+    Errors,
+    /// More than 5% of the requests got no connection or socket, or lost it to
+    /// another request, because too many others were waiting for an answer.
+    TooFewConnections,
+    /// A worker did not report for a while. Most likely a plugin call did not
+    /// return.
+    UnresponsiveWorker,
+}
+
+impl ClientSignal {
+    /// Whether more CPUs or nodes can help.
+    pub fn is_lack_of_capacity(self) -> bool {
+        !matches!(
+            self,
+            Self::Errors | Self::TooFewConnections | Self::UnresponsiveWorker
+        )
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::TooFewRequests => "too few requests were dispatched",
+            Self::Backpressure => "workers were too busy to take all requests",
+            Self::LateStarts => "requests started late",
+            Self::Errors => "requests failed inside the client",
+            Self::TooFewConnections => {
+                "too few connections for the number of unanswered requests: the server is slow or \
+                 does not answer, or the limit is too low for the rate"
+            }
+            Self::UnresponsiveWorker => {
+                "a worker did not respond for a while, probably because a plugin call took too long"
+            }
+        }
+    }
+
+    /// Say why the client is saturated, and what helps if that is known.
+    pub fn describe_all(signals: &[Self]) -> String {
+        // Lateness and drops follow from the other reasons.
+        let other: Vec<_> = signals
+            .iter()
+            .filter(|signal| !signal.is_lack_of_capacity())
+            .map(|signal| signal.describe())
+            .collect();
+        match other.is_empty() {
+            true => "add more cores or nodes".into(),
+            false => other.join(", "),
+        }
+    }
+}
+
 /// An observation that the server does not keep up.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSignal {
-    /// More than 5% of the requests failed.
+    /// More than 5% of the requests failed, not counting those that failed
+    /// inside the client.
     Errors,
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
@@ -371,7 +422,7 @@ pub enum SaturationAssessment {
     /// All signals healthy — generating at target rate, no backpressure.
     #[default]
     Healthy,
-    /// Client can't generate fast enough — add more cores or nodes.
+    /// Client can't generate fast enough, see [`ClientSignal`].
     ClientSaturated,
     /// Server can't handle the load — latency/errors rising.
     ServerSaturated,

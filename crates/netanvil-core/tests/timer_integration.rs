@@ -155,7 +155,7 @@ fn collect_total_requests(metrics_rxs: &[flume::Receiver<MetricsSnapshot>]) -> u
     let mut total = 0u64;
     for rx in metrics_rxs {
         while let Ok(snap) = rx.try_recv() {
-            total += snap.total_requests;
+            total += snap.counts.requests;
         }
     }
     total
@@ -280,7 +280,7 @@ fn timer_plus_workers_distribute_load_evenly() {
     for rx in &metrics_rxs {
         let mut count = 0u64;
         while let Ok(snap) = rx.try_recv() {
-            count += snap.total_requests;
+            count += snap.counts.requests;
         }
         per_worker.push(count);
     }

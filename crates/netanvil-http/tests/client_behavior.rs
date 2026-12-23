@@ -754,11 +754,7 @@ fn connect_timeout_applies_to_tcp() {
     let addr = listener.local_addr().unwrap();
     let fill = |_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
     let _queued: Vec<_> = (0..4).map(fill).collect();
-    check_connect_timeout(
-        &format!("http://{addr}/"),
-        "TCP connect not finished",
-        |e| matches!(e, ExecutionError::Connect(_)),
-    );
+    check_connect_timeout(&format!("http://{addr}/"), "TCP connect not finished");
 }
 
 #[test]
@@ -767,12 +763,11 @@ fn connect_timeout_applies_to_the_tls_handshake() {
         let _ = std::io::copy(&mut stream, &mut std::io::sink());
     });
     let url = format!("https://{}/", server.addr);
-    check_connect_timeout(&url, "TLS handshake not finished", |e| {
-        matches!(e, ExecutionError::Tls(_))
-    });
+    check_connect_timeout(&url, "TLS handshake not finished");
 }
 
-fn check_connect_timeout(url: &str, expected: &str, is_kind: impl Fn(&ExecutionError) -> bool) {
+/// The request has waited, so it must not look like one that was refused.
+fn check_connect_timeout(url: &str, expected: &str) {
     block_on(async {
         let config = HttpConfig {
             connect_timeout: Duration::from_millis(300),
@@ -781,7 +776,7 @@ fn check_connect_timeout(url: &str, expected: &str, is_kind: impl Fn(&ExecutionE
         };
         let result = send(&HttpExecutor::with_config(config), get(url)).await;
         let error = result.error.unwrap();
-        assert!(is_kind(&error), "{error:?}");
+        assert!(error.is_timeout(), "{error:?}");
         assert!(error.to_string().contains(expected), "{error}");
         let total = result.timing.total;
         assert!(

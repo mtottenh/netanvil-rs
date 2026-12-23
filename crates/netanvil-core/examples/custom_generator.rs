@@ -164,8 +164,8 @@ fn main() {
             update.elapsed.as_secs_f64(),
             update.current_rps,
             update.target_rps,
-            update.total_requests,
-            update.total_errors,
+            update.counts.requests,
+            update.counts.errors,
             update.window.latency_p99_ns.unwrap_or(0) as f64 / 1_000_000.0,
         );
     })
@@ -179,12 +179,7 @@ fn main() {
     eprintln!("  Total errors:   {}", result.total_errors);
     eprintln!("  Duration:       {:.1}s", result.duration.as_secs_f64());
     eprintln!("  Avg RPS:        {:.1}", result.request_rate);
-    eprintln!(
-        "  Latency p50:    {:.1}ms",
-        result.latency_p50.as_secs_f64() * 1000.0
-    );
-    eprintln!(
-        "  Latency p99:    {:.1}ms",
-        result.latency_p99.as_secs_f64() * 1000.0
-    );
+    // `None` if no request has succeeded.
+    eprintln!("  Latency p50:    {:.1?}", result.latency_p50);
+    eprintln!("  Latency p99:    {:.1?}", result.latency_p99);
 }

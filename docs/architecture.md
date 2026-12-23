@@ -224,6 +224,14 @@ on requests that are unlikely to be answered (`netanvil_net::Reclaimer`): those
 overtaken by the reply to a request sent a second later. They are counted
 separately from lost datagrams, so packet loss is a range when there are any.
 
+After an outage, all requests in flight may be lost. Then no reply arrives and
+none can be sent, so nothing would happen until they time out. The worker
+therefore reports each request it drops at the limit with
+`RequestExecutor::in_flight_limit_reached()`, and the executor lets one of the
+overdue requests give up. If the request that takes its place is answered, the
+others are known to be lost. This costs nothing while requests are being sent,
+and needs no timer.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:

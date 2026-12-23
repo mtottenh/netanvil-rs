@@ -13,7 +13,7 @@ use netanvil_types::{ClientError, ExecutionError};
 use crate::attempt::Attempt;
 use crate::connect::{close_socket, ConnectOptions};
 use crate::error::classify_connect;
-use crate::health::{probe, SocketState};
+use crate::health::{probe_datagram, SocketState};
 use crate::pool::{Checkout, Closing, Lease, Pool, PoolConfig, Reusable};
 use crate::reclaim::{Reclaimer, Waiting};
 
@@ -31,7 +31,7 @@ pub struct ExclusiveSocket {
 impl Reusable for ExclusiveSocket {
     fn is_reusable(&self) -> bool {
         // A queued datagram is a second reply to an earlier request.
-        let state = probe(&self.socket);
+        let state = probe_datagram(&self.socket);
         if state == SocketState::Readable {
             self.surplus_replies.set(self.surplus_replies.get() + 1);
         }

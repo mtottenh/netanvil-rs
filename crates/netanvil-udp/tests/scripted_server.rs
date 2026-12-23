@@ -947,7 +947,11 @@ async fn all_is_lost_at_a_dead_server_also_with_few_sockets() {
 /// is lost. Raw datagrams do not tell, but there are too many replies.
 #[compio::test]
 async fn loss_that_duplicates_may_hide_is_within_the_range() {
-    for (matching, least_surplus) in [(UdpMatching::Raw, 30), (UdpMatching::Sequenced, 0)] {
+    for (matching, payload, least_surplus) in [
+        (UdpMatching::Raw, b"ping".as_slice(), 30),
+        (UdpMatching::Raw, b"", 30),
+        (UdpMatching::Sequenced, b"ping", 0),
+    ] {
         let (tx, rx) = std::sync::mpsc::channel::<(Instant, UdpSocket, Vec<u8>, SocketAddr)>();
         std::thread::spawn(move || {
             for (due, socket, data, peer) in rx {
@@ -964,7 +968,7 @@ async fn loss_that_duplicates_may_hide_is_within_the_range() {
             }
         });
         let executor = executor(matching, 100);
-        let spec = spec(server.addr, b"ping");
+        let spec = spec(server.addr, payload);
         for i in 0..100 {
             run(&executor, &spec).await;
             // Before the duplicate arrives, or after it.

@@ -45,6 +45,7 @@ jobs:
       - run: |
           sudo prlimit --pid $$ --memlock=unlimited --nofile=65536:65536
           cargo test --locked --no-fail-fast -p netanvil-plugin-v8 -p netanvil-runner --features netanvil-runner/v8
+          cargo test --locked -p netanvil-cli --features v8 --test plugins_on_agents
 
   # Lua 5.4 takes the place of LuaJIT, so this is a build of its own.
   lua54:

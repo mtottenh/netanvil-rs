@@ -6,7 +6,8 @@ netanvil-cli-leader - run a one-shot distributed netanvil test leader
 
 # SYNOPSIS
 
-*netanvil-cli* *leader* _--workers HOST:PORT,..._ _--url URL_ [_OPTIONS_]
+*netanvil-cli* *leader* _--workers HOST:PORT,..._ _--url URL_ [_OPTIONS_]++
+*netanvil-cli* *leader* _--workers HOST:PORT,..._ _--plugin PATH_ [_OPTIONS_]
 
 # DESCRIPTION
 
@@ -33,8 +34,9 @@ For a long-running daemon with an HTTP API and test queue, see
 	required. Example: _agent1:9090,agent2:9090,agent3:9090_.
 
 *--url* _URL_ (repeatable)
-	Target URL(s). Scheme selects the protocol -- see
-	*netanvil-protocols*(7).
+	Target URL(s). Required unless *--plugin* is specified. Without *--url*,
+	the plugin has to return complete HTTP URLs of its own. Scheme selects the
+	protocol -- see *netanvil-protocols*(7).
 
 # PLUGIN OPTIONS
 
@@ -60,7 +62,9 @@ For a long-running daemon with an HTTP API and test queue, see
 	_16_ to _2048_. Default: _128_.
 
 Agents refuse tests that ask for more than their operator allows, by default
-_30s_, _5s_ and a share of the memory. See *netanvil-cli-agent*(1).
+_30s_, _5s_ and a share of the memory. See *netanvil-cli-agent*(1). An agent
+loads the plugin twice, to check it and then on its cores, and has 30 seconds
+for both together.
 
 # TEST DURATION AND RATE
 

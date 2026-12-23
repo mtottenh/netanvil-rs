@@ -384,8 +384,8 @@ enum Commands {
         #[arg(long, required = true, value_delimiter = ',')]
         workers: Vec<String>,
 
-        /// Target URL(s)
-        #[arg(long, required = true, num_args = 1..)]
+        /// Target URL(s). An HTTP plugin that returns full URLs can do without.
+        #[arg(long, required_unless_present = "plugin", num_args = 1..)]
         url: Vec<String>,
 
         #[command(flatten)]

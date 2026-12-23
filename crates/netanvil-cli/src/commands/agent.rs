@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 
 use netanvil_agent::AgentServer;
-use netanvil_core::isolation::{self, CoreLayout};
+use netanvil_core::isolation::{self, CpuClaim};
 
 use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
+use crate::cpu_args::CpuArgs;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -14,6 +15,7 @@ pub fn run(
     access: AgentAccess,
     metrics_access: MetricsAccess,
     exposure: Exposure,
+    cpus: CpuArgs,
     isolate_cpus: bool,
 ) -> Result<()> {
     let artifact_dir = exposure.artifact_dir()?;
@@ -24,16 +26,21 @@ pub fn run(
     // Before auto-detecting cores: a previous --isolate-cpus run may have
     // confined PID 1, and therefore this process, to one housekeeping core.
     isolation::undo_inherited_shield();
+    cpus.apply()?;
 
     let cores = if cores == 0 {
-        // Auto-detect: use the I/O worker count (available - 2 reserved for
-        // timer + housekeeping), matching what the engine actually uses.
+        // Auto-detect: use the I/O worker count, matching what the engine
+        // actually uses.
         // This is what gets reported via /info and used by the leader for
         // weight computation and semaphore sizing.
         isolation::default_worker_count()
     } else {
         cores
     };
+
+    // What a test with this many workers gets, see below. Tests claim their own.
+    let cpus = CpuClaim::new(cores)?;
+    tracing::info!("{}", cpus.describe());
 
     tracing::info!(
         cores,
@@ -58,9 +65,8 @@ pub fn run(
 
     if isolate_cpus {
         // The engine uses the same layout for its threads.
-        let layout = CoreLayout::new(&isolation::allowed_cpus(), cores);
-        if let Some(misc_core) = layout.coordinator {
-            let hot_cores = layout.hot_cpus();
+        if let Some(misc_core) = cpus.layout().coordinator {
+            let hot_cores = cpus.hot_cpus();
             let shield = isolation::shield_hot_cores(&hot_cores, misc_core);
             tracing::info!(
                 migrated = shield.migrated,
@@ -71,9 +77,10 @@ pub fn run(
                 "shielded hot cores from system threads"
             );
         } else {
-            tracing::debug!("skipping CPU isolation (not enough cores for dedicated housekeeping)");
+            tracing::warn!("not isolating CPUs: the CPU layout has none for the coordinator");
         }
     }
+    drop(cpus);
 
     server.run().context("the agent cannot continue") // blocks until Ctrl+C
 }

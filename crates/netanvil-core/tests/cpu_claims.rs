@@ -6,7 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::run_test;
-use netanvil_core::isolation::{allowed_cpus, CpuClaim};
+use netanvil_core::isolation::CpuClaim;
 use netanvil_types::{
     ExecutionResult, HttpRequestSpec, NoopPacketSource, RequestContext, RequestExecutor, TestConfig,
 };
@@ -26,8 +26,8 @@ impl RequestExecutor for Stuck {
 
 /// CPUs that the next test would get.
 fn free_cpus(among: &[usize]) -> Vec<usize> {
-    let claim = CpuClaim::new(among.len());
-    let mut free = claim.layout().hot_cpus();
+    let claim = CpuClaim::new(among.len()).unwrap();
+    let mut free = claim.hot_cpus();
     free.retain(|cpu| among.contains(cpu));
     free
 }
@@ -43,7 +43,7 @@ fn a_thread_that_is_left_behind_keeps_its_cpu() {
         ..Default::default()
     };
     // For the timer thread and the worker.
-    let used: Vec<_> = allowed_cpus().into_iter().take(2).collect();
+    let used = CpuClaim::new(1).unwrap().hot_cpus();
     assert_eq!(free_cpus(&used), used);
     let error = run_test(config, move |_| Stuck(blocked.clone())).unwrap_err();
     assert!(error.to_string().contains("did not stop"), "{error}");

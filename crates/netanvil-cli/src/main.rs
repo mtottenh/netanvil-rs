@@ -3,6 +3,7 @@ use clap::Parser;
 
 mod access;
 mod commands;
+mod cpu_args;
 mod output;
 mod parsing;
 mod target_args;
@@ -324,6 +325,9 @@ enum Commands {
 
         #[command(flatten)]
         target: target_args::TargetArgs,
+
+        #[command(flatten)]
+        cpus: cpu_args::CpuArgs,
     },
 
     /// Run as a remotely controllable agent node
@@ -358,6 +362,9 @@ enum Commands {
 
         #[command(flatten)]
         exposure: access::Exposure,
+
+        #[command(flatten)]
+        cpus: cpu_args::CpuArgs,
 
         /// Migrate system threads off hot-path CPU cores before starting.
         /// Shields timer and I/O worker cores from scheduling noise by
@@ -754,68 +761,72 @@ fn main() -> Result<()> {
             error_rate,
             udp,
             target,
-        } => commands::test::run(
-            url,
-            plugin,
-            plugin_type,
-            method,
-            rps,
-            duration,
-            rate_mode,
-            steps,
-            pid_metric,
-            pid_target,
-            pid_kp,
-            pid_ki,
-            pid_kd,
-            pid_min_rps,
-            pid_max_rps,
-            scheduler,
-            cores,
-            timeout,
-            drain_timeout,
-            max_in_flight,
-            headers,
-            error_threshold,
-            pid_constraints,
-            pid_autotune_duration,
-            connection_policy,
-            persistent_ratio,
-            conn_lifetime,
-            output,
-            api_port,
-            api_token,
-            http_version,
-            bandwidth,
-            response_signals,
-            payload,
-            payload_hex,
-            payload_file,
-            framing,
-            delimiter,
-            no_response,
-            mode,
-            request_size,
-            response_size,
-            dns_domains,
-            dns_query_type,
-            ramp_warmup,
-            ramp_multiplier,
-            ramp_max_errors,
-            baseline_floor,
-            latency_limit,
-            error_rate_limit,
-            latency_setpoint,
-            rate_config,
-            event_log_dir,
-            event_sample_rate,
-            health_sample_rate,
-            control_trace,
-            latency_us,
-            error_rate,
-            udp,
-            target,
-        )?,
+            cpus,
+        } => {
+            cpus.apply()?;
+            commands::test::run(
+                url,
+                plugin,
+                plugin_type,
+                method,
+                rps,
+                duration,
+                rate_mode,
+                steps,
+                pid_metric,
+                pid_target,
+                pid_kp,
+                pid_ki,
+                pid_kd,
+                pid_min_rps,
+                pid_max_rps,
+                scheduler,
+                cores,
+                timeout,
+                drain_timeout,
+                max_in_flight,
+                headers,
+                error_threshold,
+                pid_constraints,
+                pid_autotune_duration,
+                connection_policy,
+                persistent_ratio,
+                conn_lifetime,
+                output,
+                api_port,
+                api_token,
+                http_version,
+                bandwidth,
+                response_signals,
+                payload,
+                payload_hex,
+                payload_file,
+                framing,
+                delimiter,
+                no_response,
+                mode,
+                request_size,
+                response_size,
+                dns_domains,
+                dns_query_type,
+                ramp_warmup,
+                ramp_multiplier,
+                ramp_max_errors,
+                baseline_floor,
+                latency_limit,
+                error_rate_limit,
+                latency_setpoint,
+                rate_config,
+                event_log_dir,
+                event_sample_rate,
+                health_sample_rate,
+                control_trace,
+                latency_us,
+                error_rate,
+                udp,
+                target,
+            )?
+        }
 
         Commands::Agent {
             listen,
@@ -825,6 +836,7 @@ fn main() -> Result<()> {
             access,
             metrics_access,
             exposure,
+            cpus,
             isolate_cpus,
         } => commands::agent::run(
             listen,
@@ -834,6 +846,7 @@ fn main() -> Result<()> {
             access,
             metrics_access,
             exposure,
+            cpus,
             isolate_cpus,
         )?,
 

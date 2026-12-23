@@ -400,8 +400,8 @@ impl Plan {
         warn_if_too_short_for_adaptive(config, control_interval);
 
         let num_workers = isolation::worker_count(config.num_cores);
-        let cpus = Arc::new(CpuClaim::new(num_workers));
-        tracing::info!(layout = ?cpus.layout(), "thread pinning layout");
+        let cpus = Arc::new(CpuClaim::new(num_workers)?);
+        tracing::info!("{}", cpus.describe());
 
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
         let in_flight_limit = config.connections.max_in_flight_per_core.resolve(

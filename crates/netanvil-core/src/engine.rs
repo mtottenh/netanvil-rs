@@ -230,7 +230,7 @@ where
             &crate::ControlTiming {
                 control_interval: plan.control_interval,
                 metrics_delay: Duration::ZERO,
-                request_timeout: config.connections.request_timeout,
+                request_timeout: config.request_timeout(),
                 test_duration: config.duration,
             },
             clock.epoch,
@@ -409,7 +409,7 @@ impl Plan {
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
         let in_flight_limit = config.connections.max_in_flight_per_core.resolve(
             rate_ceiling,
-            config.connections.request_timeout,
+            config.request_timeout(),
             num_workers,
         );
 

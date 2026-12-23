@@ -30,7 +30,7 @@ fn config(targets: &[String], protocol: Option<ProtocolConfig>) -> TestConfig {
         rate: RateConfig::Static { rps: 10.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -471,7 +471,12 @@ fn generator_errors_count_towards_the_error_limit() {
 
 #[test]
 fn unusable_configurations_are_rejected_before_the_start() {
-    let tcp = || Some(ProtocolConfig::Tcp(Default::default()));
+    let tcp = || {
+        Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+            payload: b"ping".to_vec(),
+            ..Default::default()
+        }))
+    };
     let target = || vec!["tcp://127.0.0.1:9".to_string()];
 
     rejects(
@@ -525,7 +530,7 @@ fn unusable_configurations_are_rejected_before_the_start() {
                 )
                 .unwrap(),
             ),
-            ..http()
+            ..config(&["https://127.0.0.1:9".into()], None)
         },
         "client certificate: neither PEM",
     );
@@ -777,10 +782,19 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         domains: vec!["a.example".into()],
         ..Default::default()
     };
-    run_clean(TestConfig {
-        error_status_threshold: 3,
-        ..config(&[target], Some(ProtocolConfig::Dns(options)))
-    });
+    let config = |error_status_threshold| TestConfig {
+        error_status_threshold,
+        ..config(
+            std::slice::from_ref(&target),
+            Some(ProtocolConfig::Dns(options.clone())),
+        )
+    };
+    run_clean(config(TestConfig::default().error_status_threshold));
+    // It would look as if this made an error of that answer.
+    rejects(
+        config(3),
+        "error_status_threshold is only supported for HTTP",
+    );
 }
 
 /// The rate controller has to tell a target that hangs from an idle one.

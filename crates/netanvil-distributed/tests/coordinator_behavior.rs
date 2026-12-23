@@ -1146,6 +1146,7 @@ fn one_burst_of_timeouts_is_recovered_from_and_a_stall_is_not_missed() {
                 report.totals.requests += completed;
                 report.totals.errors += failed;
                 report.totals.timeouts += failed;
+                report.totals.unanswered += failed;
                 let histogram = &mut report.histograms.response_time;
                 histogram.record_n(10_000_000, completed - failed).unwrap();
             }

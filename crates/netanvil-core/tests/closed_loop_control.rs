@@ -12,7 +12,7 @@ use control_sim::*;
 use netanvil_core::AggregateMetrics;
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
-    ExecutionError, ExecutionResult, MetricsCollector, MetricsSummary, TimingBreakdown,
+    ClientError, ExecutionError, ExecutionResult, MetricsCollector, MetricsSummary, TimingBreakdown,
 };
 use serde_json::{json, Value};
 
@@ -381,38 +381,63 @@ fn measure(n: u64, failing: u64, failure: &ExecutionResult, dt: f64) -> MetricsS
     }
 }
 
+fn failure(took_ms: u64, status: Option<u16>, error: Option<ExecutionError>) -> ExecutionResult {
+    let now = std::time::Instant::now();
+    ExecutionResult {
+        request_id: 0,
+        intended_time: now,
+        sent_time: now,
+        actual_time: now,
+        dispatch_time: now,
+        timing: TimingBreakdown {
+            total: Duration::from_millis(took_ms),
+            ..Default::default()
+        },
+        status,
+        bytes_sent: 0,
+        response_size: 0,
+        error,
+        response_headers: None,
+        response_body: None,
+    }
+}
+
+/// Whether some of them are acceptable is up to an error rate constraint.
+#[test]
+fn requests_that_did_not_wait_do_not_make_the_target_look_slow() {
+    let refused = failure(0, None, Some(ExecutionError::Connect("refused".into())));
+    let invalid = ClientError::InvalidRequest("no host".into());
+    let invalid = failure(0, None, Some(invalid.into()));
+    for failure in [&refused, &invalid] {
+        let constraints = json!([threshold("latency", json!("LatencyP99"), 100.0, json!({}))]);
+        let config = adaptive(10.0, 1000.0, 1000.0, constraints, json!({}));
+        let mut sim = Loop::new(config, 3.0, 120.0);
+        let run = sim.run(120.0, |_, rate, dt| {
+            let n = (rate * dt).round() as u64;
+            measure(n, n / 5, failure, dt)
+        });
+        assert_eq!(lowest(&run), 1000.0, "{:?}", failure.error);
+    }
+}
+
 #[test]
 fn a_target_that_stops_answering_does_not_look_fast() {
-    let failure = |took_ms, status, error| {
-        let now = std::time::Instant::now();
-        ExecutionResult {
-            request_id: 0,
-            intended_time: now,
-            sent_time: now,
-            actual_time: now,
-            dispatch_time: now,
-            timing: TimingBreakdown {
-                total: Duration::from_millis(took_ms),
-                ..Default::default()
-            },
-            status,
-            bytes_sent: 0,
-            response_size: 0,
-            error,
-            response_headers: None,
-            response_body: None,
-        }
-    };
     let refused = failure(0, None, Some(ExecutionError::Connect("refused".into())));
     let timed_out = failure(30_000, None, Some(ExecutionError::Timeout));
     let reset = failure(1, None, Some(ExecutionError::Protocol("reset".into())));
     let overloaded = failure(1, Some(503), None);
+    let exhausted = ClientError::PoolExhausted { limit: 5 };
+    let no_connection = failure(5_000, None, Some(exhausted.into()));
+    let after = Duration::from_secs(1);
+    let given_up = failure(1_000, None, Some(ClientError::GaveUp { after }.into()));
     for (what, failure, fraction) in [
-        ("some refused", &refused, 0.2),
         ("all refused", &refused, 1.0),
         ("some timed out", &timed_out, 0.2),
         ("all timed out", &timed_out, 1.0),
         ("some reset", &reset, 0.2),
+        ("some without a connection", &no_connection, 0.2),
+        ("all without a connection", &no_connection, 1.0),
+        ("some given up", &given_up, 0.2),
         ("all answered with an error", &overloaded, 1.0),
     ] {
         // Nothing but the latency is limited.

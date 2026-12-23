@@ -46,8 +46,8 @@ pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, Outcome, ProtocolSpec,
-    RequestContext, TimingBreakdown,
+    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence, Outcome,
+    ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use signal::{SignalStore, SIGNAL_LIFETIME};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};

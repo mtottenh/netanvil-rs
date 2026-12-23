@@ -163,9 +163,13 @@ pub struct MetricsSummary {
     /// Requests that completed due to timeout in this window. Part of
     /// `unanswered_count`.
     pub timeout_count: u64,
-    /// Failed requests that the target did not even answer with an error. Part
-    /// of `total_errors`.
+    /// Requests that waited, or were sent, and got no answer: timeouts, broken
+    /// exchanges, and those that the client gave up for lack of connections.
+    /// Part of `total_errors`.
     pub unanswered_count: u64,
+    /// Requests that failed in the client without involving the target. Part of
+    /// `total_errors`.
+    pub not_issued_count: u64,
     /// Requests that could not be generated in this window. They are part of
     /// neither `total_requests` nor `error_rate`.
     pub generator_errors: u64,

@@ -204,6 +204,7 @@ impl Dice {
             timeout_count: part(self),
             in_flight_drops: part(self),
             unanswered_count: part(self),
+            not_issued_count: part(self),
             error_rate: Some(self.value()),
             request_rate: self.value(),
             latency_p50_ns: latency(self),

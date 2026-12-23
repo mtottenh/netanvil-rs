@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SignalAggregation;
-use crate::request::Outcome;
+use crate::request::{LatencyEvidence, Outcome};
 
 /// Counters of what became of the requests of a test, or of a part of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,8 +20,13 @@ pub struct Counts {
     pub not_connected: u64,
     /// Part of `errors`: not answered in time.
     pub timeouts: u64,
-    /// Part of `errors`: the load generator could not issue them.
+    /// Part of `errors`: the load generator is the reason.
     pub client_errors: u64,
+    /// Part of `errors`: they waited, or were sent, and got no answer. See
+    /// [`LatencyEvidence::Unbounded`].
+    pub unanswered: u64,
+    /// Part of `client_errors`: the target was not involved.
+    pub not_issued: u64,
     /// Requests that could not be generated. Not part of `requests`.
     pub generator_errors: u64,
     /// Requests not sent because too many were outstanding.
@@ -49,7 +54,12 @@ impl Counts {
             Outcome::Rejected => self.rejected += 1,
             Outcome::NotConnected => self.not_connected += 1,
             Outcome::TimedOut => self.timeouts += 1,
-            Outcome::ClientError => self.client_errors += 1,
+            Outcome::GaveUp | Outcome::NotIssued => self.client_errors += 1,
+        }
+        match outcome.latency_evidence() {
+            LatencyEvidence::Measured | LatencyEvidence::TurnedDown => {}
+            LatencyEvidence::Unbounded => self.unanswered += 1,
+            LatencyEvidence::None => self.not_issued += 1,
         }
     }
 
@@ -58,15 +68,10 @@ impl Counts {
         self.in_flight_drops + self.generator_errors
     }
 
-    /// Requests that were not answered at all, not even with an error.
-    pub fn unanswered(&self) -> u64 {
-        self.errors.saturating_sub(self.rejected)
-    }
-
     /// Requests whose exchange with the target failed: errors of no other kind.
     pub fn broken(&self) -> u64 {
-        let known = self.not_connected + self.timeouts + self.client_errors;
-        self.unanswered().saturating_sub(known)
+        let known = self.rejected + self.not_connected + self.timeouts + self.client_errors;
+        self.errors.saturating_sub(known)
     }
 
     /// Fraction of the requests that failed, `None` without requests.
@@ -89,6 +94,8 @@ impl Counts {
             not_connected: f(self.not_connected, other.not_connected)?,
             timeouts: f(self.timeouts, other.timeouts)?,
             client_errors: f(self.client_errors, other.client_errors)?,
+            unanswered: f(self.unanswered, other.unanswered)?,
+            not_issued: f(self.not_issued, other.not_issued)?,
             generator_errors: f(self.generator_errors, other.generator_errors)?,
             in_flight_drops: f(self.in_flight_drops, other.in_flight_drops)?,
             bytes_sent: f(self.bytes_sent, other.bytes_sent)?,
@@ -225,14 +232,16 @@ mod tests {
             (Outcome::Rejected, 1),
             (Outcome::NotConnected, 2),
             (Outcome::TimedOut, 3),
-            (Outcome::ClientError, 4),
+            (Outcome::GaveUp, 4),
+            (Outcome::NotIssued, 6),
             (Outcome::Broken, 5),
         ] {
             (0..n).for_each(|_| counts.add_outcome(outcome));
         }
-        assert_eq!((counts.requests, counts.errors), (20, 15));
-        assert_eq!((counts.unanswered(), counts.broken()), (14, 5));
-        assert_eq!(counts.error_rate(), Some(0.75));
+        assert_eq!((counts.requests, counts.errors), (26, 21));
+        assert_eq!((counts.client_errors, counts.broken()), (10, 5));
+        assert_eq!((counts.unanswered, counts.not_issued), (3 + 4 + 5, 6));
+        assert_eq!(counts.error_rate(), Some(21.0 / 26.0));
     }
 
     #[test]

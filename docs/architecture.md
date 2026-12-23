@@ -242,9 +242,10 @@ which `ExecutionResult::outcome()` derives in one place:
 | `NotConnected` | No usable connection to the target: refused, or a failed TLS handshake | None |
 | `TimedOut` | No complete answer within the request timeout | None |
 | `Broken` | The exchange failed: connection reset or protocol error | None |
-| `ClientError` | The load generator could not issue the request | None |
+| `GaveUp` | No connection or socket to spare in the client, although the request waited | None |
+| `NotIssued` | The load generator could not issue the request: invalid, no ports or file descriptors | None |
 
-All but `Success` are errors. All but `Success` and `Rejected` are *unanswered*.
+All but `Success` are errors, and the last two are client errors.
 Each has a counter in `Counts`, which is what workers, nodes and results add up.
 `status` in an `ExecutionResult` is only passed on to scripts and the event log.
 
@@ -257,12 +258,14 @@ faster. So:
 
 - **Reports** show the percentiles of the *successful* requests, next to the
   number of failures of each kind. They are missing, not 0, if none succeeded.
-- **Rate controllers** treat every unanswered request as slower than any limit.
-  When more than 1% are unanswered, the p99 lies among them, and a p99
-  constraint is violated however fast the others are. The same holds for windows
-  in which requests completed and none succeeded. Otherwise rejected requests
-  are left to error rate constraints, since a configuration can allow some of
-  them: they do not make the percentiles better or worse.
+- **Rate controllers** treat every request that waited or was sent and got no
+  answer (`TimedOut`, `Broken`, `GaveUp`) as slower than any limit. When more
+  than 1% are like that, the p99 lies among them, and a p99 constraint is
+  violated however fast the others are. Requests that were turned down
+  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
+  many are acceptable is up to error rate constraints. But when all are turned
+  down, no latency limit is met. `NotIssued` says nothing about the target.
+  `Outcome::latency_evidence()` decides this for each outcome.
 
 The two histograms answer different questions:
 

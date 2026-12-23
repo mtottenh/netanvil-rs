@@ -174,8 +174,39 @@ pub enum Outcome {
     TimedOut,
     /// The exchange failed, for example because the connection was reset.
     Broken,
+    /// The load generator had too few connections or sockets, so the request
+    /// waited in vain for one, or could not wait for its answer any longer.
+    GaveUp,
     /// The load generator could not issue the request.
-    ClientError,
+    NotIssued,
+}
+
+/// What is known about the latency of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyEvidence {
+    /// It was answered, after the time that was measured.
+    Measured,
+    /// It waited, or was sent, and there was no answer. Whatever its latency
+    /// would have been, it is longer than those that were measured.
+    Unbounded,
+    /// The target turned it down. That says nothing about how long the others
+    /// take, unless there are no others.
+    TurnedDown,
+    /// The target was not involved.
+    None,
+}
+
+impl Outcome {
+    /// Every outcome has to be listed: one that is missing would make a target
+    /// look fast that is not.
+    pub fn latency_evidence(self) -> LatencyEvidence {
+        match self {
+            Self::Success => LatencyEvidence::Measured,
+            Self::TimedOut | Self::Broken | Self::GaveUp => LatencyEvidence::Unbounded,
+            Self::Rejected | Self::NotConnected => LatencyEvidence::TurnedDown,
+            Self::NotIssued => LatencyEvidence::None,
+        }
+    }
 }
 
 impl ExecutionResult {
@@ -191,7 +222,13 @@ impl ExecutionResult {
             },
             Some(ExecutionError::Connect(_) | ExecutionError::Tls(_)) => Outcome::NotConnected,
             Some(ExecutionError::Timeout | ExecutionError::TimedOut(_)) => Outcome::TimedOut,
-            Some(ExecutionError::Client(_)) => Outcome::ClientError,
+            Some(ExecutionError::Client(error)) => match error {
+                ClientError::PoolExhausted { .. } | ClientError::GaveUp { .. } => Outcome::GaveUp,
+                ClientError::PortsExhausted(_)
+                | ClientError::FdsExhausted(_)
+                | ClientError::InvalidRequest(_)
+                | ClientError::Panicked(_) => Outcome::NotIssued,
+            },
             Some(ExecutionError::Other(_)) if self.status.is_some() => Outcome::Rejected,
             Some(
                 ExecutionError::Http(_) | ExecutionError::Protocol(_) | ExecutionError::Other(_),
@@ -246,7 +283,22 @@ mod tests {
             (ExecutionError::TimedOut("why".into()), Outcome::TimedOut),
             (
                 ClientError::PoolExhausted { limit: 1 }.into(),
-                Outcome::ClientError,
+                Outcome::GaveUp,
+            ),
+            (
+                ClientError::GaveUp {
+                    after: Duration::from_secs(1),
+                }
+                .into(),
+                Outcome::GaveUp,
+            ),
+            (
+                ClientError::InvalidRequest("no host".into()).into(),
+                Outcome::NotIssued,
+            ),
+            (
+                ClientError::PortsExhausted("none".into()).into(),
+                Outcome::NotIssued,
             ),
             (ExecutionError::Tls("bad".into()), Outcome::NotConnected),
             (ExecutionError::Protocol("bad".into()), Outcome::Broken),

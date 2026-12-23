@@ -508,7 +508,8 @@ impl Timer {
 
         let counting = self.permit.as_ref().filter(|p| p.counts(intended_time));
         if let Some(permit) = counting.filter(|permit| !permit.take()) {
-            permit.exceeded(intended_time);
+            // Not when it was due: a timer that is behind was still sending then.
+            permit.exceeded(Instant::now());
             self.push_next(id);
             return;
         }

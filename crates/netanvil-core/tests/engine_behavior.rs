@@ -605,6 +605,27 @@ fn requests_that_were_not_sent_are_replaced_at_once() {
     assert!(duration < Duration::from_secs(1), "{duration:?}");
 }
 
+/// The timer cannot keep up with this rate. The result must not claim more than
+/// the limit on requests in flight makes possible.
+#[test]
+fn an_overloaded_timer_does_not_make_the_rate_look_higher() {
+    let config = TestConfig {
+        max_requests: Some(300),
+        num_cores: 1,
+        connections: ConnectionConfig {
+            max_in_flight_per_core: 5.into(),
+            ..Default::default()
+        },
+        ..an_hour_at(5_000_000.0)
+    };
+    let latency = Duration::from_millis(20);
+    let result = run_test(config, move |_| MockExecutor::with_latency(latency)).unwrap();
+    assert_eq!(result.total_requests, 300);
+    // 5 every 20 ms, and the last ones are only sent, not answered.
+    let least = latency * (300 / 5 - 1);
+    assert!(result.duration >= least, "{:?}", result.duration);
+}
+
 // ---------------------------------------------------------------------------
 // Recording failures
 // ---------------------------------------------------------------------------

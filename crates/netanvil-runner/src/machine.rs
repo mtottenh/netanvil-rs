@@ -198,14 +198,15 @@ impl Machine {
             Some(limits) => {
                 let (quota, period) = limits.trim().split_once(' ')?;
                 // Without a quota, it says "max".
-                (quota.parse::<f64>().ok()?, period.parse::<f64>().ok()?)
+                (quota.parse::<u64>().ok()?, period.parse::<u64>().ok()?)
             }
             None => (
-                self.number::<f64>(group.join("cpu.cfs_quota_us"))?,
-                self.number::<f64>(group.join("cpu.cfs_period_us"))?,
+                // Without a quota, it says -1.
+                self.number(group.join("cpu.cfs_quota_us"))?,
+                self.number(group.join("cpu.cfs_period_us"))?,
             ),
         };
-        (quota > 0.0 && period > 0.0).then(|| quota / period)
+        (quota > 0 && period > 0).then(|| quota as f64 / period as f64)
     }
 
     /// How many CPUs' worth of time this process may use, if that is limited.
@@ -333,7 +334,8 @@ impl Machine {
             let length = u32::from_str_radix(fields.get(1)?, 16).ok()?;
             let metric = u32::from_str_radix(fields.get(5)?, 16).ok()?;
             let flags = u32::from_str_radix(fields.get(8)?, 16).ok()?;
-            let mask = u128::MAX.checked_shl(128 - length).unwrap_or(0);
+            let mask = u128::MAX.checked_shl(128_u32.checked_sub(length)?);
+            let mask = mask.unwrap_or(0);
             let matches = is_usable(flags) && u128::from(target) & mask == network;
             matches.then(|| (length, metric, fields.get(9).unwrap_or(&"").to_string()))
         });
@@ -447,6 +449,41 @@ mod tests {
         assert_eq!(machine.allows_real_time(), None);
         assert_eq!(machine.nic_towards(ip("192.0.2.1")), None);
         assert_eq!(machine.interrupts_on(0), None);
+    }
+
+    #[test]
+    fn what_cannot_be_understood_is_not_known() {
+        const FILES: [&str; 12] = [
+            "proc/interrupts",
+            "proc/net/fib_trie",
+            "proc/net/ipv6_route",
+            "proc/net/route",
+            "proc/self/limits",
+            "proc/self/status",
+            "proc/sys/net/ipv4/ip_local_port_range",
+            "proc/sys/net/ipv4/ip_local_reserved_ports",
+            "proc/sys/net/ipv4/tcp_max_tw_buckets",
+            "proc/sys/net/ipv4/tcp_tw_reuse",
+            "sys/fs/cgroup/cpu.max",
+            "sys/fs/cgroup/cpu.stat",
+        ];
+        // The last is longer than any prefix of an address can be.
+        let far_too_long = format!("{0} ff {0} 00 {0} 0 0 0 1 eth0", "0".repeat(32));
+        let lines = ["", "x", "-1 -1", "x x x x x x x x x x x x", &far_too_long];
+        for line in lines {
+            let fixture = Fixture::new(&FILES.map(|file| (file, line)));
+            fixture.write("proc/self/cgroup", "0::/\n");
+            let machine = fixture.machine();
+            assert_eq!(machine.local_ports(), None, "{line}");
+            assert_eq!(machine.port_rest(ip("127.0.0.1")), None, "{line}");
+            assert_eq!(machine.most_resting_ports(), None, "{line}");
+            assert_eq!(machine.cpu_quota(), None, "{line}");
+            assert!(machine.throttling().is_empty(), "{line}");
+            assert_eq!(machine.allows_real_time(), None, "{line}");
+            assert_eq!(machine.route_v4(Ipv4Addr::LOCALHOST), None, "{line}");
+            assert_eq!(machine.route_v6(Ipv6Addr::UNSPECIFIED), None, "{line}");
+            assert_eq!(machine.interrupts_on(0), None, "{line}");
+        }
     }
 
     #[test]

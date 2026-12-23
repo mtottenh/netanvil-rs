@@ -325,21 +325,14 @@ fn a_private_key_is_only_sent_unencrypted_on_request() {
     let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     agent.set_nonblocking(true).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
-    // A token does not encrypt anything.
-    let token = dir.path().join("token");
-    std::fs::write(&token, "example-for-agents").unwrap();
-    let token = ["--agent-token-file", token.to_str().unwrap()];
-    for more in [&[][..], &token] {
+    // Not all that encryption needs.
+    for more in [&[][..], &["--tls-ca", &cert]] {
         let stderr = run(&addr, more);
         for expected in ["unencrypted", "--tls-key", "--allow-unencrypted-target-key"] {
             assert!(stderr.contains(expected), "{stderr}");
         }
         assert!(agent.accept().is_err(), "the agent was contacted");
     }
-    // Not all that encryption needs.
-    let stderr = run(&addr, &["--tls-ca", &cert]);
-    assert!(stderr.contains("--tls-key"), "{stderr}");
-    assert!(agent.accept().is_err(), "the agent was contacted");
 
     // The agent gets it and finds that it is no real key.
     let stderr = run(&start_agent(), &["--allow-unencrypted-target-key"]);

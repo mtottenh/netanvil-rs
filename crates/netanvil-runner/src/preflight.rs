@@ -745,23 +745,24 @@ mod tests {
             let config = config(FAR, ConnectionPolicy::KeepAlive, rps, 10);
             check_on(&fixture.machine(), &config, 2).unwrap()
         };
-        // It sleeps for most of the time between two requests.
-        assert!(about(19_000.0).is_empty());
-        assert!(about(20_000.0)[0].contains("may use 1.00 CPUs"));
+        // Above this rate, it does not sleep between two requests.
+        let full = 1.0 / timer_cpu_share(1.0);
+        assert!(about(full * 0.95).is_empty());
+        assert!(about(full * 1.01)[0].contains("may use 1.00 CPUs"));
         fixture.write("sys/fs/cgroup/cpu.max", "50000 100000\n");
-        assert!(about(9_000.0).is_empty());
-        assert_eq!(about(10_000.0).len(), 1);
+        assert!(about(full * 0.45).is_empty());
+        assert_eq!(about(full * 0.51).len(), 1);
         fixture.write("sys/fs/cgroup/cpu.max", "110000 100000\n");
-        assert!(about(100_000.0).is_empty());
+        assert!(about(full * 5.0).is_empty());
         // Nobody knows whether an adaptive test gets that far.
         let load = PlannedLoad {
             is_upper_bound: true,
-            ..config(FAR, ConnectionPolicy::KeepAlive, 20_000.0, 10).planned_load()
+            ..config(FAR, ConnectionPolicy::KeepAlive, full, 10).planned_load()
         };
         assert_eq!(timer_quota(load, 0.5), None);
         // Threads with real-time priority have no quota.
         fixture.write("sys/fs/cgroup/cpu.max", "50000 100000\n");
         fixture.write("proc/self/status", "CapEff:\t0000000000800000\n");
-        assert!(about(20_000.0).is_empty());
+        assert!(about(full * 1.01).is_empty());
     }
 }

@@ -150,8 +150,9 @@ mentioned. *netanvil-cli* never changes any of these settings.
 *CPU quota*
 	A container with a CPU limit is stopped for the rest of each period, of
 	usually 100 ms, in which it has used up its share. The timer thread alone
-	uses a full CPU from 20000 requests per second on. Do not limit the CPU
-	of a load generator; reserve whole CPUs for it instead.
+	uses a full CPU at high rates; there is a warning if that is the whole
+	quota. Do not limit the CPU of a load generator; reserve whole CPUs for it
+	instead.
 
 *Network card*
 	This is only about high rates, and targets that are reached through a

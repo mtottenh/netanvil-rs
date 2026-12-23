@@ -194,7 +194,7 @@ pub const FIRE_CHANNEL_CAPACITY: usize = 1024;
 const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
 
 /// The part of a CPU that the timer thread uses at this total rate, at least: it
-/// spins before each request. From 20,000 requests per second on it never sleeps.
+/// spins before each request, and never sleeps if they are close together.
 pub fn timer_cpu_share(rps: f64) -> f64 {
     (rps * SPIN_THRESHOLD.as_secs_f64()).min(1.0)
 }

@@ -225,8 +225,8 @@ connection, or if there is no local port. All else is a **warning**:
 - *Ports and files, with a limit on connections.* The limit is what a slow target
   would lead to. A connection is only opened when it is needed.
 - *A CPU quota.* It delays requests but does not prevent them. The preflight check
-  only compares it with the timer thread, which spins for 50 us before each
-  request and sleeps otherwise, and only if that has no real-time priority, as the
+  only compares it with the timer thread, which spins shortly before each
+  request and sleeps otherwise (`timer_cpu_share`), and only if that has no real-time priority, as the
   quota does not apply then. After the test, the number of throttled periods tells
   what really happened.
 - *Interrupts and queues of the network device.* These need a high rate to

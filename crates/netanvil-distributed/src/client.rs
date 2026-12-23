@@ -126,7 +126,21 @@ struct OtherError {
 }
 
 async fn answer<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, NodeError> {
-    let no_answer = |e: reqwest::Error| NodeError::NoAnswer(chain(&e));
+    serde_json::from_slice(&body_of(request).await?)
+        .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
+}
+
+/// The body of a successful answer.
+async fn body_of(request: reqwest::RequestBuilder) -> Result<Vec<u8>, NodeError> {
+    let no_answer = |e: reqwest::Error| {
+        let mut text = chain(&e);
+        // The first bytes were not TLS.
+        if text.contains("InvalidContentType") {
+            text += " (the agent does not seem to use TLS: start it with --tls-ca, --tls-cert \
+                     and --tls-key, or do not give these to the leader)";
+        }
+        NodeError::NoAnswer(text)
+    };
     let mut response = request.send().await.map_err(no_answer)?;
     let status = response.status();
     let mut body = Vec::new();
@@ -138,8 +152,7 @@ async fn answer<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result
         body.extend_from_slice(&chunk);
     }
     if status.is_success() {
-        return serde_json::from_slice(&body)
-            .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")));
+        return Ok(body);
     }
     match serde_json::from_slice::<Refusal>(&body) {
         Ok(refusal) => Err(NodeError::Refused {
@@ -170,7 +183,8 @@ fn chain(error: &dyn std::error::Error) -> String {
 impl NodeClient for HttpNodeClient {
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("{}://{addr}/info", self.scheme);
-        answer(self.client.get(url)).await
+        let body = body_of(self.client.get(url)).await?;
+        NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
     async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {

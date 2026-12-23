@@ -94,6 +94,10 @@ fn a_test_runs_over_mutual_tls() {
     assert!(error.contains("403"), "{error}");
     let error = run(&addr, &target, None).unwrap_err();
     assert!(error.contains("1 of 1 agents"), "{error}");
+    assert!(
+        error.contains("only accepts TLS") && error.contains("--tls-ca"),
+        "{error}"
+    );
     assert!(server.requests().is_empty());
 
     let leader = authority.node(dir.path(), "leader");
@@ -101,6 +105,37 @@ fn a_test_runs_over_mutual_tls() {
     assert_eq!(result.error, None);
     assert_eq!(result.counts.requests, server.requests().len() as u64);
     assert!(result.counts.requests > 50);
+}
+
+#[test]
+fn a_leader_with_certificates_says_that_an_agent_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    std::thread::spawn(move || agent.run());
+    let leader = Authority::new().node(dir.path(), "leader");
+    let error = run(&addr, "http://127.0.0.1:1/", Some(&leader)).unwrap_err();
+    assert!(error.contains("does not seem to use TLS"), "{error}");
+}
+
+/// What else its description contains is not known.
+#[test]
+fn the_version_of_an_agent_comes_first() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let body = r#"{"protocol_version": 99, "release": "9.9.9", "cores": "many"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let error = run(&addr, "http://127.0.0.1:1/", None).unwrap_err();
+    assert!(error.contains("it runs 9.9.9 with version 99"), "{error}");
 }
 
 /// Neither the token nor a command goes where an agent says.

@@ -22,6 +22,7 @@ pub const POLICY_TICK: Duration = Duration::from_secs(3);
 
 /// Top-level test configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestConfig {
     /// Target URL(s)
     pub targets: Vec<String>,
@@ -141,6 +142,7 @@ pub struct TestConfig {
 
 /// Per-request event log output configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventLogOutput {
     /// Directory path for per-core Arrow IPC files.
     /// Created automatically if it doesn't exist.
@@ -575,6 +577,7 @@ pub enum TargetMetric {
 
 /// Connection pool and timeout settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionConfig {
     /// Maximum concurrent connections per core and target. Requests beyond it
     /// wait for a connection, and the wait is part of their latency.
@@ -786,6 +789,7 @@ pub enum ConnectionPolicy {
 /// text itself. The text travels with the test to agents; a path has to exist
 /// on each of them.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsClientConfig {
     /// Client certificate (leaf + optional chain).
     #[serde(default, deserialize_with = "without_values::text")]

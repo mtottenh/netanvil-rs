@@ -615,6 +615,31 @@ mod tests {
     }
 
     #[test]
+    fn the_useful_range_is_about_how_bad_a_falling_metric_is() {
+        // Free memory: three times the target is far away, a third is far past.
+        let ends_with = |value: f64| {
+            let mut now = Instant::now();
+            let mut test = StepTest::new(1000.0, false, now, DT, DT, DT * 60);
+            let mut windows = 0;
+            loop {
+                now += DT;
+                windows += 1;
+                match test.observe(now, 1000.0, Some(value)) {
+                    Progress::Interrupted(reason) => return (reason, windows),
+                    Progress::Running { .. } if windows < 5 => {}
+                    _ => return ("", windows),
+                }
+            }
+        };
+        assert_eq!(
+            ends_with(3.0),
+            ("the metric went far away from the target", 4)
+        );
+        assert_eq!(ends_with(0.3), ("the metric went far past the target", 1));
+        assert_eq!(ends_with(2.2), ("", 5));
+    }
+
+    #[test]
     fn a_metric_far_below_the_target_ends_the_baseline() {
         let mut now = Instant::now();
         let mut test = StepTest::new(1000.0, true, now, DT, DT, DT * 60);

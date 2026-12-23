@@ -100,6 +100,10 @@ pub struct TestResult {
     /// a test has not passed.
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<String>,
+    /// What went wrong with the control of the rate. Becomes part of the notes of
+    /// the verdict.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,
     /// The counters above, for merging with other results.
@@ -161,6 +165,7 @@ impl TestResult {
             md5_mismatches: counts.md5_mismatches,
             event_log_drops: counts.event_log_drops,
             incomplete,
+            warnings: Vec::new(),
             saturation,
             counts,
             histograms: histograms.clone(),

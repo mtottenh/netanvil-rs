@@ -106,9 +106,9 @@ impl Presence {
 
 fn consequence(behavior: MissingSignalBehavior) -> &'static str {
     match behavior {
-        MissingSignalBehavior::Ignore => "the rate does not depend on it meanwhile",
-        MissingSignalBehavior::Hold => "the rate does not grow meanwhile",
-        MissingSignalBehavior::Backoff => "the rate is reduced meanwhile",
+        MissingSignalBehavior::Ignore => "without it, the rate does not depend on it",
+        MissingSignalBehavior::Hold => "without it, the rate does not grow",
+        MissingSignalBehavior::Backoff => "without it, the rate is reduced",
     }
 }
 

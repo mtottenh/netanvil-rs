@@ -21,6 +21,7 @@ use super::history::RateHistory;
 use super::policy_ticks;
 use super::threshold::EXTREME_SEVERITY;
 use super::trace::{ArbiterRecord, EvaluationRecord, Participation, TickRecord, TraceRecorder};
+use super::wrong_way::Bound;
 
 /// Binding label while the target does not complete any requests.
 const NO_COMPLETIONS: &str = "no-completions";
@@ -540,8 +541,18 @@ impl Arbiter {
                 self.descent = None;
             }
         }
+        let bound = if warming_up {
+            None
+        } else if rate <= self.bounds.min_rps * 1.001 {
+            Some(Bound::Lowest)
+        } else if rate >= self.bounds.max_rps * 0.999 {
+            Some(Bound::Highest)
+        } else {
+            None
+        };
         for c in &mut self.constraints {
             c.settle(self.rate, rate);
+            c.at_bound(bound, Duration::from_secs_f64(dt));
         }
 
         tracing::debug!(

@@ -11,6 +11,7 @@ use serde_json::json;
 use super::constraint::{Constraint, ConstraintClass, EvalContext, Evaluation, RateRequest};
 use super::metric::{MetricSource, Reading};
 use super::smoothing::{median, Smoother};
+use super::wrong_way::Bound;
 
 /// Severity from which growth slows down.
 const SLOW_FROM: f64 = 0.70;
@@ -217,6 +218,8 @@ impl Constraint for ThresholdConstraint {
 
         let (severity, momentary) = match self.source.read(ctx, Some(limit)) {
             Reading::Value(value) => {
+                self.smoother
+                    .set_interval(self.source.spacing(self.interval));
                 let smoothed = self.smoother.smooth(self.plausible(value, limit));
                 (self.severity(smoothed, limit), self.severity(value, limit))
             }
@@ -276,6 +279,12 @@ impl Constraint for ThresholdConstraint {
         }
     }
 
+    fn at_bound(&mut self, bound: Option<Bound>, dt: Duration) {
+        if let Limit::Known(limit) = self.limit {
+            self.source.check_direction(bound, dt, limit);
+        }
+    }
+
     fn on_resume(&mut self, now: Instant) {
         self.source.restart(now);
         self.smoother.reset();
@@ -283,7 +292,7 @@ impl Constraint for ThresholdConstraint {
     }
 
     fn warnings(&self) -> Vec<String> {
-        self.source.warning().into_iter().collect()
+        self.source.warnings()
     }
 
     fn state(&self) -> Vec<(String, f64)> {

@@ -8,6 +8,7 @@ use super::constraint::EvalContext;
 use super::evidence::Evidence;
 use super::presence::Presence;
 use super::smoothing::Smoother;
+use super::wrong_way::{Bound, WrongWay};
 
 /// Bytes per second in one Mbps.
 const BYTES_PER_MBIT: f64 = 125_000.0;
@@ -25,6 +26,7 @@ pub enum Reading {
 pub struct MetricSource {
     metric: MetricRef,
     presence: Presence,
+    wrong_way: WrongWay,
     /// Failure counts, for metrics that depend on them.
     evidence: Evidence,
 }
@@ -34,6 +36,7 @@ impl MetricSource {
         Self {
             metric,
             presence: Presence::new(now),
+            wrong_way: WrongWay::default(),
             evidence: Evidence::default(),
         }
     }
@@ -65,11 +68,7 @@ impl MetricSource {
     /// Time that is added to the feedback delay by `smoother`, and by waiting
     /// for the next value if there is not one in every `interval`.
     pub fn lag(&self, smoother: &Smoother, interval: Duration) -> Duration {
-        let spacing = self.spacing(interval);
-        smoother
-            .lag()
-            .mul_f64(spacing.as_secs_f64() / interval.as_secs_f64())
-            + (spacing - interval)
+        smoother.lag() + (self.spacing(interval) - interval)
     }
 
     /// Notice whether there is a value without using it.
@@ -79,12 +78,25 @@ impl MetricSource {
         }
     }
 
-    /// What the user has to know about the availability of the metric.
-    pub fn warning(&self) -> Option<String> {
-        match &self.metric {
+    /// The rate has been at a bound for another `dt`, or not, while it should
+    /// bring the metric to `goal`.
+    pub fn check_direction(&mut self, bound: Option<Bound>, dt: Duration, goal: f64) {
+        if let MetricRef::External(signal) = &self.metric {
+            let signal = (signal.name.as_str(), signal.direction);
+            self.wrong_way.check(bound, dt, signal, goal);
+        }
+    }
+
+    /// What the user has to know about the metric.
+    pub fn warnings(&self) -> Vec<String> {
+        let missing = match &self.metric {
             MetricRef::External(signal) => self.presence.warning(signal),
             MetricRef::Internal(_) => None,
-        }
+        };
+        missing
+            .into_iter()
+            .chain(self.wrong_way.warning())
+            .collect()
     }
 
     /// Read the metric. If it is going to be compared with a `limit`, failure
@@ -102,7 +114,10 @@ impl MetricSource {
         let value = value.filter(|v| !v.is_nan());
         if let MetricRef::External(signal) = &self.metric {
             match value {
-                Some(_) => self.presence.found(signal, ctx.now),
+                Some(value) => {
+                    self.presence.found(signal, ctx.now);
+                    self.wrong_way.observe(ctx.rate, value);
+                }
                 None if self.presence.is_lost(signal, ctx.now) => {
                     return Reading::Lost(signal.on_missing);
                 }

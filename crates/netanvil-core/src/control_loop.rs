@@ -79,6 +79,12 @@ impl ControlLoop {
         controller.map_or(Ok(()), |controller| controller.finish())
     }
 
+    /// What the user has to know about the control so far.
+    pub fn warnings(&self) -> Vec<String> {
+        let controller = self.controller.as_ref();
+        controller.map_or(Vec::new(), |controller| controller.warnings())
+    }
+
     /// Change a parameter of the controller.
     pub fn reconfigure(
         &mut self,

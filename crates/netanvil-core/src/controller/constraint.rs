@@ -6,6 +6,7 @@ use netanvil_types::MetricsSummary;
 use serde::{Deserialize, Serialize};
 
 use super::history::RateHistory;
+use super::wrong_way::Bound;
 
 /// What a constraint sees when it is evaluated.
 pub struct EvalContext<'a> {
@@ -98,6 +99,9 @@ pub trait Constraint {
     /// Learn what rate will be applied next, whoever decided it, and which one
     /// it replaces.
     fn settle(&mut self, before: f64, applied: f64);
+
+    /// After `settle`: whether the rate is at a bound, for another `dt`.
+    fn at_bound(&mut self, bound: Option<Bound>, dt: Duration);
 
     /// Called instead of `evaluate` during warmup, unless the constraint is
     /// catastrophic.

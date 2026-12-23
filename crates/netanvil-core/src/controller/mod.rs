@@ -37,6 +37,7 @@ mod static_rate;
 mod step_rate;
 pub mod threshold;
 pub mod trace;
+mod wrong_way;
 
 pub use arbiter::Arbiter;
 pub use static_rate::StaticRateController;

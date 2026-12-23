@@ -129,6 +129,47 @@ fn one_cut_ahead_of_the_feedback_if_it_gets_much_worse() {
 }
 
 #[test]
+fn after_a_severe_first_cut_it_can_still_get_much_worse() {
+    let cuts = |loads: [f64; 4]| {
+        let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+        let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
+        let run = sim.run(27.0, |t, rate, dt| {
+            with_load(rate, dt, loads[((t / 3.0) as usize).min(3)])
+        });
+        number_of_cuts(&run)
+    };
+    assert_eq!(cuts([600.0, 1500.0, 3000.0, 3000.0]), 2, "much worse");
+    assert_eq!(
+        cuts([600.0, 700.0, 900.0, 1100.0]),
+        1,
+        "wait for the effect"
+    );
+    assert_eq!(cuts([600.0, 700.0, 3000.0, 700.0]), 1, "one bad window");
+}
+
+#[test]
+fn one_event_that_shows_in_several_metrics_leads_to_one_cut() {
+    for bad_windows in [1, 2] {
+        let mut sim = Loop::new(latency_limit(100.0, 10_000.0, json!({})), 3.0, 60.0);
+        let healthy = |rate, dt| with_p99(window(rate, dt), 20.0);
+        sim.run(60.0, |_, rate, dt| healthy(rate, dt));
+        let mut windows = 0;
+        let run = sim.run(60.0, |_, rate, dt| {
+            windows += 1;
+            let mut m = healthy(rate, dt);
+            if windows <= bad_windows {
+                m.timeout_count = m.total_requests * 3 / 10;
+                m.unanswered_count = m.timeout_count;
+                m.total_errors = m.timeout_count;
+                m.error_rate = Some(0.3);
+            }
+            m
+        });
+        assert_eq!(number_of_cuts(&run), 1, "{bad_windows} bad windows");
+    }
+}
+
+#[test]
 fn failures_before_a_cut_do_not_cause_another() {
     let mut c = threshold("x", json!("TimeoutFraction"), 0.01, json!({}));
     c["smoother"] = json!({ "type": "None" });

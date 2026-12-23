@@ -29,6 +29,7 @@ use super::constraint::{Constraint, ConstraintClass, EvalContext, Evaluation, Ra
 use super::growth::growth_ticks;
 use super::metric::{MetricSource, Reading};
 use super::smoothing::Smoother;
+use super::wrong_way::Bound;
 
 /// Bounds of the relative error, so that one extreme value has limited effect.
 const MIN_ERROR: f64 = -2.0;
@@ -178,6 +179,13 @@ struct Overshoot {
     recent: Smoother,
 }
 
+struct Measured {
+    target: f64,
+    gains: Gains,
+    /// Gains that are low enough at any target.
+    cautious: Gains,
+}
+
 /// Output of the last evaluation, until the applied rate is known.
 struct Proposal {
     log_rate: f64,
@@ -193,9 +201,8 @@ pub struct SetpointConstraint {
     target: f64,
     /// `None` until autotuning has ended.
     gains: Option<Gains>,
-    /// The gains that were measured, and the target they are for. They must
-    /// follow when it changes.
-    measured: Option<(f64, Gains)>,
+    /// The gains that were measured, which must follow when the target changes.
+    measured: Option<Measured>,
     mode: Mode,
     approach: Approach,
     test_limit: Duration,
@@ -248,12 +255,10 @@ impl SetpointConstraint {
     }
 
     fn timing(&self) -> LoopTiming {
-        let spacing = self.source.spacing(self.interval).as_secs_f64();
-        let stretch = spacing / self.interval.as_secs_f64();
         LoopTiming {
-            interval: spacing,
-            filter_time_constant: self.smoother.time_constant() * stretch,
-            filter_dead_time: self.smoother.dead_time() * stretch,
+            interval: self.source.spacing(self.interval).as_secs_f64(),
+            filter_time_constant: self.smoother.time_constant(),
+            filter_dead_time: self.smoother.dead_time(),
         }
     }
 
@@ -273,7 +278,11 @@ impl SetpointConstraint {
     /// at or near the target.
     fn finish_tuning(&mut self, ctx: &EvalContext, gains: Gains, rate: Option<f64>) {
         self.gains = Some(gains);
-        self.measured = Some((self.target, gains));
+        self.measured = Some(Measured {
+            target: self.target,
+            gains,
+            cautious: self.cautious_gains(ctx, self.approach.delay.saturating_sub(self.interval)),
+        });
         self.mode = match rate {
             Some(rate) => Mode::Returning {
                 rate,
@@ -316,6 +325,11 @@ impl SetpointConstraint {
         self.approach.grow_to = None;
     }
 
+    fn cautious_gains(&self, ctx: &EvalContext, dead_time: Duration) -> Gains {
+        let known = ctx.delay.saturating_sub(self.interval);
+        fallback_gains(known, dead_time.max(known), &self.timing())
+    }
+
     fn give_up_tuning(
         &mut self,
         ctx: &EvalContext,
@@ -323,8 +337,7 @@ impl SetpointConstraint {
         dead_time: Duration,
         base_rate: Option<f64>,
     ) {
-        let known = ctx.delay.saturating_sub(self.interval);
-        let gains = fallback_gains(known, dead_time.max(known), &self.timing());
+        let gains = self.cautious_gains(ctx, dead_time);
         tracing::warn!(
             constraint = %self.id,
             reason,
@@ -359,7 +372,6 @@ impl SetpointConstraint {
             .delay
             .max(self.approach.delay)
             .saturating_sub(self.interval);
-        let known = ctx.delay.saturating_sub(self.interval);
         let start = self.approach.start();
         let Mode::Testing(test) = &mut self.mode else {
             return None;
@@ -385,7 +397,7 @@ impl SetpointConstraint {
                 let first_rate = self.approach.first_rate.unwrap_or(ctx.rate);
                 let known_from_below = first_rate < MUCH_LOWER * ctx.rate;
                 if known_from_below && after < start + SATURATED * (1.0 - start) {
-                    let cautious = fallback_gains(known, dead_time.max(known), &self.timing());
+                    let cautious = self.cautious_gains(ctx, dead_time);
                     gains.kp = gains.kp.min(cautious.kp);
                     gains.ki = gains.ki.min(cautious.ki);
                 }
@@ -619,6 +631,15 @@ impl SetpointConstraint {
         overshoot.unanswered |= self.last_value.is_infinite();
         let p99 = ctx.summary.latency_p99_ns.map(Duration::from_nanos);
         overshoot.latency = overshoot.latency.max(p99.unwrap_or_default());
+        if overshoot.cut_at.is_none() && recent < 1.0 {
+            // It ended without a cut for it, as an outage does that made another
+            // constraint cut the rate.
+            self.approach.overshoot = None;
+            self.approach.crossed = None;
+            self.smoother.reset();
+            self.smoother.smooth(raw);
+            return RateRequest::Hold;
+        }
         if let Some(cut_at) = overshoot.cut_at {
             if recent < overshoot.peak * FALLEN {
                 // If the target was down or got a long backlog, how long that
@@ -752,6 +773,8 @@ impl Constraint for SetpointConstraint {
                 return super::lost_signal(behavior, LOST_SIGNAL_CUT);
             }
         };
+        self.smoother
+            .set_interval(self.source.spacing(self.interval));
         let smoothed = self.smoother.smooth(raw);
         self.last_severity = match self.source.direction() {
             SignalDirection::HigherIsWorse => smoothed,
@@ -798,6 +821,10 @@ impl Constraint for SetpointConstraint {
         self.q_applied = Some(proposal.q - remembered);
     }
 
+    fn at_bound(&mut self, bound: Option<Bound>, dt: Duration) {
+        self.source.check_direction(bound, dt, self.target);
+    }
+
     fn on_resume(&mut self, now: Instant) {
         self.source.restart(now);
         self.smoother.reset();
@@ -810,7 +837,7 @@ impl Constraint for SetpointConstraint {
     }
 
     fn warnings(&self) -> Vec<String> {
-        self.source.warning().into_iter().collect()
+        self.source.warnings()
     }
 
     fn state(&self) -> Vec<(String, f64)> {
@@ -850,12 +877,13 @@ impl Constraint for SetpointConstraint {
             "set_target" => {
                 let target = super::positive_number(params, "target")?;
                 let previous = std::mem::replace(&mut self.target, target);
-                if let Some((measured_at, gains)) = self.measured {
-                    let ease = self.ease(measured_at);
+                if let Some(measured) = &self.measured {
+                    let ease = self.ease(measured.target);
+                    let follow = |gain: f64, cautious: f64| (gain * ease).max(gain.min(cautious));
                     self.gains = Some(Gains {
-                        kp: gains.kp * ease,
-                        ki: gains.ki * ease,
-                        kd: gains.kd * ease,
+                        kp: follow(measured.gains.kp, measured.cautious.kp),
+                        ki: follow(measured.gains.ki, measured.cautious.ki),
+                        kd: 0.0,
                     });
                 }
                 // The smoother holds values relative to the old target.

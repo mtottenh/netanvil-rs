@@ -1,0 +1,311 @@
+//! Rate control of a queue that is simulated request by request, with the
+//! constraints that the command line adds by default.
+
+mod control_sim;
+
+use control_sim::queue::{during, RequestQueue};
+use control_sim::*;
+use serde_json::{json, Value};
+
+type Make = fn(u64) -> RequestQueue;
+
+fn p99_setpoint(target_ms: f64, gains: Value) -> Value {
+    by_default(setpoint(json!("LatencyP99"), target_ms, gains))
+}
+
+fn run(sim: &mut Loop, queue: &mut RequestQueue, secs: f64) -> Run {
+    sim.run(secs, |_, rate, dt| queue.window(rate, dt))
+}
+
+fn mean(run: &[(f64, f64)]) -> f64 {
+    run.iter().map(|s| s.1).sum::<f64>() / run.len() as f64
+}
+
+/// The rate of the last part of a run, which should be about `ideal`.
+fn assert_steady(case: &str, run: &Run, from: f64, ideal: f64) {
+    let late = after(run, from);
+    assert_between(
+        &format!("{case}: mean"),
+        mean(late) / ideal * 100.0,
+        93.0,
+        106.0,
+    );
+    assert_between(
+        &format!("{case}: lowest"),
+        lowest(late) / ideal * 100.0,
+        70.0,
+        100.0,
+    );
+    assert_between(
+        &format!("{case}: peak"),
+        peak(late) / ideal * 100.0,
+        97.0,
+        115.0,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Setpoints
+// ---------------------------------------------------------------------------
+
+/// The rate at which p99 is as long as that is known from long simulations.
+#[test]
+fn autotuning_ends_on_queues_at_any_operating_point() {
+    let points: [(&str, Make, f64, f64); 7] = [
+        // Hardly above the 38 ms without any load.
+        ("pool", RequestQueue::pool, 50.0, 995.0),
+        ("pool", RequestQueue::pool, 100.0, 1000.0),
+        ("pool", RequestQueue::pool, 500.0, 1003.0),
+        ("single", RequestQueue::single, 50.0, 947.0),
+        ("single", RequestQueue::single, 100.0, 983.0),
+        ("single", RequestQueue::single, 200.0, 1001.0),
+        ("single", RequestQueue::single, 500.0, 1001.0),
+    ];
+    for (name, make, target, ideal) in points {
+        for dt in [1.0, 3.0] {
+            let case = format!("{name}, {target} ms, interval {dt} s");
+            let mut queue = make(2);
+            let mut sim = Loop::new(p99_setpoint(target, json!({})), dt, 600.0);
+            let result = run(&mut sim, &mut queue, 500.0);
+            let info = sim.controller.controller_info();
+            let state = &info.params["constraints"][2]["state"];
+            assert_eq!(state["tuning"], 0.0, "{case}: {state}");
+            assert_steady(&case, &result, 200.0, ideal);
+        }
+    }
+}
+
+#[test]
+fn an_outage_during_the_tuning_is_not_the_delay_of_the_target() {
+    let outages: [(&str, f64, f64, fn(&mut RequestQueue, f64, f64)); 3] = [
+        ("hangs at first", 0.0, 40.0, |q, a, b| {
+            q.servers = during(a, b, 0.0, 20.0)
+        }),
+        ("refuses at first", 0.0, 40.0, |q, a, b| {
+            q.refused = during(a, b, 1.0, 0.0)
+        }),
+        ("hangs later", 60.0, 80.0, |q, a, b| {
+            q.servers = during(a, b, 0.0, 20.0)
+        }),
+    ];
+    for (case, from, to, happen) in outages {
+        let mut queue = RequestQueue::pool(1);
+        happen(&mut queue, from, to);
+        let mut sim = Loop::new(p99_setpoint(200.0, json!({})), 3.0, 1200.0);
+        let result = run(&mut sim, &mut queue, 700.0);
+        assert_steady(case, &result, 500.0, 1002.0);
+    }
+}
+
+/// Wherever the tuning is.
+#[test]
+fn a_short_outage_at_any_time_does_not_stop_the_tuning() {
+    for (name, make, servers) in [
+        ("pool", RequestQueue::pool as Make, 20.0),
+        ("single", RequestQueue::single, 1.0),
+    ] {
+        for from in (20..=180).step_by(20).map(f64::from) {
+            let mut queue = make(3);
+            queue.servers = during(from, from + 20.0, 0.0, servers);
+            let mut sim = Loop::new(p99_setpoint(200.0, json!({})), 3.0, 1200.0);
+            let result = run(&mut sim, &mut queue, 900.0);
+            assert_steady(&format!("{name}, from {from} s on"), &result, 700.0, 1001.0);
+        }
+    }
+}
+
+/// As recommended in netanvil-rate-control(7).
+#[test]
+fn the_recommended_gains_are_steady_on_queues() {
+    let gains = json!({ "kp": 0.05, "ki": 0.005 });
+    for (name, make, target, ideal) in [
+        ("pool", RequestQueue::pool as Make, 100.0, 1000.0),
+        ("single", RequestQueue::single, 200.0, 1001.0),
+    ] {
+        for dt in [1.0, 3.0] {
+            let mut queue = make(1);
+            let mut sim = Loop::new(p99_setpoint(target, gains.clone()), dt, 60.0);
+            let result = run(&mut sim, &mut queue, 1100.0);
+            assert_steady(&format!("{name}, interval {dt} s"), &result, 800.0, ideal);
+        }
+    }
+}
+
+#[test]
+fn a_queue_stays_under_control_when_the_target_rises() {
+    let mut queue = RequestQueue::single(1);
+    let mut sim = Loop::new(p99_setpoint(20.0, json!({})), 3.0, 600.0);
+    run(&mut sim, &mut queue, 400.0);
+    sim.controller
+        .apply_update("constraint.pid.set_target", &json!({ "target": 200.0 }))
+        .unwrap();
+    let result = run(&mut sim, &mut queue, 600.0);
+    assert_steady("20 to 200 ms", &result, 700.0, 1001.0);
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// Averages of the worst p99 in ms, and of the rate from 60 s on.
+fn grow_into_limit(make: Make, dt: f64, noise: f64) -> (f64, f64) {
+    const SEEDS: u64 = 5;
+    let (mut worst, mut rate) = (0.0, 0.0);
+    for seed in 1..=SEEDS {
+        let mut queue = make(seed);
+        let mut random = Noise(seed + 100);
+        let limit = threshold(
+            "latency",
+            json!("LatencyP99"),
+            100.0,
+            json!({ "persistence": 2, "self_caused_cap": 1.5 }),
+        );
+        let mut sim = Loop::new(by_default(limit), dt, 120.0);
+        let mut longest: f64 = 0.0;
+        let result = sim.run(240.0, |_, rate, dt| {
+            let mut m = queue.window(rate, dt);
+            let ns = m.latency_p99_ns.unwrap_or(0) as f64;
+            longest = longest.max(ns / 1e6);
+            m.latency_p99_ns = Some((ns * (noise * random.next()).exp()) as u64);
+            m
+        });
+        worst += longest / SEEDS as f64;
+        rate += mean(after(&result, 120.0)) / SEEDS as f64;
+    }
+    (worst, rate)
+}
+
+#[test]
+fn growth_ends_as_soon_as_the_limit_is_exceeded() {
+    for (name, make) in [
+        ("pool", RequestQueue::pool as Make),
+        ("single", RequestQueue::single),
+    ] {
+        for (dt, noise, most) in [(1.0, 0.0, 450.0), (3.0, 0.0, 650.0), (3.0, 0.3, 700.0)] {
+            let case = format!("{name}, interval {dt} s, noise {noise}");
+            let (worst, rate) = grow_into_limit(make, dt, noise);
+            assert!(worst < most, "{case}: p99 reached {worst:.0} ms");
+            assert_between(&format!("{case}: rate"), rate, 800.0, 1000.0);
+        }
+    }
+}
+
+#[test]
+fn a_noisy_metric_below_its_limit_does_not_slow_down_the_growth() {
+    for noise in [0.1, 0.2, 0.3] {
+        let mut random = Noise(1);
+        let limit = threshold("t", json!({ "name": "load" }), 100.0, json!({}));
+        let mut sim = Loop::new(by_default(limit), 3.0, 60.0);
+        let result = sim.run(120.0, |_, rate, dt| {
+            let mut m = window(rate, dt);
+            let load = 60.0 * (noise * random.next()).exp();
+            m.external_signals.push(("load".into(), load));
+            m
+        });
+        assert!(peak(&result) > 700.0, "noise {noise}: {:.0}", peak(&result));
+        let falls = result.windows(2).any(|w| w[1].1 < w[0].1);
+        assert!(!falls, "noise {noise}: a cut");
+    }
+}
+
+#[test]
+fn half_of_the_capacity_is_found_again() {
+    let mut queue = RequestQueue::pool(1);
+    queue.servers = during(300.0, 600.0, 10.0, 20.0);
+    let mut sim = Loop::new(latency_limit(200.0, 10_000.0, json!({})), 3.0, 600.0);
+    let result = run(&mut sim, &mut queue, 900.0);
+    let part = |from: f64, to: f64| -> Run {
+        let within = result.iter().filter(|s| s.0 > from && s.0 <= to);
+        within.copied().collect()
+    };
+    assert_between("before", mean(&part(200.0, 300.0)), 850.0, 1010.0);
+    assert_between("half", mean(&part(420.0, 600.0)), 400.0, 510.0);
+    assert_between("after", mean(&part(750.0, 900.0)), 800.0, 1010.0);
+}
+
+// ---------------------------------------------------------------------------
+// External signals
+// ---------------------------------------------------------------------------
+
+/// The load of a target with a capacity of 1000 rps, in percent, every
+/// `every`-th window. Lost from `lost` on.
+fn with_signal(sim: &mut Loop, secs: f64, every: usize, lost: f64) -> Run {
+    let mut windows = 0;
+    sim.run(secs, |t, rate, dt| {
+        windows += 1;
+        let mut m = window(rate, dt);
+        if t < lost && windows % every == 0 {
+            m.external_signals.push(("load".into(), rate / 10.0));
+        }
+        m
+    })
+}
+
+#[test]
+fn a_lost_signal_does_not_let_the_rate_grow() {
+    let load = || json!({ "name": "load" });
+    let manual = json!({ "kp": 0.05, "ki": 0.02 });
+    for constraint in [
+        threshold("limit", load(), 50.0, json!({})),
+        setpoint(load(), 50.0, manual),
+        setpoint(load(), 50.0, json!({})),
+    ] {
+        let mut sim = Loop::new(by_default(constraint.clone()), 3.0, 120.0);
+        let result = with_signal(&mut sim, 1200.0, 1, 600.0);
+        let before = mean(&result[180..200]);
+        assert_between("before", before, 400.0, 520.0);
+        assert!(peak(&result[200..]) < before * 1.15, "{constraint}");
+        assert!(lowest(&result[200..]) > before * 0.7, "{constraint}");
+        let warnings = sim.controller.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("'load' was missing for 60") && warnings[0].contains("not grow"),
+            "{warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_signal_every_18_seconds_is_enough() {
+    let load = || json!({ "name": "load" });
+    let manual = json!({ "kp": 0.05, "ki": 0.01 });
+    for constraint in [
+        threshold("limit", load(), 50.0, json!({})),
+        setpoint(load(), 50.0, manual),
+        setpoint(load(), 50.0, json!({})),
+    ] {
+        for (dt, every) in [(3.0, 6), (1.0, 18)] {
+            let mut sim = Loop::new(by_default(constraint.clone()), dt, 120.0);
+            let result = with_signal(&mut sim, 2000.0, every, f64::MAX);
+            let late = after(&result, 1200.0);
+            let case = format!("{constraint}, interval {dt} s");
+            assert_between(&format!("{case}: mean"), mean(late), 420.0, 520.0);
+            assert_between(&format!("{case}: peak"), peak(late), 450.0, 560.0);
+            assert_between(&format!("{case}: lowest"), lowest(late), 320.0, 500.0);
+        }
+    }
+}
+
+#[test]
+fn idle_time_can_be_a_setpoint_if_it_is_known_to_fall() {
+    let run = |direction: &str| {
+        let idle = json!({ "name": "idle", "direction": direction });
+        let config = by_default(setpoint(idle, 20.0, json!({})));
+        let mut sim = Loop::new(config, 3.0, 120.0);
+        sim.run(500.0, |_, rate, dt| {
+            let mut m = window(rate, dt);
+            let idle = (100.0 - rate / 10.0).max(0.0);
+            m.external_signals.push(("idle".into(), idle));
+            m
+        });
+        (sim.rate(), sim.controller.warnings())
+    };
+    let (rate, warnings) = run("LowerIsWorse");
+    assert_between("rate", rate, 780.0, 820.0);
+    assert_eq!(warnings, Vec::<String>::new());
+
+    let (rate, warnings) = run("HigherIsWorse");
+    assert_eq!(rate, 10.0);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("lowest") && warnings[0].contains("'idle'"));
+}

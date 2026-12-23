@@ -220,6 +220,12 @@ impl EventRecorder for Box<dyn EventRecorder> {
     fn flush(&self) {
         (**self).flush()
     }
+    fn finish(&self) {
+        (**self).finish()
+    }
+    fn take_lost(&self) -> u64 {
+        (**self).take_lost()
+    }
 }
 
 impl<T: RequestTransformer + ?Sized> RequestTransformer for Box<T> {
@@ -246,8 +252,16 @@ impl<T: RequestTransformer + ?Sized> RequestTransformer for Box<T> {
 pub trait EventRecorder {
     /// Record a completed request event.
     fn record(&self, result: &ExecutionResult);
-    /// Flush buffered records to the underlying sink.
+    /// Pass buffered records on to the underlying sink. Must not block.
     fn flush(&self);
+    /// Called once, after the last record. Returns when the output is complete.
+    fn finish(&self) {
+        self.flush();
+    }
+    /// How many more records are missing in the output since the last call.
+    fn take_lost(&self) -> u64 {
+        0
+    }
 }
 
 /// No-op event recorder. Zero overhead when event logging is disabled.

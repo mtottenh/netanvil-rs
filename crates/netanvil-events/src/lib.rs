@@ -1,7 +1,8 @@
 //! Per-request event logging for netanvil-rs.
 //!
 //! Streams per-request records to Arrow IPC files for post-test statistical
-//! analysis. One file per I/O worker core — zero cross-core synchronization.
+//! analysis. One file per I/O worker core. A thread that they share writes the
+//! files, so that workers do not wait for the disk.
 //!
 //! # Usage
 //!
@@ -23,7 +24,9 @@
 pub mod anchor;
 pub mod recorder;
 pub mod schema;
+pub mod writer;
 
 pub use anchor::TimeAnchor;
 pub use recorder::ArrowEventRecorder;
 pub use schema::{EventRecorderFactory, EventSchema, EventSchemaBuilder};
+pub use writer::EventWriter;

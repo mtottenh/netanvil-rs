@@ -5,12 +5,11 @@
 //! following the same pattern as `HdrMetricsCollector`.
 
 use std::cell::{Cell, RefCell};
-use std::io::BufWriter;
+use std::io::Write;
 use std::sync::Arc;
 
 use arrow_array::builder::{BooleanBuilder, StringBuilder, UInt16Builder, UInt64Builder};
 use arrow_array::RecordBatch;
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -19,6 +18,7 @@ use netanvil_types::{ClientError, EventRecorder, ExecutionError, ExecutionResult
 
 use crate::anchor::TimeAnchor;
 use crate::schema::{ConstantValue, EventSchema};
+use crate::writer::{EventWriter, FileHandle};
 
 /// Column builders for the common (always-present) fields.
 struct CommonBuilders {
@@ -54,11 +54,12 @@ struct OptionalBuilders {
 /// Per-core Arrow IPC event recorder.
 ///
 /// Accumulates per-request records in typed Arrow builders and periodically
-/// flushes them as record batches to an IPC stream file.
+/// hands them as record batches to the [`EventWriter`], which writes them to an
+/// IPC stream file.
 pub struct ArrowEventRecorder {
     /// The worker this recorder belongs to.
     core_id: u16,
-    writer: RefCell<StreamWriter<BufWriter<std::fs::File>>>,
+    file: RefCell<FileHandle>,
     common: RefCell<CommonBuilders>,
     optional: RefCell<OptionalBuilders>,
     header_builders: RefCell<Vec<StringBuilder>>,
@@ -94,12 +95,22 @@ impl ArrowEventRecorder {
         schema: &EventSchema,
         output_dir: &str,
         anchor: TimeAnchor,
+        writer: &EventWriter,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(output_dir)?;
         let path = format!("{output_dir}/events_core_{core_id}.arrow");
-        let file = std::fs::File::create(&path)?;
-        let buf_writer = BufWriter::with_capacity(64 * 1024, file);
-        let writer = StreamWriter::try_new(buf_writer, &schema.arrow_schema)
+        let file = std::fs::File::create(path)?;
+        Self::with_sink(core_id, schema, Box::new(file), anchor, writer)
+    }
+
+    pub(crate) fn with_sink(
+        core_id: usize,
+        schema: &EventSchema,
+        sink: Box<dyn Write + Send>,
+        anchor: TimeAnchor,
+        writer: &EventWriter,
+    ) -> std::io::Result<Self> {
+        let file = FileHandle::new(sink, &schema.arrow_schema, writer)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
         let bs = schema.batch_size;
@@ -182,7 +193,7 @@ impl ArrowEventRecorder {
 
         Ok(Self {
             core_id: core_id as u16,
-            writer: RefCell::new(writer),
+            file: RefCell::new(file),
             common: RefCell::new(common),
             optional: RefCell::new(optional),
             header_builders: RefCell::new(header_builders),
@@ -289,11 +300,7 @@ impl ArrowEventRecorder {
         let batch = RecordBatch::try_new(self.schema.clone(), columns)
             .expect("column/schema mismatch in event recorder");
 
-        let mut writer = self.writer.borrow_mut();
-        if let Err(e) = writer.write(&batch) {
-            tracing::warn!("event recorder: failed to write batch: {e}");
-        }
-
+        self.file.borrow_mut().write(batch);
         self.rows_buffered.set(0);
     }
 }
@@ -432,20 +439,22 @@ impl EventRecorder for ArrowEventRecorder {
 
     fn flush(&self) {
         self.flush_batch();
-        // Requests that never finish keep the recorder alive, so writing to
-        // disk cannot be left to `Drop`.
-        if let Err(e) = self.writer.borrow_mut().flush() {
-            tracing::warn!("event recorder: failed to flush: {e}");
-        }
+        self.file.borrow_mut().flush();
+    }
+
+    fn finish(&self) {
+        self.flush_batch();
+        self.file.borrow_mut().finish();
+    }
+
+    fn take_lost(&self) -> u64 {
+        self.file.borrow_mut().take_lost()
     }
 }
 
 impl Drop for ArrowEventRecorder {
     fn drop(&mut self) {
-        self.flush_batch();
-        if let Ok(mut writer) = self.writer.try_borrow_mut() {
-            let _ = writer.finish();
-        }
+        self.finish();
     }
 }
 

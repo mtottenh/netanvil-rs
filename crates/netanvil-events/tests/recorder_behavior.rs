@@ -277,14 +277,18 @@ fn flushed_records_are_on_disk_while_the_recorder_lives() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().to_str().unwrap();
     let schema = EventSchemaBuilder::new("http").with_all().build();
-    let recorder =
-        netanvil_events::ArrowEventRecorder::new(0, &schema, output_dir, TimeAnchor::now())
-            .unwrap();
+    let recorder = schema.into_factory(output_dir.to_string(), TimeAnchor::now())(0);
     recorder.record(&make_simple_result(1, 200));
     recorder.flush();
 
-    let batches = read_arrow_file(&format!("{output_dir}/events_core_0.arrow"));
-    assert_eq!(total_rows(&batches), 1);
+    // Another thread writes them.
+    let path = format!("{output_dir}/events_core_0.arrow");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&path).unwrap().len() == 0 {
+        assert!(Instant::now() < deadline, "nothing was written");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(total_rows(&read_arrow_file(&path)), 1);
     drop(recorder);
 }
 

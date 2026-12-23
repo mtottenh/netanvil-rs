@@ -1,12 +1,13 @@
 mod common;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
-use netanvil_core::WorkerCommand;
+use netanvil_core::{Report, WorkerCommand};
 use netanvil_types::{
     ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
@@ -549,6 +550,42 @@ fn a_panicking_event_recorder_fails_the_test() {
         .unwrap_err();
     assert!(error.to_string().contains("deliberate panic"), "{error}");
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+/// Loses every other record.
+#[derive(Default)]
+struct ForgetfulRecorder {
+    records: Cell<u64>,
+    lost: Cell<u64>,
+}
+
+impl EventRecorder for ForgetfulRecorder {
+    fn record(&self, _result: &ExecutionResult) {
+        self.records.set(self.records.get() + 1);
+        self.lost.set(self.lost.get() + self.records.get() % 2);
+    }
+    fn flush(&self) {}
+    fn take_lost(&self) -> u64 {
+        self.lost.take()
+    }
+}
+
+#[test]
+fn the_result_says_what_is_missing_in_the_event_log() {
+    // The log covers the warmup, too.
+    let config = TestConfig {
+        warmup_duration: Some(Duration::from_secs(1)),
+        duration: Duration::from_secs(2),
+        ..one_second_at(100.0)
+    };
+    let result = http_test(config, |_| MockExecutor::instant())
+        .event_recorder_factory(Box::new(|_| Box::<ForgetfulRecorder>::default()))
+        .run()
+        .unwrap();
+    assert_eq!((result.total_requests, result.event_log_drops), (100, 100));
+    assert!(Report::new(&result)
+        .to_string()
+        .contains("100 requests are missing"));
 }
 
 // ---------------------------------------------------------------------------

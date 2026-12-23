@@ -328,8 +328,8 @@ where
                 while let Ok(spent) = config.recycle_rx.try_recv() {
                     self.recycle(spent);
                 }
-                self.report(&config.metrics_tx, [0, 0]);
                 self.event_recorder.flush();
+                self.report(&config.metrics_tx, [0, 0]);
                 if warmup_ends {
                     self.warming_up = false;
                 }
@@ -381,7 +381,8 @@ where
 
         // Last chance for the generator to see the results of the final requests.
         self.deliver_responses();
-        self.event_recorder.flush();
+        // Nothing else has to run on this thread any more, so it may wait.
+        self.event_recorder.finish();
 
         let mut abandoned = [self.outstanding(true), self.outstanding(false)];
         while let Some(request) = inbox.try_request() {
@@ -537,6 +538,10 @@ where
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];
             snapshot.warmup = warmup;
+            if !warmup {
+                // The event log covers the warmup, too.
+                snapshot.counts.event_log_drops = self.event_recorder.take_lost();
+            }
             // Fails only if nobody is interested in the results any more.
             let _ = tx.send(snapshot);
         }

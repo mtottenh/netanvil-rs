@@ -1,8 +1,8 @@
 //! Behavioral tests for TLS client configuration.
 //!
 //! Tests cover:
-//! - `build_tls_connector` with various configurations
-//! - End-to-end HTTPS connections via `HttpExecutor::with_tls_config`
+//! - `build_tls_config` with various configurations
+//! - End-to-end HTTPS connections
 //! - Client certificate authentication (mTLS)
 //! - SNI override
 //! - Cipher suite filtering
@@ -12,9 +12,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use netanvil_http::{build_tls_connector, HttpExecutor};
+use netanvil_http::{build_tls_config, HttpConfig, HttpExecutor};
 use netanvil_types::config::{HttpVersion, TlsClientConfig};
-use netanvil_types::{HttpRequestSpec, RequestContext, RequestExecutor};
+use netanvil_types::{ExecutionError, HttpRequestSpec, RequestContext, RequestExecutor};
 
 // ---------------------------------------------------------------------------
 // Certificate generation helpers (rcgen)
@@ -195,6 +195,15 @@ fn start_https_server(
     (addr, handle)
 }
 
+fn executor(tls: &TlsClientConfig, bandwidth_bps: Option<u64>) -> HttpExecutor {
+    HttpExecutor::with_config(HttpConfig {
+        request_timeout: Duration::from_secs(5),
+        bandwidth_bps,
+        tls: tls.clone(),
+        ..Default::default()
+    })
+}
+
 fn make_context() -> RequestContext {
     let now = Instant::now();
     RequestContext {
@@ -210,7 +219,7 @@ fn make_context() -> RequestContext {
 }
 
 // ---------------------------------------------------------------------------
-// build_tls_connector unit tests
+// build_tls_config unit tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -224,7 +233,7 @@ fn build_connector_with_no_verify_succeeds() {
         cipher_list: None,
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_ok(), "should succeed: {:?}", result.err());
 }
 
@@ -242,7 +251,7 @@ fn build_connector_with_custom_ca_succeeds() {
         cipher_list: None,
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_ok(), "should succeed: {:?}", result.err());
 }
 
@@ -260,7 +269,7 @@ fn build_connector_with_client_cert_succeeds() {
         cipher_list: None,
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_ok(), "should succeed: {:?}", result.err());
 }
 
@@ -275,7 +284,7 @@ fn build_connector_with_valid_cipher_filter_succeeds() {
         cipher_list: Some("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384".to_string()),
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_ok(), "should succeed: {:?}", result.err());
 }
 
@@ -290,7 +299,7 @@ fn build_connector_with_single_cipher_succeeds() {
         cipher_list: Some("ECDHE-RSA-AES128-GCM-SHA256".to_string()),
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_ok(), "should succeed: {:?}", result.err());
 }
 
@@ -305,7 +314,7 @@ fn build_connector_with_tls13_cipher_succeeds() {
         cipher_list: Some("TLS_AES_256_GCM_SHA384".to_string()),
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_ok(), "should succeed: {:?}", result.err());
 }
 
@@ -320,7 +329,7 @@ fn build_connector_with_invalid_cipher_fails() {
         cipher_list: Some("RC4-MD5".to_string()),
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_err());
     let err = result.unwrap_err().to_string();
     assert!(
@@ -345,7 +354,7 @@ fn build_connector_with_mixed_valid_and_invalid_ciphers_warns_but_succeeds() {
         cipher_list: Some("ECDHE-RSA-AES128-GCM-SHA256:RC4-MD5".to_string()),
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(
         result.is_ok(),
         "should succeed with partial match: {:?}",
@@ -364,7 +373,7 @@ fn build_connector_with_session_resumption_disabled_succeeds() {
         cipher_list: None,
         disable_session_resumption: true,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_ok(), "should succeed: {:?}", result.err());
 }
 
@@ -379,11 +388,11 @@ fn build_connector_with_nonexistent_ca_cert_fails() {
         cipher_list: None,
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_err());
     assert!(
-        result.unwrap_err().to_string().contains("reading CA cert"),
-        "error should mention CA cert path"
+        result.unwrap_err().to_string().contains("CA certificate"),
+        "error should say which setting is wrong"
     );
 }
 
@@ -398,15 +407,74 @@ fn build_connector_with_nonexistent_client_cert_fails() {
         cipher_list: None,
         disable_session_resumption: false,
     };
-    let result = build_tls_connector(&config, HttpVersion::Http1);
+    let result = build_tls_config(&config, HttpVersion::Http1);
     assert!(result.is_err());
     assert!(
         result
             .unwrap_err()
             .to_string()
-            .contains("reading client cert"),
-        "error should mention client cert path"
+            .contains("client certificate"),
+        "error should say which setting is wrong"
     );
+}
+
+/// A key can be given where something else is expected, or be damaged.
+#[test]
+fn errors_do_not_repeat_keys() {
+    let certs = generate_test_certs();
+    let secret = "MIIEvQIBADANBgkqhkiG9w0B";
+    let one_line = format!("-----BEGIN PRIVATE KEY-----{secret}");
+    let damaged = format!("-----BEGIN PRIVATE KEY-----\n{secret}!\n-----END PRIVATE KEY-----");
+    for bad in [secret, &one_line, &damaged] {
+        let base = TlsClientConfig {
+            client_cert: Some(certs.client_cert_pem.clone()),
+            client_key: Some(certs.client_key_pem.clone()),
+            ..Default::default()
+        };
+        let bad = Some(bad.to_owned());
+        for (config, what) in [
+            (
+                TlsClientConfig {
+                    client_key: bad.clone(),
+                    ..base.clone()
+                },
+                "client key",
+            ),
+            (
+                TlsClientConfig {
+                    client_cert: bad.clone(),
+                    ..base.clone()
+                },
+                "client certificate",
+            ),
+            (
+                TlsClientConfig {
+                    cipher_list: bad.clone(),
+                    ..base.clone()
+                },
+                "cipher list",
+            ),
+            (
+                TlsClientConfig {
+                    sni_override: Some(format!("{secret}/")),
+                    ..base.clone()
+                },
+                "SNI",
+            ),
+            (
+                TlsClientConfig {
+                    ca_cert: bad.clone(),
+                    ..base.clone()
+                },
+                "CA certificate",
+            ),
+        ] {
+            let error = build_tls_config(&config, HttpVersion::Http1).unwrap_err();
+            let error = format!("{error} {error:?}");
+            assert!(error.contains(what), "{error}");
+            assert!(!error.contains(&secret[..8]), "{error}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,8 +497,7 @@ fn https_request_with_no_verify_succeeds() {
             cipher_list: None,
             disable_session_resumption: false,
         };
-        let executor =
-            HttpExecutor::with_tls_config(&config, None, Duration::from_secs(5)).unwrap();
+        let executor = executor(&config, None);
 
         let spec = HttpRequestSpec {
             method: http::Method::GET,
@@ -466,8 +533,7 @@ fn https_request_with_custom_ca_succeeds() {
             cipher_list: None,
             disable_session_resumption: false,
         };
-        let executor =
-            HttpExecutor::with_tls_config(&config, None, Duration::from_secs(5)).unwrap();
+        let executor = executor(&config, None);
 
         let spec = HttpRequestSpec {
             method: http::Method::GET,
@@ -503,8 +569,7 @@ fn https_mtls_with_client_cert_succeeds() {
             cipher_list: None,
             disable_session_resumption: false,
         };
-        let executor =
-            HttpExecutor::with_tls_config(&config, None, Duration::from_secs(5)).unwrap();
+        let executor = executor(&config, None);
 
         let spec = HttpRequestSpec {
             method: http::Method::GET,
@@ -542,7 +607,7 @@ fn https_mtls_without_client_cert_fails_when_server_requires_it() {
             disable_session_resumption: false,
         };
         let executor =
-            HttpExecutor::with_tls_config(&config, None, Duration::from_secs(5)).unwrap();
+            executor(&config, None);
 
         let spec = HttpRequestSpec {
             method: http::Method::GET,
@@ -554,8 +619,9 @@ fn https_mtls_without_client_cert_fails_when_server_requires_it() {
         let result = executor.execute(&spec, &make_context()).await;
         // Should fail — server requires client cert but we didn't provide one
         assert!(
-            result.error.is_some(),
-            "should fail without client cert when server requires mTLS"
+            matches!(&result.error, Some(ExecutionError::Tls(e)) if e.contains("CertificateRequired")),
+            "should fail without client cert when server requires mTLS: {:?}",
+            result.error
         );
     });
 }
@@ -576,8 +642,7 @@ fn https_with_sni_override_succeeds() {
             cipher_list: None,
             disable_session_resumption: false,
         };
-        let executor =
-            HttpExecutor::with_tls_config(&config, None, Duration::from_secs(5)).unwrap();
+        let executor = executor(&config, None);
 
         let spec = HttpRequestSpec {
             method: http::Method::GET,
@@ -615,9 +680,7 @@ fn https_with_bandwidth_throttling_succeeds() {
             disable_session_resumption: false,
         };
         // TLS + bandwidth throttling combined
-        let executor =
-            HttpExecutor::with_tls_config(&config, Some(10_000_000), Duration::from_secs(5))
-                .unwrap();
+        let executor = executor(&config, Some(10_000_000));
 
         let spec = HttpRequestSpec {
             method: http::Method::GET,

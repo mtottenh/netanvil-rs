@@ -1,0 +1,1427 @@
+//! How the leader conducts a test, with simulated agents and simulated time.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use netanvil_core::{build_rate_controller, Clock, ControlTiming, StaticRateController, TestClock};
+use netanvil_distributed::node_window::NodeWindows;
+use netanvil_distributed::{
+    DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult, LeaderCommand,
+    NodeClient, NodeError, NodeStatus,
+};
+use netanvil_proto::cluster::*;
+use netanvil_types::{
+    ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NodeId, NodeInfo, NodeState,
+    PluginConfig, PluginLimits, PluginType, RateController, RateDecision, ResponseSignalConfig,
+    SaturationAssessment, TestConfig,
+};
+use tokio::time::Instant;
+
+/// An agent that sends exactly as many requests as it is told to, up to its
+/// capacity. Times are in seconds.
+#[derive(Clone)]
+struct Fake {
+    id: String,
+    instance: String,
+    version: u32,
+    workers: usize,
+    /// How long it takes to get ready.
+    loads_for: f64,
+    drains_for: f64,
+    capacity: f64,
+    /// Capacity from a later time of the test on.
+    later: Option<(f64, f64)>,
+    /// How long it takes to receive the test.
+    uploads_for: f64,
+    /// Answers take this long.
+    delay: f64,
+    /// Gets and answers nothing in this part of the test.
+    silent: std::ops::Range<f64>,
+    /// Gets everything in this part of the test, but its answers are lost.
+    mute: std::ops::Range<f64>,
+    /// So many commands to start, or to stop, are lost.
+    lost_starts: usize,
+    lost_stops: usize,
+    /// The answers to the first commands to start are lost.
+    lost_start_answers: usize,
+    /// The same for the test itself.
+    lost_prepare_answers: usize,
+    /// Reports that it is back at this phase from the time on.
+    goes_back: Option<(f64, TestPhase)>,
+    /// Reports about this test instead.
+    confuses: Option<TestRef>,
+    /// Fails so many requests per second.
+    refused: f64,
+    /// Another test, and how many stops it takes to end it.
+    busy_with: Option<(TestRef, u32)>,
+    refuses: Option<&'static str>,
+    fails_at: Option<f64>,
+    /// Loses the test at this time.
+    restarts_at: Option<f64>,
+    /// Fails to generate this many requests per second.
+    generator_errors: f64,
+
+    config: Option<PrepareRequest>,
+    prepared: Option<Instant>,
+    started: Option<Instant>,
+    stopped: Option<Instant>,
+    stops: u32,
+    /// The latest report that the leader has confirmed.
+    heard: Duration,
+    /// Rates with the time from which they applied.
+    rates: Vec<(Instant, f64)>,
+    last_seq: u64,
+}
+
+fn agent(id: &str) -> Fake {
+    Fake {
+        id: id.into(),
+        instance: format!("process {id}"),
+        version: PROTOCOL_VERSION,
+        workers: 1,
+        loads_for: 0.0,
+        drains_for: 0.0,
+        capacity: f64::INFINITY,
+        later: None,
+        uploads_for: 0.0,
+        delay: 0.0,
+        silent: 0.0..0.0,
+        mute: 0.0..0.0,
+        lost_starts: 0,
+        lost_stops: 0,
+        lost_start_answers: 0,
+        lost_prepare_answers: 0,
+        goes_back: None,
+        confuses: None,
+        refused: 0.0,
+        busy_with: None,
+        refuses: None,
+        fails_at: None,
+        restarts_at: None,
+        generator_errors: 0.0,
+        config: None,
+        prepared: None,
+        started: None,
+        stopped: None,
+        stops: 0,
+        heard: Duration::ZERO,
+        rates: Vec::new(),
+        last_seq: 0,
+    }
+}
+
+fn secs(secs: f64) -> Duration {
+    Duration::from_secs_f64(secs)
+}
+
+fn refused(code: RefusalCode, message: &str) -> NodeError {
+    NodeError::Refused {
+        code,
+        message: message.into(),
+    }
+}
+
+impl Fake {
+    /// The leader confirms a report. A test that has ended does not go on.
+    fn hear(&mut self, at_ms: u64) {
+        if self.phase() < TestPhase::Draining {
+            self.heard = self.heard.max(Duration::from_millis(at_ms));
+        }
+    }
+
+    fn elapsed(&self) -> f64 {
+        self.started.map_or(0.0, |s| s.elapsed().as_secs_f64())
+    }
+
+    /// When it stops sending, as far as is known now.
+    fn end(&self) -> Option<Instant> {
+        let request = self.config.as_ref()?;
+        let lease = Duration::from_millis(request.lease_ms);
+        let mut end = self.prepared? + self.heard + lease;
+        if let Some(started) = self.started {
+            end = end.min(started + request.config.duration);
+            for failure in [self.fails_at, self.restarts_at].into_iter().flatten() {
+                end = end.min(started + secs(failure));
+            }
+        }
+        Some(self.stopped.map_or(end, |stopped| end.min(stopped)))
+    }
+
+    fn phase(&self) -> TestPhase {
+        let now = Instant::now();
+        let end = self.end().unwrap();
+        let failed = self
+            .fails_at
+            .is_some_and(|t| self.started.is_some() && self.elapsed() >= t);
+        if now >= end {
+            let drained = self.started.is_none() || failed || now >= end + secs(self.drains_for);
+            return if drained {
+                TestPhase::Finished
+            } else {
+                TestPhase::Draining
+            };
+        }
+        match self.started {
+            Some(_) => TestPhase::Running,
+            None if now < self.prepared.unwrap() + secs(self.loads_for) => TestPhase::Preparing,
+            None => TestPhase::Ready,
+        }
+    }
+
+    fn capacity_at(&self, time: Instant) -> f64 {
+        match (self.later, self.started) {
+            (Some((from, capacity)), Some(started)) if time >= started + secs(from) => capacity,
+            _ => self.capacity,
+        }
+    }
+
+    /// The rate at which it sends at a time.
+    fn rate_at(&self, time: Instant) -> f64 {
+        if self.end().map_or(true, |end| time >= end) {
+            return 0.0;
+        }
+        let rate = self.rates.iter().rev().find(|(from, _)| *from <= time);
+        rate.map_or(0.0, |(_, rps)| rps.min(self.capacity_at(time)))
+    }
+
+    /// Requests sent until a time, in steps of 10 ms.
+    fn sent_until(&self, until: f64) -> f64 {
+        let Some(started) = self.started else {
+            return 0.0;
+        };
+        let steps = (until * 100.0).round() as u32;
+        (0..steps)
+            .map(|i| self.rate_at(started + Duration::from_millis(10) * i + secs(0.001)) / 100.0)
+            .sum()
+    }
+
+    fn counts(&self, until: f64) -> Counts {
+        let requests = self.sent_until(until).round() as u64;
+        Counts {
+            requests,
+            errors: (self.refused * until) as u64,
+            bytes_sent: requests * 10,
+            bytes_received: requests * 1000,
+            generator_errors: (self.generator_errors * until) as u64,
+            ..Default::default()
+        }
+    }
+
+    fn window(&self) -> Option<WindowReport> {
+        let seq = self.elapsed().floor() as u64;
+        let totals = self.counts(seq as f64);
+        let target_rps = self.rates.last()?.1;
+        let mut window = WindowReport {
+            seq,
+            elapsed_secs: seq as f64,
+            totals,
+            measured: totals,
+            target_rps,
+            in_flight: 3,
+            ..Default::default()
+        };
+        let histogram = &mut window.histograms.response_time;
+        histogram.record_n(10_000_000, totals.requests).unwrap();
+        window.signals.insert(
+            "load".into(),
+            SignalReport {
+                sum: totals.requests as f64 * 5.0,
+                count: totals.requests,
+                max: 9.0,
+                last: 5.0,
+            },
+        );
+        if target_rps > self.capacity_at(Instant::now()) {
+            window.saturation.assessment = SaturationAssessment::ClientSaturated;
+        }
+        (seq > 0).then_some(window)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Cluster(Rc<RefCell<BTreeMap<String, Fake>>>);
+
+impl Cluster {
+    /// Agents whose address is their ID with a port.
+    fn of(agents: &[Fake]) -> Self {
+        let agents = agents.iter().map(|a| (format!("{}:1", a.id), a.clone()));
+        Self(Rc::new(RefCell::new(agents.collect())))
+    }
+
+    fn get(&self, id: &str) -> Fake {
+        self.0.borrow()[&format!("{id}:1")].clone()
+    }
+
+    /// Requests per second of all agents.
+    fn rate(&self) -> f64 {
+        let agents = self.0.borrow();
+        agents.values().map(|a| a.rate_at(Instant::now())).sum()
+    }
+
+    /// Reach the agent and let it handle a command.
+    async fn deliver<T>(
+        &self,
+        addr: &str,
+        handle: impl FnOnce(&mut Fake) -> Result<T, NodeError>,
+    ) -> Result<T, NodeError> {
+        let Some((delay, silent, mute)) = self.0.borrow().get(addr).map(|a| {
+            let during =
+                |part: &std::ops::Range<f64>| a.started.is_some() && part.contains(&a.elapsed());
+            (a.delay, during(&a.silent), during(&a.mute))
+        }) else {
+            return Err(NodeError::NoAnswer("connection refused".into()));
+        };
+        if silent {
+            std::future::pending::<()>().await;
+        }
+        let answer = handle(self.0.borrow_mut().get_mut(addr).unwrap());
+        if mute {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(secs(delay)).await;
+        answer
+    }
+
+    /// Same, for a command about a test.
+    async fn command<T>(
+        &self,
+        addr: &str,
+        test: &TestRef,
+        handle: impl FnOnce(&mut Fake) -> Result<T, NodeError>,
+    ) -> Result<T, NodeError> {
+        self.deliver(addr, |a| {
+            let restarted = a.restarts_at.is_some_and(|t| a.elapsed() >= t);
+            match &a.config {
+                Some(config) if config.test == *test && !restarted => {}
+                _ => return Err(refused(RefusalCode::WrongTest, "never heard of it")),
+            }
+            handle(a)
+        })
+        .await
+    }
+
+    /// Whether this message is one of those that get lost.
+    fn loses(&self, addr: &str, counter: fn(&mut Fake) -> &mut usize) -> bool {
+        let mut agents = self.0.borrow_mut();
+        let left = agents.get_mut(addr).map(counter);
+        left.filter(|left| **left > 0)
+            .map(|left| *left -= 1)
+            .is_some()
+    }
+
+    async fn rate_command(
+        &self,
+        addr: &str,
+        request: &RateRequest,
+        expected: TestPhase,
+    ) -> Result<(), NodeError> {
+        self.command(addr, &request.test, |a| {
+            assert!(request.seq > a.last_seq, "rates have to be in order");
+            a.last_seq = request.seq;
+            a.hear(request.heard_ms);
+            if a.phase() != expected {
+                return Err(refused(RefusalCode::WrongPhase, "not now"));
+            }
+            a.started.get_or_insert_with(Instant::now);
+            a.rates.push((Instant::now(), request.rps));
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl NodeClient for Cluster {
+    async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
+        self.deliver(addr, |a| {
+            Ok(NodeDescription {
+                node: NodeInfo {
+                    id: NodeId(a.id.clone()),
+                    // What an agent that listens on all interfaces knows.
+                    addr: "0.0.0.0:1".into(),
+                    cores: a.workers,
+                    state: NodeState::Idle,
+                },
+                protocol_version: a.version,
+                release: "1.2.3".into(),
+                instance: a.instance.clone(),
+                busy_with: a.busy_with.as_ref().map(|(test, _)| test.clone()),
+            })
+        })
+        .await
+    }
+
+    async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
+        let upload = self.0.borrow()[addr].uploads_for;
+        tokio::time::sleep(secs(upload)).await;
+        let answer = self.deliver(addr, |a| {
+            if let Some(why) = a.refuses {
+                return Err(refused(RefusalCode::Busy, why));
+            }
+            if a.busy_with.is_some() {
+                return Err(refused(RefusalCode::Busy, "busy"));
+            }
+            a.config = Some(request.clone());
+            a.prepared = Some(Instant::now());
+            Ok(())
+        });
+        let answer = answer.await;
+        if self.loses(addr, |a| &mut a.lost_prepare_answers) {
+            std::future::pending::<()>().await;
+        }
+        answer
+    }
+
+    async fn start(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
+        if self.loses(addr, |a| &mut a.lost_starts) {
+            std::future::pending::<()>().await;
+        }
+        let answer = self.rate_command(addr, request, TestPhase::Ready).await;
+        if self.loses(addr, |a| &mut a.lost_start_answers) {
+            std::future::pending::<()>().await;
+        }
+        answer
+    }
+
+    async fn set_rate(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
+        self.rate_command(addr, request, TestPhase::Running).await
+    }
+
+    async fn report(&self, addr: &str, request: &ReportRequest) -> Result<TestReport, NodeError> {
+        self.command(addr, &request.test, |a| {
+            a.hear(request.heard_ms);
+            let phase = a.phase();
+            let failed = a.fails_at.is_some() && phase == TestPhase::Finished;
+            Ok(TestReport {
+                test: a.confuses.clone().unwrap_or(request.test.clone()),
+                at_ms: a.prepared.unwrap().elapsed().as_millis() as u64,
+                phase: match a.goes_back {
+                    Some((from, earlier)) if a.elapsed() >= from => earlier,
+                    _ => phase,
+                },
+                error: failed.then(|| "out of memory".into()),
+                workers: a.workers,
+                window: a.window(),
+            })
+        })
+        .await
+    }
+
+    async fn stop(&self, addr: &str, request: &TestRequest) -> Result<(), NodeError> {
+        if self.loses(addr, |a| &mut a.lost_stops) {
+            std::future::pending::<()>().await;
+        }
+        let ended = self.0.borrow_mut().get_mut(addr).and_then(|a| {
+            let (test, left) = a.busy_with.as_mut()?;
+            (*test == request.test).then_some(())?;
+            *left -= 1;
+            if *left == 0 {
+                a.busy_with = None;
+            }
+            Some(())
+        });
+        if ended.is_some() {
+            return Ok(());
+        }
+        self.command(addr, &request.test, |a| {
+            a.stopped.get_or_insert_with(Instant::now);
+            a.stops += 1;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn result(&self, addr: &str, request: &TestRequest) -> Result<TestOutcome, NodeError> {
+        self.command(addr, &request.test, |a| {
+            assert_eq!(a.phase(), TestPhase::Finished);
+            let Some(started) = a.started else {
+                return Ok(TestOutcome {
+                    error: None,
+                    result: None,
+                });
+            };
+            let sending = a.end().unwrap() - started;
+            let counts = a.counts(sending.as_secs_f64());
+            let mut result = NodeResult {
+                duration_secs: sending.as_secs_f64(),
+                counts,
+                abandoned_requests: 1,
+                ..Default::default()
+            };
+            let histogram = &mut result.histograms.response_time;
+            histogram.record_n(10_000_000, counts.requests).unwrap();
+            Ok(TestOutcome {
+                error: a.fails_at.map(|_| "out of memory".into()),
+                result: Some(result),
+            })
+        })
+        .await
+    }
+}
+
+fn config(duration: u64) -> TestConfig {
+    TestConfig {
+        duration: Duration::from_secs(duration),
+        control_interval: Duration::from_secs(3),
+        ..Default::default()
+    }
+}
+
+type Coordinator = DistributedCoordinator<Cluster>;
+
+/// A coordinator that wants 100 requests per second.
+fn coordinator(cluster: &Cluster, config: TestConfig) -> Coordinator {
+    let addrs = cluster.0.borrow().keys().cloned().collect();
+    let test = TestRef {
+        test_id: "t".into(),
+        leader_id: "l".into(),
+    };
+    let mut leader = DistributedCoordinator::new(cluster.clone(), addrs, config, test);
+    leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
+    leader
+}
+
+/// What happened during a run.
+struct Seen {
+    result: netanvil_types::Result<DistributedTestResult>,
+    progress: Vec<DistributedProgressUpdate>,
+    /// Requests per second of the whole cluster, 10 times per second.
+    rates: Vec<f64>,
+}
+
+impl Seen {
+    fn result(&self) -> &DistributedTestResult {
+        self.result.as_ref().unwrap()
+    }
+
+    fn error(&self) -> String {
+        self.result.as_ref().unwrap_err().to_string()
+    }
+
+    fn highest_rate(&self) -> f64 {
+        self.rates.iter().copied().fold(0.0, f64::max)
+    }
+}
+
+async fn run(cluster: &Cluster, mut leader: Coordinator) -> Seen {
+    let progress = Rc::new(RefCell::new(Vec::new()));
+    let sink = progress.clone();
+    leader.on_progress(move |update| sink.borrow_mut().push(update.clone()));
+    let mut rates = Vec::new();
+    let result = {
+        let running = leader.run();
+        tokio::pin!(running);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut running => break result,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => rates.push(cluster.rate()),
+            }
+        }
+    };
+    Seen {
+        result,
+        progress: progress.take(),
+        rates,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_clock_starts_when_every_agent_is_ready() {
+    let slow = Fake {
+        loads_for: 20.0,
+        ..agent("slow")
+    };
+    let cluster = Cluster::of(&[agent("a"), slow]);
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert!(before.elapsed() >= secs(30.0));
+    let result = seen.result();
+    assert_eq!(result.error, None);
+    assert_eq!(result.duration, secs(10.0));
+    assert_eq!(result.counts.requests, 1000);
+    for node in &result.nodes {
+        assert_eq!(node.status, NodeStatus::Completed);
+        assert_eq!(node.result.counts.requests, 500, "{}", node.id);
+        assert!(node.addr.starts_with(&node.id.0), "{}", node.addr);
+    }
+    assert_eq!(seen.highest_rate(), 100.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_result_has_what_happened_after_the_last_report() {
+    let slow = Fake {
+        drains_for: 8.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), slow]);
+    let before = Instant::now();
+    // The last tick is after 9 seconds.
+    let seen = run(&cluster, coordinator(&cluster, config(11))).await;
+    let result = seen.result();
+    assert_eq!(result.counts.requests, 1100);
+    assert_eq!(result.histograms.response_time.len(), 1100);
+    assert_eq!(result.abandoned_requests, 2);
+    assert_eq!(seen.progress.last().unwrap().counts.requests, 1100);
+    // The agents are free for the next test.
+    assert!(before.elapsed() >= secs(19.0));
+    assert_eq!(cluster.get("b").stopped, None, "not cut short");
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_every_agent_nothing_starts() {
+    let gone = coordinator(&Cluster::default(), config(10));
+    let error = run(&Cluster::default(), gone).await.error();
+    assert!(error.contains("no agents"), "{error}");
+
+    let busy = Fake {
+        refuses: Some("busy with somebody else's test"),
+        ..agent("busy")
+    };
+    let cluster = Cluster::of(&[agent("a"), busy, agent("c")]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let error = seen.error();
+    assert!(error.contains("1 of 3 agents"), "{error}");
+    assert!(
+        error.contains("busy (busy:1): busy with somebody"),
+        "{error}"
+    );
+    for id in ["a", "c"] {
+        assert_eq!(cluster.get(id).phase(), TestPhase::Finished);
+    }
+    assert_eq!(seen.highest_rate(), 0.0);
+
+    let stuck = Fake {
+        loads_for: 1000.0,
+        ..agent("stuck")
+    };
+    let cluster = Cluster::of(&[agent("a"), stuck]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(
+        error.contains("stuck") && error.contains("ready in time"),
+        "{error}"
+    );
+    assert_eq!(cluster.get("a").phase(), TestPhase::Finished);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_that_cannot_work_together_are_named() {
+    let error = |agents: Vec<Fake>| async move {
+        // The fake cluster needs different keys for equal IDs.
+        let cluster = Cluster::default();
+        for (i, agent) in agents.into_iter().enumerate() {
+            cluster.0.borrow_mut().insert(format!("host{i}:1"), agent);
+        }
+        let error = run(&cluster, coordinator(&cluster, config(5)))
+            .await
+            .error();
+        for agent in cluster.0.borrow().values() {
+            assert!(agent.config.is_none(), "prepared: {error}");
+        }
+        error
+    };
+    let old = Fake {
+        version: 0,
+        ..agent("b")
+    };
+    let e = error(vec![agent("a"), old]).await;
+    assert!(e.contains("host1:1: it runs 1.2.3 with version 0"), "{e}");
+    assert!(e.contains(RELEASE), "{e}");
+
+    let namesake = Fake {
+        instance: "another".into(),
+        ..agent("a")
+    };
+    let e = error(vec![agent("a"), namesake]).await;
+    assert!(
+        e.contains("host1:1: has the same node ID as host0:1"),
+        "{e}"
+    );
+    let e = error(vec![agent("a"), agent("a")]).await;
+    assert!(e.contains("host1:1: is the same agent as host0:1"), "{e}");
+
+    let cluster = Cluster::of(&[agent("a")]);
+    let test = TestRef {
+        test_id: "t".into(),
+        leader_id: "l".into(),
+    };
+    let addrs = vec!["a:1".into(), "off:1".into()];
+    let leader = DistributedCoordinator::new(cluster.clone(), addrs, config(5), test);
+    let e = run(&cluster, leader).await.error();
+    assert!(
+        e.contains("1 of 2") && e.contains("off:1: connection refused"),
+        "{e}"
+    );
+}
+
+/// The lease lasts 10.5 seconds with a control interval of 3 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_short_silence_is_tolerated() {
+    let quiet = Fake {
+        silent: 4.0..11.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), quiet]);
+    let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+    let result = seen.result();
+    assert_eq!(result.error, None);
+    assert_eq!(result.counts.requests, 3000);
+    // The silent agent is still sending, so nobody else may take its share.
+    assert_eq!(seen.highest_rate(), 100.0);
+    assert!(cluster.get("a").rates.iter().all(|(_, rps)| *rps == 50.0));
+    // Nor does it delay the others: one rate per interval.
+    assert_eq!(cluster.get("a").rates.len(), 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_others_take_over_from_a_lost_agent() {
+    let dies = Fake {
+        silent: 4.0..1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), dies, agent("c")]);
+    let seen = run(&cluster, coordinator(&cluster, config(60))).await;
+    let result = seen.result();
+    assert!(seen.highest_rate() < 100.001, "{}", seen.highest_rate());
+    assert_eq!(cluster.get("a").rates.last().unwrap().1, 50.0);
+    let status: Vec<_> = result.nodes.iter().map(|n| n.status).collect();
+    use NodeStatus::*;
+    assert_eq!(status, [Completed, Lost, Completed]);
+    let error = result.error.as_ref().unwrap();
+    assert!(
+        error.contains("1 of 3") && error.contains("b (b:1)"),
+        "{error}"
+    );
+    // What it reported after 3 seconds, not nothing.
+    assert_eq!(result.nodes[1].result.counts.requests, 100);
+    let last_tick = &seen.progress[seen.progress.len() - 2];
+    assert_eq!(last_tick.active_nodes, 2);
+    assert_eq!(cluster.get("b").stops, 0, "it hears nothing");
+    assert_eq!(
+        last_tick.window.request_rate, 100.0,
+        "without the lost agent"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_result_of_a_lost_agent_that_is_back_at_the_end_is_fetched() {
+    let absent = Fake {
+        silent: 4.0..40.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), absent]);
+    let seen = run(&cluster, coordinator(&cluster, config(60))).await;
+    let lost = &seen.result().nodes[1];
+    assert_eq!(lost.status, NodeStatus::Lost);
+    // Its last report that was confirmed is that after 3 seconds. It went on
+    // for the length of the lease, which is 10.5 seconds.
+    assert_eq!(lost.result.duration_secs, 13.5);
+    assert_eq!(lost.result.counts.requests, 675);
+    assert_eq!(cluster.get("b").stops, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_others_take_over_from_a_failed_agent() {
+    for restarted in [false, true] {
+        let mut fails = agent("b");
+        match restarted {
+            true => fails.restarts_at = Some(7.0),
+            false => fails.fails_at = Some(7.0),
+        }
+        let cluster = Cluster::of(&[agent("a"), fails]);
+        let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+        let result = seen.result();
+        let expected = match restarted {
+            true => "does not have the test any more",
+            false => "out of memory",
+        };
+        let error = result.error.as_ref().unwrap();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(result.nodes[1].status, NodeStatus::Failed);
+        // Noticed after 9 seconds.
+        let rates = &cluster.get("a").rates;
+        assert_eq!((rates[2].1, rates[3].1), (50.0, 100.0));
+        assert_eq!(result.nodes[0].result.counts.requests, 9 * 50 + 21 * 100);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_test_without_any_agent_left_ends() {
+    let fails = |id| Fake {
+        fails_at: Some(5.0),
+        ..agent(id)
+    };
+    let cluster = Cluster::of(&[fails("a"), fails("b")]);
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(3600))).await;
+    assert!(before.elapsed() < secs(10.0));
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(error.contains("2 of 2"), "{error}");
+    assert_eq!(seen.result().counts.requests, 500);
+}
+
+#[tokio::test(start_paused = true)]
+async fn limits_apply_to_all_agents_together() {
+    let limited = |change: fn(&mut TestConfig)| {
+        let mut config = config(3600);
+        change(&mut config);
+        config
+    };
+    let failing = |id| Fake {
+        generator_errors: 5.0,
+        refused: 10.0,
+        ..agent(id)
+    };
+    for limit in [
+        limited(|c| c.max_requests = Some(1000)),
+        limited(|c| c.target_bytes = Some(1_000_000)),
+        limited(|c| c.autostop_threshold = Some(300)),
+        limited(|c| c.refusestop_threshold = Some(200)),
+    ] {
+        let cluster = Cluster::of(&[failing("a"), failing("b")]);
+        let seen = run(&cluster, coordinator(&cluster, limit)).await;
+        let result = seen.result();
+        assert_eq!(result.error, None);
+        // Checked once per control interval of 3 seconds.
+        let requests = result.counts.requests;
+        assert!((1000..=1300).contains(&requests), "{requests}");
+        let sent = &cluster.get("a").config.unwrap().config;
+        assert_eq!(sent.max_requests, None);
+        assert_eq!(sent.target_bytes, None);
+        assert_eq!(sent.autostop_threshold, None);
+        assert_eq!(sent.refusestop_threshold, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_leader_does_is_not_left_to_the_agents() {
+    let cluster = Cluster::of(&[agent("a")]);
+    let config = TestConfig {
+        external_metrics_url: Some("http://127.0.0.1:1/".into()),
+        external_metrics_field: Some("load".into()),
+        control_trace: Some("trace.jsonl".into()),
+        refusestop_threshold: Some(1),
+        ..config(3)
+    };
+    run(&cluster, coordinator(&cluster, config)).await;
+    let sent = cluster.get("a").config.unwrap().config;
+    assert_eq!(sent.external_metrics_url, None);
+    assert_eq!(sent.external_metrics_field, None);
+    assert_eq!(sent.control_trace, None);
+    assert_eq!(sent.refusestop_threshold, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saturated_agent_gets_what_it_can_do() {
+    let weak = Fake {
+        capacity: 20.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), weak]);
+    let seen = run(&cluster, coordinator(&cluster, config(60))).await;
+    // Before the leader learned of it, and while it tries if there is more.
+    let late = &seen.rates[60..590];
+    let average = late.iter().sum::<f64>() / late.len() as f64;
+    assert!(average > 95.0, "{average}");
+    assert!(seen.highest_rate() < 100.001);
+    let rates = cluster.get("b").rates;
+    assert!(
+        rates[2..]
+            .iter()
+            .all(|(_, rps)| (19.0..=25.0).contains(rps)),
+        "{rates:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shares_follow_the_workers_that_run() {
+    let big = Fake {
+        workers: 3,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), big]);
+    run(&cluster, coordinator(&cluster, config(6))).await;
+    assert_eq!(cluster.get("a").rates[0].1, 25.0);
+    assert_eq!(cluster.get("b").rates[0].1, 75.0);
+}
+
+/// Send commands some time after the coordinator was started.
+fn later(
+    leader: &Coordinator,
+    after: f64,
+    send: impl FnOnce(&flume::Sender<LeaderCommand>) + 'static,
+) {
+    let commands = leader.commands();
+    tokio::task::spawn_local(async move {
+        tokio::time::sleep(secs(after)).await;
+        send(&commands);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_test_stops_the_agents_and_keeps_its_result() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for (at, requests) in [(10.0, 500), (45.0, 4000)] {
+                let slow = Fake {
+                    loads_for: 5.0,
+                    silent: 39.5..1000.0,
+                    ..agent("b")
+                };
+                let cluster = Cluster::of(&[agent("a"), slow]);
+                let leader = coordinator(&cluster, config(3600));
+                later(&leader, at, |commands| {
+                    for _ in 0..3 {
+                        commands.send(LeaderCommand::Cancel).unwrap();
+                    }
+                });
+                let seen = run(&cluster, leader).await;
+                let result = seen.result();
+                assert!(result.cancelled);
+                let sent = result.counts.requests;
+                assert!(
+                    sent.abs_diff(requests) < 150,
+                    "{sent} instead of {requests}"
+                );
+                assert_eq!(cluster.rate(), 0.0);
+            }
+
+            // While the agents are loading.
+            let slow = Fake {
+                loads_for: 25.0,
+                ..agent("a")
+            };
+            let cluster = Cluster::of(&[slow]);
+            let leader = coordinator(&cluster, config(3600));
+            later(&leader, 3.0, |commands| {
+                commands.send(LeaderCommand::Cancel).unwrap();
+            });
+            let before = Instant::now();
+            let seen = run(&cluster, leader).await;
+            assert!(before.elapsed() < secs(4.0));
+            assert!(seen.result().cancelled);
+            assert_eq!(seen.result().error, None);
+            assert_eq!(seen.highest_rate(), 0.0);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn questions_are_answered_while_the_leader_waits() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let quiet = Fake {
+                loads_for: 5.0,
+                silent: 5.0..11.0,
+                ..agent("b")
+            };
+            let cluster = Cluster::of(&[agent("a"), quiet]);
+            let leader = coordinator(&cluster, config(20));
+            let commands = leader.commands();
+            let questions = tokio::task::spawn_local(async move {
+                for at in [2.0, 9.6, 6.0] {
+                    tokio::time::sleep_until(Instant::now() + secs(at)).await;
+                    let (reply, answer) = flume::bounded(1);
+                    let question = LeaderCommand::DescribeController { reply };
+                    commands.send(question).unwrap();
+                    let asked = Instant::now();
+                    let answer = answer.recv_async().await.unwrap();
+                    assert!(asked.elapsed() < secs(0.01));
+                    assert_eq!(answer.is_ok(), at > 5.0, "{answer:?}");
+                    if at == 9.6 {
+                        commands
+                            .send(LeaderCommand::Hold(HoldCommand::Hold(40.0)))
+                            .unwrap();
+                    }
+                }
+            });
+            let seen = run(&cluster, leader).await;
+            questions.await.unwrap();
+            assert_eq!(seen.progress[seen.progress.len() - 2].target_rps, 40.0);
+        })
+        .await;
+}
+
+#[derive(Default)]
+struct Recorded {
+    summaries: Vec<MetricsSummary>,
+    resumed_from: Vec<f64>,
+}
+
+struct Recorder(Arc<Mutex<Recorded>>);
+
+impl RateController for Recorder {
+    fn update(&mut self, summary: &MetricsSummary) -> RateDecision {
+        self.0.lock().unwrap().summaries.push(summary.clone());
+        RateDecision { target_rps: 100.0 }
+    }
+    fn current_rate(&self) -> f64 {
+        100.0
+    }
+    fn resume_from(&mut self, rps: f64) {
+        self.0.lock().unwrap().resumed_from.push(rps);
+    }
+    fn controller_info(&self) -> ControllerInfo {
+        ControllerInfo {
+            controller_type: ControllerType::Static,
+            current_rps: 100.0,
+            editable_actions: vec![],
+            params: serde_json::Value::Null,
+        }
+    }
+    fn apply_update(
+        &mut self,
+        _: &str,
+        _: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("no actions".into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_controller_sees_windows_of_the_live_agents() {
+    let fails = Fake {
+        fails_at: Some(7.0),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), fails]);
+    let config = TestConfig {
+        response_signal_headers: vec![ResponseSignalConfig {
+            header: "load".into(),
+            signal_name: None,
+            aggregation: Default::default(),
+        }],
+        ..config(20)
+    };
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let mut leader = coordinator(&cluster, config);
+    leader.set_rate_controller(Box::new(Recorder(recorded.clone())));
+    let mut polls = 0;
+    leader.set_signal_source(move || {
+        polls += 1;
+        // The third answer never comes.
+        async move {
+            if polls == 3 {
+                std::future::pending::<()>().await;
+            }
+            vec![("temperature".to_string(), polls as f64)]
+        }
+    });
+    let commands = leader.commands();
+    let signal = LeaderCommand::Signal {
+        name: "pushed".into(),
+        value: 80.0,
+    };
+    commands.send(signal).unwrap();
+    let mut ticks = 0;
+    leader.on_progress(move |_| {
+        ticks += 1;
+        match ticks {
+            4 => commands
+                .send(LeaderCommand::Hold(HoldCommand::Hold(700.0)))
+                .unwrap(),
+            5 => commands
+                .send(LeaderCommand::Hold(HoldCommand::Release))
+                .unwrap(),
+            _ => {}
+        }
+    });
+    leader.run().await.unwrap();
+
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.resumed_from, [700.0]);
+    // Six ticks, and the rate was held in one.
+    let summaries = &recorded.summaries;
+    assert_eq!(summaries.len(), 5);
+    let signals = [
+        ("load".to_string(), 5.0),
+        ("temperature".to_string(), 1.0),
+        ("pushed".to_string(), 80.0),
+    ];
+    assert_eq!(summaries[0].external_signals, signals);
+    for (i, summary) in summaries.iter().take(4).enumerate() {
+        // The one that failed is gone in the third window. In the fourth, the
+        // other took over late because of the missing answer.
+        let (requests, in_flight) = [(300, 6), (300, 6), (150, 3), (250, 3)][i];
+        assert_eq!(summary.total_requests, requests, "window {i}");
+        assert_eq!(summary.in_flight, Some(in_flight), "window {i}");
+        assert_eq!(summary.window_duration, secs(3.0));
+        let per_second = |n: u64| n as f64 / 3.0;
+        assert_eq!(summary.request_rate, per_second(requests));
+        let received = per_second(requests * 1000);
+        assert_eq!(summary.throughput_recv_bps, Some(received));
+        assert_eq!(summary.throughput_send_bps, Some(per_second(requests * 10)));
+        let p99 = summary.latency_p99_ns.unwrap();
+        assert!(p99.abs_diff(10_000_000) < 20_000, "{p99}");
+    }
+}
+
+#[test]
+fn one_burst_of_timeouts_is_recovered_from_and_a_stall_is_not_missed() {
+    let clock = Arc::new(TestClock::new());
+    let interval = Duration::from_secs(3);
+    let rate = serde_json::from_value(serde_json::json!({ "Adaptive": {
+        "bounds": { "min_rps": 1.0, "max_rps": 1000.0 },
+        "initial_rps": 200.0,
+        "constraints": [
+            { "type": "Threshold", "id": "timeout", "metric": "TimeoutFraction",
+              "threshold": 0.01 },
+            { "type": "Threshold", "id": "latency", "metric": "LatencyP99",
+              "threshold": 100.0 },
+        ],
+    } }))
+    .unwrap();
+    let timing = ControlTiming {
+        control_interval: interval,
+        metrics_delay: interval * 2,
+        request_timeout: Duration::from_secs(30),
+        test_duration: Duration::from_secs(60),
+    };
+    let mut controller =
+        build_rate_controller(&rate, &timing, clock.now(), clock.clone(), None).unwrap();
+    let mut windows = NodeWindows::new(Vec::new());
+    let node = NodeId("a".into());
+    let mut report = WindowReport::default();
+    let mut run = |secs: u32, answering: bool, failing: f64| {
+        for _ in 0..secs / 3 {
+            if answering {
+                let completed = (controller.current_rate() * 3.0) as u64;
+                let failed = (completed as f64 * failing) as u64;
+                report.totals.requests += completed;
+                report.totals.errors += failed;
+                report.totals.timeouts += failed;
+                let histogram = &mut report.histograms.response_time;
+                histogram.record_n(10_000_000, completed - failed).unwrap();
+            }
+            clock.advance(interval);
+            report.seq += 1;
+            report.elapsed_secs += 3.0;
+            report.in_flight = 3;
+            let window = windows.advance([(&node, &report)]).unwrap();
+            controller.update(&window);
+        }
+        controller.current_rate()
+    };
+    run(60, true, 0.0);
+    let after_burst = run(9, true, 0.5);
+    assert!(after_burst < 500.0, "no reaction: {after_burst:.0}");
+    let recovered = run(300, true, 0.0);
+    assert!(recovered > 900.0, "stayed at {recovered:.0}");
+    // Nothing completes any more, while requests are in flight.
+    let stalled = run(90, false, 0.0);
+    assert!(stalled < 300.0, "stall not seen: {stalled:.0}");
+}
+
+/// Commands and answers do not have to get lost together. The agent hears all
+/// that the leader says, while the leader has to assume the worst.
+#[tokio::test(start_paused = true)]
+async fn the_total_rate_holds_when_only_answers_are_lost_or_late() {
+    let lost = Fake {
+        mute: 4.0..1000.0,
+        ..agent("b")
+    };
+    // Longer than the leader waits, once the test runs.
+    let late = Fake {
+        delay: 1.3,
+        ..agent("b")
+    };
+    for interval in [3, 60] {
+        for agent_b in [lost.clone(), late.clone()] {
+            let cluster = Cluster::of(&[agent("a"), agent_b, agent("c")]);
+            let config = TestConfig {
+                control_interval: Duration::from_secs(interval),
+                ..config(120)
+            };
+            let seen = run(&cluster, coordinator(&cluster, config)).await;
+            assert!(seen.highest_rate() < 100.001, "{}", seen.highest_rate());
+            let result = seen.result();
+            assert_eq!(result.nodes[1].status, NodeStatus::Lost);
+            // The others take over soon after.
+            assert_eq!(seen.rates[250], 100.0);
+            assert!(result.counts.requests > 11_500, "{:?}", result.counts);
+        }
+    }
+
+    // Answers are missing for less than a lease.
+    let hiccup = Fake {
+        mute: 4.0..10.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), hiccup]);
+    let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().counts.requests, 3000);
+    assert_eq!(seen.highest_rate(), 100.0);
+}
+
+/// Nobody is without supervision for minutes because the controller is slow.
+#[tokio::test(start_paused = true)]
+async fn agents_are_watched_more_often_than_the_rate_is_controlled() {
+    let fails = Fake {
+        fails_at: Some(4.0),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), fails]);
+    let config = TestConfig {
+        control_interval: Duration::from_secs(10),
+        max_requests: Some(3140),
+        ..config(300)
+    };
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let mut leader = coordinator(&cluster, config);
+    leader.set_rate_controller(Box::new(Recorder(recorded.clone())));
+    let seen = run(&cluster, leader).await;
+    let lease = cluster.get("a").config.unwrap().lease_ms;
+    assert_eq!(lease, 8750, "3.5 times a quarter of the interval");
+    assert_eq!(cluster.get("a").rates[2].1, 100.0, "after 5 seconds");
+    let requests = seen.result().counts.requests;
+    assert!((3140..3500).contains(&requests), "{requests}");
+    let summaries = &recorded.lock().unwrap().summaries;
+    assert_eq!(summaries.len(), 3);
+    for summary in summaries {
+        assert_eq!(summary.window_duration, secs(10.0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_may_have_started_without_an_answer() {
+    let deaf = Fake {
+        lost_starts: 1,
+        ..agent("b")
+    };
+    let mute = Fake {
+        lost_start_answers: 1,
+        ..agent("b")
+    };
+    for (agent_b, starts_late) in [(deaf, true), (mute, false)] {
+        let cluster = Cluster::of(&[agent("a"), agent_b]);
+        let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+        let result = seen.result();
+        assert_eq!(result.error, None);
+        assert_eq!(result.counts.requests, 3000);
+        let started = |id| cluster.get(id).started.unwrap();
+        // A fifth of the lease of 10.5 seconds later.
+        let late = started("b") - started("a");
+        assert_eq!(late, secs(if starts_late { 2.1 } else { 0.0 }));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn load_is_not_denied_when_an_agent_cannot_be_started() {
+    let deaf = Fake {
+        lost_starts: 100,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), deaf]);
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(3600))).await;
+    assert!(before.elapsed() < secs(20.0));
+    let result = seen.result();
+    assert!(result.counts.requests > 400, "{:?}", result.counts);
+    assert_eq!(result.nodes[1].result.counts.requests, 0);
+    let error = result.error.as_ref().unwrap();
+    assert!(error.contains("1 of 2") && error.contains("b (b:1)"));
+    assert!(error.contains("did not confirm the start"), "{error}");
+    assert!(error.contains("the test was stopped"), "{error}");
+    assert_eq!(cluster.rate(), 0.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_agents_wait_for_those_that_get_the_test_slowly() {
+    let slow = Fake {
+        uploads_for: 18.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), slow]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().counts.requests, 1000);
+
+    // The one that is too slow is blamed, and the other is free.
+    let stuck = Fake {
+        uploads_for: 1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), stuck]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("1 of 2 agents") && error.contains("b (b:1)"));
+    assert!(cluster.get("a").stopped.is_some());
+
+    // The answer is lost, so the agent has the test.
+    let mute = Fake {
+        lost_prepare_answers: 1,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), mute]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("1 of 2 agents") && error.contains("b (b:1)"));
+    assert!(cluster.get("b").stopped.is_some(), "holds the test");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_earlier_test_of_the_same_leader_is_ended() {
+    let earlier = |leader: &str| TestRef {
+        test_id: "earlier".into(),
+        leader_id: leader.into(),
+    };
+    let busy = |leader, stops| Fake {
+        busy_with: Some((earlier(leader), stops)),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), busy("l", 20)]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().counts.requests, 1000);
+
+    // It does not wait for ever.
+    let cluster = Cluster::of(&[agent("a"), busy("l", 10_000)]);
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert!(seen.error().contains("b (b:1): busy"));
+    assert!(before.elapsed() < secs(70.0));
+
+    // That of another leader is none of its business.
+    let cluster = Cluster::of(&[agent("a"), busy("other", 1)]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert!(seen.error().contains("b (b:1): busy"));
+    assert!(cluster.get("b").busy_with.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_about_another_test_or_an_earlier_phase_are_not_believed() {
+    let confused = Fake {
+        confuses: Some(TestRef {
+            test_id: "another".into(),
+            leader_id: "l".into(),
+        }),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), confused]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("b (b:1)"), "{error}");
+
+    // A test does not become ready again after it ran.
+    let stale = Fake {
+        goes_back: Some((4.0, TestPhase::Ready)),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), stale]);
+    let leader = coordinator(&cluster, config(20));
+    let seen = run(&cluster, leader).await;
+    assert_eq!(seen.highest_rate(), 100.0);
+    assert_eq!(cluster.get("a").rates.last().unwrap().1, 50.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_recovers_gets_its_share_back() {
+    let recovers = Fake {
+        capacity: 20.0,
+        later: Some((30.0, f64::INFINITY)),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), recovers]);
+    run(&cluster, coordinator(&cluster, config(120))).await;
+    let rates = cluster.get("b").rates;
+    assert!(rates[5].1 < 25.0, "{rates:?}");
+    assert_eq!(rates.last().unwrap().1, 50.0, "{rates:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_that_is_held_early_applies_from_the_start() {
+    let cluster = Cluster::of(&[agent("a")]);
+    let leader = coordinator(&cluster, config(5));
+    let hold = LeaderCommand::Hold(HoldCommand::Hold(30.0));
+    leader.commands().send(hold).unwrap();
+    let seen = run(&cluster, leader).await;
+    assert_eq!(seen.result().counts.requests, 150);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_is_repeated_until_it_is_confirmed() {
+    let deaf = Fake {
+        lost_stops: 3,
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[deaf]);
+    let config = TestConfig {
+        max_requests: Some(1000),
+        ..config(3600)
+    };
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+    // After 12 seconds, and 2.1 seconds for each stop that was lost.
+    let requests = seen.result().counts.requests;
+    assert!((1800..=1900).contains(&requests), "{requests}");
+    assert!(before.elapsed() < secs(20.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_may_drain_as_long_as_the_test_allows() {
+    let slow = Fake {
+        drains_for: 55.0,
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[slow]);
+    let config = TestConfig {
+        drain_timeout: Some(Duration::from_secs(60)),
+        ..config(5)
+    };
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(seen.result().abandoned_requests, 1);
+}
+
+/// The time for which the agents were sending counts, not how long the leader
+/// waited for them.
+/// Its threads may be busy with the plugin while nothing else is left to do.
+#[tokio::test(start_paused = true)]
+async fn agents_may_take_as_long_as_their_plugin() {
+    let mut config = TestConfig {
+        drain_timeout: Some(secs(1.0)),
+        ..config(10)
+    };
+    let slow = Fake {
+        drains_for: 30.0,
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[slow.clone()]);
+    let seen = run(&cluster, coordinator(&cluster, config.clone())).await;
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(error.contains("in time"), "{error}");
+
+    config.plugin = Some(PluginConfig {
+        plugin_type: PluginType::Lua,
+        source: Vec::new(),
+        limits: PluginLimits {
+            load_timeout_ms: 30_000,
+            ..Default::default()
+        },
+    });
+    let cluster = Cluster::of(&[slow]);
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_duration_is_that_of_the_load() {
+    let fails = Fake {
+        fails_at: Some(4.0),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[fails]);
+    let seen = run(&cluster, coordinator(&cluster, config(30))).await;
+    assert_eq!(seen.result().duration, secs(4.0));
+}

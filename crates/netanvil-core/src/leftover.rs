@@ -6,19 +6,22 @@
 
 use std::sync::Mutex;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-static LEFTOVER: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+static LEFTOVER: Mutex<Vec<(Instant, JoinHandle<()>)>> = Mutex::new(Vec::new());
 
 /// Remember a thread that nobody waits for any more.
 pub(crate) fn leave_behind(thread: JoinHandle<()>) {
     if !thread.is_finished() {
-        LEFTOVER.lock().unwrap().push(thread);
+        LEFTOVER.lock().unwrap().push((Instant::now(), thread));
     }
 }
 
-/// How many threads of earlier tests in this process are still running.
-pub fn leftover_threads() -> usize {
+/// How many threads of earlier tests in this process are still running, at
+/// least this long after they were given up.
+pub fn leftover_threads(since: Duration) -> usize {
     let mut threads = LEFTOVER.lock().unwrap();
-    threads.retain(|thread| !thread.is_finished());
-    threads.len()
+    threads.retain(|(_, thread)| !thread.is_finished());
+    let old = |(left, _): &&(Instant, JoinHandle<()>)| left.elapsed() >= since;
+    threads.iter().filter(old).count()
 }

@@ -17,7 +17,10 @@ stream metrics.
 
 A single agent binary can host any number of tests sequentially. When running
 in distributed mode, agents typically span multiple machines and the leader
-fans out identical test configurations to each.
+fans out identical test configurations to each. An agent runs one test at a
+time and refuses commands of anybody but the leader that started it, except for
+*POST /stop*. If it hears nothing from that leader for a few control intervals,
+it ends the test.
 
 Authentication uses mTLS: the agent presents its certificate and verifies the
 leader's certificate against the configured CA. Only clients whose certificate
@@ -31,8 +34,9 @@ SANs match *--trusted-san* are authorized to issue commands.
 	_9090_.
 
 *--node-id* _ID_
-	Human-readable identifier for metrics labels and logging. Defaults to
-	_<hostname>:<port>_ if not specified.
+	Human-readable identifier for metrics labels and logging. Must be
+	different for each agent of a leader. Defaults to _<hostname>:<port>_ if
+	not specified.
 
 *--cores* _N_
 	Number of I/O worker cores. _0_ = auto-detect from available cores.

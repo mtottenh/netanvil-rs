@@ -257,6 +257,46 @@ pub(crate) mod hex_string {
     }
 }
 
+/// Serde adapter: `Vec<u8>` as base64 text, which is much smaller than a JSON
+/// array of numbers. An array is accepted as well.
+pub(crate) mod base64_string {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&BASE64_STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+
+        impl<'de> Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("base64 text or an array of bytes")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+                BASE64_STANDARD
+                    .decode(text)
+                    .map_err(|e| E::custom(format!("invalid base64: {e}")))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+
+        d.deserialize_any(Bytes)
+    }
+}
+
 /// Serde adapter: a list of names as one comma-separated string. A JSON array
 /// is accepted as well.
 pub(crate) mod comma_separated {
@@ -321,6 +361,8 @@ mod tests {
             "-0.5h",
             "nan",
             "NaNs",
+            "infs",
+            "1e300s",
             "inf",
             "infm",
             "1e300",

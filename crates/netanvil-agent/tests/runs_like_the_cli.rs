@@ -299,6 +299,26 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     assert!(target.requests().is_empty());
 }
 
+/// The configuration has been loaded once, and now each I/O worker loads it.
+#[test]
+fn a_test_abandoned_while_its_workers_load_is_stopped() {
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    server.set_start_timeout(Duration::from_millis(2300));
+    let agent = Agent::serve(server);
+    let target = recording::http();
+    let (status, error) = agent.start_test(&slow_plugin(&target, 2.0));
+    assert_eq!(status, 500);
+    assert!(error.contains("timed out"), "{error}");
+    // The worker needs almost two seconds more.
+    let failed = Instant::now();
+    wait_until("the node is free", || agent.is_idle());
+    assert!(failed.elapsed() < Duration::from_secs(1), "not stopped");
+    let result = agent.get("/test/result");
+    assert!(result["error"].as_str().unwrap().contains("timed out"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(target.requests().is_empty());
+}
+
 #[test]
 fn a_test_whose_client_went_away_never_runs() {
     let agent = Agent::start();

@@ -84,36 +84,39 @@ pub(crate) fn check_plugin_limits(
     Ok(())
 }
 
-/// A test that was abandoned while its plugin was loading.
+/// The thread of a test whose plugin is loading.
 #[derive(Debug)]
-struct Abandoned {
+pub(crate) struct LoadingThread {
     thread: JoinHandle<()>,
-    /// When the time limit of the plugin should have ended it.
+    /// When the time limit of the plugin should have ended the loading.
     due: Instant,
 }
-
-/// Keeps track of abandoned tests, whose threads go on until the time limit of
-/// their plugin.
-#[derive(Debug, Default)]
-pub(crate) struct AbandonedTests(Vec<Abandoned>);
 
 /// How far a thread may exceed the time limit of its plugin.
 const GRACE: Duration = Duration::from_secs(5);
 
-impl AbandonedTests {
-    pub fn add(&mut self, thread: JoinHandle<()>, load_timeout: Duration) {
+impl LoadingThread {
+    pub fn new(thread: JoinHandle<()>, load_timeout: Duration) -> Self {
         let due = Instant::now() + load_timeout + GRACE;
-        self.0.push(Abandoned { thread, due });
+        Self { thread, due }
     }
 
-    /// How many threads are in the way of a new test. The latest one is
-    /// tolerated until it is overdue, but they must not pile up.
-    pub fn stuck(&mut self) -> usize {
-        self.0.retain(|test| !test.thread.is_finished());
-        let now = Instant::now();
-        let overdue = self.0.iter().filter(|test| now >= test.due).count();
-        overdue.max(self.0.len().saturating_sub(1))
+    pub fn is_running(&self) -> bool {
+        !self.thread.is_finished()
     }
+}
+
+/// How many threads of tests that were abandoned while loading are in the way
+/// of a new test. A single one is tolerated until it is overdue, but they must
+/// not pile up.
+pub(crate) fn stuck<'a>(abandoned: impl Iterator<Item = &'a LoadingThread>) -> usize {
+    let now = Instant::now();
+    let (mut running, mut overdue) = (0, 0);
+    for thread in abandoned.filter(|thread| thread.is_running()) {
+        running += 1;
+        overdue += usize::from(now >= thread.due);
+    }
+    overdue.max(running.max(1) - 1)
 }
 
 #[cfg(test)]
@@ -132,7 +135,7 @@ mod tests {
 
     #[test]
     fn abandoned_threads_do_not_pile_up() {
-        let mut tests = AbandonedTests::default();
+        let mut threads = Vec::new();
         let (end, ended) = std::sync::mpsc::channel::<()>();
         let ended = std::sync::Arc::new(std::sync::Mutex::new(ended));
         let mut spawn = |due: Instant| {
@@ -140,15 +143,15 @@ mod tests {
             let thread = std::thread::spawn(move || {
                 let _ = ended.lock().unwrap().recv();
             });
-            tests.0.push(Abandoned { thread, due });
-            tests.stuck()
+            threads.push(LoadingThread { thread, due });
+            stuck(threads.iter())
         };
         let later = Instant::now() + Duration::from_secs(3600);
         assert_eq!(spawn(later), 0);
         assert_eq!(spawn(later), 1);
         assert_eq!(spawn(Instant::now()), 2);
         drop(end);
-        while tests.stuck() > 0 || !tests.0.is_empty() {
+        while stuck(threads.iter()) > 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
     }

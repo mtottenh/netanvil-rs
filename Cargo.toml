@@ -57,14 +57,6 @@ rust-version = "1.89"
 [workspace.dependencies]
 # Async runtime (thread-per-core, io_uring) — using local fork for linked SQE support
 compio = { version = "0.18", features = ["time", "net", "runtime", "macros"] }
-compio-dispatcher = "0.6"
-# Direct dep on compio-net for recv_observe (linked SQE getsockopt)
-compio-net = { version = "0.11" }
-# Direct dep on compio-driver for op types
-compio-driver = { version = "0.11", features = ["io-uring"] }
-
-# HTTP client (compio + hyper bridge)
-cyper = "0.8"
 
 # Cross-thread channels
 flume = "0.11"
@@ -145,7 +137,6 @@ lto = "thin"
 codegen-units = 1
 
 # Redirect all compio crates to forks for linked SQE support.
-# This patches both our direct deps and cyper's transitive deps.
 # Pinned by revision so builds are reproducible. compio tracks the
 # `netanvil/linked-sqe` branch and io-uring tracks `netanvil/getsockopt`;
 # bump the revs here (and Cargo.lock) to pick up new fork commits.
@@ -158,7 +149,4 @@ compio-net = { git = "https://github.com/mtottenh/compio.git", rev = "bb9ef18883
 compio-io = { git = "https://github.com/mtottenh/compio.git", rev = "bb9ef18883048c6c853cf20af9db45185216d2d2" }
 compio-log = { git = "https://github.com/mtottenh/compio.git", rev = "bb9ef18883048c6c853cf20af9db45185216d2d2" }
 compio-macros = { git = "https://github.com/mtottenh/compio.git", rev = "bb9ef18883048c6c853cf20af9db45185216d2d2" }
-compio-tls = { git = "https://github.com/mtottenh/compio.git", rev = "bb9ef18883048c6c853cf20af9db45185216d2d2" }
-compio-fs = { git = "https://github.com/mtottenh/compio.git", rev = "bb9ef18883048c6c853cf20af9db45185216d2d2" }
-compio-dispatcher = { git = "https://github.com/mtottenh/compio.git", rev = "bb9ef18883048c6c853cf20af9db45185216d2d2" }
 io-uring = { git = "https://github.com/mtottenh/io-uring.git", rev = "da0ad3c29eb78f615cad8b83676e9fa0be8596a5" }

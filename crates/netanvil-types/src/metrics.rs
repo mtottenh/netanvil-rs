@@ -194,6 +194,9 @@ pub struct MetricsSummary {
     /// Requests that completed due to timeout in this window.
     /// Timeouts are excluded from the latency histogram.
     pub timeout_count: u64,
+    /// Requests that could not be generated in this window. They are part of
+    /// neither `total_requests` nor `error_rate`.
+    pub generator_errors: u64,
     /// Requests declined by the per-core in-flight limit this window.
     pub in_flight_drops: u64,
     /// Requests outstanding at the end of the window, `None` if unknown.
@@ -280,8 +283,8 @@ impl SaturationInfo {
 }
 
 /// An observation that the server does not keep up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSignal {
     /// More than 5% of the requests failed.
     Errors,

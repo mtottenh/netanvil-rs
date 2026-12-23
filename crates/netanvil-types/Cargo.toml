@@ -13,6 +13,7 @@ thiserror = { workspace = true }
 http = { workspace = true }
 url = { workspace = true }
 utoipa = { workspace = true, optional = true }
+base64 = "0.22"
 bytes = "1"
 hdrhistogram = { workspace = true }
 

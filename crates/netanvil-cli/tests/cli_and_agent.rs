@@ -148,6 +148,14 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
             one_request_per_connection(),
         ),
         (
+            &["--connection-policy", "no-reuse"],
+            with_policy(ConnectionPolicy::NoReuse),
+            Observed {
+                reuses_connections: false,
+                ..plain()
+            },
+        ),
+        (
             &["--http-version", "2c"],
             TestConfig {
                 http_version: HttpVersion::Http2c,
@@ -195,12 +203,33 @@ fn a_distributed_test_can_begin_with_a_pause() {
     let workers = format!("{},{}", start_agent(), start_agent());
     let mut args = vec!["leader", "--workers", &workers, "--url", &url];
     args.extend(["--rate-mode", "step", "--steps", "0s:0,2s:40"]);
-    args.extend(["--duration", "12s", "--cores", "1", "--output", "json"]);
+    args.extend(["--duration", "7s", "--cores", "1", "--output", "json"]);
     let output = cli(&args);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
+    assert!(!server.requests().is_empty());
+}
+
+/// It is there for the outside world, and agents are not.
+#[test]
+fn the_leader_does_not_look_for_agents_behind_a_proxy() {
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    let worker = start_agent();
+    let output = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
+        .args(["leader", "--workers", &worker, "--url", &url])
+        .args(["--rps", "20", "--duration", "1s", "--cores", "1"])
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env_remove("no_proxy")
+        .env_remove("NO_PROXY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
     assert!(!server.requests().is_empty());
 }
 
@@ -367,7 +396,8 @@ fn the_agent_command_sets_the_largest_limits_for_plugins() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("plugin.lua");
-    std::fs::write(&path, "function generate() error('no') end").unwrap();
+    let script = "function generate() return { url = 'http://127.0.0.1:9/' } end";
+    std::fs::write(&path, script).unwrap();
     let plugin = ["--plugin", path.to_str().unwrap()];
     let base = ["leader", "--workers", &agent, "--url", "http://127.0.0.1:9"];
     let within = [
@@ -391,4 +421,105 @@ fn the_agent_command_sets_the_largest_limits_for_plugins() {
     let output = cli(&[&base[..], &plugin, within.as_flattened(), &short].concat());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
+}
+
+/// Nothing arrives at the target, but the agents know why.
+#[test]
+fn a_distributed_test_that_fails_on_the_agents_prints_its_result_and_fails() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("broken.lua");
+    std::fs::write(&plugin, "function generate(ctx) error('no idea') end").unwrap();
+    let server = recording::http();
+    let (url, worker) = (format!("http://{}/", server.addr), start_agent());
+    let mut args = vec!["leader", "--workers", &worker, "--url", &url];
+    args.extend(["--plugin", plugin.to_str().unwrap(), "--duration", "2s"]);
+    args.extend(["--cores", "1", "--output", "json"]);
+    let output = cli(&args);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no request was sent"), "{stderr}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        result["generator_errors"].as_u64().unwrap() > 50,
+        "{result}"
+    );
+    assert_eq!(result["nodes"][0]["status"], "failed");
+}
+
+/// A target that never answers shows both limits.
+#[test]
+fn drain_and_in_flight_limits_reach_the_agents() {
+    let _alone = alone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    let worker = start_agent();
+    let mut args = vec!["leader", "--workers", &worker, "--url", &url];
+    args.extend(["--duration", "2s", "--cores", "1", "--output", "json"]);
+    args.extend(["--max-in-flight", "7", "--drain-timeout", "1s"]);
+    let started = Instant::now();
+    let output = cli(&args);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "drained too long"
+    );
+    assert!(output.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["abandoned_requests"], 7);
+    assert!(result["in_flight_drops"].as_u64().unwrap() > 50, "{result}");
+
+    args.pop();
+    args.push("1e300s");
+    let output = cli(&args);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid --drain-timeout"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn a_private_key_is_only_sent_unencrypted_on_request() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let pem = |name: &str| {
+        let path = dir.path().join(name);
+        let text = format!("-----BEGIN {name}-----\nc2VjcmV0\n-----END {name}-----\n");
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (cert, key) = (pem("CERTIFICATE"), pem("PRIVATE KEY"));
+    let run = |worker: &str, more: &[&str]| {
+        let mut args = vec!["leader", "--workers", worker, "--duration", "1s"];
+        args.extend(["--url", "https://127.0.0.1:9/"]);
+        args.extend(["--target-cert", &cert, "--target-key", &key]);
+        args.extend(more);
+        let output = cli(&args);
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    agent.set_nonblocking(true).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    // A token does not encrypt anything.
+    let token = dir.path().join("token");
+    std::fs::write(&token, "example-for-agents").unwrap();
+    let token = ["--agent-token-file", token.to_str().unwrap()];
+    for more in [&[][..], &token] {
+        let stderr = run(&addr, more);
+        for expected in ["unencrypted", "--tls-key", "--allow-unencrypted-target-key"] {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(agent.accept().is_err(), "the agent was contacted");
+    }
+    // Not all that encryption needs.
+    let stderr = run(&addr, &["--tls-ca", &cert]);
+    assert!(stderr.contains("--tls-key"), "{stderr}");
+    assert!(agent.accept().is_err(), "the agent was contacted");
+
+    // The agent gets it and finds that it is no real key.
+    let stderr = run(&start_agent(), &["--allow-unencrypted-target-key"]);
+    assert!(stderr.contains("TLS settings for the target"), "{stderr}");
+    assert!(!stderr.contains("c2VjcmV0"), "{stderr}");
 }

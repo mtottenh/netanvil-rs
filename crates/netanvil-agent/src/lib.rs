@@ -5,7 +5,10 @@
 //! and the authentication of clients, nothing protocol-specific.
 
 mod capacity;
+mod cluster;
 pub mod identity;
+mod lifecycle;
+mod progress;
 pub mod server;
 
 pub use identity::{CertExtractingAcceptor, ClientIdentity, SanVerifierLayer};

@@ -152,9 +152,6 @@ impl<S: AsyncWrite> AsyncWrite for ThrottledStream<S> {
     }
 }
 
-// ThrottledStream is Unpin if S is Unpin (needed for MaybeTlsStream bounds)
-impl<S: Unpin> Unpin for ThrottledStream<S> {}
-
 // ---------------------------------------------------------------------------
 // MaybeThrottled — zero-overhead enum dispatch
 // ---------------------------------------------------------------------------
@@ -168,6 +165,16 @@ pub enum MaybeThrottled<S> {
     Direct(S),
     /// Throttled via token bucket.
     Throttled(ThrottledStream<S>),
+}
+
+impl<S> MaybeThrottled<S> {
+    /// The stream without the throttle.
+    pub fn get_ref(&self) -> &S {
+        match self {
+            Self::Direct(s) => s,
+            Self::Throttled(s) => s.inner(),
+        }
+    }
 }
 
 impl<S: AsyncRead> AsyncRead for MaybeThrottled<S> {
@@ -209,11 +216,16 @@ impl<S: AsyncWrite> AsyncWrite for MaybeThrottled<S> {
     }
 }
 
-impl<S: Unpin> Unpin for MaybeThrottled<S> {}
-
 // ---------------------------------------------------------------------------
 // OS-level socket tuning (per-socket, NOT global sysctls)
 // ---------------------------------------------------------------------------
+
+/// Largest TCP segment for throttled connections, as on Ethernet.
+///
+/// Loopback and jumbo frames have segments of up to 64 KiB. When the receive
+/// window is smaller than one, the server only sends once its persist timer
+/// expires, and a limit between 0.2 and 1.5 Mbit/s loses up to 30%.
+pub(crate) const MAX_SEGMENT: u32 = 1460;
 
 /// Set per-socket TCP receive buffer size via `setsockopt(SO_RCVBUF)`.
 ///

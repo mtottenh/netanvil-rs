@@ -1,7 +1,6 @@
 //! Generator factories for plugins.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use netanvil_core::GenericGeneratorFactory;
 use netanvil_http::HttpGeneratorFactory;
@@ -11,25 +10,11 @@ use netanvil_plugin::{
 use netanvil_plugin_luajit::LuaJitGenerator;
 use netanvil_types::{NetAnvilError, PluginConfig, PluginType, RequestGenerator, Result};
 
-/// Remembers the first plugin that failed to load on an I/O worker.
-///
-/// A generator factory cannot return an error to the engine, so a test with
-/// such a failure is turned into one that failed after it has ended.
-#[derive(Clone, Default)]
-pub(crate) struct LoadFailure(Arc<Mutex<Option<String>>>);
-
-impl LoadFailure {
-    fn set(&self, message: &str) {
-        let mut first = self.0.lock().unwrap();
-        first.get_or_insert_with(|| message.into());
-    }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        match self.0.lock().unwrap().take() {
-            Some(message) => Err(NetAnvilError::Other(message)),
-            None => Ok(()),
-        }
-    }
+/// The generators of a plugin.
+pub(crate) struct Generators<F> {
+    pub(crate) factory: F,
+    /// The plugin handles responses, so it needs their headers and bodies.
+    pub(crate) wants_responses: bool,
 }
 
 /// Whether JavaScript plugins may run in this process.
@@ -54,8 +39,7 @@ static LUA_JIT: AtomicBool = AtomicBool::new(false);
 ///
 /// Compiled code cannot be interrupted: a script with an endless loop then
 /// blocks its thread for good. So this is for processes where whoever starts
-/// the tests also owns the process, like
-/// `allow_js_plugins`.
+/// the tests also owns the process, like `allow_js_plugins`.
 pub fn compile_lua_plugins() {
     LUA_JIT.store(true, Ordering::Relaxed);
 }
@@ -68,8 +52,7 @@ pub(crate) fn factory<S: PluginSpec>(
     plugin: &PluginConfig,
     targets: &[String],
     config: S::Config,
-    failure: &LoadFailure,
-) -> Result<GenericGeneratorFactory<S>> {
+) -> Result<Generators<GenericGeneratorFactory<S>>> {
     let load_error = |e| load_error(plugin.plugin_type, e);
     let setup = PluginSetup::<S>::new(targets, config)
         .map_err(load_error)?
@@ -78,15 +61,11 @@ pub(crate) fn factory<S: PluginSpec>(
     match plugin.plugin_type {
         PluginType::Lua => {
             let script = script(plugin)?;
-            per_core(failure, move || {
-                LuaJitGenerator::with_setup(&script, setup.clone())
-            })
+            per_core(move || LuaJitGenerator::with_setup(&script, setup.clone()))
         }
         PluginType::Wasm => {
             let (engine, module) = compile_wasm_module(&plugin.source).map_err(load_error)?;
-            per_core(failure, move || {
-                WasmGenerator::with_setup(&engine, &module, setup.clone())
-            })
+            per_core(move || WasmGenerator::with_setup(&engine, &module, setup.clone()))
         }
         #[cfg(feature = "v8")]
         PluginType::Js if !JS_ALLOWED.load(Ordering::Relaxed) => Err(PluginError::Init(
@@ -98,9 +77,7 @@ pub(crate) fn factory<S: PluginSpec>(
         #[cfg(feature = "v8")]
         PluginType::Js => {
             let script = script(plugin)?;
-            per_core(failure, move || {
-                netanvil_plugin_v8::V8Generator::with_setup(&script, setup.clone())
-            })
+            per_core(move || netanvil_plugin_v8::V8Generator::with_setup(&script, setup.clone()))
         }
         #[cfg(not(feature = "v8"))]
         PluginType::Js => Err(PluginError::Init(
@@ -115,13 +92,12 @@ pub(crate) fn factory<S: PluginSpec>(
 pub(crate) fn http_factory(
     plugin: &PluginConfig,
     targets: &[String],
-    failure: &LoadFailure,
-) -> Result<HttpGeneratorFactory> {
+) -> Result<Generators<HttpGeneratorFactory>> {
     if plugin.plugin_type != PluginType::Hybrid {
-        return factory(plugin, targets, (), failure);
+        return factory(plugin, targets, ());
     }
     netanvil_plugin_luajit::config_from_lua(&script(plugin)?, plugin.limits)
-        .and_then(|config| per_core(failure, move || HybridGenerator::new(config.clone())))
+        .and_then(|config| per_core(move || HybridGenerator::new(config.clone())))
         .map_err(|e| load_error(PluginType::Hybrid, e))
 }
 
@@ -135,20 +111,18 @@ fn load_error(plugin_type: PluginType, e: PluginError) -> NetAnvilError {
 }
 
 fn per_core<G: RequestGenerator + 'static>(
-    failure: &LoadFailure,
     create: impl Fn() -> netanvil_plugin::Result<G> + Send + Sync + 'static,
-) -> netanvil_plugin::Result<GenericGeneratorFactory<G::Spec>> {
-    create()?;
-    let failure = failure.clone();
-    Ok(Box::new(move |core_id| match create() {
+) -> netanvil_plugin::Result<Generators<GenericGeneratorFactory<G::Spec>>> {
+    let wants_responses = create()?.wants_responses();
+    let factory: GenericGeneratorFactory<G::Spec> = Box::new(move |core_id| match create() {
         Ok(generator) => Box::new(generator),
         // The same code just loaded successfully, so only a script whose
-        // loading is not deterministic can fail here.
-        Err(e) => {
-            let message =
-                format!("plugin loaded once but then failed to load on core {core_id}: {e}");
-            failure.set(&message);
-            panic!("{message}")
-        }
-    }))
+        // loading is not deterministic can fail here. The engine turns the
+        // panic into an error before the test starts.
+        Err(e) => panic!("plugin loaded once but then failed to load on core {core_id}: {e}"),
+    });
+    Ok(Generators {
+        factory,
+        wants_responses,
+    })
 }

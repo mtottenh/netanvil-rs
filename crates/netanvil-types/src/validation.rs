@@ -116,6 +116,15 @@ impl TestConfig {
             if d > MAX_DURATION {
                 return fail(format!("warmup_duration is too large: {d:?}"));
             }
+            if !d.is_zero() && d >= self.duration {
+                return fail(format!(
+                    "warmup_duration of {d:?} leaves nothing to measure in a test of {:?}",
+                    self.duration
+                ));
+            }
+        }
+        if self.external_metrics_url.is_some() != self.external_metrics_field.is_some() {
+            return fail("external_metrics_url and external_metrics_field must be given together");
         }
         self.validate_connections()?;
 
@@ -223,6 +232,12 @@ impl TestConfig {
         if self.method.parse::<http::Method>().is_err() {
             return fail(format!("invalid HTTP method '{}'", self.method));
         }
+        let signals = self.response_signal_headers.iter().map(|s| &s.header);
+        for name in self.tracked_response_headers.iter().chain(signals) {
+            if name.parse::<http::HeaderName>().is_err() {
+                return fail(format!("invalid response header name '{name}'"));
+            }
+        }
         for (name, value) in &self.headers {
             if name.parse::<http::HeaderName>().is_err() {
                 return fail(format!("invalid header name '{name}'"));
@@ -234,6 +249,18 @@ impl TestConfig {
         if self.bandwidth_limit_bps == Some(0) {
             return fail("bandwidth_limit_bps must be greater than zero");
         }
+        let limit = self.connections.max_connections_per_core.unwrap_or(0);
+        if limit > 0
+            && matches!(
+                self.connections.connection_policy,
+                ConnectionPolicy::NoReuse
+            )
+        {
+            return fail(
+                "a connection limit does not work with the no-reuse policy: connections stay \
+                 open, so no request could be sent once the limit is reached",
+            );
+        }
         if let Some(tls) = &self.tls_client {
             if tls.client_cert.is_some() != tls.client_key.is_some() {
                 return fail("tls_client: client_cert and client_key must be given together");
@@ -243,6 +270,13 @@ impl TestConfig {
     }
 
     fn validate_protocol(&self, options: &ProtocolConfig) -> Result<()> {
+        // Ignoring these would test something else than was asked for.
+        if self.tls_client.is_some() {
+            return fail("tls_client is only supported for HTTP");
+        }
+        if self.connections.dns_mode.is_some() {
+            return fail("connections.dns_mode is only supported for HTTP");
+        }
         // A plugin replaces the generated request, so the options describing
         // that request are only required without one.
         let has_plugin = self.plugin.is_some();
@@ -342,6 +376,57 @@ mod tests {
     }
 
     #[test]
+    fn http_only_options_are_rejected_elsewhere() {
+        let udp = |edit: fn(&mut TestConfig)| {
+            with(|c| {
+                c.targets = vec!["udp://127.0.0.1:9".into()];
+                c.protocol = Some(ProtocolConfig::Udp(Default::default()));
+                edit(c);
+            })
+        };
+        udp(|_| {}).unwrap();
+        rejects(
+            udp(|c| c.tls_client = Some(Default::default())),
+            "tls_client",
+        );
+        let v4 = |c: &mut TestConfig| c.connections.dns_mode = Some(DnsMode::V4);
+        rejects(udp(v4), "dns_mode");
+        with(v4).unwrap();
+    }
+
+    #[test]
+    fn a_connection_limit_needs_a_policy_that_frees_connections() {
+        let check = |policy: ConnectionPolicy, limit| {
+            with(|c| {
+                c.connections.connection_policy = policy;
+                c.connections.max_connections_per_core = limit;
+            })
+        };
+        check(ConnectionPolicy::NoReuse, None).unwrap();
+        check(ConnectionPolicy::NoReuse, Some(0)).unwrap();
+        rejects(check(ConnectionPolicy::NoReuse, Some(5)), "no-reuse");
+        check(ConnectionPolicy::AlwaysNew, Some(5)).unwrap();
+    }
+
+    #[test]
+    fn response_header_names_are_checked() {
+        let track = |name: &str| with(|c| c.tracked_response_headers = vec![name.into()]);
+        track("X-Cache").unwrap();
+        rejects(track("X Cache"), "'X Cache'");
+        let signal = |header: &str| {
+            with(|c| {
+                c.response_signal_headers = vec![ResponseSignalConfig {
+                    header: header.into(),
+                    signal_name: None,
+                    aggregation: Default::default(),
+                }]
+            })
+        };
+        signal("X-Load").unwrap();
+        rejects(signal(""), "response header name");
+    }
+
+    #[test]
     fn default_config_is_valid() {
         TestConfig::default().validate().unwrap();
         tcp(|_| {}).unwrap();
@@ -387,6 +472,10 @@ mod tests {
             "control_interval",
         );
         rejects(with(|c| c.num_cores = 100_000), "num_cores");
+        rejects(
+            with(|c| c.warmup_duration = Some(c.duration)),
+            "nothing to measure",
+        );
         let static_rate = |rps| with(|c| c.rate = RateConfig::Static { rps });
         let steps = |rps| {
             with(|c| {
@@ -429,6 +518,38 @@ mod tests {
             with(|c| c.health_sample_rate = f64::NAN),
             "health_sample_rate",
         );
+    }
+
+    #[test]
+    fn external_metrics_need_a_url_and_a_field() {
+        let given = |url: bool, field: bool| {
+            with(|c| {
+                c.external_metrics_url = url.then(|| "http://127.0.0.1/load".into());
+                c.external_metrics_field = field.then(|| "load".into());
+            })
+        };
+        assert!(given(true, true).is_ok());
+        rejects(given(true, false), "external_metrics_field");
+        rejects(given(false, true), "external_metrics_url");
+    }
+
+    #[test]
+    fn plugin_source_is_compact_in_json() {
+        let source: Vec<u8> = (0..=255).cycle().take(30_000).collect();
+        let plugin = PluginConfig {
+            plugin_type: PluginType::Wasm,
+            source: source.clone(),
+        };
+        let json = serde_json::to_string(&plugin).unwrap();
+        assert!(json.len() < source.len() * 3 / 2, "{}", json.len());
+        let read = |json: &str| serde_json::from_str::<PluginConfig>(json);
+        assert_eq!(read(&json).unwrap().source, source);
+        let array = r#"{"plugin_type": "Lua", "source": [97, 98]}"#;
+        assert_eq!(read(array).unwrap().source, b"ab");
+        for bad in [r#""a b""#, "[256]", "5"] {
+            let json = format!(r#"{{"plugin_type": "Lua", "source": {bad}}}"#);
+            assert!(read(&json).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -51,11 +51,11 @@ fn stuck_threads_are_counted_until_they_end() {
     .run()
     .unwrap();
     assert_eq!(result.stuck_threads, 1);
-    assert_eq!(leftover_threads(), 1);
+    assert_eq!(leftover_threads(Duration::ZERO), 1);
 
     barrier.wait();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while leftover_threads() > 0 {
+    while leftover_threads(Duration::ZERO) > 0 {
         assert!(Instant::now() < deadline, "still counted");
         std::thread::sleep(Duration::from_millis(5));
     }

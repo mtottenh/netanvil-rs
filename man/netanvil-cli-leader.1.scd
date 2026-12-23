@@ -65,8 +65,8 @@ _30s_, _5s_ and a share of the memory. See *netanvil-cli-agent*(1).
 # TEST DURATION AND RATE
 
 *--rps* _N_
-	Target requests per second, *total across all agents*. Each agent gets
-	_rps / len(workers)_. Default: _100_.
+	Target requests per second, *total across all agents*. Each agent gets a
+	share in proportion to its I/O workers. Default: _100_.
 
 *--duration* _DURATION_
 	Test duration. Default: _10s_.
@@ -93,11 +93,26 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 *--timeout* _DURATION_
 	Per-request timeout. Default: _30s_.
 
+*--drain-timeout* _DURATION_
+	How long each agent waits for in-flight requests at the end of the
+	test. Requests that are still unfinished then are reported as abandoned.
+	Default: slightly more than *--timeout*, at most _10s_.
+
+*--max-in-flight* _LIMIT_
+	Maximum concurrent requests per core of each agent: _auto_, _unlimited_
+	or a number. Requests beyond the limit are dropped and counted in the
+	results. _auto_ allows for as many as the rate and *--timeout* can
+	produce, between 1024 and 4096. Default: _auto_.
+
 # PROTOCOL OPTIONS
 
 Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 
-	*HTTP*: *--method*, *-H*/*--header*, *--http-version*, *--error-threshold*
+	*HTTP*: *--method*, *-H*/*--header*, *--http-version*, *--error-threshold*,
+	*--connect-timeout*, *--dns-mode*, *--target-ca*, *--target-cert*,
+	*--target-key*, *--target-sni*, *--target-insecure*
+
+	*HTTP and TCP*: *--max-connections*
 
 	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
 	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
@@ -122,6 +137,14 @@ the target and feed a JSON field into the controller as a constraint input.
 
 mTLS is enabled when all three of *--tls-ca*, *--tls-cert*, and *--tls-key*
 are provided. Both the leader and every agent must be configured consistently.
+These are about connections to agents. For https:// targets, see the *--target-*
+options in *netanvil-protocols*(7).
+
+*--allow-unencrypted-target-key*
+	Send the private key given with *--target-key* to the agents even though
+	mTLS is not enabled. Anyone who can read the traffic then has the key.
+	Without this option, the command fails before it contacts any agent, also
+	if the agents run on this machine.
 
 *--tls-ca* _PATH_
 	CA certificate PEM used to verify agent certificates.
@@ -143,13 +166,26 @@ are provided. Both the leader and every agent must be configured consistently.
 	target covers the whole test.
 
 *--health-sample-rate* _FRACTION_
-	Fraction (0.0-1.0) of TCP reads on each agent to sample for
-	SO_INCOMING_CPU observation. Requires kernel >= 6.7 on agents.
-	Default: _0.0_.
+	Fraction (0.0-1.0) of HTTP socket reads after which to look at the
+	connection: which CPU received the data (SO_INCOMING_CPU) and the state
+	of TCP (TCP_INFO: round-trip time, retransmits). Default: _0.0_.
 
 *--control-trace* _FILE_
 	Record per-tick controller decisions to a JSONL file. See
 	*netanvil-rate-control*(7).
+
+# AGENT FAILURES
+
+Every agent has to take part. If one cannot be reached, runs another release
+with a different protocol, has the same *--node-id* as another or rejects the
+test, no load is generated and the command names each such agent.
+
+An agent that fails during the test, or that does not answer for three and a
+half control intervals (10.5 seconds), is replaced by the others, which take
+over its load. The test then counts as failed: the command prints the result,
+with the state of each agent, and exits with a non-zero status.
+
+Agents stop by themselves if the leader disappears.
 
 # EXAMPLES
 

@@ -51,7 +51,7 @@ I/O Worker (per-core, compio runtime, !Send)
 ### Crate Structure
 
 - `netanvil-types` — Traits, data types, `TestConfig` parsing and validation. No async runtime or channels.
-- `netanvil-proto` — Messages between leader, agents and API clients, and mTLS setup. Depends on types.
+- `netanvil-proto` — Messages between leader, agents and API clients, and mTLS setup. Depends on types and metrics.
 - `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector. Depends on hdrhistogram.
 - `netanvil-core` — Engine, Coordinator, timer thread, I/O workers, rate controllers. Depends on compio.
@@ -61,7 +61,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-api` — Control API of a running test (axum). Depends on core + proto.
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
 - `netanvil-agent` — Remotely controlled node. Depends on runner, api and proto.
-- `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core + proto; must not depend on the runner, protocol or plugin crates.
+- `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics and proto; must not depend on the runner, protocol or plugin crates.
 - `netanvil-plugin` — Plugin system (WASM, hybrid generator, limits, output conversion). Depends on wasmtime.
 - `netanvil-plugin-luajit` — Lua per-request generator and hybrid configuration, sandboxed. Depends on mlua/luajit.
 - `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.

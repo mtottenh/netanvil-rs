@@ -5,9 +5,8 @@ use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGene
 
 /// Simple request generator that round-robins through configured URLs.
 ///
-/// The URLs are normalized up front, for example to encode a non-ASCII host.
-/// One of the HTTP clients does that for every request, but the other one only
-/// takes URLs that are already in that form.
+/// The URLs are normalized up front, for example to encode a non-ASCII host, so
+/// that the client does not have to.
 pub struct SimpleGenerator {
     targets: Vec<String>,
     method: http::Method,
@@ -55,7 +54,7 @@ impl RequestGenerator for SimpleGenerator {
 /// all is left alone, so that the client reports it.
 fn normalize(mut targets: Vec<String>) -> Vec<String> {
     for target in &mut targets {
-        if target.parse::<http::Uri>().is_err() {
+        if !target.is_ascii() || target.parse::<http::Uri>().is_err() {
             if let Ok(url) = url::Url::parse(target) {
                 *target = url.into();
             }
@@ -75,4 +74,18 @@ pub type HttpGeneratorFactory =
 /// The returned factory panics if `targets` is empty.
 pub fn generator_factory(targets: Vec<String>, method: http::Method) -> HttpGeneratorFactory {
     Box::new(move |_core_id| Box::new(SimpleGenerator::new(targets.clone(), method.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_encoded_where_necessary() {
+        let normalized = |url: &str| normalize(vec![url.into()]).remove(0);
+        assert_eq!(normalized("http://a/%2f?q"), "http://a/%2f?q");
+        assert_eq!(normalized("http://a/\u{e9}"), "http://a/%C3%A9");
+        assert_eq!(normalized("http://a/a b"), "http://a/a%20b");
+        assert_eq!(normalized("no url \u{e9}"), "no url \u{e9}");
+    }
 }

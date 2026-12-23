@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_types::{PluginConfig, PluginLimits, PluginType, RateConfig, TestConfig};
 use serde_json::Value;
 
@@ -28,8 +29,8 @@ impl Agent {
         reply.unwrap().json().unwrap()
     }
 
-    fn start_test(&self, script: &str) -> (u16, String) {
-        let config = TestConfig {
+    fn config(script: &str) -> TestConfig {
+        TestConfig {
             targets: vec!["http://127.0.0.1:9".into()],
             duration: Duration::from_secs(2),
             rate: RateConfig::Static { rps: 10.0 },
@@ -46,12 +47,32 @@ impl Agent {
                 },
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    fn start_test(&self, script: &str) -> (u16, String) {
+        let config = Self::config(script);
         let request = self.client.post(format!("{}/test/start", self.url));
         let reply = request.json(&config).send().unwrap();
         let status = reply.status().as_u16();
         let body: Value = reply.json().unwrap();
         (status, body["error"].as_str().unwrap_or("").into())
+    }
+
+    /// The answer to a leader.
+    fn prepare(&self, script: &str) -> Value {
+        let request = PrepareRequest {
+            protocol_version: PROTOCOL_VERSION,
+            release: RELEASE.into(),
+            test: TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            },
+            lease_ms: 5000,
+            config: Self::config(script),
+        };
+        let post = self.client.post(format!("{}/cluster/prepare", self.url));
+        post.json(&request).send().unwrap().json().unwrap()
     }
 
     fn state(&self) -> String {
@@ -91,6 +112,12 @@ fn an_agent_with_stuck_threads_says_so_and_takes_no_tests() {
     assert_eq!(status, 409, "{error}");
     assert!(error.contains("1 threads of earlier tests"), "{error}");
     assert_eq!(agent.get("/status")["state"], "stuck");
+    let refusal = agent.prepare(GOOD);
+    assert_eq!(refusal["code"], "busy", "{refusal}");
+    assert!(
+        refusal["error"].as_str().unwrap().contains("do not stop"),
+        "{refusal}"
+    );
 
     // One that gets stuck later does not cost the result.
     let agent = Agent::start();

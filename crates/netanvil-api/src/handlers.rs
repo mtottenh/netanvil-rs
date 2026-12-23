@@ -157,6 +157,21 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
         approx_sum
     ));
 
+    // Latency without client-side delay, of the latest window
+    for (name, ms) in [
+        ("p50", m.service_time_p50_ms),
+        ("p90", m.service_time_p90_ms),
+        ("p99", m.service_time_p99_ms),
+    ] {
+        let metric = format!("netanvil_service_time_{name}_seconds");
+        out.push_str(&format!(
+            "# HELP {metric} Service time {name}: latency without the wait inside the client.\n\
+             # TYPE {metric} gauge\n\
+             {metric}{label} {:.6}\n",
+            ms / 1000.0
+        ));
+    }
+
     // Saturation / client health metrics
     let s = &m.saturation;
 

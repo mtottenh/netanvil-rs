@@ -9,9 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
-use netanvil_distributed::{
-    DistributedCoordinator, HttpMetricsFetcher, HttpNodeCommander, StaticDiscovery,
-};
+use netanvil_distributed::{DistributedCoordinator, DistributedTestResult, HttpNodeClient};
+use netanvil_proto::cluster::TestRef;
 use netanvil_types::{ConnectionConfig, DnsProtocolConfig, ProtocolConfig, RateConfig, TestConfig};
 
 fn start_target_server() -> (SocketAddr, Arc<AtomicU64>) {
@@ -60,6 +59,20 @@ fn start_agent() -> String {
     addr
 }
 
+/// Run a test on these agents.
+fn run(agents: Vec<String>, config: TestConfig) -> DistributedTestResult {
+    let test = TestRef {
+        test_id: "test".into(),
+        leader_id: "leader".into(),
+    };
+    let client = HttpNodeClient::new(None).unwrap();
+    let mut coordinator = DistributedCoordinator::new(client, agents, config, test);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let result = rt.block_on(coordinator.run()).unwrap();
+    assert_eq!(result.error, None);
+    result
+}
+
 fn make_test_config(target_addr: SocketAddr, rps: f64, duration_secs: u64) -> TestConfig {
     TestConfig {
         targets: vec![format!("http://{}/", target_addr)],
@@ -88,28 +101,19 @@ fn distributed_test_with_two_agents() {
     let config = make_test_config(target_addr, 200.0, 8);
 
     // Build distributed coordinator
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![agent1, agent2]));
-    let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
-    let commander = HttpNodeCommander::new(Duration::from_secs(10));
-
-    let rate_controller = Box::new(netanvil_core::StaticRateController::new(200.0));
-
-    let mut coordinator =
-        DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
-
-    // Run the test
-    let result = rt.block_on(coordinator.run()).unwrap();
+    let result = run(vec![agent1, agent2], config);
 
     // Verify results
-    let total = result.total_requests;
+    let total = result.counts.requests;
     let duration_secs = result.duration.as_secs_f64();
 
     eprintln!("Distributed test: {total} requests in {duration_secs:.1}s");
-    for (id, m) in &result.nodes {
+    for node in &result.nodes {
+        let (id, m) = (&node.id, &node.result);
         eprintln!(
             "  {id}: {} requests, {:.1} RPS",
-            m.total_requests, m.current_rps
+            m.counts.requests,
+            m.counts.requests as f64 / m.duration_secs
         );
     }
 
@@ -127,11 +131,12 @@ fn distributed_test_with_two_agents() {
         result.nodes.len()
     );
 
-    for (id, m) in &result.nodes {
+    for node in &result.nodes {
+        let (id, m) = (&node.id, &node.result);
         assert!(
-            m.total_requests > 50,
+            m.counts.requests > 50,
             "node {id} should have contributed requests, got {}",
-            m.total_requests
+            m.counts.requests
         );
     }
 
@@ -152,17 +157,8 @@ fn distributed_stop_terminates_all_agents() {
     // Short test — verify the coordinator stops within the duration
     let config = make_test_config(target_addr, 100.0, 8);
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![agent]));
-    let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
-    let commander = HttpNodeCommander::new(Duration::from_secs(10));
-    let rate_controller = Box::new(netanvil_core::StaticRateController::new(100.0));
-
-    let mut coordinator =
-        DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
-
     let before = std::time::Instant::now();
-    let result = rt.block_on(coordinator.run()).unwrap();
+    let result = run(vec![agent], config);
     let elapsed = before.elapsed();
 
     // Should complete in roughly 3 seconds (not 60)
@@ -173,9 +169,9 @@ fn distributed_stop_terminates_all_agents() {
     );
 
     assert!(
-        result.total_requests > 100,
+        result.counts.requests > 100,
         "should have generated requests, got {}",
-        result.total_requests
+        result.counts.requests
     );
 }
 
@@ -207,34 +203,27 @@ fn distributed_dns_test_with_two_agents() {
         ..Default::default()
     };
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let discovery = rt.block_on(StaticDiscovery::new(vec![agent1, agent2]));
-    let fetcher = HttpMetricsFetcher::new(Duration::from_secs(5));
-    let commander = HttpNodeCommander::new(Duration::from_secs(10));
-    let rate_controller = Box::new(netanvil_core::StaticRateController::new(200.0));
-
-    let mut coordinator =
-        DistributedCoordinator::new(discovery, fetcher, commander, config, rate_controller);
-
-    let result = rt.block_on(coordinator.run()).unwrap();
+    let result = run(vec![agent1, agent2], config);
 
     eprintln!(
         "Distributed DNS test: {} requests in {:.1}s",
-        result.total_requests,
+        result.counts.requests,
         result.duration.as_secs_f64()
     );
-    for (id, m) in &result.nodes {
+    for node in &result.nodes {
+        let (id, m) = (&node.id, &node.result);
         eprintln!(
             "  {id}: {} requests, {:.1} RPS",
-            m.total_requests, m.current_rps
+            m.counts.requests,
+            m.counts.requests as f64 / m.duration_secs
         );
     }
 
     // Should have generated a reasonable number of DNS queries
     assert!(
-        result.total_requests > 200,
+        result.counts.requests > 200,
         "expected >200 DNS requests across 2 agents, got {}",
-        result.total_requests
+        result.counts.requests
     );
 
     // Both agents should have contributed
@@ -245,36 +234,12 @@ fn distributed_dns_test_with_two_agents() {
         result.nodes.len()
     );
 
-    for (id, m) in &result.nodes {
+    for node in &result.nodes {
+        let (id, m) = (&node.id, &node.result);
         assert!(
-            m.total_requests > 30,
+            m.counts.requests > 30,
             "node {id} should have contributed DNS requests, got {}",
-            m.total_requests
+            m.counts.requests
         );
     }
-}
-
-#[test]
-fn an_agent_that_refuses_a_test_is_a_failed_start() {
-    use netanvil_types::{NodeCommander, NodeDiscovery};
-
-    let agent = start_agent();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let error = rt.block_on(async {
-        let nodes = StaticDiscovery::new(vec![agent]).await.discover().await;
-        let config = TestConfig {
-            plugin: Some(netanvil_types::PluginConfig {
-                plugin_type: netanvil_types::PluginType::Lua,
-                source: b"function generate(".to_vec(),
-                limits: Default::default(),
-            }),
-            ..make_test_config(([127, 0, 0, 1], 9).into(), 1.0, 1)
-        };
-        HttpNodeCommander::new(Duration::from_secs(10))
-            .start_test(&nodes[0], &config)
-            .await
-            .unwrap_err()
-            .to_string()
-    });
-    assert!(error.contains("400") && error.contains("Lua"), "{error}");
 }

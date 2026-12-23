@@ -1,0 +1,226 @@
+//! The commands of a leader. See `netanvil_proto::cluster`.
+
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use netanvil_core::{TestResult, WorkerCommand};
+use netanvil_proto::cluster::*;
+use netanvil_types::{check_rps, HoldCommand};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+
+use crate::lifecycle::{Agent, Node, StartError, Test};
+
+/// Longest lease that is granted. Far beyond three control intervals.
+const MAX_LEASE: Duration = Duration::from_secs(3600);
+
+pub(crate) fn routes() -> Router<Agent> {
+    Router::new()
+        .route("/cluster/prepare", post(prepare))
+        .route("/cluster/start", post(start))
+        .route("/cluster/rate", post(rate))
+        .route("/cluster/report", post(report))
+        .route("/cluster/stop", post(stop))
+        .route("/cluster/result", post(result))
+}
+
+struct Refused(RefusalCode, String);
+
+impl IntoResponse for Refused {
+    fn into_response(self) -> Response {
+        let Self(code, error) = self;
+        tracing::warn!(?code, "refusing a command: {error}");
+        let status = match code {
+            RefusalCode::Invalid | RefusalCode::Other => StatusCode::BAD_REQUEST,
+            RefusalCode::WrongTest => StatusCode::NOT_FOUND,
+            RefusalCode::VersionMismatch
+            | RefusalCode::Busy
+            | RefusalCode::WrongPhase
+            | RefusalCode::OutOfOrder => StatusCode::CONFLICT,
+        };
+        let ok = false;
+        (status, Json(Refusal { ok, code, error })).into_response()
+    }
+}
+
+type Answer<T> = Result<Json<T>, Refused>;
+
+fn done() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true }))
+}
+
+fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, Refused> {
+    serde_json::from_slice(body)
+        .map_err(|e| Refused(RefusalCode::Invalid, format!("invalid JSON: {e}")))
+}
+
+/// The test that a command is about.
+fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Refused> {
+    let doing = match node.active_test() {
+        Some(active) => format!("busy with {}", active.describe()),
+        None => "idle".into(),
+    };
+    match &mut node.test {
+        Some(current) if current.owner.as_ref().is_some_and(|o| o.test == *test) => Ok(current),
+        _ => Err(Refused(
+            RefusalCode::WrongTest,
+            format!("not running {test}; this agent is {doing}"),
+        )),
+    }
+}
+
+async fn prepare(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+    // Another version may not have the same fields, so this comes first.
+    #[derive(Deserialize)]
+    struct Version {
+        protocol_version: u32,
+        release: String,
+    }
+    let version: Version = parse(&body)?;
+    if version.protocol_version != PROTOCOL_VERSION {
+        return Err(Refused(
+            RefusalCode::VersionMismatch,
+            format!(
+                "the leader (release {}) uses version {} of the cluster protocol, \
+                 this agent (release {RELEASE}) version {PROTOCOL_VERSION}",
+                version.release, version.protocol_version
+            ),
+        ));
+    }
+    let request: PrepareRequest = parse(&body)?;
+    agent.wait_until_free().await;
+    {
+        // The leader may repeat a request to which it got no answer.
+        let mut node = agent.lock();
+        if let Ok(test) = addressed(&mut node, &request.test) {
+            if test.is_finished() {
+                let message = format!("{} has already finished", request.test);
+                return Err(Refused(RefusalCode::WrongPhase, message));
+            }
+            return Ok(done());
+        }
+    }
+    tracing::info!(test = %request.test, "preparing a test for a leader");
+    let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
+    agent
+        .prepare(request.config, request.test, lease)
+        .map_err(|e| match e {
+            StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
+            StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
+            StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
+            StartError::Failed(e) => Refused(RefusalCode::Other, e),
+        })?;
+    Ok(done())
+}
+
+/// Check a `start` or `rate` command and pass its rate on.
+fn accept_rate<'a>(node: &'a mut Node, request: &RateRequest) -> Result<&'a mut Test, Refused> {
+    let test = addressed(node, &request.test)?;
+    test.renew_lease(Duration::from_millis(request.heard_ms));
+    check_rps("rps", request.rps).map_err(|e| Refused(RefusalCode::Invalid, e.to_string()))?;
+    if request.seq <= test.last_seq {
+        let message = format!(
+            "command {} came after command {}",
+            request.seq, test.last_seq
+        );
+        return Err(Refused(RefusalCode::OutOfOrder, message));
+    }
+    Ok(test)
+}
+
+fn wrong_phase(command: &str, test: &Test) -> Refused {
+    let message = format!("cannot {command}: the test is {:?}", test.phase).to_lowercase();
+    Refused(RefusalCode::WrongPhase, message)
+}
+
+async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+    let request: RateRequest = parse(&body)?;
+    let mut node = agent.lock();
+    let test = accept_rate(&mut node, &request)?;
+    if test.phase != TestPhase::Ready {
+        return Err(wrong_phase("start", test));
+    }
+    // Before the go-ahead, so that the first request already has this rate.
+    let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
+    if test.commands.send(rate).is_err() || !test.begin() {
+        return Err(wrong_phase("start", test));
+    }
+    test.last_seq = request.seq;
+    Ok(done())
+}
+
+async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+    let request: RateRequest = parse(&body)?;
+    let mut node = agent.lock();
+    let test = accept_rate(&mut node, &request)?;
+    let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
+    let running = test.phase == TestPhase::Running && !test.is_abandoned();
+    if !running || test.commands.send(rate).is_err() {
+        return Err(wrong_phase("change the rate", test));
+    }
+    test.last_seq = request.seq;
+    Ok(done())
+}
+
+async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
+    let request: ReportRequest = parse(&body)?;
+    let mut node = agent.lock();
+    let test = addressed(&mut node, &request.test)?;
+    test.renew_lease(Duration::from_millis(request.heard_ms));
+    let accepted = test.owner.as_ref().map(|o| o.accepted);
+    Ok(Json(TestReport {
+        test: request.test,
+        at_ms: accepted.map_or(0, |t| t.elapsed().as_millis() as u64),
+        phase: match test.lease_has_ended() {
+            // The engine has yet to notice.
+            true => test.phase.max(TestPhase::Draining),
+            false => test.phase,
+        },
+        error: test.outcome.as_ref().and_then(|o| o.error.clone()),
+        workers: test.workers,
+        window: test.progress.latest(),
+    }))
+}
+
+async fn stop(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+    let request: TestRequest = parse(&body)?;
+    let mut node = agent.lock();
+    addressed(&mut node, &request.test)?.stop();
+    Ok(done())
+}
+
+async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> {
+    let request: TestRequest = parse(&body)?;
+    let mut node = agent.lock();
+    let test = addressed(&mut node, &request.test)?;
+    let Some(outcome) = &test.outcome else {
+        return Err(wrong_phase("fetch the result", test));
+    };
+    Ok(Json(TestOutcome {
+        error: outcome.error.clone(),
+        result: outcome.result.as_ref().map(node_result),
+    }))
+}
+
+fn node_result(r: &TestResult) -> NodeResult {
+    NodeResult {
+        duration_secs: r.duration.as_secs_f64(),
+        counts: Counts {
+            requests: r.total_requests,
+            errors: r.total_errors,
+            timeouts: r.timeouts,
+            generator_errors: r.generator_errors,
+            in_flight_drops: r.saturation.in_flight_drops,
+            bytes_sent: r.total_bytes_sent,
+            bytes_received: r.total_bytes_received,
+        },
+        abandoned_requests: r.abandoned_requests,
+        histograms: r.histograms.clone(),
+        saturation: r.saturation.clone(),
+    }
+}

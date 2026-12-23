@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::{
-    CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
+    AggregateMetrics, CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
 };
 use netanvil_types::{
     EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, RateConfig, RequestExecutor,
@@ -25,7 +25,8 @@ use crate::isolation::{self, AffinityGuard, CoreLayout};
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::timer_thread::{
-    timer_loop, TimerStats, TimerThreadHandle, WorkerLink, FIRE_CHANNEL_CAPACITY,
+    timer_loop_with_permit, SendPermit, TimerStats, TimerThreadHandle, WorkerLink,
+    FIRE_CHANNEL_CAPACITY,
 };
 
 /// Lower limit for the control interval.
@@ -50,9 +51,21 @@ pub struct TestOptions {
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
     /// Creates a per-request event recorder for each I/O worker.
     pub event_recorder_factory: Option<crate::EventRecorderFactory>,
-    /// Notified once all workers are ready and the test starts. If nobody
-    /// listens any more by then, the test is not started.
+    /// Notified once all workers are ready. If nobody listens any more by then,
+    /// the test is not started.
     pub ready_tx: Option<flume::Sender<()>>,
+    /// If set, the ready test waits for a message before it generates load.
+    /// Closing the channel cancels the test.
+    pub start_gate: Option<flume::Receiver<()>>,
+    /// If set, no request is sent after it has expired.
+    pub send_permit: Option<SendPermit>,
+    /// Invoked each coordinator tick before `on_progress`, with everything
+    /// measured since the previous tick, warmup included, and everything
+    /// measured since the end of the warmup.
+    pub on_window: Option<crate::WindowCallback>,
+    /// Invoked when no more requests are sent and the wait for outstanding
+    /// ones begins.
+    pub on_drain: Option<Box<dyn FnOnce()>>,
 }
 
 /// Builder for configuring and running a load test with any protocol.
@@ -155,6 +168,34 @@ where
         self
     }
 
+    /// Make the ready test wait for a message before it generates load.
+    pub fn start_gate(mut self, rx: flume::Receiver<()>) -> Self {
+        self.options.start_gate = Some(rx);
+        self
+    }
+
+    /// Send requests only as long as this permits it.
+    pub fn send_permit(mut self, permit: SendPermit) -> Self {
+        self.options.send_permit = Some(permit);
+        self
+    }
+
+    /// Set a callback that receives the measurements of each coordinator tick
+    /// and those since the end of the warmup.
+    pub fn on_window(
+        mut self,
+        callback: impl FnMut(&AggregateMetrics, &AggregateMetrics) + 'static,
+    ) -> Self {
+        self.options.on_window = Some(Box::new(callback));
+        self
+    }
+
+    /// Set a callback for the moment when no more requests are sent.
+    pub fn on_drain(mut self, callback: impl FnOnce() + 'static) -> Self {
+        self.options.on_drain = Some(Box::new(callback));
+        self
+    }
+
     /// Build and run the test. Blocks until completion.
     ///
     /// Fails if the configuration is unusable, if the workers do not get ready
@@ -167,6 +208,10 @@ where
             pushed_signal_source,
             event_recorder_factory,
             ready_tx,
+            start_gate,
+            send_permit,
+            on_window,
+            on_drain,
         } = self.options;
         let config = self.config;
         let plan = Plan::new(&config, external_commands.is_some())?;
@@ -219,6 +264,17 @@ where
                 "nobody waits for the test any more, not starting it".into(),
             )),
             _ => Ok(early_commands),
+        })
+        .and_then(|mut early_commands| {
+            if let Some(gate) = start_gate {
+                await_start(
+                    &gate,
+                    &events_rx,
+                    external_commands.as_ref(),
+                    &mut early_commands,
+                )?;
+            }
+            Ok(early_commands)
         });
         let early_commands = setup.map_err(|error| {
             abort_workers(&io_workers);
@@ -235,10 +291,12 @@ where
         }
         let schedulers = build_schedulers(config, initial_rps, plan.num_workers(), start_time);
         let timer_handle =
-            spawn_timer(schedulers, links, plan.layout.timer, events_tx).map_err(|error| {
-                abort_workers(&io_workers);
-                error
-            })?;
+            spawn_timer(schedulers, links, plan.layout.timer, events_tx, send_permit).map_err(
+                |error| {
+                    abort_workers(&io_workers);
+                    error
+                },
+            )?;
 
         let mut coordinator = Coordinator::new(
             rate_controller,
@@ -256,6 +314,12 @@ where
         }
         if let Some(callback) = on_progress {
             coordinator.on_progress(callback);
+        }
+        if let Some(callback) = on_window {
+            coordinator.on_window(callback);
+        }
+        if let Some(callback) = on_drain {
+            coordinator.on_drain(callback);
         }
         if let Some(rx) = external_commands {
             coordinator.set_external_commands(rx);
@@ -601,6 +665,53 @@ where
     Ok(())
 }
 
+/// How often to look for commands before the test starts.
+const SETUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Collect commands that arrive before the start. There is no result to return
+/// for a test that is stopped by then, so that is an error.
+fn take_early_commands(
+    commands_rx: Option<&flume::Receiver<WorkerCommand>>,
+    commands: &mut Vec<WorkerCommand>,
+) -> Result<()> {
+    for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
+        if matches!(command, WorkerCommand::Stop) {
+            return Err(NetAnvilError::Engine(
+                "stopped before the test started".into(),
+            ));
+        }
+        commands.push(command);
+    }
+    Ok(())
+}
+
+/// Wait for the go-ahead, for as long as it takes. The workers are idle.
+fn await_start(
+    gate: &flume::Receiver<()>,
+    events_rx: &flume::Receiver<ThreadEvent>,
+    commands_rx: Option<&flume::Receiver<WorkerCommand>>,
+    commands: &mut Vec<WorkerCommand>,
+) -> Result<()> {
+    loop {
+        let go = gate.recv_timeout(SETUP_POLL_INTERVAL);
+        for event in events_rx.try_iter() {
+            if let ThreadEvent::Exited(exit) = event {
+                return Err(NetAnvilError::Engine(exit.describe()));
+            }
+        }
+        take_early_commands(commands_rx, commands)?;
+        match go {
+            Ok(()) => return Ok(()),
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                return Err(NetAnvilError::Engine(
+                    "the test was cancelled before it started".into(),
+                ))
+            }
+        }
+    }
+}
+
 /// Wait until every worker has built its pipeline, so that setup time neither
 /// delays requests nor counts as latency.
 ///
@@ -612,24 +723,14 @@ fn await_workers(
     commands_rx: Option<&flume::Receiver<WorkerCommand>>,
     deadline: Instant,
 ) -> Result<Vec<WorkerCommand>> {
-    /// How often to look for commands.
-    const POLL_INTERVAL: Duration = Duration::from_millis(20);
-
     let mut commands = Vec::new();
     let mut ready = 0;
     loop {
-        for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
-            if matches!(command, WorkerCommand::Stop) {
-                return Err(NetAnvilError::Engine(
-                    "stopped before the test started".into(),
-                ));
-            }
-            commands.push(command);
-        }
+        take_early_commands(commands_rx, &mut commands)?;
         if ready == num_workers {
             return Ok(commands);
         }
-        let failure = match events_rx.recv_timeout(POLL_INTERVAL) {
+        let failure = match events_rx.recv_timeout(SETUP_POLL_INTERVAL) {
             Ok(ThreadEvent::WorkerReady) => {
                 ready += 1;
                 continue;
@@ -659,13 +760,14 @@ fn spawn_timer(
     links: Vec<WorkerLink>,
     cpu: Option<usize>,
     events_tx: flume::Sender<ThreadEvent>,
+    permit: Option<SendPermit>,
 ) -> Result<TimerThreadHandle> {
     let (command_tx, command_rx) = flume::unbounded();
     let stats = TimerStats::new();
     let thread_stats = stats.clone();
     let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
         prepare_timer_thread(cpu);
-        timer_loop(schedulers, links, command_rx, thread_stats);
+        timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit);
         Ok(())
     })?;
     Ok(TimerThreadHandle {

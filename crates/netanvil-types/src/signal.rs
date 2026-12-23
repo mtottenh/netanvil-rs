@@ -1,4 +1,5 @@
-//! Lifetime of signals that an external system pushes to a running test.
+//! Signals from outside: how long one that is pushed to a running test lives,
+//! and what one that is asked for looks like.
 
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,30 @@ use std::time::{Duration, Instant};
 /// noticed soon. After this the signal is absent, and the constraint that uses
 /// it applies its own `stale_after_ticks` and `on_missing`.
 pub const SIGNAL_LIFETIME: Duration = Duration::from_secs(9);
+
+/// Longest answer of an endpoint with an external metric that is read.
+pub const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
+
+/// Get the number `field` out of the answer of an endpoint with an external
+/// metric: a JSON object, with a status that says that all is well. Whatever is
+/// in an error message is not a measurement.
+///
+/// The errors do not repeat what the server said, as that can be long.
+pub fn read_answer(status: u16, body: &[u8], field: &str) -> Result<f64, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("the answer has the HTTP status {status}"));
+    }
+    if body.len() > MAX_SIGNAL_BYTES {
+        return Err(format!("the answer is longer than {MAX_SIGNAL_BYTES} bytes"));
+    }
+    if body.trim_ascii().is_empty() {
+        return Err("the answer is empty".into());
+    }
+    let answer: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "the answer is not JSON")?;
+    let value = answer.get(field).and_then(|v| v.as_f64());
+    value.ok_or_else(|| "the answer has no such number".into())
+}
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -79,6 +104,22 @@ mod tests {
         store.push("load".into(), 70.0, at(10));
         store.push("load".into(), 60.0, at(11));
         assert_eq!(store.current(at(12)), vec![("load".into(), 60.0)]);
+    }
+
+    #[test]
+    fn only_a_successful_answer_with_the_number_counts() {
+        let read = |status, body: &str| read_answer(status, body.as_bytes(), "load");
+        assert_eq!(read(200, r#"{"load": 82.5, "x": 1}"#), Ok(82.5));
+        assert_eq!(read(203, " {\"load\": 3}\r\n"), Ok(3.0));
+        for status in [0, 199, 302, 404, 500] {
+            let error = read(status, r#"{"load": 1}"#).unwrap_err();
+            assert!(error.contains(&status.to_string()), "{error}");
+        }
+        for body in ["", " ", "load", "{}", "[1]", r#"{"load": "1"}"#] {
+            assert!(read(200, body).is_err(), "{body:?}");
+        }
+        let long = " ".repeat(MAX_SIGNAL_BYTES) + r#"{"load": 1}"#;
+        assert!(read(200, &long).unwrap_err().contains("longer"));
     }
 
     #[test]

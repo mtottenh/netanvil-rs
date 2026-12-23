@@ -2,8 +2,10 @@ use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// Largest accepted answer.
-const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+use netanvil_types::{read_answer, MAX_SIGNAL_BYTES};
+
+/// Largest accepted answer, with its headers.
+const MAX_ANSWER_BYTES: usize = MAX_SIGNAL_BYTES + 64 * 1024;
 
 /// How long one poll may take, from the connect to the end of the answer.
 const POLL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -35,7 +37,8 @@ impl HttpSignalPoller {
         let addr = format!("{host}:{port}");
         let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
         Ok(Self {
-            request: format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            // Unlike with HTTP/1.1, the server must not send the body in chunks.
+            request: format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
             field: field.to_string(),
             addr,
             timeout: POLL_TIMEOUT,
@@ -45,16 +48,11 @@ impl HttpSignalPoller {
     /// Poll the endpoint and return the value.
     pub fn poll(&self) -> Result<f64, String> {
         let answer = self.exchange().map_err(|e| e.to_string())?;
-        // What the server says is not repeated, as it can be long.
-        let body = answer.split_once("\r\n\r\n").map(|(_, body)| body);
-        let json: serde_json::Value = body
-            .and_then(|body| serde_json::from_str(body).ok())
-            .ok_or("the answer is not JSON")?;
-        let value = json.get(&self.field).and_then(|v| v.as_f64());
-        value.ok_or_else(|| "the answer has no such number".into())
+        let (status, body) = split_answer(&answer).ok_or("the answer is not HTTP")?;
+        read_answer(status, body, &self.field)
     }
 
-    fn exchange(&self) -> std::io::Result<String> {
+    fn exchange(&self) -> std::io::Result<Vec<u8>> {
         let deadline = Instant::now() + self.timeout;
         let left = || {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -85,9 +83,17 @@ impl HttpSignalPoller {
                 return Err(Error::new(ErrorKind::InvalidData, "the answer is too long"));
             }
         }
-        String::from_utf8(answer)
-            .map_err(|_| Error::new(ErrorKind::InvalidData, "the answer is not text"))
+        Ok(answer)
     }
+}
+
+/// The status and the body of an answer.
+fn split_answer(answer: &[u8]) -> Option<(u16, &[u8])> {
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&answer[..end]).ok()?;
+    let mut status_line = head.lines().next()?.split_whitespace();
+    status_line.next().filter(|v| v.starts_with("HTTP/"))?;
+    Some((status_line.next()?.parse().ok()?, &answer[end + 4..]))
 }
 
 /// Poll the endpoint of a test on a thread of its own, so that a slow one does
@@ -163,6 +169,44 @@ mod tests {
         };
         assert_eq!(poll(10), Ok(1.0));
         assert!(poll(MAX_ANSWER_BYTES).is_err());
+    }
+
+    #[test]
+    fn only_a_successful_answer_has_a_value() {
+        let poll = |head: &'static str, body: &'static str| {
+            let url = server(move |mut stream, request| {
+                // Like a real server, which decides by the version.
+                let _ = match request.contains("HTTP/1.1") && !body.is_empty() {
+                    true => write!(
+                        stream,
+                        "HTTP/1.1 {head}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    ),
+                    false => write!(stream, "HTTP/1.1 {head}\r\n\r\n{body}"),
+                };
+            });
+            HttpSignalPoller::new(&url, "load").unwrap().poll()
+        };
+        let load = r#"{"load": 7}"#;
+        assert_eq!(poll("200 OK", load), Ok(7.0));
+        for (head, body, expected) in [
+            ("500 Internal Server Error", load, "500"),
+            ("302 Found\r\nLocation: /", load, "302"),
+            ("200 OK", "", "empty"),
+            ("200 OK", r#"{"other": 7}"#, "no such number"),
+        ] {
+            let error = poll(head, body).unwrap_err();
+            assert!(error.contains(expected), "{head}: {error}");
+        }
+        for answer in [
+            "",
+            "200",
+            "HTTP/1.1 200 OK",
+            "HTTP/1.1\r\n\r\n",
+            "SSH-2.0 200\r\n\r\n",
+        ] {
+            assert_eq!(split_answer(answer.as_bytes()), None, "{answer:?}");
+        }
     }
 
     #[test]

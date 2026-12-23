@@ -8,8 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-/// Largest accepted answer.
-const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
+use netanvil_types::{read_answer, MAX_SIGNAL_BYTES};
 
 /// Polls an HTTP endpoint for an external signal value.
 pub struct HttpSignalPoller {
@@ -64,22 +63,16 @@ async fn poll(client: &reqwest::Client, url: &str, field: &str) -> Result<f64, S
     // The URL can contain a password.
     let error = |e: reqwest::Error| e.without_url().to_string();
     let mut response = client.get(url).send().await.map_err(error)?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP status {}", response.status()));
-    }
+    let status = response.status().as_u16();
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(error)? {
-        if body.len() + chunk.len() > MAX_SIGNAL_BYTES {
-            return Err(format!(
-                "the answer is longer than {MAX_SIGNAL_BYTES} bytes"
-            ));
-        }
+    // What is too long is refused below.
+    while body.len() <= MAX_SIGNAL_BYTES {
+        let Some(chunk) = response.chunk().await.map_err(error)? else {
+            break;
+        };
         body.extend_from_slice(&chunk);
     }
-    let answer: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|_| "the answer is not JSON")?;
-    let value = answer.get(field).and_then(|v| v.as_f64());
-    value.ok_or_else(|| "the answer has no such number".into())
+    read_answer(status, &body, field)
 }
 
 #[cfg(test)]
@@ -127,6 +120,24 @@ mod tests {
         );
         for other in [r#"{"load": "x"}"#, "{}", "load"] {
             assert!(signals(&server(json(other)).0).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_successful_answer_has_a_value() {
+        let answer = |head: &str, body: &str| format!("HTTP/1.1 {head}\r\n\r\n{body}");
+        let load = r#"{"load": 7}"#;
+        let chunked = format!("{:x}\r\n{load}\r\n0\r\n\r\n", load.len());
+        for (head, body, expected) in [
+            ("200 OK\r\nConnection: close", load, true),
+            ("200 OK\r\nTransfer-Encoding: chunked", &chunked, true),
+            ("500 Internal Server Error\r\nConnection: close", load, false),
+            ("302 Found\r\nLocation: /\r\nConnection: close", load, false),
+            ("200 OK\r\nContent-Length: 0", "", false),
+            ("200 OK\r\nConnection: close", r#"{"other": 7}"#, false),
+        ] {
+            let found = signals(&server(answer(head, body)).0);
+            assert_eq!(!found.is_empty(), expected, "{head}: {found:?}");
         }
     }
 

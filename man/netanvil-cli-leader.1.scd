@@ -88,9 +88,8 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 
 # END AND RESULT OF THE TEST
 
-*--require*, *--warmup*, *--max-requests*, *--max-errors*, *--max-refused*,
-*--max-bytes* and *--drain-timeout* are documented in *netanvil-cli-test*(1).
-They are about the result and the load of all agents together, except that each
+*--require*, *--warmup*, *--max-requests*, *--max-errors*, *--max-refused*, *--max-bytes*, *--drain-timeout*
+	These are documented in *netanvil-cli-test*(1). They are about the result and the load of all agents together, except that each
 agent waits for its own in-flight requests.
 
 # PROTOCOL OPTIONS

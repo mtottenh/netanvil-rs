@@ -1,5 +1,5 @@
-//! Keeps the documentation in line with the program: README.md, docs/*.md and
-//! the manual pages in man/.
+//! Keeps the documentation in line with the program: README.md, docs/ without
+//! its archive, the READMEs in [`READMES`] and the manual pages in man/.
 //!
 //! - Every example command goes through the parser of its program and through
 //!   what that program checks before it does anything on the network.
@@ -14,7 +14,8 @@
 //! blocks in Markdown (and of blocks without a language that run a program), and
 //! tab-indented commands in manual pages. A JSON example has to say what it is:
 //! a ```` ```json TestSpec ```` block, or a comment `; json: TestSpec` before an
-//! indented block in a manual page.
+//! indented block in a manual page. Anything else in Markdown that looks like
+//! code and mentions `netanvil-` or `curl` has to be in [`NOT_COMMANDS`].
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,34 @@ const EXPECTED_TO_FAIL: &[(&str, &str, &str, &str)] = &[(
     "unknown --plugin-type: rhai",
     "the guide describes Rhai plugins, which the command line does not offer",
 )];
+
+/// Lines of code that mention `netanvil-` or `curl` without being a command: the
+/// file, a part of the line, and what it is.
+const NOT_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "docs/architecture.md",
+        "netanvil-",
+        "the list of crates and what they are",
+    ),
+    (
+        "docs/plugins.md",
+        "-- Usage: netanvil-cli",
+        "a comment in a Lua script",
+    ),
+    (
+        "docs/plugins.md",
+        "netanvil-rs-test-key",
+        "a string in Rust code",
+    ),
+];
+
+/// Checked besides docs/.
+const READMES: &[&str] = &[
+    "README.md",
+    "man/README.md",
+    "crates/netanvil-plugin/examples/scripts/README.md",
+    "examples/wasm-plugin/README.md",
+];
 
 /// What `[...]` in an example stands for.
 const ELLIPSIS: &[&str] = &["--url", "http://target:8080/"];
@@ -59,9 +88,21 @@ fn files_in(dir: &str, extension: &str) -> Vec<String> {
     files
 }
 
+/// Markdown files in a directory and below, without archives.
+fn markdown_in(dir: &str, files: &mut Vec<String>) {
+    files.extend(files_in(dir, "md"));
+    for entry in std::fs::read_dir(root().join(dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if path.is_dir() && name != "archive" {
+            markdown_in(&format!("{dir}/{name}"), files);
+        }
+    }
+}
+
 fn markdown() -> Vec<String> {
-    let mut files = vec!["README.md".to_string()];
-    files.extend(files_in("docs", "md"));
+    let mut files: Vec<_> = READMES.iter().map(|f| f.to_string()).collect();
+    markdown_in("docs", &mut files);
     files
 }
 
@@ -98,44 +139,94 @@ struct Example {
 
 struct Block {
     line: usize,
-    info: String,
+    /// The first word after the fence.
+    language: String,
+    /// The second one.
+    kind: String,
     lines: Vec<String>,
 }
 
-fn fenced_blocks(text: &str) -> Vec<Block> {
+/// The backticks or tildes that open or close a block.
+fn fence(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let mark = line.chars().next().filter(|c| "`~".contains(*c))?;
+    let length = line.len() - line.trim_start_matches(mark).len();
+    (length >= 3).then(|| &line[..length])
+}
+
+/// The fenced blocks, and the lines of indented ones with their numbers.
+fn code_blocks(text: &str) -> (Vec<Block>, Vec<(usize, &str)>) {
     let mut blocks = Vec::new();
-    let mut open: Option<Block> = None;
+    let mut indented = Vec::new();
+    let mut open: Option<(&str, Block)> = None;
+    // Indented code starts after an empty line.
+    let mut may_be_indented = true;
     for (i, line) in text.lines().enumerate() {
-        let trimmed = line.trim_start();
         match &mut open {
-            Some(_) if trimmed.starts_with("```") => blocks.extend(open.take()),
-            Some(block) => block.lines.push(line.to_string()),
+            Some((opening, _)) if fence(line).is_some_and(|f| f.starts_with(*opening)) => {
+                blocks.extend(open.take().map(|(_, block)| block));
+            }
+            Some((_, block)) => block.lines.push(line.to_string()),
             None => {
-                if let Some(info) = trimmed.strip_prefix("```") {
-                    open = Some(Block {
+                let is_indented = line.starts_with("    ") || line.starts_with('\t');
+                may_be_indented = if let Some(opening) = fence(line) {
+                    let mut info = line.trim_start()[opening.len()..].split_whitespace();
+                    let block = Block {
                         line: i + 2,
-                        info: info.trim().to_string(),
+                        language: info.next().unwrap_or_default().to_string(),
+                        kind: info.next().unwrap_or_default().to_string(),
                         lines: Vec::new(),
-                    });
-                }
+                    };
+                    open = Some((opening, block));
+                    false
+                } else if is_indented && may_be_indented {
+                    indented.push((i + 1, line));
+                    true
+                } else {
+                    line.trim().is_empty()
+                };
             }
         }
     }
-    blocks.extend(open);
-    blocks
+    blocks.extend(open.map(|(_, block)| block));
+    (blocks, indented)
 }
 
 /// Whether a line begins like a command.
 fn runs_a_program(line: &str) -> bool {
     let line = line.trim_start().trim_start_matches(['(', '$', ' ']);
-    let first = line.split_whitespace().next().unwrap_or_default();
-    let first = first.trim_start_matches("./");
+    let is_setting = |w: &&str| {
+        w.split_once('=')
+            .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+    };
+    let first = line.split_whitespace().find(|w| !is_setting(w));
+    let first = first.unwrap_or_default().trim_start_matches("./");
     first.starts_with("netanvil")
         || first.starts_with("scripts/")
         || [
             "curl", "cargo", "openssl", "rustup", "umask", "ln", "cd", "make", "sudo",
         ]
         .contains(&first)
+}
+
+fn is_shell(block: &Block) -> bool {
+    match block.language.as_str() {
+        "sh" | "bash" | "shell" | "console" => true,
+        "" => block.lines.iter().any(|line| runs_a_program(line)),
+        _ => false,
+    }
+}
+
+/// JSON, also if the block does not say so.
+fn is_json(block: &Block) -> bool {
+    match block.language.as_str() {
+        "json" | "jsonc" => true,
+        "" => {
+            let first = block.lines.iter().map(|l| l.trim()).find(|l| !l.is_empty());
+            first.is_some_and(|l| l.starts_with('{') || l.starts_with("[{"))
+        }
+        _ => false,
+    }
 }
 
 /// Joins continued lines, and lines that are inside of quotes.
@@ -173,13 +264,8 @@ fn commands(file: &str, lines: impl IntoIterator<Item = (usize, String)>) -> Vec
 
 fn markdown_examples(file: &str) -> Vec<Example> {
     let mut examples = Vec::new();
-    for block in fenced_blocks(&read(file)) {
-        let is_shell = match block.info.as_str() {
-            "sh" | "bash" | "shell" | "console" => true,
-            "" => block.lines.iter().any(|line| runs_a_program(line)),
-            _ => false,
-        };
-        if is_shell {
+    for block in code_blocks(&read(file)).0 {
+        if is_shell(&block) {
             let lines = (block.line..).zip(block.lines);
             examples.extend(commands(file, lines));
         }
@@ -397,6 +483,13 @@ struct Fixtures {
 
 impl Fixtures {
     fn new() -> Self {
+        for name in ["AGENT", "API", "METRICS"] {
+            let variable = format!("NETANVIL_{name}_TOKEN");
+            assert!(
+                std::env::var_os(&variable).is_none(),
+                "{variable} is set, which changes what the examples do: unset it"
+            );
+        }
         let dir = tempfile::tempdir().unwrap();
         let script = root().join("scripts/gen-certs.sh");
         let made = std::process::Command::new("bash")
@@ -495,6 +588,21 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
         },
         "curl" => check_curl(&args),
         "cargo" => check_cargo(&args),
+        "man/build.sh" if args.is_empty() => Ok(()),
+        "make" if args.starts_with(&["-C", "man"]) => check_make(&args[2..]),
+        // Installing what builds the manual pages.
+        "apt" | "brew" if args == ["install", "scdoc"] => Ok(()),
+        "pacman" if args == ["-S", "scdoc"] => Ok(()),
+        "man" => match args[..] {
+            ["-l", page] if page.starts_with("man/generated/") => {
+                let source = page.replace("generated/", "") + ".scd";
+                match root().join(&source).is_file() {
+                    true => Ok(()),
+                    false => Err(format!("there is no {source}")),
+                }
+            }
+            _ => Err("the test does not know this use of man".into()),
+        },
         "scripts/gen-certs.sh" => {
             let names = args.strip_prefix(&["--new-ca"]).unwrap_or(&args);
             match names.iter().find(|a| a.starts_with('-') || a.contains(':')) {
@@ -512,6 +620,18 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
             words.join(" ")
         )),
     }
+}
+
+/// Targets of man/Makefile, and settings for it.
+fn check_make(args: &[&str]) -> Result<(), String> {
+    let makefile = read("man/Makefile");
+    for target in args.iter().filter(|a| !a.contains('=')) {
+        let rule = format!("{target}:");
+        if !makefile.lines().any(|line| line.starts_with(&rule)) {
+            return Err(format!("man/Makefile has no target {target}"));
+        }
+    }
+    Ok(())
 }
 
 fn check_cargo(args: &[&str]) -> Result<(), String> {
@@ -787,11 +907,13 @@ fn check_json(kind: &str, json: &str) -> Result<(), String> {
 fn json_examples() -> Vec<(String, usize, String, String)> {
     let mut examples = Vec::new();
     for file in markdown() {
-        for block in fenced_blocks(&read(&file)) {
-            let mut info = block.info.split_whitespace();
-            if info.next() == Some("json") {
-                let kind = info.next().unwrap_or_default().to_string();
-                examples.push((file.clone(), block.line, kind, block.lines.join("\n")));
+        for block in code_blocks(&read(&file)).0 {
+            if is_json(&block) {
+                // jsonc has comments.
+                let is_comment = |l: &&String| l.trim_start().starts_with("//");
+                let lines: Vec<_> = block.lines.iter().filter(|l| !is_comment(l)).collect();
+                let text: Vec<_> = lines.into_iter().map(String::as_str).collect();
+                examples.push((file.clone(), block.line, block.kind, text.join("\n")));
             }
         }
     }
@@ -831,6 +953,57 @@ fn report(what: &str, failures: Vec<String>) {
 // The tests
 // ---------------------------------------------------------------------------
 
+/// A README next to plugin scripts runs those.
+fn check_scripts_exist(file: &str, command: &str) -> Result<(), String> {
+    let Some(dir) = file.strip_suffix("/scripts/README.md") else {
+        return Ok(());
+    };
+    let dir = root().join(dir).join("scripts");
+    let words: Vec<_> = command.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair[0] == "--plugin" && !pair[1].ends_with(".wasm") && !dir.join(pair[1]).is_file() {
+            return Err(format!("there is no script {}", pair[1]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn code_that_is_not_checked_is_no_command() {
+    let mut failures = Vec::new();
+    let mut used = BTreeSet::new();
+    for file in markdown() {
+        let text = read(&file);
+        let (blocks, indented) = code_blocks(&text);
+        let unchecked = blocks
+            .iter()
+            .filter(|block| !is_shell(block) && !is_json(block))
+            .flat_map(|block| (block.line..).zip(block.lines.iter().map(String::as_str)));
+        for (number, line) in unchecked.chain(indented) {
+            if !line.contains("netanvil-") && !line.contains("curl") {
+                continue;
+            }
+            let known = NOT_COMMANDS
+                .iter()
+                .position(|(f, part, _)| *f == file && line.contains(part));
+            match known {
+                Some(i) => drop(used.insert(i)),
+                None => failures.push(format!(
+                    "{file}:{number}: {}\n    put commands into a ```sh block, or list the line \
+                     in NOT_COMMANDS",
+                    line.trim()
+                )),
+            }
+        }
+    }
+    assert_eq!(
+        used.len(),
+        NOT_COMMANDS.len(),
+        "an entry of NOT_COMMANDS matches no line"
+    );
+    report("lines look like commands that are not checked", failures);
+}
+
 #[test]
 fn example_commands_work() {
     let fixtures = Fixtures::new();
@@ -855,6 +1028,7 @@ fn example_commands_work() {
             Err(LexError::Open) => Err("a quote or $( is not closed".into()),
             Err(LexError::Unknown(what)) => Err(what),
         };
+        let result = result.and_then(|()| check_scripts_exist(file, text));
         let wrong = EXPECTED_TO_FAIL
             .iter()
             .position(|(f, part, ..)| f == file && text.contains(part));
@@ -901,7 +1075,7 @@ fn endpoints_in_the_documentation_exist() {
         // as examples.
         let mut in_code = false;
         for (i, line) in read(&file).lines().enumerate() {
-            in_code ^= line.trim_start().starts_with("```");
+            in_code ^= fence(line).is_some();
             if in_code {
                 continue;
             }
@@ -970,6 +1144,34 @@ fn named_options(text: &str) -> BTreeSet<(usize, String, bool)> {
     named
 }
 
+/// The pages that other pages refer to for groups of options.
+const REFERENCES: &[&str] = &[
+    "man/netanvil-protocols.7.scd",
+    "man/netanvil-rate-control.7.scd",
+];
+
+/// The lines of a page before its examples: that an example uses an option does
+/// not describe it.
+fn description(page: &str) -> impl Iterator<Item = &str> {
+    page.lines().take_while(|line| *line != "# EXAMPLES")
+}
+
+/// Whether a line is the heading of an entry for the option, alone or among
+/// others, as in `*--a* _N_, *--b* _N_`. A sentence that begins with an option
+/// goes on in words, and is no heading.
+fn has_entry(page: &str, option: &str) -> bool {
+    let entry = format!("*{option}*");
+    description(page).any(|line| {
+        line.starts_with("*-") && line.ends_with(['*', '_', ')']) && unescape(line).contains(&entry)
+    })
+}
+
+/// Whether the option is in an indented list, such as `*TCP*: *--a*, *--b*`.
+fn is_listed(page: &str, option: &str) -> bool {
+    let entry = format!("*{option}*");
+    description(page).any(|line| line.starts_with("\t*") && unescape(line).contains(&entry))
+}
+
 #[test]
 fn manual_pages_name_all_options_and_no_others() {
     let mut cli = Cli::command();
@@ -1036,14 +1238,13 @@ fn manual_pages_name_all_options_and_no_others() {
         allowed.extend(["--help".into(), "--version".into(), "--debug".into()]);
         let text = read(page);
         let named = named_options(&text);
-        // That an example uses an option does not describe it.
-        let examples = text.lines().position(|line| line == "# EXAMPLES");
-        let described = examples.unwrap_or(usize::MAX);
         for option in required {
             let is_built_in = option == "--help" || option == "--version";
-            let is_described = named
-                .iter()
-                .any(|(line, name, _)| *line <= described && *name == option);
+            // A mention is not enough: it takes an entry here, or a place
+            // in a list that refers to a page with the entry.
+            let is_described = has_entry(&text, &option)
+                || is_listed(&text, &option)
+                    && REFERENCES.iter().any(|p| has_entry(&read(p), &option));
             if !is_built_in && !is_described {
                 failures.push(format!("{page}: {option} is missing"));
             }

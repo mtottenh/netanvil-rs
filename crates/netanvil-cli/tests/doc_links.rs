@@ -1,8 +1,8 @@
-//! Relative links in all Markdown files of the repository lead to a file, and
-//! those with a `#` to a heading in it.
+//! Relative links in all Markdown files of the repository lead to a file in it,
+//! and those with a `#` to a heading in that file.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 fn markdown_files(dir: &Path, files: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -35,9 +35,15 @@ fn without_code(line: &str) -> String {
     line.split('`').step_by(2).collect::<Vec<_>>().join("``")
 }
 
-/// Targets of `[text](target)` and of `[name]: target`.
+/// Targets of `[text](target)`, of `[name]: target` and of HTML `href` and `src`.
 fn links(line: &str) -> Vec<&str> {
     let mut links = Vec::new();
+    for attribute in ["href=\"", "src=\""] {
+        for (start, _) in line.match_indices(attribute) {
+            let rest = &line[start + attribute.len()..];
+            links.extend(rest.split('"').next());
+        }
+    }
     for (start, _) in line.match_indices("](") {
         let rest = &line[start + 2..];
         if let Some(end) = rest.find(')') {
@@ -56,6 +62,35 @@ fn links(line: &str) -> Vec<&str> {
         .filter_map(|link| link.split_whitespace().next())
         .map(|link| link.trim_matches(['<', '>']))
         .collect()
+}
+
+/// Whether a path from a directory of the repository stays inside of it.
+fn stays_inside(dir: &Path, path: &str) -> bool {
+    let mut depth = dir.components().count();
+    Path::new(path).components().all(|part| match part {
+        Component::ParentDir => depth.checked_sub(1).map(|d| depth = d).is_some(),
+        Component::Normal(_) => {
+            depth += 1;
+            true
+        }
+        Component::CurDir => true,
+        _ => false,
+    })
+}
+
+/// The lines of prose, with a link whose target is on the next line joined.
+fn joined(text: &str) -> Vec<(usize, String)> {
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    for (number, line) in prose(text) {
+        let line = without_code(line);
+        match lines.last_mut() {
+            Some((_, last)) if last.ends_with("](") || last.ends_with("]:") => {
+                last.push_str(line.trim_start());
+            }
+            _ => lines.push((number, line.trim_end().to_string())),
+        }
+    }
+    lines
 }
 
 /// The names by which a `#` can refer to the headings, as GitHub makes them.
@@ -90,8 +125,8 @@ fn relative_links_lead_somewhere() {
     let mut broken = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        for (number, line) in prose(&text) {
-            for link in links(&without_code(line)) {
+        for (number, line) in joined(&text) {
+            for link in links(&line) {
                 // http:, https: and mailto: are not relative.
                 if link.split('/').next().unwrap_or_default().contains(':') {
                     continue;
@@ -102,7 +137,10 @@ fn relative_links_lead_somewhere() {
                     path => file.parent().unwrap().join(path),
                 };
                 let name = file.strip_prefix(&root).unwrap().display();
-                if !target.exists() {
+                let dir = file.parent().unwrap().strip_prefix(&root).unwrap();
+                if !path.is_empty() && !stays_inside(dir, path) {
+                    broken.push(format!("{name}:{number}: {link}: leaves the repository"));
+                } else if !target.exists() {
                     broken.push(format!("{name}:{number}: {link}: no such file"));
                 } else if !anchor.is_empty() && target.extension().is_some_and(|e| e == "md") {
                     let text = std::fs::read_to_string(&target).unwrap();

@@ -21,6 +21,8 @@ impl HttpSignalPoller {
     pub fn new(url: String, field: String, timeout: Duration) -> Self {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            // The same as in a test of a single node.
+            .no_proxy()
             // The URL may come from somebody who cannot reach what the leader
             // can. It is all that they get to choose.
             .redirect(reqwest::redirect::Policy::none())
@@ -131,7 +133,11 @@ mod tests {
         for (head, body, expected) in [
             ("200 OK\r\nConnection: close", load, true),
             ("200 OK\r\nTransfer-Encoding: chunked", &chunked, true),
-            ("500 Internal Server Error\r\nConnection: close", load, false),
+            (
+                "500 Internal Server Error\r\nConnection: close",
+                load,
+                false,
+            ),
             ("302 Found\r\nLocation: /\r\nConnection: close", load, false),
             ("200 OK\r\nContent-Length: 0", "", false),
             ("200 OK\r\nConnection: close", r#"{"other": 7}"#, false),

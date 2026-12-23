@@ -77,7 +77,8 @@ fn autotuning_ends_on_queues_at_any_operating_point() {
 
 #[test]
 fn an_outage_during_the_tuning_is_not_the_delay_of_the_target() {
-    let outages: [(&str, f64, f64, fn(&mut RequestQueue, f64, f64)); 3] = [
+    type Happen = fn(&mut RequestQueue, f64, f64);
+    let outages: [(&str, f64, f64, Happen); 3] = [
         ("hangs at first", 0.0, 40.0, |q, a, b| {
             q.servers = during(a, b, 0.0, 20.0)
         }),
@@ -157,8 +158,8 @@ fn autotuning_ends_if_the_metric_shows_nothing_until_the_target_is_near() {
             "{case}: tuned after {tuned_at} s"
         );
         let late = after(&result, 1100.0);
-        assert_between(&format!("{case}: mean"), mean(&late), 940.0, 1130.0);
-        assert_between(&format!("{case}: lowest"), lowest(&late), 850.0, 1130.0);
+        assert_between(&format!("{case}: mean"), mean(late), 940.0, 1130.0);
+        assert_between(&format!("{case}: lowest"), lowest(late), 850.0, 1130.0);
     }
 }
 

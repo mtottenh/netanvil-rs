@@ -35,10 +35,10 @@ pub struct WrongWay {
 impl WrongWay {
     /// The signal was `value` at this rate.
     pub fn observe(&mut self, rate: f64, value: f64) {
-        if self.low.map_or(true, |(lowest, _)| rate <= lowest) {
+        if self.low.is_none_or(|(lowest, _)| rate <= lowest) {
             self.low = Some((rate, value));
         }
-        if self.high.map_or(true, |(highest, _)| rate >= highest) {
+        if self.high.is_none_or(|(highest, _)| rate >= highest) {
             self.high = Some((rate, value));
         }
     }

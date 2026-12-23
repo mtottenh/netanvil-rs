@@ -275,16 +275,14 @@ fn a_script_that_keeps_too_much_starts_again() {
 /// What a script returns or receives is not its memory for ever.
 #[test]
 fn normal_use_never_runs_out_of_memory() {
-    let script = format!(
-        "let s = \"a\"; s.pad(100000, \"a\");
-        fn response_config() {{ #{{ body: true }} }}
-        fn on_response(r) {{ counter += r.body.len(); }}
-        fn generate(ctx) {{
-            if counter % 2 == 1 {{ counter += 1; throw s + counter; }}
-            #{{ url: \"x\", body: s + counter, headers: [[\"a\", s]] }}
-        }}"
-    );
-    let mut generator = load_with(&script, PATIENT).unwrap();
+    let script = "let s = \"a\"; s.pad(100000, \"a\");
+        fn response_config() { #{ body: true } }
+        fn on_response(r) { counter += r.body.len(); }
+        fn generate(ctx) {
+            if counter % 2 == 1 { counter += 1; throw s + counter; }
+            #{ url: \"x\", body: s + counter, headers: [[\"a\", s]] }
+        }";
+    let mut generator = load_with(script, PATIENT).unwrap();
     for i in 0..500 {
         assert_eq!(url(&mut generator).unwrap(), "x", "{i}");
         generator.on_response(&response(vec![0; 100_001]));

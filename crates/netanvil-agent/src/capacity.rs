@@ -138,7 +138,9 @@ mod tests {
         let (end, ended) = flume::bounded::<()>(0);
         let loading = |due: Instant| {
             let ended = ended.clone();
-            let thread = std::thread::spawn(move || drop(ended.recv()));
+            let thread = std::thread::spawn(move || {
+                let _ = ended.recv();
+            });
             LoadingThread { thread, due }
         };
         let now = Instant::now();

@@ -366,7 +366,7 @@ fn replace<F: ToString, T: ToString>(
     let kept = text.len() - count * from.len();
     if count.saturating_mul(to.len()).saturating_add(kept) > context.engine().max_string_size() {
         let what = "Length of string".into();
-        return Err(EvalAltResult::ErrorDataTooLarge(what, context.position()).into());
+        return Err(EvalAltResult::ErrorDataTooLarge(what, context.call_position()).into());
     }
     if count > 0 {
         *text = text.replace(from.as_str(), &to).into();

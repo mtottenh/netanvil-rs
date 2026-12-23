@@ -1,10 +1,10 @@
 # Load testing arbitrary functions with netanvil-rs: feasibility study
 
-**Status:** design proposal, nothing is implemented. The decisions in section 2 are open.
+**Status:** design proposal with prototypes (section 10). Decided: rate means scenario runs per second. The other decisions in section 2 are open.
 
 **Question:** can netanvil-rs offer an API like [Balter](https://github.com/BalterLoadTesting/balter), where users write ordinary Rust functions and load test them, and how would that fit the distributed-first architecture?
 
-**Commit:** `4909779` (0.1.36). Prototypes were built in scratch copies and are not part of this branch. Findings about existing defects describe that commit; section 7 says which are fixed since.
+**Commit:** `4909779` (0.1.36). Findings about existing defects describe that commit; section 7 says which are fixed since.
 
 ## 1. Verdict
 
@@ -25,7 +25,7 @@ Balter is worth copying for its ergonomics, not its distribution. Its work-shari
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | Should rate mean scenario runs per second, or transactions per second as in Balter? **This shapes everything else.** | Scenario runs |
+| 1 | Should rate mean scenario runs per second, or transactions per second as in Balter? **This shapes everything else.** | **Decided: scenario runs** |
 | 2 | Is tokio acceptable as an optional dependency of `netanvil-core`? | Yes, behind a feature. Without it, most Rust clients cannot be used |
 | 3 | Is this for internal use or for crates.io? | If public, the compio and io-uring forks must be published or made optional |
 | 4 | What should happen if an agent mismatches or dies? | Refuse to start on a mismatch; continue with a loud warning if one dies mid-run |
@@ -267,3 +267,22 @@ That branch also adds a check that leader and agents have the same protocol vers
 - sqlx and tonic. Only reqwest, tokio timers and `spawn_local` were tested.
 - The cause of the reqwest tail at 10,000/s.
 - An outside crate depending on netanvil.
+
+## 10. Prototypes
+
+The last commit of this branch contains the code behind section 4. It is there to repeat the measurements, not to be merged: it is based on 0.1.36, has no tests and takes shortcuts, such as an unconditional tokio dependency in `netanvil-core`.
+
+| Example | Shows |
+|---|---|
+| `netanvil-core/examples/p1_closure.rs` | Async closures on the engine as it is |
+| `netanvil-core/examples/p2_tokio.rs` | Ways to run tokio clients from compio workers |
+| `netanvil-core/examples/p3_rt.rs` | The tokio worker, from `netanvil-core/src/worker_rt.rs` |
+| `netanvil-distributed/examples/p4_dist.rs` | A scenario on several agents, including build mismatches |
+
+```bash
+cargo run --release -p netanvil-core --example p1_closure
+cargo run --release -p netanvil-core --example p3_rt -- 5000 10000   # rates for reqwest
+cargo run --release -p netanvil-distributed --example p4_dist
+```
+
+Panic messages in the output are expected: some cases show what does not work. Use release builds on an idle machine for timings.

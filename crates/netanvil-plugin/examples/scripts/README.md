@@ -50,7 +50,7 @@ Hybrid mode is HTTP-only. Lua, JavaScript and WASM plugins work with all protoco
 
 ### WASM
 
-See [`../guest-wasm/`](../guest-wasm/) for a Rust-based WASM guest module implementing the binary RequestGenerator protocol.
+See [`guest-wasm`](../../guest-wasm/) for a Rust-based WASM guest module implementing the binary RequestGenerator protocol.
 
 ## Plugin API
 
@@ -120,8 +120,8 @@ netanvil-cli test --url http://localhost:8080 --plugin hybrid_config.lua --plugi
 # DNS with Lua plugin
 netanvil-cli test --url dns://8.8.8.8:53 --plugin dns_enumeration.lua
 
-# TCP with Lua plugin
-netanvil-cli test --url tcp://localhost:6379 --plugin redis_commands.lua
+# TCP with a Lua plugin that returns a payload
+netanvil-cli test --url tcp://localhost:6379 --plugin my_payloads.lua
 
 # WASM plugin (any protocol)
 netanvil-cli test --url http://localhost:8080 --plugin guest.wasm

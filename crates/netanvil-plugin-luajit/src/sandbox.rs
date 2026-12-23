@@ -7,9 +7,10 @@
 //! `jit` library is loaded. Library functions that take long without executing instructions
 //! are replaced in `sandbox.lua`.
 //!
-//! This is not complete. Rebuilding a hash table happens inside a single
-//! instruction, and takes quadratic time if a script has chosen the keys so
-//! that they collide. That can hold up the thread for minutes.
+//! This does not stop a script that was built to evade it. Some instructions,
+//! such as those that make a table grow, can take many seconds for certain
+//! contents. Preventing that would take a changed LuaJIT or a process per
+//! script. The engine copes with threads that do not stop in time instead.
 //!
 //! Memory: the allocator of the state refuses what is over the limit.
 //!

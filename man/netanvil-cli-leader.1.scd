@@ -59,6 +59,9 @@ For a long-running daemon with an HTTP API and test queue, see
 	Memory for each instance of the plugin, of which there is one per core:
 	_16_ to _2048_. Default: _128_.
 
+Agents refuse tests that ask for more than their operator allows, by default
+_30s_, _5s_ and a share of the memory. See *netanvil-cli-agent*(1).
+
 # TEST DURATION AND RATE
 
 *--rps* _N_

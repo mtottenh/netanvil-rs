@@ -299,7 +299,7 @@ runtime supports all protocols at once.
 
 | Runtime | Crate | Notes |
 |---------|-------|-------|
-| Hybrid Lua | `netanvil-plugin` | Lua `configure()` runs once, native Rust hot path |
+| Hybrid Lua | `netanvil-plugin-luajit` runs the script, `netanvil-plugin` generates | Lua `configure()` runs once, native Rust hot path |
 | LuaJIT | `netanvil-plugin-luajit` | Per-request scripting via `generate(ctx)` |
 | WASM | `netanvil-plugin` | Compiled module via wasmtime |
 | V8 JavaScript | `netanvil-plugin-v8` | Feature-gated (`--features v8`) due to binary size |
@@ -333,7 +333,10 @@ injection.
 that accepts test commands from a distributed leader or manual operator. Same
 endpoints, plus `POST /test/start` and `POST /stop` for lifecycle management.
 `POST /test/start` answers once the test is running: 400 with the reason if the
-configuration cannot run on this node, 409 if a test is already running. A test
+configuration cannot run on this node or its plugin asks for more than the
+operator allows, 409 if a test is already running or threads of earlier tests
+have not stopped. In the latter case `/info` reports the state `Failed` and
+`/status` the state `stuck`. A test
 that is not running after 30 seconds, or whose client goes away before that, is
 abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with

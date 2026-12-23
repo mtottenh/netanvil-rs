@@ -50,6 +50,12 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	Memory for each instance of the plugin, of which there is one per core:
 	_16_ to _2048_. Default: _128_.
 
+*--plugin-jit*
+	Compile a Lua plugin instead of interpreting it. Scripts that compute a
+	lot run up to 14 times as fast, but the time limit no longer applies: an
+	endless loop blocks its core for good, and the test ends with an
+	incomplete result.
+
 # TEST DURATION AND RATE
 
 *--rps* _N_

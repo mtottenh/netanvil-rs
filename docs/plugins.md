@@ -44,14 +44,28 @@ for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
 | Dynamic headers per request     | No           | Yes           | Yes            | Yes           |
 | Session simulation              | No           | Yes           | Yes            | Yes           |
 | Language                        | Lua (config) | Lua 5.1       | Any -> WASM    | JavaScript    |
-| Safe for untrusted plugins      | Yes          | Yes           | Yes            | No            |
+| Confined to its own data        | Yes          | Yes           | Yes            | Yes           |
+| Time and memory limits hold for malicious plugins | Memory only | Memory only | Yes | No       |
 | Debugging                       | Easy         | `print` to the log | Limited   | Limited       |
 | Availability                    | Always       | Always        | Always         | `--features v8` |
 
 ## Limits and Access
 
 Whoever can submit a test chooses its plugin, so plugins are treated as
-untrusted code.
+untrusted code. What is guaranteed depends on the runtime:
+
+- **WASM**: a plugin reaches nothing outside of its instance, and all limits
+  hold.
+- **Lua and hybrid**: a plugin reaches nothing outside of its instance, and the
+  memory limit holds. The time limit stops every endless loop and all library
+  functions, but not a script that was built to evade it: a single table
+  operation can take many seconds then, and occupies its core until it is done.
+- **JavaScript**: see [below](#javascript).
+
+If a plugin does not stop, the test still ends and its result is kept. The result
+shows the number of `stuck_threads`. An agent then refuses new tests until those
+threads have ended, and says so in `/info` and `/status`; if they do not end, it
+has to be restarted.
 
 Every core runs its own instance of the plugin, with these limits:
 
@@ -60,6 +74,11 @@ Every core runs its own instance of the plugin, with these limits:
 | Loading: running the script, `init`, `response_config`, `configure` | 10 s | up to 60 s | `--plugin-load-timeout` | `plugin.limits.load_timeout_ms` |
 | One call of `generate`, `on_response` or `update_targets` | 1 s | up to 10 s | `--plugin-call-timeout` | `plugin.limits.call_timeout_ms` |
 | Memory of the instance | 128 MiB | 16 to 2048 MiB | `--plugin-memory` | `plugin.limits.memory_mb` |
+
+The operator of an agent can lower what tests may ask for with
+`--max-plugin-load-timeout` (default 30 s), `--max-plugin-call-timeout` (5 s) and
+`--max-plugin-memory`. By default, the plugins on all cores together can use half
+of the machine's memory. An agent refuses tests that ask for more.
 
 A single request can be at most an eighth as large as the memory limit.
 
@@ -79,8 +98,11 @@ All the responses that are delivered between two requests share the time limit o
 one call. A failure in `on_response` or `update_targets` is reported in place of
 the next request.
 
-These limits do not cover the compilation of a WASM module, which takes time in
-proportion to its size.
+These limits do not cover the compilation of a WASM module. Instead, modules that
+would take more than a few seconds to compile are refused: those of many
+megabytes, with tens of thousands of functions, or with single functions that
+combine very many loops, branches and variables. A process compiles one module at
+a time.
 
 Plugins cannot reach anything outside of their instance:
 
@@ -91,6 +113,8 @@ Plugins cannot reach anything outside of their instance:
 | JavaScript | The language itself | Files, network, timers, modules, `WebAssembly`, `SharedArrayBuffer`, `Atomics`, resizable `ArrayBuffer`s |
 
 A plugin's requests can go to any address, not only to the configured targets.
+
+### JavaScript
 
 **JavaScript is not safe for scripts from people you do not trust.** V8 does not
 interrupt all of its built-in functions, and it ends the whole process when a
@@ -306,6 +330,13 @@ The Lua plugin runs a `generate(ctx)` function **on every request**. It can
 maintain arbitrary state and implement complex request generation logic.
 The language is Lua 5.1 with the extensions of LuaJIT. Scripts are interpreted,
 because compiled code could not be interrupted when it exceeds its time limit.
+
+Interpreting makes little difference for scripts that mostly put strings together.
+A script that computes a lot, for example a hash in pure Lua, can take up to 14
+times as long. For such scripts, `netanvil-cli test` has the option
+`--plugin-jit`, which compiles them. The time limit no longer applies then: an
+endless loop blocks its core until the end of the process. The option exists only
+for local tests, not for agents. A WASM plugin is fast without giving up the limit.
 
 ### What It Can Do (Beyond Hybrid)
 

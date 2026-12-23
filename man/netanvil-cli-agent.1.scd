@@ -39,10 +39,28 @@ SANs match *--trusted-san* are authorized to issue commands.
 	Default: _0_.
 
 *--allow-js-plugins*
-	Accept JavaScript plugins (only in builds with the *v8* feature). Other
-	plugins cannot exceed their time and memory limits, but a malicious
-	JavaScript plugin can block or crash the agent. Use this only if you
-	trust everybody who can submit tests to it.
+	Accept JavaScript plugins (only in builds with the *v8* feature). A
+	malicious JavaScript plugin can block or crash the agent. Use this only
+	if you trust everybody who can submit tests to it.
+
+	The other plugins cannot exceed their memory limit or reach anything
+	outside of their own data. WASM plugins cannot exceed their time limit
+	either, but a Lua plugin that was built for it can block its cores. The
+	agent then keeps the result of the test, reports the state _Failed_, and
+	refuses new tests until the plugin has stopped or the agent is
+	restarted.
+
+*--max-plugin-memory* _MIB_
+	Most memory that a test may allow each instance of its plugin, of which
+	there is one per core. Tests that ask for more are refused. Default: half
+	of the memory divided by the number of cores, at least _128_ and at most
+	_2048_.
+
+*--max-plugin-load-timeout* _DURATION_
+	Longest *--plugin-load-timeout* that a test may ask for. Default: _30s_.
+
+*--max-plugin-call-timeout* _DURATION_
+	Longest *--plugin-call-timeout* that a test may ask for. Default: _5s_.
 
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before

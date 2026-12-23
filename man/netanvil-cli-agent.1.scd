@@ -48,6 +48,9 @@ see *AUTHENTICATION*.
 	limit. On machines with several kinds of cores, for example performance
 	and efficiency cores, the log says how many workers fit on the fastest
 	ones. Cores that are too slow to be of any help get no worker by default.
+	Each worker is a thread with its own memory and connections. If there are
+	more of them than CPUs, they have to share, and requests are late. The log
+	says how many have no CPU of their own.
 
 *--cpu-layout* _LAYOUT_
 	CPUs of the threads, for example

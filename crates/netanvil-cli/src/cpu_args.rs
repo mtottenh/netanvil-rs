@@ -39,7 +39,8 @@ impl CpuArgs {
 /// For a leader, which sends none. The error says where the option belongs.
 #[derive(clap::Args)]
 pub struct NoCpuArgs {
-    #[arg(long, hide = true, value_parser = belongs_to_agents)]
+    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "")]
+    #[arg(value_parser = belongs_to_agents)]
     #[allow(dead_code)]
     cpu_layout: Option<Infallible>,
 }

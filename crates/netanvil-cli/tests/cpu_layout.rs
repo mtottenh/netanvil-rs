@@ -80,6 +80,7 @@ fn impossible_layouts_are_errors() {
     }
     let layout = "timer=0:workers=1".to_string();
     cases.push((leader, layout, "start each agent with its own"));
+    cases.push((leader, String::new(), "start each agent with its own"));
     if let [timer, worker, ..] = usable[..] {
         // Without a coordinator, there is no CPU to move everything else to.
         let layout = format!("timer={timer}:workers={worker} --isolate-cpus");

@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use netanvil_topology::{pin_current_thread, usable_cpus};
+
 use crate::metrics::{ServerMetricsSummary, WorkerMetrics, WorkerSnapshot};
 use crate::reporter::ReportMode;
 
@@ -38,7 +40,7 @@ pub struct ServerConfig {
     pub send_buf_size: usize,
     /// Number of worker threads (0 = auto-detect, 1 = single-worker default).
     pub num_workers: usize,
-    /// Pin each worker to a CPU core via core_affinity.
+    /// Pin each worker to one of the CPUs that this process may use.
     pub pin_cores: bool,
     /// Optional data pattern to tile across write buffers.
     /// If None, buffers are filled with deterministic PRNG data.
@@ -285,10 +287,9 @@ impl TestServerBuilder {
             .dns_port
             .map(|p| if p == 0 { allocate_udp_port() } else { p });
 
+        let usable: Vec<_> = usable_cpus().iter().collect();
         let num_workers = if self.config.num_workers == 0 {
-            core_affinity::get_core_ids()
-                .map(|ids| ids.len())
-                .unwrap_or(1)
+            usable.len()
         } else {
             self.config.num_workers
         };
@@ -307,13 +308,14 @@ impl TestServerBuilder {
             let ready_tx = ready_tx.clone();
             let worker_metrics = worker_metrics_arc.clone();
 
+            let cpu = usable.get(i).copied();
             let thread = std::thread::Builder::new()
                 .name(format!("test-server-{}", i))
                 .spawn(move || {
                     if config.pin_cores {
-                        let core = core_affinity::CoreId { id: i };
-                        if !core_affinity::set_for_current(core) {
-                            tracing::debug!(worker = i, "failed to pin test server worker");
+                        // More workers than CPUs are not pinned.
+                        if let Some(Err(e)) = cpu.map(pin_current_thread) {
+                            tracing::debug!(worker = i, "failed to pin test server worker: {e}");
                         }
                     }
 

@@ -149,13 +149,16 @@ the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
 ### Threads and CPUs
 
 Only CPUs that the process may use (its affinity mask) are assigned. How they are
-related is read from `/sys/devices/system` (`topology.rs`): which are threads of
-one physical core, and which cores share an L3 cache and a memory node (a
-*domain*, on AMD EPYC a core complex, elsewhere usually a socket).
+related is read from `/sys/devices/system` by `netanvil-topology`: which are
+threads of one physical core, and which cores share an L3 cache and a memory node
+(a *domain*, on AMD EPYC a core complex, elsewhere usually a socket).
+`placement.rs` then decides:
 
 1. The timer thread gets the first core of the domain that has the most unused
    cores. No other thread of a test runs on this core: it would slow the timer
-   down, and with it the start of every request.
+   down, and with it the start of every request. A core that also has CPUs that
+   the process may not use, because of `taskset` for example, is only taken if
+   there is no other: somebody else may run there. The log mentions it then.
 2. The I/O workers get one core each, the closest ones to the timer first: same
    domain, same memory node, same socket, the rest.
 3. Workers that are left get the second threads of these cores, in the same
@@ -180,8 +183,8 @@ Every test logs its layout, for example:
 
 ```
 CPU layout: timer=0:workers=1-8:coordinator=9
-  L3 cache of CPUs 0-7,16-23, node 0 of socket 0: timer 0, workers 1-7
-  L3 cache of CPUs 8-15,24-31, node 0 of socket 0: workers 8, coordinator 9
+  L3 cache of CPUs 0-7,16-23, node 0, socket 0: timer 0, workers 1-7
+  L3 cache of CPUs 8-15,24-31, node 0, socket 0: workers 8, coordinator 9
   not used: 16, on the physical core of the timer
 ```
 
@@ -189,9 +192,9 @@ The first line has the format of `--cpu-layout`, which replaces the layout for a
 tests of a process. It is not part of the test configuration, because it is about
 one machine, not about the test. A layout that is not possible is an error.
 
-If the topology cannot be read or contradicts itself, each CPU counts as a core,
-which leads to the numeric order, and the log says why. Without information about
-L3 caches, a domain is a memory node. In a virtual machine, all of this is only
+If it is not known which CPUs share a core, each counts as one and the order is
+numeric. Without information about L3 caches, a domain is a memory node. The log
+says what is not known and why. In a virtual machine, all of this is only
 as good as what the hypervisor tells.
 
 Other programs, and threads that this one has started before the test (control
@@ -834,6 +837,8 @@ netanvil-types          Traits, data types, TestConfig parsing and validation.
 netanvil-proto          Leader/agent messages and mTLS setup.
 netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
+netanvil-topology       CPUs, cores, L3 domains and NUMA nodes of this machine;
+                        affinity masks and pinning. Facts only, no policy.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection pool, buffered reads and error classification
@@ -861,6 +866,7 @@ Dependencies flow in one direction:
 
 ```
 types ── metrics ── core
+topology ── core, http, test-servers, cli
            └─────── proto
 core, protocol crates, plugin crates, events ── runner
 core, proto, serve ── api
@@ -868,6 +874,12 @@ runner, api, proto, serve ── agent
 core, metrics, proto, serve ── distributed
 everything ── cli
 ```
+
+`netanvil-topology` depends on no other crate of the workspace and on no async
+runtime. It is the only place that reads the topology or changes the affinity of
+a thread. It knows nothing about timers and workers: what runs where is decided in
+`netanvil-core` (`placement.rs`). Other crates can test with machines that do not
+exist by enabling its feature `testing` in their dev-dependencies.
 
 `netanvil-distributed` must not depend on `runner` or on any protocol or plugin
 crate: the leader only validates and forwards a test. `cargo tree -p

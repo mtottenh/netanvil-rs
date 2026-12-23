@@ -204,7 +204,10 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let text = e.render().to_string();
-            let text = text.split("\n\nUsage:").next().unwrap_or_default();
+            // Without the hints for people.
+            let hints = ["\n\nUsage:", "\n\nFor more information"];
+            let end = hints.iter().filter_map(|hint| text.find(hint)).min();
+            let text = &text[..end.unwrap_or(text.len())];
             output.failure(text.trim_start_matches("error: ").trim());
             return USAGE.into();
         }
@@ -214,7 +217,7 @@ fn main() -> ExitCode {
     match run(cli.command, given) {
         Ok(code) => code,
         Err(failure) => {
-            eprintln!("Error: {:?}", failure.error);
+            output::note(format_args!("Error: {:?}\n", failure.error));
             if !failure.reported {
                 output.failure(&format!("{:#}", failure.error));
             }
@@ -236,6 +239,8 @@ fn start_logging(debug: bool) {
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_writer(std::io::stderr)
+        // It would panic if stderr cannot be written.
+        .log_internal_errors(false)
         .with_ansi(std::io::stderr().is_terminal() && !no_color)
         .init();
 }

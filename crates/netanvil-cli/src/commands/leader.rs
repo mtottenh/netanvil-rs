@@ -22,6 +22,7 @@ pub fn run(
     let summary = spec.summary();
     let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
+    super::check_signals(&config, false).map_err(Failure::usage)?;
 
     let metrics_token = metrics_access.load().map_err(Failure::usage)?;
     let (tls, token) = agents

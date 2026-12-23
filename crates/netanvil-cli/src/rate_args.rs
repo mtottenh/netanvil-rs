@@ -4,11 +4,11 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 
 use netanvil_types::{
-    BaselineMultiplier, BoundsConfig, ConstraintClassConfig, ConstraintConfig, ExternalMetricRef,
-    GainsConfig, IncreasePolicyConfig, InternalMetric, MetricRef, RateConfig,
+    check_rps, BaselineMultiplier, BoundsConfig, ConstraintClassConfig, ConstraintConfig,
+    ExternalMetricRef, GainsConfig, IncreasePolicyConfig, InternalMetric, MetricRef, RateConfig,
     SetpointConstraintConfig, SignalDirection, ThresholdConstraintConfig, ThresholdSource,
     WarmupConfig,
 };
@@ -176,7 +176,7 @@ pub struct RateArgs {
 
     /// Keep the error rate below this many percent. Takes the place of
     /// --ramp-max-errors
-    #[arg(long, conflicts_with = "ramp_max_errors")]
+    #[arg(long)]
     error_rate_limit: Option<f64>,
 
     /// Keep a metric below a value, for example "latency-p90 < 50",
@@ -267,6 +267,16 @@ fn removed(_: &str) -> Result<Infallible, String> {
 }
 
 impl RateArgs {
+    /// Whether any --limit is for a latency, and whether any is for the error
+    /// rate.
+    pub fn limited(&self) -> (bool, bool) {
+        let error_rate = MetricRef::Internal(InternalMetric::ErrorRate);
+        (
+            self.limit.iter().any(|l| is_latency(&l.metric)),
+            self.limit.iter().any(|l| l.metric == error_rate),
+        )
+    }
+
     pub fn build(self) -> Result<RateConfig> {
         match self.rate_mode {
             RateMode::Static => Ok(RateConfig::Static { rps: self.rps }),
@@ -279,7 +289,11 @@ impl RateArgs {
             }
             RateMode::Adaptive => match &self.rate_config {
                 Some(path) => read(path),
-                None => Ok(self.build_adaptive()),
+                None => {
+                    check_rps("--rps", self.rps)?;
+                    ensure!(self.rps > 0.0, "--rps must be above 0 in adaptive mode");
+                    Ok(self.build_adaptive())
+                }
             },
         }
     }
@@ -303,8 +317,8 @@ impl RateArgs {
         .collect();
 
         let has_setpoint = self.setpoint.is_some() || self.latency_setpoint.is_some();
-        let limits_latency =
-            self.latency_limit.is_some() || self.limit.iter().any(|l| is_latency(&l.metric));
+        let (has_latency, has_error_rate) = self.limited();
+        let limits_latency = self.latency_limit.is_some() || has_latency;
         let p99 = MetricRef::Internal(InternalMetric::LatencyP99);
         if let Some(threshold_ms) = self.latency_limit {
             let source = ThresholdSource::Absolute {
@@ -322,7 +336,7 @@ impl RateArgs {
         }
 
         let error_rate = MetricRef::Internal(InternalMetric::ErrorRate);
-        if self.error_rate_limit.is_some() || !self.limit.iter().any(|l| l.metric == error_rate) {
+        if self.error_rate_limit.is_some() || !has_error_rate {
             let source = ThresholdSource::Absolute {
                 threshold: self.error_rate_limit.unwrap_or(self.ramp_max_errors),
             };
@@ -384,7 +398,14 @@ impl RateArgs {
 fn read(path: &Path) -> Result<RateConfig> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read --rate-config {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("invalid --rate-config {}", path.display()))
+    let rate = serde_json::from_str(&text)
+        .with_context(|| format!("invalid --rate-config {}", path.display()))?;
+    ensure!(
+        matches!(rate, RateConfig::Adaptive { .. }),
+        "--rate-config {}: this is no configuration for adaptive mode",
+        path.display()
+    );
+    Ok(rate)
 }
 
 /// Latency varies by itself, so a limit for it is not enforced at the first
@@ -495,7 +516,6 @@ mod tests {
         assert_eq!(constraints("--latency-limit 50")[0]["threshold"], 50.0);
         assert_eq!(constraints("--error-rate-limit 1")[1]["threshold"], 1.0);
         assert_eq!(constraints("--ramp-max-errors 7")[1]["threshold"], 7.0);
-        assert!(build("--rate-mode adaptive --error-rate-limit 1 --ramp-max-errors 2").is_err());
     }
 
     #[test]

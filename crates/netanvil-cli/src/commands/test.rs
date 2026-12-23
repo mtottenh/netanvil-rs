@@ -8,10 +8,10 @@ use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
-use netanvil_types::{ProtocolConfig, RateConfig, TestConfig, TestSpec};
+use netanvil_types::{NetAnvilError, ProtocolConfig, RateConfig, TestConfig, TestSpec};
 
 use crate::access::{warn_unencrypted, ApiToken};
-use crate::output::{self, Failure, OutputArgs, Progress};
+use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
 
 pub fn run(
@@ -22,12 +22,17 @@ pub fn run(
 ) -> Result<ExitCode, Failure> {
     let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
+    super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
     describe(&config);
 
     let criteria = config.criteria.clone();
     let state = SharedState::new();
     state.set_protocol(config.protocol_kind());
-    let test = netanvil_runner::prepare(config).map_err(anyhow::Error::from)?;
+    let test = netanvil_runner::prepare(config).map_err(|e| match e {
+        // For example a plugin with a syntax error.
+        NetAnvilError::Config(_) => Failure::usage(e),
+        _ => anyhow::Error::from(e).into(),
+    })?;
 
     let mut hooks = Hooks::new();
     if let Some(port) = api_port {
@@ -45,7 +50,8 @@ pub fn run(
     progress.borrow().end();
     let result = result?;
     let verdict = result.judge(&criteria);
-    output::finish(&result, &verdict, None, output.format)
+    let error = result.incomplete.clone().map(anyhow::Error::msg);
+    output::finish(&result, &verdict, error, output.format)
 }
 
 /// Offer the control API while the test runs.
@@ -113,28 +119,31 @@ fn describe(config: &TestConfig) {
         Some(bps) => format!(", bandwidth: {}", format_bandwidth(bps)),
         None => String::new(),
     };
-    eprintln!(
-        "Running load test: {} target(s), {rate_desc}, {:?} duration, {} cores{bw_desc}",
+    note(format_args!(
+        "Running load test: {} target(s), {rate_desc}, {:?} duration, {} cores{bw_desc}\n",
         config.targets.len(),
         config.duration,
         match config.num_cores {
             0 => "auto".to_string(),
             cores => cores.to_string(),
         },
-    );
+    ));
 
     if let Some(protocol) = &config.protocol {
-        eprintln!("  protocol: {}", describe_protocol(protocol));
+        note(format_args!(
+            "  protocol: {}\n",
+            describe_protocol(protocol)
+        ));
     }
     if let Some(log) = &config.event_log {
-        eprintln!(
-            "  event log: {} (sample rate: {:.0}%)",
+        note(format_args!(
+            "  event log: {} (sample rate: {:.0}%)\n",
             log.output_dir,
             log.sample_rate * 100.0
-        );
+        ));
     }
     if let Some(path) = &config.control_trace {
-        eprintln!("  control trace: {path}");
+        note(format_args!("  control trace: {path}\n"));
     }
 }
 

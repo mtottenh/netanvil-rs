@@ -184,6 +184,15 @@ fn wrong_arguments_are_errors_before_anything_is_sent() {
         ("--plugin MISSING", "MISSING"),
         ("--payload-file MISSING", "MISSING"),
         ("--warmup 1h", "warmup"),
+        ("--target-insecure", "--target-insecure is only for https"),
+        (
+            "--rate-mode adaptive --limit external:load<80",
+            "external:load",
+        ),
+        (
+            "--rate-mode adaptive --response-signal X-A --setpoint external:X-B=80",
+            "the only signals are: X-A",
+        ),
     ] {
         for args in both_ways_without_agent(&server) {
             let wrong = wrong.replace("MISSING", missing);
@@ -200,6 +209,7 @@ fn wrong_arguments_are_errors_before_anything_is_sent() {
                 let error = result["error"].as_str().unwrap();
                 assert!(error.contains(&expected), "{args}: {error}");
                 assert!(!error.contains("Usage"), "{error}");
+                assert!(!error.contains("--help"), "{error}");
             }
             let text = run(&format!("{args} {wrong}"));
             assert_eq!((text.code, &text.stdout[..]), (2, ""), "{args} {wrong}");
@@ -214,6 +224,40 @@ fn both_ways_without_agent(server: &Recording) -> [String; 2] {
         format!("test {test}"),
         format!("leader --workers 127.0.0.1:1 {test}"),
     ]
+}
+
+#[test]
+fn a_broken_plugin_is_a_wrong_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [("a.lua", "function generate("), ("a.wasm", "no WASM")] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        let ended = run(&format!(
+            "test --url http://127.0.0.1:1/ --output json --plugin {}",
+            path.display()
+        ));
+        assert_eq!(ended.code, 2, "{}", ended.stderr);
+        let result = ended.json();
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("failed to load"), "{error}");
+    }
+}
+
+#[test]
+fn passwords_in_targets_are_refused_and_not_repeated() {
+    let server = recording::http();
+    for (scheme, option) in [("http", "--header"), ("redis", "--redis-password-file")] {
+        for command in ["test", "leader --workers 127.0.0.1:1"] {
+            let target = format!("{scheme}://me:c2VjcmV0@{}", server.addr);
+            let ended = run(&format!("{command} --url {target} --output json"));
+            assert_eq!(ended.code, 2, "{}", ended.stderr);
+            assert!(!ended.stdout.contains("c2VjcmV0"), "{}", ended.stdout);
+            assert!(!ended.stderr.contains("c2VjcmV0"), "{}", ended.stderr);
+            let result = ended.json();
+            assert!(result["error"].as_str().unwrap().contains(option));
+        }
+    }
+    assert_eq!(server.connections(), 0);
 }
 
 /// It used to be noticed after the test, whose result was lost.
@@ -242,6 +286,151 @@ fn a_test_that_cannot_run_has_another_exit_code() {
         let ended = run(&format!("{args} --duration 1s --output json"));
         assert_eq!(ended.code, 1, "{args}: {}", ended.stderr);
         assert!(!ended.json()["error"].as_str().unwrap().is_empty());
+    }
+}
+
+/// Answers the first requests and then nothing more, like a service that has
+/// run out of some resource.
+fn server_that_stops_answering(answers: usize) -> std::net::SocketAddr {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, seen) = (stream.unwrap(), seen.clone());
+            std::thread::spawn(move || {
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                for line in lines.map_while(Result::ok) {
+                    if line.is_empty() && seen.fetch_add(1, Ordering::Relaxed) < answers {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// The criteria of the example in the README.
+#[test]
+fn a_target_that_stops_answering_does_not_pass() {
+    let _alone = alone();
+    for (limits, lost) in [
+        // The default timeout is longer than the wait at the end, too.
+        ("--drain-timeout 500ms", "abandoned_requests"),
+        ("--timeout 300ms", "timeouts"),
+    ] {
+        let agent = start_agent(None);
+        for command in ["test".into(), format!("leader --workers {agent}")] {
+            let server = server_that_stops_answering(10);
+            let args = format!(
+                "{command} --url http://{server}/ --rps 100 --duration 1s --cores 1 \
+                 --output json {limits}"
+            );
+            let mut command = cli(&args);
+            command.args(["--require", "latency-p99 < 200"]);
+            command.args(["--require", "error-rate <= 1"]);
+            let ended = Ended::new(command.output().unwrap());
+            assert_eq!(ended.code, 3, "{args}: {}", ended.stderr);
+            let result = ended.json();
+            assert!(result[lost].as_u64().unwrap() > 50, "{result}");
+            let criteria = result["verdict"]["criteria"].as_array().unwrap();
+            assert_eq!(criteria[0]["met"], true, "{result}");
+            assert_eq!(criteria[1]["met"], false, "{result}");
+            assert!(criteria[2]["actual"].as_f64().unwrap() > 80.0, "{result}");
+        }
+    }
+}
+
+#[test]
+fn a_test_that_is_stopped_does_not_pass() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    let server = recording::http();
+    let args = format!(
+        "test --url http://{}/ --rps 50 --duration 1h --cores 1 --api-port 0 --output json",
+        server.addr
+    );
+    let mut child = cli(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = log.find_map(|line| {
+        let line = line.unwrap();
+        let (_, addr) = line.split_once("control API listening addr=")?;
+        Some(addr.trim().to_owned())
+    });
+    let addr = addr.expect("the address of the API");
+    // Until a request has succeeded, that would be a reason not to pass.
+    let progress = log.find(|line| line.as_ref().unwrap().contains("RPS"));
+    assert!(progress.is_some());
+    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
+    let client = reqwest::blocking::Client::builder().no_proxy().build();
+    let answer = client.unwrap().post(format!("http://{addr}/stop")).send();
+    assert!(answer.unwrap().status().is_success());
+    let ended = Ended::new(child.wait_with_output().unwrap());
+    let log = rest.join().unwrap().join("\n");
+    assert_eq!(ended.code, 1, "{log}");
+    let result = ended.json();
+    assert!(result["total_requests"].as_u64().unwrap() > 0);
+    assert!(result["error"].as_str().unwrap().contains("stopped"));
+    assert_eq!(result["verdict"]["passed"], false);
+}
+
+/// The result matters more than what is said about it.
+#[test]
+fn a_stderr_that_cannot_be_written_does_not_cost_the_result() {
+    let _alone = alone();
+    let server = recording::http();
+    let mut commands = both_ways(&server, "--output json").to_vec();
+    commands.push("test --url http://127.0.0.1:1/ --rate-mode what --output json".into());
+    commands.push("test --url tcp://127.0.0.1:1 --output json".into());
+    for args in commands {
+        for is_full in [true, false] {
+            let mut command = cli(&args);
+            command
+                .stdout(Stdio::piped())
+                .args(["--require", "rps > 1e6"]);
+            let full = || std::fs::File::options().write(true).open("/dev/full");
+            command.stderr(match is_full {
+                true => full().unwrap().into(),
+                false => Stdio::piped(),
+            });
+            let mut child = command.spawn().unwrap();
+            drop(child.stderr.take());
+            let ended = Ended::new(child.wait_with_output().unwrap());
+            let result = ended.json();
+            if args.contains("127.0.0.1:1") {
+                assert_eq!(ended.code, 2, "{args}");
+                assert!(result["error"].is_string(), "{result}");
+            } else {
+                assert_eq!(ended.code, 3, "{args}");
+                assert_eq!(result["verdict"]["passed"], false, "{result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_control_trace_that_cannot_be_written_is_an_error() {
+    let _alone = alone();
+    let server = recording::http();
+    let more = "--rate-mode adaptive --control-interval 1s --duration 2500ms \
+                --control-trace /dev/full --output json";
+    for args in both_ways(&server, "") {
+        let args = args.replace("--rps 50 --duration 1s", more);
+        let ended = run(&args);
+        assert_eq!(ended.code, 1, "{args}: {}", ended.stderr);
+        let result = ended.json();
+        assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("control trace '/dev/full'"), "{error}");
+        assert_eq!(result["verdict"]["passed"], false);
     }
 }
 

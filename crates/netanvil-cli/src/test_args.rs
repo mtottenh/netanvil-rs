@@ -12,9 +12,9 @@ use clap::parser::ValueSource;
 use clap::ArgMatches;
 
 use netanvil_types::{
-    Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, Protocol, ProtocolConfig,
-    RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig, TcpFraming,
-    TcpProtocolConfig, TcpTestMode, TestSpec, UdpProtocolConfig, ValueDistribution,
+    Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginType, Protocol,
+    ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
+    TcpFraming, TcpProtocolConfig, TcpTestMode, TestSpec, UdpProtocolConfig, ValueDistribution,
 };
 
 use crate::parsing::{
@@ -285,7 +285,7 @@ struct RecordArgs {
     event_log_dir: Option<String>,
 
     /// Fraction of requests to include in the event log (0.0-1.0)
-    #[arg(long, default_value = "1.0", requires = "event_log_dir")]
+    #[arg(long, default_value = "1.0")]
     event_sample_rate: f64,
 
     /// Record the decisions of the adaptive rate controller to a JSONL file
@@ -302,6 +302,12 @@ enum For {
     Native(&'static [Protocol]),
     /// Together with another one that has this value.
     With(&'static str, &'static str),
+    /// Together with another one.
+    Together(&'static str),
+    /// Not for the other modes, if the target is a TCP server.
+    TcpModes(&'static [TcpTestMode]),
+    /// A target with TLS, or a plugin that may choose one.
+    Https,
 }
 
 const HTTP: &[Protocol] = &[Protocol::Http];
@@ -316,6 +322,59 @@ const REDIS: &[Protocol] = &[Protocol::Redis];
 /// [`TestConfig::validate`]: netanvil_types::TestConfig::validate
 const RULES: &[(For, &[&str])] = &[
     (
+        For::Https,
+        &[
+            "target_ca",
+            "target_cert",
+            "target_key",
+            "target_sni",
+            "target_insecure",
+            "target_ciphers",
+            "target_no_resumption",
+        ],
+    ),
+    (
+        For::TcpModes(&[TcpTestMode::Echo]),
+        &["framing", "delimiter", "no_response"],
+    ),
+    (
+        For::TcpModes(&[
+            TcpTestMode::Echo,
+            TcpTestMode::RR,
+            TcpTestMode::CRR,
+            TcpTestMode::Sink,
+            TcpTestMode::Bidir,
+        ]),
+        &["payload", "payload_hex", "payload_file"],
+    ),
+    (
+        For::TcpModes(&[
+            TcpTestMode::RR,
+            TcpTestMode::CRR,
+            TcpTestMode::Sink,
+            TcpTestMode::Bidir,
+        ]),
+        &["request_size"],
+    ),
+    (
+        For::TcpModes(&[
+            TcpTestMode::RR,
+            TcpTestMode::CRR,
+            TcpTestMode::Source,
+            TcpTestMode::Bidir,
+        ]),
+        &["response_size"],
+    ),
+    (
+        For::TcpModes(&[TcpTestMode::RR, TcpTestMode::CRR, TcpTestMode::Source]),
+        &["latency_us"],
+    ),
+    (
+        For::TcpModes(&[TcpTestMode::RR, TcpTestMode::CRR]),
+        &["error_rate"],
+    ),
+    (For::Together("event_log_dir"), &["event_sample_rate"]),
+    (
         For::Protocols(HTTP),
         &[
             "header",
@@ -328,13 +387,6 @@ const RULES: &[(For, &[&str])] = &[
             "connect_timeout",
             "bandwidth",
             "dns_mode",
-            "target_ca",
-            "target_cert",
-            "target_key",
-            "target_sni",
-            "target_insecure",
-            "target_ciphers",
-            "target_no_resumption",
         ],
     ),
     (For::Native(HTTP), &["method"]),
@@ -405,14 +457,38 @@ fn part_of_rate_config(id: &str) -> bool {
     id == "rps" || only_adaptive && !["rate_config", "control_trace"].contains(&id)
 }
 
+/// Whether an option was given that changes something. A script may well write
+/// out a default.
+fn differs_from_default(command: &clap::Command, given: &ArgMatches, id: &str) -> bool {
+    if given.value_source(id) != Some(ValueSource::CommandLine) {
+        return false;
+    }
+    let option = command.get_arguments().find(|arg| arg.get_id() == id);
+    let mut defaults = option
+        .map_or(&[][..], |arg| arg.get_default_values())
+        .iter();
+    let same = |value: &std::ffi::OsStr| {
+        let (value, default) = (value.to_string_lossy(), defaults.next());
+        let Some(default) = default.map(|d| d.to_string_lossy()) else {
+            return false;
+        };
+        let number = |s: &str| s.parse::<f64>().ok();
+        value.eq_ignore_ascii_case(&default)
+            || number(&value).is_some_and(|n| number(&default) == Some(n))
+    };
+    !given.get_raw(id).is_some_and(|mut values| values.all(same))
+}
+
 /// Fail if an option was given that would be ignored.
-fn check_effects(
-    given: &ArgMatches,
-    protocol: Protocol,
-    mode: RateMode,
-    has_plugin: bool,
-) -> Result<()> {
-    let is_given = |id: &str| given.value_source(id) == Some(ValueSource::CommandLine);
+fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Result<()> {
+    let command = <TestArgs as clap::Args>::augment_args(clap::Command::new(""));
+    let is_given = |id: &str| differs_from_default(&command, given, id);
+    let mode = args.rate.rate_mode;
+    let has_plugin = args.plugin.is_some();
+    let is_https = |url: &String| {
+        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    };
     let flag = |id: &str| format!("--{}", id.replace('_', "-"));
     let names = |protocols: &[Protocol]| {
         let names: Vec<_> = protocols.iter().map(Protocol::to_string).collect();
@@ -428,6 +504,17 @@ fn check_effects(
             }
             For::Mode(needed) if *needed != mode => {
                 format!("has no effect without --rate-mode {}", needed.name())
+            }
+            For::Https if !has_plugin && !args.url.iter().any(is_https) => {
+                "is only for https:// targets".into()
+            }
+            For::TcpModes(modes)
+                if protocol == Protocol::Tcp && !modes.contains(&args.payload.mode) =>
+            {
+                format!("has no effect with --mode {}", args.payload.mode)
+            }
+            For::Together(id) if given.value_source(id).is_none() => {
+                format!("has no effect without {}", flag(id))
             }
             For::With(id, value) if !raw(given, id).eq_ignore_ascii_case(value) => {
                 format!("has no effect without {} {value}", flag(id))
@@ -450,7 +537,20 @@ fn check_effects(
             bail!("{} has no effect together with --rate-config", flag(id));
         }
     }
+    // A limit of one's own takes the place of the automatic one.
+    let (limits_latency, limits_errors) = args.rate.limited();
+    let replaced = [
+        (limits_latency, "ramp_multiplier"),
+        (limits_latency, "baseline_floor"),
+        (limits_errors, "ramp_max_errors"),
+    ];
+    for (is_replaced, id) in replaced {
+        if is_replaced && is_given(id) {
+            bail!("{} has no effect together with such a --limit", flag(id));
+        }
+    }
     let ignored_with = [
+        ("ramp_max_errors", "error_rate_limit"),
         ("ramp_multiplier", "latency_limit"),
         ("ramp_multiplier", "latency_setpoint"),
         ("ramp_multiplier", "setpoint"),
@@ -489,7 +589,19 @@ impl TestArgs {
             .first()
             .map_or(Protocol::Http, |t| Protocol::from_target(t));
         let has_plugin = self.plugin.is_some();
-        check_effects(given, protocol, self.rate.rate_mode, has_plugin)?;
+        check_effects(&self, given, protocol)?;
+        let plugin = self
+            .plugin
+            .as_ref()
+            .map(|path| load_plugin(path, &self.plugin_type))
+            .transpose()?;
+        // Others may leave out the payload, and then get this one.
+        if matches!(&plugin, Some(p) if p.plugin_type == PluginType::Wasm) {
+            ensure!(
+                !self.payload.is_given(),
+                "a payload has no effect with a WASM plugin, which always generates one"
+            );
+        }
 
         let mut body = None;
         let options = match protocol {
@@ -503,7 +615,7 @@ impl TestArgs {
                 }
                 None
             }
-            Protocol::Tcp => Some(ProtocolConfig::Tcp(self.payload.tcp()?)),
+            Protocol::Tcp => Some(ProtocolConfig::Tcp(self.payload.tcp(has_plugin)?)),
             Protocol::Udp => Some(ProtocolConfig::Udp(UdpProtocolConfig {
                 payload: self.payload.read(true)?,
                 expect_response: !self.payload.no_response,
@@ -527,10 +639,7 @@ impl TestArgs {
             md5_check_enabled: self.http.check_md5,
             health_sample_rate: self.http.health_sample_rate,
             protocol: options,
-            plugin: self
-                .plugin
-                .map(|path| load_plugin(&path, &self.plugin_type))
-                .transpose()?,
+            plugin,
             criteria: self.course.require,
             warmup_duration: self.course.warmup,
             max_requests: self.course.max_requests,
@@ -578,7 +687,7 @@ impl PayloadArgs {
         }
     }
 
-    fn tcp(self) -> Result<TcpProtocolConfig> {
+    fn tcp(self, has_plugin: bool) -> Result<TcpProtocolConfig> {
         let payload = self.read(true)?;
         let mode = self.mode;
         let framing = match self.framing.as_str() {
@@ -591,6 +700,8 @@ impl PayloadArgs {
         let sends_chunks = matches!(mode, TcpTestMode::Sink | TcpTestMode::Bidir);
         let request_size = match self.request_size {
             Some(size) => size,
+            // As large as the payload that the plugin generates.
+            None if has_plugin && payload.is_empty() => ValueDistribution::Fixed(0),
             None if sends_chunks && payload.is_empty() => ValueDistribution::Fixed(u16::MAX),
             // Echo mode sends the payload as is and ignores the size.
             None if mode == TcpTestMode::Echo => {
@@ -604,13 +715,16 @@ impl PayloadArgs {
                 )
             })?),
         };
-        let response_size = match (self.response_size, &request_size) {
+        let is_unknown = has_plugin && request_size.is_zero();
+        let response_size = match (self.response_size, mode) {
             (Some(size), _) => size,
-            (None, _) if mode == TcpTestMode::Source => ValueDistribution::Fixed(u16::MAX.into()),
-            (None, ValueDistribution::Fixed(n)) => ValueDistribution::Fixed(u32::from(*n)),
-            (None, _) => ValueDistribution::Fixed(
-                u32::try_from(payload.len()).context("payload is larger than 4 GiB")?,
+            (None, TcpTestMode::Source) => ValueDistribution::Fixed(u16::MAX.into()),
+            (None, TcpTestMode::Bidir) if is_unknown => ValueDistribution::Fixed(u16::MAX.into()),
+            (None, TcpTestMode::RR | TcpTestMode::CRR) if is_unknown => bail!(
+                "--mode {mode} with a plugin needs --response-size, or --request-size if both \
+                 have the same size"
             ),
+            (None, _) => request_size.clone().into(),
         };
         Ok(TcpProtocolConfig {
             mode,
@@ -663,6 +777,7 @@ fn password(file: Option<&Path>, from_environment: Option<OsString>) -> Result<O
             let text = std::fs::read(path).with_context(|| format!("cannot read {source}"))?;
             (source, String::from_utf8(text).ok())
         }
+        (None, Some(value)) if value.is_empty() => return Ok(None),
         (None, Some(value)) => (REDIS_PASSWORD.into(), value.into_string().ok()),
         (None, None) => return Ok(None),
     };
@@ -828,21 +943,41 @@ mod tests {
         ("", "http://a", "http://a --payload-hex 00ff"),
         ("", "http://a", "http://a --payload-file @file"),
         // TCP and UDP.
-        ("", "tcp://a:1", "tcp://a:1 --payload body"),
+        ("", "tcp://a:1 --payload a", "tcp://a:1 --payload b"),
         ("", "udp://a:1", "udp://a:1 --payload body"),
-        ("", "tcp://a:1", "tcp://a:1 --framing length-prefix:2"),
+        (
+            "--payload x",
+            "tcp://a:1",
+            "tcp://a:1 --framing length-prefix:2",
+        ),
         (
             "--framing delimiter",
             "tcp://a:1",
             "tcp://a:1 --delimiter x",
         ),
-        ("", "tcp://a:1", "tcp://a:1 --no-response"),
+        ("--payload x", "tcp://a:1", "tcp://a:1 --no-response"),
         ("", "udp://a:1", "udp://a:1 --no-response"),
-        ("", "tcp://a:1", "tcp://a:1 --mode rr"),
-        ("--mode rr", "tcp://a:1", "tcp://a:1 --request-size 5"),
-        ("--mode rr", "tcp://a:1", "tcp://a:1 --response-size 5"),
-        ("", "tcp://a:1", "tcp://a:1 --latency-us 5"),
-        ("", "tcp://a:1", "tcp://a:1 --error-rate 5"),
+        ("--payload x", "tcp://a:1", "tcp://a:1 --mode rr"),
+        (
+            "--mode rr --payload x",
+            "tcp://a:1",
+            "tcp://a:1 --request-size 5",
+        ),
+        (
+            "--mode rr --payload x",
+            "tcp://a:1",
+            "tcp://a:1 --response-size 5",
+        ),
+        (
+            "--mode rr --payload x",
+            "tcp://a:1",
+            "tcp://a:1 --latency-us 5",
+        ),
+        (
+            "--mode rr --payload x",
+            "tcp://a:1",
+            "tcp://a:1 --error-rate 5",
+        ),
         // DNS.
         (
             "",
@@ -966,12 +1101,15 @@ mod tests {
     impl Files {
         fn new() -> Self {
             let files = Self(tempfile::tempdir().unwrap());
-            let rate = netanvil_types::RateConfig::Static { rps: 1.0 };
+            let rate = config("--url http://a --rate-mode adaptive --max-rps 77").rate;
+            let fixed = netanvil_types::RateConfig::Static { rps: 1.0 };
             for (name, text) in [
                 ("file", "content".to_owned()),
                 ("plugin.lua", "function generate(ctx) end".into()),
                 ("other.lua", "function generate(x) end".into()),
+                ("plugin.wasm", "not read".into()),
                 ("rate.json", serde_json::to_string(&rate).unwrap()),
+                ("static.json", serde_json::to_string(&fixed).unwrap()),
                 ("cert", "-----BEGIN CERTIFICATE-----\n1".into()),
                 ("cert2", "-----BEGIN CERTIFICATE-----\n2".into()),
                 ("key", "-----BEGIN PRIVATE KEY-----\n1".into()),
@@ -982,10 +1120,14 @@ mod tests {
             files
         }
 
+        /// `@NAME` becomes the path of a file.
+        fn line(&self, args: &str) -> String {
+            args.replace('@', &format!("{}/", self.0.path().display()))
+        }
+
         /// The arguments of both sides.
         fn args(&self, (common, before, after): &Case) -> (String, String) {
-            let dir = format!("{}/", self.0.path().display());
-            let args = |own: &str| format!("--url {own} {common}").replace('@', &dir);
+            let args = |own: &str| self.line(&format!("--url {own} {common}"));
             (args(before), args(after))
         }
     }
@@ -1113,43 +1255,281 @@ mod tests {
         assert!(unreachable.is_empty(), "no option changes {unreachable:?}");
     }
 
+    /// Where each option has an effect, independently of `RULES`: the option, what
+    /// it needs besides, and the protocols.
+    const EFFECTS: &[Case] = &[
+        ("--duration 5s", "", "http tcp udp dns redis"),
+        ("--cores 3", "", "http tcp udp dns redis"),
+        ("--scheduler poisson", "", "http tcp udp dns redis"),
+        ("--timeout 5s", "", "http tcp udp dns redis"),
+        ("--max-in-flight 5", "", "http tcp udp dns redis"),
+        ("--require rps>5", "", "http tcp udp dns redis"),
+        ("--warmup 2s", "", "http tcp udp dns redis"),
+        ("--max-requests 5", "", "http tcp udp dns redis"),
+        ("--max-errors 5", "", "http tcp udp dns redis"),
+        ("--max-refused 5", "", "http tcp udp dns redis"),
+        ("--max-bytes 5", "", "http tcp udp dns redis"),
+        ("--drain-timeout 5s", "", "http tcp udp dns redis"),
+        ("--control-interval 2s", "", "http tcp udp dns redis"),
+        (
+            "--external-metrics-url http://b",
+            "--external-metrics-field load",
+            "http tcp udp dns redis",
+        ),
+        (
+            "--external-metrics-field load",
+            "--external-metrics-url http://b",
+            "http tcp udp dns redis",
+        ),
+        ("--event-log-dir a", "", "http tcp udp dns redis"),
+        (
+            "--event-sample-rate 0.5",
+            "--event-log-dir a",
+            "http tcp udp dns redis",
+        ),
+        ("--method PUT", "", "http"),
+        ("--header X-A:1", "", "http"),
+        ("--error-threshold 500", "", "http"),
+        ("--response-signal X-A", "", "http"),
+        ("--track-header X-A", "", "http"),
+        ("--check-md5", "", "http"),
+        ("--health-sample-rate 0.5", "", "http"),
+        ("--http-version 2", "", "http"),
+        ("--connect-timeout 1s", "", "http"),
+        ("--bandwidth 56k", "", "http"),
+        ("--dns-mode v4", "", "http"),
+        ("--payload body", "", "http tcp udp"),
+        ("--payload-hex 00ff", "", "http tcp udp"),
+        ("--payload-file @file", "", "http tcp udp"),
+        ("--no-response", "", "tcp udp"),
+        ("--framing length-prefix:2", "", "tcp"),
+        ("--delimiter x", "--framing delimiter", "tcp"),
+        ("--mode maerts", "", "tcp"),
+        ("--request-size 5", "--mode rr", "tcp"),
+        ("--response-size 5", "--mode rr", "tcp"),
+        ("--latency-us 5", "--mode rr --request-size 5", "tcp"),
+        ("--error-rate 5", "--mode rr --request-size 5", "tcp"),
+        ("--dns-domains b.example", "", "dns"),
+        ("--dns-query-type MX", "", "dns"),
+        ("--dns-no-recursion", "", "dns"),
+        ("--redis-command GET", "", "redis"),
+        ("--redis-arg k", "--redis-command GET", "redis"),
+        ("--redis-db 3", "", "redis"),
+        ("--redis-password-file @file", "", "redis"),
+        ("--max-connections 5", "", "http tcp redis"),
+        ("--connection-policy always-new", "", "http tcp"),
+        (
+            "--persistent-ratio 0.1",
+            "--connection-policy mixed",
+            "http tcp",
+        ),
+        (
+            "--conn-lifetime fixed:5",
+            "--connection-policy mixed",
+            "http tcp",
+        ),
+        ("--target-ca @cert", "", "https"),
+        ("--target-cert @cert", "--target-key @key", "https"),
+        ("--target-key @key", "--target-cert @cert", "https"),
+        ("--target-sni b", "", "https"),
+        ("--target-insecure", "", "https"),
+        ("--target-ciphers HIGH", "", "https"),
+        ("--target-no-resumption", "", "https"),
+    ];
+
+    /// The same for the rate modes.
+    const RATE_EFFECTS: &[Case] = &[
+        ("--rps 5", "", "static adaptive"),
+        ("--steps 0s:1", "", "step"),
+        ("--min-rps 5", "", "adaptive"),
+        ("--max-rps 5000", "", "adaptive"),
+        ("--latency-limit 5", "", "adaptive"),
+        ("--error-rate-limit 2", "", "adaptive"),
+        ("--limit p99<5", "", "adaptive"),
+        ("--latency-setpoint 5", "", "adaptive"),
+        ("--setpoint p90=5", "", "adaptive"),
+        ("--gains 1,1,0", "--setpoint p90=5", "adaptive"),
+        ("--autotune-duration 1m", "--setpoint p90=5", "adaptive"),
+        ("--additive-increase 5", "", "adaptive"),
+        ("--ramp-warmup 5s", "", "adaptive"),
+        ("--ramp-multiplier 2", "", "adaptive"),
+        ("--ramp-max-errors 2", "", "adaptive"),
+        ("--baseline-floor 2", "", "adaptive"),
+        ("--rate-config @rate.json", "", "adaptive"),
+        ("--control-trace trace", "", "adaptive"),
+    ];
+
+    /// And for the modes of TCP.
+    const TCP_EFFECTS: &[(&str, &str)] = &[
+        ("--payload body", "echo rr crr stream bidir"),
+        ("--payload-hex 00", "echo rr crr stream bidir"),
+        ("--payload-file @file", "echo rr crr stream bidir"),
+        ("--framing length-prefix:2", "echo"),
+        ("--framing delimiter --delimiter x", "echo"),
+        ("--no-response", "echo"),
+        ("--request-size 5", "rr crr stream bidir"),
+        ("--response-size 5", "rr crr maerts bidir"),
+        ("--latency-us 5", "rr crr maerts"),
+        ("--error-rate 5", "rr crr"),
+        ("--timeout 5s", "echo rr crr stream maerts bidir"),
+    ];
+
+    fn id(option: &str) -> String {
+        let name = option.split(' ').next().unwrap();
+        name.trim_start_matches('-').replace('-', "_")
+    }
+
     #[test]
     fn options_are_refused_exactly_where_they_have_no_effect() {
         let files = Files::new();
-        for case in CASES {
-            let (_, args) = files.args(case);
-            let scheme = args.split("://").next().unwrap();
-            let (_, given) = parse(&args).unwrap();
-            let is_given = |id: &&&str| given.value_source(id) == Some(ValueSource::CommandLine);
-            for (protocol, target) in [
-                (Protocol::Http, "--url http"),
-                (Protocol::Tcp, "--url tcp"),
-                (Protocol::Udp, "--url udp"),
-                (Protocol::Dns, "--url dns"),
-                (Protocol::Redis, "--url redis"),
-            ] {
-                let mut args = args.replace(scheme, target);
-                if protocol != Protocol::Http {
-                    // These have to have a port.
-                    args = args.replacen("://a ", "://a:1 ", 1);
-                    args = args.replace(&format!("{target}://b"), &format!("{target}://b:1"));
-                }
-                let restricted = RULES.iter().any(|(rule, ids)| match rule {
-                    For::Protocols(p) | For::Native(p) => {
-                        !p.contains(&protocol) && ids.iter().any(|id| is_given(&id))
-                    }
-                    _ => false,
-                });
-                if args.contains("hybrid") {
-                    continue;
-                }
-                if restricted {
-                    let error = error(&args);
-                    assert!(error.contains("is only for"), "{args}: {error}");
+        let targets = [
+            ("http", "http://a"),
+            ("https", "https://a"),
+            ("tcp", "tcp://a:1"),
+            ("udp", "udp://a:1"),
+            ("dns", "dns://a:1"),
+            ("redis", "redis://a:1"),
+        ];
+        for (option, needs, protocols) in EFFECTS {
+            for (protocol, target) in targets {
+                let has_effect = |p| p == protocol || (p, protocol) == ("http", "https");
+                if protocols.split(' ').any(has_effect) {
+                    let all = format!("{needs} {option}");
+                    let payload = match all.contains("payload") || all.contains("mode") {
+                        false if protocol == "tcp" => "--payload x",
+                        _ => "",
+                    };
+                    config(&files.line(&format!("--url {target} {payload} {all}")));
                 } else {
-                    config(&args);
+                    // Alone, so that nothing else can be what is refused, unless
+                    // clap insists on a second one.
+                    let mut args = files.line(&format!("--url {target} {option}"));
+                    let mut error = self::error(&args);
+                    let mut name = option.split(' ').next().unwrap();
+                    if error.contains("arguments were not provided") {
+                        args = files.line(&format!("--url {target} {option} {needs}"));
+                        error = self::error(&args);
+                        name = "--";
+                    }
+                    let is_named = error.starts_with(name) && error.contains(" is only for ");
+                    assert!(is_named, "{args}: {error}");
                 }
             }
+        }
+
+        for (option, needs, modes) in RATE_EFFECTS {
+            for mode in ["static", "step", "adaptive"] {
+                let has_effect = modes.split(' ').any(|m| m == mode);
+                let steps = match mode {
+                    "step" if *option != "--steps 0s:1" => "--steps 0s:1",
+                    _ => "",
+                };
+                let needs = if has_effect { *needs } else { "" };
+                let args = format!("--url http://a --rate-mode {mode} {steps} {needs} {option}");
+                let args = files.line(&args);
+                match parse(&args) {
+                    Ok(_) => assert!(has_effect, "{args}"),
+                    Err(e) => assert!(!has_effect, "{args}: {e:#}"),
+                }
+            }
+        }
+
+        for (option, modes) in TCP_EFFECTS {
+            for mode in ["echo", "rr", "crr", "stream", "maerts", "bidir"] {
+                let has_effect = modes.split(' ').any(|m| m == mode);
+                // Something to transfer.
+                let size = match mode {
+                    "echo" if option.contains("payload") => "",
+                    "echo" => "--payload-hex 00",
+                    "rr" | "crr" if !option.contains("size") => "--request-size 7",
+                    _ => "",
+                };
+                let args = format!("--url tcp://a:1 --mode {mode} {size} {option}");
+                let args = files.line(&args);
+                match parse(&args) {
+                    Ok(_) => assert!(has_effect, "{args}"),
+                    Err(e) => assert!(
+                        !has_effect && e.to_string().contains("has no effect with --mode"),
+                        "{args}: {e:#}"
+                    ),
+                }
+            }
+        }
+
+        // A new option has to be entered above.
+        let listed = EFFECTS
+            .iter()
+            .chain(RATE_EFFECTS)
+            .map(|(option, _, _)| id(option));
+        let listed: BTreeSet<_> = listed.collect();
+        for option in Command::command().get_arguments() {
+            let always = ["url", "plugin", "plugin_type", "rate_mode"];
+            let id = option.get_id().as_str();
+            assert!(
+                option.is_hide_set() || always.contains(&id) || listed.contains(id),
+                "where does --{id} have an effect?"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_plugin_generates_cannot_be_given() {
+        let files = Files::new();
+        let refused = [
+            ("http://a", "--method PUT"),
+            ("http://a", "--payload x"),
+            ("http://a", "--payload-hex 00"),
+            ("http://a", "--payload-file @file"),
+            ("dns://a:1", "--dns-domains b.example"),
+            ("redis://a:1", "--redis-command GET"),
+        ];
+        let used = [
+            ("http://a", "--header X-A:1"),
+            // The plugin may ask for https:// URLs.
+            ("http://a", "--target-insecure"),
+            // For plugins that leave it out.
+            ("tcp://a:1", "--payload x"),
+            ("udp://a:1", "--payload x"),
+            ("tcp://a:1", "--mode rr --response-size 5"),
+            ("dns://a:1", "--dns-query-type MX"),
+            ("redis://a:1", "--redis-db 3"),
+        ];
+        let with = |target: &str, option: &str| {
+            files.line(&format!("--url {target} --plugin @plugin.lua {option}"))
+        };
+        for (target, option) in refused {
+            let error = error(&with(target, option));
+            assert!(
+                error.contains("no effect with a plugin"),
+                "{option}: {error}"
+            );
+        }
+        for (target, option) in used {
+            config(&with(target, option));
+        }
+        for target in ["tcp://a:1", "udp://a:1"] {
+            let args = with(target, "--payload x").replace("plugin.lua", "plugin.wasm");
+            let error = error(&args);
+            assert!(error.contains("no effect with a WASM plugin"), "{error}");
+        }
+    }
+
+    /// Scripts may write out all options.
+    #[test]
+    fn defaults_can_be_given_everywhere() {
+        let files = Files::new();
+        for args in [
+            "tcp://a:1 --payload x --method GET --error-threshold 400 --http-version 1.1",
+            "http://a --plugin @plugin.lua --method GET",
+            "dns://a:1 --connection-policy keepalive --mode echo --framing raw",
+            "http://a --min-rps 10 --ramp-multiplier 3 --baseline-floor 4.00",
+            "http://a --event-sample-rate 1",
+            "http://a --rate-mode step --steps 0s:1 --rps 100",
+            "http://a --rate-mode adaptive --rate-config @rate.json --rps 100 --max-rps 10000",
+            "http://a --rate-mode adaptive --error-rate-limit 2 --ramp-max-errors 5",
+            "redis://a:1 --dns-query-type a --health-sample-rate 0",
+        ] {
+            config(&files.line(&format!("--url {args}")));
         }
     }
 
@@ -1174,20 +1554,6 @@ mod tests {
                 "--persistent-ratio has no effect without --connection-policy mixed",
             ),
             ("tcp://a:1 --delimiter x", "without --framing delimiter"),
-            // Even if it is the default.
-            ("tcp://a:1 --method GET", "--method is only for http"),
-            (
-                "http://a --plugin @plugin.lua --method GET",
-                "--method has no effect",
-            ),
-            (
-                "http://a --plugin @plugin.lua --payload x",
-                "no effect with a plugin",
-            ),
-            (
-                "redis://a:1 --plugin @plugin.lua --redis-command GET",
-                "--redis-command has no effect with a plugin",
-            ),
             (
                 "http://a --rate-mode adaptive --rate-config @rate.json --max-rps 5",
                 "--max-rps has no effect together with --rate-config",
@@ -1200,7 +1566,18 @@ mod tests {
                 "http://a --rate-mode adaptive --ramp-multiplier 5 --latency-limit 5",
                 "--ramp-multiplier has no effect together with --latency-limit",
             ),
+            (
+                "http://a --rate-mode adaptive --rate-config @static.json",
+                "no configuration for adaptive mode",
+            ),
+            ("http://a --rate-mode adaptive --rps nan", "--rps must be"),
+            ("http://a --rate-mode adaptive --rps=-7", "--rps must be"),
+            ("http://a --rate-mode adaptive --rps 0", "--rps must be"),
             ("http://a --event-sample-rate 0.5", "--event-log-dir"),
+            (
+                "tcp://a:1 --mode rr --plugin @plugin.lua",
+                "needs --response-size",
+            ),
             (
                 "http://a --payload x --payload-hex 00",
                 "cannot be used with",
@@ -1212,6 +1589,44 @@ mod tests {
             let error = error(&args);
             assert!(error.contains(expected), "{args}: {error}");
         }
+    }
+
+    #[test]
+    fn limits_take_the_place_of_the_automatic_ones() {
+        for (automatic, others) in [
+            (
+                "--ramp-multiplier 5",
+                &[
+                    "latency-limit 5",
+                    "latency-setpoint 5",
+                    "setpoint p90=5",
+                    "limit p50<5",
+                ][..],
+            ),
+            (
+                "--baseline-floor 5",
+                &[
+                    "latency-limit 5",
+                    "latency-setpoint 5",
+                    "setpoint p90=5",
+                    "limit p50<5",
+                ],
+            ),
+            (
+                "--ramp-max-errors 7",
+                &["error-rate-limit 5", "limit errors<5"],
+            ),
+        ] {
+            for other in others {
+                let args = format!("--url http://a --rate-mode adaptive {automatic} --{other}");
+                let name = automatic.split(' ').next().unwrap();
+                let error = error(&args);
+                let expected = format!("{name} has no effect together with");
+                assert!(error.contains(&expected), "{args}: {error}");
+            }
+        }
+        config("--url http://a --rate-mode adaptive --ramp-multiplier 5 --limit errors<5");
+        config("--url http://a --rate-mode adaptive --ramp-max-errors 7 --limit p99<5");
     }
 
     #[test]
@@ -1234,9 +1649,10 @@ mod tests {
 
     #[test]
     fn tcp_options() {
-        let options = tcp("--payload-hex 00ff --framing delimiter --delimiter \\x00 --mode crr");
+        let options = tcp("--payload-hex 00ff --framing delimiter --delimiter \\x00");
         assert_eq!(options.payload, [0, 0xff]);
         assert_eq!(options.framing, TcpFraming::Delimiter(vec![0]));
+        let options = tcp("--payload-hex 00ff --mode crr");
         assert_eq!(options.mode, TcpTestMode::CRR);
         assert_eq!(options.request_size, ValueDistribution::Fixed(2));
         assert_eq!(options.response_size, ValueDistribution::Fixed(2));
@@ -1254,6 +1670,26 @@ mod tests {
         );
         let own = tcp("--mode stream --payload abc");
         assert_eq!(own.request_size, ValueDistribution::Fixed(3));
+
+        // Not the size of a payload that there is not.
+        let own = tcp("--mode rr --request-size uniform:100,200");
+        let same = ValueDistribution::Uniform { min: 100, max: 200 };
+        assert_eq!(own.response_size, same);
+        for mode in ["rr", "crr", "echo"] {
+            let nothing = error(&format!("--url tcp://a:1 --mode {mode}"));
+            assert!(nothing.contains("not transfer anything"), "{nothing}");
+        }
+
+        let files = Files::new();
+        let plugin = |args: &str| tcp(&files.line(&format!("--plugin @plugin.lua {args}")));
+        // As large as what the plugin generates.
+        let stream = plugin("--mode stream");
+        assert_eq!(stream.request_size, ValueDistribution::Fixed(0));
+        let bidir = plugin("--mode bidir");
+        assert_eq!(bidir.request_size, ValueDistribution::Fixed(0));
+        assert_eq!(bidir.response_size, ValueDistribution::Fixed(65_535));
+        let rr = plugin("--mode rr --request-size 7");
+        assert_eq!(rr.response_size, ValueDistribution::Fixed(7));
 
         for bad in [
             "--payload-hex abc",
@@ -1299,8 +1735,10 @@ mod tests {
             assert!(error.contains("--redis-password-file"), "{error}");
             assert!(!error.contains("c2VjcmV0"), "{error}");
         }
-        let empty = password(None, Some("".into())).unwrap_err().to_string();
-        assert!(empty.contains(REDIS_PASSWORD), "{empty}");
+        // That is how a script unsets it.
+        assert_eq!(password(None, Some("".into())).unwrap(), None);
+        let blank = password(None, Some("\n".into())).unwrap_err().to_string();
+        assert!(blank.contains(REDIS_PASSWORD), "{blank}");
 
         std::fs::write(&path, "c2VjcmV0").unwrap();
         let args = format!("--url redis://a:1 --redis-password-file {}", path.display());

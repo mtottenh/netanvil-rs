@@ -109,7 +109,7 @@ pub fn finish(
     match format {
         OutputFormat::Text => {
             let mut text = result.report().context("cannot format the result")?;
-            judge(&mut text, verdict).context("cannot format the result")?;
+            judge(&mut text, verdict, error.as_ref()).context("cannot format the result")?;
             print(&text)?;
         }
         OutputFormat::Json => {
@@ -130,19 +130,22 @@ pub fn finish(
     }
     if !verdict.passed {
         for failure in verdict.failures() {
-            eprintln!("Not met: {failure}");
+            note(format_args!("Not met: {failure}\n"));
         }
         return Ok(NOT_PASSED.into());
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn judge(out: &mut String, verdict: &Verdict) -> std::fmt::Result {
+fn judge(out: &mut String, verdict: &Verdict, error: Option<&anyhow::Error>) -> std::fmt::Result {
     writeln!(out)?;
     writeln!(out, "{}", if verdict.passed { "PASSED" } else { "FAILED" })?;
     for criterion in &verdict.criteria {
         let state = if criterion.met { "met    " } else { "not met" };
         writeln!(out, "  {state}  {criterion}")?;
+    }
+    if let Some(error) = error {
+        writeln!(out, "  Not the complete result: {error:#}")?;
     }
     Ok(())
 }
@@ -158,6 +161,12 @@ fn print(text: &str) -> anyhow::Result<()> {
     written
         .and_then(|()| stdout.flush())
         .context("cannot write the result to stdout")
+}
+
+/// Print to stderr. Unlike `eprint!`, this does not panic if stderr is closed or
+/// full: that must not cost anybody the result.
+pub fn note(text: std::fmt::Arguments) {
+    let _ = std::io::stderr().write_fmt(text);
 }
 
 /// Shows on stderr how a test is going: in one line on a terminal, and otherwise
@@ -178,7 +187,7 @@ impl Progress {
     pub fn show(&mut self, elapsed: Duration, line: impl std::fmt::Display) {
         const LOG_INTERVAL: Duration = Duration::from_secs(1);
         if self.is_terminal {
-            eprint!("\r{line}");
+            note(format_args!("\r{line}"));
         } else if elapsed.saturating_sub(self.last_logged) >= LOG_INTERVAL {
             self.last_logged = elapsed;
             tracing::info!("{}", line.to_string().trim());
@@ -188,7 +197,7 @@ impl Progress {
     /// Leave the line on a terminal.
     pub fn end(&self) {
         if self.is_terminal {
-            eprintln!();
+            note(format_args!("\n"));
         }
     }
 }

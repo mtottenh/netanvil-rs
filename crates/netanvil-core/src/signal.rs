@@ -2,6 +2,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+/// Largest accepted answer.
+const MAX_ANSWER_BYTES: u64 = 1024 * 1024;
+
 /// Polls an external HTTP endpoint for a JSON metric value.
 ///
 /// Used for server-side metrics like proxy load, queue depth, etc.
@@ -52,7 +55,9 @@ impl HttpSignalPoller {
         stream.write_all(request.as_bytes()).ok()?;
 
         let mut response = String::new();
-        stream.read_to_string(&mut response).ok()?;
+        // Whoever answers may never stop.
+        let mut answer = stream.take(MAX_ANSWER_BYTES);
+        answer.read_to_string(&mut response).ok()?;
 
         // Extract body after headers
         let body = response.split("\r\n\r\n").nth(1)?;
@@ -82,4 +87,28 @@ pub fn make_signal_source(url: Option<&str>, field: Option<&str>) -> Option<crat
             Vec::new()
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_answer_is_not_read() {
+        let poll = |padding: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let _ = stream.read(&mut [0; 4096]);
+                let body = format!("{}{}", " ".repeat(padding), r#"{"load": 1}"#);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{body}");
+            });
+            let signal = HttpSignalPoller::new(&url, "load").unwrap().poll();
+            server.join().unwrap();
+            signal
+        };
+        assert_eq!(poll(10), Some(("load".into(), 1.0)));
+        assert_eq!(poll(MAX_ANSWER_BYTES as usize), None);
+    }
 }

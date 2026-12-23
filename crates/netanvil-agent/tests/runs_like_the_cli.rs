@@ -360,12 +360,20 @@ fn a_test_refused_for_its_plugin_leaves_no_files() {
     let max = server.max_plugin_limits();
     let agent = Agent::serve(server);
     let target = recording::http();
+    let adaptive = serde_json::json!({"Adaptive": {
+        "bounds": {"min_rps": 10.0, "max_rps": 100.0},
+        "constraints": [{
+            "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0,
+        }],
+    }});
     let test = |limits| {
         let mut plugin = lua("function generate() error('no') end");
         plugin.as_mut().unwrap().limits = limits;
         TestConfig {
             plugin,
+            // Creates a file, and needs a rate that is controlled.
             control_trace: Some("trace".into()),
+            rate: serde_json::from_value(adaptive.clone()).unwrap(),
             ..config("http", &target, None)
         }
     };
@@ -373,7 +381,9 @@ fn a_test_refused_for_its_plugin_leaves_no_files() {
         call_timeout_ms: max.call_timeout_ms + 1,
         ..Default::default()
     };
-    assert_eq!(agent.start_test(&test(too_much)).0, 400);
+    let (status, error) = agent.start_test(&test(too_much));
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("a call timeout of at most"), "{error}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     // So the name is still free.
     let answer = agent.start_test(&test(PluginLimits::default()));

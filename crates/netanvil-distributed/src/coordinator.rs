@@ -607,7 +607,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     test: self.test.clone(),
                     lease_ms: self.lease.as_millis() as u64,
                     config: self.config_for_agents(),
-                    planned_load: Some(load.share(workers as f64 / all as f64)),
+                    planned_load: load.share(workers as f64 / all as f64),
                 })
             });
             request.clone()

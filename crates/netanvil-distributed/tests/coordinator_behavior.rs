@@ -1516,7 +1516,7 @@ async fn agents_learn_what_they_will_probably_have_to_do() {
         let request = cluster.get(id).config.unwrap();
         // The leader tells the rate when the test starts.
         assert_eq!(request.config.planned_load().peak_rps, 0.0);
-        let load = request.planned_load.unwrap();
+        let load = request.planned_load;
         (load.peak_rps, load.busiest_minute, load.requests)
     };
     run(&cluster, coordinator(&cluster, config.clone())).await;

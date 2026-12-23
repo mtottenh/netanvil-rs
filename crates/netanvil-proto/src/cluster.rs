@@ -20,7 +20,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -145,9 +145,8 @@ pub struct PrepareRequest {
     pub lease_ms: u64,
     pub config: TestConfig,
     /// What this agent is probably going to have to do, for it to compare with
-    /// its machine. Without it, it cannot warn about that.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planned_load: Option<PlannedLoad>,
+    /// its machine. The configuration has no rate.
+    pub planned_load: PlannedLoad,
 }
 
 /// `start` and `rate`: generate load at this rate from now on.

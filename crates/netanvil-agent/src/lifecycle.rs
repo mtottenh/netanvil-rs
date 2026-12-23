@@ -288,7 +288,8 @@ impl Agent {
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(&config)?;
-        let launched = self.launch(config, None, None)?;
+        let load = config.planned_load();
+        let launched = self.launch(config, load, None)?;
         let mut guard = AbandonOnDrop {
             agent: self,
             number: Some(launched.number),
@@ -303,7 +304,7 @@ impl Agent {
     pub fn prepare(
         &self,
         config: TestConfig,
-        load: Option<PlannedLoad>,
+        load: PlannedLoad,
         test: TestRef,
         lease: Duration,
     ) -> Result<(), StartError> {
@@ -370,11 +371,10 @@ impl Agent {
         }
     }
 
-    /// `load` is known for a test whose rate is not in its configuration.
     fn launch(
         &self,
         mut config: TestConfig,
-        load: Option<PlannedLoad>,
+        load: PlannedLoad,
         owner: Option<Owner>,
     ) -> Result<Launched, StartError> {
         let (command_tx, command_rx) = flume::unbounded();
@@ -553,16 +553,13 @@ impl Drop for AbandonOnDrop<'_> {
 fn run_unless_abandoned(
     machine: &Machine,
     config: TestConfig,
-    load: Option<PlannedLoad>,
+    load: PlannedLoad,
     hooks: Hooks,
     begin_run: impl FnOnce(&[String]) -> bool,
 ) -> Option<netanvil_types::Result<TestResult>> {
-    let run = || {
-        let load = load.unwrap_or_else(|| config.planned_load());
-        match netanvil_runner::prepare_on(machine, config, load) {
-            Err(e) => Some(Err(e)),
-            Ok(test) => begin_run(test.warnings()).then(|| test.run(hooks)),
-        }
+    let run = || match netanvil_runner::prepare_on(machine, config, load) {
+        Err(e) => Some(Err(e)),
+        Ok(test) => begin_run(test.warnings()).then(|| test.run(hooks)),
     };
     // Unwind safety: the closure and its hooks share the node and the live
     // metrics with the server. Both are behind mutexes that are only held to
@@ -592,7 +589,8 @@ mod tests {
         };
         let run = |begin_run: fn(&[String]) -> bool| {
             let hooks = Hooks::new();
-            run_unless_abandoned(&Machine::this(), config.clone(), None, hooks, begin_run)
+            let load = config.planned_load();
+            run_unless_abandoned(&Machine::this(), config.clone(), load, hooks, begin_run)
         };
         let error = run(|_| panic!("boom {}", 1)).unwrap().unwrap_err();
         assert!(error.to_string().contains("boom 1"), "{error}");
@@ -632,7 +630,8 @@ mod tests {
             rate: RateConfig::Static { rps: 0.0 },
             ..Default::default()
         };
-        let Ok(test) = agent.launch(config, None, None) else {
+        let load = config.planned_load();
+        let Ok(test) = agent.launch(config, load, None) else {
             panic!("not started")
         };
         let warnings = || agent.lock().test.as_ref().unwrap().warnings.clone();
@@ -654,8 +653,9 @@ mod tests {
             targets: vec!["udp://127.0.0.1".into()],
             ..Default::default()
         };
+        let load = config.planned_load();
         assert!(matches!(
-            agent.launch(config, None, None),
+            agent.launch(config, load, None),
             Ok(Launched { number: 1, .. })
         ));
         assert!(agent.lock().unfinished(2).is_none());

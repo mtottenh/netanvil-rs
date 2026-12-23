@@ -6,7 +6,9 @@
 //! iteration of a loop, because LuaJIT is built with an option for this (see
 //! `third_party/luajit-src`).
 
-use mlua::{ffi, prelude::*, StdLib};
+use std::os::raw::{c_int, c_void};
+
+use mlua::{ffi, prelude::*, StdLib, WeakLua};
 
 use netanvil_plugin::Watch;
 
@@ -20,15 +22,60 @@ pub(crate) fn libraries() -> StdLib {
 pub(crate) const NUL_ENDS_PATTERN: bool = true;
 
 extern "C" {
-    static netanvil_luajit_checks_hooks: std::ffi::c_char;
+    /// If this is missing, the program was built without `third_party/luajit-src`
+    /// (see `[patch.crates-io]` and Cargo.lock). It could not stop compiled code
+    /// either.
+    fn netanvil_luajit_keep_intact(
+        state: *mut ffi::lua_State,
+        lift: unsafe extern "C" fn(*mut c_void, c_int),
+        limit: *mut c_void,
+    ) -> c_int;
 }
 
-/// If this symbol is missing, the program was built without
-/// `third_party/luajit-src` (see `[patch.crates-io]` and Cargo.lock), and could
-/// not stop compiled code.
-// SAFETY: a constant.
-#[used]
-static BUILT_WITH_HOOK_CHECKS: &std::ffi::c_char = unsafe { &netanvil_luajit_checks_hooks };
+/// The memory limit. Has to outlive the state.
+///
+/// Some allocations of LuaJIT must not fail (see `third_party/luajit-src`). The
+/// limit is lifted for them, and the next allocation of the script fails.
+pub(crate) struct MemoryLimit {
+    lua: WeakLua,
+    bytes: usize,
+}
+
+impl MemoryLimit {
+    pub(crate) fn new(lua: &Lua, bytes: usize) -> LuaResult<Box<Self>> {
+        lua.set_memory_limit(bytes)?;
+        let limit = Box::new(Self {
+            lua: lua.weak(),
+            bytes,
+        });
+        let mut done = 0;
+        // SAFETY: leaves the stack alone. The box outlives the state.
+        unsafe {
+            lua.exec_raw::<()>((), |state| {
+                let limit: *const Self = &*limit;
+                done = netanvil_luajit_keep_intact(state, lift, limit.cast_mut().cast());
+            })
+        }?;
+        if done == 0 {
+            return Err(LuaError::runtime("LuaJIT has an unknown allocator"));
+        }
+        Ok(limit)
+    }
+}
+
+/// For `Lua::set_memory_limit`. With zero, `mlua` would no longer expect errors.
+const UNLIMITED: usize = isize::MAX as usize;
+
+unsafe extern "C" fn lift(limit: *mut c_void, lifted: c_int) {
+    // SAFETY: this is the pointer from above.
+    let limit = unsafe { &*limit.cast::<MemoryLimit>() };
+    let bytes = if lifted != 0 { UNLIMITED } else { limit.bytes };
+    // Without a state there is no limit to lift, and with one this cannot fail:
+    // `mlua` has created its allocator.
+    if let Some(lua) = limit.lua.try_upgrade() {
+        let _ = lua.set_memory_limit(bytes);
+    }
+}
 
 /// Stops scripts when their time is up.
 pub(crate) struct Interrupts {

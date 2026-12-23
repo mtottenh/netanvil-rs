@@ -9,7 +9,8 @@
 //! contents. Preventing that would take a changed interpreter or a process per
 //! script. The engine copes with threads that do not stop in time instead.
 //!
-//! Memory: the allocator of the state refuses what is over the limit.
+//! Memory: the allocator of the state refuses what is over the limit, except
+//! where LuaJIT does not cope with that (see `luajit::MemoryLimit`).
 //!
 //! Access: `sandbox.lua` removes everything that reaches outside of the state.
 
@@ -25,7 +26,7 @@ use netanvil_plugin::watchdog::Expired;
 use netanvil_plugin::Watch;
 use netanvil_types::PluginLimits;
 
-use crate::backend::{libraries, Interrupts};
+use crate::backend::{libraries, Interrupts, MemoryLimit};
 use crate::pattern::{self, Capture};
 
 /// Later output of `print` is dropped. Scripts often print for every request.
@@ -33,8 +34,9 @@ const MAX_PRINTED_LINES: u32 = 1000;
 
 pub(crate) struct Sandbox {
     lua: Lua,
-    /// After `lua`, which uses it until it is gone.
+    /// These two after `lua`, which uses them until it is gone.
     interrupts: Interrupts,
+    _memory: Box<MemoryLimit>,
     watch: Watch,
     limits: PluginLimits,
     generate: LuaFunction,
@@ -49,13 +51,13 @@ impl Sandbox {
         init: impl FnOnce(&Lua) -> Result<R>,
     ) -> Result<(Self, R)> {
         let lua = Lua::new_with(libraries(), LuaOptions::default()).map_err(lua_error("setup"))?;
-        lua.set_memory_limit(limits.memory_bytes())
-            .map_err(lua_error("setup"))?;
+        let memory = MemoryLimit::new(&lua, limits.memory_bytes()).map_err(lua_error("setup"))?;
         let (watch, interrupts) = Interrupts::new(&lua).map_err(lua_error("setup"))?;
         let (generate, on_response) = prepare(&lua, watch.expired()).map_err(lua_error("setup"))?;
         let sandbox = Self {
             lua,
             interrupts,
+            _memory: memory,
             watch,
             limits,
             generate,
@@ -112,7 +114,8 @@ impl Sandbox {
         });
         if out_of_memory {
             // Otherwise the garbage could make the next calls fail as well.
-            let _ = self.lua.gc_collect();
+            // Allocations of the collector itself may exceed the limit.
+            self.lua.gc_collect().map_err(lua_error("freeing memory"))?;
         }
         result
     }
@@ -210,7 +213,7 @@ fn host_find(
 
 #[cfg(test)]
 mod tests {
-    use rand::{rngs::SmallRng, SeedableRng};
+    use rand::{rngs::SmallRng, Rng, SeedableRng};
 
     use super::*;
 
@@ -271,7 +274,7 @@ mod tests {
         let mut matches = 0;
         for i in 0..1000 {
             // Long subjects are not left to the native functions.
-            let padding = if i % 2 == 0 { 0 } else { 1100 };
+            let padding = if i % 2 == 0 { 0 } else { 2100 };
             let subject = text(&mut rng, SUBJECT, 12) + "z".repeat(padding).as_str();
             let pattern = text(&mut rng, PATTERN, 6);
             let replacement = text(&mut rng, REPLACEMENT, 3);
@@ -298,5 +301,207 @@ mod tests {
             matches += 1;
         }
         assert!(matches > 250, "{matches} usable patterns");
+    }
+
+    /// Each round runs new code, so that it gets compiled again.
+    const WORK: &str = r#"
+        local work = {
+            "local t = {} for i = 1, 3000 do t[i] = { i, i + 1 } end",
+            "local t = {} for i = 1, 3000 do t['k' .. i .. ROUND] = i * 1.5 end",
+            "local t = {} for i = 1, 2000 do t[i] = string.format('%d-%s', i, ROUND) end",
+            "for i = 1, 3000 do local s = i .. 'x' .. ROUND end",
+            "local s = 'x' for i = 1, 400 do s = s .. i .. 'abcdefghijklmnopqrstuvwxyz' end",
+            "local t = {} for i = 1, 1500 do t[i] = function() return i end end",
+            -- Compiled code avoids to create `p` until it is needed.
+            [[local get
+            local ok, message = pcall(function()
+                local p, n = { 0 }, 0
+                get = function() return p end
+                for i = 1, 3000 do
+                    p = { i }
+                    if i % 3 == 0 then n = n + 1 end
+                    if i % 7 == 0 then n = n + 2 end
+                    if i % 11 == 0 then n = n + 3 end
+                end
+            end)
+            if get then assert(type(get()[1]) == "number", "broken") end
+            if not ok then error(message) end]],
+            [[for i = 1, 300 do
+                local c = coroutine.wrap(function(a)
+                    for j = 1, 3 do a = coroutine.yield({ a, j }) end
+                end)
+                c(1) c(2)
+            end]],
+            [[local function f(n)
+                if n == 0 then return {} end
+                local r = f(n - 1)
+                r[n] = n
+                return r
+            end
+            for i = 1, 60 do f(60) end]],
+            "for i = 1, 3000 do local s = i .. ROUND end collectgarbage() for i = 1, 3000 do local s = {} end",
+        }
+        local round = 0
+        local function sum(n)
+            local x = 0
+            for i = 1, n do x = x + i % 7 end
+            return x
+        end
+        return #work, function(i)
+            round = round + 1
+            return (work[i]:gsub("ROUND", round))
+        end, function() return sum(5000) == 14997 end
+    "#;
+
+    /// A crash ends the whole test program.
+    #[test]
+    fn scripts_can_run_out_of_memory_anywhere() {
+        let mut failures = 0;
+        for seed in 0..100 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let sandbox = empty_sandbox();
+            let lua = &sandbox.lua;
+            let (kinds, source, works): (usize, LuaFunction, LuaFunction) =
+                lua.load(WORK).eval().unwrap();
+            for _ in 0..100 {
+                let source: String = source.call(rng.gen_range(1..=kinds)).unwrap();
+                let work = lua.load(source).into_function().unwrap();
+                let headroom = 1 << rng.gen_range(4..19);
+                let used = lua.used_memory();
+                lua.set_memory_limit(used + rng.gen_range(0..headroom))
+                    .unwrap();
+                for _ in 0..2 {
+                    if let Err(e) = work.call::<()>(()) {
+                        assert!(e.to_string().contains("not enough memory"), "{e}");
+                        failures += 1;
+                    }
+                }
+                lua.set_memory_limit(sandbox.limits.memory_bytes()).unwrap();
+                assert!(works.call::<bool>(()).unwrap());
+            }
+        }
+        assert!(failures > 2500, "{failures}");
+    }
+
+    fn empty_sandbox() -> Sandbox {
+        let limits = PluginLimits {
+            load_timeout_ms: 60_000,
+            memory_mb: 64,
+            ..Default::default()
+        };
+        Sandbox::load("", limits, |_| Ok(())).unwrap().0
+    }
+
+    /// The collector replaces the table of all strings by a smaller one, of
+    /// 256 KiB here. A crash ends the whole test program.
+    #[cfg(feature = "luajit")]
+    #[test]
+    fn a_collection_in_compiled_code_can_run_out_of_memory() {
+        for headroom in (50_000..400_000).step_by(50_000) {
+            let sandbox = empty_sandbox();
+            let lua = &sandbox.lua;
+            let loop_: LuaFunction = lua
+                .load(
+                    "local function loop() for i = 1, 3000 do local t = { i } end end
+                    loop() -- Compiled from here on.
+                    local kept = {}
+                    for i = 1, 70000 do kept[i] = 'string ' .. i end
+                    kept = nil
+                    -- The next collection starts at once and is quick.
+                    collectgarbage('setpause', 10)
+                    collectgarbage('setstepmul', 10000)
+                    collectgarbage()
+                    return loop",
+                )
+                .eval()
+                .unwrap();
+            lua.set_memory_limit(lua.used_memory() + headroom).unwrap();
+            loop_.call::<()>(()).unwrap();
+        }
+    }
+
+    /// Otherwise the compiler would mix up the new trace with the last one.
+    #[cfg(feature = "luajit")]
+    #[test]
+    fn the_compiler_may_exceed_the_limit() {
+        let sandbox = empty_sandbox();
+        let lua = &sandbox.lua;
+        let loop_: LuaFunction = lua
+            .load("return function() local x = 0 for i = 1, 1000 do x = x + i end return x end")
+            .eval()
+            .unwrap();
+        // The call itself needs some memory, but much less than the compiler.
+        let limit = lua.used_memory() + 100;
+        lua.set_memory_limit(limit).unwrap();
+        assert_eq!(loop_.call::<i64>(()).unwrap(), 500_500);
+        assert!(lua.used_memory() > limit);
+    }
+
+    /// The compiler refers to the coroutine until the next instruction. Without
+    /// `sandbox.lua`, whose coroutines do not allocate before that.
+    #[test]
+    fn a_coroutine_can_run_out_of_memory_while_it_is_being_compiled() {
+        let bytes = PluginLimits::default().memory_bytes();
+        let _limit; // Dropped after `lua`.
+        let lua = Lua::new_with(libraries(), LuaOptions::default()).unwrap();
+        _limit = MemoryLimit::new(&lua, bytes).unwrap();
+        let mut failures = 0;
+        let fill = "t = { t } ".repeat(200);
+        // Compilation starts after about 56 iterations.
+        for (iterations, headroom) in (50..70).flat_map(|i| (1..20).map(move |h| (i, h * 250))) {
+            let coroutine: LuaFunction = lua
+                .load(format!(
+                    "return coroutine.wrap(function()
+                        local t
+                        for i = 1, 1000 do
+                            if i == {iterations} then {fill} end
+                        end
+                    end)"
+                ))
+                .eval()
+                .unwrap();
+            // Not enough for the tables, and then not for the message either.
+            lua.set_memory_limit(lua.used_memory() + headroom).unwrap();
+            if let Err(e) = coroutine.call::<()>(()) {
+                assert!(e.to_string().contains("not enough memory"), "{e}");
+                failures += 1;
+            }
+            lua.set_memory_limit(bytes).unwrap();
+        }
+        assert!(failures > 100, "{failures}");
+    }
+
+    #[test]
+    fn variables_survive_running_out_of_memory_in_compiled_code() {
+        let sandbox = empty_sandbox();
+        let lua = &sandbox.lua;
+        let (work, check): (LuaFunction, LuaFunction) = lua
+            .load(
+                "local get
+                return function()
+                    local p, last, n = { a = 0, b = 0 }, 0, 0
+                    get = function() return p, last end
+                    for i = 1, 1000 do
+                        last = i
+                        p = { a = i, b = i }
+                        if i % 3 == 0 then n = n + 1 end
+                    end
+                end, function()
+                    local p, last = get()
+                    return p.a == last or p.a == last - 1
+                end",
+            )
+            .eval()
+            .unwrap();
+        work.call::<()>(()).unwrap();
+        let mut failures = 0;
+        for headroom in (0..2000).step_by(8) {
+            lua.gc_collect().unwrap();
+            lua.set_memory_limit(lua.used_memory() + headroom).unwrap();
+            failures += u32::from(work.call::<()>(()).is_err());
+            lua.set_memory_limit(sandbox.limits.memory_bytes()).unwrap();
+            assert!(check.call::<bool>(()).unwrap(), "{headroom}");
+        }
+        assert!(failures > 10, "{failures}");
     }
 }

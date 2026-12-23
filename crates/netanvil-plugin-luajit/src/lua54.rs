@@ -17,6 +17,16 @@ pub(crate) fn libraries() -> StdLib {
 
 pub(crate) const NUL_ENDS_PATTERN: bool = false;
 
+/// The memory limit. Lua 5.4 copes with allocations that fail.
+pub(crate) struct MemoryLimit;
+
+impl MemoryLimit {
+    pub(crate) fn new(lua: &Lua, bytes: usize) -> LuaResult<Box<Self>> {
+        lua.set_memory_limit(bytes)?;
+        Ok(Box::new(Self))
+    }
+}
+
 /// Instructions between two looks at the time.
 const INTERVAL: c_int = 1000;
 

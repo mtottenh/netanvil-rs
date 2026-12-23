@@ -444,6 +444,34 @@ fn memory_is_limited() {
     );
 }
 
+/// Each time with garbage of a different kind and size.
+#[test]
+fn running_out_of_memory_does_not_last() {
+    let script = "local calls = 0
+        local hoards = {
+            function() local t = {} for i = 1, 1e9 do t['k' .. i] = i * 1.5 end end,
+            function() local t = {} while true do t = { t, {} } end end,
+            function() local t = {} for i = 1, 1e9 do t[i] = i .. 'x' end end,
+        }
+        function generate()
+            calls = calls + 1
+            if calls % 4 ~= 0 then hoards[calls % 4]() end
+            return { method = 'GET', url = 'http://a/' .. calls }
+        end";
+    let limits = PluginLimits {
+        memory_mb: 16,
+        ..PATIENT
+    };
+    let mut generator = load_with(script, limits).unwrap();
+    for _ in 0..10 {
+        for _ in 0..3 {
+            let error = url(&mut generator).unwrap_err();
+            assert!(error.contains("--plugin-memory"), "{error}");
+        }
+        url(&mut generator).unwrap();
+    }
+}
+
 /// The same string in every element takes little memory in Lua.
 #[test]
 fn requests_have_a_size_limit() {

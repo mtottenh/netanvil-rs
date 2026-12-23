@@ -313,7 +313,9 @@ from the test.
 
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the
-	core's share of half the open files limit (*ulimit -n*), at most 4096.
+	core's share of half the open files limit (*ulimit -n*) or of nine tenths
+	of the local ports (_net.ipv4.ip_local_port_range_), whichever is less, at
+	most 4096.
 
 *--udp-loss-timeout* _DURATION_
 	How long a request can count on getting its reply when there is no room

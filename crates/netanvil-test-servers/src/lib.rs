@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use netanvil_topology::{affinity, pin_current_thread, Thread, Topology};
+
 use crate::metrics::{ServerMetricsSummary, WorkerMetrics, WorkerSnapshot};
 use crate::reporter::ReportMode;
 
@@ -39,7 +41,7 @@ pub struct ServerConfig {
     pub send_buf_size: usize,
     /// Number of worker threads (0 = auto-detect, 1 = single-worker default).
     pub num_workers: usize,
-    /// Pin each worker to a CPU core via core_affinity.
+    /// Pin each worker to one of the CPUs that this process may use.
     pub pin_cores: bool,
     /// Optional data pattern to tile across write buffers.
     /// If None, buffers are filled with deterministic PRNG data.
@@ -286,10 +288,12 @@ impl TestServerBuilder {
             .dns_port
             .map(|p| if p == 0 { allocate_udp_port() } else { p });
 
+        // Without affinity on this system, any CPU can be used.
+        let usable = affinity(Thread::Current);
+        let usable = usable.unwrap_or_else(|_| Topology::detect().cpus().clone());
+        let usable: Vec<_> = usable.iter().collect();
         let num_workers = if self.config.num_workers == 0 {
-            core_affinity::get_core_ids()
-                .map(|ids| ids.len())
-                .unwrap_or(1)
+            usable.len()
         } else {
             self.config.num_workers
         };
@@ -308,13 +312,14 @@ impl TestServerBuilder {
             let ready_tx = ready_tx.clone();
             let worker_metrics = worker_metrics_arc.clone();
 
+            let cpu = usable.get(i).copied();
             let thread = std::thread::Builder::new()
                 .name(format!("test-server-{}", i))
                 .spawn(move || {
                     if config.pin_cores {
-                        let core = core_affinity::CoreId { id: i };
-                        if !core_affinity::set_for_current(core) {
-                            tracing::debug!(worker = i, "failed to pin test server worker");
+                        // More workers than CPUs are not pinned.
+                        if let Some(Err(e)) = cpu.map(pin_current_thread) {
+                            tracing::debug!(worker = i, "failed to pin test server worker: {e}");
                         }
                     }
 
@@ -439,8 +444,7 @@ impl TestServerBuilder {
                         while !shutdown.load(Ordering::Relaxed) {
                             compio::time::sleep(Duration::from_millis(100)).await;
                         }
-                        // Give handlers time to finish current operation
-                        compio::time::sleep(Duration::from_millis(200)).await;
+                        compio::time::sleep(SHUTDOWN_GRACE).await;
                     });
                 })
                 .expect("failed to spawn test server worker");
@@ -517,6 +521,14 @@ fn bind_udp_reuse_port(addr: SocketAddr, buf_size: usize) -> std::io::Result<std
     socket.bind(&addr.into())?;
     Ok(socket.into())
 }
+
+/// How long a server's runtime keeps running after it was told to stop.
+///
+/// A cancelled receive holds its socket until the runtime has polled again, and
+/// a client task holds its own until it next looks at the shutdown flag. A task
+/// that takes longer than this to do so, because a long latency was requested,
+/// still leaks its socket.
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 /// How often a server loop that waits for input checks whether to stop.
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);

@@ -9,6 +9,7 @@ description = "Turns a TestConfig into a running netanvil-rs load test"
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
+netanvil-topology = { workspace = true }
 netanvil-net = { workspace = true }
 netanvil-http = { workspace = true }
 netanvil-tcp = { workspace = true }
@@ -22,6 +23,7 @@ netanvil-plugin-v8 = { workspace = true, optional = true }
 http = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [features]
 # JavaScript plugins. Off by default because V8 is large and slow to build.
@@ -33,6 +35,7 @@ arrow-ipc = "58"
 compio = { workspace = true }
 libc = { workspace = true }
 netanvil-test-servers = { workspace = true }
+netanvil-topology = { workspace = true, features = ["testing"] }
 postcard = { version = "1", features = ["use-std"] }
 serde_json = { workspace = true }
 tempfile = "3"

@@ -215,6 +215,29 @@ mod tests {
         }
     }
 
+    /// Drops go on after the last tick.
+    #[test]
+    fn the_final_counters_are_those_of_the_result() {
+        let state = SharedState::new();
+        state.update_from_progress(&progress());
+        let mut result = TestResult {
+            total_requests: 9600,
+            packets_sent: 9700,
+            ..Default::default()
+        };
+        result.counts.requests = 9600;
+        result.saturation.backpressure_drops = 75;
+        state.complete(&result);
+        let body = crate::handlers::build_prometheus_body(&state);
+        for line in [
+            "netanvil_requests_total 9600",
+            "netanvil_backpressure_drops_total 75",
+        ] {
+            assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
+        }
+        assert_eq!(state.get_status().state, "completed");
+    }
+
     #[test]
     fn what_was_not_measured_is_missing() {
         let state = SharedState::new();

@@ -45,6 +45,8 @@ pub struct MetricsSnapshot {
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
     pub total_delay_count_over_1ms: u64,
+    /// When the worker started its latest request of this window.
+    pub last_start: Option<Instant>,
     /// Distributions of the tracked response headers (e.g., X-Cache hit/miss).
     pub header_counts: HeaderCounts,
     /// HDR histogram of response sizes (bytes).

@@ -1,33 +1,67 @@
 //! Choosing and checking the components of a test.
 
+use std::cell::OnceCell;
+use std::rc::Rc;
+
 use http::HeaderName;
+use netanvil_core::placement::CoreLayout;
 use netanvil_core::{
     EventRecorderFactory, GenericGeneratorFactory, GenericTestBuilder, GenericTransformerFactory,
-    HealthCounters, TestResult,
+    HealthCounters, LayoutCallback, TestResult,
 };
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
 use netanvil_plugin::PluginSpec;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionPolicy, EventLogOutput, NetAnvilError, Protocol, ProtocolConfig, RequestExecutor,
-    RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
+    ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
+    RequestExecutor, RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
 };
 
+use crate::machine::Machine;
 use crate::plugin;
+use crate::preflight;
+use crate::servers::Destinations;
+use crate::watch::Watch;
 use crate::Hooks;
 
 /// Limit per core and target for TCP and Redis when none is configured.
 const DEFAULT_MAX_CONNECTIONS: usize = 100;
 
+type Start = Box<dyn FnOnce(Hooks, LayoutCallback) -> Result<TestResult> + Send>;
+
 /// A test that is ready to run.
 pub struct PreparedTest {
-    start: Box<dyn FnOnce(Hooks) -> Result<TestResult> + Send>,
+    start: Start,
+    /// What the machine may not be able to do.
+    warnings: Vec<String>,
+    machine: Machine,
+    /// Missing if they are up to a plugin.
+    destinations: Option<Destinations>,
 }
 
 impl PreparedTest {
+    /// Limits of the machine that the test may run into. They have been logged,
+    /// and will be part of the result.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// Run the test, blocking until it completes.
     pub fn run(self, hooks: Hooks) -> Result<TestResult> {
-        (self.start)(hooks)
+        let watch = Rc::new(OnceCell::new());
+        let started = watch.clone();
+        let machine = self.machine.clone();
+        let on_layout = move |layout: &CoreLayout| {
+            let _ = started.set(Watch::start(machine, layout));
+        };
+        let mut result = (self.start)(hooks, Box::new(on_layout))?;
+        result.warnings = self.warnings;
+        if let Some(watch) = watch.get() {
+            let found = watch.finish(self.destinations.as_ref(), &result);
+            found.iter().for_each(|w| tracing::warn!("{w}"));
+            result.warnings.extend(found);
+        }
+        Ok(result)
     }
 }
 
@@ -35,6 +69,17 @@ impl PreparedTest {
 ///
 /// Blocks on DNS and on reading files.
 pub fn prepare(config: TestConfig) -> Result<PreparedTest> {
+    let load = config.planned_load();
+    prepare_on(&Machine::this(), config, load)
+}
+
+/// Like [`prepare`], on a certain machine and for a node that is going to have
+/// this load. That is not in the configuration if a leader decides about it.
+pub fn prepare_on(
+    machine: &Machine,
+    config: TestConfig,
+    load: PlannedLoad,
+) -> Result<PreparedTest> {
     config.validate()?;
     if let (Some(url), Some(field)) = (&config.external_metrics_url, &config.external_metrics_field)
     {
@@ -50,12 +95,28 @@ pub fn prepare(config: TestConfig) -> Result<PreparedTest> {
         protocol = %config.protocol_kind(),
         scheduler = ?config.scheduler,
         connections = ?config.connections,
+        ?load,
         "preparing test"
     );
-    assemble_for_protocol(config)
+    let destinations = Destinations::of(&config);
+    let workers = workers(&config);
+    let warnings = preflight::check(&config, workers, load, destinations.as_ref(), machine)?;
+    warnings.iter().for_each(|w| tracing::warn!("{w}"));
+    Ok(PreparedTest {
+        start: assemble_for_protocol(machine, config)?,
+        warnings,
+        machine: machine.clone(),
+        destinations,
+    })
 }
 
-fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
+/// UDP sockets per worker, if the configuration has no limit.
+fn socket_budget(machine: &Machine, config: &TestConfig) -> usize {
+    let ports = machine.local_ports().map(|ports| ports.available());
+    netanvil_net::socket_budget(workers(config), ports)
+}
+
+fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start> {
     let timeout = config.request_timeout();
     match config.protocol.clone() {
         None => prepare_http(config),
@@ -102,7 +163,7 @@ fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
                 matching: udp.matching,
                 max_sockets: udp
                     .max_sockets
-                    .unwrap_or_else(|| netanvil_net::socket_budget(workers(&config))),
+                    .unwrap_or_else(|| socket_budget(machine, &config)),
                 loss_timeout: udp.loss_timeout,
                 ..Default::default()
             };
@@ -124,7 +185,7 @@ fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
             let options = dns.clone();
             let executor_config = netanvil_dns::DnsConfig {
                 request_timeout: timeout,
-                max_sockets: netanvil_net::socket_budget(workers(&config)),
+                max_sockets: socket_budget(machine, &config),
                 ..Default::default()
             };
             prepare_socket(
@@ -174,21 +235,16 @@ fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
 /// The workers are pinned by the time they create their executors, and cannot
 /// tell any more how many of them share the limits of the process.
 fn workers(config: &TestConfig) -> usize {
-    netanvil_core::isolation::worker_count(config.num_cores)
+    netanvil_core::placement::worker_count(config.num_cores)
 }
 
 /// Connections per core: to each target, and in total.
-fn connection_limits(config: &TestConfig) -> (usize, usize) {
+pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
     let per_target = config.connections.max_connections_per_core;
-    let per_target = per_target.unwrap_or(DEFAULT_MAX_CONNECTIONS);
-    let total = netanvil_net::connection_budget(workers(config));
-    if per_target > total {
-        tracing::warn!(
-            "max_connections_per_core is {per_target}, but the limit on open files only allows \
-             {total} connections per core; raise it with ulimit -n"
-        );
-    }
-    (per_target, total)
+    (
+        per_target.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+        netanvil_net::connection_budget(workers(config)),
+    )
 }
 
 /// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for
@@ -199,7 +255,7 @@ fn prepare_socket<S, G, T, E>(
     native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
     transformer: impl Fn() -> T + Send + Sync + 'static,
     executor: impl Fn() -> E + Send + Sync + 'static,
-) -> Result<PreparedTest>
+) -> Result<Start>
 where
     S: PluginSpec,
     G: RequestGenerator<Spec = S> + 'static,
@@ -236,7 +292,7 @@ fn tls_settings(config: &TestConfig) -> TlsClientConfig {
     tls
 }
 
-fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
+fn prepare_http(config: TestConfig) -> Result<Start> {
     let mut capture = capture_for_metrics(&config);
     let generators = match &config.plugin {
         Some(plugin) => {
@@ -326,7 +382,7 @@ fn assemble<E, F>(
     executor: F,
     generators: GenericGeneratorFactory<E::Spec>,
     transformers: GenericTransformerFactory<E::Spec>,
-) -> Result<PreparedTest>
+) -> Result<Start>
 where
     E: RequestExecutor + 'static,
     F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
@@ -341,43 +397,42 @@ where
         })?;
     }
 
-    Ok(PreparedTest {
-        start: Box::new(move |hooks| {
-            let recorder = hooks.event_recorder.or_else(|| {
-                let log = config.event_log.as_ref()?;
-                Some(event_log(log, protocol, config.error_status_threshold))
-            });
-            let mut builder = GenericTestBuilder::new(config, executor, generators, transformers);
-            if let Some(callback) = hooks.on_progress {
-                builder = builder.on_progress(callback);
-            }
-            if let Some(commands) = hooks.commands {
-                builder = builder.external_commands(commands);
-            }
-            if let Some(source) = hooks.pushed_signals {
-                builder = builder.pushed_signal_source(source);
-            }
-            if let Some(factory) = recorder {
-                builder = builder.event_recorder_factory(factory);
-            }
-            if let Some(tx) = hooks.ready {
-                builder = builder.ready_signal(tx);
-            }
-            if let Some(rx) = hooks.start_gate {
-                builder = builder.start_gate(rx);
-            }
-            if let Some(permit) = hooks.send_permit {
-                builder = builder.send_permit(permit);
-            }
-            if let Some(callback) = hooks.on_window {
-                builder = builder.on_window(callback);
-            }
-            if let Some(callback) = hooks.on_drain {
-                builder = builder.on_drain(callback);
-            }
-            builder.run()
-        }),
-    })
+    Ok(Box::new(move |hooks, on_layout| {
+        let recorder = hooks.event_recorder.or_else(|| {
+            let log = config.event_log.as_ref()?;
+            Some(event_log(log, protocol, config.error_status_threshold))
+        });
+        let mut builder = GenericTestBuilder::new(config, executor, generators, transformers)
+            .on_layout(on_layout);
+        if let Some(callback) = hooks.on_progress {
+            builder = builder.on_progress(callback);
+        }
+        if let Some(commands) = hooks.commands {
+            builder = builder.external_commands(commands);
+        }
+        if let Some(source) = hooks.pushed_signals {
+            builder = builder.pushed_signal_source(source);
+        }
+        if let Some(factory) = recorder {
+            builder = builder.event_recorder_factory(factory);
+        }
+        if let Some(tx) = hooks.ready {
+            builder = builder.ready_signal(tx);
+        }
+        if let Some(rx) = hooks.start_gate {
+            builder = builder.start_gate(rx);
+        }
+        if let Some(permit) = hooks.send_permit {
+            builder = builder.send_permit(permit);
+        }
+        if let Some(callback) = hooks.on_window {
+            builder = builder.on_window(callback);
+        }
+        if let Some(callback) = hooks.on_drain {
+            builder = builder.on_drain(callback);
+        }
+        builder.run()
+    }))
 }
 
 /// Created when the test starts because timestamps are relative to an anchor.

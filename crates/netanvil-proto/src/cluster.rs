@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
-use netanvil_types::{NodeInfo, SaturationInfo, TestConfig};
+use netanvil_types::{NodeInfo, PacketCounterDeltas, SaturationInfo, TestConfig};
 use serde::{Deserialize, Serialize};
 
 /// Version of the messages in this module. Raise it with every change that an
@@ -334,6 +334,9 @@ pub struct NodeResult {
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,
+    /// What became of datagrams, in UDP and DNS tests.
+    #[serde(default)]
+    pub packets: PacketCounterDeltas,
     pub histograms: LatencyHistograms,
     /// Over the whole test.
     pub saturation: SaturationInfo,

@@ -130,9 +130,7 @@ mod tests {
             saturation: Default::default(),
             total_bytes_sent: 0,
             total_bytes_received: 0,
-            packets_sent: 0,
-            packets_received: 0,
-            packets_lost: 0,
+            packets: Default::default(),
             total_timeouts: 0,
             total_generator_errors: 0,
         });

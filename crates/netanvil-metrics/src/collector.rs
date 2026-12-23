@@ -448,6 +448,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             packets_sent: pkt_deltas.sent,
             packets_received: pkt_deltas.received,
             packets_lost: pkt_deltas.lost,
+            packets_given_up: pkt_deltas.given_up,
             timeout_count: self.timeout_count.get(),
             generator_errors: self.generator_errors.take(),
             // Stamped by the I/O worker before sending

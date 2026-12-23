@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
-use netanvil_types::SaturationInfo;
+use netanvil_types::{LossRange, PacketCounterDeltas, SaturationInfo};
 use serde::Serialize;
 
 /// Final test results returned after a load test completes.
@@ -59,6 +59,14 @@ pub struct TestResult {
     /// include datagrams nobody expected a reply to, or that a test without a
     /// drain left unanswered.
     pub packets_lost: u64,
+    /// Datagrams the client stopped waiting for before that, to send others.
+    /// Whether they would have been answered is not known. Each of these
+    /// requests is an error of the client.
+    pub packets_given_up: u64,
+    /// The fraction of datagrams without a reply, among those that were
+    /// answered, lost or given up. `None` if there are none, as in tests of
+    /// other protocols.
+    pub packet_loss: Option<LossRange>,
     pub request_rate: f64,
     pub error_rate: f64,
     /// Total bytes sent across all cores.
@@ -77,6 +85,16 @@ pub struct TestResult {
 }
 
 impl TestResult {
+    /// The packet counters in one piece.
+    pub fn packets(&self) -> PacketCounterDeltas {
+        PacketCounterDeltas {
+            sent: self.packets_sent,
+            received: self.packets_received,
+            lost: self.packets_lost,
+            given_up: self.packets_given_up,
+        }
+    }
+
     /// The generator failed every time, so the target was never involved.
     pub(crate) fn generated_nothing(&self) -> bool {
         self.generator_errors > 0
@@ -84,15 +102,6 @@ impl TestResult {
             && self.abandoned_requests == 0
             && self.saturation.in_flight_drops == 0
             && self.saturation.backpressure_drops == 0
-    }
-}
-
-impl TestResult {
-    /// The fraction of datagrams that got no reply, among those with a known
-    /// outcome. `None` if there are none, as in tests of other protocols.
-    pub fn packet_loss(&self) -> Option<f64> {
-        let settled = self.packets_received + self.packets_lost;
-        (settled > 0).then(|| self.packets_lost as f64 / settled as f64)
     }
 }
 

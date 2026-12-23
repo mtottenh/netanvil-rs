@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
+use serde::{Deserialize, Serialize};
 
 /// Per-core metrics snapshot. Sent from worker to coordinator.
 /// Contains an HDR histogram and counters for a time window.
@@ -83,6 +84,9 @@ pub struct MetricsSnapshot {
     /// Protocol-level messages declared lost (sent but no response observed
     /// within the tracking window).
     pub packets_lost: u64,
+    /// Protocol-level messages the client stopped waiting for too early to
+    /// tell whether a response would have come.
+    pub packets_given_up: u64,
     /// Requests that completed due to timeout. Tracked separately from
     /// total_errors because timeout "latency" should not be in the histogram.
     pub timeout_count: u64,
@@ -117,11 +121,70 @@ impl MetricsSnapshot {
 ///
 /// Returned by [`PacketCounterSource::take_packet_deltas()`] for protocols
 /// that track packet-level statistics (UDP loss, TCP retransmits, etc.).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketCounterDeltas {
     pub sent: u64,
     pub received: u64,
     pub lost: u64,
+    /// The client stopped waiting too early to tell whether these are lost.
+    pub given_up: u64,
+}
+
+impl PacketCounterDeltas {
+    /// The fraction of messages that got no response, among those that were
+    /// answered, lost or given up. `None` if there are none, as in tests of
+    /// other protocols.
+    pub fn loss(&self) -> Option<LossRange> {
+        let ended = self.received + self.lost + self.given_up;
+        let share = |n: u64| n as f64 / ended as f64;
+        (ended > 0).then(|| LossRange {
+            min: share(self.lost),
+            max: share(self.lost + self.given_up),
+        })
+    }
+
+    /// [`loss`](Self::loss) for people, with the numbers it is based on.
+    pub fn describe_loss(&self) -> Option<String> {
+        let loss = self.loss()?;
+        let ended = self.received + self.lost + self.given_up;
+        let mut text = format!("{loss} ({} of {ended} datagrams got no reply", self.lost);
+        if self.given_up > 0 {
+            text += &format!("; gave up early on {}", self.given_up);
+        }
+        Some(text + ")")
+    }
+}
+
+impl std::ops::AddAssign for PacketCounterDeltas {
+    fn add_assign(&mut self, other: Self) {
+        self.sent += other.sent;
+        self.received += other.received;
+        self.lost += other.lost;
+        self.given_up += other.given_up;
+    }
+}
+
+/// Bounds of a packet loss ratio. They differ if the client gave up on
+/// messages that may or may not have been answered later.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LossRange {
+    /// If all messages that were given up would have been answered.
+    pub min: f64,
+    /// If none of them would.
+    pub max: f64,
+}
+
+impl std::fmt::Display for LossRange {
+    /// As a percentage, or two if they do not round to the same number.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let percent = |ratio: f64| format!("{:.2}%", ratio * 100.0);
+        let (min, max) = (percent(self.min), percent(self.max));
+        if min == max {
+            write!(f, "{min}")
+        } else {
+            write!(f, "{min} to {max}")
+        }
+    }
 }
 
 /// Accumulator for a single numeric signal extracted from response headers.

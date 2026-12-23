@@ -218,6 +218,7 @@ fn node_result(r: &TestResult) -> NodeResult {
             bytes_received: r.total_bytes_received,
         },
         abandoned_requests: r.abandoned_requests,
+        packets: r.packets(),
         histograms: r.histograms.clone(),
         saturation: r.saturation.clone(),
     }

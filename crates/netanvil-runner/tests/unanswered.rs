@@ -217,7 +217,7 @@ fn a_silent_stream_server_shows_up_in_the_result() {
 
         let result = result_of(config.clone());
         assert_eq!((result.total_requests, result.abandoned_requests), (0, 100));
-        assert_eq!(result.packet_loss(), None);
+        assert_eq!(result.packet_loss, None);
         assert_summary_says(&result, "Abandoned:            100");
 
         let result = result_of(with_timeout(config));

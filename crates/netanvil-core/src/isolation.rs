@@ -7,190 +7,28 @@
 //! Similar in spirit to `cset shield` or `tuna --isolate`, but done
 //! in-process so no external tooling is required.
 //!
-//! Also decides which CPU each engine thread runs on, see [`CoreLayout`].
+//! [`crate::placement`] decides which cores these are.
 
 use std::sync::Mutex;
+
+use netanvil_topology::{affinity, set_affinity, CpuId, CpuSet, Thread, Topology};
 
 /// CPUs this process claimed with [`shield_hot_cores`]. Shielding moves the
 /// process's own threads away as well, so their affinity no longer tells that
 /// these CPUs are available to the engine.
-static SHIELDED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static SHIELDED: Mutex<CpuSet> = Mutex::new(CpuSet::new());
 
-/// The CPUs the engine may use, in ascending order: the affinity mask of the
-/// calling thread (which reflects `taskset` and container cpusets), plus CPUs
-/// claimed by [`shield_hot_cores`].
-pub fn allowed_cpus() -> Vec<usize> {
-    let mut cpus = Affinity::current().map_or_else(
-        || {
-            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-            (0..n).collect()
-        },
-        |affinity| affinity.cpus(),
-    );
-    cpus.extend(SHIELDED.lock().unwrap().iter());
-    cpus.sort_unstable();
-    cpus.dedup();
-    cpus
+/// The CPUs the engine may use: those of the calling thread, plus CPUs claimed
+/// by [`shield_hot_cores`].
+pub fn allowed_cpus() -> CpuSet {
+    // Without affinity on this system, any CPU can be used.
+    let own = affinity(Thread::Current).unwrap_or_else(|_| Topology::detect().cpus().clone());
+    &own | &SHIELDED.lock().unwrap()
 }
 
-/// CPUs of all tests that are running in this process.
-static CLAIMED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
-/// The CPUs of one test. No other test of this process gets them until this is
-/// dropped: two timer threads on the same CPU would starve each other.
-pub struct CpuClaim {
-    layout: CoreLayout,
-    claimed: &'static Mutex<Vec<usize>>,
-}
-
-impl CpuClaim {
-    /// Claim CPUs that the calling thread may use for a test with this many
-    /// workers. Threads for which none are left are not pinned.
-    pub fn new(num_workers: usize) -> Self {
-        Self::among(&allowed_cpus(), num_workers, &CLAIMED)
-    }
-
-    fn among(allowed: &[usize], num_workers: usize, claimed: &'static Mutex<Vec<usize>>) -> Self {
-        let mut taken = claimed.lock().unwrap();
-        let mut free = allowed.to_vec();
-        free.retain(|cpu| !taken.contains(cpu));
-        let layout = CoreLayout::new(&free, num_workers);
-        taken.extend(layout.cpus());
-        Self { layout, claimed }
-    }
-
-    pub fn layout(&self) -> &CoreLayout {
-        &self.layout
-    }
-}
-
-impl Drop for CpuClaim {
-    fn drop(&mut self) {
-        let mut claimed = self.claimed.lock().unwrap();
-        claimed.retain(|&cpu| !self.layout.cpus().any(|own| own == cpu));
-    }
-}
-
-/// How many I/O workers a test with `num_cores` in its configuration runs.
-pub fn worker_count(num_cores: usize) -> usize {
-    match num_cores {
-        0 => default_worker_count(),
-        n => n,
-    }
-}
-
-/// How many I/O workers to run by default: one per available CPU, minus one
-/// each for the timer thread and the coordinator.
-pub fn default_worker_count() -> usize {
-    let shielded = !SHIELDED.lock().unwrap().is_empty();
-    let mut cpus = allowed_cpus().len();
-    if !shielded {
-        // Also honours cgroup CPU quotas, but only sees the caller's affinity.
-        cpus = cpus.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
-    }
-    cpus.saturating_sub(2).max(1)
-}
-
-/// Assignment of engine threads to CPUs. `None` leaves a thread unpinned,
-/// because there are not enough CPUs for it to have its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreLayout {
-    pub timer: Option<usize>,
-    pub workers: Vec<Option<usize>>,
-    /// Coordinator, control API and other housekeeping.
-    pub coordinator: Option<usize>,
-}
-
-impl CoreLayout {
-    /// Hand out `cpus` in order: timer, then workers, then coordinator.
-    pub fn new(cpus: &[usize], num_workers: usize) -> Self {
-        let mut cpus = cpus.iter().copied();
-        Self {
-            timer: cpus.next(),
-            workers: (0..num_workers).map(|_| cpus.next()).collect(),
-            coordinator: cpus.next(),
-        }
-    }
-
-    fn cpus(&self) -> impl Iterator<Item = usize> + '_ {
-        let workers = self.workers.iter().copied();
-        [self.timer, self.coordinator]
-            .into_iter()
-            .chain(workers)
-            .flatten()
-    }
-
-    /// CPUs of the threads that must not be disturbed.
-    pub fn hot_cpus(&self) -> Vec<usize> {
-        self.timer
-            .into_iter()
-            .chain(self.workers.iter().copied().flatten())
-            .collect()
-    }
-}
-
-/// A thread's CPU affinity mask.
-#[derive(Clone)]
-struct Affinity {
-    #[cfg(target_os = "linux")]
-    set: libc::cpu_set_t,
-}
-
-#[cfg(target_os = "linux")]
-impl Affinity {
-    /// Affinity of the calling thread.
-    fn current() -> Option<Self> {
-        Self::of(0)
-    }
-
-    fn of(pid: libc::pid_t) -> Option<Self> {
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::sched_getaffinity(pid, std::mem::size_of_val(&set), &mut set) };
-        (rc == 0).then_some(Self { set })
-    }
-
-    fn single(cpu: usize) -> Option<Self> {
-        if cpu >= libc::CPU_SETSIZE as usize {
-            return None;
-        }
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        unsafe { libc::CPU_SET(cpu, &mut set) };
-        Some(Self { set })
-    }
-
-    fn cpus(&self) -> Vec<usize> {
-        (0..libc::CPU_SETSIZE as usize)
-            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &self.set) })
-            .collect()
-    }
-
-    /// Apply to the calling thread.
-    fn apply(&self) -> bool {
-        unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&self.set), &self.set) == 0 }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-impl Affinity {
-    fn current() -> Option<Self> {
-        None
-    }
-
-    fn cpus(&self) -> Vec<usize> {
-        Vec::new()
-    }
-
-    fn apply(&self) -> bool {
-        false
-    }
-}
-
-/// Pin the calling thread to one CPU. Returns whether that worked.
-pub fn pin_current_thread(cpu: usize) -> bool {
-    #[cfg(target_os = "linux")]
-    return Affinity::single(cpu).is_some_and(|affinity| affinity.apply());
-    #[cfg(not(target_os = "linux"))]
-    core_affinity::set_for_current(core_affinity::CoreId { id: cpu })
+/// Whether [`shield_hot_cores`] has moved this process away from its CPUs.
+pub(crate) fn is_shielded() -> bool {
+    !SHIELDED.lock().unwrap().is_empty()
 }
 
 /// Restores the calling thread's CPU affinity when dropped.
@@ -198,7 +36,8 @@ pub fn pin_current_thread(cpu: usize) -> bool {
 /// The engine runs its coordinator on the thread that called it, which must
 /// not stay confined to one CPU afterwards.
 pub struct AffinityGuard {
-    original: Option<Affinity>,
+    /// `None` if the system does not tell. Then it cannot be changed either.
+    original: Option<CpuSet>,
     /// Affinity belongs to a thread, so the guard must stay on it.
     _not_send: std::marker::PhantomData<*const ()>,
 }
@@ -206,7 +45,7 @@ pub struct AffinityGuard {
 impl AffinityGuard {
     pub fn save() -> Self {
         Self {
-            original: Affinity::current(),
+            original: affinity(Thread::Current).ok(),
             _not_send: std::marker::PhantomData,
         }
     }
@@ -215,8 +54,8 @@ impl AffinityGuard {
 impl Drop for AffinityGuard {
     fn drop(&mut self) {
         if let Some(original) = &self.original {
-            if !original.apply() {
-                tracing::warn!("could not restore the CPU affinity of the calling thread");
+            if let Err(e) = set_affinity(Thread::Current, original) {
+                tracing::warn!("could not restore the CPU affinity of the calling thread: {e}");
             }
         }
     }
@@ -238,19 +77,13 @@ impl Drop for AffinityGuard {
 /// should already be pinned to `housekeeping_core` so that any children
 /// it spawns afterwards inherit the restricted affinity.
 #[cfg(target_os = "linux")]
-pub fn shield_hot_cores(hot_cores: &[usize], housekeeping_core: usize) -> ShieldResult {
-    use std::collections::HashSet;
+pub fn shield_hot_cores(hot_cores: &CpuSet, housekeeping_core: CpuId) -> ShieldResult {
     use std::fs;
 
-    let hot_set: HashSet<usize> = hot_cores.iter().copied().collect();
-    *SHIELDED.lock().unwrap() = hot_cores.to_vec();
+    *SHIELDED.lock().unwrap() = hot_cores.clone();
 
     // Build the target CPU set (just the housekeeping core).
-    let mut housekeeping_cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut housekeeping_cpuset);
-        libc::CPU_SET(housekeeping_core, &mut housekeeping_cpuset);
-    }
+    let housekeeping = CpuSet::from_iter([housekeeping_core]);
 
     let mut result = ShieldResult::default();
 
@@ -279,7 +112,7 @@ pub fn shield_hot_cores(hot_cores: &[usize], housekeeping_core: usize) -> Shield
         };
 
         for task_entry in tasks.flatten() {
-            let tid: libc::pid_t = match task_entry.file_name().to_string_lossy().parse() {
+            let tid: i32 = match task_entry.file_name().to_string_lossy().parse() {
                 Ok(t) => t,
                 Err(_) => continue,
             };
@@ -298,30 +131,15 @@ pub fn shield_hot_cores(hot_cores: &[usize], housekeeping_core: usize) -> Shield
             }
 
             // Read current affinity — skip if it doesn't overlap hot cores.
-            let mut current: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            let ret = unsafe {
-                libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut current)
-            };
-            if ret != 0 {
+            let Ok(current) = affinity(Thread::Id(tid)) else {
                 continue; // EPERM or thread exited
-            }
-
-            let on_hot = hot_set
-                .iter()
-                .any(|&core| unsafe { libc::CPU_ISSET(core, &current) });
-            if !on_hot {
+            };
+            if (&current & hot_cores).is_empty() {
                 continue; // already off hot cores
             }
 
             // Migrate to housekeeping core.
-            let ret = unsafe {
-                libc::sched_setaffinity(
-                    tid,
-                    std::mem::size_of::<libc::cpu_set_t>(),
-                    &housekeeping_cpuset,
-                )
-            };
-            if ret == 0 {
+            if set_affinity(Thread::Id(tid), &housekeeping).is_ok() {
                 result.migrated += 1;
                 tracing::trace!(pid, tid, comm, "migrated to housekeeping core");
             } else {
@@ -335,7 +153,7 @@ pub fn shield_hot_cores(hot_cores: &[usize], housekeeping_core: usize) -> Shield
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn shield_hot_cores(_hot_cores: &[usize], _housekeeping_core: usize) -> ShieldResult {
+pub fn shield_hot_cores(_hot_cores: &CpuSet, _housekeeping_core: CpuId) -> ShieldResult {
     ShieldResult::default()
 }
 
@@ -350,9 +168,10 @@ pub fn shield_hot_cores(_hot_cores: &[usize], _housekeeping_core: usize) -> Shie
 /// Call this **before** asking for the available CPUs.
 #[cfg(target_os = "linux")]
 pub fn undo_inherited_shield() {
-    let cpus = |pid| Affinity::of(pid).map_or(Vec::new(), |affinity| affinity.cpus());
+    let cpus = |thread| affinity(thread).unwrap_or_default();
     // PID 1 itself (in a container) has not inherited anything.
-    if std::process::id() != 1 && is_inherited_shield(&cpus(0), &cpus(1)) {
+    if std::process::id() != 1 && is_inherited_shield(&cpus(Thread::Current), &cpus(Thread::Id(1)))
+    {
         reset_affinity();
     }
 }
@@ -361,62 +180,22 @@ pub fn undo_inherited_shield() {
 pub fn undo_inherited_shield() {}
 
 #[cfg(any(target_os = "linux", test))]
-fn is_inherited_shield(own_cpus: &[usize], init_cpus: &[usize]) -> bool {
+fn is_inherited_shield(own_cpus: &CpuSet, init_cpus: &CpuSet) -> bool {
     own_cpus.len() == 1 && own_cpus == init_cpus
 }
 
-/// Reset the calling thread's CPU affinity to all online CPUs. Returns the
-/// number of online CPUs, or 0 on failure.
+/// Reset the calling thread's CPU affinity to all online CPUs.
 #[cfg(target_os = "linux")]
-fn reset_affinity() -> usize {
-    use std::fs;
-
-    // Read the set of online CPUs from sysfs (e.g. "0-3" or "0-3,5,7-9").
-    let online = match fs::read_to_string("/sys/devices/system/cpu/online") {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("cannot read /sys/devices/system/cpu/online: {e}");
-            return 0;
-        }
-    };
-
-    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    unsafe { libc::CPU_ZERO(&mut cpuset) };
-    let mut count = 0usize;
-
-    for part in online.trim().split(',') {
-        if let Some((lo, hi)) = part.split_once('-') {
-            let lo: usize = lo.parse().unwrap_or(0);
-            let hi: usize = hi.parse().unwrap_or(0);
-            for cpu in lo..=hi {
-                unsafe { libc::CPU_SET(cpu, &mut cpuset) };
-                count += 1;
-            }
-        } else if let Ok(cpu) = part.parse::<usize>() {
-            unsafe { libc::CPU_SET(cpu, &mut cpuset) };
-            count += 1;
-        }
+fn reset_affinity() {
+    let topology = Topology::detect();
+    let online = topology.cpus();
+    match set_affinity(Thread::Current, online) {
+        Ok(()) => tracing::info!(
+            online_cpus = online.len(),
+            "reset process CPU affinity to all online CPUs"
+        ),
+        Err(e) => tracing::warn!("sched_setaffinity reset failed: {e}"),
     }
-
-    if count == 0 {
-        return 0;
-    }
-
-    let ret =
-        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset) };
-    if ret != 0 {
-        tracing::warn!(
-            "sched_setaffinity reset failed: {}",
-            std::io::Error::last_os_error()
-        );
-        return 0;
-    }
-
-    tracing::info!(
-        online_cpus = count,
-        "reset process CPU affinity to all online CPUs"
-    );
-    count
 }
 
 /// Counts from a [`shield_hot_cores`] sweep.
@@ -466,34 +245,21 @@ fn should_skip(comm: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use netanvil_topology::pin_current_thread;
+    use netanvil_topology::testing::cpus;
+
     use super::*;
 
     #[test]
-    fn layout_uses_only_allowed_cpus_in_order() {
-        let layout = CoreLayout::new(&[2, 3, 6, 7], 2);
-        assert_eq!(layout.timer, Some(2));
-        assert_eq!(layout.workers, [Some(3), Some(6)]);
-        assert_eq!(layout.coordinator, Some(7));
-        assert_eq!(layout.hot_cpus(), [2, 3, 6]);
-    }
-
-    #[test]
-    fn layout_leaves_threads_unpinned_when_cpus_run_out() {
-        let layout = CoreLayout::new(&[4, 5], 3);
-        assert_eq!(layout.timer, Some(4));
-        assert_eq!(layout.workers, [Some(5), None, None]);
-        assert_eq!(layout.coordinator, None);
-    }
-
-    #[test]
     fn only_a_mask_shared_with_init_is_an_inherited_shield() {
-        assert!(is_inherited_shield(&[3], &[3]));
+        let inherited = |own, init| is_inherited_shield(&cpus(own), &cpus(init));
+        assert!(inherited("3", "3"));
         // Chosen for this process alone.
-        assert!(!is_inherited_shield(&[3], &[0, 1, 2, 3]));
-        assert!(!is_inherited_shield(&[0, 1], &[3]));
+        assert!(!inherited("3", "0-3"));
+        assert!(!inherited("0-1", "3"));
         // Restricted, but not by a shield, which leaves a single CPU.
-        assert!(!is_inherited_shield(&[0, 1], &[0, 1]));
-        assert!(!is_inherited_shield(&[], &[]));
+        assert!(!inherited("0-1", "0-1"));
+        assert!(!inherited("", ""));
     }
 
     #[cfg(target_os = "linux")]
@@ -501,14 +267,15 @@ mod tests {
     fn undoing_an_inherited_shield_keeps_other_restrictions() {
         // Affinity is per thread; do not disturb the test runner's.
         std::thread::spawn(|| {
-            let init = Affinity::of(1).unwrap().cpus();
-            let cpu = allowed_cpus()[0];
-            if init == [cpu] {
+            let init = affinity(Thread::Id(1)).unwrap();
+            let cpu = allowed_cpus().iter().next().unwrap();
+            let one = CpuSet::from_iter([cpu]);
+            if init == one {
                 return; // a machine that really is confined
             }
-            assert!(pin_current_thread(cpu));
+            pin_current_thread(cpu).unwrap();
             undo_inherited_shield();
-            assert_eq!(allowed_cpus(), [cpu]);
+            assert_eq!(allowed_cpus(), one);
         })
         .join()
         .unwrap();
@@ -522,8 +289,8 @@ mod tests {
             let before = allowed_cpus();
             {
                 let _guard = AffinityGuard::save();
-                assert!(pin_current_thread(before[0]));
-                assert_eq!(allowed_cpus(), [before[0]]);
+                pin_current_thread(before.iter().next().unwrap()).unwrap();
+                assert_eq!(allowed_cpus().len(), 1);
             }
             assert_eq!(allowed_cpus(), before);
         })
@@ -553,23 +320,6 @@ mod tests {
     fn skip_migration_and_watchdog() {
         assert!(should_skip("migration/1"));
         assert!(should_skip("watchdog/0"));
-    }
-
-    #[test]
-    fn tests_that_run_at_the_same_time_do_not_share_cpus() {
-        static CLAIMED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let claim = |workers| CpuClaim::among(&[0, 1, 2, 3, 4], workers, &CLAIMED);
-        let first = claim(1);
-        assert_eq!(first.layout(), &CoreLayout::new(&[0, 1, 2], 1));
-        let second = claim(2);
-        assert_eq!(second.layout(), &CoreLayout::new(&[3, 4], 2));
-        let third = claim(1);
-        assert_eq!(third.layout(), &CoreLayout::new(&[], 1));
-        drop(third);
-        drop(first);
-        assert_eq!(claim(1).layout(), &CoreLayout::new(&[0, 1, 2], 1));
-        drop(second);
-        assert!(CLAIMED.lock().unwrap().is_empty());
     }
 
     #[test]

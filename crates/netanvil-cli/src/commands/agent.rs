@@ -3,33 +3,27 @@ use anyhow::{Context, Result};
 use netanvil_agent::AgentServer;
 use netanvil_core::isolation::{self, CoreLayout};
 
+use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
 use crate::parsing::parse_millis;
 
-/// Parse a listen address string into a bind address.
-/// Accepts either a bare port ("9090") or addr:port ("10.0.0.2:9090").
-fn parse_listen_addr(listen: &str) -> String {
-    if listen.contains(':') {
-        listen.to_string()
-    } else {
-        format!("0.0.0.0:{listen}")
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     listen: String,
     node_id: Option<String>,
     cores: usize,
-    tls_ca: Option<String>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
     metrics_port: Option<u16>,
-    trusted_san: Vec<String>,
+    access: AgentAccess,
+    metrics_access: MetricsAccess,
+    exposure: Exposure,
     isolate_cpus: bool,
     max_plugin_memory: Option<u32>,
     max_plugin_load_timeout: &str,
     max_plugin_call_timeout: &str,
 ) -> Result<()> {
-    let bind_addr = parse_listen_addr(&listen);
+    let artifact_dir = exposure.artifact_dir()?;
+    let metrics_token = metrics_access.load()?;
+    let has_metrics_token = metrics_token.is_some();
+    let access = access.load(exposure, metrics_token.clone())?;
 
     // Before auto-detecting cores: a previous --isolate-cpus run may have
     // confined PID 1, and therefore this process, to one housekeeping core.
@@ -45,29 +39,25 @@ pub fn run(
         cores
     };
 
-    let mut server = if let (Some(ca), Some(cert), Some(key)) = (tls_ca, tls_cert, tls_key) {
-        let tls = netanvil_types::TlsConfig {
-            ca_cert: ca,
-            cert,
-            key,
-        };
-        tracing::info!(addr = %bind_addr, cores, node_id = node_id.as_deref().unwrap_or("-"), version = crate::VERSION, "starting agent (mTLS)");
-        AgentServer::with_tls(&bind_addr, cores, node_id, &tls)
-            .context(format!("failed to start mTLS agent on {bind_addr}"))?
-    } else {
-        tracing::info!(addr = %bind_addr, cores, node_id = node_id.as_deref().unwrap_or("-"), version = crate::VERSION, "starting agent (plain HTTP)");
-        AgentServer::new(&bind_addr, cores, node_id)
-            .context(format!("failed to start agent on {bind_addr}"))?
-    };
+    tracing::info!(
+        cores,
+        node_id = node_id.as_deref().unwrap_or("-"),
+        version = crate::VERSION,
+        "starting agent"
+    );
+    let mut server = AgentServer::with_access(&listen, cores, node_id, access.clone())
+        .map_err(|e| explain(Kind::Agent, &listen, e))?;
+    announce(Kind::Agent, &listen, server.local_addr()?, &access);
 
     if let Some(port) = metrics_port {
-        server
-            .set_metrics_port(port)
+        let addr = server
+            .serve_metrics(&port.to_string(), metrics_token)
             .context(format!("failed to serve metrics on port {port}"))?;
+        MetricsAccess::announce(addr, has_metrics_token);
     }
 
-    if !trusted_san.is_empty() {
-        server.set_trusted_sans(trusted_san);
+    if let Some(dir) = artifact_dir {
+        server.set_artifact_dir(dir);
     }
 
     let mut max = server.max_plugin_limits();
@@ -96,7 +86,5 @@ pub fn run(
         }
     }
 
-    server.run(); // blocks until Ctrl+C
-
-    Ok(())
+    server.run().context("the agent cannot continue") // blocks until Ctrl+C
 }

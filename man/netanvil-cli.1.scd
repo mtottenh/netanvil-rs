@@ -90,7 +90,7 @@ Adaptive test with a latency ceiling of 200ms:
 
 Distributed test across three agents:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --url http://target:8080/ --rps 5000 --duration 1m
+	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --agent-token-file netanvil.token --url http://target:8080/ --rps 5000 --duration 1m
 
 # SEE ALSO
 

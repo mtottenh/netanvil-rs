@@ -324,6 +324,13 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
             "netanvil_packets_lost_total{label} {}\n",
             m.packets_lost
         ));
+
+        out.push_str("# HELP netanvil_packets_given_up_total Protocol messages the client stopped waiting for before they counted as lost.\n");
+        out.push_str("# TYPE netanvil_packets_given_up_total counter\n");
+        out.push_str(&format!(
+            "netanvil_packets_given_up_total{label} {}\n",
+            m.packets_given_up
+        ));
     }
 
     out

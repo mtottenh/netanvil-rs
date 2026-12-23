@@ -116,6 +116,18 @@ pub trait RequestTransformer {
 /// mutability and return deltas since the last call.
 pub trait PacketCounterSource: Default {
     fn take_packet_deltas(&self) -> PacketCounterDeltas;
+
+    /// Declare every message still waiting for a reply lost.
+    ///
+    /// Called before the last `take_packet_deltas` of a test: no reply that
+    /// arrives later can be observed, so leaving those messages unaccounted
+    /// would hide a target that stopped answering. Must not count a message
+    /// again when its request ends afterwards.
+    fn flush_outstanding(&self) {}
+
+    /// Stop tracking the messages sent so far, so that what becomes of them is
+    /// not counted. Called when the warmup ends.
+    fn forget_outstanding(&self) {}
 }
 
 /// No-op packet counter source for protocols that don't track packet loss.
@@ -149,6 +161,18 @@ pub trait RequestExecutor {
         context: &RequestContext,
     ) -> impl Future<Output = ExecutionResult>;
 
+    /// The targets of the test changed. Requests to other targets may still be
+    /// running; what the executor keeps open for later ones can be closed.
+    /// Every `execute` for a request made before the change has been polled at
+    /// least once by then.
+    fn update_targets(&self, _targets: &Targets) {}
+
+    /// At most `limit` calls of `execute` will run at once; `None` = unlimited.
+    /// Called before the first of them. Further requests are dropped, so an
+    /// executor that lets requests wait for something unlikely should stop that
+    /// before the limit is reached.
+    fn set_in_flight_limit(&self, _limit: Option<usize>) {}
+
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
     fn packet_counter_source(&self) -> Option<Self::PacketSource> {
@@ -169,6 +193,12 @@ pub trait MetricsCollector {
     /// Return everything recorded since the previous snapshot and start a new
     /// window.
     fn snapshot(&self) -> MetricsSnapshot;
+    /// Count messages still waiting for a reply as lost, see
+    /// [`PacketCounterSource::flush_outstanding`]. Default: there are none.
+    fn flush_outstanding(&self) {}
+    /// Do not count what becomes of the messages sent so far, see
+    /// [`PacketCounterSource::forget_outstanding`]. Default: there are none.
+    fn forget_outstanding(&self) {}
     /// Take back a snapshot whose contents have been consumed, so that its
     /// buffers can be reused. Its histograms must already be empty, see
     /// [`MetricsSnapshot::clear_histograms`]. Default: drop it.

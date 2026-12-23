@@ -18,7 +18,10 @@ use http_body_util::BodyExt;
 use netanvil_http::ObserveConfig;
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutor, HttpExecutorFactory};
 use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
-use netanvil_types::{DnsMode, ExecutionError, HttpRequestSpec, HttpVersion};
+use netanvil_types::target::Targets;
+use netanvil_types::{
+    ClientError, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion, Protocol, RequestExecutor,
+};
 
 fn capture_all(config: HttpConfig) -> HttpConfig {
     HttpConfig {
@@ -515,8 +518,12 @@ fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
         let url = server.url("http");
         let results = join_all((0..2).map(|_| send(&executor, get(&url)))).await;
         assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
-        let error = results[1].error.as_ref().unwrap().to_string();
-        assert!(error.contains("limit of 1 per core"), "{error}");
+        assert!(matches!(
+            results[1].error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 1
+            }))
+        ));
         assert_eq!(results[1].bytes_sent, 0);
     });
 }
@@ -922,5 +929,31 @@ fn half_closed_server_still_delivers_the_response() {
             rx.recv().unwrap();
             sleep_ms(1).await;
         }
+    });
+}
+
+#[test]
+fn connections_to_removed_targets_are_closed() {
+    let (removed, kept) = (hello_server(None), hello_server(None));
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig::default());
+        for server in [&removed, &kept] {
+            assert_ok(&send(&executor, get(server.url("http"))).await);
+        }
+        assert_eq!((removed.open(), kept.open()), (1, 1));
+        // The same server under another path is still the same origin.
+        let targets = vec![format!("{}other", kept.url("http"))];
+        executor.update_targets(&Targets::resolve(targets, Protocol::Http).unwrap());
+        while removed.open() > 0 {
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(kept.open(), 1);
+        // A target that comes back works as before.
+        for _ in 0..2 {
+            for server in [&removed, &kept] {
+                assert_ok(&send(&executor, get(server.url("http"))).await);
+            }
+        }
+        assert_eq!((removed.accepted(), kept.accepted()), (2, 1));
     });
 }

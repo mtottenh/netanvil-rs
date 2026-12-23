@@ -13,8 +13,8 @@ use netanvil_types::parse::parse_duration;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig, CooldownPolicyConfig,
     FloorPolicyConfig, GainsConfig, HttpVersion, InFlightCap, IncreasePolicyConfig, PluginConfig,
-    ProtocolConfig, RateChangeLimitsConfig, RateConfig, ResponseSignalConfig, SchedulerConfig,
-    SetpointConstraintConfig, TestConfig, WarmupConfig,
+    Protocol, ProtocolConfig, RateChangeLimitsConfig, RateConfig, ResponseSignalConfig,
+    SchedulerConfig, SetpointConstraintConfig, TestConfig, WarmupConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +105,11 @@ fn is_leap(y: u64) -> bool {
 ///
 /// Duration fields are strings (`"60s"`, `"5m"`, `"500ms"`) for ergonomic
 /// JSON authoring. The leader parses these during `TestSpec::into_config()`.
+///
+/// It is stored on the disk of the leader, and the private key for a target must
+/// never be. If tests with one are to be accepted, it has to be kept elsewhere.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestSpec {
     /// Target URL(s) or addresses.
     pub targets: Vec<String>,
@@ -128,9 +132,10 @@ pub struct TestSpec {
     #[serde(default)]
     pub num_cores: usize,
 
-    /// Per-request timeout as a human-readable string. Default: "30s".
-    #[serde(default = "default_timeout")]
-    pub timeout: String,
+    /// Per-request timeout as a human-readable string. Default: "5s" for UDP
+    /// and DNS, whose datagrams can get lost, otherwise "30s".
+    #[serde(default)]
+    pub timeout: Option<String>,
 
     /// HTTP status codes >= this threshold count as errors. Default: 400.
     #[serde(default = "default_error_threshold")]
@@ -189,17 +194,14 @@ pub struct TestSpec {
     #[serde(default)]
     pub health_sample_rate: f64,
 
-    /// Path for control-plane trace recording (JSONL).
+    /// Record the decisions of the rate controller (JSONL) in a new file with
+    /// this name, in the directory that the leader has for such files.
     #[serde(default)]
     pub control_trace: Option<String>,
 }
 
 fn default_method() -> String {
     "GET".into()
-}
-
-fn default_timeout() -> String {
-    "30s".into()
 }
 
 fn default_error_threshold() -> u16 {
@@ -398,8 +400,17 @@ impl TestSpec {
         let duration = parse_duration(&self.duration)
             .map_err(|e| SpecError(format!("invalid duration: {e}")))?;
 
-        let timeout = parse_duration(&self.timeout)
-            .map_err(|e| SpecError(format!("invalid timeout: {e}")))?;
+        let timeout = match &self.timeout {
+            Some(timeout) => {
+                parse_duration(timeout).map_err(|e| SpecError(format!("invalid timeout: {e}")))?
+            }
+            None => {
+                let explicit = self.protocol.as_ref().map(|p| p.kind());
+                let implied = || Some(Protocol::from_target(self.targets.first()?));
+                let protocol = explicit.or_else(implied).unwrap_or(Protocol::Http);
+                protocol.default_request_timeout()
+            }
+        };
 
         let drain_timeout = self
             .drain_timeout
@@ -655,6 +666,109 @@ pub fn format_timestamp(t: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    /// As the last release has stored them, with all fields.
+    #[test]
+    fn default_timeout_depends_on_the_protocol() {
+        let timeout = |target: &str, more: serde_json::Value| {
+            let mut spec = serde_json::json!({
+                "targets": [target],
+                "duration": "10s",
+                "rate": { "type": "Static", "rps": 100.0 },
+            });
+            let more = more.as_object().unwrap().clone();
+            spec.as_object_mut().unwrap().extend(more);
+            let spec: TestSpec = serde_json::from_value(spec).unwrap();
+            spec.into_config()
+                .unwrap()
+                .connections
+                .request_timeout
+                .as_secs()
+        };
+        let none = || serde_json::json!({});
+        assert_eq!(timeout("http://localhost", none()), 30);
+        assert_eq!(timeout("tcp://localhost:1", none()), 30);
+        assert_eq!(timeout("udp://localhost:1", none()), 5);
+        assert_eq!(timeout("dns://localhost:1", none()), 5);
+        let explicit = serde_json::json!({ "timeout": "30s" });
+        assert_eq!(timeout("udp://localhost:1", explicit), 30);
+        // The section says it if the target does not.
+        let udp = ProtocolConfig::Udp(Default::default());
+        let udp = serde_json::json!({ "protocol": udp });
+        assert_eq!(timeout("localhost:1", udp), 5);
+    }
+
+    #[test]
+    fn stored_tests_of_older_releases_can_be_read() {
+        let zero = serde_json::json!({"type": "Fixed", "params": 0});
+        let protocols = serde_json::json!([
+            null,
+            {"type": "Tcp", "mode": "echo", "payload_hex": "00", "framing": "raw",
+             "request_size": zero, "response_size": zero},
+            {"type": "Udp", "payload_hex": "00", "expect_response": true},
+            {"type": "Dns", "domains": "a.example,b.example", "query_type": "A",
+             "recursion": true},
+            {"type": "Redis", "password": null, "db": null, "command": "PING", "args": []},
+        ]);
+        for protocol in protocols.as_array().unwrap() {
+            let spec = serde_json::json!({
+                "targets": ["127.0.0.1:1"], "method": "GET", "duration": "1s",
+                "rate": {"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 2.0},
+                         "warmup": null, "initial_rps": null, "constraints": [{
+                             "type": "Threshold", "id": "errors", "metric": "ErrorRate",
+                             "smoother": null, "class_override": null, "threshold": 5.0,
+                             "persistence": 1, "self_caused_cap": null, "backoff": null}]},
+                "headers": [["a", "b"]], "num_cores": 0, "timeout": "30s",
+                "error_status_threshold": 400, "scheduler": {"Poisson": {"seed": null}},
+                "http_version": "Http1", "protocol": protocol,
+                "plugin": {"plugin_type": "Lua", "source": [1, 2]},
+                "connection_policy": {"Mixed": {"persistent_ratio": 0.5,
+                                                "connection_lifetime": null}},
+                "external_metrics_url": null, "external_metrics_field": null,
+                "max_requests": null, "autostop_threshold": null, "health_sample_rate": 0.0,
+                "control_trace": null,
+            });
+            serde_json::from_value::<TestSpec>(spec).unwrap();
+        }
+    }
+
+    /// What an option in a submitted test does is never left open.
+    #[test]
+    fn unknown_fields_are_errors() {
+        let parse = |field: &str, value: serde_json::Value| {
+            let mut spec = serde_json::json!({
+                "targets": ["127.0.0.1:1"], "duration": "1s",
+                "rate": {"type": "Static", "rps": 1.0},
+            });
+            spec[field] = value;
+            serde_json::from_value::<TestSpec>(spec).map_err(|e| e.to_string())
+        };
+        let redis = |field: &str| {
+            let mut redis = serde_json::json!({"type": "Redis", "command": "PING", "args": []});
+            redis[field] = "example".into();
+            redis
+        };
+        parse("max_requests", 1.into()).unwrap();
+        parse("protocol", redis("password")).unwrap();
+        parse("scheduler", serde_json::json!({"Poisson": {"seed": 1}})).unwrap();
+        for (field, value) in [
+            ("max_request", 1.into()),
+            // It would be stored with the test.
+            (
+                "tls_client",
+                serde_json::json!({"client_key": "-----BEGIN PRIVATE KEY-----"}),
+            ),
+            ("protocol", redis("pasword")),
+            ("scheduler", serde_json::json!({"Poisson": {"sed": 1}})),
+            (
+                "response_signal_headers",
+                serde_json::json!([{"header": "x", "name": "y"}]),
+            ),
+        ] {
+            let error = parse(field, value).unwrap_err();
+            assert!(error.contains("unknown field"), "{field}: {error}");
+        }
+    }
+
     #[test]
     fn test_id_format() {
         let id = TestId::generate();
@@ -686,7 +800,7 @@ mod tests {
             },
             headers: vec![],
             num_cores: 0,
-            timeout: "30s".into(),
+            timeout: None,
             error_status_threshold: 400,
             scheduler: SchedulerConfig::default(),
             http_version: HttpVersion::default(),
@@ -838,7 +952,7 @@ mod tests {
             rate: RateSpecConfig::Static { rps: 500.0 },
             headers: vec![("X-Test".into(), "1".into())],
             num_cores: 4,
-            timeout: "10s".into(),
+            timeout: Some("10s".into()),
             error_status_threshold: 500,
             scheduler: SchedulerConfig::default(),
             http_version: HttpVersion::Http1,

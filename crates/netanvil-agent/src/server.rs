@@ -4,114 +4,90 @@
 //! Accepts `POST /test/start` to begin a test, `GET /info` for node info,
 //! plus all control endpoints (`GET /metrics`, `PUT /rate`, `POST /stop`).
 //!
-//! Supports two modes via a unified axum router:
-//! - **Plain HTTP** (default): standard TCP listener
-//! - **TLS/mTLS**: axum-server with rustls, client certificate verification
+//! Who may do that, and from where, is decided by `netanvil_serve`.
 //!
 //! An operator starts a test with `POST /test/start`. A leader uses the commands
 //! under `/cluster` instead, which name the test that they are about.
 
-use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, StatusCode};
+use axum::extract::State;
+use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::Json;
 use netanvil_core::WorkerCommand;
 use netanvil_types::{
-    ControllerView, HoldCommand, NodeId, NodeInfo, PluginLimits, TestConfig, TlsConfig,
+    ControllerView, HoldCommand, NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig,
 };
 
 use netanvil_api::handlers;
-use netanvil_proto::cluster::{NodeDescription, MAX_BODY_BYTES, PROTOCOL_VERSION, RELEASE};
+use netanvil_proto::cluster::{NodeDescription, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
+use netanvil_serve::{Access, Role, Route, Routes, Service, Token};
 
+use crate::cluster;
 use crate::lifecycle::{Agent, Outcome, StartError};
-use crate::{cluster, identity};
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
 ///
-/// Create with `new()` for plain HTTP or `with_tls()` for TLS/mTLS.
-/// When running TLS, an optional plain HTTP metrics-only listener can be
-/// started on a separate port so Prometheus can scrape without client certs.
+/// It runs whatever its clients send, so by default it only listens on loopback.
+/// Use [`with_access`](Self::with_access) for others.
 pub struct AgentServer {
-    listener: TcpListener,
-    /// TLS server config (None = plain HTTP).
-    tls_config: Option<Arc<rustls::ServerConfig>>,
-    /// Optional plain HTTP listener for Prometheus metrics when running TLS.
-    metrics_listener: Option<TcpListener>,
-    /// Trusted SANs from leader certificates. When non-empty, the SAN
-    /// verification middleware rejects requests from certs not in this list.
-    trusted_sans: Vec<String>,
+    service: Service,
+    /// Optional second listener for metrics only.
+    metrics: Option<Service>,
     agent: Agent,
 }
 
 impl AgentServer {
-    /// Create a plain HTTP agent (no TLS).
-    ///
-    /// `bind_addr` is the address to listen on (e.g. "0.0.0.0:9090" or "10.0.0.2:9090").
-    /// `node_id` is an optional human-readable identifier for metrics/logging.
+    /// Create an agent that needs no authentication, on a loopback address.
     pub fn new(bind_addr: &str, cores: usize, node_id: Option<String>) -> std::io::Result<Self> {
-        let listener = listen(bind_addr)?;
-        let agent = make_agent(listener.local_addr()?, cores, node_id);
-
-        Ok(Self {
-            listener,
-            tls_config: None,
-            metrics_listener: None,
-            trusted_sans: Vec::new(),
-            agent,
-        })
+        Self::with_access(bind_addr, cores, node_id, Access::default())
     }
 
-    /// Create a TLS/mTLS agent with client certificate verification.
+    /// Create an agent for clients that `access` lets in.
     ///
-    /// `bind_addr` is the address to listen on (e.g. "0.0.0.0:9090" or "10.0.0.2:9090").
+    /// `bind_addr` is a port, or an address and a port, see [`Access::listen`].
     /// `node_id` is an optional human-readable identifier for metrics/logging.
-    pub fn with_tls(
+    pub fn with_access(
         bind_addr: &str,
         cores: usize,
         node_id: Option<String>,
-        tls: &TlsConfig,
+        access: Access,
     ) -> std::io::Result<Self> {
-        let tls_config = netanvil_proto::tls::build_server_config(tls)
-            .map_err(|e| std::io::Error::other(format!("TLS setup: {e}")))?;
-
-        let listener = listen(bind_addr)?;
-        let agent = make_agent(listener.local_addr()?, cores, node_id);
-
+        let service = Service::bind(bind_addr, access)?;
+        let agent = make_agent(service.local_addr()?, cores, node_id);
         Ok(Self {
-            listener,
-            tls_config: Some(tls_config),
-            metrics_listener: None,
-            trusted_sans: Vec::new(),
+            service,
+            metrics: None,
             agent,
         })
     }
 
     /// The address that the agent listens on.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.service.local_addr()
     }
 
-    /// Also serve metrics over plain HTTP on this port, for Prometheus.
-    /// Only meaningful when running in TLS mode — in plain HTTP mode,
-    /// `/metrics/prometheus` is already available on the main port.
-    pub fn set_metrics_port(&mut self, port: u16) -> std::io::Result<()> {
-        self.metrics_listener = Some(listen(&format!("0.0.0.0:{port}"))?);
-        Ok(())
+    /// Also serve metrics, and nothing else, over plain HTTP. Clients need the
+    /// token if there is one. Returns the address.
+    pub fn serve_metrics(
+        &mut self,
+        bind_addr: &str,
+        token: Option<Token>,
+    ) -> std::io::Result<SocketAddr> {
+        let service = Service::bind_metrics(bind_addr, token)?;
+        let addr = service.local_addr()?;
+        self.metrics = Some(service);
+        Ok(addr)
     }
 
-    /// Set trusted SANs for client certificate verification.
-    /// When non-empty, only clients whose certificate SAN matches
-    /// one of these values are allowed to make requests.
-    /// Only effective when TLS is enabled.
-    pub fn set_trusted_sans(&mut self, sans: Vec<String>) {
-        self.trusted_sans = sans;
+    /// Let tests create files in this directory.
+    pub fn set_artifact_dir(&mut self, dir: PathBuf) {
+        self.agent.policy = SubmissionPolicy::for_agent(Some(dir));
     }
 
     /// The most that a test may ask for as the limits of its plugin. By default,
@@ -132,98 +108,64 @@ impl AgentServer {
 
     /// Run the agent server (blocking). Call from the main thread.
     ///
-    /// Creates a single tokio `current_thread` runtime for all control-plane
-    /// HTTP serving. When a metrics-only port is configured, both the main
-    /// server and the metrics server run cooperatively on the same runtime.
-    pub fn run(self) {
+    /// A single tokio `current_thread` runtime does all control-plane HTTP
+    /// serving.
+    pub fn run(self) -> std::io::Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("tokio current_thread runtime for agent");
-
-        let state = self.agent;
-        let router = agent_router(state.clone());
+            .build()?;
         let Self {
-            listener,
-            tls_config,
-            metrics_listener,
-            trusted_sans,
-            ..
+            service,
+            metrics,
+            agent,
         } = self;
-
         rt.block_on(async move {
-            // Build the main server future.
-            let main_server = async {
-                if let Some(tls_config) = tls_config {
-                    // When TLS is enabled, apply SAN verification if trusted SANs are configured.
-                    let router = if trusted_sans.is_empty() {
-                        tracing::info!("SAN verification disabled (no --trusted-san configured)");
-                        router
-                    } else {
-                        tracing::info!(
-                            trusted_sans = ?trusted_sans,
-                            "SAN verification enabled"
-                        );
-                        router.layer(identity::SanVerifierLayer::new(trusted_sans))
-                    };
-
-                    let rustls_config =
-                        axum_server::tls_rustls::RustlsConfig::from_config(tls_config);
-                    let acceptor = identity::CertExtractingAcceptor::new(rustls_config);
-                    axum_server::from_tcp(listener)
-                        .acceptor(acceptor)
-                        .serve(router.into_make_service())
-                        .await
-                        .expect("agent TLS serve");
-                } else {
-                    let listener = tokio::net::TcpListener::from_std(listener)
-                        .expect("register agent listener");
-                    axum::serve(listener, router).await.expect("agent serve");
+            let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
+            let metrics = async {
+                match metrics {
+                    Some(serving) => serving.await,
+                    None => std::future::pending().await,
                 }
             };
-
-            // Optionally serve metrics on a separate plain HTTP port
-            // (for Prometheus to scrape without TLS client certs).
-            if let Some(listener) = metrics_listener {
-                let metrics_app = Router::new()
-                    .route("/metrics/prometheus", get(get_metrics_prometheus))
-                    .route("/metrics", get(get_metrics))
-                    .with_state(state);
-                let listener =
-                    tokio::net::TcpListener::from_std(listener).expect("register metrics listener");
-                let metrics_server = axum::serve(listener, metrics_app);
-
-                tokio::select! {
-                    _ = main_server => {},
-                    _ = metrics_server => {},
-                }
-            } else {
-                main_server.await;
+            let main = service.serve(routes().with_state(agent));
+            tokio::select! {
+                ended = main => ended,
+                ended = metrics => ended,
             }
-        });
+        })
     }
 }
 
-/// Build the agent API router.
-fn agent_router(state: Agent) -> Router {
-    Router::new()
-        .route("/test/start", post(post_test_start))
-        .route("/info", get(get_info))
-        .route("/status", get(get_status))
-        .route("/metrics", get(get_metrics))
-        .route("/metrics/prometheus", get(get_metrics_prometheus))
-        .route("/rate", put(put_rate))
-        .route("/hold", put(put_hold).delete(delete_hold))
-        .route("/controller", get(get_controller).put(put_controller))
-        .route("/targets", put(put_targets))
-        .route("/headers", put(put_headers))
-        .route("/test/result", get(get_test_result))
-        .route("/signal", put(put_signal))
-        .route("/stop", post(post_stop))
-        .merge(cluster::routes())
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .fallback(handle_not_found)
-        .with_state(state)
+/// What an agent answers to.
+pub fn route_list() -> Vec<Route> {
+    routes().list().to_vec()
+}
+
+fn routes() -> Routes<Agent> {
+    use Role::{Control, Metrics};
+    let routes = Routes::default()
+        .add(Metrics, Method::GET, "/metrics", get_metrics)
+        .add(
+            Metrics,
+            Method::GET,
+            "/metrics/prometheus",
+            get_metrics_prometheus,
+        )
+        .add(Control, Method::POST, "/test/start", post_test_start)
+        .add(Control, Method::GET, "/info", get_info)
+        .add(Control, Method::GET, "/status", get_status)
+        .add(Control, Method::PUT, "/rate", put_rate)
+        .add(Control, Method::PUT, "/hold", put_hold)
+        .add(Control, Method::DELETE, "/hold", delete_hold)
+        .add(Control, Method::GET, "/controller", get_controller)
+        .add(Control, Method::PUT, "/controller", put_controller)
+        .add(Control, Method::PUT, "/targets", put_targets)
+        .add(Control, Method::PUT, "/headers", put_headers)
+        .add(Control, Method::GET, "/test/result", get_test_result)
+        .add(Control, Method::PUT, "/signal", put_signal)
+        .add(Control, Method::POST, "/stop", post_stop)
+        .fallback(handle_not_found);
+    cluster::add_to(routes)
 }
 
 async fn handle_not_found() -> impl IntoResponse {
@@ -509,12 +451,6 @@ async fn post_stop(State(state): State<Agent>) -> impl IntoResponse {
 }
 
 // --- Shared logic -----------------------------------------------------------
-
-fn listen(addr: &str) -> std::io::Result<TcpListener> {
-    let listener = TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
 
 fn make_agent(addr: SocketAddr, cores: usize, node_id: Option<String>) -> Agent {
     let node_id = node_id.unwrap_or_else(|| {

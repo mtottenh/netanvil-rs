@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
+use crate::parse::ParseError;
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 fn default_true() -> bool {
@@ -22,6 +23,7 @@ pub const POLICY_TICK: Duration = Duration::from_secs(3);
 
 /// Top-level test configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestConfig {
     /// Target URL(s)
     pub targets: Vec<String>,
@@ -141,6 +143,7 @@ pub struct TestConfig {
 
 /// Per-request event log output configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventLogOutput {
     /// Directory path for per-core Arrow IPC files.
     /// Created automatically if it doesn't exist.
@@ -182,6 +185,7 @@ impl ProtocolConfig {
 
 /// TCP test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcpProtocolConfig {
     pub mode: TcpTestMode,
     /// Payload bytes. Hex-encoded as `payload_hex` in JSON.
@@ -220,12 +224,28 @@ impl Default for TcpProtocolConfig {
 
 /// UDP test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UdpProtocolConfig {
     /// Payload bytes. Hex-encoded as `payload_hex` in JSON.
     #[serde(rename = "payload_hex", with = "crate::parse::hex_string")]
     pub payload: Vec<u8>,
     /// Whether to wait for a response datagram.
     pub expect_response: bool,
+    #[serde(default)]
+    pub matching: UdpMatching,
+    /// Sockets open at once per core, over all targets, for requests that
+    /// expect a response and are matched [raw](UdpMatching::Raw). `None`
+    /// divides half of the file descriptor limit among the cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sockets: Option<usize>,
+    /// How long a request can count on its socket once all of them are taken.
+    /// After that, it may have to give up so that another can be sent.
+    #[serde(default = "default_udp_loss_timeout")]
+    pub loss_timeout: Duration,
+}
+
+fn default_udp_loss_timeout() -> Duration {
+    Duration::from_secs(1)
 }
 
 impl Default for UdpProtocolConfig {
@@ -233,12 +253,48 @@ impl Default for UdpProtocolConfig {
         Self {
             payload: Vec::new(),
             expect_response: true,
+            matching: UdpMatching::default(),
+            max_sockets: None,
+            loss_timeout: default_udp_loss_timeout(),
+        }
+    }
+}
+
+/// How UDP replies are matched to requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UdpMatching {
+    /// Datagrams contain exactly the payload of the request. Since nothing in
+    /// a reply says what it answers, a request that expects one has a socket
+    /// of its own until it arrives.
+    ///
+    /// This is the default because it works with any service.
+    #[default]
+    Raw,
+    /// Datagrams start with an 8-byte big-endian sequence number, which the
+    /// server must return at the start of its reply, as an echo server does.
+    /// All requests to a target share one socket, so this scales to far more
+    /// requests in flight and recognises late and duplicate replies.
+    Sequenced,
+}
+
+impl std::str::FromStr for UdpMatching {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, ParseError> {
+        match s.to_lowercase().as_str() {
+            "raw" => Ok(Self::Raw),
+            "sequenced" => Ok(Self::Sequenced),
+            _ => Err(ParseError(format!(
+                "unknown UDP matching '{s}' (expected raw or sequenced)"
+            ))),
         }
     }
 }
 
 /// DNS test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsProtocolConfig {
     /// Domain names to query. One comma-separated string in JSON; an array is
     /// accepted too.
@@ -262,6 +318,7 @@ impl Default for DnsProtocolConfig {
 /// Redis test options. The password is left out of the `Debug` output, which
 /// ends up in logs.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RedisProtocolConfig {
     /// Optional AUTH password.
     pub password: Option<String>,
@@ -323,6 +380,18 @@ impl Protocol {
         }
     }
 
+    /// The request timeout if the user does not choose one.
+    ///
+    /// Datagrams get lost, and nothing but the timeout tells: a request whose
+    /// reply will never come is outstanding until then. So UDP and DNS have a
+    /// shorter one. Five seconds is also what DNS resolvers wait.
+    pub fn default_request_timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Udp | Self::Dns => 5,
+            Self::Http | Self::Tcp | Self::Redis => 30,
+        })
+    }
+
     /// The protocol implied by a target's scheme. Anything without one of the
     /// socket schemes is treated as HTTP and left for validation to judge.
     pub fn from_target(target: &str) -> Self {
@@ -348,6 +417,7 @@ impl std::fmt::Display for Protocol {
 /// Carries the plugin type and source code/binary so it can be serialized
 /// over the wire from leader to agent nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginConfig {
     /// Which plugin runtime to use.
     pub plugin_type: PluginType,
@@ -551,6 +621,7 @@ impl Default for TestConfig {
 
 /// Which scheduling discipline to use for request timing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SchedulerConfig {
     /// Fixed intervals: exactly 1/rate between each request.
     #[default]
@@ -629,11 +700,14 @@ pub enum TargetMetric {
 
 /// Connection pool and timeout settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionConfig {
     /// Maximum concurrent connections per core and target. Requests beyond it
     /// wait for a connection, and the wait is part of their latency.
     /// `Some(0)` = unlimited. By default HTTP is not limited, so that a slow
-    /// target cannot hold back the load; TCP is limited to 100.
+    /// target cannot hold back the load; TCP and Redis are limited to 100.
+    /// For these two, all targets together are also limited to the core's
+    /// share of half the open files limit.
     #[serde(default)]
     pub max_connections_per_core: Option<usize>,
     /// Limit on opening an HTTP connection: name resolution, TCP connect and
@@ -789,6 +863,7 @@ impl std::str::FromStr for DnsMode {
 /// HTTP/2, which has no such header, the client closes the connection itself
 /// once the response is complete.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ConnectionPolicy {
     /// Always reuse connections via HTTP keep-alive.
     /// This is the default and matches standard HTTP/1.1 behavior.
@@ -839,6 +914,7 @@ pub enum ConnectionPolicy {
 /// text itself. The text travels with the test to agents; a path has to exist
 /// on each of them.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsClientConfig {
     /// Client certificate (leaf + optional chain).
     #[serde(default, deserialize_with = "without_values::text")]
@@ -1017,6 +1093,7 @@ impl std::fmt::Debug for TlsClientConfig {
 /// The aggregated value is injected into `MetricsSummary::external_signals`
 /// and can be the metric of a constraint through [`ExternalMetricRef`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResponseSignalConfig {
     /// Response header name to extract (case-insensitive match).
     pub header: String,

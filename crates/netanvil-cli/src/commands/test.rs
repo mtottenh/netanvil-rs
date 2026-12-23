@@ -5,10 +5,12 @@ use anyhow::{bail, Context, Result};
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
+use netanvil_serve::Access;
 use netanvil_types::{
     ConnectionConfig, EventLogOutput, InFlightCap, ProtocolConfig, RateConfig, TestConfig,
 };
 
+use crate::access::{warn_unencrypted, ApiToken};
 use crate::output;
 use crate::parsing::*;
 use crate::target_args::TargetArgs;
@@ -31,7 +33,7 @@ pub fn run(
     pid_max_rps: f64,
     scheduler: String,
     cores: usize,
-    timeout: String,
+    timeout: Option<String>,
     drain_timeout: Option<String>,
     max_in_flight: InFlightCap,
     headers: Vec<String>,
@@ -43,6 +45,7 @@ pub fn run(
     conn_lifetime: Option<String>,
     output: String,
     api_port: Option<u16>,
+    api_token: ApiToken,
     http_version: String,
     bandwidth: Option<String>,
     response_signals: Vec<String>,
@@ -71,10 +74,11 @@ pub fn run(
     control_trace: Option<String>,
     latency_us: Option<u32>,
     error_rate: Option<u32>,
+    udp: UdpArgs,
     target: TargetArgs,
 ) -> Result<()> {
     let duration = parse_duration(&duration).context("invalid --duration")?;
-    let timeout = parse_duration(&timeout).context("invalid --timeout")?;
+    let timeout = request_timeout(timeout.as_deref(), &url)?;
     let drain_timeout = drain_timeout
         .as_deref()
         .map(parse_duration)
@@ -145,6 +149,7 @@ pub fn run(
             error_rate,
             dns_domains: dns_domains.as_deref(),
             dns_query_type: &dns_query_type,
+            udp: Some(&udp),
         },
     )?;
     let plugin = plugin.load()?;
@@ -250,10 +255,27 @@ pub fn run(
     let mut hooks = Hooks::new();
     if let Some(port) = api_port {
         let (command_tx, command_rx) = flume::unbounded();
-        let server = ControlServer::new(port, state.clone(), command_tx)
+        let access = Access {
+            token: api_token.load()?,
+            ..Default::default()
+        };
+        let has_token = access.is_protected();
+        let server = ControlServer::new(&port.to_string(), access, state.clone(), command_tx)
             .context(format!("failed to start API server on port {port}"))?;
+        let addr = server.local_addr()?;
         let _server_handle = server.spawn();
-        tracing::info!(port, "control API listening");
+        tracing::info!(%addr, "control API listening");
+        if has_token {
+            // This API has no certificates.
+            let what = format!("Clients send the token to {addr}");
+            warn_unencrypted(&what, "no token and an SSH tunnel to this machine");
+        }
+        if addr.ip().is_loopback() {
+            tracing::info!(
+                "only programs on this machine can use the control API; with a token \
+                 (--api-token-file), others can, too"
+            );
+        }
 
         let signals = state.clone();
         hooks = hooks
@@ -292,9 +314,10 @@ fn describe_protocol(protocol: &ProtocolConfig) -> String {
             tcp.response_size
         ),
         ProtocolConfig::Udp(udp) => format!(
-            "UDP, {} byte payload, response: {}",
+            "UDP, {} byte payload, response: {}, matching: {:?}",
             udp.payload.len(),
-            udp.expect_response
+            udp.expect_response,
+            udp.matching
         ),
         ProtocolConfig::Dns(dns) => format!(
             "DNS, query_type: {}, domains: {}",

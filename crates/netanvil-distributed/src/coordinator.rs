@@ -14,15 +14,15 @@ use futures::future::{join, join_all, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
-    heartbeats_per_interval, lease_for, Counts, NodeDescription, NodeResult, PrepareRequest,
-    RateRequest, RefusalCode, ReportRequest, TestPhase, TestRef, TestReport, TestRequest,
-    WindowReport, PROTOCOL_VERSION, RELEASE,
+    heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
+    RefusalCode, ReportRequest, TestPhase, TestRef, TestReport, TestRequest, WindowReport,
+    PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::{
     ControllerView, HoldCommand, HoldState, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    RateConfig, RateController, Result, SaturationAssessment, SaturationInfo, SignalStore,
-    TestConfig, MIN_RPS,
+    PacketCounterDeltas, RateConfig, RateController, Result, SaturationAssessment, SaturationInfo,
+    SignalStore, TestConfig, MIN_RPS,
 };
 
 use tokio::time::Instant;
@@ -124,6 +124,8 @@ pub struct DistributedTestResult {
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,
+    /// What became of datagrams, in UDP and DNS tests.
+    pub packets: PacketCounterDeltas,
     pub histograms: LatencyHistograms,
     pub nodes: Vec<NodeOutcome>,
     pub cancelled: bool,
@@ -389,7 +391,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 state: Some(description.node.state),
                 last_seen: Some(SystemTime::now()),
             });
-            if let Err(problem) = check_version(&description) {
+            if let Err(problem) = description.check_version() {
                 problems.push(format!("{addr}: {problem}"));
                 continue;
             }
@@ -990,8 +992,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             })
             .collect();
         let mut counts = Counts::default();
+        let mut packets = PacketCounterDeltas::default();
         let mut histograms = LatencyHistograms::default();
         for node in &nodes {
+            packets += node.result.packets;
             counts += node.result.counts;
             histograms.merge(&node.result.histograms);
         }
@@ -1004,6 +1008,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             },
             counts,
             abandoned_requests: nodes.iter().map(|n| n.result.abandoned_requests).sum(),
+            packets,
             histograms,
             nodes,
             cancelled: self.cancelled,
@@ -1291,27 +1296,13 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         duration_secs: (report.elapsed_secs - warmup.as_secs_f64()).max(0.0),
         counts: report.measured,
         abandoned_requests: 0,
+        packets: PacketCounterDeltas::default(),
         histograms,
         saturation: SaturationInfo {
             assessment: report.saturation.assessment,
             ..Default::default()
         },
     }
-}
-
-fn check_version(agent: &NodeDescription) -> std::result::Result<(), String> {
-    if agent.protocol_version == PROTOCOL_VERSION {
-        return Ok(());
-    }
-    let release = match agent.release.as_str() {
-        "" => "an older release",
-        release => release,
-    };
-    Err(format!(
-        "it runs {release} with version {} of the cluster protocol, this leader runs {RELEASE} \
-         with version {PROTOCOL_VERSION}; use the same release on all nodes",
-        agent.protocol_version
-    ))
 }
 
 async fn within<T>(

@@ -62,6 +62,7 @@ jobs:
           cargo test --locked -p netanvil-plugin-lua54
           cargo test --locked --no-fail-fast -p netanvil-plugin-luajit $NO_LUAJIT
           cargo test --locked --no-fail-fast -p netanvil-runner $NO_LUAJIT
+          cargo test --locked --no-fail-fast -p netanvil-agent $NO_LUAJIT
 
   test:
     runs-on: ubuntu-24.04

@@ -1,0 +1,321 @@
+//! What a test may contain that was not written by the user of this machine.
+//!
+//! Somebody who may submit a test to an agent or a leader decides what is sent,
+//! but must not choose files on that machine. [`SubmissionPolicy::check`] goes
+//! through all fields.
+
+use std::path::{Path, PathBuf};
+
+use crate::config::{EventLogOutput, TlsClientConfig};
+use crate::{NetAnvilError, Result, TestConfig};
+
+/// What the operator allows in submitted tests.
+#[derive(Debug, Clone)]
+pub struct SubmissionPolicy {
+    /// Where tests may create files. `None`: nowhere.
+    artifact_dir: Option<PathBuf>,
+    /// Allowed for `external_metrics_url`. Empty: tests cannot have one.
+    metrics_url_schemes: &'static [&'static str],
+}
+
+fn refuse<T>(message: String) -> Result<T> {
+    Err(NetAnvilError::Config(message))
+}
+
+impl SubmissionPolicy {
+    /// For tests that this machine runs itself.
+    pub fn for_agent(artifact_dir: Option<PathBuf>) -> Self {
+        Self {
+            artifact_dir,
+            metrics_url_schemes: &["http"],
+        }
+    }
+
+    /// For tests that a leader passes on.
+    pub fn for_leader(artifact_dir: Option<PathBuf>, allow_metrics_url: bool) -> Self {
+        Self {
+            artifact_dir,
+            metrics_url_schemes: match allow_metrics_url {
+                true => &["http", "https"],
+                false => &[],
+            },
+        }
+    }
+
+    /// Whether a submitted test may be run here.
+    pub fn check(&self, config: &TestConfig) -> Result<()> {
+        // Without `..`, so that a new field needs a decision. The comments say
+        // why the others cannot select anything on this machine.
+        let TestConfig {
+            external_metrics_url,
+            event_log,
+            control_trace,
+            tls_client,
+
+            // Where the requests go is up to the submitter.
+            targets: _,
+            // Sent as they are.
+            method: _,
+            headers: _,
+            // What to send, and numbers and switches for sending it. None is a
+            // name of something on this machine.
+            protocol: _,
+            // The code itself. What it may do is up to the plugin runtime.
+            plugin: _,
+            // Names that are looked up in responses.
+            external_metrics_field: _,
+            tracked_response_headers: _,
+            response_signal_headers: _,
+            // Numbers and switches.
+            duration: _,
+            rate: _,
+            scheduler: _,
+            num_cores: _,
+            connections: _,
+            control_interval: _,
+            error_status_threshold: _,
+            bandwidth_limit_bps: _,
+            warmup_duration: _,
+            max_requests: _,
+            autostop_threshold: _,
+            refusestop_threshold: _,
+            graceful_shutdown: _,
+            drain_timeout: _,
+            http_version: _,
+            target_bytes: _,
+            md5_check_enabled: _,
+            health_sample_rate: _,
+        } = config;
+
+        if let Some(url) = external_metrics_url {
+            self.check_metrics_url(url)?;
+        }
+        if let Some(name) = control_trace {
+            self.artifact("control_trace", name)?;
+        }
+        if let Some(EventLogOutput {
+            output_dir,
+            sample_rate: _,
+        }) = event_log
+        {
+            self.artifact("event_log.output_dir", output_dir)?;
+        }
+        if let Some(TlsClientConfig {
+            client_cert,
+            client_key,
+            ca_cert,
+            verify_server: _,
+            sni_override: _,
+            cipher_list: _,
+            disable_session_resumption: _,
+        }) = tls_client
+        {
+            check_pem("tls_client.client_cert", client_cert)?;
+            check_pem("tls_client.client_key", client_key)?;
+            check_pem("tls_client.ca_cert", ca_cert)?;
+        }
+        Ok(())
+    }
+
+    /// Create the files that a checked test is about to write, and put their
+    /// paths in its configuration.
+    ///
+    /// Each has to be new. The test then opens what was created here, so it
+    /// cannot replace a file or follow a link.
+    pub fn create_artifacts(&self, config: &mut TestConfig) -> Result<()> {
+        if let Some(name) = &mut config.control_trace {
+            let path = self.artifact("control_trace", name)?;
+            let mut new = std::fs::OpenOptions::new();
+            let created = new.write(true).create_new(true).open(&path).map(drop);
+            *name = created_path("control_trace", name, &path, created)?;
+        }
+        if let Some(log) = &mut config.event_log {
+            let name = &mut log.output_dir;
+            let path = self.artifact("event_log.output_dir", name)?;
+            let created = std::fs::create_dir(&path);
+            *name = created_path("event_log.output_dir", name, &path, created)?;
+        }
+        Ok(())
+    }
+
+    /// Where a test may write under this name.
+    fn artifact(&self, field: &str, name: &str) -> Result<PathBuf> {
+        let Some(dir) = &self.artifact_dir else {
+            return refuse(format!(
+                "{field}: submitted tests cannot write files here, \
+                 because this service was started without --artifact-dir"
+            ));
+        };
+        let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        let is_name = name.starts_with(|c: char| c != '.' && allowed(c))
+            && name.chars().all(allowed)
+            && name.len() <= 200;
+        if !is_name {
+            return refuse(format!(
+                "{field} has to be the name of a new file in the directory for such files, \
+                 with only letters, digits, '.', '_' and '-', but is {name:?}"
+            ));
+        }
+        Ok(dir.join(name))
+    }
+
+    fn check_metrics_url(&self, url: &str) -> Result<()> {
+        let schemes = self.metrics_url_schemes;
+        if schemes.is_empty() {
+            return refuse("external_metrics_url is not allowed in tests for this service".into());
+        }
+        match url::Url::parse(url) {
+            Ok(url) if schemes.contains(&url.scheme()) => Ok(()),
+            Ok(_) => refuse(format!(
+                "external_metrics_url has to begin with {}://",
+                schemes.join(":// or ")
+            )),
+            Err(e) => refuse(format!("external_metrics_url: {e}")),
+        }
+    }
+}
+
+fn created_path(
+    field: &str,
+    name: &str,
+    path: &Path,
+    created: std::io::Result<()>,
+) -> Result<String> {
+    match (created, path.to_str()) {
+        (Ok(()), Some(path)) => Ok(path.into()),
+        (Ok(()), None) => refuse("--artifact-dir is not valid UTF-8".into()),
+        (Err(e), _) => refuse(format!("{field}: cannot create {name:?}: {e}")),
+    }
+}
+
+/// Certificates and keys have to be part of the test.
+fn check_pem(field: &str, source: &Option<String>) -> Result<()> {
+    match source {
+        Some(source) if !TlsClientConfig::is_inline_pem(source) => refuse(format!(
+            "{field} has to be PEM text, as submitted tests cannot name files"
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace(name: &str) -> TestConfig {
+        TestConfig {
+            control_trace: Some(name.into()),
+            ..Default::default()
+        }
+    }
+
+    fn event_log(name: &str) -> TestConfig {
+        TestConfig {
+            event_log: Some(EventLogOutput {
+                output_dir: name.into(),
+                sample_rate: 1.0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn files_need_a_directory_and_a_plain_name() {
+        let nowhere = SubmissionPolicy::for_agent(None);
+        let dir = SubmissionPolicy::for_agent(Some("/somewhere".into()));
+        assert!(nowhere.check(&TestConfig::default()).is_ok());
+        for test in [trace, event_log] {
+            let error = nowhere.check(&test("run-1")).unwrap_err().to_string();
+            assert!(error.contains("--artifact-dir"), "{error}");
+            assert!(dir.check(&test("run-1_a.jsonl")).is_ok());
+            let long = "x".repeat(201);
+            for bad in [
+                "", ".", "..", ".hidden", "../up", "a/b", "/etc/x", "a\\b", "a\0", "ä", "a b",
+                &long,
+            ] {
+                assert!(dir.check(&test(bad)).is_err(), "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn artifacts_are_new_and_inside_the_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("artifacts");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = parent.path().join("outside");
+        for link in ["link", "dangling"] {
+            let target = match link {
+                "link" => outside.clone(),
+                _ => parent.path().join("missing"),
+            };
+            std::os::unix::fs::symlink(target, dir.join(link)).unwrap();
+        }
+        std::fs::write(&outside, "precious").unwrap();
+        std::fs::write(dir.join("old"), "precious").unwrap();
+
+        let policy = SubmissionPolicy::for_agent(Some(dir.clone()));
+        for test in [trace, event_log] {
+            for taken in ["old", "link", "dangling"] {
+                assert!(policy.create_artifacts(&mut test(taken)).is_err());
+            }
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"precious");
+        assert_eq!(std::fs::read(dir.join("old")).unwrap(), b"precious");
+        assert!(!parent.path().join("missing").exists());
+
+        let mut config = TestConfig {
+            event_log: event_log("events").event_log,
+            ..trace("trace")
+        };
+        policy.create_artifacts(&mut config).unwrap();
+        assert_eq!(config.control_trace.as_deref(), dir.join("trace").to_str());
+        let log = config.event_log.unwrap().output_dir;
+        assert!(dir.join("trace").is_file() && Path::new(&log).is_dir());
+        assert!(policy.create_artifacts(&mut trace("trace")).is_err());
+    }
+
+    #[test]
+    fn certificates_are_part_of_the_test() {
+        let policy = SubmissionPolicy::for_agent(Some("/somewhere".into()));
+        let set: [fn(&mut TlsClientConfig, String); 3] = [
+            |tls, s| tls.client_cert = Some(s),
+            |tls, s| tls.client_key = Some(s),
+            |tls, s| tls.ca_cert = Some(s),
+        ];
+        for set in set {
+            let with = |source: &str| {
+                let mut tls = TlsClientConfig::default();
+                set(&mut tls, source.into());
+                TestConfig {
+                    tls_client: Some(tls),
+                    ..Default::default()
+                }
+            };
+            assert!(policy.check(&with("/etc/ssl/private/key.pem")).is_err());
+            assert!(policy.check(&with("-----BEGIN CERTIFICATE-----\n")).is_ok());
+        }
+    }
+
+    #[test]
+    fn metrics_urls_are_for_the_web() {
+        let with = |url: &str| TestConfig {
+            external_metrics_url: Some(url.into()),
+            external_metrics_field: Some("load".into()),
+            ..Default::default()
+        };
+        let agent = SubmissionPolicy::for_agent(None);
+        let leader = SubmissionPolicy::for_leader(None, true);
+        let strict = SubmissionPolicy::for_leader(None, false);
+        for (url, by_agent, by_leader) in [
+            ("http://127.0.0.1/load", true, true),
+            ("https://target.example/load", false, true),
+            ("file:///etc/hostname", false, false),
+            ("load", false, false),
+        ] {
+            assert_eq!(agent.check(&with(url)).is_ok(), by_agent, "{url}");
+            assert_eq!(leader.check(&with(url)).is_ok(), by_leader, "{url}");
+            assert!(strict.check(&with(url)).is_err());
+        }
+    }
+}

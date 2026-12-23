@@ -160,7 +160,7 @@ impl Connector {
                 Err(e) => last = Some(e),
             }
         }
-        Err(error::connect(&last.expect("at least one address")))
+        Err(error::connect(last.expect("at least one address")))
     }
 
     /// Apply throttling and sampling to a new socket.

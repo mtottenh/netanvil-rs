@@ -10,8 +10,9 @@ use netanvil_core::{EventRecorderFactory, WorkerCommand};
 use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording;
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, DnsMode, EventRecorder, ExecutionError, ExecutionResult,
-    PluginConfig, PluginType, RateConfig, ResponseSignalConfig, TestConfig, TlsClientConfig,
+    ClientError, ConnectionConfig, ConnectionPolicy, DnsMode, EventRecorder, ExecutionError,
+    ExecutionResult, PluginConfig, PluginType, RateConfig, ResponseSignalConfig, TestConfig,
+    TlsClientConfig,
 };
 
 fn config(target: impl Into<String>) -> TestConfig {
@@ -194,8 +195,11 @@ fn connection_options_take_effect() {
         },
     ));
     let is_exhausted = |r: &&ExecutionResult| {
-        let error = r.error.as_ref().unwrap().to_string();
-        error.contains("connection pool exhausted (limit of 1")
+        let error = r.error.as_ref().unwrap();
+        matches!(
+            error,
+            ExecutionError::Client(ClientError::PoolExhausted { limit: 1 })
+        )
     };
     assert!(sent.iter().filter(is_exhausted).count() > 0, "{sent:?}");
 

@@ -15,6 +15,7 @@ use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig, WorkerMetrics};
 use netanvil_core::{ScheduledRequest, WorkerControl};
 use netanvil_http::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
+use netanvil_types::target::Targets;
 use netanvil_types::{
     EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec, MetricsCollector,
     MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestGenerator,
@@ -874,4 +875,74 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     assert!(finished[0] >= 1, "{finished:?}");
     assert_eq!(finished[1], 0);
     assert_eq!([finished[0] + abandoned[0], abandoned[1]], [300, 207]);
+}
+
+/// Sends an update of the targets whenever a request was made.
+struct UpdatingTransformer(flume::Sender<WorkerControl>);
+
+impl RequestTransformer for UpdatingTransformer {
+    type Spec = HttpRequestSpec;
+
+    fn transform(&self, spec: HttpRequestSpec, _context: &RequestContext) -> HttpRequestSpec {
+        let update = WorkerControl::UpdateTargets(Targets::default());
+        self.0.send(update).unwrap();
+        spec
+    }
+}
+
+/// Logs calls: 'x' for a request, 'u' for an update of the targets.
+struct LoggingExecutor {
+    inner: MockExecutor,
+    log: Rc<std::cell::RefCell<String>>,
+    /// Keeps the worker running until the first update.
+    fire_tx: std::cell::RefCell<Option<flume::Sender<ScheduledRequest>>>,
+}
+
+impl RequestExecutor for LoggingExecutor {
+    type Spec = HttpRequestSpec;
+    type PacketSource = netanvil_types::NoopPacketSource;
+
+    async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
+        self.log.borrow_mut().push('x');
+        self.inner.execute(spec, context).await
+    }
+
+    fn update_targets(&self, _targets: &Targets) {
+        self.log.borrow_mut().push('u');
+        self.fire_tx.take();
+    }
+}
+
+#[test]
+fn executor_learns_of_new_targets_after_the_requests_to_old_ones() {
+    let (metrics_tx, _metrics_rx) = flume::unbounded();
+    let (control_tx, control_rx) = flume::unbounded();
+    let (fire_tx, fire_rx) = flume::unbounded();
+    for _ in 0..3 {
+        fire_tx.send(due_now()).unwrap();
+    }
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
+    config.control_rx = control_rx;
+    let log = Rc::new(std::cell::RefCell::new(String::new()));
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    let start = Instant::now();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://original.test/".into()]),
+        Rc::new(UpdatingTransformer(control_tx)),
+        Rc::new(LoggingExecutor {
+            inner: MockExecutor::new(),
+            log: log.clone(),
+            fire_tx: Some(fire_tx).into(),
+        }),
+        WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    // A slow machine may start the requests in several batches.
+    let log = log.borrow();
+    assert_eq!(log.matches('x').count(), 3, "{log}");
+    assert!(log.starts_with('x') && log.contains('u'), "{log}");
+    // Nothing else happens until the next report, which is due in a minute.
+    assert!(start.elapsed() < Duration::from_secs(30));
 }

@@ -22,6 +22,7 @@ reqwest = { workspace = true }
 futures = { workspace = true }
 flume = { workspace = true }
 netanvil-proto = { workspace = true }
+netanvil-serve = { workspace = true }
 
 [dev-dependencies]
 netanvil-agent = { workspace = true, features = ["luajit"] }

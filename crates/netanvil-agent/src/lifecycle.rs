@@ -12,7 +12,9 @@ use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::Hooks;
-use netanvil_types::{NetAnvilError, NodeId, NodeState, PluginLimits, TestConfig};
+use netanvil_types::{
+    NetAnvilError, NodeId, NodeState, PluginLimits, SubmissionPolicy, TestConfig,
+};
 
 use crate::capacity::{self, LoadingThread};
 use crate::progress::Progress;
@@ -31,6 +33,8 @@ pub(crate) struct Agent {
     node: Arc<Mutex<Node>>,
     /// How long a test may take until it is ready.
     pub start_timeout: Duration,
+    /// What tests may do on this machine.
+    pub policy: SubmissionPolicy,
 }
 
 pub(crate) struct Node {
@@ -285,6 +289,7 @@ impl Agent {
                 abandoned: Vec::new(),
             })),
             start_timeout,
+            policy: SubmissionPolicy::for_agent(None),
         }
     }
 
@@ -299,6 +304,7 @@ impl Agent {
     /// more, so it must not generate load.
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
         config.validate()?;
+        self.policy.check(&config)?;
         self.wait_until_free().await;
         let launched = self.launch(config, None)?;
         let mut guard = AbandonOnDrop {
@@ -319,6 +325,7 @@ impl Agent {
         lease: Duration,
     ) -> Result<(), StartError> {
         config.validate()?;
+        self.policy.check(&config)?;
         let launched = self.launch(config, Some(Owner::new(test, lease)))?;
         let number = launched.number;
         let agent = self.clone();
@@ -425,6 +432,8 @@ impl Agent {
             }
             capacity::check_plugin_limits(&config, &node.max_plugin_limits, node.cores)
                 .map_err(StartError::Rejected)?;
+            // Last, so that a refused test leaves nothing behind.
+            self.policy.create_artifacts(&mut config)?;
             let latest = node.test.as_mut().and_then(|test| test.thread.take());
             node.abandoned.extend(latest);
             node.abandoned.retain(LoadingThread::is_running);

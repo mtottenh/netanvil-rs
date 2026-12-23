@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
 use netanvil_metrics::{AggregateMetrics, LatencyHistograms};
 use netanvil_types::{
-    MetricsSnapshot, MetricsSummary, NetAnvilError, RateController, RateDecision, Result,
-    SaturationAssessment, SaturationInfo,
+    MetricsSnapshot, MetricsSummary, NetAnvilError, PacketCounterDeltas, RateController,
+    RateDecision, Result, SaturationAssessment, SaturationInfo,
 };
 
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
@@ -133,10 +133,8 @@ pub struct ProgressUpdate {
     pub total_bytes_sent: u64,
     /// Total bytes received across all cores (cumulative).
     pub total_bytes_received: u64,
-    /// Protocol-level packet counters (cumulative): (sent, received, lost).
-    pub packets_sent: u64,
-    pub packets_received: u64,
-    pub packets_lost: u64,
+    /// Protocol-level packet counters (cumulative).
+    pub packets: PacketCounterDeltas,
     /// Total timeout completions (cumulative across all cores).
     pub total_timeouts: u64,
     /// Requests never sent because the generator failed (cumulative).
@@ -215,7 +213,8 @@ pub struct Coordinator {
     stopped: bool,
     /// Hold state: when Held, controller.update() is skipped.
     hold_state: netanvil_types::HoldState,
-    /// Optional external signal source (pull-based), polled each tick.
+    /// Optional external signal source (pull-based), asked each tick. Must not
+    /// block, or nothing could stop the test meanwhile.
     /// Returns `(signal_name, signal_value)` pairs to inject into MetricsSummary.
     external_signal_source: Option<crate::SignalSourceFn>,
     /// Optional pushed signal source (push-based), read each tick.
@@ -389,7 +388,8 @@ impl Coordinator {
         self.external_command_rx = Some(rx);
     }
 
-    /// Set an external signal source (pull-based), polled each tick.
+    /// Set an external signal source (pull-based), asked each tick. It must
+    /// not block.
     /// Returns `(signal_name, value)` pairs injected into MetricsSummary.
     /// Used for server-reported metrics (e.g. proxy load, queue depth).
     pub fn set_external_signal_source(&mut self, f: impl FnMut() -> Vec<(String, f64)> + 'static) {
@@ -682,7 +682,6 @@ impl Coordinator {
         if let Some(ref mut callback) = self.on_progress {
             let elapsed = self.start_time.elapsed();
             let buckets = histogram_to_prometheus_buckets(self.total_aggregate.histogram());
-            let pkts = self.total_aggregate.packet_counters();
             let update = ProgressUpdate {
                 elapsed,
                 remaining: self.test_duration.saturating_sub(elapsed),
@@ -695,9 +694,7 @@ impl Coordinator {
                 saturation,
                 total_bytes_sent: self.total_aggregate.bytes_sent(),
                 total_bytes_received: self.total_aggregate.bytes_received(),
-                packets_sent: pkts.0,
-                packets_received: pkts.1,
-                packets_lost: pkts.2,
+                packets: self.total_aggregate.packet_counters(),
                 total_timeouts: self.total_aggregate.timeout_count(),
                 total_generator_errors: self.total_aggregate.generator_errors(),
             };
@@ -950,6 +947,7 @@ impl Coordinator {
         let bytes_received = self.total_aggregate.bytes_received();
         let secs = measured_time.as_secs_f64().max(0.001);
         let service = self.total_aggregate.service_time_histogram();
+        let packets = self.total_aggregate.packet_counters();
 
         TestResult {
             total_requests,
@@ -967,6 +965,11 @@ impl Coordinator {
             service_time_max: Duration::from_nanos(service.max()),
             timeouts: self.total_aggregate.timeout_count(),
             abandoned_requests: self.total_aggregate.abandoned_requests(),
+            packets_sent: packets.sent,
+            packets_received: packets.received,
+            packets_lost: packets.lost,
+            packets_given_up: packets.given_up,
+            packet_loss: packets.loss(),
             request_rate: total_requests as f64 / secs,
             error_rate: if total_requests > 0 {
                 self.total_aggregate.total_errors() as f64 / total_requests as f64

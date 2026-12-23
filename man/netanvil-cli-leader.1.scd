@@ -91,7 +91,7 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	agent. Default: _0_.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_.
+	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 
 *--drain-timeout* _DURATION_
 	How long each agent waits for in-flight requests at the end of the
@@ -112,7 +112,7 @@ Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 	*--connect-timeout*, *--dns-mode*, *--target-ca*, *--target-cert*,
 	*--target-key*, *--target-sni*, *--target-insecure*
 
-	*HTTP and TCP*: *--max-connections*
+	*HTTP, TCP and Redis*: *--max-connections*
 
 	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
 	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
@@ -126,25 +126,37 @@ For *adaptive* mode, the leader can poll an external metrics endpoint on
 the target and feed a JSON field into the controller as a constraint input.
 
 *--external-metrics-url* _URL_
-	URL of a JSON endpoint on the target system. Polled each coordinator
-	tick.
+	URL (http or https) of a JSON endpoint on the target system. Polled each
+	coordinator tick.
 
 *--external-metrics-field* _FIELD_
 	JSON field to extract from the response. A constraint in
 	*--rate-config* uses it as _"metric": { "name": "FIELD" }_.
 
-# TLS OPTIONS
+# AUTHENTICATION OPTIONS
 
-mTLS is enabled when all three of *--tls-ca*, *--tls-cert*, and *--tls-key*
-are provided. Both the leader and every agent must be configured consistently.
-These are about connections to agents. For https:// targets, see the *--target-*
-options in *netanvil-protocols*(7).
+Agents on other machines require a token or certificates, see
+*netanvil-cli-agent*(1). For https:// targets, see the *--target-* options in
+*netanvil-protocols*(7).
+
+*--agent-token-file* _PATH_
+	File with the token that the agents require. Without this option, the
+	environment variable _NETANVIL_AGENT_TOKEN_ is used if it is set. The
+	token is sent unencrypted unless mTLS is used, too. Each agent learns it,
+	and could use it to control the others.
+
+Without mTLS, tests are sent to the agents unencrypted, including _Authorization_
+headers and Redis passwords for the target.
+
+mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
+if only some of them are given. The certificate of an agent has to be valid for
+the address in *--workers*.
 
 *--allow-unencrypted-target-key*
 	Send the private key given with *--target-key* to the agents even though
 	mTLS is not enabled. Anyone who can read the traffic then has the key.
 	Without this option, the command fails before it contacts any agent, also
-	if the agents run on this machine.
+	if the agents run on this machine. A token does not encrypt anything.
 
 *--tls-ca* _PATH_
 	CA certificate PEM used to verify agent certificates.
@@ -163,7 +175,14 @@ options in *netanvil-protocols*(7).
 *--metrics-port* _PORT_
 	Port for the leader's aggregated Prometheus metrics endpoint. Serves
 	_/metrics/prometheus_ with cluster-level aggregates so a single scrape
-	target covers the whole test.
+	target covers the whole test. Accepts everybody unless there is a metrics
+	token. The metrics contain the IDs of the agents, and thereby usually
+	their host names.
+
+*--metrics-token-file* _PATH_
+	File with the token for *--metrics-port*. Without this option, the
+	environment variable _NETANVIL_METRICS_TOKEN_ is used if it is set. It must
+	differ from the token of the agents.
 
 *--health-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of HTTP socket reads after which to look at the
@@ -191,7 +210,7 @@ Agents stop by themselves if the leader disappears.
 
 Distributed static test across three agents:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --url http://target:8080/ --rps 15000 --duration 5m
+	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --agent-token-file netanvil.token --url http://target:8080/ --rps 15000 --duration 5m
 
 Distributed adaptive test with latency ceiling, TLS enabled:
 

@@ -14,6 +14,7 @@ pub mod parse;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
+pub mod submission;
 pub mod target;
 pub mod tcp_spec;
 pub mod traits;
@@ -30,23 +31,25 @@ pub use config::{
     RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
     SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
-    TlsConfig, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
+    TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
-    MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment,
-    SaturationInfo, ServerSignal, TcpHealthSnapshot,
+    LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
+    SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext, TimingBreakdown,
+    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext,
+    TimingBreakdown,
 };
 pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use submission::SubmissionPolicy;
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
     EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,

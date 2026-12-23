@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use netanvil_types::config::SignalAggregation;
 use netanvil_types::metrics::ResponseSignalAccumulator;
-use netanvil_types::{MetricsSnapshot, MetricsSummary};
+use netanvil_types::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas};
 
 use crate::histogram::{merge_saturating, new_latency_histogram, new_size_histogram, quantile_ns};
 
@@ -55,9 +55,7 @@ pub struct AggregateMetrics {
     tcp_retransmits: u64,
     tcp_lost: u64,
     // Protocol-level packet tracking (composable: sum)
-    packets_sent: u64,
-    packets_received: u64,
-    packets_lost: u64,
+    packets: PacketCounterDeltas,
     // Timeout tracking (composable: sum)
     timeout_count: u64,
     generator_errors: u64,
@@ -101,9 +99,7 @@ impl AggregateMetrics {
             tcp_rtt_max_us: 0,
             tcp_retransmits: 0,
             tcp_lost: 0,
-            packets_sent: 0,
-            packets_received: 0,
-            packets_lost: 0,
+            packets: PacketCounterDeltas::default(),
             timeout_count: 0,
             generator_errors: 0,
             in_flight_drops: 0,
@@ -203,9 +199,12 @@ impl AggregateMetrics {
         self.tcp_lost += snapshot.tcp_lost;
 
         // Merge protocol-level packet counters
-        self.packets_sent += snapshot.packets_sent;
-        self.packets_received += snapshot.packets_received;
-        self.packets_lost += snapshot.packets_lost;
+        self.packets += PacketCounterDeltas {
+            sent: snapshot.packets_sent,
+            received: snapshot.packets_received,
+            lost: snapshot.packets_lost,
+            given_up: snapshot.packets_given_up,
+        };
 
         // Merge timeout counter
         self.timeout_count += snapshot.timeout_count;
@@ -249,18 +248,16 @@ impl AggregateMetrics {
         self.tcp_rtt_max_us = 0;
         self.tcp_retransmits = 0;
         self.tcp_lost = 0;
-        self.packets_sent = 0;
-        self.packets_received = 0;
-        self.packets_lost = 0;
+        self.packets = PacketCounterDeltas::default();
         self.timeout_count = 0;
         self.generator_errors = 0;
         self.in_flight_drops = 0;
         self.abandoned_requests = 0;
     }
 
-    /// Protocol-level packet counters: (sent, received, lost).
-    pub fn packet_counters(&self) -> (u64, u64, u64) {
-        (self.packets_sent, self.packets_received, self.packets_lost)
+    /// Protocol-level packet counters.
+    pub fn packet_counters(&self) -> PacketCounterDeltas {
+        self.packets
     }
 
     /// Compute derived metrics for the RateController.
@@ -515,6 +512,7 @@ mod tests {
             packets_sent: 0,
             packets_received: 0,
             packets_lost: 0,
+            packets_given_up: 0,
             timeout_count: 0,
             generator_errors: 0,
             in_flight_drops: 0,

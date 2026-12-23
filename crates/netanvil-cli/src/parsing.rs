@@ -18,7 +18,7 @@ use netanvil_types::{
     PluginLimits, PluginType, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
     ResponseSignalConfig, SchedulerConfig, SetpointConstraintConfig, SignalAggregation,
     TargetMetric, TcpFraming, TcpProtocolConfig, TcpTestMode, ThresholdConstraintConfig,
-    ThresholdSource, UdpProtocolConfig, ValueDistribution, WarmupConfig,
+    ThresholdSource, UdpMatching, UdpProtocolConfig, ValueDistribution, WarmupConfig,
 };
 
 pub fn parse_header(s: &str) -> Result<(String, String)> {
@@ -438,6 +438,42 @@ pub struct ProtocolArgs<'a> {
     pub error_rate: Option<u32>,
     pub dns_domains: Option<&'a str>,
     pub dns_query_type: &'a str,
+    /// `None` where the command does not have these flags.
+    pub udp: Option<&'a UdpArgs>,
+}
+
+/// The flags that control how UDP replies are waited for.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UdpArgs {
+    /// How UDP replies are matched to requests: "raw" (default; one socket per
+    /// request in flight) or "sequenced" (datagrams start with an 8-byte
+    /// sequence number that the server has to return, e.g. an echo server)
+    #[arg(long, default_value = "raw")]
+    pub udp_matching: UdpMatching,
+
+    /// Maximum number of UDP sockets per core with raw matching
+    /// (default: the core's share of half the open files limit, up to 4096)
+    #[arg(long, value_name = "N")]
+    pub udp_max_sockets: Option<usize>,
+
+    /// Once all UDP sockets are taken, requests may be given up when they have
+    /// waited this long for a reply (e.g. "500ms")
+    #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
+    pub udp_loss_timeout: Duration,
+}
+
+/// `--timeout`, or the default of the protocol implied by the first target.
+pub fn request_timeout(timeout: Option<&str>, targets: &[String]) -> Result<Duration> {
+    match timeout {
+        Some(timeout) => parse_duration(timeout).context("invalid --timeout"),
+        None => Ok(implied_protocol(targets).default_request_timeout()),
+    }
+}
+
+fn implied_protocol(targets: &[String]) -> Protocol {
+    targets
+        .first()
+        .map_or(Protocol::Http, |t| Protocol::from_target(t))
 }
 
 /// Build the protocol options for the protocol implied by the first target's
@@ -446,17 +482,24 @@ pub fn build_protocol_config(
     targets: &[String],
     args: &ProtocolArgs<'_>,
 ) -> Result<Option<ProtocolConfig>> {
-    let protocol = targets
-        .first()
-        .map_or(Protocol::Http, |t| Protocol::from_target(t));
+    let protocol = implied_protocol(targets);
     let payload = || resolve_payload(args.payload, args.payload_hex, args.payload_file);
     Ok(match protocol {
         Protocol::Http => None,
         Protocol::Tcp => Some(ProtocolConfig::Tcp(build_tcp_config(payload()?, args)?)),
-        Protocol::Udp => Some(ProtocolConfig::Udp(UdpProtocolConfig {
-            payload: payload()?,
-            expect_response: !args.no_response,
-        })),
+        Protocol::Udp => {
+            let mut udp = UdpProtocolConfig {
+                payload: payload()?,
+                expect_response: !args.no_response,
+                ..Default::default()
+            };
+            if let Some(args) = args.udp {
+                udp.matching = args.udp_matching;
+                udp.max_sockets = args.udp_max_sockets;
+                udp.loss_timeout = args.udp_loss_timeout;
+            }
+            Some(ProtocolConfig::Udp(udp))
+        }
         Protocol::Dns => Some(ProtocolConfig::Dns(DnsProtocolConfig {
             domains: split_list(args.dns_domains.unwrap_or("example.com")),
             query_type: args
@@ -643,6 +686,20 @@ mod tests {
         }
         assert!(detect_plugin_type("a.txt", "auto").is_err());
         assert!(detect_plugin_type("a.lua", "ruby").is_err());
+    }
+
+    #[test]
+    fn default_timeout_depends_on_the_protocol() {
+        let timeout = |explicit, target: &str| {
+            let timeout = request_timeout(explicit, &[target.into()]);
+            timeout.unwrap().as_secs()
+        };
+        assert_eq!(timeout(None, "http://localhost"), 30);
+        assert_eq!(timeout(None, "redis://localhost"), 30);
+        assert_eq!(timeout(None, "udp://localhost:1"), 5);
+        assert_eq!(timeout(None, "dns://localhost:1"), 5);
+        assert_eq!(timeout(Some("30s"), "udp://localhost:1"), 30);
+        assert!(request_timeout(Some("soon"), &[]).is_err());
     }
 
     #[test]
@@ -1009,6 +1066,7 @@ mod tests {
             error_rate: None,
             dns_domains: None,
             dns_query_type: "A",
+            udp: None,
         }
     }
 

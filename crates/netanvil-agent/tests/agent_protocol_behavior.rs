@@ -290,7 +290,7 @@ fn agent_runs_udp_test() {
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"HELLO".to_vec(),
-            expect_response: true,
+            ..Default::default()
         })),
         ..Default::default()
     };

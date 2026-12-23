@@ -24,6 +24,7 @@ use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetr
 use crate::isolation::{self, AffinityGuard, CoreLayout};
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
+use crate::signal::{make_signal_source, HttpSignalPoller};
 use crate::timer_thread::{
     timer_loop_with_permit, SendPermit, TimerStats, TimerThreadHandle, WorkerLink,
     FIRE_CHANNEL_CAPACITY,
@@ -232,6 +233,16 @@ where
             config.control_trace.as_deref(),
         )?;
         let initial_rps = rate_controller.current_rate();
+        let signals = match (&config.external_metrics_url, &config.external_metrics_field) {
+            (Some(url), Some(field)) => {
+                let poller = HttpSignalPoller::new(url, field);
+                Some(
+                    poller
+                        .map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?,
+                )
+            }
+            _ => None,
+        };
 
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.
@@ -281,6 +292,12 @@ where
             error
         })?;
 
+        let signals = signals.map(|poller| make_signal_source(poller, plan.control_interval));
+        let signals = signals.transpose().map_err(|e| {
+            abort_workers(&io_workers);
+            NetAnvilError::Engine(format!("cannot start a thread for external signals: {e}"))
+        })?;
+
         let start_time = Instant::now() + START_LEAD;
         clock.start(start_time);
         for worker in &io_workers {
@@ -307,6 +324,9 @@ where
             config.duration,
             plan.control_interval,
         );
+        if let Some(source) = signals {
+            coordinator.set_external_signal_source(source);
+        }
         configure_coordinator(&mut coordinator, config);
         coordinator.warmup_duration(plan.warmup);
         for command in early_commands {
@@ -360,10 +380,7 @@ impl Plan {
         }
         warn_if_too_short_for_adaptive(config, control_interval);
 
-        let num_workers = match config.num_cores {
-            0 => isolation::default_worker_count(),
-            n => n,
-        };
+        let num_workers = isolation::worker_count(config.num_cores);
         let allowed = isolation::allowed_cpus();
         let layout = CoreLayout::new(&allowed, num_workers);
         tracing::info!(allowed_cpus = ?allowed, ?layout, "thread pinning layout");
@@ -620,6 +637,7 @@ where
         });
 
         let executor = (pipeline.executor_factory)(health_counters.clone());
+        executor.set_in_flight_limit(in_flight_limit);
         let new_collector = || {
             let packet_source = executor.packet_counter_source().unwrap_or_default();
             let mut collector = HdrMetricsCollector::with_packet_source(
@@ -799,15 +817,8 @@ fn prepare_timer_thread(cpu: Option<usize>) {
     }
 }
 
-/// Apply signal sources and termination conditions from the config.
+/// Apply response signals and termination conditions from the config.
 fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
-    // Pull-based external signals (e.g. a server load metric)
-    if let Some(source) = crate::signal::make_signal_source(
-        config.external_metrics_url.as_deref(),
-        config.external_metrics_field.as_deref(),
-    ) {
-        coordinator.set_external_signal_source(source);
-    }
     if !config.response_signal_headers.is_empty() {
         coordinator.set_response_signal_configs(config.response_signal_headers.clone());
     }

@@ -1,16 +1,16 @@
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::Json;
 use netanvil_core::WorkerCommand;
+use netanvil_serve::{Access, Role, Route, Routes, Service};
 use netanvil_types::{ControllerView, HoldCommand};
 use utoipa::OpenApi;
-use utoipa_scalar::{Scalar, Servable};
+use utoipa_scalar::Scalar;
 
 use crate::handlers;
 use crate::state::SharedState;
@@ -35,24 +35,24 @@ pub struct ControlState {
 /// - `flume::Sender<WorkerCommand>` for injecting commands
 /// - `SharedState` (Arc<Mutex>) for reading live metrics
 pub struct ControlServer {
-    listener: TcpListener,
+    service: Service,
     shared_state: SharedState,
     command_tx: flume::Sender<WorkerCommand>,
 }
 
 impl ControlServer {
-    /// Listen on the given port, or on a free one if it is 0.
+    /// Listen on a port, or an address and a port, for clients that `access`
+    /// lets in. See [`Access::listen`].
     ///
     /// Requests are answered once the server is spawned.
     pub fn new(
-        port: u16,
+        bind_addr: &str,
+        access: Access,
         shared_state: SharedState,
         command_tx: flume::Sender<WorkerCommand>,
     ) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
-        listener.set_nonblocking(true)?;
         Ok(Self {
-            listener,
+            service: Service::bind(bind_addr, access)?,
             shared_state,
             command_tx,
         })
@@ -60,7 +60,7 @@ impl ControlServer {
 
     /// The address that the server listens on.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.service.local_addr()
     }
 
     /// Spawn the server on a background thread.
@@ -84,11 +84,8 @@ impl ControlServer {
                 command_tx: self.command_tx,
             };
 
-            let app = control_router(state);
-
-            let listener = tokio::net::TcpListener::from_std(self.listener)
-                .expect("register control API listener");
-            axum::serve(listener, app).await.expect("control API serve");
+            let served = self.service.serve(routes().with_state(state)).await;
+            served.expect("control API serve");
         });
     }
 }
@@ -110,22 +107,33 @@ impl ControlServer {
 )]
 pub struct ControlApiDoc;
 
-/// Build the control API router. Exported so AgentServer can nest it.
-pub fn control_router(state: ControlState) -> Router {
-    Router::new()
-        .route("/status", get(get_status))
-        .route("/metrics", get(get_metrics))
-        .route("/metrics/prometheus", get(get_metrics_prometheus))
-        .route("/rate", put(put_rate))
-        .route("/hold", put(put_hold).delete(delete_hold))
-        .route("/controller", get(get_controller).put(put_controller))
-        .route("/targets", put(put_targets))
-        .route("/headers", put(put_headers))
-        .route("/signal", put(put_signal))
-        .route("/stop", post(post_stop))
-        .merge(Scalar::with_url("/docs", ControlApiDoc::openapi()))
+/// What the control API answers to.
+pub fn route_list() -> Vec<Route> {
+    routes().list().to_vec()
+}
+
+fn routes() -> Routes<ControlState> {
+    use Role::{Control, Metrics};
+    Routes::default()
+        .page("/docs", Scalar::new(ControlApiDoc::openapi()).to_html())
+        .add(Metrics, Method::GET, "/metrics", get_metrics)
+        .add(
+            Metrics,
+            Method::GET,
+            "/metrics/prometheus",
+            get_metrics_prometheus,
+        )
+        .add(Control, Method::GET, "/status", get_status)
+        .add(Control, Method::PUT, "/rate", put_rate)
+        .add(Control, Method::PUT, "/hold", put_hold)
+        .add(Control, Method::DELETE, "/hold", delete_hold)
+        .add(Control, Method::GET, "/controller", get_controller)
+        .add(Control, Method::PUT, "/controller", put_controller)
+        .add(Control, Method::PUT, "/targets", put_targets)
+        .add(Control, Method::PUT, "/headers", put_headers)
+        .add(Control, Method::PUT, "/signal", put_signal)
+        .add(Control, Method::POST, "/stop", post_stop)
         .fallback(handle_not_found)
-        .with_state(state)
 }
 
 async fn handle_not_found() -> impl IntoResponse {

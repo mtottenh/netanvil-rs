@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use netanvil_types::target::Targets;
 use netanvil_types::{
     EventRecorder, ExecutionError, ExecutionResult, MetricsCollector, MetricsSnapshot,
     RequestContext, RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
@@ -294,6 +295,9 @@ where
         let mut abandon_queued = false;
         // Requests that were never started: of the warmup, and measured.
         let mut unstarted = [0, 0];
+        let mut aborted = false;
+        // Not passed on to the executor yet.
+        let mut new_targets: Option<Targets> = None;
 
         loop {
             if let Some(payload) = self.tasks.take_failure() {
@@ -312,7 +316,10 @@ where
                         // each tick sees the window that has just ended.
                         next_report = at + config.metrics_interval.mul_f64(0.9);
                     }
-                    WorkerControl::UpdateTargets(targets) => self.generator.update_targets(targets),
+                    WorkerControl::UpdateTargets(targets) => {
+                        new_targets = Some(targets.clone());
+                        self.generator.update_targets(targets);
+                    }
                     WorkerControl::UpdateMetadata(headers) => {
                         self.transformer.update_metadata(headers)
                     }
@@ -323,7 +330,10 @@ where
                         inbox.requests_open = false;
                         drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
                     }
-                    WorkerControl::Abort => drain_deadline = Some(Instant::now()),
+                    WorkerControl::Abort => {
+                        drain_deadline = Some(Instant::now());
+                        aborted = true;
+                    }
                 }
             }
 
@@ -340,6 +350,8 @@ where
                 self.report(&config.metrics_tx, [0, 0]);
                 self.event_recorder.flush();
                 if warmup_ends {
+                    // Shared by both collectors.
+                    self.measured.metrics.forget_outstanding();
                     self.warming_up = false;
                 }
             }
@@ -360,6 +372,11 @@ where
 
             // Only take on more once everything started earlier has actually run.
             if self.tasks.all_started() {
+                // Until then, a request to an old target could still make the
+                // executor open a connection to it, and keep that.
+                if let Some(targets) = new_targets.take() {
+                    self.executor.update_targets(&targets);
+                }
                 for _ in 0..MAX_BATCH {
                     let Some(request) = inbox.try_request() else {
                         break;
@@ -371,7 +388,7 @@ where
                 }
             }
 
-            if inbox.has_request() {
+            if inbox.has_request() || new_targets.is_some() {
                 yield_now().await;
             } else {
                 let warmup_end = self.measure_from.filter(|_| self.warming_up);
@@ -411,6 +428,11 @@ where
             request_seq = self.request_seq,
             "io worker finished"
         );
+        // A message is lost if its reply did not come for the whole drain
+        // timeout. Without a drain, it may just have been sent.
+        if !aborted && !config.drain_timeout.is_zero() {
+            self.measured.metrics.flush_outstanding();
+        }
         // The last snapshot: whatever is still outstanding is final now.
         self.report(&config.metrics_tx, abandoned);
     }

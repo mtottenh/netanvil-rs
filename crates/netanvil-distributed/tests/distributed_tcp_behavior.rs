@@ -28,7 +28,7 @@ fn run(agents: Vec<String>, config: TestConfig) -> DistributedTestResult {
         test_id: "test".into(),
         leader_id: "leader".into(),
     };
-    let client = HttpNodeClient::new(None).unwrap();
+    let client = HttpNodeClient::new(None, None).unwrap();
     let mut coordinator = DistributedCoordinator::new(client, agents, config, test);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let result = rt.block_on(coordinator.run()).unwrap();
@@ -132,7 +132,7 @@ fn distributed_udp_test_with_two_agents() {
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"HELLO".to_vec(),
-            expect_response: true,
+            ..Default::default()
         })),
         ..Default::default()
     };

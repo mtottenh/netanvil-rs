@@ -275,6 +275,105 @@ fn the_operator_limits_what_plugins_may_use() {
     agent.finish();
 }
 
+/// Whatever generates the requests, a test cannot name files of the agent.
+#[test]
+fn the_submission_policy_applies_to_every_plugin_type() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let ca = json!({ "ca_cert": "/etc/ssl/ca.pem" });
+    for plugin_type in [
+        PluginType::Hybrid,
+        PluginType::Lua,
+        PluginType::Rhai,
+        PluginType::Wasm,
+        PluginType::Js,
+    ] {
+        let base = || TestConfig {
+            plugin: Some(PluginConfig {
+                plugin_type,
+                // Not even loaded.
+                source: b"?".to_vec(),
+                limits: PluginLimits::default(),
+            }),
+            ..config("http", &target, None)
+        };
+        for (field, test) in [
+            (
+                "control_trace",
+                TestConfig {
+                    control_trace: Some("trace".into()),
+                    ..base()
+                },
+            ),
+            (
+                "event_log",
+                TestConfig {
+                    event_log: Some(EventLogOutput {
+                        output_dir: "events".into(),
+                        sample_rate: 1.0,
+                    }),
+                    ..base()
+                },
+            ),
+            (
+                "tls_client.ca_cert",
+                TestConfig {
+                    tls_client: Some(serde_json::from_value(ca.clone()).unwrap()),
+                    ..base()
+                },
+            ),
+        ] {
+            let (status, error) = agent.start_test(&test);
+            assert_eq!(status, 400, "{plugin_type:?} {field}: {error}");
+            assert!(error.contains(field), "{plugin_type:?}: {error}");
+            let request = PrepareRequest {
+                protocol_version: PROTOCOL_VERSION,
+                release: RELEASE.into(),
+                test: TestRef {
+                    test_id: "t".into(),
+                    leader_id: "l".into(),
+                },
+                lease_ms: 5000,
+                config: test,
+            };
+            let url = format!("{}/cluster/prepare", agent.url);
+            let reply = agent.client.post(url).json(&request).send().unwrap();
+            let answer = reply.text().unwrap();
+            assert!(answer.contains(field), "{plugin_type:?}: {answer}");
+            assert!(agent.is_idle());
+        }
+    }
+}
+
+#[test]
+fn a_test_refused_for_its_plugin_leaves_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    server.set_artifact_dir(dir.path().into());
+    let max = server.max_plugin_limits();
+    let agent = Agent::serve(server);
+    let target = recording::http();
+    let test = |limits| {
+        let mut plugin = lua("function generate() error('no') end");
+        plugin.as_mut().unwrap().limits = limits;
+        TestConfig {
+            plugin,
+            control_trace: Some("trace".into()),
+            ..config("http", &target, None)
+        }
+    };
+    let too_much = PluginLimits {
+        call_timeout_ms: max.call_timeout_ms + 1,
+        ..Default::default()
+    };
+    assert_eq!(agent.start_test(&test(too_much)).0, 400);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // So the name is still free.
+    let answer = agent.start_test(&test(PluginLimits::default()));
+    assert_eq!(answer, (200, "".into()));
+    agent.finish();
+}
+
 /// A test whose plugin takes `seconds` of CPU time to load.
 fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
     let script = format!(
@@ -486,18 +585,20 @@ fn pushed_signals_reach_the_rate_controller() {
 /// An option that only the CLI used to act on.
 #[test]
 fn the_event_log_is_written_by_an_agent() {
-    let agent = Agent::start();
-    let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
+    let mut agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    agent.set_artifact_dir(dir.path().into());
+    let agent = Agent::serve(agent);
+    let server = recording::http();
     let test = TestConfig {
         event_log: Some(EventLogOutput {
-            output_dir: dir.path().to_str().unwrap().into(),
+            output_dir: "events".into(),
             sample_rate: 1.0,
         }),
         ..config("http", &server, None)
     };
     assert_eq!(agent.start_test(&test).0, 200);
     agent.finish();
-    let log = dir.path().join("events_core_0.arrow");
+    let log = dir.path().join("events/events_core_0.arrow");
     assert!(std::fs::metadata(log).unwrap().len() > 0);
 }

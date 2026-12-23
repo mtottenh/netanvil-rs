@@ -6,10 +6,8 @@
 
 mod capacity;
 mod cluster;
-pub mod identity;
 mod lifecycle;
 mod progress;
 pub mod server;
 
-pub use identity::{CertExtractingAcceptor, ClientIdentity, SanVerifierLayer};
-pub use server::AgentServer;
+pub use server::{route_list, AgentServer};

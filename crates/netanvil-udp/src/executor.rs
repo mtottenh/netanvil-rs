@@ -1,42 +1,171 @@
-use std::cell::{Cell, RefCell};
-use std::net::SocketAddr;
+//! UDP request executor implementing [`RequestExecutor`].
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use compio::buf::BufResult;
+use compio::net::UdpSocket;
+use futures::future::{select, Either};
+use netanvil_net::{
+    classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
+    UdpSockets, DEFAULT_MAX_SOCKETS,
+};
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    ExecutionError, ExecutionResult, RequestContext, RequestExecutor, TimingBreakdown,
+    ClientError, ExecutionError, ExecutionResult, RequestContext, RequestExecutor, UdpMatching,
 };
 
+use crate::channel::{Channel, Reply, MAX_DATAGRAM, SEQ_LEN};
 use crate::loss_tracker::{LossTracker, UdpPacketSource};
 use crate::spec::UdpRequestSpec;
 
-/// 8-byte little-endian sequence number header prepended to each datagram.
-const SEQ_HEADER_LEN: usize = 8;
+/// Initial capacity of the buffers datagrams are assembled in.
+const SEND_BUFFER: usize = 2 * 1024;
 
-/// UDP executor with shared connected socket and per-core loss tracking.
+/// Configuration of a [`UdpExecutor`].
+#[derive(Debug, Clone)]
+pub struct UdpConfig {
+    /// A reply that takes longer than this is counted as lost.
+    pub request_timeout: Duration,
+    pub matching: UdpMatching,
+    /// Sockets open at once per core, over all targets, for
+    /// [`UdpMatching::Raw`] requests that expect a reply. 0 = unlimited.
+    /// [`netanvil_net::socket_budget`] is what this machine allows.
+    pub max_sockets: usize,
+    /// How long a request can count on getting its reply once there is no room
+    /// for others: all sockets are taken, or the limit on requests in flight is
+    /// almost reached.
+    ///
+    /// When another request needs room, the one that has waited longest for its
+    /// reply fails with [`ClientError::GaveUp`] if a request sent this
+    /// much later has been answered already: its reply is then most likely
+    /// lost, but as nobody waited long enough to be sure, it is counted
+    /// separately. While a target answers nothing at all, only one request per
+    /// `loss_timeout` is given up, to notice when it comes back.
+    ///
+    /// A request that does not get a socket within twice this time fails with
+    /// [`ClientError::PoolExhausted`].
+    pub loss_timeout: Duration,
+    /// Local address to send from.
+    pub source_addr: Option<IpAddr>,
+}
+
+impl Default for UdpConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(5),
+            matching: UdpMatching::default(),
+            max_sockets: DEFAULT_MAX_SOCKETS,
+            loss_timeout: Duration::from_secs(1),
+            source_addr: None,
+        }
+    }
+}
+
+/// UDP executor with per-core loss tracking.
 ///
-/// Each outbound datagram carries an 8-byte sequence number header (prepended
-/// by the generator).  When a response arrives, the executor extracts the
-/// echoed sequence number and feeds it to the [`LossTracker`] bitmap, which
-/// detects loss without waiting for the full request timeout.
+/// Sockets are connected to their target: the kernel then filters out
+/// datagrams from elsewhere, looks up the route once, and reports an
+/// unreachable port as an error.
 ///
-/// The socket is connected to its target on first use. The kernel caches the
-/// route at connect() time, eliminating per-packet route lookup overhead.
-/// Connected sockets also use simpler io_uring ops (SEND/RECV instead of
-/// SENDMSG/RECVMSG — no sockaddr per packet).
+/// A datagram whose reply does not arrive within the request timeout is lost.
+/// See [`UdpMatching`] for how replies are attributed.
 ///
-/// Unlike TCP, UDP datagrams are independent and atomic — multiple concurrent
-/// send/recv operations on the same socket fd are safe. The socket is handed
-/// out as an `Rc<UdpSocket>` clone per request, so tasks perform their I/O
-/// awaits without holding the `RefCell` borrow. With response mixing (task A
-/// may receive task B's echo), per-request sequence correlation is approximate,
-/// but aggregate loss tracking via the [`LossTracker`] bitmap remains accurate.
+/// A socket whose request got no reply is closed, so that a late one finds
+/// nobody: the next request has another local port. (Unless the kernel happens
+/// to pick the same one of some 28,000 again before the reply arrives.)
+/// A duplicate of a reply that did arrive is noticed if it is there when the
+/// socket is used again, but in raw mode, one that comes later than that is
+/// indistinguishable from the reply to the next request.
 pub struct UdpExecutor {
-    request_timeout: Duration,
-    socket: RefCell<Option<Rc<compio::net::UdpSocket>>>,
-    connected_to: Cell<Option<SocketAddr>>,
+    config: UdpConfig,
+    connect: ConnectOptions,
     tracker: Rc<RefCell<LossTracker>>,
+    /// Sockets with at most one request in flight.
+    exclusive: UdpSockets,
+    /// Sockets for raw datagrams nobody expects a reply to.
+    outbound: PerTarget<UdpSocket>,
+    channels: PerTarget<Channel>,
+    send_buffers: BufferCache,
+    receive_buffers: BufferCache,
+}
+
+/// Something shared by all requests to a target.
+struct PerTarget<T>(RefCell<HashMap<SocketAddr, Rc<T>>>);
+
+impl<T> PerTarget<T> {
+    fn new() -> Self {
+        Self(RefCell::default())
+    }
+
+    async fn get_or_open(
+        &self,
+        target: SocketAddr,
+        usable: impl Fn(&T) -> bool,
+        open: impl Future<Output = Result<T, ExecutionError>>,
+    ) -> Result<Rc<T>, ExecutionError> {
+        let existing = || self.0.borrow().get(&target).filter(|t| usable(t)).cloned();
+        if let Some(existing) = existing() {
+            return Ok(existing);
+        }
+        let opened = Rc::new(open.await?);
+        // Another request may have been faster.
+        if let Some(existing) = existing() {
+            return Ok(existing);
+        }
+        self.0.borrow_mut().insert(target, opened.clone());
+        Ok(opened)
+    }
+
+    /// Requests that use a removed entry keep it until they are done.
+    fn retain(&self, keep: impl Fn(&SocketAddr) -> bool) {
+        self.0.borrow_mut().retain(|target, _| keep(target));
+    }
+}
+
+/// A numbered datagram. Lost if dropped after being sent but not answered,
+/// which covers timeouts, errors and cancellation.
+struct Datagram<'a> {
+    tracker: &'a RefCell<LossTracker>,
+    seq: u64,
+}
+
+impl<'a> Datagram<'a> {
+    fn new(tracker: &'a RefCell<LossTracker>) -> Self {
+        let seq = tracker.borrow_mut().reserve();
+        Self { tracker, seq }
+    }
+
+    fn sent(&self) {
+        self.tracker.borrow_mut().on_sent(self.seq, true);
+    }
+
+    fn answered(&self) {
+        self.tracker.borrow_mut().on_receive(self.seq);
+    }
+
+    /// The request stopped waiting although the reply may still come.
+    fn given_up(&self) {
+        self.tracker.borrow_mut().give_up_early(self.seq);
+    }
+
+    /// No reply is expected, so there is nothing to give up on.
+    fn sent_without_expectation(self) {
+        self.tracker.borrow_mut().on_sent(self.seq, false);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Datagram<'_> {
+    fn drop(&mut self) {
+        self.tracker.borrow_mut().give_up(self.seq);
+    }
 }
 
 impl Default for UdpExecutor {
@@ -47,69 +176,31 @@ impl Default for UdpExecutor {
 
 impl UdpExecutor {
     pub fn new() -> Self {
-        Self {
-            request_timeout: Duration::from_secs(5),
-            socket: RefCell::new(None),
-            connected_to: Cell::new(None),
-            tracker: Rc::new(RefCell::new(LossTracker::new())),
-        }
+        Self::with_config(UdpConfig::default())
     }
 
     pub fn with_timeout(timeout: Duration) -> Self {
-        Self {
+        Self::with_config(UdpConfig {
             request_timeout: timeout,
-            socket: RefCell::new(None),
-            connected_to: Cell::new(None),
-            tracker: Rc::new(RefCell::new(LossTracker::new())),
-        }
+            ..Default::default()
+        })
     }
 
-    /// Ensure the socket is initialized and connected to `target`, returning
-    /// an `Rc` clone for the caller to use across its own await points.
-    ///
-    /// Fast path: socket exists and is connected — clone the `Rc` and return.
-    /// Slow path: create, bind, connect. If two tasks race through the slow
-    /// path, the first to finish stores its socket; the second detects the
-    /// existing matching socket after its own `.await` and returns that one,
-    /// dropping its own duplicate.
-    ///
-    /// No `RefCell` borrow is ever held across an `.await`, so concurrent
-    /// tasks can safely mutate the stored socket without conflicting with
-    /// in-flight send/recv on earlier `Rc` clones.
-    async fn ensure_socket(
-        &self,
-        target: SocketAddr,
-    ) -> Result<Rc<compio::net::UdpSocket>, ExecutionError> {
-        {
-            let guard = self.socket.borrow();
-            if let Some(sock) = guard.as_ref() {
-                if self.connected_to.get() == Some(target) {
-                    return Ok(sock.clone());
-                }
-            }
-        } // Ref drops here — no borrow held across await
-
-        // Slow path: create + connect a fresh socket.
-        let sock = compio::net::UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| ExecutionError::Connect(format!("UDP bind: {e}")))?;
-        sock.connect(target)
-            .await
-            .map_err(|e| ExecutionError::Connect(format!("UDP connect: {e}")))?;
-        let sock = Rc::new(sock);
-
-        // Another task may have raced us. If their stored socket matches our
-        // target, use theirs and drop ours.
-        let mut guard = self.socket.borrow_mut();
-        if let Some(existing) = guard.as_ref() {
-            if self.connected_to.get() == Some(target) {
-                return Ok(existing.clone());
-            }
+    pub fn with_config(config: UdpConfig) -> Self {
+        let connect = ConnectOptions {
+            source_addr: config.source_addr,
+            ..Default::default()
+        };
+        Self {
+            exclusive: UdpSockets::new(connect.clone(), config.max_sockets, config.loss_timeout),
+            connect,
+            tracker: Rc::new(RefCell::new(LossTracker::new())),
+            outbound: PerTarget::new(),
+            channels: PerTarget::new(),
+            send_buffers: BufferCache::new(SEND_BUFFER),
+            receive_buffers: BufferCache::new(MAX_DATAGRAM),
+            config,
         }
-        *guard = Some(sock.clone());
-        drop(guard);
-        self.connected_to.set(Some(target));
-        Ok(sock)
     }
 }
 
@@ -122,145 +213,213 @@ impl RequestExecutor for UdpExecutor {
     }
 
     async fn execute(&self, spec: &UdpRequestSpec, context: &RequestContext) -> ExecutionResult {
-        let start = Instant::now();
-
-        // Extract and record the outbound seq_no from the payload header.
-        let sent_seq = if spec.payload.len() >= SEQ_HEADER_LEN {
-            let seq = u64::from_le_bytes(spec.payload[..SEQ_HEADER_LEN].try_into().unwrap());
-            self.tracker.borrow_mut().on_send();
-            Some(seq)
-        } else {
-            None
-        };
-
-        let result = compio::time::timeout(self.request_timeout, async {
-            self.do_execute(spec, start).await
-        })
-        .await;
-
-        let bytes_sent = spec.payload.len() as u64;
-
-        match result {
-            Ok(Ok((response_size, timing, echo_seq))) => {
-                // Feed the echoed seq_no to the loss tracker.
-                if let Some(seq) = echo_seq {
-                    self.tracker.borrow_mut().on_receive(seq);
-                }
-
-                // Verify correlation: echoed seq should match sent seq.
-                let error = match (sent_seq, echo_seq) {
-                    (Some(s), Some(r)) if s != r => Some(ExecutionError::Protocol(format!(
-                        "seq mismatch: sent {s}, got {r}"
-                    ))),
-                    _ => None,
-                };
-
-                ExecutionResult {
-                    request_id: context.request_id,
-                    intended_time: context.intended_time,
-                    actual_time: context.actual_time,
-                    sent_time: context.sent_time,
-                    dispatch_time: context.dispatch_time,
-                    timing,
-                    status: None,
-                    bytes_sent,
-                    response_size,
-                    error,
-                    response_headers: None,
-                    response_body: None,
-                }
+        let attempt = Attempt::start();
+        let request = async {
+            match (self.config.matching, spec.expect_response) {
+                (UdpMatching::Raw, true) => self.raw_exchange(spec, &attempt).await,
+                (UdpMatching::Raw, false) => self.raw_send(spec, &attempt).await,
+                (UdpMatching::Sequenced, _) => self.sequenced(spec, &attempt).await,
             }
-            Ok(Err(err)) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(err),
-                response_headers: None,
-                response_body: None,
-            },
-            Err(_timeout) => ExecutionResult {
-                request_id: context.request_id,
-                intended_time: context.intended_time,
-                actual_time: context.actual_time,
-                sent_time: context.sent_time,
-                dispatch_time: context.dispatch_time,
-                timing: TimingBreakdown {
-                    total: start.elapsed(),
-                    ..Default::default()
-                },
-                status: None,
-                bytes_sent: 0,
-                response_size: 0,
-                error: Some(ExecutionError::Timeout),
-                response_headers: None,
-                response_body: None,
-            },
-        }
+        };
+        attempt
+            .run(context, self.config.request_timeout, request)
+            .await
+    }
+
+    fn set_in_flight_limit(&self, limit: Option<usize>) {
+        self.exclusive.reclaimer().set_in_flight_limit(limit);
+    }
+
+    fn update_targets(&self, targets: &Targets) {
+        let current: HashSet<_> = targets.addrs().iter().copied().collect();
+        let keep = |target: &SocketAddr| current.contains(target);
+        self.exclusive.retain(keep);
+        self.outbound.retain(keep);
+        self.channels.retain(keep);
     }
 }
 
 impl UdpExecutor {
-    async fn do_execute(
+    async fn open(&self, target: SocketAddr) -> Result<UdpSocket, ExecutionError> {
+        self.connect
+            .connect_udp(target)
+            .await
+            .map_err(classify_connect)
+    }
+
+    async fn raw_exchange(
         &self,
         spec: &UdpRequestSpec,
-        start: Instant,
-    ) -> Result<(u64, TimingBreakdown, Option<u64>), ExecutionError> {
-        // Rc clone of the connected socket. No RefCell borrow is held across
-        // the send/recv awaits — another task may safely rebind the cell.
-        let sock = self.ensure_socket(spec.target).await?;
+        attempt: &Attempt,
+    ) -> Result<(), ExecutionError> {
+        let mut lease = self.exclusive.acquire(spec.target, attempt).await?;
+        let ExclusiveSocket { socket, waiting } = lease.conn();
 
-        // Send datagram on connected socket (no address needed).
-        let BufResult(result, _returned_buf) = sock.send(spec.payload.clone()).await;
-        if let Err(e) = result {
-            return Err(ExecutionError::Protocol(format!("send: {e}")));
-        }
+        let datagram = Datagram::new(&self.tracker);
+        self.send(socket, None, &spec.payload, attempt)
+            .await
+            .map_err(|e| classify_io("send", e))?;
+        datagram.sent();
 
-        let mut response_size = 0u64;
-        let mut ttfb = Duration::ZERO;
-        let mut echo_seq = None;
-
-        if spec.expect_response {
-            let recv_start = Instant::now();
-            let buf = vec![0u8; spec.response_max_bytes];
-            let BufResult(result, returned_buf) = sock.recv(buf).await;
-            match result {
-                Ok(n) => {
-                    ttfb = recv_start.elapsed();
-                    response_size = n as u64;
-                    // Extract echoed seq_no from the response header.
-                    if n >= SEQ_HEADER_LEN {
-                        echo_seq = Some(u64::from_le_bytes(
-                            returned_buf[..SEQ_HEADER_LEN].try_into().unwrap(),
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return Err(ExecutionError::Protocol(format!("recv: {e}")));
+        let mut give_up = self.exclusive.reclaimer().sent(waiting);
+        let received = {
+            let receive = pin!(socket.recv(self.receive_buffers.take()));
+            match select(receive, &mut give_up).await {
+                Either::Left((received, _)) => received,
+                Either::Right((after, _)) => {
+                    datagram.given_up();
+                    return Err(ClientError::GaveUp { after }.into());
                 }
             }
-        }
+        };
+        let BufResult(result, buf) = received;
+        self.receive_buffers.give(buf);
+        let len = result.map_err(|e| classify_io("receive", e))?;
+        datagram.answered();
+        give_up.answered();
+        attempt.first_byte();
+        attempt.received(len.min(spec.response_max_bytes) as u64);
+        lease.release();
+        self.exclusive.serve_waiting();
+        Ok(())
+    }
 
-        let total = start.elapsed();
-        Ok((
-            response_size,
-            TimingBreakdown {
-                dns_lookup: Duration::ZERO,
-                tcp_connect: Duration::ZERO,
-                tls_handshake: Duration::ZERO,
-                time_to_first_byte: ttfb,
-                content_transfer: Duration::ZERO,
-                total,
-            },
-            echo_seq,
-        ))
+    async fn raw_send(
+        &self,
+        spec: &UdpRequestSpec,
+        attempt: &Attempt,
+    ) -> Result<(), ExecutionError> {
+        let open = self.open(spec.target);
+        let socket = self.outbound.get_or_open(spec.target, |_| true, open);
+        let socket = socket.await?;
+
+        let datagram = Datagram::new(&self.tracker);
+        let mut refused = None;
+        let mut result = self.send(&socket, None, &spec.payload, attempt).await;
+        if let Err(e) = result {
+            if e.kind() != io::ErrorKind::ConnectionRefused {
+                return Err(classify_io("send", e));
+            }
+            // The kernel reports that an earlier datagram was refused, instead
+            // of sending this one. Send it, or only every other request would
+            // reach the target; but the target is known not to listen.
+            refused = Some(e);
+            result = self.send(&socket, None, &spec.payload, attempt).await;
+        }
+        result.map_err(|e| classify_io("send", e))?;
+        datagram.sent_without_expectation();
+        refused.map_or(Ok(()), |e| Err(classify_io("send", e)))
+    }
+
+    async fn sequenced(
+        &self,
+        spec: &UdpRequestSpec,
+        attempt: &Attempt,
+    ) -> Result<(), ExecutionError> {
+        let open = async {
+            let socket = self.open(spec.target).await?;
+            Ok(Channel::open(socket, self.tracker.clone()))
+        };
+        let usable = |channel: &Channel| !channel.is_closed();
+        let channel = self.channels.get_or_open(spec.target, usable, open).await?;
+
+        let datagram = Datagram::new(&self.tracker);
+        let seq = datagram.seq;
+        // Registered before sending: the reply can be faster than the
+        // completion of the send.
+        let mut expectation = spec.expect_response.then(|| channel.expect(seq));
+
+        let mut result = self
+            .send(channel.socket(), Some(seq), &spec.payload, attempt)
+            .await;
+        if let Err(e) = &result {
+            if e.kind() == io::ErrorKind::ConnectionRefused {
+                // About earlier datagrams; this one was not sent.
+                channel.refused(e, Some(seq));
+                result = self
+                    .send(channel.socket(), Some(seq), &spec.payload, attempt)
+                    .await;
+            }
+        }
+        result.map_err(|e| classify_io("send", e))?;
+
+        let Some(expectation) = &mut expectation else {
+            datagram.sent_without_expectation();
+            return match channel.take_error() {
+                Some(e) => Err(classify_io("send", e)),
+                None => Ok(()),
+            };
+        };
+        datagram.sent();
+        let reclaimer = self.exclusive.reclaimer();
+        let waiting = reclaimer.waiting(spec.target);
+        let mut give_up = reclaimer.sent(&waiting);
+        let reply = match select(pin!(expectation.reply()), &mut give_up).await {
+            Either::Left((reply, _)) => reply,
+            Either::Right((after, _)) => {
+                datagram.given_up();
+                return Err(ClientError::GaveUp { after }.into());
+            }
+        };
+        match reply {
+            Reply::Received(len) => {
+                give_up.answered();
+                attempt.first_byte();
+                attempt.received(len.min(spec.response_max_bytes) as u64);
+                Ok(())
+            }
+            Reply::Failed(e) => Err(classify_io("receive", e)),
+        }
+    }
+
+    /// Send one datagram, starting with `seq` if there is one.
+    async fn send(
+        &self,
+        socket: &UdpSocket,
+        seq: Option<u64>,
+        payload: &[u8],
+        attempt: &Attempt,
+    ) -> io::Result<()> {
+        let mut buf = self.send_buffers.take();
+        buf.reserve(SEQ_LEN + payload.len());
+        if let Some(seq) = seq {
+            buf.extend_from_slice(&seq.to_be_bytes());
+        }
+        buf.extend_from_slice(payload);
+        let BufResult(result, buf) = socket.send(buf).await;
+        self.send_buffers.give(buf);
+        attempt.sent(result? as u64);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn closed_channel_is_replaced() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = server.local_addr().unwrap();
+        let executor = UdpExecutor::with_config(UdpConfig {
+            matching: UdpMatching::Sequenced,
+            ..Default::default()
+        });
+        let spec = UdpRequestSpec {
+            target,
+            payload: b"ping".to_vec(),
+            expect_response: false,
+            response_max_bytes: 0,
+        };
+        let channel = || executor.channels.0.borrow()[&target].clone();
+        let send = || async { executor.sequenced(&spec, &Attempt::start()).await.unwrap() };
+
+        send().await;
+        let first = channel();
+        send().await;
+        assert!(Rc::ptr_eq(&first, &channel()));
+        first.close();
+        send().await;
+        assert!(!Rc::ptr_eq(&first, &channel()));
     }
 }

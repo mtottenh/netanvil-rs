@@ -78,6 +78,10 @@ pub struct TestResult {
     /// Requests missing in the event log, because it could not be written fast
     /// enough or at all.
     pub event_log_drops: u64,
+    /// Why this is not the complete result of the test that was asked for. Such
+    /// a test has not passed.
+    #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,
     /// The counters above, for merging with other results.
@@ -94,6 +98,7 @@ impl TestResult {
         total: &AggregateMetrics,
         duration: Duration,
         saturation: SaturationInfo,
+        incomplete: Option<String>,
     ) -> Self {
         let counts = total.counts();
         let secs = duration.as_secs_f64().max(0.001);
@@ -131,6 +136,7 @@ impl TestResult {
             response_header_values: total.header_counts().clone(),
             md5_mismatches: counts.md5_mismatches,
             event_log_drops: counts.event_log_drops,
+            incomplete,
             saturation,
             counts,
             histograms: histograms.clone(),

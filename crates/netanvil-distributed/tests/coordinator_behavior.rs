@@ -62,6 +62,8 @@ struct Fake {
     restarts_at: Option<f64>,
     /// Fails to generate this many requests per second.
     generator_errors: f64,
+    /// Requests that are missing in its event log.
+    unlogged: u64,
 
     config: Option<PrepareRequest>,
     prepared: Option<Instant>,
@@ -103,6 +105,7 @@ fn agent(id: &str) -> Fake {
         fails_at: None,
         restarts_at: None,
         generator_errors: 0.0,
+        unlogged: 0,
         config: None,
         prepared: None,
         started: None,
@@ -220,6 +223,7 @@ impl Fake {
             bytes_sent: requests * 10,
             bytes_received: requests * 1000,
             generator_errors: unsent.ceil() as u64,
+            event_log_drops: self.unlogged,
             ..Default::default()
         }
     }
@@ -910,6 +914,45 @@ fn later(
         tokio::time::sleep(secs(after)).await;
         send(&commands);
     });
+}
+
+/// A rate controller that could not record what it did.
+struct Unrecorded;
+
+impl RateController for Unrecorded {
+    fn update(&mut self, _: &MetricsSummary) -> RateDecision {
+        RateDecision { target_rps: 100.0 }
+    }
+    fn current_rate(&self) -> f64 {
+        100.0
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        Err("the control trace is incomplete".into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn records_that_are_lost_are_errors() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let forgetful = Fake {
+                unlogged: 3,
+                ..agent("b")
+            };
+            let cluster = Cluster::of(&[agent("a"), forgetful]);
+            let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+            let error = seen.result().error.as_deref().unwrap();
+            assert!(error.contains("3 requests are missing"), "{error}");
+
+            let cluster = Cluster::of(&[agent("a")]);
+            let mut leader = coordinator(&cluster, config(10));
+            leader.set_rate_controller(Box::new(Unrecorded));
+            let seen = run(&cluster, leader).await;
+            let error = seen.result().error.as_deref().unwrap();
+            assert_eq!(error, "the control trace is incomplete");
+        })
+        .await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -11,8 +11,9 @@ use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
 use netanvil_core::{TimerCommand, WorkerCommand, WorkerControl};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
-    ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot, MetricsSummary, NetAnvilError,
-    RateController, RateDecision, SaturationAssessment, TimingBreakdown,
+    Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
+    MetricsSummary, NetAnvilError, RateController, RateDecision, SaturationAssessment,
+    TimingBreakdown,
 };
 
 /// 100 rps until the first tick, then 1000.
@@ -315,13 +316,89 @@ fn a_test_stopped_during_the_warmup_has_no_drops() {
     assert_eq!(result.saturation.backpressure_drops, 0);
 }
 
-/// The summary after a test in which `report` was all a worker had to say.
-fn summary_of(report: MetricsSnapshot) -> String {
+#[test]
+fn a_test_that_was_stopped_does_not_pass() {
+    let mut fake = fake(Duration::from_secs(3600));
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    fake.metrics_tx.send(snapshot(5)).unwrap();
+    tx.send(WorkerCommand::Stop).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert!(result.incomplete.as_ref().unwrap().contains("stopped"));
+    let verdict = result.judge(&[]);
+    assert!(verdict.criteria.iter().all(|c| c.met));
+    assert!(!verdict.passed);
+    let json = serde_json::to_value(&result).unwrap();
+    assert!(json["error"].as_str().unwrap().contains("stopped"));
+}
+
+fn result_of(report: MetricsSnapshot) -> netanvil_core::TestResult {
     let mut fake = fake(Duration::from_millis(10));
     fake.metrics_tx.send(report).unwrap();
     fake.thread_exits(None);
     fake.thread_exits(None);
-    netanvil_core::Report::new(&fake.coordinator.run().unwrap()).to_string()
+    fake.coordinator.run().unwrap()
+}
+
+#[test]
+fn a_test_with_an_incomplete_event_log_does_not_pass() {
+    let mut report = snapshot(5);
+    assert!(result_of(report.clone()).judge(&[]).passed);
+    report.counts.event_log_drops = 3;
+    let result = result_of(report);
+    let expected = "3 requests are missing in the event log";
+    assert_eq!(result.incomplete.as_deref(), Some(expected));
+    assert!(!result.judge(&[]).passed);
+}
+
+/// Every criterion is about the value that it names.
+#[test]
+fn criteria_are_compared_with_the_values_of_the_result() {
+    let mut report = snapshot(0);
+    report.latency_histogram.record_n(20_000_000, 90).unwrap();
+    report
+        .service_time_histogram
+        .record_n(10_000_000, 90)
+        .unwrap();
+    report.counts = Counts {
+        requests: 97,
+        errors: 7,
+        timeouts: 4,
+        unanswered: 5,
+        in_flight_drops: 11,
+        generator_errors: 2,
+        ..Default::default()
+    };
+    report.abandoned_requests = 1;
+    let criteria: Vec<Criterion> = [
+        "latency-p50 < 1",
+        "service-time-p50 < 1",
+        "requests < 1",
+        "successful-requests < 1",
+        "failed-requests < 1",
+        "timeouts < 1",
+        "dropped-requests < 1",
+        "abandoned-requests < 1",
+        "generator-errors < 1",
+        "error-rate < 1",
+        "latency-p99 < 1",
+    ]
+    .map(|text| text.parse().unwrap())
+    .into();
+    let verdict = result_of(report).judge(&criteria);
+    let actual: Vec<_> = verdict.criteria[1..].iter().map(|c| c.actual).collect();
+    let near = |actual: Option<f64>, expected: f64| (actual.unwrap() - expected).abs() < 0.1;
+    assert!(near(actual[0], 20.0) && near(actual[1], 10.0), "{actual:?}");
+    let counts = [97.0, 90.0, 10.0, 4.0, 11.0, 1.0, 2.0, 10.0].map(Some);
+    assert_eq!(actual[2..10], counts);
+    assert_eq!(actual[10], None, "more than 1% have no answer");
+}
+
+/// The summary after a test in which `report` was all a worker had to say.
+fn summary_of(report: MetricsSnapshot) -> String {
+    netanvil_core::Report::new(&result_of(report)).to_string()
 }
 
 #[test]

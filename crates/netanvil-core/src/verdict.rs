@@ -6,7 +6,7 @@ use crate::result::TestResult;
 impl TestResult {
     /// Whether this result meets the criteria of its test.
     pub fn judge(&self, criteria: &[Criterion]) -> Verdict {
-        Verdict::new(
+        let mut verdict = Verdict::new(
             criteria,
             &Measured {
                 duration: self.duration,
@@ -15,6 +15,9 @@ impl TestResult {
                 response_time: &|q| quantile_ns(&self.histograms.response_time, q),
                 service_time: &|q| quantile_ns(&self.histograms.service_time, q),
             },
-        )
+        );
+        // Good values of another test than the one that was asked for prove nothing.
+        verdict.passed &= self.incomplete.is_none();
+        verdict
     }
 }

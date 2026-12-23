@@ -137,7 +137,7 @@ impl fmt::Display for Report<'_> {
             writeln!(f)?;
             writeln!(
                 f,
-                "  Event log:       {:>10} requests are missing, it could not be written fast enough",
+                "  Event log:       {:>10} requests are missing",
                 r.event_log_drops
             )?;
         }

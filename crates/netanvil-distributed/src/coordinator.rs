@@ -985,7 +985,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.publish_agents();
     }
 
-    fn result(&self, elapsed: Duration) -> DistributedTestResult {
+    fn result(&mut self, elapsed: Duration) -> DistributedTestResult {
         let warmup = self.config.warmup_duration.unwrap_or_default();
         let nodes: Vec<NodeOutcome> = self
             .nodes
@@ -1028,13 +1028,23 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             header_counts,
             nodes,
             cancelled: self.cancelled,
-            error: self.failures().map(|failures| match self.incomplete_start {
-                true => {
-                    format!("{failures} (the test was stopped, as not every agent has started)")
-                }
-                false => failures,
-            }),
+            error: self.what_is_missing(&counts),
         }
+    }
+
+    fn what_is_missing(&mut self, counts: &Counts) -> Option<String> {
+        let mut missing: Vec<_> = self.failures().into_iter().collect();
+        if self.incomplete_start {
+            missing.push("the test was stopped, as not every agent has started".into());
+        }
+        if counts.event_log_drops > 0 {
+            missing.push(format!(
+                "{} requests are missing in the event logs of the agents",
+                counts.event_log_drops
+            ));
+        }
+        missing.extend(self.control.finish().err());
+        (!missing.is_empty()).then(|| missing.join("; "))
     }
 
     // --- Common --------------------------------------------------------------

@@ -60,7 +60,9 @@ see *AUTHENTICATION*.
 # AUTHENTICATION
 
 With a token, a leader has to know the same secret. It is sent unencrypted, so
-whoever can listen on the network can use it. Create one with:
+whoever can listen on the network can use it. An agent that was taken over can
+use it to control all others with the same token. Certificates have neither
+problem. Create a token with:
 
 	(umask 077; openssl rand -hex 32 > netanvil.token)
 
@@ -82,7 +84,7 @@ both are configured, a leader needs both.
 	protection against web pages, an agent without credentials refuses
 	requests to other names than _localhost_ and that of the machine. IP
 	addresses are always accepted. Web pages from these hosts may use the
-	agent.
+	agent. Requests that came through a proxy are refused as well.
 
 mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
 if only some of them are given.
@@ -97,10 +99,12 @@ if only some of them are given.
 	Path to this agent's private key PEM.
 
 *--trusted-san* _NAMES_
-	Comma-separated list of Subject Alternative Names. Only clients whose
-	certificate presents a SAN matching one of these values are authorized
-	to use the agent. Without this option, every certificate of the CA is
-	good for that. Requires TLS to be enabled. Example value:
+	Comma-separated list of names in leader certificates. Only clients whose
+	certificate is for one of these host names or IP addresses may use
+	the agent. The case of host names does not matter; there are no
+	wildcards, and names of other kinds in the certificate do not count.
+	Without this option, every certificate of the CA is good for that.
+	Requires TLS to be enabled. Example value:
 	_leader.test.example.com,backup-leader.test.example.com_.
 
 # METRICS OPTIONS
@@ -108,17 +112,20 @@ if only some of them are given.
 *--metrics-port* _PORT_
 	Plain HTTP port for Prometheus metrics scraping, on all interfaces.
 	Exposes only _/metrics_ and _/metrics/prometheus_, to everybody unless
-	there is a metrics token. Omit to disable.
+	there is a metrics token. They show the ID of this agent, which contains
+	its host name unless *--node-id* is used. Omit to disable.
 
 *--metrics-token-file* _PATH_
 	File with a token that is only good for reading metrics, on both ports.
 	Without this option, the environment variable _NETANVIL_METRICS_TOKEN_ is
-	used if it is set.
+	used if it is set. It must differ from the token of the agent.
 
 # ENVIRONMENT
 
 *NETANVIL_AGENT_TOKEN*, *NETANVIL_METRICS_TOKEN*
 	Tokens, if the options for their files are not used.
+	Prefer the file: all child processes inherit the variable, and
+	service managers and crash reports show it.
 
 *RUST_LOG*
 	Log verbosity. See *netanvil-cli*(1).

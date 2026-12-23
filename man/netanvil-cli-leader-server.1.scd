@@ -37,7 +37,8 @@ report viewer reads from *--results-dir* to render per-test summaries.
 
 *--results-dir* _DIR_
 	Directory where tests and their results are stored, each as one JSON
-	file. After a restart, the daemon runs the tests that were still queued
+	file, which only the user who runs the daemon can read, as tests can
+	contain credentials. After a restart, the daemon runs the tests that were still queued
 	and marks one that was running as failed. The file _leader-id_ lets it
 	recognize and end that test on the agents, so two daemons must not share
 	a directory. Default: _/opt/netanvil-rs/results_.
@@ -62,6 +63,7 @@ Whoever can use the API can run plugins and generate load on all agents. With a
 token, clients have to send _Authorization: Bearer <token>_, unencrypted. With
 certificates (mTLS), they need one with a name in *--api-trusted-san*. If both are
 configured, they need both. For HTTPS with a token only, use a reverse proxy.
+Without a token or certificates, requests that came through a proxy are refused.
 
 *--api-token-file* _PATH_
 	File with the token, which has at least 16 characters. Without this
@@ -72,8 +74,10 @@ configured, they need both. For HTTPS with a token only, use a reverse proxy.
 	CA certificate for clients, and certificate and key of the API.
 
 *--api-trusted-san* _NAMES_
-	Comma-separated list of names in client certificates. Needed together with
-	the three options above.
+	Comma-separated list of host names and IP addresses, one of which has to
+	be in the certificate of a client. The case does not matter, there are no
+	wildcards, and names of other kinds do not count. Needed together with the
+	three options above.
 
 *--allow-unauthenticated-remote-control*
 	Accept anybody who can reach the listen address. Only for networks where
@@ -93,19 +97,21 @@ Everybody can read _GET /health_ and the documentation at _/docs_.
 	Port for the Prometheus metrics endpoint. Exposes the same aggregated
 	metrics as one-shot mode, so Prometheus scrape configuration is
 	identical regardless of which leader variant is running. Accepts
-	everybody unless there is a metrics token. Omit to disable.
+	everybody unless there is a metrics token. The metrics contain the IDs of
+	the agents, and thereby usually their host names. Omit to disable.
 
 *--metrics-token-file* _PATH_
 	File with a token that is only good for reading metrics, on both ports.
 	Without this option, the environment variable _NETANVIL_METRICS_TOKEN_ is
-	used if it is set.
+	used if it is set. It must differ from all other tokens.
 
 # ACCESS TO THE AGENTS
 
 *--agent-token-file* _PATH_
 	File with the token that the agents require. Without this option, the
 	environment variable _NETANVIL_AGENT_TOKEN_ is used if it is set. The
-	token is sent unencrypted unless mTLS is used, too.
+	token is sent unencrypted unless mTLS is used, too. Each agent learns it,
+	and could use it to control the others.
 
 mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
 if only some of them are given.
@@ -133,7 +139,7 @@ if only some of them are given.
 The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 
 - *POST /tests* -- submit a new test specification (JSON). Required are
-  _targets_, _duration_ and _rate_. Among the optional fields are _timeout_,
+  _targets_, _duration_ and _rate_. Unknown fields are errors. Among the optional fields are _timeout_,
   _drain_timeout_, _max_in_flight_, _max_requests_, _autostop_threshold_,
   _external_metrics_url_ with _external_metrics_field_, and
   _response_signal_headers_. _max_requests_ and the other limits for the whole
@@ -160,6 +166,8 @@ request/response schemas.
 
 *NETANVIL_AGENT_TOKEN*, *NETANVIL_API_TOKEN*, *NETANVIL_METRICS_TOKEN*
 	Tokens, if the options for their files are not used.
+	Prefer the file: all child processes inherit the variable, and
+	service managers and crash reports show it.
 
 *RUST_LOG*
 	Log verbosity. See *netanvil-cli*(1).

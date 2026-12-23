@@ -109,8 +109,8 @@ For *adaptive* mode, the leader can poll an external metrics endpoint on
 the target and feed a JSON field into the controller as a constraint input.
 
 *--external-metrics-url* _URL_
-	URL of a JSON endpoint on the target system. Polled each coordinator
-	tick.
+	URL (http or https) of a JSON endpoint on the target system. Polled each
+	coordinator tick.
 
 *--external-metrics-field* _FIELD_
 	JSON field to extract from the response. A constraint in
@@ -125,7 +125,8 @@ Agents on other machines require a token or certificates, see
 *--agent-token-file* _PATH_
 	File with the token that the agents require. Without this option, the
 	environment variable _NETANVIL_AGENT_TOKEN_ is used if it is set. The
-	token is sent unencrypted unless mTLS is used, too.
+	token is sent unencrypted unless mTLS is used, too. Each agent learns it,
+	and could use it to control the others.
 
 mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
 if only some of them are given. The certificate of an agent has to be valid for
@@ -155,11 +156,13 @@ the address in *--workers*.
 	Port for the leader's aggregated Prometheus metrics endpoint. Serves
 	_/metrics/prometheus_ with cluster-level aggregates so a single scrape
 	target covers the whole test. Accepts everybody unless there is a metrics
-	token.
+	token. The metrics contain the IDs of the agents, and thereby usually
+	their host names.
 
 *--metrics-token-file* _PATH_
 	File with the token for *--metrics-port*. Without this option, the
-	environment variable _NETANVIL_METRICS_TOKEN_ is used if it is set.
+	environment variable _NETANVIL_METRICS_TOKEN_ is used if it is set. It must
+	differ from the token of the agents.
 
 *--health-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of HTTP socket reads after which to look at the

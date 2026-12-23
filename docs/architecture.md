@@ -361,10 +361,11 @@ unless the operator opens them.
 |-----|------------------|-----------------|
 | Somebody on the network without credentials | Connect to every open port | Services without credentials listen on loopback only. Otherwise each request needs a client certificate or a token. Limits apply before authentication |
 | A web site that the operator visits | Make the browser send requests to loopback, also with DNS rebinding | `Host`, `Origin` and content type are checked. No CORS headers are sent |
-| Somebody who may read metrics | Hold the metrics token | It is not accepted for anything else |
+| Somebody who may read metrics | Hold the metrics token | It is not accepted for anything else, and must differ from the other tokens |
 | Somebody who may submit tests | Generate any load, run plugins | Trusted with that. But a test cannot name files on the leader or an agent |
 | Somebody who listens on the network | Read and repeat what is sent unencrypted, tokens included | Only mTLS. A token over plain HTTP causes a warning |
-| An agent that was taken over | Answer the leader with anything | Size limits, no redirects. Its certificate must not be good for control, see below |
+| An agent that was taken over | Answer the leader with anything, use the credentials it knows | Size limits, no redirects. Its certificate must not be good for control. **A token does not help here**, see below |
+| Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader |
 
 Not covered: other users of the same machine can use a service on loopback that
 has no token. What a plugin may do within an agent is described in
@@ -397,7 +398,15 @@ to talk to the agents directly. Tokens are read from a file, or from the
 environment variables `NETANVIL_AGENT_TOKEN`, `NETANVIL_API_TOKEN` and
 `NETANVIL_METRICS_TOKEN`. They are not accepted as arguments, which every user of
 the machine can see. They have at least 16 characters, are compared in constant
-time, and are never logged, stored or part of `Debug` output.
+time, and are never logged, stored or part of `Debug` output. A file is better
+than a variable, which all child processes inherit and which ends up in crash
+reports and in the listings of service managers and containers.
+
+**One token for all agents.** The leader sends the same token to each of its
+agents, so an agent that was taken over can control all others. Certificates
+solve this: each side proves who it is without giving away anything that would
+let the other side pose as it. Use them, with `--trusted-san`, if the agents do
+not trust each other.
 
 **mTLS** authenticates both sides: the agent verifies the leader's certificate,
 and the leader that of the agent, including its name. Without `--trusted-san`
@@ -406,6 +415,11 @@ control the others, unless its certificate is for servers only (extended key
 usage), like those of `scripts/gen-certs.sh`. The agent warns about that. The API
 of the leader is new in this respect and requires `--api-trusted-san`.
 
+A trusted name is compared with the host names (without regard to case) and IP
+addresses among the subject alternative names of the certificate. There are no
+wildcards. Names of other kinds, like e-mail addresses and URIs, do not count,
+because a CA may check them less strictly.
+
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what
 is gained on a private network. If it were refused, the way out would be the flag
@@ -413,8 +427,11 @@ that turns authentication off.
 
 **Metrics.** Prometheus gets a metrics token, or a separate port:
 `--metrics-port` serves metrics and nothing else over plain HTTP. It needs the
-metrics token if there is one, and is open otherwise. The port is only there if
-the operator asks for it, and what it shows are numbers and the IDs of agents.
+metrics token if there is one, and is open otherwise, with a warning. The port is
+only there if the operator asks for it. What it shows are numbers and the IDs of
+agents, which contain their host names unless `--node-id` is used. As its clients
+have not proven anything, it accepts only `GET` and `HEAD`, reads no bodies, and an
+open port closes each connection after one answer.
 
 ### Where services listen
 
@@ -427,7 +444,7 @@ credentials is an error that says how to create a token. For an agent or
 If only some of the flags for certificates are given, or `--trusted-san` without
 them, the program does not start.
 
-### Requests from browsers
+### Requests from browsers and proxies
 
 These checks come first, on every service that can change something:
 
@@ -435,6 +452,10 @@ These checks come first, on every service that can change something:
   of the machine, or one from `--allowed-host`. An attacker's name that resolves
   to loopback is none of these. An IP address is harmless, as no name was
   resolved. With credentials a browser gets nowhere, so the name does not matter.
+- Without credentials, a request that has gone through a proxy (`Forwarded`,
+  `X-Forwarded-*`, `X-Real-IP`, `Via`) is refused. To the service, everybody who
+  can reach the proxy seems to be on this machine. A proxy that adds none of these
+  is not noticed, so a service behind one needs a token.
 - An `Origin` must be the same as the `Host` or an allowed one.
 - A body must be declared as `application/json`, which a page from elsewhere
   cannot do without asking first.
@@ -448,7 +469,7 @@ script is not of the same origin as the API.
 |------|-------|
 | Connections per service | 256, and 64 from one address other than loopback |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
-| Body | Not read before authentication; then 64 MB within 60 seconds |
+| Body | Not read before authentication; then 64 MB within 60 seconds. Never read for metrics |
 
 ### What a submitted test may contain
 
@@ -459,11 +480,14 @@ which does not compile if one is added without a decision.
 |-------|-------------|-------------|
 | `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Not in `TestSpec` |
 | `control_trace` | Name of a new file in `--artifact-dir`, likewise | The same |
-| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths | Not in `TestSpec` |
-| `external_metrics_url` | `http`, polled by the agent | `http` or `https`, polled by the leader |
+| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | Not in `TestSpec`, which is stored |
+| `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |
 | `targets`, `method`, `headers`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
+
+Fields that do not exist are errors in a `TestSpec`. A leader does not send a
+private key for a target to its agents unless the connection is encrypted.
 
 A name has only letters, digits, `.`, `_` and `-`, and does not begin with a dot.
 The file or directory must not exist, not even as a symbolic link, and is created

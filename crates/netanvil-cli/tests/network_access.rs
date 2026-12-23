@@ -770,6 +770,15 @@ fn a_leader_cannot_choose_files_of_an_agent() {
     assert_eq!(status, 400, "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("control_trace"));
     request.config.control_trace = None;
+    let dir = tempfile::tempdir().unwrap();
+    request.config.tls_client = Some(TlsClientConfig {
+        ca_cert: Some(file(dir.path(), "ca.pem", "x")),
+        ..Default::default()
+    });
+    let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("ca_cert"));
+    request.config.tls_client = None;
     let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
     assert_eq!(status, 200, "{answer}");
 }
@@ -946,6 +955,8 @@ fn an_agent_uses_the_certificates_in_a_test() {
     let bare: String = key.lines().filter(|l| !l.starts_with('-')).collect();
     for (field, value) in [
         ("client_key", broken.into()),
+        ("client_key", format!("-----BEGIN {secret}").into()),
+        ("client_cert", format!("-----BEGIN {secret}").into()),
         ("client_key", bare.clone().into()),
         ("client_key", json!([key])),
         ("client_cert", key.clone().into()),

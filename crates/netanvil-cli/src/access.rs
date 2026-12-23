@@ -201,10 +201,10 @@ pub struct AgentAccess {
     #[arg(long)]
     tls_key: Option<String>,
 
-    /// Trusted Subject Alternative Names (SANs) from leader certificates.
-    /// When specified, only clients presenting a certificate with a SAN
-    /// matching one of these values are authorized. Comma-separated.
-    /// Requires TLS to be enabled.
+    /// Host names and IP addresses in leader certificates (Subject Alternative
+    /// Names). When specified, only clients presenting a certificate with one of
+    /// them are authorized. The case does not matter, and there are no wildcards.
+    /// Comma-separated. Requires TLS to be enabled.
     #[arg(long, value_delimiter = ',')]
     trusted_san: Vec<String>,
 
@@ -251,8 +251,9 @@ pub struct ApiAccess {
     #[arg(long)]
     api_tls_key: Option<String>,
 
-    /// Subject Alternative Names of the certificates whose owners may use the
-    /// HTTP API. Required for mTLS. Comma-separated.
+    /// Host names and IP addresses in the certificates whose owners may use the
+    /// HTTP API (Subject Alternative Names). The case does not matter, and there
+    /// are no wildcards. Required for mTLS. Comma-separated.
     #[arg(long, value_delimiter = ',')]
     api_trusted_san: Vec<String>,
 

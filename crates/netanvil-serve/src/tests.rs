@@ -25,12 +25,17 @@ fn protected() -> Access {
     }
 }
 
+/// More than the buffers of a connection can hold.
+const LONG: usize = 64 << 20;
+
 fn routes() -> Routes {
     let ok = || async { "ok" };
     Routes {
         public: Router::new().route("/health", get(ok)),
         pages: Router::new().route("/docs", get(ok)),
-        metrics: Router::new().route("/metrics", get(ok)),
+        metrics: Router::new()
+            .route("/metrics", get(ok))
+            .route("/metrics/long", get(|| async { "x".repeat(LONG) })),
         control: Router::new()
             .route(
                 "/do",
@@ -176,6 +181,21 @@ fn an_open_metrics_service_gives_nobody_more_time() {
     );
     // And this one never comes to an end.
     assert!(open(true).1 < Duration::from_secs(10));
+
+    // Nor does it help not to read the answer.
+    let service = Service::bind_metrics("127.0.0.1:0", None).unwrap();
+    let addr = start(service, |s| s.guard.limits.unproven = patience);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let request = b"GET /metrics/long HTTP/1.1\r\nHost: x\r\n\r\n";
+    stream.write_all(request).unwrap();
+    std::thread::sleep(patience * 3);
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(
+        !answer.is_empty() && answer.len() < LONG,
+        "{}",
+        answer.len()
+    );
 }
 
 #[test]

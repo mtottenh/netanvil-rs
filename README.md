@@ -130,8 +130,9 @@ Key API endpoints:
 
 ### mTLS
 
-A token is sent unencrypted, so whoever can listen on the network can use it.
-Where that matters, use mutual TLS instead of it, or in addition:
+A token is sent unencrypted, so whoever can listen on the network can use it. All
+agents share it, so one that was taken over can control the others. Where that
+matters, use mutual TLS instead of it, or in addition:
 
 ```
 # Certificates for agents at these addresses, and for a leader

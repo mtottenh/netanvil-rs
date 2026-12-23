@@ -119,7 +119,9 @@ Summary:
 	File with a token of at least 16 characters. The control API is then
 	available on all interfaces, to clients that send
 	_Authorization: Bearer <token>_. Without this option, the environment
-	variable _NETANVIL_API_TOKEN_ is used if it is set.
+	variable _NETANVIL_API_TOKEN_ is used if it is set. The token is sent
+	unencrypted. On networks with strangers, use an SSH tunnel to this machine
+	instead.
 
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes

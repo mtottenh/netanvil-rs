@@ -25,6 +25,18 @@ use std::time::{Duration, Instant};
 
 use crate::oneshot::{oneshot, Receiver, Sender};
 
+/// Requests that may give up for each reply that overtook them.
+///
+/// A single reply can be misleading. After a request to a slow target gave up,
+/// its reply is still on its way, and reaches a later request if that got a
+/// socket with the same port. If this made all the others give up, there would
+/// be thousands of such replies, and it would never end. With this limit, it
+/// only goes on if a good part of the later requests is answered.
+///
+/// Where requests really get lost, this makes enough room as long as at least
+/// one in 33 is answered.
+const GIVE_UP_PER_REPLY: usize = 32;
+
 /// Requests over UDP that wait for their reply.
 pub struct Reclaimer {
     loss_timeout: Duration,
@@ -48,6 +60,8 @@ pub struct Waiting {
     /// Moving average of how long replies take.
     usual_wait: Cell<Option<Duration>>,
     longest_wait: Cell<Duration>,
+    /// How many requests may give up because of the replies that overtook them.
+    may_give_up: Cell<usize>,
     /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
     /// No longer a target of the test.
@@ -149,6 +163,8 @@ impl Reclaimer {
             let Some(chosen) = chosen else {
                 return;
             };
+            let may_give_up = &chosen.may_give_up;
+            may_give_up.set(may_give_up.get().saturating_sub(1));
             self.take_from(chosen);
         }
     }
@@ -187,7 +203,11 @@ impl Waiting {
     }
 
     /// The reply to a request sent at `since` arrived.
-    fn answered(&self, since: Instant) {
+    fn answered(&self, since: Instant, margin: Duration) {
+        if self.oldest().is_some_and(|oldest| since >= oldest + margin) {
+            let more = self.may_give_up.get().saturating_add(GIVE_UP_PER_REPLY);
+            self.may_give_up.set(more);
+        }
         let now = Instant::now();
         let took = now - since;
         let usual = self.usual_wait.get();
@@ -218,7 +238,13 @@ impl Waiting {
         Some(queue.front()?.since)
     }
 
-    /// Whether a request sent `margin` after the oldest was answered already.
+    /// Whether a request sent `margin` after the oldest was answered already,
+    /// and the oldest has waited longer than replies usually take.
+    ///
+    /// Without the second condition, some would give up when this process was
+    /// held up for so long that it finds replies to very different requests at
+    /// once, and does not get to see them in order.
+    ///
     /// A target that gets no more requests cannot provide that evidence, and
     /// is of no interest any more, so waiting for `margin` is enough there.
     fn is_oldest_hopeless(&self, margin: Duration, now: Instant) -> bool {
@@ -228,9 +254,12 @@ impl Waiting {
         if self.retired.get() && oldest + margin <= now {
             return true;
         }
-        self.latest_answered
-            .get()
-            .is_some_and(|answered| answered >= oldest + margin)
+        let usual = self.usual_wait.get().unwrap_or_default();
+        let is_overdue = now.saturating_duration_since(oldest) >= usual + usual / 2;
+        let overtaken_by = self.latest_answered.get();
+        is_overdue
+            && self.may_give_up.get() > 0
+            && overtaken_by.is_some_and(|answered| answered >= oldest + margin)
     }
 
     /// Whether a request has waited for `margin`, and the target answers
@@ -254,7 +283,7 @@ impl Waiting {
 impl GiveUp<'_> {
     /// The reply arrived.
     pub fn answered(self) {
-        self.waiting.answered(self.since);
+        self.waiting.answered(self.since, self.owner.loss_timeout);
     }
 }
 
@@ -324,6 +353,37 @@ mod tests {
         assert_eq!(told, [true, true, false, false]);
         drop(early);
         assert_eq!(reclaimer.giving_up.get(), 0);
+    }
+
+    #[test]
+    fn requests_have_to_be_overdue() {
+        let (reclaimer, waiting) = setup();
+        let start = Instant::now();
+        waiting.usual_wait.set(Some(MARGIN * 100));
+        let _in_time = reclaimer.sent(&waiting);
+        std::thread::sleep(MARGIN);
+        reclaimer.sent(&waiting).answered();
+        let usual = waiting.usual_wait().unwrap();
+        let hopeless_after = |wait| waiting.is_oldest_hopeless(MARGIN, start + wait);
+        assert!(!hopeless_after(usual));
+        assert!(hopeless_after(usual * 2));
+    }
+
+    #[test]
+    fn a_single_reply_makes_only_some_give_up() {
+        let (reclaimer, waiting) = setup();
+        let early: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
+        // In order, so these say nothing.
+        for _ in 0..10 {
+            reclaimer.sent(&waiting).answered();
+        }
+        std::thread::sleep(MARGIN);
+        for replies in 1..=3 {
+            reclaimer.sent(&waiting).answered();
+            reclaimer.reclaim(100);
+            let gave_up = told(&early).iter().filter(|told| **told).count();
+            assert_eq!(gave_up, replies * GIVE_UP_PER_REPLY);
+        }
     }
 
     fn told(requests: &[GiveUp<'_>]) -> Vec<bool> {

@@ -98,14 +98,20 @@ impl Machine {
 
     /// Files that this process has open for good, and how many it may have.
     pub(crate) fn open_files(&self) -> Option<(u64, u64)> {
+        let limit = self.open_file_limit?;
         let open = fs::read_dir(self.root.join("proc/self/fd")).ok()?.flatten();
         let stays_open = open.filter(|entry| {
+            // The limit is one for their numbers. A file that was opened before the
+            // limit was lowered can have a higher number, and is not in the way.
+            let number = entry.file_name().to_string_lossy().parse::<u64>();
             let file = fs::read_link(entry.path()).unwrap_or_default();
             // A connection to an agent may be closed by the time it matters,
             // and the directory being read here certainly is.
-            !file.starts_with("/proc") && !file.to_string_lossy().starts_with("socket:")
+            number.is_ok_and(|number| number < limit)
+                && !file.starts_with("/proc")
+                && !file.to_string_lossy().starts_with("socket:")
         });
-        Some((stays_open.count() as u64, self.open_file_limit?))
+        Some((stays_open.count() as u64, limit))
     }
 
     // --- Ports ---------------------------------------------------------------
@@ -484,6 +490,22 @@ mod tests {
             assert_eq!(machine.route_v6(Ipv6Addr::UNSPECIFIED), None, "{line}");
             assert_eq!(machine.interrupts_on(0), None, "{line}");
         }
+    }
+
+    #[test]
+    fn only_files_that_are_in_the_way_count_as_open() {
+        let fixture = Fixture::new(&[("proc/self/fd/0", "")]);
+        let open = |limit| fixture.with_open_files(Some(limit)).open_files();
+        for (number, file) in [
+            ("1", "pipe:[17]"),
+            ("3", "socket:[18]"),
+            ("4", "/proc/123/fd"),
+            ("20", "/var/lock/one"),
+        ] {
+            fixture.link(&format!("proc/self/fd/{number}"), file);
+        }
+        assert_eq!(open(21), Some((3, 21)));
+        assert_eq!(open(20), Some((2, 20)));
     }
 
     #[test]

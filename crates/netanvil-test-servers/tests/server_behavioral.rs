@@ -137,15 +137,42 @@ fn test_tcp_sustained_load() {
         "expected 0 errors under sustained TCP load, got {}",
         result.total_errors
     );
+    assert_eq!(result.abandoned_requests, 0);
+    // Of 50,000. How many are sent in time depends on the machine.
     assert!(
-        result.total_requests > 0,
-        "expected some requests completed"
+        result.total_requests >= 10_000,
+        "only {} requests were answered",
+        result.total_requests
     );
-    assert!(
-        result.latency_p99 < Duration::from_millis(50),
-        "p99 latency too high: {:?} (expected < 50ms with TCP_NODELAY)",
-        result.latency_p99
-    );
+}
+
+/// Without TCP_NODELAY, a reply can be held back until the client has
+/// acknowledged the one before, which it may delay by 40 ms.
+#[test]
+#[serial_test::serial]
+fn accepted_connections_have_tcp_nodelay() {
+    use std::io::{Read, Write};
+    use std::os::fd::BorrowedFd;
+
+    let server = netanvil_test_servers::tcp::start_tcp_echo();
+    let mut client = std::net::TcpStream::connect(server.addr).unwrap();
+    client.write_all(b"ping").unwrap();
+    client.read_exact(&mut [0; 4]).unwrap();
+
+    // The server runs in this process, so its end of the connection is here.
+    let peer = client.local_addr().unwrap();
+    let nodelay = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .find_map(|entry| {
+            let fd = entry.unwrap().file_name().into_string().unwrap();
+            // SAFETY: at worst, the number belongs to no file any more or to
+            // another one, and then the calls below fail or do not match.
+            let fd = unsafe { BorrowedFd::borrow_raw(fd.parse().unwrap()) };
+            let socket = socket2::SockRef::from(&fd);
+            let is_it = socket.peer_addr().ok()?.as_socket()? == peer;
+            is_it.then(|| socket.tcp_nodelay().unwrap())
+        });
+    assert_eq!(nodelay, Some(true));
 }
 
 #[test]
@@ -355,6 +382,9 @@ fn test_tcp_multicore_throughput() {
 #[test]
 #[serial_test::serial]
 fn test_tcp_multicore_connections_distributed() {
+    /// The test is about the server. On a busy machine, connections may wait
+    /// for longer than usual.
+    const TIMEOUT: Duration = Duration::from_secs(30);
     let server = netanvil_test_servers::TestServer::builder()
         .tcp(0)
         .workers(4)
@@ -372,7 +402,7 @@ fn test_tcp_multicore_connections_distributed() {
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Duration::from_secs(2),
+            request_timeout: TIMEOUT,
             ..Default::default()
         },
         ..Default::default()
@@ -380,7 +410,7 @@ fn test_tcp_multicore_connections_distributed() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| TcpExecutor::with_pool(Duration::from_secs(2), 200, ConnectionPolicy::AlwaysNew),
+        |_| TcpExecutor::with_pool(TIMEOUT, 200, ConnectionPolicy::AlwaysNew),
         Box::new(move |_| {
             Box::new(
                 SimpleTcpGenerator::new(targets.clone(), payload.clone(), TcpFraming::Raw, true)
@@ -401,10 +431,20 @@ fn test_tcp_multicore_connections_distributed() {
         "expected 0 errors with distributed connections, got {}",
         result.total_errors
     );
+    // The kernel picks a worker by a hash of the client's port, so with
+    // thousands of connections each gets about a quarter.
+    let accepted: Vec<_> = server
+        .worker_snapshots()
+        .iter()
+        .map(|w| w.connections_accepted)
+        .collect();
+    let total: u64 = accepted.iter().sum();
+    assert_eq!(accepted.len(), 4);
     assert!(
-        result.total_requests > 0,
-        "expected some requests to complete with distributed connections"
+        total >= 1000 && total >= result.total_requests,
+        "{accepted:?}"
     );
+    assert!(accepted.iter().all(|&n| n >= total / 8), "{accepted:?}");
 }
 
 #[test]

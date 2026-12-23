@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::metrics::{ServerMetricsSummary, WorkerMetrics};
+use crate::metrics::{ServerMetricsSummary, WorkerMetrics, WorkerSnapshot};
 use crate::reporter::ReportMode;
 
 pub mod bufpool;
@@ -149,6 +149,11 @@ impl TestServer {
     pub fn metrics_snapshot(&self) -> ServerMetricsSummary {
         let snapshots: Vec<_> = self.worker_metrics.iter().map(|m| m.snapshot()).collect();
         ServerMetricsSummary::from_snapshots(&snapshots)
+    }
+
+    /// The metrics of each worker, to see how the load is distributed.
+    pub fn worker_snapshots(&self) -> Vec<WorkerSnapshot> {
+        self.worker_metrics.iter().map(|m| m.snapshot()).collect()
     }
 }
 

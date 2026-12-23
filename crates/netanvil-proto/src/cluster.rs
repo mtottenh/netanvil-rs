@@ -239,13 +239,13 @@ pub struct TestReport {
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Whether that is a mistake in the configuration, such as a plugin that
-    /// does not compile. Nothing was sent then. Like [`RefusalCode::Invalid`],
-    /// but it takes longer to find out.
+    /// Whether the configuration is wrong, as with a plugin that does not
+    /// compile, or needs more than the agent's machine allows. Nothing was sent
+    /// then. Like [`RefusalCode::Invalid`], but it takes longer to find out.
     #[serde(default)]
     pub invalid: bool,
-    /// Limits of the agent's machine that matter for the test. All that are
-    /// known by now.
+    /// Limits of the agent's machine that matter for the test: all that are known
+    /// by now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// I/O workers that run the test.

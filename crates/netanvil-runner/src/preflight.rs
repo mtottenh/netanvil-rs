@@ -51,8 +51,8 @@ pub(crate) fn check(
     if let Some(ports) = machine.local_ports() {
         if ports.available() == 0 {
             return Err(NetAnvilError::Config(format!(
-                "this machine cannot run the test: it has no local ports for connections \
-                 ({ports}). Widen the range, or reserve fewer ports"
+                "this machine has no local ports for connections: {ports}. Widen the range, or \
+                 reserve fewer ports"
             )));
         }
         warnings.extend(match config.protocol_kind() {
@@ -173,9 +173,9 @@ fn files(needs: &Needs, open: u64, limit: u64) -> Result<Option<String>> {
     let engine = open + FILES_PER_WORKER * workers;
     if engine >= limit {
         return Err(NetAnvilError::Config(format!(
-            "this machine cannot run the test: this process may have {limit} open files. It has \
-             {open} already, {workers} workers need {FILES_PER_WORKER} each, and that leaves none \
-             for a connection. {MORE_FILES}, or use fewer workers (--cores)"
+            "this machine allows too few open files for {workers} workers: this process may have \
+             {limit} and has {open} already, each worker needs {FILES_PER_WORKER}, and that leaves \
+             none for a connection. {MORE_FILES}, or use fewer workers (--cores)"
         )));
     }
     let left = (limit - engine) as f64;
@@ -714,9 +714,8 @@ mod tests {
         assert_eq!(refused(20, 8), None);
         let error = refused(19, 8).unwrap();
         for part in [
-            "may have 19 open files",
-            "3 already",
-            "8 workers",
+            "too few open files for 8 workers",
+            "may have 19 and has 3 already",
             "LimitNOFILE",
         ] {
             assert!(error.contains(part), "{error}");

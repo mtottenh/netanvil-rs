@@ -33,18 +33,20 @@ fn limited(files: u32, redirect: &str, log: &str, args: &[&str]) -> Command {
     command
 }
 
-/// Whether it succeeds, and all that it says in this order.
-fn run(files: u32, log: &str, args: &[&str]) -> (bool, String) {
+/// The exit code, and all that it says in this order.
+fn run(files: u32, log: &str, args: &[&str]) -> (i32, String) {
     let output = limited(files, "2>&1", log, args).output().unwrap();
     let said = String::from_utf8(output.stdout).unwrap();
-    (output.status.success(), said)
+    (output.status.code().unwrap(), said)
 }
 
-/// The result for another program to read.
-fn json(files: u32, args: &[&str]) -> Value {
+/// The exit code, and the document for another program on stdout.
+fn json(files: u32, args: &[&str]) -> (i32, Value) {
     let args = [args, &["--output", "json"]].concat();
-    let output = limited(files, "", "off", &args).output().unwrap();
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+    let output = limited(files, "", "debug", &args).output().unwrap();
+    let document = serde_json::from_slice(&output.stdout);
+    let document = document.unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    (output.status.code().unwrap(), document)
 }
 
 struct Agent {
@@ -54,8 +56,9 @@ struct Agent {
 
 impl Agent {
     /// With one core, unless a test asks for more.
-    fn start(files: u32) -> Self {
+    fn start(name: &str, files: u32) -> Self {
         let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+        let args = [&args[..], &["--node-id", name]].concat();
         let mut command = limited(files, "2>&1", "info", &args);
         let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
         let log = BufReader::new(process.stdout.take().unwrap());
@@ -89,20 +92,23 @@ fn a_test_without_files_for_connections_is_refused() {
         let load = ["--rps", "20", "--duration", "500ms"];
         [&["test", "--url", &url, "--cores", cores][..], &load].concat()
     };
-    let (succeeded, said) = run(16, "off", &args("8"));
-    assert!(!succeeded);
-    for part in [
-        "may have 16 open files",
-        "8 workers need 2 each",
+    let (code, said) = run(16, "off", &args("8"));
+    assert_eq!(code, 2, "{said}");
+    let reasons = [
+        "too few open files for 8 workers",
+        "may have 16 and has",
         "LimitNOFILE",
-    ] {
-        assert!(said.contains(part), "{said}");
-    }
+        "fewer workers (--cores)",
+    ];
+    assert!(reasons.iter().all(|r| said.contains(r)), "{said}");
+    let (code, document) = json(16, &args("8"));
+    assert_eq!(code, 2, "{document}");
+    let error = document["error"].as_str().unwrap();
+    assert!(reasons.iter().all(|r| error.contains(r)), "{error}");
     assert_eq!(server.connections(), 0);
-    // One of the remedies.
-    assert!(said.contains("fewer workers (--cores)"), "{said}");
-    let (succeeded, said) = run(16, "off", &args("1"));
-    assert!(succeeded, "{said}");
+    // The last of the remedies.
+    let (code, said) = run(16, "off", &args("1"));
+    assert_eq!(code, 0, "{said}");
     assert!(server.connections() > 0);
 }
 
@@ -124,45 +130,52 @@ fn a_warning_is_part_of_the_result() {
     let logged = said.find(ABOUT_ABANDONED).unwrap();
     assert!(logged < said.find(&in_the_result).unwrap(), "{said}");
 
-    let result = json(100, &args);
+    let (_, result) = json(100, &args);
     let warnings = result["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 1, "{result}");
     assert!(warnings[0].as_str().unwrap().contains(ABOUT_ABANDONED));
     // Nothing to say: no field.
-    assert_eq!(json(2_000, &args).get("warnings"), None);
+    let (code, result) = json(2_000, &args);
+    assert_eq!((code, result.get("warnings")), (0, None));
 }
 
 #[test]
-fn a_leader_passes_on_what_an_agent_says_about_its_machine() {
+fn a_leader_says_which_agent_a_warning_is_about() {
     let _alone = alone();
     let server = recording::http();
     let url = format!("http://{}/", server.addr);
-    // Ten per second for up to 30 s each. The rate is not in the configuration
-    // that the agent gets.
+    let (small, large) = (Agent::start("small", 100), Agent::start("large", 2_000));
+    let workers = format!("{},{}", large.addr, small.addr);
+    // Ten per second for up to 30 s each, half of them for each agent. The rate is
+    // not in the configuration that they get.
     let load = ["--rps", "10", "--duration", "1s", "--max-connections"];
-    let args = |workers| {
-        let test = ["leader", "--workers", workers, "--url", &url];
-        [&test[..], &load, &["5000"]].concat()
-    };
-    let agent = Agent::start(100);
-    let expected = "the test may have 300 connections";
-    let result = json(2_000, &args(&agent.addr));
-    let warnings = result["nodes"][0]["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 1, "{result}");
-    assert!(warnings[0].as_str().unwrap().contains(expected), "{result}");
+    let test = ["leader", "--workers", &workers, "--url", &url];
+    let args = [&test[..], &load, &["5000"]].concat();
+    let warning = "the test may have 150 connections";
 
-    let (succeeded, said) = run(2_000, "warn", &args(&agent.addr));
-    assert!(succeeded, "{said}");
-    assert_eq!(said.matches(expected).count(), 2, "{said}");
-    assert!(said.contains(&format!("warning: {expected}")), "{said}");
+    let (code, said) = run(2_000, "warn", &args);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(said.matches(warning).count(), 2, "{said}");
+    let logged = format!("small ({}): {warning}", small.addr);
+    assert!(said.contains(&logged), "{said}");
+    let lines: Vec<_> = said.lines().collect();
+    let shown = format!("      warning: {warning}");
+    let shown = lines.iter().position(|line| line.starts_with(&shown));
+    let about = lines[shown.unwrap() - 1];
+    assert!(about.starts_with("    small: "), "{said}");
 
-    // Half of it each, which is still too much for one of them.
-    let other = Agent::start(2_000);
-    let result = json(2_000, &args(&format!("{},{}", agent.addr, other.addr)));
-    let nodes = result["nodes"].as_array().unwrap().iter();
-    let warnings: Vec<_> = nodes.filter_map(|n| n["warnings"][0].as_str()).collect();
-    assert_eq!(warnings.len(), 1, "{result}");
-    assert!(warnings[0].contains("may have 150 connections"), "{result}");
+    let (_, result) = json(2_000, &args);
+    let nodes = result["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    for node in nodes {
+        if node["node_id"] == "large" {
+            assert_eq!(node.get("warnings"), None, "{result}");
+            continue;
+        }
+        let warnings = node["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{result}");
+        assert!(warnings[0].as_str().unwrap().contains(warning), "{result}");
+    }
 }
 
 #[test]
@@ -170,18 +183,22 @@ fn a_leader_says_why_an_agent_refuses_a_test() {
     let _alone = alone();
     let server = recording::http();
     let url = format!("http://{}/", server.addr);
-    let agent = Agent::start(40);
+    let agent = Agent::start("small", 40);
     let mut args = vec!["leader", "--workers", &agent.addr, "--url", &url];
     args.extend(["--rps", "20", "--duration", "1s"]);
-    let (succeeded, said) = run(2_000, "off", &args);
-    assert!(succeeded, "{said}");
+    let (code, said) = run(2_000, "off", &args);
+    assert_eq!(code, 0, "{said}");
     let served = server.connections();
     args.extend(["--cores", "20"]);
-    let (succeeded, said) = run(2_000, "off", &args);
-    assert!(!succeeded);
-    for part in ["1 of 1 agents", &agent.addr, "may have 40 open files"] {
-        assert!(said.contains(part), "{said}");
-    }
+    let agent = format!("small ({}): ", agent.addr);
+    let reasons = ["1 of 1 agents", &agent, "may have 40 and has"];
+    let (code, said) = run(2_000, "off", &args);
+    assert_eq!(code, 2, "{said}");
+    assert!(reasons.iter().all(|r| said.contains(r)), "{said}");
+    let (code, document) = json(2_000, &args);
+    assert_eq!(code, 2, "{document}");
+    let error = document["error"].as_str().unwrap();
+    assert!(reasons.iter().all(|r| error.contains(r)), "{error}");
     assert_eq!(server.connections(), served);
 }
 
@@ -189,7 +206,7 @@ fn a_leader_says_why_an_agent_refuses_a_test() {
 fn an_agent_tells_whoever_starts_a_test_by_hand() {
     let _alone = alone();
     let server = recording::http();
-    let agent = Agent::start(100);
+    let agent = Agent::start("small", 100);
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(60))
@@ -214,7 +231,7 @@ fn an_agent_tells_whoever_starts_a_test_by_hand() {
     };
     let (status, answer) = start(50);
     assert_eq!(status, 400, "{answer}");
-    assert!(answer.contains("may have 100 open files"), "{answer}");
+    assert!(answer.contains("may have 100 and has"), "{answer}");
 
     let (status, answer) = start(1);
     assert_eq!(status, 200, "{answer}");

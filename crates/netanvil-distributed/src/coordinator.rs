@@ -1217,7 +1217,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         let known: usize = node.warnings.iter().map(String::len).sum();
                         let fits = known + warning.len() <= MAX_WARNINGS;
                         if fits && !node.warnings.contains(&warning) {
-                            tracing::warn!(node = %node.id, "{warning}");
+                            // They are long, and this is what one has to know first.
+                            tracing::warn!("{} ({}): {warning}", node.id, node.addr);
                             node.warnings.push(warning);
                         }
                     }

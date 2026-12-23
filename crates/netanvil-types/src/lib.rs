@@ -32,7 +32,7 @@ pub use config::{
     RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, ResponseSignalConfig, SchedulerConfig,
     SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
-    TlsConfig, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
+    TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
@@ -40,7 +40,7 @@ pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
 pub use metrics::{
-    ClientSignal, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
+    ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
     SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};

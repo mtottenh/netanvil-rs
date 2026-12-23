@@ -24,8 +24,8 @@ use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::{
     ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    RateConfig, RateController, Result, SaturationAssessment, SaturationInfo, SignalStore,
-    TestConfig, MIN_RPS,
+    PacketCounterDeltas, RateConfig, RateController, Result, SaturationAssessment, SaturationInfo,
+    SignalStore, TestConfig, MIN_RPS,
 };
 
 use tokio::time::Instant;
@@ -127,6 +127,8 @@ pub struct DistributedTestResult {
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,
+    /// What became of datagrams, in UDP and DNS tests.
+    pub packets: PacketCounterDeltas,
     pub histograms: LatencyHistograms,
     /// Distributions of the tracked response headers.
     pub header_counts: HeaderCounts,
@@ -1007,9 +1009,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             })
             .collect();
         let mut counts = Counts::default();
+        let mut packets = PacketCounterDeltas::default();
         let mut histograms = LatencyHistograms::default();
         let mut header_counts = HeaderCounts::new();
         for node in &nodes {
+            packets += node.result.packets;
             counts += node.result.counts;
             histograms.merge(&node.result.histograms);
             merge_header_counts(&mut header_counts, &node.result.header_counts);
@@ -1023,6 +1027,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             },
             counts,
             abandoned_requests: nodes.iter().map(|n| n.result.abandoned_requests).sum(),
+            packets,
             histograms,
             header_counts,
             nodes,
@@ -1287,6 +1292,7 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         duration_secs: (report.elapsed_secs - warmup.as_secs_f64()).max(0.0),
         counts: report.measured,
         abandoned_requests: 0,
+        packets: PacketCounterDeltas::default(),
         histograms,
         header_counts: report.header_counts.clone(),
         saturation: SaturationInfo {

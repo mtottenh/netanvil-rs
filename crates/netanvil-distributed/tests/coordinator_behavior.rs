@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, StaticRateController, TestClock};
 use netanvil_distributed::node_window::NodeWindows;
+use netanvil_distributed::result_store::StoredTestResult;
 use netanvil_distributed::{
     DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult, LeaderCommand,
     NodeClient, NodeError, NodeStatus,
@@ -15,7 +16,8 @@ use netanvil_distributed::{
 use netanvil_proto::cluster::*;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NodeId, NodeInfo, NodeState,
-    RateController, RateDecision, ResponseSignalConfig, SaturationAssessment, TestConfig,
+    PacketCounterDeltas, RateController, RateDecision, ResponseSignalConfig, SaturationAssessment,
+    TestConfig,
 };
 use tokio::time::Instant;
 
@@ -468,6 +470,12 @@ impl NodeClient for Cluster {
                 duration_secs: sending.as_secs_f64(),
                 counts,
                 abandoned_requests: 1,
+                packets: PacketCounterDeltas {
+                    sent: 10,
+                    received: 5,
+                    lost: 1,
+                    given_up: 4,
+                },
                 ..Default::default()
             };
             let histogram = &mut result.histograms.response_time;
@@ -584,6 +592,16 @@ async fn the_result_has_what_happened_after_the_last_report() {
     assert_eq!(result.counts.requests, 1100);
     assert_eq!(result.histograms.response_time.len(), 1100);
     assert_eq!(result.abandoned_requests, 2);
+    assert_eq!(
+        result.packets.describe_loss().unwrap(),
+        "10.00% to 50.00% (2 of 20 datagrams got no reply; gave up early on 8)"
+    );
+    let stored = serde_json::to_value(StoredTestResult::from_distributed(result)).unwrap();
+    assert_eq!(
+        stored["packet_loss"],
+        serde_json::json!({"min": 0.1, "max": 0.5})
+    );
+    assert_eq!(stored["packets"]["given_up"], 8);
     assert_eq!(seen.progress.last().unwrap().counts.requests, 1100);
     // The agents are free for the next test.
     assert!(before.elapsed() >= secs(19.0));

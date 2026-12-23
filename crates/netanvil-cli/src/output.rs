@@ -78,6 +78,9 @@ pub fn print_stored_results(result: &StoredTestResult, format: OutputFormat) {
                     result.abandoned_requests
                 );
             }
+            if let Some(loss) = result.packets.describe_loss() {
+                eprintln!("  Packet loss:    {loss}");
+            }
             eprintln!("  Avg RPS:        {:.1}", result.request_rate);
             if let Some(error_rate) = result.error_rate {
                 eprintln!("  Error rate:     {:.4}%", error_rate * 100.0);

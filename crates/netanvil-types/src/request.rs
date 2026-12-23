@@ -128,6 +128,20 @@ impl ExecutionError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout | Self::TimedOut(_))
     }
+
+    /// Whether the client is to blame: the request failed before any of it
+    /// reached the target, spent most of its time not getting there
+    /// (`PoolExhausted`), or was not given the time to be answered (`GaveUp`).
+    ///
+    /// Such a request has no response latency. `timing.total` only says how
+    /// long the failure took to detect, so recording it in a latency histogram
+    /// would make an overloaded client or a dead target look fast.
+    ///
+    /// [Timeouts](Self::is_timeout) are not included because they can also
+    /// strike after the request was sent; consumers already have to keep timeouts out of histograms.
+    pub fn failed_before_send(&self) -> bool {
+        matches!(self, Self::Connect(_) | Self::Tls(_) | Self::Client(_))
+    }
 }
 
 /// Reasons the load generator could not issue a request.

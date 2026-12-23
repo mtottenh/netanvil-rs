@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use netanvil_metrics::AggregateMetrics;
-use netanvil_types::{Counts, MetricsSummary, SaturationInfo};
+use netanvil_types::{Counts, MetricsSummary, PacketCounterDeltas, SaturationInfo};
 
 /// Snapshot of live progress during a test, emitted each tick.
 #[derive(Debug, Clone)]
@@ -22,10 +22,8 @@ pub struct ProgressUpdate {
     pub latency_sum_ns: f64,
     /// Client/server saturation assessment for this tick.
     pub saturation: SaturationInfo,
-    /// Protocol-level packet counters (cumulative): (sent, received, lost).
-    pub packets_sent: u64,
-    pub packets_received: u64,
-    pub packets_lost: u64,
+    /// Protocol-level packet counters (cumulative).
+    pub packets: PacketCounterDeltas,
 }
 
 /// Standard Prometheus latency bucket boundaries in nanoseconds.

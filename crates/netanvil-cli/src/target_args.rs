@@ -16,7 +16,7 @@ pub struct TargetArgs {
 
     /// Connections per core and target. Further requests wait for one, and the
     /// wait counts as latency. 0 = unlimited [default: unlimited for HTTP, 100
-    /// for TCP]
+    /// for TCP and Redis]
     #[arg(long)]
     max_connections: Option<usize>,
 

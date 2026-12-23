@@ -32,7 +32,7 @@ pub fn run(
     pid_constraints: Vec<String>,
     pid_autotune_duration: String,
     cores: usize,
-    timeout: String,
+    timeout: Option<String>,
     drain_timeout: Option<String>,
     max_in_flight: InFlightCap,
     headers: Vec<String>,
@@ -71,7 +71,7 @@ pub fn run(
     let output_format =
         crate::output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
     let duration = parse_duration(&duration).context("invalid --duration")?;
-    let timeout = parse_duration(&timeout).context("invalid --timeout")?;
+    let timeout = request_timeout(timeout.as_deref(), &url)?;
     let drain_timeout = drain_timeout
         .map(|t| parse_duration(&t))
         .transpose()
@@ -135,6 +135,7 @@ pub fn run(
             error_rate: None,
             dns_domains: dns_domains.as_deref(),
             dns_query_type: &dns_query_type,
+            udp: None,
         },
     )?;
 

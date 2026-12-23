@@ -212,6 +212,7 @@ fn node_result(r: &TestResult) -> NodeResult {
         duration_secs: r.duration.as_secs_f64(),
         counts: r.counts,
         abandoned_requests: r.abandoned_requests,
+        packets: r.packets(),
         histograms: r.histograms.clone(),
         header_counts: r.response_header_values.clone(),
         saturation: r.saturation.clone(),

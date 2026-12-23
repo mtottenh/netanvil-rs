@@ -19,14 +19,16 @@ use crate::request::ProtocolSpec;
 /// sent, and how data flows between client and server.
 ///
 /// Serialized as its lowercase name (see [`FromStr`] for the accepted names).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum TcpTestMode {
-    /// No protocol header. Send payload, optionally read response.
-    /// Backward-compatible with plain echo servers.
+    /// No protocol header. Send the payload, optionally read a response
+    /// delimited by the framing. Works with plain echo servers, and with other
+    /// services if the framing matches their protocol.
     #[default]
     Echo,
-    /// Protocol header 0x01. Fixed-size request/response per transaction.
+    /// Protocol header 0x01. One request and one response per transaction, of
+    /// exactly the requested sizes.
     RR,
     /// Protocol header 0x02. Client sends chunks, server discards.
     Sink,
@@ -95,15 +97,19 @@ pub struct TcpRequestSpec {
     /// Framing strategy for encoding the outgoing payload and decoding the
     /// incoming response.
     pub framing: TcpFraming,
-    /// Whether to wait for a response after sending.
+    /// Whether to wait for a response after sending (Echo mode). If not,
+    /// anything the server sends is read and discarded in the background.
     pub expect_response: bool,
-    /// Maximum number of bytes to read in a response.
+    /// Largest response accepted for framings where the server decides the
+    /// size (length-prefixed and delimiter).
     pub response_max_bytes: usize,
     /// Test mode controlling protocol behavior on this connection.
     pub mode: TcpTestMode,
-    /// Request payload size in bytes (used in protocol header for RR/Sink/Bidir).
+    /// Request payload size in bytes for RR/CRR, and the chunk size announced
+    /// to the server for Bidir. May differ from request to request.
     pub request_size: u16,
-    /// Response payload size in bytes (used in protocol header for RR/Source/Bidir).
+    /// Response payload size in bytes for RR/CRR/Source/Bidir. May differ from
+    /// request to request.
     pub response_size: u32,
     /// Server-side latency injection in microseconds (v2 protocol header).
     pub latency_us: Option<u32>,
@@ -120,14 +126,17 @@ impl ProtocolSpec for TcpRequestSpec {}
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum TcpFraming {
-    /// Send raw bytes, read until timeout or connection close.
+    /// Send raw bytes and read back as many as were sent. This is only a
+    /// message boundary for echo servers; use another framing for services
+    /// whose replies have a different size.
     #[default]
     Raw,
-    /// Length-prefixed: first N bytes (big-endian) encode payload length.
+    /// Length-prefixed: the first 1, 2 or 4 bytes (big-endian) encode the
+    /// payload length.
     LengthPrefixed { width: u8 },
     /// Read until delimiter sequence is found (e.g., `b"\r\n"` for Redis).
     Delimiter(Vec<u8>),
-    /// Fixed-size messages.
+    /// Fixed-size messages. Shorter payloads are padded with zeros.
     FixedSize(usize),
 }
 

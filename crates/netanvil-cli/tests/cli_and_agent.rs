@@ -2,13 +2,19 @@
 //! agent that gets the same test as a configuration, and how it reports a
 //! distributed test.
 
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::process::{Command, Output};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{ConnectionConfig, ConnectionPolicy, HttpVersion, RateConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, ConnectionPolicy, HttpVersion, ProtocolConfig, RateConfig, TestConfig,
+    UdpMatching, UdpProtocolConfig,
+};
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
 /// CPUs, tests that ran at the same time would starve each other.
@@ -94,6 +100,216 @@ fn the_scheduler_argument_reaches_the_test() {
         let log = String::from_utf8_lossy(&output.stdout);
         assert!(log.contains(&format!("scheduler={expected}")), "{log}");
     }
+}
+
+#[test]
+fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
+    let _alone = alone();
+    let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let url = format!("udp://{}", server.local_addr().unwrap());
+    let args = "--payload ping --rps 100 --duration 500ms --drain-timeout 300ms --cores 1";
+    let run = |output| {
+        let mut all = vec!["test", "--url", &url, "--output", output];
+        all.extend(args.split(' '));
+        let output = cli(&all);
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let summary = String::from_utf8(run("text").stderr).unwrap();
+    for expected in [
+        "Abandoned:             50",
+        "Packet loss:         100.00% (50 of 50 datagrams got no reply)",
+    ] {
+        assert!(summary.contains(expected), "no {expected:?} in {summary}");
+    }
+    let json: serde_json::Value = serde_json::from_slice(&run("json").stdout).unwrap();
+    assert_eq!(json["packets_lost"], 50);
+    assert_eq!(json["packets_received"], 0);
+    assert_eq!(json["abandoned_requests"], 50);
+}
+
+/// The datagrams a server received, by sender.
+type Datagrams = Mutex<HashMap<SocketAddr, Vec<Vec<u8>>>>;
+
+fn silent_udp_server() -> (String, Arc<Datagrams>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    let seen = Arc::new(Datagrams::default());
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0; 2048];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf) {
+            let mut log = log.lock().unwrap();
+            log.entry(peer).or_default().push(buf[..n].to_vec());
+        }
+    });
+    (addr, seen)
+}
+
+/// A twentieth of the replies get lost. If each took one of the 4,096 requests
+/// that may be in flight until it times out, sending would stop within seconds.
+#[test]
+fn moderate_loss_does_not_stop_a_udp_test() {
+    let _alone = alone();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let url = format!("udp://{}", socket.local_addr().unwrap());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let count = dropped.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0; 2048];
+        for index in 1.. {
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            if index % 20 == 0 {
+                count.fetch_add(1, SeqCst);
+            } else {
+                socket.send_to(&buf[..n], peer).unwrap();
+            }
+        }
+    });
+    let raw: &[&str] = &[];
+    let sequenced: &[&str] = &["--udp-matching", "sequenced"];
+    // Only the last case has requests that give up early.
+    let long: &[&str] = &["--timeout", "60s", "--max-in-flight", "1000"];
+    for (args, exact) in [(raw, true), (sequenced, true), (long, false)] {
+        dropped.store(0, SeqCst);
+        let mut all = vec!["test", "--url", &url, "--payload", "ping", "--cores", "1"];
+        all.extend(["--rps", "5000", "--duration", "15s", "--output", "json"]);
+        all.extend(args);
+        let output = cli(&all);
+        assert!(output.status.success(), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let dropped = dropped.load(SeqCst) as f64;
+        assert_eq!(json["saturation"]["in_flight_drops"], 0, "{args:?}: {json}");
+        assert_eq!(json["packets_sent"], 75_000, "{args:?}: {json}");
+        // Neither number is precise, as the machine may lose more.
+        let actual = dropped / 75_000.0;
+        let (min, max) = (&json["packet_loss"]["min"], &json["packet_loss"]["max"]);
+        let (min, max) = (min.as_f64().unwrap(), max.as_f64().unwrap());
+        assert!(
+            min <= actual + 0.01 && actual <= max + 1e-9,
+            "{args:?}: {json}"
+        );
+        assert_eq!(min == max, exact, "{args:?}: {json}");
+        assert_eq!(json["packets_given_up"] == 0, exact, "{args:?}: {json}");
+    }
+}
+
+#[test]
+fn udp_options_reach_the_executor_directly_and_on_an_agent() {
+    let _alone = alone();
+    let agent = start_agent();
+    let options = |matching, max_sockets| UdpProtocolConfig {
+        payload: b"ping".to_vec(),
+        matching,
+        max_sockets,
+        loss_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let raw: &[&str] = &["--udp-max-sockets", "3", "--udp-loss-timeout", "300ms"];
+    let sequenced: &[&str] = &["--udp-matching", "sequenced"];
+    for (args, options, sockets, prefix) in [
+        // Plus those that one socket is given up for every 300 ms to see
+        // whether the server is still silent: three or four in one second.
+        (raw, options(UdpMatching::Raw, Some(3)), 5..=7, 0),
+        (sequenced, options(UdpMatching::Sequenced, None), 1..=1, 8),
+    ] {
+        let check = |seen: &Datagrams| {
+            let seen = seen.lock().unwrap();
+            assert!(sockets.contains(&seen.len()), "{args:?}: {}", seen.len());
+            for datagram in seen.values().flatten() {
+                assert_eq!(&datagram[prefix..], b"ping", "{args:?}");
+            }
+        };
+        let (addr, seen) = silent_udp_server();
+        let url = format!("udp://{addr}");
+        let mut all = vec!["test", "--url", &url, "--payload", "ping", "--rps", "100"];
+        all.extend(["--duration", "1s", "--drain-timeout", "0s", "--cores", "1"]);
+        all.extend(args);
+        let output = cli(&all);
+        assert!(output.status.success(), "{output:?}");
+        check(&seen);
+
+        let (addr, seen) = silent_udp_server();
+        run_on_agent(
+            &agent,
+            &TestConfig {
+                targets: vec![addr],
+                rate: RateConfig::Static { rps: 100.0 },
+                duration: Duration::from_secs(1),
+                drain_timeout: Some(Duration::ZERO),
+                num_cores: 1,
+                protocol: Some(ProtocolConfig::Udp(options)),
+                ..Default::default()
+            },
+        );
+        check(&seen);
+    }
+}
+
+/// Accepts connections and never answers. Counts the connections.
+fn silent_tcp_servers(count: usize) -> (Vec<String>, Arc<AtomicUsize>) {
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let urls = (0..count).map(|_| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("tcp://{}", listener.local_addr().unwrap());
+        let accepted = accepted.clone();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                open.push(stream.unwrap());
+                accepted.fetch_add(1, SeqCst);
+            }
+        });
+        url
+    });
+    (urls.collect(), accepted)
+}
+
+/// Run a test after `ulimit`.
+fn cli_with_limit(ulimit: &str, args: &[&str]) {
+    let output = Command::new("sh")
+        .args(["-c", &format!("ulimit {ulimit} && exec \"$0\" \"$@\"")])
+        .arg(env!("CARGO_BIN_EXE_netanvil-cli"))
+        .args(args)
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn connections_are_limited_to_a_share_of_the_open_files() {
+    let _alone = alone();
+    let load = "--payload ping --rps 1000 --duration 900ms --drain-timeout 200ms";
+
+    // Half of 256 for two cores together, however many targets there are.
+    let (urls, accepted) = silent_tcp_servers(20);
+    let mut args = vec!["test", "--cores", "2"];
+    args.extend(load.split(' '));
+    for url in &urls {
+        args.extend(["--url", url]);
+    }
+    cli_with_limit("-n 256", &args);
+    assert_eq!(accepted.load(SeqCst), 128);
+
+    let (addr, seen) = silent_udp_server();
+    let url = format!("udp://{addr}");
+    let mut args = vec!["test", "--cores", "2", "--url", &url];
+    args.extend(load.split(' '));
+    cli_with_limit("-n 256", &args);
+    assert_eq!(seen.lock().unwrap().len(), 128);
+}
+
+#[test]
+fn the_soft_limit_on_open_files_is_raised() {
+    let _alone = alone();
+    let (urls, accepted) = silent_tcp_servers(1);
+    let mut args = vec!["test", "--cores", "1", "--url", &urls[0]];
+    let load = "--payload ping --rps 1000 --duration 500ms --drain-timeout 200ms";
+    args.extend(load.split(' '));
+    cli_with_limit("-S -n 100", &args);
+    // The limit per target, not the 50 that half of the soft limit allows.
+    assert_eq!(accepted.load(SeqCst), 100);
 }
 
 /// Every case gives the arguments, the same thing as a configuration, and the

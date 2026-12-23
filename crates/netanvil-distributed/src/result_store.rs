@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
-use netanvil_types::{ClientSignal, HeaderCounts, SaturationAssessment};
+use netanvil_types::{
+    ClientSignal, HeaderCounts, LossRange, PacketCounterDeltas, SaturationAssessment,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
@@ -63,6 +65,12 @@ pub struct StoredTestResult {
     /// Requests without an outcome when the drain timeout expired.
     #[serde(default)]
     pub abandoned_requests: u64,
+    /// What became of datagrams, in UDP and DNS tests.
+    #[serde(default)]
+    pub packets: PacketCounterDeltas,
+    /// The fraction of datagrams without a reply. `None` for other protocols.
+    #[serde(default)]
+    pub packet_loss: Option<LossRange>,
     pub duration_secs: f64,
     pub request_rate: f64,
     pub error_rate: Option<f64>,
@@ -159,6 +167,8 @@ impl StoredTestResult {
             generator_errors: r.counts.generator_errors,
             in_flight_drops: r.counts.in_flight_drops,
             abandoned_requests: r.abandoned_requests,
+            packets: r.packets,
+            packet_loss: r.packets.loss(),
             duration_secs: secs,
             request_rate: per_second(r.counts.requests, secs),
             error_rate: r.counts.error_rate(),

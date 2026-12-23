@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use compio::buf::{BufResult, IoBuf, IoBufMut, IoVectoredBufMut};
+use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, IoVectoredBufMut};
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::net::SocketOpts;
 use rand::rngs::SmallRng;
@@ -22,7 +22,7 @@ use rand::{Rng, SeedableRng};
 use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::protocol;
-use crate::ServerConfig;
+use crate::{finish_unless, ServerConfig};
 
 // ---------------------------------------------------------------------------
 // ObservedStream: transparent TCP_INFO sampling on reads
@@ -232,6 +232,25 @@ pub(crate) fn make_pool(config: &ServerConfig, buf_size: usize, high_water: usiz
     }
 }
 
+/// Connections that may wait to be accepted. The kernel caps it at
+/// `net.core.somaxconn`.
+const ACCEPT_BACKLOG: libc::c_int = 4096;
+
+/// Let more connections wait than the 128 that compio asks for.
+///
+/// At thousands of connections per second, that many arrive during a short
+/// scheduling hiccup. The kernel drops the rest, and their clients only try
+/// again after a second.
+fn extend_backlog(listener: &compio::net::TcpListener) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as the listener is borrowed.
+    // Listening again on a listening socket only changes its backlog.
+    if unsafe { libc::listen(listener.as_raw_fd(), ACCEPT_BACKLOG) } != 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::warn!("cannot extend the accept backlog: {e}");
+    }
+}
+
 /// Core TCP accept loop. Takes a pre-bound listener and runs until shutdown.
 ///
 /// Used by both `start_tcp_echo_with_config` (single-worker) and
@@ -247,6 +266,8 @@ pub(crate) async fn tcp_accept_loop(
         .nodelay(true)
         .recv_buffer_size(config.recv_buf_size)
         .send_buffer_size(config.send_buf_size);
+
+    extend_backlog(&listener);
 
     let active_connections = Rc::new(Cell::new(0u32));
     let max_connections = config.max_connections;
@@ -274,14 +295,13 @@ pub(crate) async fn tcp_accept_loop(
             break;
         }
 
-        let accept_result = compio::time::timeout(
-            Duration::from_millis(100),
-            listener.accept_with_options(&stream_opts),
-        )
+        let accept_result = finish_unless(listener.accept_with_options(&stream_opts), || {
+            shutdown.load(Ordering::Relaxed)
+        })
         .await;
 
         match accept_result {
-            Ok(Ok((stream, _peer))) => {
+            Some(Ok((stream, _peer))) => {
                 if max_connections > 0 && active_connections.get() as usize >= max_connections {
                     if !limit_logged.get() {
                         tracing::warn!(
@@ -306,13 +326,11 @@ pub(crate) async fn tcp_accept_loop(
                 })
                 .detach();
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 tracing::warn!("TCP accept error: {}", e);
                 metrics.inc_errors();
             }
-            Err(_timeout) => {
-                continue;
-            }
+            None => continue,
         }
     }
 }
@@ -437,6 +455,9 @@ async fn handle_tcp_protocol(
 }
 
 /// Dispatch to the appropriate protocol mode handler.
+///
+/// `leftover` contains bytes received beyond the protocol header. They belong
+/// to the first request.
 async fn dispatch_protocol(
     stream: &mut ObservedStream<'_>,
     header: protocol::ParsedHeader,
@@ -445,20 +466,9 @@ async fn dispatch_protocol(
     metrics: &WorkerMetrics,
 ) {
     match header.mode {
-        protocol::MODE_RR => {
-            handle_rr(
-                stream,
-                header.request_size,
-                header.response_size,
-                header.latency_us,
-                header.error_rate,
-                leftover,
-                pool,
-                metrics,
-            )
-            .await;
-        }
+        protocol::MODE_RR => handle_rr(stream, &header, leftover, pool, metrics).await,
         protocol::MODE_SINK => {
+            metrics.add_bytes_received(leftover.len() as u64);
             handle_sink(stream, pool, metrics).await;
         }
         protocol::MODE_SOURCE => {
@@ -471,29 +481,12 @@ async fn dispatch_protocol(
             )
             .await;
         }
-        protocol::MODE_BIDIR => {
-            handle_bidir(
-                stream,
-                header.request_size,
-                header.response_size,
-                leftover,
-                pool,
-                metrics,
-            )
-            .await;
-        }
+        protocol::MODE_BIDIR => handle_bidir(stream, header, leftover, pool, metrics).await,
         protocol::MODE_CRR => {
-            handle_crr(
-                stream,
-                header.request_size,
-                header.response_size,
-                header.latency_us,
-                header.error_rate,
-                leftover,
-                pool,
-                metrics,
-            )
-            .await;
+            let mut transactions = Transactions::new(&header, leftover, pool, metrics);
+            transactions.next(stream).await;
+            transactions.finish();
+            // Handler returns -- connection closes.
         }
         _ => {}
     }
@@ -504,178 +497,157 @@ async fn dispatch_protocol(
 // ---------------------------------------------------------------------------
 
 /// RR mode: read request_size bytes, write response_size bytes, repeat.
-///
-/// `leftover` contains any bytes read beyond the protocol header that belong
-/// to the first request payload.
 async fn handle_rr(
     stream: &mut ObservedStream<'_>,
-    request_size: u16,
-    response_size: u32,
-    latency_us: Option<u32>,
-    error_rate: Option<u32>,
+    header: &protocol::ParsedHeader,
     leftover: Vec<u8>,
     pool: &BufPool,
     metrics: &WorkerMetrics,
 ) {
-    use compio::io::{AsyncReadExt, AsyncWriteExt};
+    if !header.per_request_sizes && header.request_size == 0 && header.response_size == 0 {
+        // Nothing would ever be read or written: this loop would spin without
+        // yielding and hang every connection of the worker.
+        return;
+    }
+    if header.per_request_sizes {
+        use compio::io::AsyncWriteExt;
+        let BufResult(result, _) = stream.write_all(protocol::REQUEST_SIZES_ACK).await;
+        if result.is_err() {
+            return;
+        }
+    }
+    let mut transactions = Transactions::new(header, leftover, pool, metrics);
+    while transactions.next(stream).await {}
+    transactions.finish();
+}
 
-    let resp_size = response_size as usize;
-    let req_size = request_size as usize;
+/// BIDIR mode: read and write simultaneously.
+///
+/// For v1: alternate read/write like RR. A full implementation would use
+/// `try_clone()` for concurrent read/write.
+async fn handle_bidir(
+    stream: &mut ObservedStream<'_>,
+    header: protocol::ParsedHeader,
+    leftover: Vec<u8>,
+    pool: &BufPool,
+    metrics: &WorkerMetrics,
+) {
+    let header = protocol::ParsedHeader {
+        latency_us: None,
+        error_rate: None,
+        per_request_sizes: false,
+        ..header
+    };
+    handle_rr(stream, &header, leftover, pool, metrics).await;
+}
 
-    let mut rng = SmallRng::from_entropy();
+/// The request/response transactions of one connection.
+struct Transactions<'a> {
+    /// Sizes for every transaction, or `None` if each request states its own.
+    sizes: Option<(u16, u32)>,
+    latency_us: Option<u32>,
+    error_rate: Option<u32>,
+    /// Received but not yet consumed.
+    leftover: Vec<u8>,
+    /// Reused for all responses; `write_all` hands it back unchanged.
+    resp_buf: Vec<u8>,
+    rng: SmallRng,
+    pool: &'a BufPool,
+    metrics: &'a WorkerMetrics,
+}
 
-    // Take one buffer from the pool for the lifetime of this connection.
-    // write_all returns the buffer unchanged, so we reuse it directly
-    // without clone or per-iteration pool take/give.
-    let mut resp_buf = pool.take();
-    if resp_buf.len() > resp_size {
-        resp_buf.truncate(resp_size);
-    } else if resp_buf.len() < resp_size {
-        resp_buf.resize(resp_size, 0xAA);
+impl<'a> Transactions<'a> {
+    fn new(
+        header: &protocol::ParsedHeader,
+        leftover: Vec<u8>,
+        pool: &'a BufPool,
+        metrics: &'a WorkerMetrics,
+    ) -> Self {
+        let sizes = (header.request_size, header.response_size);
+        Self {
+            sizes: (!header.per_request_sizes).then_some(sizes),
+            latency_us: header.latency_us,
+            error_rate: header.error_rate,
+            leftover,
+            resp_buf: pool.take(),
+            rng: SmallRng::from_entropy(),
+            pool,
+            metrics,
+        }
     }
 
-    let mut first = true;
+    fn finish(self) {
+        self.pool.give(self.resp_buf);
+    }
 
-    loop {
-        // Read exactly request_size bytes.
-        // N.B. read_exact uses buf_capacity() to determine how many bytes to
-        // read, so we MUST use a vec whose capacity == request_size, not a
-        // truncated pool buffer (whose capacity would be 65 KiB).
-        if request_size > 0 {
-            if first && !leftover.is_empty() {
-                first = false;
-                let need = req_size;
-                if leftover.len() < need {
-                    let remaining = need - leftover.len();
-                    let tmp = vec![0u8; remaining];
-                    let result = stream.read_exact(tmp).await;
-                    if result.0.is_err() {
-                        break;
-                    }
-                }
-                metrics.add_bytes_received(req_size as u64);
-            } else {
-                first = false;
-                let req_buf = vec![0u8; req_size];
-                let result = stream.read_exact(req_buf).await;
-                if result.0.is_err() {
-                    break;
-                }
-                metrics.add_bytes_received(req_size as u64);
-            }
-        } else {
-            first = false;
+    /// Read exactly `n` bytes, or `None` if the connection ended.
+    async fn read(&mut self, stream: &mut ObservedStream<'_>, n: usize) -> Option<Vec<u8>> {
+        use compio::io::AsyncReadExt;
+
+        let mut data: Vec<u8> = self.leftover.drain(..n.min(self.leftover.len())).collect();
+        if data.len() < n {
+            // N.B. read_exact fills the whole capacity, so the buffer must be
+            // exactly as large as what is missing, not a pooled one.
+            let result = stream.read_exact(vec![0u8; n - data.len()]).await;
+            result.0.ok()?;
+            data.extend_from_slice(&result.1);
         }
+        Some(data)
+    }
+
+    /// Serve one transaction. Returns whether the connection can carry another.
+    async fn next(&mut self, stream: &mut ObservedStream<'_>) -> bool {
+        use compio::io::AsyncWriteExt;
+
+        let (request_size, response_size) = match self.sizes {
+            Some(sizes) => sizes,
+            None => {
+                let Some(prefix) = self.read(stream, protocol::REQUEST_SIZES_LEN).await else {
+                    return false;
+                };
+                protocol::parse_request_sizes(prefix.try_into().expect("read exactly this many"))
+            }
+        };
+        let resp_size = response_size as usize;
+
+        if self.read(stream, request_size.into()).await.is_none() {
+            return false;
+        }
+        self.metrics.add_bytes_received(request_size.into());
 
         // Error injection: truncate response and close connection.
-        if let Some(rate) = error_rate {
-            if rng.gen_range(0..10000u32) < rate {
+        if let Some(rate) = self.error_rate {
+            if self.rng.gen_range(0..10000u32) < rate {
                 let half = resp_size / 2;
                 if half > 0 {
-                    let err_buf = vec![0xEE_u8; half];
-                    let BufResult(_, _) = stream.write_all(err_buf).await;
+                    let BufResult(_, _) = stream.write_all(vec![0xEE_u8; half]).await;
                 }
-                metrics.inc_errors();
-                pool.give(resp_buf);
-                return; // close connection
+                self.metrics.inc_errors();
+                return false;
             }
         }
 
         // Latency injection: sleep before writing response.
-        if let Some(us) = latency_us {
+        if let Some(us) = self.latency_us {
             compio::time::sleep(Duration::from_micros(us as u64)).await;
         }
 
-        // Write exactly response_size bytes. write_all returns the buffer
-        // unchanged, so we reuse it directly — zero allocations per iteration.
-        if response_size > 0 {
-            let BufResult(result, returned) = stream.write_all(resp_buf).await;
-            resp_buf = returned;
+        if resp_size > 0 {
+            let mut resp_buf = std::mem::take(&mut self.resp_buf);
+            if resp_buf.len() < resp_size {
+                resp_buf.resize(resp_size, 0xAA);
+            }
+            let BufResult(result, returned) = stream.write_all(resp_buf.slice(..resp_size)).await;
+            self.resp_buf = returned.into_inner();
             if result.is_err() {
-                break;
+                return false;
             }
-            metrics.add_bytes_sent(resp_size as u64);
+            self.metrics.add_bytes_sent(resp_size as u64);
         }
 
-        metrics.inc_requests_completed();
+        self.metrics.inc_requests_completed();
+        true
     }
-    pool.give(resp_buf);
-}
-
-/// CRR mode: single request-response, then close.
-async fn handle_crr(
-    stream: &mut ObservedStream<'_>,
-    request_size: u16,
-    response_size: u32,
-    latency_us: Option<u32>,
-    error_rate: Option<u32>,
-    leftover: Vec<u8>,
-    pool: &BufPool,
-    metrics: &WorkerMetrics,
-) {
-    use compio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let resp_size = response_size as usize;
-    let req_size = request_size as usize;
-
-    // Read request payload.
-    if request_size > 0 {
-        if !leftover.is_empty() {
-            if leftover.len() < req_size {
-                let remaining = req_size - leftover.len();
-                let tmp = vec![0u8; remaining];
-                let result = stream.read_exact(tmp).await;
-                if result.0.is_err() {
-                    return;
-                }
-            }
-        } else {
-            let req_buf = vec![0u8; req_size];
-            let result = stream.read_exact(req_buf).await;
-            if result.0.is_err() {
-                return;
-            }
-        }
-        metrics.add_bytes_received(req_size as u64);
-    }
-
-    // Error injection.
-    if let Some(rate) = error_rate {
-        let mut rng = SmallRng::from_entropy();
-        if rng.gen_range(0..10000u32) < rate {
-            let half = resp_size / 2;
-            if half > 0 {
-                let err_buf = vec![0xEE_u8; half];
-                let BufResult(_, _) = stream.write_all(err_buf).await;
-            }
-            metrics.inc_errors();
-            return;
-        }
-    }
-
-    // Latency injection.
-    if let Some(us) = latency_us {
-        compio::time::sleep(Duration::from_micros(us as u64)).await;
-    }
-
-    // Write response.
-    if response_size > 0 {
-        let mut resp_buf = pool.take();
-        if resp_buf.len() > resp_size {
-            resp_buf.truncate(resp_size);
-        } else if resp_buf.len() < resp_size {
-            resp_buf.resize(resp_size, 0xAA);
-        }
-        let BufResult(result, resp_buf) = stream.write_all(resp_buf).await;
-        pool.give(resp_buf);
-        if result.is_err() {
-            return;
-        }
-        metrics.add_bytes_sent(resp_size as u64);
-    }
-
-    metrics.inc_requests_completed();
-    // Handler returns — connection closes.
 }
 
 /// SINK mode: read and discard all incoming data.
@@ -729,31 +701,6 @@ async fn handle_source(
     pool.give(buf);
 }
 
-/// BIDIR mode: read and write simultaneously.
-///
-/// For v1: alternate read/write like RR. A full implementation would use
-/// `try_clone()` for concurrent read/write.
-async fn handle_bidir(
-    stream: &mut ObservedStream<'_>,
-    request_size: u16,
-    response_size: u32,
-    leftover: Vec<u8>,
-    pool: &BufPool,
-    metrics: &WorkerMetrics,
-) {
-    handle_rr(
-        stream,
-        request_size,
-        response_size,
-        None,
-        None,
-        leftover,
-        pool,
-        metrics,
-    )
-    .await;
-}
-
 /// Echo loop: read data, write it back. Used after the initial bytes have
 /// already been echoed for non-protocol connections.
 async fn handle_echo_loop(
@@ -790,4 +737,22 @@ async fn handle_echo_loop(
         }
     }
     pool.give(buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn burst_of_connections_waits_to_be_accepted() {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        extend_backlog(&listener);
+        let addr = listener.local_addr().unwrap();
+        // Nothing accepts them, so they succeed only while the queue has room.
+        let clients: Vec<_> = (0..500)
+            .map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(900)))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(clients.len(), 500);
+    }
 }

@@ -9,9 +9,9 @@ use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginType,
-    ProtocolConfig, RateConfig, RedisProtocolConfig, Result, TcpFraming, TcpProtocolConfig,
-    TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
+    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
+    PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result, TcpFraming,
+    TcpProtocolConfig, TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
@@ -167,7 +167,7 @@ fn udp_native_and_plugin() {
     let server = recording::udp_echo();
     let options = UdpProtocolConfig {
         payload: b"native".to_vec(),
-        expect_response: true,
+        ..Default::default()
     };
     let base = config(&[url(&server, "udp")], Some(ProtocolConfig::Udp(options)));
     run_clean(base.clone());
@@ -232,6 +232,29 @@ fn redis_native_and_plugin() {
         ..base
     });
     assert_eq!(server.distinct(), ["AUTH secret", "GET lua", "SELECT 3"]);
+}
+
+#[test]
+fn connection_policy_applies_to_redis() {
+    let _alone = alone();
+    for policy in [ConnectionPolicy::KeepAlive, ConnectionPolicy::AlwaysNew] {
+        let server = recording::redis();
+        let options = RedisProtocolConfig {
+            command: "PING".into(),
+            ..Default::default()
+        };
+        let mut config = config(
+            &[url(&server, "redis")],
+            Some(ProtocolConfig::Redis(options)),
+        );
+        config.connections.connection_policy = policy.clone();
+        let result = run_clean(config);
+        let expected = match policy {
+            ConnectionPolicy::KeepAlive => 1,
+            _ => result.total_requests as usize,
+        };
+        assert_eq!(server.connections(), expected, "{policy:?}");
+    }
 }
 
 /// A guest that always returns `output`.
@@ -735,7 +758,8 @@ fn windows_and_final_histograms_agree_with_the_totals() {
 }
 
 /// The threshold is about HTTP status codes. A DNS response code is reported in
-/// the same field, but means something else.
+/// the same field, but means something else: that a name does not exist is a valid
+/// answer.
 #[test]
 fn the_http_error_threshold_does_not_apply_to_other_protocols() {
     let _alone = alone();
@@ -745,7 +769,7 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         let mut packet = [0; 512];
         while let Ok((n, from)) = socket.recv_from(&mut packet) {
             packet[2] |= 0x80; // a response
-            packet[3] = 5; // refused
+            packet[3] = 3; // no such name
             let _ = socket.send_to(&packet[..n], from);
         }
     });
@@ -754,7 +778,7 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         ..Default::default()
     };
     run_clean(TestConfig {
-        error_status_threshold: 5,
+        error_status_threshold: 3,
         ..config(&[target], Some(ProtocolConfig::Dns(options)))
     });
 }

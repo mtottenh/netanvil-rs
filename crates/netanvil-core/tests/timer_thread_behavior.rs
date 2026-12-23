@@ -5,7 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use netanvil_core::timer_thread::{self, TimerStats, WorkerLink, FIRE_CHANNEL_CAPACITY};
+use netanvil_core::timer_thread::{
+    self, TimerStats, WorkerLink, FIRE_CHANNEL_CAPACITY, HANDOUT_LEAD,
+};
 use netanvil_core::Breaks;
 use netanvil_core::ConstantRateScheduler;
 use netanvil_core::PoissonScheduler;
@@ -774,8 +776,112 @@ fn a_future_rate_change_sends_nothing_before_it_is_due() {
         at: start + Duration::from_secs(60),
     };
     let scheduler = ConstantRateScheduler::new(1.0, start + Duration::from_secs(1), None);
-    let outcome = run_scheduler(scheduler, vec![change, stop_now()], 1000);
+    let outcome = run_scheduler(scheduler, vec![change, rate_now(2.0), stop_now()], 1000);
     assert_eq!(outcome, (0, 0));
+}
+
+/// Requests with the time at which they arrived, from a timer that runs for a
+/// while.
+fn received_at(rps: f64, length: Duration) -> Vec<(Instant, ScheduledRequest)> {
+    let start = Instant::now() + Duration::from_millis(20);
+    let scheduler = ConstantRateScheduler::new(rps, start, Some(length));
+    let timer = spawn_timer(vec![Box::new(scheduler)], FIRE_CHANNEL_CAPACITY);
+    let requests = std::iter::from_fn(|| timer.fire_rxs[0].recv().ok());
+    let requests = requests.map(|request| (Instant::now(), request)).collect();
+    timer.thread.join().unwrap();
+    requests
+}
+
+#[test]
+fn requests_are_handed_out_shortly_before_they_are_due() {
+    for rps in [50.0, 20_000.0] {
+        let requests = received_at(rps, Duration::from_millis(300));
+        assert_eq!(requests.len(), (rps * 0.3) as usize);
+        for (received, request) in &requests {
+            let lead = request.intended_time.saturating_duration_since(*received);
+            assert!(lead <= HANDOUT_LEAD, "{lead:?}");
+        }
+        // On a busy machine, some are late.
+        let in_time = |(_, r): &&(Instant, ScheduledRequest)| r.sent_time < r.intended_time;
+        let in_time = requests.iter().filter(in_time).count();
+        assert!(in_time > requests.len() / 10, "{in_time} at {rps}");
+    }
+}
+
+/// What a worker cannot take is counted when it is due, not before: until then,
+/// the worker may still make room.
+#[test]
+fn a_full_channel_has_time_until_the_request_is_due() {
+    let ms = Duration::from_millis;
+    let start = Instant::now() + ms(50);
+    // All 20 are handed out in the same round, but only one fits.
+    let scheduler = ConstantRateScheduler::new(40_000.0, start, Some(Duration::from_micros(500)));
+    let timer = spawn_timer(vec![Box::new(scheduler)], 1);
+    let first = timer.fire_rxs[0].recv().unwrap();
+    assert_eq!(first.intended_time, start);
+    let count =
+        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+    let (dropped, now) = (count(&timer.stats.dropped), Instant::now());
+    assert!(dropped == 0 || now >= start);
+    timer.thread.join().unwrap();
+    // Nobody took more than the first and the one that was left in the channel.
+    let received = 1 + timer.fire_rxs[0].drain().count() as u64;
+    assert_eq!(received, count(&timer.stats.dispatched));
+    assert_eq!(received + count(&timer.stats.dropped), 20);
+}
+
+/// The others have got their requests for the next millisecond already when the
+/// rate changes. The one that is stuck must not get twice as many for it.
+#[test]
+fn a_rate_change_keeps_the_count_exact_while_a_worker_is_stuck() {
+    let start = Instant::now();
+    let length = Duration::from_millis(500);
+    let schedulers: Vec<Box<dyn RequestScheduler>> = (0..2)
+        .map(|i| {
+            let phase = i as f64 / 2.0;
+            Box::new(ConstantRateScheduler::with_phase(
+                5_000.0,
+                start,
+                Some(length),
+                phase,
+            )) as _
+        })
+        .collect();
+    // The first worker never takes anything. It gets nearly 1900.
+    let timer = spawn_timer(schedulers, 1000);
+    let taken = timer.fire_rxs[1].clone();
+    let taker =
+        std::thread::spawn(move || taken.iter().map(|r| r.intended_time).collect::<Vec<_>>());
+    let mut expected = 0.0;
+    let mut previous = (start, 10_000.0);
+    for i in 0..40 {
+        std::thread::sleep(Duration::from_millis(10));
+        let (rps, at) = ([4_000.0, 10_000.0][i % 2], Instant::now());
+        timer
+            .cmd_tx
+            .send(TimerCommand::UpdateRate { rps, at })
+            .unwrap();
+        expected += previous.1 * (at - previous.0).as_secs_f64();
+        previous = (at, rps);
+    }
+    expected += previous.1 * (start + length - previous.0).as_secs_f64();
+    timer.thread.join().unwrap();
+    drop(timer.cmd_tx);
+    let count =
+        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+    let (sent, dropped) = (count(&timer.stats.dispatched), count(&timer.stats.dropped));
+    let served = taker.join().unwrap();
+    assert!(served.windows(2).all(|w| w[0] < w[1]));
+    // Each change takes effect up to a millisecond later, and as many go up as
+    // down.
+    let total = (sent + dropped) as f64;
+    assert!(
+        (total - expected).abs() < 0.03 * expected,
+        "{total} of {expected}"
+    );
+    // Both workers have the same rate all the time.
+    let (stuck, served) = (total - served.len() as f64, served.len() as f64);
+    assert!((stuck - served).abs() <= 1.0, "{stuck} and {served}");
 }
 
 #[test]

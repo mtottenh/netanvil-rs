@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_core::in_flight::InFlightLimit;
 use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig, WorkerMetrics};
+use netanvil_core::timer_thread::HANDOUT_LEAD;
 use netanvil_core::{ScheduledRequest, WorkerControl};
 use netanvil_http::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
@@ -968,9 +969,7 @@ fn requests_start_when_they_are_due_and_never_before() {
 
 #[test]
 fn completions_are_handled_while_the_next_request_waits_for_its_time() {
-    // The first one needs a second turn after it has slept.
-    let (fire_rx, _) = queued_early(&[0, 200]);
-    let start = Instant::now();
+    let (fire_rx, due) = queued_early(&[0, 1000]);
     let ends = Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = ends.clone();
     run_worker(
@@ -981,47 +980,57 @@ fn completions_are_handled_while_the_next_request_waits_for_its_time() {
             let log = log.clone();
             async move {
                 compio::time::sleep(Duration::from_millis(20)).await;
-                log.borrow_mut().push(start.elapsed());
+                log.borrow_mut().push(Instant::now());
             }
         },
     );
-    assert!(ends.borrow()[0] < Duration::from_millis(150));
+    assert!(ends.borrow()[0] < due[1]);
 }
 
 #[test]
 fn a_worker_does_not_give_up_requests_before_they_are_due() {
-    let (fire_rx, due) = queued_early(&[1, 1, 1]);
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (control_tx, control_rx) = flume::unbounded();
+    let timer = std::thread::spawn(move || {
+        // The worker is waiting by then.
+        std::thread::sleep(Duration::from_millis(100));
+        let sent_time = Instant::now();
+        let intended_time = sent_time + HANDOUT_LEAD;
+        let request = ScheduledRequest {
+            intended_time,
+            sent_time,
+        };
+        fire_tx.send(request).unwrap();
+        control_tx.send(WorkerControl::Stop).unwrap();
+        intended_time
+    });
     let snapshots = run_worker(
         |config| {
             config.drain_timeout = Duration::ZERO;
-            let (control_tx, control_rx) = flume::unbounded();
-            control_tx.send(WorkerControl::Stop).unwrap();
             config.control_rx = control_rx;
         },
         fire_rx,
         None,
         |_, _| async {},
     );
+    let due = timer.join().unwrap();
     let (completed, _, _, abandoned) = outcomes(&snapshots);
-    assert_eq!(completed + abandoned, 3);
-    assert!(snapshots.last().unwrap().window_end >= due[2]);
+    assert_eq!(completed + abandoned, 1);
+    assert!(snapshots.last().unwrap().window_end >= due);
 }
 
 #[test]
 fn an_abort_counts_requests_that_are_not_due_yet() {
-    let (fire_rx, _) = queued_early(&[0, 500, 501]);
+    let (fire_rx, _) = queued_early(&[0, 60_000, 60_001]);
+    let (control_tx, control_rx) = flume::unbounded();
     let snapshots = run_worker(
-        |config| {
-            let (control_tx, control_rx) = flume::unbounded();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = control_tx.send(WorkerControl::Abort);
-            });
-            config.control_rx = control_rx;
-        },
+        |config| config.control_rx = control_rx,
         fire_rx,
         None,
-        |_, _| async {},
+        move |_, _| {
+            control_tx.send(WorkerControl::Abort).unwrap();
+            async {}
+        },
     );
     assert_eq!(outcomes(&snapshots), (1, 0, 0, 2));
 }

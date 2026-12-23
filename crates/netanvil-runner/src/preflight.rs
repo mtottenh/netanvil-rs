@@ -794,13 +794,18 @@ mod tests {
             let config = config(FAR, ConnectionPolicy::KeepAlive, rps, 10);
             check_on(&fixture.machine(), &config, 2).unwrap()
         };
-        // Above this rate, it does not sleep between two requests.
-        let full = 1.0 / timer_cpu_share(1.0);
+        // The rate at which it needs this much of a CPU.
+        let rate_for = |share: f64| {
+            let enough = |thousands: &u32| timer_cpu_share(f64::from(*thousands) * 1e3) >= share;
+            f64::from((1..).find(enough).unwrap()) * 1e3
+        };
+        let full = rate_for(1.0);
         assert!(about(full * 0.95).is_empty());
         assert!(about(full * 1.01)[0].contains("may use 1.00 CPUs"));
         fixture.write("sys/fs/cgroup/cpu.max", "50000 100000\n");
-        assert!(about(full * 0.45).is_empty());
-        assert_eq!(about(full * 0.51).len(), 1);
+        let half = rate_for(0.5);
+        assert!(about(half * 0.95).is_empty());
+        assert_eq!(about(half * 1.01).len(), 1);
         fixture.write("sys/fs/cgroup/cpu.max", "110000 100000\n");
         assert!(about(full * 5.0).is_empty());
         // Nobody knows whether an adaptive test gets that far.

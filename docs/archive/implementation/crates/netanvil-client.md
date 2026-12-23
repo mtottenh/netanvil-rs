@@ -6,9 +6,9 @@ The `netanvil-client` crate provides the Rust SDK for programmatic access to the
 
 ## Related Design Documents
 
-- [Client SDK/CLI Design](../../section-5-3-client-sdk-cli-design.md) - SDK architecture and API design
-- [External API Design](../../section-5-1-external-api-design.md) - API protocols and endpoints
-- [Job Scheduling System](../../section-5-2-job-scheduling-design.md) - Job management interface
+- [Client SDK/CLI Design](../../design/section-5-3-client-sdk-cli-design.md) - SDK architecture and API design
+- [External API Design](../../design/section-5-1-external-api-design.md) - API protocols and endpoints
+- [Job Scheduling System](../../design/section-5-2-job-scheduling-design.md) - Job management interface
 
 ## Core Architecture
 

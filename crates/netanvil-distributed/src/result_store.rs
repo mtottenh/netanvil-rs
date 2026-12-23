@@ -145,6 +145,10 @@ pub struct StoredNodeResult {
     pub saturation: Option<SaturationAssessment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_signals: Vec<ClientSignal>,
+    /// Limits of its machine that may have influenced the test, and what can be
+    /// done about them. For people to read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl StoredTestResult {
@@ -245,6 +249,7 @@ impl StoredNodeResult {
             latency_p99_ms: response(0.99),
             saturation: Some(r.saturation.assessment),
             client_signals: r.saturation.client_signals.clone(),
+            warnings: node.warnings.clone(),
         }
     }
 }
@@ -558,6 +563,7 @@ mod tests {
             addr: String::new(),
             status: NodeStatus::Completed,
             error: None,
+            warnings: Vec::new(),
             target_rps: 0.0,
             result: netanvil_proto::cluster::NodeResult {
                 saturation: netanvil_types::SaturationInfo {

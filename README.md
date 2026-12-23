@@ -28,19 +28,22 @@ Mode](#distributed-mode) below.
 
 Requires Rust 1.89+ and Linux kernel 5.6+ (for io_uring).
 
-```
+```sh
 cargo build --release
 ```
 
+The program is then `target/release/netanvil-cli`. The examples here assume that
+it is in your `PATH`.
+
 ## Quick start
 
-```
+```sh
 netanvil-cli test --url https://example.com --rps 1000 --duration 30s
 ```
 
 For adaptive rate control (find max RPS under a latency constraint):
 
-```
+```sh
 netanvil-cli test --url https://example.com \
   --rate-mode adaptive --latency-limit 200 --duration 60s
 ```
@@ -56,7 +59,8 @@ netanvil-cli test --url https://example.com --rps 500 --duration 2m \
 ```
 
 The exit code is 0 if the test met all criteria, 3 if it did not, 1 if it could
-not be completed, and 2 if the arguments are wrong. `leader` works the same.
+not be completed, and 2 if the arguments are wrong or the machine is too small.
+`leader` works the same.
 [docs/migration.md](docs/migration.md) lists what has changed for scripts.
 
 ## Distributed Mode
@@ -71,13 +75,13 @@ An agent runs whatever its leader sends, plugins included, so it only accepts
 others than programs on its own machine if they have a token or a certificate.
 Create a token once and copy it to every machine that takes part:
 
-```
+```sh
 (umask 077; openssl rand -hex 32 > netanvil.token)
 ```
 
 Start an agent on each worker machine:
 
-```
+```sh
 netanvil-cli agent --listen 9090 --agent-token-file netanvil.token
 ```
 
@@ -87,7 +91,7 @@ and `--cores N` to limit the number of I/O worker cores (0 = auto-detect).
 
 ### Running a one-shot test from the leader
 
-```
+```sh
 netanvil-cli leader \
   --workers 10.0.0.2:9090,10.0.0.3:9090 --agent-token-file netanvil.token \
   --url https://target.example.com \
@@ -103,17 +107,19 @@ runs the controller and distributes the resulting rate across agents each tick.
 
 For repeated or API-driven tests, run the leader as a long-lived server:
 
-```
+```sh
+(umask 077; openssl rand -hex 32 > api.token)
 netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 \
-  --agent-token-file netanvil.token --api-token-file api.token
+  --agent-token-file netanvil.token --api-token-file api.token \
+  --results-dir results
 ```
 
-`api.token` is made in the same way and is for those who may submit tests.
+`api.token` is for those who may submit tests.
 Without it, the API is only available on the machine of the leader.
 
 Submit tests via the HTTP API:
 
-```
+```sh
 curl -X POST http://leader:8080/tests \
   -H "Authorization: Bearer $(cat api.token)" \
   -H 'Content-Type: application/json' \
@@ -146,7 +152,7 @@ A token is sent unencrypted, so whoever can listen on the network can use it. Al
 agents share it, so one that was taken over can control the others. Where that
 matters, use mutual TLS instead of it, or in addition:
 
-```
+```sh
 # A CA, certificates for a leader, and for an agent at each of these addresses
 scripts/gen-certs.sh certs 10.0.0.2
 scripts/gen-certs.sh certs 10.0.0.3

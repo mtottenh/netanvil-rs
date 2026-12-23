@@ -88,9 +88,8 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 
 # END AND RESULT OF THE TEST
 
-*--require*, *--warmup*, *--max-requests*, *--max-errors*, *--max-refused*,
-*--max-bytes* and *--drain-timeout* are documented in *netanvil-cli-test*(1).
-They are about the result and the load of all agents together, except that each
+*--require*, *--warmup*, *--max-requests*, *--max-errors*, *--max-refused*, *--max-bytes*, *--drain-timeout*
+	These are documented in *netanvil-cli-test*(1). They are about the result and the load of all agents together, except that each
 agent waits for its own in-flight requests.
 
 # PROTOCOL OPTIONS
@@ -209,7 +208,9 @@ the address in *--workers*.
 
 Every agent has to take part. If one cannot be reached, runs another release
 with a different protocol, has the same *--node-id* as another or rejects the
-test, no load is generated and the command names each such agent.
+test, no load is generated and the command names each such agent. An agent also
+rejects a test for which its machine has too few open files or local ports; see
+*LIMITS OF THE MACHINE* in *netanvil-cli*(1).
 
 An agent that fails during the test, or that does not answer for three and a
 half control intervals (10.5 seconds), is replaced by the others, which take
@@ -235,11 +236,11 @@ Distributed adaptive test with latency ceiling, TLS enabled:
 
 Constraint on an external signal exposed by the target:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rate-mode adaptive --limit 'external:cpu < 80' --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --agent-token-file netanvil.token --url http://target:8080/ --rate-mode adaptive --limit 'external:cpu < 80' --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
 
 Leader aggregated metrics for Prometheus:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --metrics-port 9500 --duration 1h
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --agent-token-file netanvil.token --url http://target:8080/ --metrics-port 9500 --duration 1h
 
 # SEE ALSO
 

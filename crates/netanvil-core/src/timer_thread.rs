@@ -396,47 +396,40 @@ impl Timer {
         }
     }
 
-    /// Carry out all commands that are waiting. Of several rates, only the last
-    /// one ever applies: catching up for each of them would delay the others.
+    /// Carry out all commands that are waiting, in their order: a rate that was
+    /// set before the stop has scheduled requests. Together, rate changes get as
+    /// much time to catch up as one of them, or they would delay the others.
     fn handle_commands(&mut self, commands: impl Iterator<Item = TimerCommand>) -> Option<End> {
-        let mut rate = None;
+        let mut rate_deadline = None;
         for command in commands {
-            match command {
-                TimerCommand::UpdateRate(rps) => rate = Some(rps),
-                command => {
-                    if let Some(end) = self.handle_command(command) {
-                        return Some(end);
-                    }
-                }
+            let rate_deadline =
+                *rate_deadline.get_or_insert_with(|| Instant::now() + RATE_FLUSH_TIMEOUT);
+            if let Some(end) = self.handle_command(command, rate_deadline) {
+                return Some(end);
             }
-        }
-        if let Some(rps) = rate {
-            self.update_rate(rps);
         }
         None
     }
 
-    fn update_rate(&mut self, rps: f64) {
+    /// Change the rate as of `at`. What was due before follows from the old one.
+    fn update_rate(&mut self, rps: f64, at: Instant, deadline: Instant) {
         let per_worker = rps / self.schedulers.len() as f64;
         tracing::debug!(total_rps = rps, per_worker, "rate update received");
-        let now = Instant::now();
         if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
-            // What is overdue was scheduled at the old rate. Computed at the new
-            // one, its number would be different.
-            self.flush_overdue(now, RATE_FLUSH_TIMEOUT);
+            self.flush_overdue(at, deadline);
             self.rate_per_worker = Some(per_worker);
         }
         for s in &mut self.schedulers {
-            s.update_rate(per_worker, now);
+            s.update_rate(per_worker, at);
         }
         // Pending events have moved.
         self.rebuild_heap();
     }
 
-    fn handle_command(&mut self, cmd: TimerCommand) -> Option<End> {
+    fn handle_command(&mut self, cmd: TimerCommand, rate_deadline: Instant) -> Option<End> {
         match cmd {
-            TimerCommand::UpdateRate(rps) => {
-                self.update_rate(rps);
+            TimerCommand::UpdateRate { rps, at } => {
+                self.update_rate(rps, at, rate_deadline);
                 None
             }
             TimerCommand::UpdateTargets(targets) => {
@@ -453,19 +446,19 @@ impl Timer {
                 None
             }
             TimerCommand::Stop => {
-                self.flush_overdue(Instant::now(), STOP_FLUSH_TIMEOUT);
+                let now = Instant::now();
+                self.flush_overdue(now, now + STOP_FLUSH_TIMEOUT);
                 Some(End::Stopped)
             }
             TimerCommand::Abort => Some(End::Aborted),
         }
     }
 
-    /// Dispatch everything that was due before `now`. What cannot be dispatched
-    /// within `timeout` is counted as dropped.
-    fn flush_overdue(&mut self, now: Instant, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+    /// Dispatch everything that was due before `until`. What cannot be dispatched
+    /// before the deadline is counted as dropped.
+    fn flush_overdue(&mut self, until: Instant, deadline: Instant) {
         while let Some(&Reverse((t, _))) = self.heap.peek() {
-            if t >= now {
+            if t >= until {
                 return;
             }
             if Instant::now() >= deadline || self.has_expired() {
@@ -473,7 +466,7 @@ impl Timer {
             }
             self.dispatch_next();
         }
-        self.drop_overdue(now);
+        self.drop_overdue(until);
     }
 
     fn drop_overdue(&mut self, now: Instant) {

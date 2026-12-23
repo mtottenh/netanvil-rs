@@ -1179,9 +1179,9 @@ pub enum SignalDirection {
 pub enum MissingSignalBehavior {
     /// Leave the decision to the other constraints. If none of them has data
     /// either, the rate is held: it never rises without evidence.
-    #[default]
     Ignore,
     /// Suppress rate increases but don't back off.
+    #[default]
     Hold,
     /// Treat as worst-case violation (repeated hard backoff).
     Backoff,
@@ -1269,7 +1269,9 @@ pub struct ExternalMetricRef {
     #[serde(default)]
     pub direction: SignalDirection,
     /// How long the signal may be absent before `on_missing` applies, in ticks
-    /// of [`POLICY_TICK`] (default 3, i.e. 9 s). The rate is held meanwhile.
+    /// of [`POLICY_TICK`] (default 3, i.e. 9 s). The rate is held meanwhile. For
+    /// a signal whose values are usually further apart than a tick, this many
+    /// times that distance.
     #[serde(default = "default_stale_ticks")]
     pub stale_after_ticks: u32,
     #[serde(default)]

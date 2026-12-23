@@ -352,6 +352,11 @@ fn setpoint_and_threshold_and_external_constraints_work_together() {
               "threshold": 1000.0 },
         ],
     }));
+    let measured = |p99_ms, error_rate| {
+        let mut m = measured(p99_ms, error_rate);
+        m.external_signals = vec![("queue_depth".into(), 10.0)];
+        m
+    };
     let start = ctrl.feed(10, &measured(5.0, 0.0));
     assert!(start > 1000.0, "all constraints are content: {start}");
 

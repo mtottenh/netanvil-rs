@@ -30,6 +30,7 @@ mod floor;
 mod growth;
 mod history;
 mod metric;
+mod presence;
 pub mod setpoint;
 pub mod smoothing;
 mod static_rate;

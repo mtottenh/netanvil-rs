@@ -359,6 +359,12 @@ pub trait RateController {
         Ok(())
     }
 
+    /// What the user has to know to make sense of the rates of this test, for
+    /// example that a signal was missing. Default: nothing.
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Return the name of the binding constraint from the last tick.
     /// Default: None (controller doesn't track binding constraints).
     fn last_binding(&self) -> Option<&str> {

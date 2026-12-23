@@ -107,6 +107,10 @@ pub trait Constraint {
     /// evaluated: forget what no longer describes the present.
     fn on_resume(&mut self, now: Instant);
 
+    /// What the user has to know about the control so far, in full sentences
+    /// without a period.
+    fn warnings(&self) -> Vec<String>;
+
     /// Internal values for the control trace.
     fn state(&self) -> Vec<(String, f64)>;
 

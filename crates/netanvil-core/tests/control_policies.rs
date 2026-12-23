@@ -322,8 +322,12 @@ fn a_baseline_is_not_taken_from_the_first_windows_after_a_hold() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn measured_gains_follow_the_target_and_given_ones_do_not() {
-    let set_target = json!({ "target": 50.0 });
+fn measured_gains_never_rise_with_the_target_and_given_ones_stay() {
+    let set_target = |sim: &mut Loop, target: f64| {
+        sim.controller
+            .apply_update("constraint.pid.set_target", &json!({ "target": target }))
+            .unwrap();
+    };
     let gains = |sim: &Loop| {
         (
             constraint_state(sim, "kp").unwrap(),
@@ -337,15 +341,18 @@ fn measured_gains_follow_the_target_and_given_ones_do_not() {
         with_p99(window(rate, dt), target.step(rate, dt))
     });
     let (kp, ki) = gains(&sim);
-    sim.controller
-        .apply_update("constraint.pid.set_target", &set_target)
-        .unwrap();
+    // Closer to its capacity, a queue reacts more strongly to the rate.
+    set_target(&mut sim, 400.0);
+    assert_eq!(gains(&sim), (kp / 4.0, ki / 4.0));
+    set_target(&mut sim, 200.0);
     assert_eq!(gains(&sim), (kp / 2.0, ki / 2.0));
+    for lower in [100.0, 50.0] {
+        set_target(&mut sim, lower);
+        assert_eq!(gains(&sim), (kp, ki));
+    }
 
     let mut sim = controller(load_target(0.3, 0.02), 700.0, json!({}), 1.0);
-    sim.controller
-        .apply_update("constraint.pid.set_target", &set_target)
-        .unwrap();
+    set_target(&mut sim, 200.0);
     assert_eq!(gains(&sim), (0.3, 0.02));
 }
 
@@ -571,6 +578,7 @@ fn a_target_that_did_not_respond_in_time_is_assumed_to_be_slow() {
     let mut c = setpoint(json!({ "name": "load" }), 100.0, json!({}));
     c["smoother"] = json!({ "type": "None" });
     let mut sim = controller(json!([c]), 1000.0, json!({}), 3.0);
+    sim.run(15.0, |_, rate, dt| with_load(rate, dt, 40.0));
     sim.run(200.0, |_, rate, dt| with_load(rate, dt, 95.0));
     assert_eq!(constraint_state(&sim, "tuning"), Some(0.0));
     // Integral gain for a dead time of half the 36 s that it was given, plus

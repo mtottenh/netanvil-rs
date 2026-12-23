@@ -48,6 +48,7 @@ pub struct ThresholdConstraint {
     class: ConstraintClass,
     source: MetricSource,
     smoother: Smoother,
+    interval: Duration,
     limit: Limit,
     persistence: Duration,
     self_caused_cap: Option<f64>,
@@ -55,6 +56,8 @@ pub struct ThresholdConstraint {
     /// When the current violation was first seen.
     violated_since: Option<Instant>,
     last_severity: f64,
+    /// Severity of the last window alone.
+    last_momentary: f64,
 }
 
 impl ThresholdConstraint {
@@ -65,6 +68,7 @@ impl ThresholdConstraint {
         class: ConstraintClass,
         smoother: Smoother,
         warmup_rate: f64,
+        interval: Duration,
         now: Instant,
     ) -> Self {
         Self {
@@ -72,6 +76,7 @@ impl ThresholdConstraint {
             class,
             source: MetricSource::new(config.metric.clone(), now),
             smoother,
+            interval,
             limit: match &config.threshold_source {
                 ThresholdSource::Absolute { threshold } => Limit::Known(*threshold),
                 ThresholdSource::FromBaseline {
@@ -88,6 +93,7 @@ impl ThresholdConstraint {
             backoff: config.backoff.clone().unwrap_or_default(),
             violated_since: None,
             last_severity: 0.0,
+            last_momentary: 0.0,
         }
     }
 
@@ -159,7 +165,7 @@ impl ThresholdConstraint {
         if severity >= EXTREME_SEVERITY {
             return Duration::ZERO;
         }
-        let recent = (POLICY_TICK * 2).max(ctx.delay + self.smoother.lag());
+        let recent = (POLICY_TICK * 2).max(ctx.delay + self.signal_lag());
         let self_caused = ctx
             .last_increase
             .is_some_and(|t| ctx.now.duration_since(t) <= recent);
@@ -190,7 +196,7 @@ impl Constraint for ThresholdConstraint {
     }
 
     fn signal_lag(&self) -> Duration {
-        self.smoother.lag()
+        self.source.lag(&self.smoother, self.interval)
     }
 
     fn evaluate(&mut self, ctx: &EvalContext) -> Evaluation {
@@ -221,21 +227,31 @@ impl Constraint for ThresholdConstraint {
                 return super::lost_signal(behavior, self.backoff.hard);
             }
         };
+        // Two bad windows in a row, the second of them very bad, are not noise.
+        let sudden = momentary >= EXTREME_SEVERITY && self.last_momentary >= 1.0;
+        let severity = match sudden {
+            true => severity.max(self.last_momentary.min(MAX_SEVERITY)),
+            false => severity,
+        };
         self.last_severity = severity;
+        self.last_momentary = momentary;
 
         let request = if severity >= 1.0 {
             let since = *self.violated_since.get_or_insert(ctx.now);
-            if ctx.now.duration_since(since) >= self.patience(severity, ctx) {
+            if sudden || ctx.now.duration_since(since) >= self.patience(severity, ctx) {
                 RateRequest::Cut(self.cut_factor(severity))
             } else {
                 RateRequest::Hold
             }
         } else {
             self.violated_since = None;
-            if severity >= HOLD_FROM {
+            // Smoothing hides the first sign of trouble. A pause costs little if
+            // it was only noise, unlike a cut.
+            let worst = severity.max(momentary);
+            if worst >= HOLD_FROM {
                 RateRequest::Hold
-            } else if severity > SLOW_FROM {
-                RateRequest::Slow((HOLD_FROM - severity) / (HOLD_FROM - SLOW_FROM))
+            } else if worst > SLOW_FROM {
+                RateRequest::Slow((HOLD_FROM - worst) / (HOLD_FROM - SLOW_FROM))
             } else {
                 RateRequest::Allow
             }
@@ -250,6 +266,7 @@ impl Constraint for ThresholdConstraint {
     }
 
     fn observe_warmup(&mut self, ctx: &EvalContext) {
+        self.source.watch(ctx);
         self.learn_limit(ctx);
     }
 
@@ -263,6 +280,10 @@ impl Constraint for ThresholdConstraint {
         self.source.restart(now);
         self.smoother.reset();
         self.violated_since = None;
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.source.warning().into_iter().collect()
     }
 
     fn state(&self) -> Vec<(String, f64)> {

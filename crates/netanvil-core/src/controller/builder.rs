@@ -166,6 +166,7 @@ fn build_constraint(
                 constraint_class(c),
                 Smoother::new(&smoother, interval),
                 start_rate,
+                interval,
                 now,
             ))
         }

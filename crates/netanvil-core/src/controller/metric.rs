@@ -1,13 +1,13 @@
 //! Reading one metric out of a `MetricsSummary`, including its absence.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use netanvil_types::{
-    InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection, POLICY_TICK,
-};
+use netanvil_types::{InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection};
 
 use super::constraint::EvalContext;
 use super::evidence::Evidence;
+use super::presence::Presence;
+use super::smoothing::Smoother;
 
 /// Bytes per second in one Mbps.
 const BYTES_PER_MBIT: f64 = 125_000.0;
@@ -24,7 +24,7 @@ pub enum Reading {
 
 pub struct MetricSource {
     metric: MetricRef,
-    last_seen: Instant,
+    presence: Presence,
     /// Failure counts, for metrics that depend on them.
     evidence: Evidence,
 }
@@ -33,7 +33,7 @@ impl MetricSource {
     pub fn new(metric: MetricRef, now: Instant) -> Self {
         Self {
             metric,
-            last_seen: now,
+            presence: Presence::new(now),
             evidence: Evidence::default(),
         }
     }
@@ -47,13 +47,44 @@ impl MetricSource {
 
     /// Control was handed back after a break.
     pub fn restart(&mut self, now: Instant) {
-        self.last_seen = now;
+        self.presence.restart(now);
         self.evidence.clear();
     }
 
     /// The rate was reduced: failures counted so far belong to the old rate.
     pub fn rate_was_cut(&mut self) {
         self.evidence.clear();
+    }
+
+    /// How far apart values are: `interval`, or more if a signal does not have
+    /// one in every control interval.
+    pub fn spacing(&self, interval: Duration) -> Duration {
+        self.presence.spacing().max(interval)
+    }
+
+    /// Time that is added to the feedback delay by `smoother`, and by waiting
+    /// for the next value if there is not one in every `interval`.
+    pub fn lag(&self, smoother: &Smoother, interval: Duration) -> Duration {
+        let spacing = self.spacing(interval);
+        smoother
+            .lag()
+            .mul_f64(spacing.as_secs_f64() / interval.as_secs_f64())
+            + (spacing - interval)
+    }
+
+    /// Notice whether there is a value without using it.
+    pub fn watch(&mut self, ctx: &EvalContext) {
+        if matches!(self.metric, MetricRef::External(_)) {
+            self.read(ctx, None);
+        }
+    }
+
+    /// What the user has to know about the availability of the metric.
+    pub fn warning(&self) -> Option<String> {
+        match &self.metric {
+            MetricRef::External(signal) => self.presence.warning(signal),
+            MetricRef::Internal(_) => None,
+        }
     }
 
     /// Read the metric. If it is going to be compared with a `limit`, failure
@@ -68,22 +99,18 @@ impl MetricSource {
                 .find(|(name, _)| *name == ext.name)
                 .map(|(_, value)| *value),
         };
-        if let Some(value) = value.filter(|v| !v.is_nan()) {
-            self.last_seen = ctx.now;
-            return Reading::Value(value);
-        }
-        match &self.metric {
-            // The arbiter deals with a target that stops completing requests.
-            MetricRef::Internal(_) => Reading::Gap,
-            MetricRef::External(ext) => {
-                let patience = POLICY_TICK * ext.stale_after_ticks;
-                if ctx.now.duration_since(self.last_seen) > patience {
-                    Reading::Lost(ext.on_missing)
-                } else {
-                    Reading::Gap
+        let value = value.filter(|v| !v.is_nan());
+        if let MetricRef::External(signal) = &self.metric {
+            match value {
+                Some(_) => self.presence.found(signal, ctx.now),
+                None if self.presence.is_lost(signal, ctx.now) => {
+                    return Reading::Lost(signal.on_missing);
                 }
+                None => {}
             }
         }
+        // The arbiter deals with a target that stops completing requests.
+        value.map_or(Reading::Gap, Reading::Value)
     }
 }
 
@@ -164,7 +191,7 @@ fn latency_ms(
 
 #[cfg(test)]
 mod tests {
-    use netanvil_types::{ExternalMetricRef, MetricsSummary};
+    use netanvil_types::{ExternalMetricRef, MetricsSummary, POLICY_TICK};
 
     use super::super::history::RateHistory;
     use super::*;

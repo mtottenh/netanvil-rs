@@ -40,8 +40,10 @@ const RECOVERY_ALPHA: f64 = 0.3;
 /// A violation that shrank to this part of what it was at the last cut is
 /// recovering, so it does not need another cut yet.
 const RECOVERING: f64 = 0.8;
-/// A violation that grew by this factor since the last cut is not waited out.
+/// A violation that grew by this factor since the last cut is not waited out...
 const ESCALATING: f64 = 2.0;
+/// ... if it is not just one bad window.
+const ESCALATING_WINDOWS: u32 = 2;
 
 pub struct ArbiterConfig {
     pub constraints: Vec<Box<dyn Constraint>>,
@@ -66,6 +68,11 @@ struct Backoff {
     waiting_since: Vec<Instant>,
     /// Highest momentary severity of each constraint while it waited.
     peak: Vec<f64>,
+    /// How bad it was at the cut, by the worst metric. One event shows in several
+    /// of them, and not in all at the same time.
+    level: f64,
+    /// Each constraint: for how many windows it has been much worse than that.
+    worse: Vec<u32>,
     /// This cut did not wait for the effect of the one before. The same news
     /// must not lead to a third.
     escalated: bool,
@@ -238,7 +245,11 @@ impl Arbiter {
             backoff.peak[slot] = backoff.peak[slot].max(momentary);
             return !backoff.escalated
                 && severity >= EXTREME_SEVERITY
-                && severity >= ESCALATING * at_last_cut;
+                && backoff.worse[slot] >= ESCALATING_WINDOWS;
+        }
+        if momentary < 1.0 {
+            // Only the smoothing still remembers it.
+            return false;
         }
         let shrinking = severity <= RECOVERING * at_last_cut
             || (severity >= EXTREME_SEVERITY && momentary < RECOVERING * backoff.peak[slot]);
@@ -296,6 +307,8 @@ impl Arbiter {
         self.backoff = Some(Backoff {
             waiting_since: vec![now; severities.len()],
             peak: momentary.to_vec(),
+            level: momentary.iter().copied().fold(0.0, f64::max),
+            worse: vec![0; severities.len()],
             escalated,
             floored,
         });
@@ -389,6 +402,15 @@ impl Arbiter {
             .map(|e| e.map_or(0.0, |e| e.momentary))
             .collect();
         momentary.push(severities[stall_slot]);
+
+        if let Some(backoff) = &mut self.backoff {
+            for (worse, momentary) in backoff.worse.iter_mut().zip(&momentary) {
+                // Severities have no upper bound here: after a bad start it can
+                // still get much worse.
+                let is_worse = *momentary >= ESCALATING * backoff.level && *momentary > 1.0;
+                *worse = if is_worse { *worse + 1 } else { 0 };
+            }
+        }
 
         let violated = stalled || evaluations.iter().flatten().any(|e| e.violated);
         if !violated {
@@ -610,6 +632,10 @@ impl Arbiter {
 impl RateController for Arbiter {
     fn finish(&mut self) -> Result<(), String> {
         self.trace.finish()
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.constraints.iter().flat_map(|c| c.warnings()).collect()
     }
 
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision {

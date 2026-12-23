@@ -533,10 +533,10 @@ struct Traffic {
     open: AtomicU64,
 }
 
-fn count(mut from: TcpStream, mut to: TcpStream, bytes: impl Fn(u64)) {
+fn count(mut from: TcpStream, mut to: TcpStream, bytes: &AtomicU64) {
     let mut buf = vec![0; 64 * 1024];
     while let Ok(n @ 1..) = from.read(&mut buf) {
-        bytes(n as u64);
+        bytes.fetch_add(n as u64, SeqCst);
         if to.write_all(&buf[..n]).is_err() {
             break;
         }
@@ -558,13 +558,11 @@ fn counting_proxy(server: SocketAddr) -> (SocketAddr, Arc<Traffic>) {
             let (client2, server2) = (client.try_clone().unwrap(), server.try_clone().unwrap());
             let (up, down) = (seen.clone(), seen.clone());
             std::thread::spawn(move || {
-                count(client, server, |n| drop(up.to_server.fetch_add(n, SeqCst)));
+                count(client, server, &up.to_server);
                 up.open.fetch_sub(1, SeqCst);
             });
             std::thread::spawn(move || {
-                count(server2, client2, |n| {
-                    drop(down.to_client.fetch_add(n, SeqCst))
-                });
+                count(server2, client2, &down.to_client);
                 down.open.fetch_sub(1, SeqCst);
             });
         }

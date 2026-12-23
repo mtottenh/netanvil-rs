@@ -3,8 +3,9 @@
 //! as nothing objects, and a signal from outside brings it down.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use netanvil_agent::AgentServer;
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue, TestStatus};
@@ -14,26 +15,31 @@ use netanvil_types::TestConfig;
 
 const WARMUP: Duration = Duration::from_secs(3);
 const WARMUP_RPS: f64 = 40.0;
-/// Until then, which the leader sees a second later, the signal is far below its limit, and then far above.
-const OVERLOADED_AFTER: Duration = Duration::from_secs(7);
-const DURATION: Duration = Duration::from_secs(14);
+/// The rate has grown once it is higher than this. The load rises then.
+const GROWN_RPS: f64 = 1.1 * WARMUP_RPS;
+const DURATION: Duration = Duration::from_secs(18);
 
 fn alone() -> MutexGuard<'static, ()> {
     static RUNNING: Mutex<()> = Mutex::new(());
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The load that something outside reports, as a function of the time since the
-/// first request for it.
+/// The load that something outside reports: far below its limit until the rate
+/// has grown, and then far above.
 #[derive(Clone, Default)]
-struct Load(Arc<Mutex<Option<Instant>>>);
+struct Load(Arc<AtomicBool>);
 
 impl Load {
+    fn saw_rate(&self, rps: f64) {
+        if rps > GROWN_RPS {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn now(&self) -> f64 {
-        let start = *self.0.lock().unwrap().get_or_insert_with(Instant::now);
-        match start.elapsed() < OVERLOADED_AFTER {
-            true => 10.0,
-            false => 1000.0,
+        match self.0.load(Ordering::Relaxed) {
+            true => 1000.0,
+            false => 10.0,
         }
     }
 
@@ -87,12 +93,15 @@ struct Seen {
     duration: Duration,
 }
 
-fn on_one_node(config: TestConfig, pushed: Option<Load>) -> Seen {
+fn on_one_node(config: TestConfig, load: Load, push: bool) -> Seen {
     let rates = Arc::new(Mutex::new(Vec::new()));
     let seen = rates.clone();
-    let mut hooks =
-        Hooks::new().on_progress(move |p| seen.lock().unwrap().push((p.elapsed, p.target_rps)));
-    if let Some(load) = pushed {
+    let watched = load.clone();
+    let mut hooks = Hooks::new().on_progress(move |p| {
+        watched.saw_rate(p.target_rps);
+        seen.lock().unwrap().push((p.elapsed, p.target_rps));
+    });
+    if push {
         hooks = hooks.pushed_signals(move || vec![("load".into(), load.now())]);
     }
     let result = netanvil_runner::run(config, hooks).unwrap();
@@ -104,7 +113,7 @@ fn on_one_node(config: TestConfig, pushed: Option<Load>) -> Seen {
     }
 }
 
-fn on_a_cluster(config: TestConfig, pushed: Option<Load>) -> Seen {
+fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
     let agents = (0..2).map(|_| {
         let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
         let addr = server.local_addr().unwrap().to_string();
@@ -140,7 +149,8 @@ fn on_a_cluster(config: TestConfig, pushed: Option<Load>) -> Seen {
             break info;
         }
         if let Some(progress) = queue.get_progress(&id) {
-            if let Some(load) = &pushed {
+            load.saw_rate(progress.target_rps);
+            if push {
                 queue.send_signal(&id, "load".into(), load.now());
             }
             rates.push((progress.elapsed, progress.target_rps));
@@ -173,9 +183,8 @@ fn check(place: &str, target: &recording::Recording, seen: Seen) {
         warmup.iter().all(|r| *r == WARMUP_RPS),
         "{place}: {rates:?}"
     );
-    let highest = between(WARMUP, OVERLOADED_AFTER + 4 * half);
-    let highest = highest.into_iter().fold(0.0, f64::max);
-    assert!(highest > 1.1 * WARMUP_RPS, "{place}, no growth: {rates:?}");
+    let highest = rates.iter().map(|(_, rate)| *rate).fold(0.0, f64::max);
+    assert!(highest > GROWN_RPS, "{place}, no growth: {rates:?}");
     let last = rates.last().unwrap().1;
     assert!(last < 0.7 * highest, "{place}, no reaction: {rates:?}");
 
@@ -193,7 +202,8 @@ fn check(place: &str, target: &recording::Recording, seen: Seen) {
     );
 }
 
-type Run = fn(TestConfig, Option<Load>) -> Seen;
+/// Whether to push the load, or else it is polled.
+type Run = fn(TestConfig, Load, bool) -> Seen;
 const PLACES: [(&str, Run); 2] = [("one node", on_one_node), ("a cluster", on_a_cluster)];
 
 #[test]
@@ -201,7 +211,7 @@ fn adaptive_control_with_a_pushed_signal() {
     let _alone = alone();
     for (place, run) in PLACES {
         let target = recording::http();
-        let seen = run(config(&target.addr.to_string()), Some(Load::default()));
+        let seen = run(config(&target.addr.to_string()), Load::default(), true);
         check(place, &target, seen);
     }
 }
@@ -211,11 +221,12 @@ fn adaptive_control_with_a_polled_signal() {
     let _alone = alone();
     for (place, run) in PLACES {
         let target = recording::http();
+        let load = Load::default();
         let polled = TestConfig {
-            external_metrics_url: Some(Load::default().serve()),
+            external_metrics_url: Some(load.clone().serve()),
             external_metrics_field: Some("load".into()),
             ..config(&target.addr.to_string())
         };
-        check(place, &target, run(polled, None));
+        check(place, &target, run(polled, load, false));
     }
 }

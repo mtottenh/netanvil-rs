@@ -209,6 +209,16 @@ impl<K: Key, C: Reusable> Pool<K, C> {
     /// for a slot if a limit is reached. The wait is unbounded; callers apply
     /// their request timeout.
     pub async fn acquire(&self, key: &K) -> Checkout<K, C> {
+        self.wait_in_line(key, false).await
+    }
+
+    /// Like [`acquire`](Self::acquire), but served before all requests to the
+    /// same target that already wait.
+    pub async fn acquire_first(&self, key: &K) -> Checkout<K, C> {
+        self.wait_in_line(key, true).await
+    }
+
+    async fn wait_in_line(&self, key: &K, first: bool) -> Checkout<K, C> {
         let target = self.target(key);
         if let Some(checkout) = self.take_or_open(&target, key) {
             return checkout.ready().await;
@@ -218,11 +228,18 @@ impl<K: Key, C: Reusable> Pool<K, C> {
         let arrival = pool.arrivals.get();
         pool.arrivals.set(arrival + 1);
         pool.waiting.set(pool.waiting.get() + 1);
-        target.waiters.borrow_mut().push_back(Waiter {
+        let mut waiter = Waiter {
             key: key.clone(),
             arrival,
             grant,
-        });
+        };
+        if first {
+            // The target does not have to line up again behind others.
+            waiter.arrival = target.longest_waiting().unwrap_or(arrival);
+            target.waiters.borrow_mut().push_front(waiter);
+        } else {
+            target.waiters.borrow_mut().push_back(waiter);
+        }
         drop(target);
         let granted = Granted {
             checkout: granted,
@@ -968,6 +985,27 @@ mod tests {
             assert!(waiting.iter_mut().all(|w| poll(w.as_mut()).is_pending()));
             lease = next;
         }
+    }
+
+    #[test]
+    fn a_request_can_be_served_before_others_to_its_target() {
+        let (pool, shared) = pool_with_total(0, 3);
+        let [_a, _b, c] = ["a", "b", "c"].map(|key| open(&pool, key, Conn::new(1, &shared)));
+        let mut earlier = pin!(pool.acquire(&"a"));
+        assert!(poll(earlier.as_mut()).is_pending());
+        let mut other = pin!(pool.acquire(&"b"));
+        assert!(poll(other.as_mut()).is_pending());
+        let mut first = pin!(pool.acquire_first(&"a"));
+        assert!(poll(first.as_mut()).is_pending());
+        // Both targets have one connection, but `a` has waited for longer.
+        drop(c);
+        assert!(poll(other.as_mut()).is_pending());
+        assert!(poll(earlier.as_mut()).is_pending());
+        let Poll::Ready(served) = poll(first.as_mut()) else {
+            panic!("not served");
+        };
+        drop(served);
+        assert!(poll(earlier.as_mut()).is_ready());
     }
 
     #[test]

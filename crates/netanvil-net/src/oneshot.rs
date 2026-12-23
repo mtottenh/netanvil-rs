@@ -65,6 +65,11 @@ impl<T> Receiver<T> {
     pub fn take(&mut self) -> Option<T> {
         self.0.borrow_mut().value.take()
     }
+
+    /// Whether the sender still exists and has not sent anything.
+    pub fn is_pending(&self) -> bool {
+        !self.0.borrow().sender_gone
+    }
 }
 
 impl<T> Future for Receiver<T> {

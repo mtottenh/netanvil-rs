@@ -24,56 +24,70 @@ pub trait Reusable {
 
 /// What connections are looked up by.
 pub trait Key: Eq + Clone {
-    /// What the connection limit applies to, typically the target address.
-    /// Connections of one scope compete for its slots; scopes do not affect
-    /// each other.
-    type Scope: Eq + Hash + Clone;
+    /// Where the connection leads. Limits and fairness are about targets;
+    /// connections to one target may still be of different kinds.
+    type Target: Eq + Hash + Clone;
 
-    fn scope(&self) -> Self::Scope;
+    fn target(&self) -> Self::Target;
 }
 
 impl Key for SocketAddr {
-    type Scope = SocketAddr;
+    type Target = SocketAddr;
 
-    fn scope(&self) -> SocketAddr {
+    fn target(&self) -> SocketAddr {
         *self
     }
 }
 
-/// How many releases may pass over the request at the head of the queue in
-/// favour of one that can use the released connection as it is.
+/// How many releases may pass over a request that cannot use the released
+/// connection in favour of one that can use it as it is.
 ///
 /// Strict FIFO order would close and reopen connections all the time when
-/// requests of different keys queue in one scope. No bound would starve a key
+/// requests of different keys queue together. No bound would starve a key
 /// whose connections are all gone.
 const MAX_BYPASS: usize = 32;
 
-/// Limits of a [`Pool`].
+/// Limits of a [`Pool`]. 0 = unlimited.
 #[derive(Debug, Clone, Default)]
 pub struct PoolConfig {
-    /// Connections that may exist at once per [scope](Key::Scope), idle or in
-    /// use. 0 = unlimited.
+    /// Connections that may exist at once per [target](Key::Target), idle or
+    /// in use.
     pub max_connections: usize,
+    /// Connections that may exist at once over all targets.
+    pub max_total: usize,
     /// Discard connections that sat idle for longer than this.
     pub idle_timeout: Option<Duration>,
 }
 
 /// Per-core pool of connections, looked up by key.
 ///
-/// When a scope is at its limit, requests queue for a connection to be
+/// When a target is at its limit, requests queue for a connection to be
 /// returned or closed. They are served in FIFO order, except that a returned
 /// connection goes to the first request with a matching key, which may
 /// overtake others a limited number of times. An idle connection for a
 /// different key is closed to make room rather than letting requests wait.
-pub struct Pool<K: Key, C: Reusable> {
+///
+/// When all targets together are at the total limit, a slot that becomes free
+/// goes to the waiting target with the fewest connections, and a target can
+/// only be made to give up connections while it has more than its share. A
+/// target that stalls and hoards connections thus delays the others until some
+/// of its requests time out, but cannot shut them out.
+pub struct Pool<K: Key, C: Reusable>(Rc<Shared<K, C>>);
+
+struct Shared<K: Key, C: Reusable> {
     config: PoolConfig,
-    scopes: RefCell<Scopes<K, C>>,
+    targets: RefCell<HashMap<K::Target, Rc<Target<K, C>>>>,
+    /// Slots taken over all targets.
+    open: Cell<usize>,
+    /// Requests that are queued and still interested.
+    waiting: Cell<usize>,
+    /// Numbers waiters in order of arrival.
+    arrivals: Cell<u64>,
+    /// Times a target without any connection was passed over.
+    bypassed: Cell<usize>,
 }
 
-type Scopes<K, C> = HashMap<<K as Key>::Scope, Rc<Scope<K, C>>>;
-
-/// Connections that share one limit.
-struct Scope<K: Key, C: Reusable> {
+struct Target<K: Key, C: Reusable> {
     /// Oldest first.
     idle: RefCell<VecDeque<Idle<K, C>>>,
     /// Slots taken: idle, leased, and being opened.
@@ -81,6 +95,8 @@ struct Scope<K: Key, C: Reusable> {
     waiters: RefCell<VecDeque<Waiter<K, C>>>,
     /// Times the request at the head of the queue was passed over.
     bypassed: Cell<usize>,
+    /// Do not keep idle connections.
+    retired: Cell<bool>,
 }
 
 struct Idle<K, C> {
@@ -91,6 +107,7 @@ struct Idle<K, C> {
 
 struct Waiter<K: Key, C: Reusable> {
     key: K,
+    arrival: u64,
     grant: Sender<Checkout<K, C>>,
 }
 
@@ -102,11 +119,16 @@ pub enum Checkout<K: Key, C: Reusable> {
     Vacant(Vacancy<K, C>),
 }
 
-/// One slot of a scope's limit. Freed on drop, or passed on to the next
-/// request in line.
+/// The right to one connection to a target. Freed on drop, or passed on to
+/// the next request in line.
 struct Slot<K: Key, C: Reusable> {
     /// `None` once the slot was handed to an idle connection.
-    scope: Option<Rc<Scope<K, C>>>,
+    owner: Option<Owner<K, C>>,
+}
+
+struct Owner<K: Key, C: Reusable> {
+    pool: Rc<Shared<K, C>>,
+    target: Rc<Target<K, C>>,
 }
 
 /// The right to open one connection. Dropping it gives the slot back.
@@ -130,43 +152,56 @@ pub struct Lease<K: Key, C: Reusable> {
 
 impl<K: Key, C: Reusable> Pool<K, C> {
     pub fn new(config: PoolConfig) -> Self {
-        Self {
+        Self(Rc::new(Shared {
             config,
-            scopes: RefCell::default(),
-        }
-    }
-
-    /// The configured connection limit per scope (0 = unlimited).
-    pub fn limit(&self) -> usize {
-        self.config.max_connections
+            targets: RefCell::default(),
+            open: Cell::new(0),
+            waiting: Cell::new(0),
+            arrivals: Cell::new(0),
+            bypassed: Cell::new(0),
+        }))
     }
 
     /// Connections idle in the pool.
     pub fn idle(&self) -> usize {
-        let scopes = self.scopes.borrow();
-        scopes.values().map(|s| s.idle.borrow().len()).sum()
+        let targets = self.0.targets.borrow();
+        targets.values().map(|t| t.idle.borrow().len()).sum()
     }
 
     /// Connections that exist or are being opened, idle ones included.
     pub fn open(&self) -> usize {
-        self.scopes.borrow().values().map(|s| s.open.get()).sum()
+        self.0.open.get()
+    }
+
+    /// Requests waiting for a connection.
+    pub fn waiting(&self) -> usize {
+        self.0.waiting.get()
     }
 
     /// Get an idle connection for `key`, or permission to open one, waiting
-    /// for a slot if its scope is at the limit. The wait is unbounded; callers
-    /// apply their request timeout.
+    /// for a slot if a limit is reached. The wait is unbounded; callers apply
+    /// their request timeout.
     pub async fn acquire(&self, key: &K) -> Checkout<K, C> {
-        let scope = self.scope(key);
-        if let Some(checkout) = self.take_or_open(&scope, key) {
+        let target = self.target(key);
+        if let Some(checkout) = self.take_or_open(&target, key) {
             return checkout;
         }
         let (grant, granted) = oneshot();
-        scope.waiters.borrow_mut().push_back(Waiter {
+        let pool = &*self.0;
+        let arrival = pool.arrivals.get();
+        pool.arrivals.set(arrival + 1);
+        pool.waiting.set(pool.waiting.get() + 1);
+        target.waiters.borrow_mut().push_back(Waiter {
             key: key.clone(),
+            arrival,
             grant,
         });
-        drop(scope);
-        let checkout = Granted(granted)
+        drop(target);
+        let granted = Granted {
+            checkout: granted,
+            waiting: &pool.waiting,
+        };
+        let checkout = granted
             .wait()
             .await
             .expect("waiters are only dropped with the pool");
@@ -182,7 +217,7 @@ impl<K: Key, C: Reusable> Pool<K, C> {
 
     /// Like [`acquire`](Self::acquire), but `None` instead of waiting.
     pub fn try_acquire(&self, key: &K) -> Option<Checkout<K, C>> {
-        self.take_or_open(&self.scope(key), key)
+        self.take_or_open(&self.target(key), key)
     }
 
     /// Like [`acquire`](Self::acquire), reporting a wait to `attempt`.
@@ -190,139 +225,299 @@ impl<K: Key, C: Reusable> Pool<K, C> {
         if let Some(checkout) = self.try_acquire(key) {
             return checkout;
         }
-        attempt.queued(self.limit());
+        attempt.queued(self.exhausted_limit(key));
         let checkout = self.acquire(key).await;
         attempt.dequeued();
         checkout
     }
 
-    fn scope(&self, key: &K) -> Rc<Scope<K, C>> {
-        let mut scopes = self.scopes.borrow_mut();
-        scopes.entry(key.scope()).or_default().clone()
+    /// The limit that a request for `key` has to wait for.
+    pub fn exhausted_limit(&self, key: &K) -> usize {
+        if self.0.has_room(&self.target(key)) {
+            self.0.config.max_total
+        } else {
+            self.0.config.max_connections
+        }
     }
 
-    fn take_or_open(&self, scope: &Rc<Scope<K, C>>, key: &K) -> Option<Checkout<K, C>> {
-        while let Some(idle) = scope.pop_idle(key) {
-            let lease = Lease {
-                conn: idle.conn,
-                key: idle.key,
-                slot: Slot::new(scope),
-            };
-            let limit = self.config.idle_timeout;
+    /// Close the connections to all targets for which `keep` is false: idle
+    /// ones now, the others after the requests that use them or already wait
+    /// for them. A later request to such a target is served as usual.
+    pub fn retire(&self, keep: impl Fn(&K::Target) -> bool) {
+        let mut retired = Vec::new();
+        self.0.targets.borrow_mut().retain(|name, target| {
+            if keep(name) {
+                return true;
+            }
+            target.retired.set(true);
+            retired.push(target.clone());
+            // The rest of the pool does not need to know about it any more
+            // once nothing uses it.
+            target.open.get() > target.idle.borrow().len() || !target.waiters.borrow().is_empty()
+        });
+        for target in retired {
+            // Not in a `while let`, which would keep the borrow for the body.
+            loop {
+                let Some(idle) = target.idle.borrow_mut().pop_front() else {
+                    break;
+                };
+                drop(self.lease(idle, &target));
+            }
+        }
+    }
+
+    fn target(&self, key: &K) -> Rc<Target<K, C>> {
+        let mut targets = self.0.targets.borrow_mut();
+        targets.entry(key.target()).or_default().clone()
+    }
+
+    fn lease(&self, idle: Idle<K, C>, target: &Rc<Target<K, C>>) -> Lease<K, C> {
+        Lease {
+            conn: idle.conn,
+            key: idle.key,
+            slot: Slot::of(&self.0, target),
+        }
+    }
+
+    fn take_or_open(&self, target: &Rc<Target<K, C>>, key: &K) -> Option<Checkout<K, C>> {
+        target.retired.set(false);
+        while let Some(idle) = target.pop_idle(key) {
+            let limit = self.0.config.idle_timeout;
             let expired = limit.is_some_and(|limit| idle.since.elapsed() > limit);
+            let lease = self.lease(idle, target);
             if !expired && lease.conn.is_reusable() {
                 return Some(Checkout::Reused(lease));
             }
             // Dropping the lease closes the stale connection.
         }
 
-        let limit = self.config.max_connections;
-        if limit > 0 && scope.open.get() >= limit {
-            let evicted = scope.idle.borrow_mut().pop_front()?;
-            drop(evicted); // its slot is reused below
+        if !self.0.has_room(target) {
+            // The slot of the evicted connection is reused.
+            drop(target.idle.borrow_mut().pop_front()?);
         } else {
-            scope.open.set(scope.open.get() + 1);
+            if self.0.is_full() {
+                let (loser, evicted) = self.0.evict_for(target)?;
+                drop(evicted);
+                self.0.vacate(&loser);
+            }
+            self.0.occupy(target);
         }
         Some(Checkout::Vacant(Vacancy {
             key: key.clone(),
-            slot: Slot::new(scope),
+            slot: Slot::of(&self.0, target),
         }))
     }
 }
 
-/// Returns a grant that arrives after the waiting request was cancelled.
-struct Granted<K: Key, C: Reusable>(Receiver<Checkout<K, C>>);
+/// An idle connection and the target it leads to.
+type Evicted<K, C> = (Rc<Target<K, C>>, Idle<K, C>);
 
-impl<K: Key, C: Reusable> Granted<K, C> {
-    async fn wait(mut self) -> Option<Checkout<K, C>> {
-        (&mut self.0).await
+impl<K: Key, C: Reusable> Shared<K, C> {
+    fn occupy(&self, target: &Target<K, C>) {
+        self.open.set(self.open.get() + 1);
+        target.open.set(target.open.get() + 1);
+    }
+
+    fn vacate(&self, target: &Target<K, C>) {
+        self.open.set(self.open.get() - 1);
+        target.open.set(target.open.get() - 1);
+    }
+
+    /// Whether `target` is below its own limit.
+    fn has_room(&self, target: &Target<K, C>) -> bool {
+        let limit = self.config.max_connections;
+        limit == 0 || target.open.get() < limit
+    }
+
+    /// Whether the total limit is reached.
+    fn is_full(&self) -> bool {
+        let limit = self.config.max_total;
+        limit > 0 && self.open.get() >= limit
+    }
+
+    /// Whether `from` has to give up a connection it does not use to `to`.
+    fn yields(&self, from: &Target<K, C>, to: &Target<K, C>) -> bool {
+        let (from, to) = (from.open.get(), to.open.get());
+        let share = self.config.max_total / self.targets.borrow().len();
+        to < from || from > share
+    }
+
+    /// Take an idle connection so that `target` can open one.
+    fn evict_for(&self, target: &Rc<Target<K, C>>) -> Option<Evicted<K, C>> {
+        let own = target.idle.borrow_mut().pop_front();
+        if let Some(own) = own {
+            return Some((target.clone(), own));
+        }
+        let targets = self.targets.borrow();
+        let richest = targets
+            .values()
+            .filter(|t| !t.idle.borrow().is_empty() && self.yields(t, target))
+            .max_by_key(|t| t.open.get())?;
+        let idle = richest.idle.borrow_mut().pop_front()?;
+        Some((richest.clone(), idle))
+    }
+
+    /// The target that should get the next free slot of the total: of those
+    /// with a waiting request, the one with the fewest connections. Among
+    /// equals, the one that has waited longest.
+    fn neediest(&self, except: Option<&Rc<Target<K, C>>>) -> Option<Rc<Target<K, C>>> {
+        let targets = self.targets.borrow();
+        let waiting = targets.values().filter_map(|t| {
+            if except.is_some_and(|e| Rc::ptr_eq(e, t)) || !self.has_room(t) {
+                return None;
+            }
+            Some(((t.open.get(), t.longest_waiting()?), t))
+        });
+        let (_, neediest) = waiting.min_by_key(|(need, _)| *need)?;
+        Some(neediest.clone())
+    }
+
+    /// Whether another target needs the slot of a connection to `target` that
+    /// is about to be returned more than `target` does.
+    fn wanted_elsewhere(&self, target: &Rc<Target<K, C>>) -> bool {
+        if self.waiting.get() == 0 || !self.is_full() || self.targets.borrow().len() < 2 {
+            return false;
+        }
+        let Some(other) = self.neediest(Some(target)) else {
+            return false;
+        };
+        if target.longest_waiting().is_none() {
+            return self.yields(target, &other);
+        }
+        // Moving a connection costs a new one, so only do it to even out.
+        if other.open.get() + 1 < target.open.get() {
+            return true;
+        }
+        if other.open.get() > 0 {
+            return false;
+        }
+        // More targets than connections: take turns.
+        let bypassed = self.bypassed.get() + 1;
+        self.bypassed.set(bypassed % MAX_BYPASS);
+        bypassed == MAX_BYPASS
     }
 }
 
-impl<K: Key, C: Reusable> Drop for Granted<K, C> {
+/// Returns a grant that arrives after the waiting request was cancelled.
+struct Granted<'a, K: Key, C: Reusable> {
+    checkout: Receiver<Checkout<K, C>>,
+    waiting: &'a Cell<usize>,
+}
+
+impl<K: Key, C: Reusable> Granted<'_, K, C> {
+    async fn wait(mut self) -> Option<Checkout<K, C>> {
+        (&mut self.checkout).await
+    }
+}
+
+impl<K: Key, C: Reusable> Drop for Granted<'_, K, C> {
     fn drop(&mut self) {
-        if let Some(Checkout::Reused(lease)) = self.0.take() {
+        if self.checkout.is_pending() {
+            // Its entry in the queue does not count from now on.
+            self.waiting.set(self.waiting.get() - 1);
+        }
+        if let Some(Checkout::Reused(lease)) = self.checkout.take() {
             lease.release();
         }
         // An unused vacancy frees its slot by being dropped.
     }
 }
 
-impl<K: Key, C: Reusable> Default for Scope<K, C> {
+impl<K: Key, C: Reusable> Default for Target<K, C> {
     fn default() -> Self {
         Self {
             idle: RefCell::default(),
             open: Cell::new(0),
             waiters: RefCell::default(),
             bypassed: Cell::new(0),
+            retired: Cell::new(false),
         }
     }
 }
 
-impl<K: Key, C: Reusable> Scope<K, C> {
+impl<K: Key, C: Reusable> Target<K, C> {
     fn pop_idle(&self, key: &K) -> Option<Idle<K, C>> {
         let mut idle = self.idle.borrow_mut();
         let at = idle.iter().position(|idle| idle.key == *key)?;
         idle.remove(at)
     }
 
+    /// Arrival of the first request in line that is still interested.
+    fn longest_waiting(&self) -> Option<u64> {
+        let mut waiters = self.waiters.borrow_mut();
+        while waiters.front()?.grant.is_abandoned() {
+            waiters.pop_front();
+            self.bypassed.set(0);
+        }
+        Some(waiters.front()?.arrival)
+    }
+
     /// Next request in line that is still interested.
     fn next_waiter(&self) -> Option<Waiter<K, C>> {
-        let mut waiters = self.waiters.borrow_mut();
+        self.longest_waiting()?;
         self.bypassed.set(0);
-        while let Some(waiter) = waiters.pop_front() {
-            if !waiter.grant.is_abandoned() {
-                return Some(waiter);
-            }
-        }
-        None
+        self.waiters.borrow_mut().pop_front()
     }
 
     /// The request to serve with a connection for `key`: the first that can
     /// use it, unless the head of the queue has been passed over too often.
     fn next_waiter_for(&self, key: &K) -> Option<Waiter<K, C>> {
-        let mut waiters = self.waiters.borrow_mut();
-        while waiters.front().is_some_and(|w| w.grant.is_abandoned()) {
-            waiters.pop_front();
-            self.bypassed.set(0);
-        }
+        self.longest_waiting()?;
         if self.bypassed.get() < MAX_BYPASS {
+            let mut waiters = self.waiters.borrow_mut();
             let matches = |w: &Waiter<K, C>| w.key == *key && !w.grant.is_abandoned();
             if let Some(at @ 1..) = waiters.iter().position(matches) {
                 self.bypassed.set(self.bypassed.get() + 1);
                 return waiters.remove(at);
             }
         }
-        drop(waiters);
         self.next_waiter()
     }
 }
 
 impl<K: Key, C: Reusable> Slot<K, C> {
-    fn new(scope: &Rc<Scope<K, C>>) -> Self {
+    fn of(pool: &Rc<Shared<K, C>>, target: &Rc<Target<K, C>>) -> Self {
         Self {
-            scope: Some(scope.clone()),
+            owner: Some(Owner {
+                pool: pool.clone(),
+                target: target.clone(),
+            }),
         }
     }
 }
 
 impl<K: Key, C: Reusable> Drop for Slot<K, C> {
     fn drop(&mut self) {
-        let Some(scope) = self.scope.take() else {
+        let Some(Owner { pool, target }) = self.owner.take() else {
             return;
         };
-        match scope.next_waiter() {
-            Some(Waiter { key, grant }) => {
-                let vacancy = Vacancy {
-                    key,
-                    slot: Slot::new(&scope),
-                };
-                // Cannot fail: the waiter was checked and nothing ran since.
-                // Were it to, dropping the vacancy would serve the next one.
-                let _ = grant.send(Checkout::Vacant(vacancy));
-            }
-            None => scope.open.set(scope.open.get() - 1),
+        let was_full = pool.is_full();
+        pool.vacate(&target);
+        if pool.waiting.get() == 0 {
+            target.waiters.borrow_mut().clear(); // all abandoned
+            return;
         }
+        let next = if was_full {
+            pool.neediest(None)
+        } else {
+            // Others only wait for their own limit.
+            Some(target)
+        };
+        let Some((next, waiter)) = next.and_then(|t| t.next_waiter().map(|w| (t, w))) else {
+            return;
+        };
+        pool.occupy(&next);
+        let slot = Slot::of(&pool, &next);
+        waiter.grant(&pool, |key| Checkout::Vacant(Vacancy { key, slot }));
+    }
+}
+
+impl<K: Key, C: Reusable> Waiter<K, C> {
+    fn grant(self, pool: &Shared<K, C>, checkout: impl FnOnce(K) -> Checkout<K, C>) {
+        pool.waiting.set(pool.waiting.get() - 1);
+        // Cannot fail: the waiter was checked and nothing ran since. Were it
+        // to, dropping the checkout would serve the next one.
+        let _ = self.grant.send(checkout(self.key));
     }
 }
 
@@ -349,28 +544,41 @@ impl<K: Key, C: Reusable> Lease<K, C> {
             key,
             mut slot,
         } = self;
-        let scope = slot.scope.take().expect("a lease holds its slot");
-        let Some(waiter) = scope.next_waiter_for(&key) else {
+        let owner = slot.owner.take().expect("a lease holds its slot");
+        let waiter = if owner.pool.wanted_elsewhere(&owner.target) {
+            drop(conn);
+            slot.owner = Some(owner);
+            return; // dropping the slot passes it on
+        } else if owner.pool.waiting.get() > 0 {
+            owner.target.next_waiter_for(&key)
+        } else {
+            None
+        };
+        let Some(waiter) = waiter else {
+            if owner.target.retired.get() {
+                drop(conn);
+                slot.owner = Some(owner);
+                return;
+            }
             // The slot stays taken, now by the idle connection.
-            scope.idle.borrow_mut().push_back(Idle {
+            owner.target.idle.borrow_mut().push_back(Idle {
                 key,
                 conn,
                 since: Instant::now(),
             });
             return;
         };
-        slot.scope = Some(scope);
-        let checkout = if waiter.key == key {
-            Checkout::Reused(Lease { conn, key, slot })
-        } else {
-            // The slot is needed for another kind of connection.
-            drop(conn);
-            Checkout::Vacant(Vacancy {
-                key: waiter.key,
-                slot,
-            })
-        };
-        let _ = waiter.grant.send(checkout);
+        let pool = owner.pool.clone();
+        slot.owner = Some(owner);
+        waiter.grant(&pool, |wanted| {
+            if wanted == key {
+                Checkout::Reused(Lease { conn, key, slot })
+            } else {
+                // The slot is needed for another kind of connection.
+                drop(conn);
+                Checkout::Vacant(Vacancy { key: wanted, slot })
+            }
+        });
     }
 
     fn into_vacancy(self) -> Vacancy<K, C> {
@@ -388,18 +596,18 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     #[derive(Default)]
-    struct Shared {
+    struct Socket {
         alive: Cell<usize>,
         stale: Cell<bool>,
     }
 
     struct Conn {
         id: u32,
-        shared: Rc<Shared>,
+        shared: Rc<Socket>,
     }
 
     impl Conn {
-        fn new(id: u32, shared: &Rc<Shared>) -> Self {
+        fn new(id: u32, shared: &Rc<Socket>) -> Self {
             shared.alive.set(shared.alive.get() + 1);
             Self {
                 id,
@@ -420,20 +628,25 @@ mod tests {
         }
     }
 
-    /// The first character is the scope.
+    /// The first character is the target.
     impl Key for &'static str {
-        type Scope = char;
+        type Target = char;
 
-        fn scope(&self) -> char {
+        fn target(&self) -> char {
             self.chars().next().unwrap()
         }
     }
 
     type TestPool = Pool<&'static str, Conn>;
 
-    fn pool(max_connections: usize) -> (TestPool, Rc<Shared>) {
+    fn pool(max_connections: usize) -> (TestPool, Rc<Socket>) {
+        pool_with_total(max_connections, 0)
+    }
+
+    fn pool_with_total(max_connections: usize, max_total: usize) -> (TestPool, Rc<Socket>) {
         let pool = Pool::new(PoolConfig {
             max_connections,
+            max_total,
             idle_timeout: None,
         });
         (pool, Rc::default())
@@ -492,6 +705,7 @@ mod tests {
         let shared = Rc::default();
         let pool = Pool::new(PoolConfig {
             max_connections: 0,
+            max_total: 0,
             idle_timeout: Some(Duration::ZERO),
         });
         open(&pool, "a", Conn::new(1, &shared)).release();
@@ -504,6 +718,7 @@ mod tests {
         let shared = Rc::default();
         let pool = Pool::new(PoolConfig {
             max_connections: 0,
+            max_total: 0,
             idle_timeout: Some(Duration::from_secs(3600)),
         });
         open(&pool, "a", Conn::new(1, &shared)).release();
@@ -522,13 +737,13 @@ mod tests {
     }
 
     #[test]
-    fn scopes_do_not_compete() {
+    fn targets_do_not_compete_for_their_own_limits() {
         let (pool, shared) = pool(1);
         let _busy = open(&pool, "a", Conn::new(1, &shared));
         let mut waiting = pin!(pool.acquire(&"a"));
         assert!(poll(waiting.as_mut()).is_pending());
 
-        // Neither blocked by the other scope, nor taken away from it.
+        // Neither blocked by the other target, nor taken away from it.
         for _ in 0..3 {
             match now(&pool, "b") {
                 Checkout::Vacant(v) => v.fill(Conn::new(2, &shared)).release(),
@@ -630,6 +845,121 @@ mod tests {
             assert_eq!(pool.idle(), 0);
         }
         assert_eq!((pool.open(), pool.idle()), (1, 1));
+    }
+
+    #[test]
+    fn total_limit_holds_across_targets_and_evicts_idle_connections_first() {
+        let (pool, shared) = pool_with_total(2, 3);
+        let _a1 = open(&pool, "a", Conn::new(1, &shared));
+        let a2 = open(&pool, "a", Conn::new(2, &shared));
+        let _b = open(&pool, "b", Conn::new(3, &shared));
+        assert!(pool.try_acquire(&"c").is_none());
+        assert_eq!(pool.exhausted_limit(&"c"), 3);
+        assert_eq!(pool.exhausted_limit(&"a"), 2);
+        a2.release();
+        let _c = open(&pool, "c", Conn::new(4, &shared));
+        assert_eq!((pool.open(), pool.idle(), shared.alive.get()), (3, 0, 3));
+    }
+
+    #[test]
+    fn free_slots_go_to_the_target_with_the_fewest_connections() {
+        let (pool, shared) = pool_with_total(0, 4);
+        let mut stalled: Vec<_> = (0..4)
+            .map(|i| open(&pool, "s", Conn::new(i, &shared)))
+            .collect();
+        let mut more_stalled = pin!(pool.acquire(&"s"));
+        assert!(poll(more_stalled.as_mut()).is_pending());
+        let mut healthy = pin!(pool.acquire(&"h"));
+        assert!(poll(healthy.as_mut()).is_pending());
+        assert_eq!(pool.waiting(), 2);
+
+        // Closed, as after a timeout. The later request is served first.
+        drop(stalled.pop());
+        let Poll::Ready(Checkout::Vacant(vacancy)) = poll(healthy.as_mut()) else {
+            panic!("the target without a connection was not served");
+        };
+        assert!(poll(more_stalled.as_mut()).is_pending());
+        assert_eq!(pool.waiting(), 1);
+
+        // And it keeps the connection between requests, being below its share.
+        vacancy.fill(Conn::new(9, &shared)).release();
+        assert!(poll(more_stalled.as_mut()).is_pending());
+        assert!(pool.try_acquire(&"s").is_none());
+        assert!(matches!(now(&pool, "h"), Checkout::Reused(_)));
+    }
+
+    #[test]
+    fn busy_target_shares_reusable_connections_with_a_waiting_one() {
+        let (pool, shared) = pool_with_total(0, 2);
+        let first = open(&pool, "a", Conn::new(1, &shared));
+        let _second = open(&pool, "a", Conn::new(2, &shared));
+        let mut own = pin!(pool.acquire(&"a"));
+        assert!(poll(own.as_mut()).is_pending());
+        let mut other = pin!(pool.acquire(&"b"));
+        assert!(poll(other.as_mut()).is_pending());
+        first.release();
+        assert!(matches!(
+            poll(other.as_mut()),
+            Poll::Ready(Checkout::Vacant(_))
+        ));
+        assert!(poll(own.as_mut()).is_ready());
+    }
+
+    #[test]
+    fn more_targets_than_connections_take_turns() {
+        let (pool, shared) = pool_with_total(0, 1);
+        let mut lease = open(&pool, "a", Conn::new(1, &shared));
+        let mut other = pin!(pool.acquire(&"b"));
+        assert!(poll(other.as_mut()).is_pending());
+        for _ in 1..MAX_BYPASS {
+            let mut same = pin!(pool.acquire(&"a"));
+            assert!(poll(same.as_mut()).is_pending());
+            lease.release();
+            let Poll::Ready(Checkout::Reused(next)) = poll(same.as_mut()) else {
+                panic!("connection was not kept");
+            };
+            lease = next;
+        }
+        let mut same = pin!(pool.acquire(&"a"));
+        assert!(poll(same.as_mut()).is_pending());
+        lease.release();
+        assert!(poll(other.as_mut()).is_ready());
+        assert_eq!(shared.alive.get(), 0);
+    }
+
+    #[test]
+    fn retired_targets_lose_their_connections() {
+        let (pool, shared) = pool_with_total(0, 3);
+        open(&pool, "gone", Conn::new(1, &shared)).release();
+        let busy = open(&pool, "going", Conn::new(2, &shared));
+        // Both start with "g", so this is a third connection to that target.
+        let used = open(&pool, "going", Conn::new(3, &shared));
+        used.release();
+        let mut other = pin!(pool.acquire(&"kept"));
+        assert!(poll(other.as_mut()).is_ready());
+        pool.retire(|target| *target == 'k');
+        assert_eq!((pool.idle(), shared.alive.get()), (0, 1));
+
+        // In use at the time: closed instead of being kept.
+        busy.release();
+        assert_eq!((pool.open(), pool.idle(), shared.alive.get()), (0, 0, 0));
+
+        // Chosen again, e.g. by another update.
+        open(&pool, "going", Conn::new(4, &shared)).release();
+        assert_eq!(pool.idle(), 1);
+    }
+
+    #[test]
+    fn retiring_a_target_serves_requests_that_wait_for_the_total() {
+        let (pool, shared) = pool_with_total(0, 1);
+        open(&pool, "a", Conn::new(1, &shared)).release();
+        // "b" takes the idle connection over, then waits with it in use.
+        let lease = open(&pool, "b", Conn::new(2, &shared));
+        let mut waiting = pin!(pool.acquire(&"c"));
+        assert!(poll(waiting.as_mut()).is_pending());
+        pool.retire(|target| *target != 'b');
+        lease.release();
+        assert!(poll(waiting.as_mut()).is_ready());
     }
 
     #[test]

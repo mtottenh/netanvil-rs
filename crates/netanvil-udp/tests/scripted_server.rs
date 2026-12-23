@@ -946,7 +946,7 @@ async fn all_is_lost_at_a_dead_server_also_with_few_sockets() {
 /// A duplicate can arrive while the next request waits, and hide that its reply
 /// is lost. Raw datagrams do not tell, but there are too many replies.
 #[compio::test]
-async fn loss_that_duplicates_may_hide_is_within_the_range() {
+async fn surplus_replies_are_a_sign_of_hidden_loss() {
     for (matching, payload, least_surplus) in [
         (UdpMatching::Raw, b"ping".as_slice(), 30),
         (UdpMatching::Raw, b"", 30),

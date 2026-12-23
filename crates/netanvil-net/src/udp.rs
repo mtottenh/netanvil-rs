@@ -79,7 +79,8 @@ impl UdpSockets {
     /// Counts the replies that were found on a socket whose request had been
     /// answered already. A duplicate that arrives while the next request waits
     /// is taken for the reply to that one. Its real reply is then the one that
-    /// is found, or if that is lost, nobody will know.
+    /// is found, or if that is lost, nobody will know. So there can be more
+    /// hidden losses than this counts.
     pub fn surplus_replies(&self) -> &Rc<Cell<u64>> {
         &self.surplus_replies
     }

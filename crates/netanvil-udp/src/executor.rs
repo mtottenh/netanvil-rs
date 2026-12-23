@@ -45,8 +45,8 @@ pub struct UdpConfig {
     /// reply fails with [`ClientError::GaveUp`] if a request sent this
     /// much later has been answered already: its reply is then most likely
     /// lost, but as nobody waited long enough to be sure, it is counted
-    /// separately. While a target answers nothing at all, only one request per
-    /// `loss_timeout` is given up, to notice when it comes back.
+    /// separately. While a target answers nothing at all, only one request at a
+    /// time is given up, to notice when it comes back.
     ///
     /// A request that does not get a socket within twice this time fails with
     /// [`ClientError::PoolExhausted`].

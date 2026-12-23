@@ -353,7 +353,7 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
             m.packets_given_up
         ));
 
-        out.push_str("# HELP netanvil_packets_surplus_total Protocol responses more than there were messages, which may stand in for lost ones.\n");
+        out.push_str("# HELP netanvil_packets_surplus_total Protocol responses more than there were messages, a sign that others may hide lost ones.\n");
         out.push_str("# TYPE netanvil_packets_surplus_total counter\n");
         out.push_str(&format!(
             "netanvil_packets_surplus_total{label} {}\n",

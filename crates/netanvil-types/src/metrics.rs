@@ -116,8 +116,9 @@ pub struct PacketCounterDeltas {
     /// The client stopped waiting too early to tell whether these are lost.
     pub given_up: u64,
     /// Replies that arrived in addition to the one that was expected, where it
-    /// is not possible to tell which is which. As many may have been taken for
-    /// the reply to a message that was really lost.
+    /// is not possible to tell which is which. Others may have been taken for
+    /// the reply to a message that was really lost. Those are not noticed, so
+    /// their number is not known.
     pub surplus: u64,
 }
 
@@ -160,14 +161,15 @@ impl std::ops::AddAssign for PacketCounterDeltas {
 }
 
 /// Bounds of a packet loss ratio. They differ if the client gave up on
-/// messages that may or may not have been answered later, or got more replies
-/// than it can attribute.
+/// messages that may or may not have been answered later. If it got more
+/// replies than it can attribute, the upper one is only an estimate.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LossRange {
     /// If all messages that were given up would have been answered, and every
     /// reply was to the message it was attributed to.
     pub min: f64,
-    /// If none of them would, and surplus replies took the place of lost ones.
+    /// If none of them would, and as many lost messages went unnoticed as there
+    /// were surplus replies. It can be even more.
     pub max: f64,
 }
 

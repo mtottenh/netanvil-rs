@@ -240,10 +240,14 @@ from the test.
 	- _raw_: one socket per request in flight, works with any service.
 	  A duplicated reply that arrives while the next request uses the socket
 	  is taken for its reply, and hides if that one gets lost. When there are
-	  more replies than requests, a warning says so, and packet loss is shown
-	  as a range that includes as many hidden losses. The socket of a request
-	  without a reply is closed, so a late reply finds nobody, unless a new
-	  socket happens to get the same local port before it arrives.
+	  more replies than requests, a warning says so, and the upper end of the
+	  packet loss is raised by their number. This is no upper limit: a
+	  duplicate that hides a loss is not noticed, so more can be lost than
+	  that, above all if few sockets are used again and again. The loss of a
+	  network that duplicates datagrams can only be measured with _sequenced_
+	  matching. The socket of a request without a reply is closed, so a late
+	  reply finds nobody, unless a new socket happens to get the same local
+	  port before it arrives.
 	- _sequenced_: datagrams start with an 8-byte sequence number, which the
 	  server has to return at the start of its reply, as an echo server
 	  does. Needs only one socket per target, and recognises late and

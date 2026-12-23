@@ -29,8 +29,8 @@ use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus}
 #[derive(Clone)]
 pub struct TestQueue {
     inner: Arc<Mutex<QueueInner>>,
-    /// Tells the scheduler about a new test.
-    added: Arc<tokio::sync::Notify>,
+    /// Tells the scheduler that there is something to do.
+    changed: Arc<tokio::sync::Notify>,
     policy: Arc<SubmissionPolicy>,
 }
 
@@ -43,6 +43,8 @@ struct QueueInner {
     unstored: Vec<Finished>,
     store: ResultStore,
     next_number: u64,
+    /// No more tests are started.
+    closing: bool,
 }
 
 /// A test that is not finished.
@@ -164,12 +166,13 @@ impl TestQueue {
                 running: None,
                 unstored,
                 next_number: store.next_number(),
+                closing: false,
                 store,
             })),
-            added: Arc::default(),
+            changed: Arc::default(),
             policy: Arc::new(policy),
         };
-        queue.added.notify_one();
+        queue.changed.notify_one();
         queue
     }
 
@@ -228,7 +231,7 @@ impl TestQueue {
         }
         inner.next_number += 1;
         inner.pending.push_back(entry);
-        self.added.notify_one();
+        self.changed.notify_one();
         Ok(id)
     }
 
@@ -359,8 +362,20 @@ impl TestQueue {
         }
     }
 
+    /// Let the scheduler end: the running test is cancelled, and those in the
+    /// queue remain for the next leader.
+    pub fn shut_down(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.closing = true;
+        if let Some(running) = &inner.running {
+            let _ = running.commands.send(LeaderCommand::Cancel);
+        }
+        self.changed.notify_one();
+    }
+
     /// Run the scheduler loop. Processes queued tests one at a time, on the same
-    /// runtime as the API server.
+    /// runtime as the API server. Returns after [`shut_down`](Self::shut_down),
+    /// when no test is running and the last one is stored.
     pub async fn run_scheduler(&self, config: QueueConfig) {
         // The same after a restart, so that agents which are still busy with a
         // test of this leader can be freed.
@@ -368,6 +383,9 @@ impl TestQueue {
         loop {
             let next = {
                 let inner = self.inner.lock().unwrap();
+                if inner.closing {
+                    return;
+                }
                 let next = inner.pending.front();
                 next.map(|e| (e.info.id.clone(), e.config.clone(), e.spec.is_some()))
             };
@@ -382,7 +400,7 @@ impl TestQueue {
                         Err(e) => self.fail_first(&id, e.to_string()),
                     }
                 }
-                None => self.added.notified().await,
+                None => self.changed.notified().await,
             }
         }
     }
@@ -438,6 +456,9 @@ impl TestQueue {
         {
             // In one step, so that everybody always finds the test in one state.
             let mut inner = self.inner.lock().unwrap();
+            if inner.closing {
+                return;
+            }
             let Some(mut entry) = inner.take_first(&id) else {
                 // Cancelled just now.
                 return;
@@ -490,6 +511,13 @@ impl TestQueue {
                 };
                 (TestStatus::Failed, None, Some(why))
             }
+        };
+        let error = match error {
+            Some(error) if inner.closing => Some(format!("the leader was ended; {error}")),
+            None if inner.closing && status == TestStatus::Cancelled => {
+                Some("the leader was ended".into())
+            }
+            error => error,
         };
         let _ = inner.finish(running.entry, status, result, error);
     }

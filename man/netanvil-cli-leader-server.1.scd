@@ -60,6 +60,14 @@ workload) where an external scheduler or UI drives test execution.
 	it, so a submitter could reach what only the leader can, although all that
 	is made of the answer is one number.
 
+# SIGNALS
+
+When it is interrupted with Ctrl-C or SIGTERM, *leader-server* cancels the running
+test, waits for outstanding requests until the test's drain timeout, stores the
+result and exits with status 0. Queued tests run when it is started again. A second
+time, it exits at once with status 1, and the agents stop when they notice that it
+is gone.
+
 # ACCESS TO THE API
 
 Whoever can use the API can run plugins and generate load on all agents. With a

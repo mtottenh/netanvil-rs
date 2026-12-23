@@ -697,11 +697,10 @@ less if that is longer. The lease is three and a half times as long, but at leas
 
 This is also how long an agent goes on if its leader is gone: 10.5 seconds with the
 default interval, and after that it waits for outstanding requests until the drain
-timeout. `netanvil-cli leader` therefore does not leave at once when it is
-interrupted. It cancels the test, waits for the agents and prints the result. A
-second signal ends it without waiting, and the agents by their lease. The leader
-daemon does not wait: the agents are free again after the same time, or when the
-daemon is back and stops them before its next test.
+timeout. A leader therefore does not leave at once when it is interrupted. It
+cancels the test, waits for the agents and prints the result, or stores it if it is
+a daemon. A second signal ends it without waiting, and the agents by their lease. A
+daemon that was killed also stops them when it is back, before its next test.
 
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin

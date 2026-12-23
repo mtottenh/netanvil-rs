@@ -590,6 +590,123 @@ fn a_second_signal_ends_the_leader_at_once() {
     assert!(start.elapsed() < std::time::Duration::from_secs(9));
 }
 
+/// Whoever ends the daemon wants the agents to be free and nothing to be lost.
+#[test]
+fn a_leader_daemon_that_is_ended_cancels_and_stores_its_test() {
+    let _alone = alone();
+    let server = recording::http();
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ended, agent) = end_daemon(server.addr, dir.path(), 1, signal);
+        assert_eq!(ended.code, 0, "{}", ended.stderr);
+        assert_eq!(state_of(&agent), "Idle");
+        let mut tests = stored_tests(dir.path());
+        tests.sort_by_key(|test| test["number"].as_u64());
+        let [running, queued] = &tests[..] else {
+            panic!("{tests:?}");
+        };
+        assert_eq!(running["info"]["status"], "cancelled", "{running}");
+        assert_eq!(running["info"]["error"], "the leader was ended");
+        assert!(running["result"]["total_requests"].as_u64().unwrap() > 0);
+        // It runs when the daemon is started again.
+        assert_eq!(queued["info"]["status"], "queued", "{queued}");
+    }
+}
+
+#[test]
+fn a_second_signal_ends_the_leader_daemon_at_once() {
+    let _alone = alone();
+    let start = std::time::Instant::now();
+    let server = server_that_stops_answering(10);
+    let dir = tempfile::tempdir().unwrap();
+    let (ended, agent) = end_daemon(server, dir.path(), 2, libc::SIGTERM);
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert!(ended.stderr.contains("agents may still be busy"));
+    assert_eq!(state_of(&agent), "Running");
+    // The wait at the end is 10 seconds.
+    assert!(start.elapsed() < std::time::Duration::from_secs(9));
+}
+
+fn stored_tests(dir: &std::path::Path) -> Vec<Value> {
+    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+    files
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+        .collect()
+}
+
+/// Submits two tests to a leader daemon and sends it `signals` while the first
+/// one runs. Returns how it ended and the address of its agent.
+fn end_daemon(
+    target: SocketAddr,
+    dir: &std::path::Path,
+    signals: usize,
+    signal: libc::c_int,
+) -> (Ended, String) {
+    use std::io::{BufRead, BufReader};
+    let agent = start_agent(None);
+    let mut child = cli(&format!(
+        "leader-server --workers {agent} --listen 127.0.0.1:0 --results-dir {}",
+        dir.display()
+    ))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut seen = String::new();
+    let mut find = |expected: &str| {
+        let line = log.find(|line| line.as_ref().unwrap().contains(expected));
+        let line = line.expect("the daemon ended too early").unwrap();
+        seen += &line;
+        line
+    };
+    let line = find("leader API listening");
+    let addr = line
+        .split("addr=")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{line}"));
+    let addr = addr.split_whitespace().next().unwrap().to_owned();
+    let client = reqwest::blocking::Client::builder().no_proxy().build();
+    let client = client.unwrap();
+    let test = serde_json::json!({
+        "targets": [format!("http://{target}/")],
+        "rate": { "type": "Static", "rps": 50.0 },
+        "duration": "1m",
+        "num_cores": 1,
+    });
+    let submit = || -> Value {
+        let answer = client.post(format!("http://{addr}/tests")).json(&test);
+        answer.send().unwrap().json().unwrap()
+    };
+    let (first, _second) = (submit(), submit());
+    let id = first["test"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let answer = client.get(format!("http://{addr}/tests/{id}")).send();
+        let info: Value = answer.unwrap().json().unwrap();
+        if info["progress"]["total_requests"].as_u64() > Some(0) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{info}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for i in 0..signals {
+        if i > 0 {
+            find("is cancelled and its result stored");
+        }
+        let pid = child.id().try_into().unwrap();
+        // SAFETY: it is a child that nobody has waited for yet.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
+    let mut ended = Ended::new(child.wait_with_output().unwrap());
+    ended.stderr = seen + rest.join().unwrap().as_str();
+    (ended, agent)
+}
+
 /// A reader that has stopped reading, such as a pager, must not keep the leader
 /// alive.
 #[test]

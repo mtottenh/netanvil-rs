@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod leader;
 pub mod leader_server;
+mod signals;
 pub mod test;
 
 use netanvil_types::TestConfig;

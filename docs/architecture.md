@@ -100,7 +100,21 @@ The **timer thread** runs without an async runtime. It owns one
 of each. It sleeps on its command channel until shortly before the next request
 is due and spins for the rest, so dispatch is precise and commands still take
 effect immediately at low rates. All commands that are waiting are taken
-together, and of several rates only the last one counts. When a request is due, it sends a
+together, and of several rates only the last one counts.
+
+From about 20,000 requests/s in total, the time between two requests is too short
+to sleep, and the thread would spin without pause. If it has real-time priority
+(`SCHED_FIFO`, which needs `CAP_SYS_NICE`), Linux does not allow that: per CPU,
+such threads get 95% of each second by default, and then nothing for the
+remaining 50 ms. So the timer thread takes breaks of 100 us, for a share of 10%
+of the time (twice what the kernel wants; `Breaks` in `breaks.rs`). Requests that
+become due during a break are sent up to about 120 us late. This is part of their
+latency, like every delay between the intended and the actual time. The share
+follows a lower `sched_rt_runtime_us` or control group limit. Below 50%, and
+without the right to real-time priority, the thread uses nice -20 and takes no
+breaks. Each timer thread keeps its own account.
+
+When a request is due, the timer thread sends a
 `ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
 buffering at 100K RPS). If the channel is full, the request is dropped and an
 atomic counter is incremented — the coordinator reads this counter each tick

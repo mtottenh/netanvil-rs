@@ -1,5 +1,6 @@
 //! Load test engine: worker, coordinator, schedulers, rate controllers.
 
+mod breaks;
 pub mod command;
 pub mod control_loop;
 pub mod controller;
@@ -42,6 +43,7 @@ pub type EventRecorderFactory =
 pub type GenericTransformerFactory<S> =
     Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send + Sync>;
 
+pub use breaks::Breaks;
 pub use command::{ScheduledRequest, TimerCommand, WorkerCommand, WorkerControl};
 pub use control_loop::ControlLoop;
 pub use controller::builder::{build_rate_controller, ControlTiming};

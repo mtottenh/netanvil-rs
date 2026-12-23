@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::breaks::Breaks;
 use crate::command::{ScheduledRequest, TimerCommand, WorkerControl};
 use crate::scheduler::is_valid_rate;
 use netanvil_types::{NextRequest, RequestScheduler};
@@ -230,18 +231,22 @@ pub fn timer_loop(
     cmd_rx: flume::Receiver<TimerCommand>,
     stats: TimerStats,
 ) {
-    timer_loop_with_permit(schedulers, workers, cmd_rx, stats, None);
+    timer_loop_with_permit(schedulers, workers, cmd_rx, stats, None, Breaks::none());
 }
 
 /// Like [`timer_loop`], but only sends what the permit allows, and ends when it
 /// has expired. Requests that are overdue by then count as dropped. Those that
 /// are due while the allowed number is used up do not.
+///
+/// A thread with real-time priority needs `breaks`, or the kernel stops it now
+/// and then for much longer.
 pub fn timer_loop_with_permit(
     schedulers: Vec<Box<dyn RequestScheduler>>,
     workers: Vec<WorkerLink>,
     cmd_rx: flume::Receiver<TimerCommand>,
     stats: TimerStats,
     permit: Option<SendPermit>,
+    breaks: Breaks,
 ) {
     assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
     tracing::info!(num_workers = workers.len(), "timer thread starting");
@@ -253,6 +258,7 @@ pub fn timer_loop_with_permit(
         rate_per_worker: None,
         stats,
         permit,
+        breaks,
     };
     let end = timer.run(&cmd_rx);
 
@@ -297,6 +303,7 @@ struct Timer {
     rate_per_worker: Option<f64>,
     stats: TimerStats,
     permit: Option<SendPermit>,
+    breaks: Breaks,
 }
 
 impl Timer {
@@ -316,7 +323,10 @@ impl Timer {
                 Wait::Idle(until) => until,
             };
 
-            match wait_for_command(cmd_rx, sleep_until, &mut commands_open) {
+            let waited = self
+                .breaks
+                .sleeping(|| wait_for_command(cmd_rx, sleep_until, &mut commands_open));
+            match waited {
                 Waited::Command(cmd) => {
                     let commands = std::iter::once(cmd).chain(cmd_rx.try_iter());
                     if let Some(end) = self.handle_commands(commands) {
@@ -497,6 +507,12 @@ impl Timer {
 
     /// Send the event at the top of the heap and schedule its successor.
     fn dispatch_next(&mut self) {
+        self.dispatch_top();
+        // Now, because this is when the next one is furthest away.
+        self.breaks.take_if_due();
+    }
+
+    fn dispatch_top(&mut self) {
         let Some(Reverse((_, id))) = self.heap.pop() else {
             return;
         };

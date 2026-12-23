@@ -1,0 +1,213 @@
+//! Breaks for a thread that would otherwise spin all the time.
+//!
+//! Linux does not let real-time threads have a CPU to themselves. By default,
+//! they may use 950 ms of each second (`sched_rt_runtime_us` of
+//! `sched_rt_period_us`), or, since Linux 6.12, other threads that want the CPU
+//! get 50 ms of each second. A thread that wants more is stopped for the rest of
+//! the second, all at once. For the timer that meant 50 ms without requests,
+//! and then a burst.
+//!
+//! So it gives the time away itself, a little at a time: the kernel only acts if
+//! the limit has been reached. Nobody has to know when its periods begin,
+//! because the share is right in all of them.
+//!
+//! The kernel counts for each CPU. Every such thread therefore has [`Breaks`]
+//! of its own, and needs a CPU of its own.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Length of a break. Requests that are due in it are late, so it should be
+/// short; but falling asleep and waking up cost a few microseconds of it.
+const BREAK: Duration = Duration::from_micros(100);
+
+/// What the kernel leaves to real-time threads by default. Never use more, even
+/// if there is no limit: newer kernels have the second kind of limit in the
+/// module documentation apart from the setting, and kernel threads of this CPU
+/// need a little time in any case.
+const DEFAULT_LIMIT: f64 = 0.95;
+
+/// Kept free below the limit. The kernel's own count includes interrupts and
+/// waking up, and there can be other real-time threads.
+const RESERVE: f64 = 0.05;
+
+/// With less than this, real-time priority does more harm than good.
+const LEAST_LIMIT: f64 = 0.5;
+
+/// Makes a thread sleep for a certain share of the time. Sleep that it gets
+/// anyway counts, so there are no breaks at low rates.
+#[derive(Debug)]
+pub struct Breaks {
+    /// Sleep owed per time awake. 0 = no breaks.
+    rate: f64,
+    owed: Duration,
+    awake_since: Instant,
+}
+
+impl Breaks {
+    /// For threads that the scheduler treats like all others.
+    pub fn none() -> Self {
+        Self::with_awake_share(1.0)
+    }
+
+    /// Be awake for at most this share of the time (above 0, at most 1).
+    pub fn with_awake_share(share: f64) -> Self {
+        assert!(share > 0.0 && share <= 1.0, "not a share: {share}");
+        Self {
+            rate: (1.0 - share) / share,
+            owed: Duration::ZERO,
+            awake_since: Instant::now(),
+        }
+    }
+
+    /// Take a break if one is due.
+    pub(crate) fn take_if_due(&mut self) {
+        if self.rate == 0.0 {
+            return;
+        }
+        self.count_awake();
+        if self.owed >= BREAK {
+            // Not more than one: after a suspension of the process, all of that
+            // time would count as awake.
+            self.owed = BREAK;
+            self.sleeping(|| std::thread::sleep(BREAK));
+        }
+    }
+
+    /// Do something that mostly sleeps.
+    pub(crate) fn sleeping<T>(&mut self, wait: impl FnOnce() -> T) -> T {
+        if self.rate == 0.0 {
+            return wait();
+        }
+        self.count_awake();
+        let result = wait();
+        let now = Instant::now();
+        // Nothing is saved up for later. The kernel would not do that either.
+        self.owed = self.owed.saturating_sub(now - self.awake_since);
+        self.awake_since = now;
+        result
+    }
+
+    fn count_awake(&mut self) {
+        let now = Instant::now();
+        self.owed += (now - self.awake_since).mul_f64(self.rate);
+        self.awake_since = now;
+    }
+}
+
+/// The share of the time for which a real-time thread may be awake without
+/// being stopped. `None` if the limit is too low to be of use.
+pub(crate) fn real_time_share() -> Option<f64> {
+    share_within(real_time_limit(
+        Path::new("/proc"),
+        Path::new("/sys/fs/cgroup"),
+    ))
+}
+
+fn share_within(limit: f64) -> Option<f64> {
+    (limit >= LEAST_LIMIT).then(|| limit.min(DEFAULT_LIMIT) - RESERVE)
+}
+
+/// The limit of the system, or that of our control group if it is lower. Only
+/// version 1 of control groups has one, and only if the kernel was built with
+/// `CONFIG_RT_GROUP_SCHED`. (A group without any real-time budget cannot have
+/// real-time threads to begin with.)
+fn real_time_limit(proc: &Path, cgroups: &Path) -> f64 {
+    let system = proc.join("sys/kernel");
+    let system = limit_from(
+        &system.join("sched_rt_runtime_us"),
+        &system.join("sched_rt_period_us"),
+    );
+    let groups = std::fs::read_to_string(proc.join("self/cgroup")).unwrap_or_default();
+    // `hierarchy:controllers:/path`
+    let group = groups.lines().find_map(|line| {
+        let (controllers, path) = line.split_once(':')?.1.split_once(':')?;
+        let has_cpu = controllers.split(',').any(|name| name == "cpu");
+        has_cpu.then(|| (controllers, path.trim_start_matches('/')))
+    });
+    let group = group.and_then(|(controllers, path)| {
+        let root = cgroups.join(controllers);
+        // In a container, the path may be that outside of it.
+        [root.join(path), root].iter().find_map(|dir| {
+            limit_from(
+                &dir.join("cpu.rt_runtime_us"),
+                &dir.join("cpu.rt_period_us"),
+            )
+        })
+    });
+    system.unwrap_or(DEFAULT_LIMIT).min(group.unwrap_or(1.0))
+}
+
+fn limit_from(runtime: &Path, period: &Path) -> Option<f64> {
+    let read = |path| -> Option<f64> { std::fs::read_to_string(path).ok()?.trim().parse().ok() };
+    let (runtime, period) = (read(runtime)?, read(period)?);
+    // -1 = unlimited
+    Some(match runtime < 0.0 {
+        true => 1.0,
+        false => runtime / period,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: [(&str, &str, Option<f64>); 5] = [
+        ("950000", "1000000", Some(0.9)),
+        ("-1", "1000000", Some(0.9)),
+        ("990000", "1000000", Some(0.9)),
+        ("600000", "1000000", Some(0.55)),
+        ("100000", "1000000", None),
+    ];
+
+    fn is_close(a: Option<f64>, b: Option<f64>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+            (a, b) => a == b,
+        }
+    }
+
+    #[test]
+    fn the_share_follows_the_limits_of_system_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let (proc, cgroups) = (dir.path().join("proc"), dir.path().join("cgroup"));
+        assert_eq!(real_time_limit(&proc, &cgroups), DEFAULT_LIMIT);
+
+        let group = cgroups.join("cpu,cpuacct/tests/one");
+        for dir in [&proc.join("sys/kernel"), &proc.join("self"), &group] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let system = proc.join("sys/kernel");
+        for (runtime, period, expected) in LIMITS {
+            std::fs::write(system.join("sched_rt_runtime_us"), runtime).unwrap();
+            std::fs::write(system.join("sched_rt_period_us"), period).unwrap();
+            let share = share_within(real_time_limit(&proc, &cgroups));
+            assert!(is_close(share, expected), "{runtime}: {share:?}");
+        }
+
+        std::fs::write(system.join("sched_rt_runtime_us"), "950000\n").unwrap();
+        let groups = "3:memory:/other\n2:cpu,cpuacct:/tests/one\n0::/\n";
+        std::fs::write(proc.join("self/cgroup"), groups).unwrap();
+        std::fs::write(group.join("cpu.rt_period_us"), "1000000\n").unwrap();
+        std::fs::write(group.join("cpu.rt_runtime_us"), "700000\n").unwrap();
+        let share = share_within(real_time_limit(&proc, &cgroups));
+        assert!(is_close(share, Some(0.65)), "{share:?}");
+    }
+
+    #[test]
+    fn sleep_that_happens_anyway_replaces_breaks() {
+        let mut breaks = Breaks::with_awake_share(0.5);
+        for _ in 0..20 {
+            breaks.sleeping(|| std::thread::sleep(Duration::from_millis(1)));
+            assert_eq!(breaks.owed, Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn a_suspension_is_not_made_up_for() {
+        let mut breaks = Breaks::with_awake_share(0.5);
+        breaks.awake_since -= Duration::from_secs(3600);
+        breaks.take_if_due();
+        assert_eq!(breaks.owed, Duration::ZERO);
+    }
+}

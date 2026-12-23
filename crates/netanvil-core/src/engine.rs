@@ -15,6 +15,7 @@ use netanvil_types::{
     RequestScheduler, Result, SchedulerConfig, TestConfig,
 };
 
+use crate::breaks::{self, Breaks};
 use crate::clock::Clock;
 use crate::command::{ScheduledRequest, WorkerCommand, WorkerControl};
 use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
@@ -813,8 +814,8 @@ fn spawn_timer(
     let stats = TimerStats::new();
     let thread_stats = stats.clone();
     let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
-        prepare_timer_thread(cpus.layout().timer);
-        timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit);
+        let breaks = prepare_timer_thread(cpus.layout().timer);
+        timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit, breaks);
         Ok(())
     })?;
     Ok(TimerThreadHandle {
@@ -824,7 +825,8 @@ fn spawn_timer(
     })
 }
 
-fn prepare_timer_thread(cpu: Option<usize>) {
+/// Returns the breaks the thread has to take.
+fn prepare_timer_thread(cpu: Option<usize>) -> Breaks {
     if let Some(cpu) = cpu {
         if !isolation::pin_current_thread(cpu) {
             tracing::warn!(cpu, "failed to pin timer thread");
@@ -834,16 +836,21 @@ fn prepare_timer_thread(cpu: Option<usize>) {
     // Elevate timer priority: try SCHED_FIFO first, fall back to nice -20
     #[cfg(target_os = "linux")]
     unsafe {
-        let param = libc::sched_param { sched_priority: 50 };
-        if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
-            tracing::info!("timer thread: SCHED_FIFO priority 50");
-        } else if libc::setpriority(libc::PRIO_PROCESS, 0, -20) == 0 {
-            // SCHED_FIFO requires CAP_SYS_NICE
+        if let Some(share) = breaks::real_time_share() {
+            let param = libc::sched_param { sched_priority: 50 };
+            // Requires CAP_SYS_NICE
+            if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
+                tracing::info!(share, "timer thread: SCHED_FIFO priority 50");
+                return Breaks::with_awake_share(share);
+            }
+        }
+        if libc::setpriority(libc::PRIO_PROCESS, 0, -20) == 0 {
             tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
         } else {
             tracing::warn!("timer thread: failed to elevate priority");
         }
     }
+    Breaks::none()
 }
 
 /// Apply response signals and termination conditions from the config.

@@ -346,7 +346,7 @@ The language is Lua 5.1 with the extensions of LuaJIT, such as the `bit` library
 LuaJIT compiles the parts of a script that run often to machine code. That makes
 Lua a choice for more than putting strings together: a script can compute hashes,
 checksums or random distributions for every request. The time limit applies to
-compiled code as well, on agents as in local tests, and has no measurable cost:
+compiled code as well, on agents as in local tests:
 
 | Generator | LuaJIT | The same, interpreted |
 |-----------|--------|-----------------------|
@@ -361,8 +361,31 @@ The times are for one request, including its conversion for the executor. They
 are the best of several runs on a shared virtual machine; busy runs took up to
 twice as long.
 
-The compiled code itself does not count towards the memory limit. It is at most
+The limits cost these generators nothing that could be measured, but two things
+are slower than in LuaJIT itself:
+
+- **Pattern functions on long strings.** The native `find`, `match`, `gmatch` and
+  `gsub` cannot be interrupted. They are used where they are quick: for strings of up
+  to 100,000 bytes, or 2,000 bytes if the pattern has one repetition (`*`, `+`,
+  `-`, `?`, `%b`), and fewer with more of them. Beyond that, and for `gsub` with a
+  function or a table with a metatable, slower replacements take over. `gsub` takes
+  4 to 7 times as long then. Fill in a large template with several calls for its
+  parts, or split it once and use `table.concat`.
+- **Tables that a loop creates and drops again.** LuaJIT can often do without
+  creating them, but would not survive running out of memory then, so this is
+  switched off. Each such table costs about 0.15 us. Only scripts that create very
+  many for each request notice: a loop that adds up 100 vectors with a new table for
+  each sum takes 16 us instead of 1.3 us. Reuse tables, or use local variables.
+
+A script that exceeds the memory limit gets an error, which it can catch. The
+garbage collector and the compiler of LuaJIT may exceed the limit for a moment,
+because they do not cope with errors: by at most about a sixth of the limit and
+the size of one compiled trace. The compiled code itself does not count. It is at most
 512 KiB for each instance.
+
+LuaJIT has to be built with the options and the additional code in
+`third_party/luajit-src`. With MSVC that is not possible, and the build says so;
+Lua 5.4 can be used there.
 
 ### What It Can Do (Beyond Hybrid)
 

@@ -84,7 +84,7 @@ end
 
 -- The longest subject for which a match of a pattern with this many
 -- repetitions stays cheap even if it has to backtrack completely.
-local native_limits = { [0] = 100000, 1000, 100, 32, 16 }
+local native_limits = { [0] = 100000, 2000, 100, 32, 16 }
 local MAX_NATIVE_PATTERN = 100
 
 local repetitions = {}
@@ -311,7 +311,10 @@ function string.gsub(s, p, repl, max_n)
     local replacement = text(repl)
     if not str or not pat or is_invalid_number(max_n)
         or not (replacement or kind == "table" or kind == "function")
-        or (replacement and is_cheap(str, pat)) then
+        -- The native function would call back into the script from C. Without
+        -- a metatable, reading a table does not.
+        or (kind ~= "function" and (replacement or getmetatable(repl) == nil)
+            and is_cheap(str, pat)) then
         return native_gsub(s, p, repl, max_n)
     end
     return replace_all(str, pat, repl, tonumber(max_n))

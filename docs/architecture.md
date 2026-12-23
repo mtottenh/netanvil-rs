@@ -321,7 +321,7 @@ runtime supports all protocols at once.
 
 | Runtime | Crate | Notes |
 |---------|-------|-------|
-| Hybrid Lua | The Lua crate runs the script, `netanvil-plugin` generates | Lua `configure()` runs once, native Rust hot path |
+| Hybrid Lua | `netanvil-plugin-luajit` (or `netanvil-plugin-lua54`, see below) runs the script, `netanvil-plugin` generates | Lua `configure()` runs once, native Rust hot path |
 | LuaJIT | `netanvil-plugin-luajit` | Per-request scripting via `generate(ctx)`, compiled to machine code |
 | Lua 5.4 | `netanvil-plugin-lua54` | In place of LuaJIT (`--no-default-features --features lua54`): both define the same C functions, so a program can only contain one. Shares the implementation of `netanvil-plugin-luajit` |
 | Rhai | `netanvil-plugin` | Per-request scripting, interpreted |
@@ -336,7 +336,7 @@ that take too long, so the hot path only pays for two stores:
 | Runtime | How a call is interrupted | Afterwards | Memory limit |
 |---------|---------------------------|------------|--------------|
 | WASM | The engine's epoch advances; compiled code checks it in every loop | New instance | `ResourceLimiter` |
-| LuaJIT | A hook that raises an error is set in the state from outside. Compiled code normally ignores hooks. LuaJIT is therefore built with `LUAJIT_ENABLE_CHECKHOOK` (`third_party/luajit-src`), which makes it look for them in every loop and trace. Library functions that run long in C are replaced | State stays usable | Allocator of the state |
+| LuaJIT | A hook that raises an error is set in the state from outside. Compiled code normally ignores hooks. LuaJIT is therefore built with `LUAJIT_ENABLE_CHECKHOOK` (`third_party/luajit-src`), which makes it look for them in every loop and trace. Library functions that run long in C are replaced | State stays usable | Allocator of the state. LuaJIT does not cope with every failed allocation, so a layer in `third_party/luajit-src` lets some of them exceed the limit |
 | Lua 5.4 | A hook runs every 1,000 instructions, because it cannot be set from another thread | State stays usable | Allocator of the state |
 | Rhai | The interpreter asks before every operation | State stays usable; loaded again if its variables fill the memory | The global allocator counts what each thread allocates; checked before every operation |
 | V8 | `TerminateExecution` | Isolate stays usable; new one if it was out of memory | Heap limit and array buffer allocator |

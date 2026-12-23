@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use netanvil_distributed::{LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue};
 use netanvil_types::{ConnectionConfig, InFlightCap, SchedulerConfig, TestConfig};
 
+use crate::access::{AgentCredentials, MetricsAccess};
 use crate::parsing::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -37,9 +38,7 @@ pub fn run(
     error_threshold: u16,
     external_metrics_url: Option<String>,
     external_metrics_field: Option<String>,
-    tls_ca: Option<String>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
+    agents: AgentCredentials,
     http_version: String,
     response_signals: Vec<String>,
     payload: Option<String>,
@@ -61,6 +60,7 @@ pub fn run(
     latency_setpoint: Option<f64>,
     rate_config: Option<String>,
     metrics_port: Option<u16>,
+    metrics_access: MetricsAccess,
     output: String,
     health_sample_rate: f64,
     control_trace: Option<String>,
@@ -163,14 +163,8 @@ pub fn run(
         ..Default::default()
     };
 
-    let tls_config = match (&tls_ca, &tls_cert, &tls_key) {
-        (Some(ca), Some(cert), Some(key)) => Some(netanvil_types::TlsConfig {
-            ca_cert: ca.clone(),
-            cert: cert.clone(),
-            key: key.clone(),
-        }),
-        _ => None,
-    };
+    let (tls, token) = agents.load(&workers)?;
+    let is_open = tls.is_none() && token.is_none();
 
     let summary = format!(
         "{} {:.0} RPS, {:.0}s, {} target(s)",
@@ -190,6 +184,12 @@ pub fn run(
         "starting distributed test"
     );
 
+    // Before the test, so that it does not run unobserved.
+    let metrics_token = metrics_access.load()?;
+    let metrics = metrics_port
+        .map(|port| MetricsAccess::listen(port, metrics_token))
+        .transpose()?;
+
     // --- Run through the same TestQueue/scheduler path as daemon mode ---
 
     let leader_metrics = LeaderMetricsState::new();
@@ -206,7 +206,8 @@ pub fn run(
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {
         workers,
-        tls: tls_config,
+        tls,
+        token,
         external_metrics_url,
         external_metrics_field,
         agents: Arc::new(Mutex::new(Vec::new())),
@@ -229,12 +230,11 @@ pub fn run(
 
         // Optional Prometheus metrics server.
         let metrics_future = async {
-            if let Some(port) = metrics_port {
-                let server = LeaderServer::new(leader_metrics);
-                let _ = server.serve(port).await;
-            } else {
-                std::future::pending::<()>().await;
+            if let Some(service) = metrics {
+                let served = LeaderServer::new(leader_metrics).serve(service).await;
+                tracing::warn!(?served, "metrics are no longer available");
             }
+            std::future::pending::<()>().await;
         };
         tokio::pin!(metrics_future);
 
@@ -299,6 +299,13 @@ pub fn run(
         .get_info(&result_test_id)
         .and_then(|info| info.error)
     {
+        if is_open && error.to_lowercase().contains("connection refused") {
+            anyhow::bail!(
+                "the test failed: {error}\n\
+                 Agents that were started without a token or certificates only accept leaders on \
+                 the same machine. Start them with --agent-token-file, and this leader as well."
+            );
+        }
         anyhow::bail!("the test failed: {error}");
     }
 

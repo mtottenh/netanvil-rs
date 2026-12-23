@@ -11,6 +11,7 @@ use std::time::Duration;
 use netanvil_agent::AgentServer;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
+use netanvil_serve::{Access, Service};
 use netanvil_test_servers::recording;
 
 /// A leader that accepts tests but does not run them.
@@ -53,12 +54,8 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         leader_metrics: LeaderMetricsState::new(),
     });
 
-    // Find a free port by binding to :0.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
-
-    let bind = addr.clone();
+    let service = Service::bind("127.0.0.1:0", Access::default()).unwrap();
+    let addr = service.local_addr().unwrap().to_string();
     let server_state = state.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -68,6 +65,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
             tls: None,
+            token: None,
             external_metrics_url: None,
             external_metrics_field: None,
             agents: server_state.agents.clone(),
@@ -75,7 +73,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         };
         let queue = server_state.queue.clone();
         rt.block_on(async {
-            let api = leader_api::serve(&bind, server_state);
+            let api = leader_api::serve(service, server_state);
             match agent {
                 Some(_) => tokio::select! {
                     result = api => result.unwrap(),
@@ -85,14 +83,6 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             }
         });
     });
-
-    // Wait for the server to be ready.
-    for _ in 0..50 {
-        if TcpStream::connect(&addr).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 
     (addr, state)
 }

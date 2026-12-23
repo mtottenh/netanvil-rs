@@ -6,9 +6,11 @@ use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest, TestOutcome,
     TestReport, TestRequest,
 };
+use netanvil_serve::Token;
 use netanvil_types::TlsConfig;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Largest accepted answer. The longest are reports, usually with less than
 /// 100 KB.
@@ -70,9 +72,19 @@ pub struct HttpNodeClient {
 }
 
 impl HttpNodeClient {
-    pub fn new(tls: Option<&TlsConfig>) -> Result<Self, String> {
-        // Agents are not web sites: a proxy for those cannot reach them.
-        let builder = reqwest::Client::builder().no_proxy();
+    /// `token` is sent to every agent, also if the connection is not encrypted.
+    pub fn new(tls: Option<&TlsConfig>, token: Option<&Token>) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder()
+            // Agents are not web sites: a proxy for those cannot reach them.
+            .no_proxy()
+            // Nor do they send the leader anywhere else.
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(token) = token {
+            let bearer = format!("Bearer {}", token.reveal());
+            let mut value = HeaderValue::from_str(&bearer).map_err(|e| e.to_string())?;
+            value.set_sensitive(true);
+            builder = builder.default_headers(HeaderMap::from_iter([(AUTHORIZATION, value)]));
+        }
         let (builder, scheme) = match tls {
             Some(tls) => {
                 let config = netanvil_proto::build_client_config(tls)?;
@@ -107,6 +119,12 @@ impl HttpNodeClient {
     }
 }
 
+/// An error that is not about a command.
+#[derive(Deserialize)]
+struct OtherError {
+    error: String,
+}
+
 async fn answer<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, NodeError> {
     let no_answer = |e: reqwest::Error| NodeError::NoAnswer(chain(&e));
     let mut response = request.send().await.map_err(no_answer)?;
@@ -128,7 +146,13 @@ async fn answer<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result
             code: refusal.code,
             message: refusal.error,
         }),
-        Err(_) => Err(NodeError::NoAnswer(format!("HTTP status {status}"))),
+        // For example without permission.
+        Err(_) => Err(NodeError::NoAnswer(
+            match serde_json::from_slice::<OtherError>(&body) {
+                Ok(OtherError { error }) => format!("HTTP status {status}: {error}"),
+                Err(_) => format!("HTTP status {status}"),
+            },
+        )),
     }
 }
 

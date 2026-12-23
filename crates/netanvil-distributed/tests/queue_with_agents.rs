@@ -61,6 +61,7 @@ fn run_until_killed(
     let config = QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
         tls: None,
+        token: None,
         external_metrics_url: None,
         external_metrics_field: None,
         agents: Arc::new(Mutex::new(Vec::new())),

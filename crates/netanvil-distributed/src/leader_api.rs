@@ -7,14 +7,14 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use netanvil_proto::cluster::MAX_BODY_BYTES;
+use netanvil_serve::{Routes, Service};
 use netanvil_types::check_rps;
 use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
@@ -33,17 +33,9 @@ pub struct LeaderApiState {
     pub leader_metrics: crate::LeaderMetricsState,
 }
 
-/// Start the leader API HTTP server. Async — call from a shared tokio runtime.
-pub async fn serve(bind_addr: &str, state: Arc<LeaderApiState>) -> std::io::Result<()> {
-    let app = leader_router(state);
-
-    let listener = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::AddrInUse, e))?;
-    tracing::info!(addr = bind_addr, "leader API server listening");
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| std::io::Error::other(format!("leader API serve: {e}")))
+/// Serve the leader API. Async — call from a shared tokio runtime.
+pub async fn serve(service: Service, state: Arc<LeaderApiState>) -> std::io::Result<()> {
+    service.serve(leader_routes(state)).await
 }
 
 #[derive(OpenApi)]
@@ -55,8 +47,11 @@ pub async fn serve(bind_addr: &str, state: Arc<LeaderApiState>) -> std::io::Resu
 )]
 pub struct LeaderApiDoc;
 
-fn leader_router(state: Arc<LeaderApiState>) -> Router {
-    Router::new()
+fn leader_routes(state: Arc<LeaderApiState>) -> Routes {
+    let metrics = Router::new()
+        .route("/metrics/prometheus", get(prometheus_metrics))
+        .with_state(state.clone());
+    let control = Router::new()
         .route("/tests", post(create_test).get(list_tests))
         .route("/tests/{id}", get(get_test).delete(cancel_test))
         .route("/tests/{id}/result", get(get_result))
@@ -69,13 +64,14 @@ fn leader_router(state: Arc<LeaderApiState>) -> Router {
             get(get_controller).put(put_controller),
         )
         .route("/agents", get(list_agents))
-        .route("/health", get(health))
-        .route("/metrics/prometheus", get(prometheus_metrics))
-        .merge(Scalar::with_url("/docs", LeaderApiDoc::openapi()))
         .fallback(handle_not_found)
-        // A test specification can contain a plugin.
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(state)
+        .with_state(state);
+    Routes {
+        public: Router::new().route("/health", get(health)),
+        pages: Scalar::with_url("/docs", LeaderApiDoc::openapi()).into(),
+        metrics,
+        control,
+    }
 }
 
 async fn handle_not_found() -> impl IntoResponse {

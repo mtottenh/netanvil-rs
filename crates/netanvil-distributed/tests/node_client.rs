@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_distributed::{DistributedCoordinator, DistributedTestResult, HttpNodeClient};
 use netanvil_proto::cluster::TestRef;
+use netanvil_serve::Access;
 use netanvil_test_servers::recording;
 use netanvil_types::{RateConfig, TestConfig, TlsConfig};
 
@@ -29,7 +30,7 @@ fn run(
         test_id: "test".into(),
         leader_id: "leader".into(),
     };
-    let client = HttpNodeClient::new(tls).unwrap();
+    let client = HttpNodeClient::new(tls, None).unwrap();
     let mut coordinator = DistributedCoordinator::new(client, vec![agent.into()], config, test);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(coordinator.run()).map_err(|e| e.to_string())
@@ -77,8 +78,12 @@ fn a_test_runs_over_mutual_tls() {
     let dir = tempfile::tempdir().unwrap();
     let authority = Authority::new();
     let tls = authority.node(dir.path(), "agent");
-    let mut agent = AgentServer::with_tls("127.0.0.1:0", 1, None, &tls).unwrap();
-    agent.set_trusted_sans(vec!["leader".into()]);
+    let access = Access {
+        tls: Some(netanvil_proto::build_server_config(&tls).unwrap()),
+        trusted_sans: vec!["leader".into()],
+        ..Default::default()
+    };
+    let agent = AgentServer::with_access("127.0.0.1:0", 1, None, access).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
     let server = recording::http();
@@ -96,6 +101,28 @@ fn a_test_runs_over_mutual_tls() {
     assert_eq!(result.error, None);
     assert_eq!(result.counts.requests, server.requests().len() as u64);
     assert!(result.counts.requests > 50);
+}
+
+/// Neither the token nor a command goes where an agent says.
+#[test]
+fn a_redirect_is_not_followed() {
+    let elsewhere = recording::http();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let location = elsewhere.addr;
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{location}/info\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    let error = run(&addr, "http://127.0.0.1:1/", None).unwrap_err();
+    assert!(error.contains("307"), "{error}");
+    assert!(elsewhere.requests().is_empty());
 }
 
 /// It accepts connections, but never says anything.

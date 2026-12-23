@@ -79,7 +79,6 @@ core_affinity = "0.8"
 axum = "0.8"
 hyper = { version = "1.4", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-axum-server = { version = "0.7", features = ["tls-rustls"] }
 tokio = { version = "1.40", features = ["macros", "rt", "rt-multi-thread", "net", "time"] }
 utoipa = { version = "5", features = ["axum_extras"] }
 utoipa-scalar = { version = "0.3", features = ["axum"] }

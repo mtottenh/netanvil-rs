@@ -189,7 +189,8 @@ pub struct TestSpec {
     #[serde(default)]
     pub health_sample_rate: f64,
 
-    /// Path for control-plane trace recording (JSONL).
+    /// Record the decisions of the rate controller (JSONL) in a new file with
+    /// this name, in the directory that the leader has for such files.
     #[serde(default)]
     pub control_trace: Option<String>,
 }

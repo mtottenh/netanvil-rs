@@ -17,9 +17,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
-/// Largest accepted request body. A test configuration can contain a plugin.
-pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-
 /// The shortest lease, so that a brief hiccup does not end a test with a short
 /// control interval.
 const MIN_LEASE: Duration = Duration::from_secs(5);

@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
@@ -8,6 +8,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use netanvil_core::WorkerCommand;
+use netanvil_serve::{Access, Routes, Service};
 use netanvil_types::{ControllerView, HoldCommand};
 use utoipa::OpenApi;
 use utoipa_scalar::{Scalar, Servable};
@@ -35,24 +36,24 @@ pub struct ControlState {
 /// - `flume::Sender<WorkerCommand>` for injecting commands
 /// - `SharedState` (Arc<Mutex>) for reading live metrics
 pub struct ControlServer {
-    listener: TcpListener,
+    service: Service,
     shared_state: SharedState,
     command_tx: flume::Sender<WorkerCommand>,
 }
 
 impl ControlServer {
-    /// Listen on the given port, or on a free one if it is 0.
+    /// Listen on a port, or an address and a port, for clients that `access`
+    /// lets in. See [`Access::listen`].
     ///
     /// Requests are answered once the server is spawned.
     pub fn new(
-        port: u16,
+        bind_addr: &str,
+        access: Access,
         shared_state: SharedState,
         command_tx: flume::Sender<WorkerCommand>,
     ) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
-        listener.set_nonblocking(true)?;
         Ok(Self {
-            listener,
+            service: Service::bind(bind_addr, access)?,
             shared_state,
             command_tx,
         })
@@ -60,7 +61,7 @@ impl ControlServer {
 
     /// The address that the server listens on.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.service.local_addr()
     }
 
     /// Spawn the server on a background thread.
@@ -84,11 +85,8 @@ impl ControlServer {
                 command_tx: self.command_tx,
             };
 
-            let app = control_router(state);
-
-            let listener = tokio::net::TcpListener::from_std(self.listener)
-                .expect("register control API listener");
-            axum::serve(listener, app).await.expect("control API serve");
+            let served = self.service.serve(control_routes(state)).await;
+            served.expect("control API serve");
         });
     }
 }
@@ -110,12 +108,13 @@ impl ControlServer {
 )]
 pub struct ControlApiDoc;
 
-/// Build the control API router. Exported so AgentServer can nest it.
-pub fn control_router(state: ControlState) -> Router {
-    Router::new()
-        .route("/status", get(get_status))
+fn control_routes(state: ControlState) -> Routes {
+    let metrics = Router::new()
         .route("/metrics", get(get_metrics))
         .route("/metrics/prometheus", get(get_metrics_prometheus))
+        .with_state(state.clone());
+    let control = Router::new()
+        .route("/status", get(get_status))
         .route("/rate", put(put_rate))
         .route("/hold", put(put_hold).delete(delete_hold))
         .route("/controller", get(get_controller).put(put_controller))
@@ -123,9 +122,14 @@ pub fn control_router(state: ControlState) -> Router {
         .route("/headers", put(put_headers))
         .route("/signal", put(put_signal))
         .route("/stop", post(post_stop))
-        .merge(Scalar::with_url("/docs", ControlApiDoc::openapi()))
         .fallback(handle_not_found)
-        .with_state(state)
+        .with_state(state);
+    Routes {
+        public: Router::new(),
+        pages: Scalar::with_url("/docs", ControlApiDoc::openapi()).into(),
+        metrics,
+        control,
+    }
 }
 
 async fn handle_not_found() -> impl IntoResponse {

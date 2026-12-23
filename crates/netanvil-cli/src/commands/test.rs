@@ -5,10 +5,12 @@ use anyhow::{Context, Result};
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
+use netanvil_serve::Access;
 use netanvil_types::{
     ConnectionConfig, EventLogOutput, InFlightCap, ProtocolConfig, RateConfig, TestConfig,
 };
 
+use crate::access::{warn_unencrypted, ApiToken};
 use crate::output;
 use crate::parsing::*;
 
@@ -43,6 +45,7 @@ pub fn run(
     conn_lifetime: Option<String>,
     output: String,
     api_port: Option<u16>,
+    api_token: ApiToken,
     http_version: String,
     bandwidth: Option<String>,
     response_signals: Vec<String>,
@@ -248,10 +251,24 @@ pub fn run(
     let mut hooks = Hooks::new();
     if let Some(port) = api_port {
         let (command_tx, command_rx) = flume::unbounded();
-        let server = ControlServer::new(port, state.clone(), command_tx)
+        let access = Access {
+            token: api_token.load()?,
+            ..Default::default()
+        };
+        if access.is_protected() {
+            warn_unencrypted(&format!("Clients send the token to port {port}"));
+        }
+        let server = ControlServer::new(&port.to_string(), access, state.clone(), command_tx)
             .context(format!("failed to start API server on port {port}"))?;
+        let addr = server.local_addr()?;
         let _server_handle = server.spawn();
-        tracing::info!(port, "control API listening");
+        tracing::info!(%addr, "control API listening");
+        if addr.ip().is_loopback() {
+            tracing::info!(
+                "only programs on this machine can use the control API; with a token \
+                 (--api-token-file), others can, too"
+            );
+        }
 
         let signals = state.clone();
         hooks = hooks

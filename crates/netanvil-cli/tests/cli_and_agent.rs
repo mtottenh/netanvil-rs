@@ -157,8 +157,10 @@ fn silent_udp_server() -> (String, Arc<Datagrams>) {
     (addr, seen)
 }
 
-/// A quarter of the replies get lost. If each took one of the requests that may
-/// be in flight until it times out, sending would stop within seconds.
+/// A quarter of the replies get lost. In the last case, sending would stop after
+/// 8 seconds if all of these requests stayed in flight until they time out. With
+/// the default timeout they never reach the limit, so the other cases only show
+/// that such losses are counted, in both ways of matching.
 #[test]
 fn moderate_loss_does_not_stop_a_udp_test() {
     let _alone = alone();

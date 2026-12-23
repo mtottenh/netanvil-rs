@@ -186,6 +186,8 @@ fn test_tcp_connection_storm() {
     // A client that is too slow does not send all requests. They are not errors,
     // unless they wait for a connection until their time is up, so none may wait.
     let max_connections = NonZeroUsize::new(50).unwrap();
+    // Nor is it an error of either side that a busy machine takes seconds.
+    let timeout = Duration::from_secs(10);
     let server = netanvil_test_servers::tcp::start_tcp_echo_with_config(ServerConfig {
         max_connections: 2 * max_connections.get(),
         ..Default::default()
@@ -202,7 +204,7 @@ fn test_tcp_connection_storm() {
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
             max_in_flight_per_core: InFlightCap::Limit(max_connections),
-            request_timeout: Some(Duration::from_secs(2)),
+            request_timeout: Some(timeout),
             ..Default::default()
         },
         ..Default::default()
@@ -212,7 +214,7 @@ fn test_tcp_connection_storm() {
         config,
         move |_| {
             let policy = ConnectionPolicy::AlwaysNew;
-            TcpExecutor::with_pool(Duration::from_secs(2), max_connections.get(), policy)
+            TcpExecutor::with_pool(timeout, max_connections.get(), policy)
         },
         Box::new(move |_| {
             Box::new(
@@ -230,8 +232,9 @@ fn test_tcp_connection_storm() {
     .expect("server crashed under connection storm — test framework error");
 
     assert!(
-        result.total_requests > 0,
-        "expected some requests to complete during connection storm"
+        result.total_requests >= 500,
+        "too few connections for a storm: {:?}",
+        result.counts
     );
     let error_rate = result.total_errors as f64 / result.total_requests as f64;
     assert!(

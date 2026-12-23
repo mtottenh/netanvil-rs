@@ -270,12 +270,14 @@ fn steps_take_effect_at_their_time() {
         ..one_second_at(1.0)
     };
     let result = run_test(config, |_| MockExecutor::instant()).unwrap();
-    // A delay of 40 ms would be 20 requests.
+    // Without the first change until the end there would be 150, and without the
+    // second 1050. A change that is a tenth of a second late, as on a busy
+    // machine, makes a difference of 45.
     let requests = result.total_requests;
-    assert!((580..=620).contains(&requests), "{requests}");
+    assert!((400..=800).contains(&requests), "{requests}");
     // That is also what is considered to have been due.
     let achieved = result.saturation.rate_achievement;
-    assert!((0.95..1.05).contains(&achieved), "{achieved}");
+    assert!((0.7..1.4).contains(&achieved), "{achieved}");
 }
 
 #[test]

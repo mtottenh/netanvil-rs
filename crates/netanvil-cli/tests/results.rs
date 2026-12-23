@@ -635,6 +635,18 @@ fn stored_tests(dir: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
+/// A test that fails must not leave a daemon behind.
+struct KilledOnPanic(std::process::Child);
+
+impl Drop for KilledOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// Submits two tests to a leader daemon and sends it `signals` while the first
 /// one runs. Returns how it ended and the address of its agent.
 fn end_daemon(
@@ -643,7 +655,7 @@ fn end_daemon(
     signals: usize,
     signal: libc::c_int,
 ) -> (Ended, String) {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     let agent = start_agent(None);
     let mut child = cli(&format!(
         "leader-server --workers {agent} --listen 127.0.0.1:0 --results-dir {}",
@@ -652,8 +664,9 @@ fn end_daemon(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
+    .map(KilledOnPanic)
     .unwrap();
-    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut log = BufReader::new(child.0.stderr.take().unwrap()).lines();
     let mut seen = String::new();
     let mut find = |expected: &str| {
         let line = log.find(|line| line.as_ref().unwrap().contains(expected));
@@ -697,12 +710,20 @@ fn end_daemon(
         if i > 0 {
             find("is cancelled and its result stored");
         }
-        let pid = child.id().try_into().unwrap();
+        let pid = child.0.id().try_into().unwrap();
         // SAFETY: it is a child that nobody has waited for yet.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     }
     let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
-    let mut ended = Ended::new(child.wait_with_output().unwrap());
+    let mut stdout = String::new();
+    let mut pipe = child.0.stdout.take().unwrap();
+    pipe.read_to_string(&mut stdout).unwrap();
+    let output = std::process::Output {
+        status: child.0.wait().unwrap(),
+        stdout: stdout.into(),
+        stderr: Vec::new(),
+    };
+    let mut ended = Ended::new(output);
     ended.stderr = seen + rest.join().unwrap().as_str();
     (ended, agent)
 }

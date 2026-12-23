@@ -6,7 +6,8 @@
 //! corresponding mode handler (RR, SINK, SOURCE, BIDIR). Otherwise the
 //! server falls back to plain echo mode for backward compatibility.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,13 +17,15 @@ use std::time::Duration;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, IoVectoredBufMut};
 use compio::io::{AsyncRead, AsyncWrite};
 use compio::net::SocketOpts;
+use compio::runtime::JoinHandle;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use slab::Slab;
 
 use crate::bufpool::BufPool;
 use crate::metrics::WorkerMetrics;
 use crate::protocol;
-use crate::{finish_unless, ServerConfig};
+use crate::{finish_unless, ServerConfig, SHUTDOWN_GRACE};
 
 // ---------------------------------------------------------------------------
 // ObservedStream: transparent TCP_INFO sampling on reads
@@ -208,6 +211,7 @@ pub fn start_tcp_echo_with_config(config: ServerConfig) -> TcpEchoHandle {
                 let pool = Rc::new(make_pool(&config, 65536, 256));
                 let metrics = Arc::new(WorkerMetrics::new());
                 tcp_accept_loop(listener, &shutdown_clone, &config, pool, metrics).await;
+                compio::time::sleep(SHUTDOWN_GRACE).await;
             });
         })
         .expect("failed to spawn TCP echo server thread");
@@ -251,7 +255,70 @@ fn extend_backlog(listener: &compio::net::TcpListener) {
     }
 }
 
-/// Core TCP accept loop. Takes a pre-bound listener and runs until shutdown.
+/// The tasks that serve the open connections, one entry each.
+///
+/// They are told to stop through their handles and not by a flag they look at:
+/// that would take a timer per connection, all the time.
+#[derive(Default)]
+struct Connections(RefCell<Slab<Option<JoinHandle<()>>>>);
+
+/// Held by the task of a connection for as long as it exists.
+struct Connection {
+    key: usize,
+    connections: Rc<Connections>,
+    metrics: Arc<WorkerMetrics>,
+}
+
+impl Connections {
+    fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+
+    fn spawn(
+        self: &Rc<Self>,
+        metrics: Arc<WorkerMetrics>,
+        serve: impl Future<Output = ()> + 'static,
+    ) {
+        metrics.inc_connections_accepted();
+        let mut tasks = self.0.borrow_mut();
+        let entry = tasks.vacant_entry();
+        let connection = Connection {
+            key: entry.key(),
+            connections: self.clone(),
+            metrics,
+        };
+        entry.insert(Some(compio::runtime::spawn(async move {
+            let _connection = connection;
+            serve.await;
+        })));
+    }
+
+    /// Cancel all tasks, and wait until the runtime has dropped them.
+    async fn close(&self) {
+        // Dropping a handle cancels its task.
+        let handles: Vec<_> = {
+            let mut tasks = self.0.borrow_mut();
+            tasks.iter_mut().map(|(_, task)| task.take()).collect()
+        };
+        drop(handles);
+        while self.len() > 0 {
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.metrics.inc_connections_closed();
+        // Absent if the task was cancelled.
+        if let Some(task) = self.connections.0.borrow_mut().remove(self.key) {
+            task.detach();
+        }
+    }
+}
+
+/// Core TCP accept loop. Takes a pre-bound listener and runs until shutdown,
+/// then closes all connections.
 ///
 /// Used by both `start_tcp_echo_with_config` (single-worker) and
 /// `TestServer` (multi-worker with SO_REUSEPORT).
@@ -269,7 +336,7 @@ pub(crate) async fn tcp_accept_loop(
 
     extend_backlog(&listener);
 
-    let active_connections = Rc::new(Cell::new(0u32));
+    let connections = Rc::new(Connections::default());
     let max_connections = config.max_connections;
     let limit_logged = Cell::new(false);
 
@@ -302,7 +369,7 @@ pub(crate) async fn tcp_accept_loop(
 
         match accept_result {
             Some(Ok((stream, _peer))) => {
-                if max_connections > 0 && active_connections.get() as usize >= max_connections {
+                if max_connections > 0 && connections.len() >= max_connections {
                     if !limit_logged.get() {
                         tracing::warn!(
                             "TCP connection limit reached ({}), dropping new connections",
@@ -314,17 +381,11 @@ pub(crate) async fn tcp_accept_loop(
                     continue;
                 }
 
-                active_connections.set(active_connections.get() + 1);
-                metrics.inc_connections_accepted();
-                let counter = Rc::clone(&active_connections);
                 let pool = Rc::clone(&pool);
                 let task_metrics = metrics.clone();
-                compio::runtime::spawn(async move {
+                connections.spawn(metrics.clone(), async move {
                     handle_tcp_connection(stream, &pool, &task_metrics, sample_rate).await;
-                    counter.set(counter.get() - 1);
-                    task_metrics.inc_connections_closed();
-                })
-                .detach();
+                });
             }
             Some(Err(e)) => {
                 tracing::warn!("TCP accept error: {}", e);
@@ -333,6 +394,8 @@ pub(crate) async fn tcp_accept_loop(
             None => continue,
         }
     }
+    drop(listener);
+    connections.close().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -754,5 +817,35 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(clients.len(), 500);
+    }
+
+    #[compio::test]
+    async fn closing_waits_for_every_connection() {
+        /// Takes longer to drop than a socket does.
+        struct Slow;
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let connections = Rc::new(Connections::default());
+        let metrics = Arc::new(WorkerMetrics::new());
+        for _ in 0..100 {
+            let slow = Slow;
+            connections.spawn(metrics.clone(), async move {
+                let _slow = slow;
+                std::future::pending().await
+            });
+        }
+        connections.spawn(metrics.clone(), async {});
+        // Tasks run in order, so all others have run once this one has.
+        compio::runtime::spawn(async {}).await.unwrap();
+        assert_eq!(connections.len(), 100, "one has ended by itself");
+
+        connections.close().await;
+        assert_eq!(connections.len(), 0);
+        let metrics = metrics.snapshot();
+        assert_eq!(metrics.connections_accepted, 101);
+        assert_eq!(metrics.connections_closed, 101);
     }
 }

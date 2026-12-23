@@ -377,8 +377,8 @@ impl TestServerBuilder {
                         let _ = ready_tx.send(());
                         drop(ready_tx);
 
-                        // Spawn handler tasks (detached — they check shutdown flag)
-                        if let Some(listener) = tcp_listener {
+                        // Spawn handler tasks (they check the shutdown flag)
+                        let accepting = tcp_listener.map(|listener| {
                             let sd = shutdown.clone();
                             let cfg = config.clone();
                             let pool = std::rc::Rc::new(crate::tcp::make_pool(&config, 65536, 256));
@@ -386,8 +386,7 @@ impl TestServerBuilder {
                             compio::runtime::spawn(async move {
                                 crate::tcp::tcp_accept_loop(listener, &sd, &cfg, pool, wm).await;
                             })
-                            .detach();
-                        }
+                        });
 
                         if let Some(socket) = udp_socket {
                             let sd = shutdown.clone();
@@ -438,6 +437,12 @@ impl TestServerBuilder {
                         // Keep runtime alive until shutdown
                         while !shutdown.load(Ordering::Relaxed) {
                             compio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        // Takes longer the more connections there are.
+                        if let Some(accepting) = accepting {
+                            if let Err(panic) = accepting.await {
+                                std::panic::resume_unwind(panic);
+                            }
                         }
                         compio::time::sleep(SHUTDOWN_GRACE).await;
                     });
@@ -520,7 +525,7 @@ fn bind_udp_reuse_port(addr: SocketAddr, buf_size: usize) -> std::io::Result<std
 /// How long a server's runtime keeps running after it was told to stop.
 ///
 /// A cancelled receive holds its socket until the runtime has polled again, and
-/// a client task holds its own until it next looks at the shutdown flag. A task
+/// a UDP client task holds its own until it next looks at the shutdown flag. One
 /// that takes longer than this to do so, because a long latency was requested,
 /// still leaks its socket.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);

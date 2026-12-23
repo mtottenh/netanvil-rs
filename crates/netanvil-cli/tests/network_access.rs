@@ -557,17 +557,26 @@ fn a_test_cannot_choose_files_of_a_leader() {
         artifacts.to_str().unwrap(),
         "--no-submitted-metrics-url",
     ];
-    let leader = Running::start(&mut command(&daemon(results, "0", &more)));
+    // Only a test that runs leaves a trace.
+    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
+    let worker = agent.addr("agent").replace("0.0.0.0", "127.0.0.1");
+    let mut args = daemon(results, "0", &more);
+    args[2] = &worker;
+    let leader = Running::start(&mut command(&args));
     let addr = leader.addr("leader API");
     assert!(refused(&addr, &metrics));
     for bad in [outside, "../outside", ".."] {
         assert!(refused(&addr, &traced(bad)));
     }
-    let named = traced("trace.jsonl");
+    let target = recording::http();
+    let mut named = traced("trace.jsonl");
+    named["targets"] = json!([format!("http://{}/", target.addr)]);
+    named["duration"] = "8s".into();
     let (status, answer) = post(&addr, "/tests", EXAMPLE, &named);
     assert_eq!(status, 200, "{answer}");
     let started = Instant::now();
-    while !artifacts.join("trace.jsonl").exists() {
+    let trace = artifacts.join("trace.jsonl");
+    while !std::fs::metadata(&trace).is_ok_and(|file| file.len() > 0) {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "{}",

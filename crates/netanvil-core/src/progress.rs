@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use netanvil_metrics::AggregateMetrics;
+use hdrhistogram::Histogram;
 use netanvil_types::{Counts, MetricsSummary, PacketCounterDeltas, SaturationInfo};
 
 /// Snapshot of live progress during a test, emitted each tick.
@@ -20,6 +20,9 @@ pub struct ProgressUpdate {
     pub latency_buckets: Vec<(f64, u64)>,
     /// Sum of the same latencies in nanoseconds.
     pub latency_sum_ns: f64,
+    /// Requests that the timer thread dropped since the end of the warmup,
+    /// unlike `saturation`, which is about this tick.
+    pub backpressure_drops: u64,
     /// Client/server saturation assessment for this tick.
     pub saturation: SaturationInfo,
     /// Protocol-level packet counters (cumulative).
@@ -42,8 +45,8 @@ const BUCKET_BOUNDS_NS: &[u64] = &[
     10_000_000_000, // 10s
 ];
 
-pub(crate) fn latency_buckets(total: &AggregateMetrics) -> Vec<(f64, u64)> {
-    let latencies = total.histogram();
+/// See [`ProgressUpdate::latency_buckets`].
+pub fn latency_buckets(latencies: &Histogram<u64>) -> Vec<(f64, u64)> {
     let mut buckets = Vec::with_capacity(BUCKET_BOUNDS_NS.len() + 1);
     for &bound in BUCKET_BOUNDS_NS {
         buckets.push((bound as f64, latencies.count_between(0, bound)));
@@ -53,6 +56,20 @@ pub(crate) fn latency_buckets(total: &AggregateMetrics) -> Vec<(f64, u64)> {
 }
 
 /// Accurate to the resolution of the histogram, 0.1%.
-pub(crate) fn latency_sum_ns(total: &AggregateMetrics) -> f64 {
-    total.histogram().mean() * total.histogram().len() as f64
+pub fn latency_sum_ns(latencies: &Histogram<u64>) -> f64 {
+    latencies.mean() * latencies.len() as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_latency_sum_adds_up_all_latencies() {
+        let mut latencies = Histogram::new(3).unwrap();
+        latencies.record_n(1_000_000, 9).unwrap();
+        latencies.record_n(1_000_000_000, 1).unwrap();
+        let sum = latency_sum_ns(&latencies);
+        assert!((sum / 1.009e9 - 1.0).abs() < 0.001, "{sum}");
+    }
 }

@@ -401,8 +401,9 @@ impl Coordinator {
                 target_rps,
                 counts: self.total_aggregate.counts(),
                 window: summary,
-                latency_buckets: progress::latency_buckets(&self.total_aggregate),
-                latency_sum_ns: progress::latency_sum_ns(&self.total_aggregate),
+                latency_buckets: progress::latency_buckets(self.total_aggregate.histogram()),
+                latency_sum_ns: progress::latency_sum_ns(self.total_aggregate.histogram()),
+                backpressure_drops: self.saturation.dropped(&self.timer_handle.stats),
                 saturation,
                 packets: self.total_aggregate.packet_counters(),
             });

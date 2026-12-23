@@ -1,6 +1,7 @@
 //! The agent's side of the protocol between a leader and its agents.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -140,6 +141,18 @@ impl Agent {
         serde_json::from_value(body).unwrap()
     }
 
+    /// Every counter that Prometheus sees, histograms included.
+    fn counters(&self) -> BTreeMap<String, f64> {
+        let url = format!("{}/metrics/prometheus", self.url);
+        let text = self.client.get(url).send().unwrap().text().unwrap();
+        let samples = text.lines().filter(|line| !line.starts_with('#'));
+        samples
+            .map(|line| line.rsplit_once(' ').unwrap())
+            .filter(|(name, _)| name.contains("_total") || name.contains("_latency_nanoseconds"))
+            .map(|(name, value)| (name.to_owned(), value.parse().unwrap()))
+            .collect()
+    }
+
     fn is_idle(&self) -> bool {
         let info = self.client.get(format!("{}/info", self.url)).send();
         let info: Value = info.unwrap().json().unwrap();
@@ -174,6 +187,62 @@ fn no_more_requests_are_sent_than_the_leader_allows() {
     let result = agent.result("t").result.unwrap();
     assert_eq!(result.counts.requests, 35);
     assert_eq!(server.requests().len(), 35);
+}
+
+/// Requests are answered late, so some are only counted after the last tick.
+#[test]
+fn counters_only_go_up_and_agree_with_the_result() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    let mut test = config(&server, 5);
+    test.targets.push(silent_target());
+    test.connections.request_timeout = Duration::from_secs(2);
+    test.connections.max_in_flight_per_core = 50.into();
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    // Far more than a worker can take. Then almost nothing, so that what
+    // happens per tick decreases.
+    assert_eq!(agent.rate("start", "t", 1, 3_000_000.0), None);
+    let started = Instant::now();
+    let mut slowed_down = false;
+    let mut last = BTreeMap::new();
+    while agent.report("t").phase < TestPhase::Finished {
+        if !slowed_down && started.elapsed() > Duration::from_millis(2500) {
+            assert_eq!(agent.rate("rate", "t", 2, 5.0), None);
+            slowed_down = true;
+        }
+        let now = agent.counters();
+        for (name, before) in &last {
+            assert!(now[name] >= *before, "{name}: {before} -> {}", now[name]);
+        }
+        last = now;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let result = agent.result("t").result.unwrap();
+    let counters = agent.counters();
+    let total = |name: &str| {
+        let mut found = counters.iter().filter(|(n, _)| n.contains(name));
+        let (_, value) = found.next().unwrap_or_else(|| panic!("no {name}"));
+        assert!(found.next().is_none(), "several {name}");
+        *value as u64
+    };
+    let counts = &result.counts;
+    assert!(result.saturation.backpressure_drops > 1000);
+    assert!(counts.timeouts > 0);
+    for (name, expected) in [
+        (
+            "backpressure_drops_total",
+            result.saturation.backpressure_drops,
+        ),
+        ("requests_total", counts.requests),
+        ("\"timed_out\"", counts.timeouts),
+        ("bytes_sent_total", counts.bytes_sent),
+        ("bytes_received_total", counts.bytes_received),
+        ("nanoseconds_count", result.histograms.response_time.len()),
+    ] {
+        assert_eq!(total(name), expected, "{name}");
+    }
 }
 
 #[test]

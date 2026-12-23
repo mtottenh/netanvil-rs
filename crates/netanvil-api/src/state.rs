@@ -3,9 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use netanvil_core::ProgressUpdate;
+use netanvil_core::{progress, ProgressUpdate, TestResult};
 use netanvil_proto::{MetricsView, TestStatus};
-use netanvil_types::Protocol;
+use netanvil_types::{PacketCounterDeltas, Protocol};
 
 /// Shared state between the coordinator and HTTP server.
 /// Written by the coordinator's on_progress callback, read by GET endpoints.
@@ -78,12 +78,9 @@ impl SharedState {
         };
         let secs = update.elapsed.as_secs_f64().max(0.001);
         let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
-        inner.metrics = Some(MetricsView {
+        let mut metrics = MetricsView {
             current_rps: update.current_rps,
             target_rps: update.target_rps,
-            total_requests: counts.requests,
-            total_errors: counts.errors,
-            error_rate: counts.error_rate(),
             latency_p50_ms: ms(window.latency_p50_ns),
             latency_p90_ms: ms(window.latency_p90_ns),
             latency_p99_ms: ms(window.latency_p99_ns),
@@ -92,24 +89,40 @@ impl SharedState {
             service_time_p99_ms: ms(window.service_time_p99_ns),
             elapsed_secs: update.elapsed.as_secs_f64(),
             remaining_secs: update.remaining.as_secs_f64(),
-            bytes_sent: counts.bytes_sent,
-            bytes_received: counts.bytes_received,
             throughput_send_mbps: counts.bytes_sent as f64 * 8.0 / secs / 1e6,
             throughput_recv_mbps: counts.bytes_received as f64 * 8.0 / secs / 1e6,
-            latency_buckets: update.latency_buckets.clone(),
-            latency_sum_ns: update.latency_sum_ns,
             saturation: update.saturation.clone(),
-            packets_sent: update.packets.sent,
-            packets_received: update.packets.received,
-            packets_lost: update.packets.lost,
-            packets_given_up: update.packets.given_up,
-            timeout_count: counts.timeouts,
-            rejected: counts.rejected,
-            not_connected: counts.not_connected,
-            broken: counts.broken(),
-            client_errors: counts.client_errors,
-            generator_errors: counts.generator_errors,
+            ..Default::default()
+        };
+        metrics.set_counts(counts);
+        metrics.set_packets(&update.packets);
+        metrics.latency_buckets = update.latency_buckets.clone();
+        metrics.latency_sum_ns = update.latency_sum_ns;
+        metrics.backpressure_drops = update.backpressure_drops;
+        inner.metrics = Some(metrics);
+    }
+
+    /// The test has ended. Its counters now include what happened after the last
+    /// tick, so that they agree with the result.
+    pub fn complete(&self, result: &TestResult) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.status.state = "completed".into();
+        inner.status.total_requests = result.total_requests;
+        inner.status.total_errors = result.total_errors;
+        let Some(metrics) = &mut inner.metrics else {
+            return;
+        };
+        metrics.set_counts(&result.counts);
+        metrics.set_packets(&PacketCounterDeltas {
+            sent: result.packets_sent,
+            received: result.packets_received,
+            lost: result.packets_lost,
+            given_up: result.packets_given_up,
         });
+        let latencies = &result.histograms.response_time;
+        metrics.latency_buckets = progress::latency_buckets(latencies);
+        metrics.latency_sum_ns = progress::latency_sum_ns(latencies);
+        metrics.backpressure_drops = result.saturation.backpressure_drops;
     }
 
     pub fn get_status(&self) -> TestStatus {
@@ -118,10 +131,6 @@ impl SharedState {
 
     pub fn get_metrics(&self) -> Option<MetricsView> {
         self.inner.lock().unwrap().metrics.clone()
-    }
-
-    pub fn mark_completed(&self) {
-        self.inner.lock().unwrap().status.state = "completed".into();
     }
 
     /// Reset metrics to zero/empty. Called when a test ends so that
@@ -187,14 +196,16 @@ mod tests {
             },
             latency_buckets: vec![(5e6, 100), (1e7, 500), (f64::INFINITY, 9488)],
             latency_sum_ns: 9.5e10,
+            backpressure_drops: 70,
             saturation: SaturationInfo::default(),
             packets: Default::default(),
         }
     }
 
-    /// All in the unit of its name, and only about requests with a latency.
+    /// Histogram: in the unit of its name, only requests with a latency.
+    /// Counters: the whole test, not the latest window.
     #[test]
-    fn the_latency_histogram_is_consistent() {
+    fn histograms_and_counters_are_consistent() {
         let state = SharedState::new();
         state.update_from_progress(&progress());
         let body = crate::handlers::build_prometheus_body(&state);
@@ -203,6 +214,7 @@ mod tests {
             "netanvil_latency_nanoseconds_bucket{le=\"+Inf\"} 9488",
             "netanvil_latency_nanoseconds_count 9488",
             "netanvil_latency_nanoseconds_sum 95000000000",
+            "netanvil_backpressure_drops_total 70",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
         }

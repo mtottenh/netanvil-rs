@@ -155,6 +155,7 @@ mod tests {
             window: MetricsSummary::default(),
             latency_buckets: Vec::new(),
             latency_sum_ns: 0.0,
+            backpressure_drops: 0,
             saturation: Default::default(),
             packets: Default::default(),
         });

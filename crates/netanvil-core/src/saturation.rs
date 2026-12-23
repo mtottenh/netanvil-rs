@@ -187,6 +187,14 @@ impl SaturationDetector {
         self.workers.iter().map(|w| w.in_flight).sum()
     }
 
+    /// Requests that the timer thread has dropped so far, not counting those of
+    /// the warmup.
+    pub fn dropped(&self, timer: &TimerStats) -> u64 {
+        // As long as it is not known how many there were, it is not over.
+        let dropped = timer.dropped.load(Ordering::Relaxed);
+        self.warmup_dropped.map_or(0, |warmup| dropped - warmup)
+    }
+
     /// Completed requests per second during the last few ticks.
     pub fn request_rate(&self) -> f64 {
         self.recent.request_rate()
@@ -274,13 +282,10 @@ impl SaturationDetector {
     /// Assess the whole test after its end.
     pub fn finish(&mut self, total: &AggregateMetrics, timer: &TimerStats) -> SaturationInfo {
         let counts = total.counts();
-        let dropped = timer.dropped.load(Ordering::Relaxed);
-        // The warmup may have been all there was.
-        let warmup_dropped = self.warmup_dropped.unwrap_or(dropped);
         let load = Load {
             expected: self.expected,
             dispatched: counts.requests + counts.in_flight_drops + total.abandoned_requests(),
-            dropped: dropped - warmup_dropped,
+            dropped: self.dropped(timer),
             // `stalled` is not set: what was never answered has been abandoned.
             ..self.in_flight_load()
         };

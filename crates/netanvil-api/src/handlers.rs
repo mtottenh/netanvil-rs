@@ -202,7 +202,7 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     out.push_str("# TYPE netanvil_backpressure_drops_total counter\n");
     out.push_str(&format!(
         "netanvil_backpressure_drops_total{label} {}\n",
-        s.backpressure_drops
+        m.backpressure_drops
     ));
 
     // Decomposed scheduling delay components

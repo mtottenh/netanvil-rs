@@ -1,4 +1,5 @@
-//! Shared connection layer for the non-HTTP protocol executors.
+//! Shared connection layer for the protocol executors. HTTP has a pool of its
+//! own, because HTTP/2 connections are shared, but follows the same policy.
 //!
 //! Everything here is per-core and `!Send`: state is shared between the tasks
 //! of one compio runtime through `Rc`, and no `RefCell` borrow is held across

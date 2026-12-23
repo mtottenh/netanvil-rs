@@ -409,6 +409,13 @@ therefore never blocks a worker. The queue is bounded: if the disk cannot keep
 up, whole batches are dropped, and the result says how many rows are missing. At
 the end the worker waits until its file is complete.
 
+A batch is written as a whole. If that fails, for example because the disk is
+full, the file is cut off after the last complete batch, and nothing more is
+written to it. It then lacks the end marker of an Arrow stream, but can be read
+like any other. Only if cutting it off fails as well, or if the process is killed
+or the machine crashes during a write, the file can end in the middle of a batch.
+Readers then return all batches before that and report an error at the end.
+
 ## Control API
 
 There are two axum-based HTTP servers:

@@ -128,7 +128,8 @@ Summary:
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
 	_events\_core\_N.arrow_ for post-test statistical analysis. If the disk
-	cannot keep up, events are left out, and the results say how many.
+	cannot keep up, events are left out, and the results say how many. If it
+	is full, the file ends with the last batch that fit.
 
 *--event-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of requests to include in the event log. Default:

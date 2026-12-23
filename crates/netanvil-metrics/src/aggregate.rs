@@ -24,12 +24,15 @@ pub struct AggregateMetrics {
     window_end: Option<Instant>,
     source_count: usize,
     // Decomposed scheduling delay aggregates (composable: sum/max)
-    timer_lag_sum_ns: u64,
-    timer_lag_max_ns: u64,
-    channel_transit_sum_ns: u64,
-    channel_transit_max_ns: u64,
-    dispatch_gap_sum_ns: u64,
-    dispatch_gap_max_ns: u64,
+    handout_lead_sum_ns: u64,
+    spin_ns: u64,
+    worker_ns: u64,
+    timer_delay_sum_ns: u64,
+    timer_delay_max_ns: u64,
+    worker_delay_sum_ns: u64,
+    worker_delay_max_ns: u64,
+    task_delay_sum_ns: u64,
+    task_delay_max_ns: u64,
     total_delay_sum_ns: u64,
     total_delay_max_ns: u64,
     total_delay_count_over_1ms: u64,
@@ -64,12 +67,15 @@ impl AggregateMetrics {
             window_start: None,
             window_end: None,
             source_count: 0,
-            timer_lag_sum_ns: 0,
-            timer_lag_max_ns: 0,
-            channel_transit_sum_ns: 0,
-            channel_transit_max_ns: 0,
-            dispatch_gap_sum_ns: 0,
-            dispatch_gap_max_ns: 0,
+            handout_lead_sum_ns: 0,
+            spin_ns: 0,
+            worker_ns: 0,
+            timer_delay_sum_ns: 0,
+            timer_delay_max_ns: 0,
+            worker_delay_sum_ns: 0,
+            worker_delay_max_ns: 0,
+            task_delay_sum_ns: 0,
+            task_delay_max_ns: 0,
             total_delay_sum_ns: 0,
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,
@@ -132,14 +138,15 @@ impl AggregateMetrics {
         self.source_count += 1;
 
         // Decomposed scheduling delay: sum sums, max maxes
-        self.timer_lag_sum_ns += snapshot.timer_lag_sum_ns;
-        self.timer_lag_max_ns = self.timer_lag_max_ns.max(snapshot.timer_lag_max_ns);
-        self.channel_transit_sum_ns += snapshot.channel_transit_sum_ns;
-        self.channel_transit_max_ns = self
-            .channel_transit_max_ns
-            .max(snapshot.channel_transit_max_ns);
-        self.dispatch_gap_sum_ns += snapshot.dispatch_gap_sum_ns;
-        self.dispatch_gap_max_ns = self.dispatch_gap_max_ns.max(snapshot.dispatch_gap_max_ns);
+        self.handout_lead_sum_ns += snapshot.handout_lead_sum_ns;
+        self.spin_ns += snapshot.spin_ns;
+        self.worker_ns += snapshot.worker_ns;
+        self.timer_delay_sum_ns += snapshot.timer_delay_sum_ns;
+        self.timer_delay_max_ns = self.timer_delay_max_ns.max(snapshot.timer_delay_max_ns);
+        self.worker_delay_sum_ns += snapshot.worker_delay_sum_ns;
+        self.worker_delay_max_ns = self.worker_delay_max_ns.max(snapshot.worker_delay_max_ns);
+        self.task_delay_sum_ns += snapshot.task_delay_sum_ns;
+        self.task_delay_max_ns = self.task_delay_max_ns.max(snapshot.task_delay_max_ns);
         self.total_delay_sum_ns += snapshot.total_delay_sum_ns;
         self.total_delay_max_ns = self.total_delay_max_ns.max(snapshot.total_delay_max_ns);
         self.total_delay_count_over_1ms += snapshot.total_delay_count_over_1ms;
@@ -190,12 +197,15 @@ impl AggregateMetrics {
         self.window_start = None;
         self.window_end = None;
         self.source_count = 0;
-        self.timer_lag_sum_ns = 0;
-        self.timer_lag_max_ns = 0;
-        self.channel_transit_sum_ns = 0;
-        self.channel_transit_max_ns = 0;
-        self.dispatch_gap_sum_ns = 0;
-        self.dispatch_gap_max_ns = 0;
+        self.handout_lead_sum_ns = 0;
+        self.spin_ns = 0;
+        self.worker_ns = 0;
+        self.timer_delay_sum_ns = 0;
+        self.timer_delay_max_ns = 0;
+        self.worker_delay_sum_ns = 0;
+        self.worker_delay_max_ns = 0;
+        self.task_delay_sum_ns = 0;
+        self.task_delay_max_ns = 0;
         self.total_delay_sum_ns = 0;
         self.total_delay_max_ns = 0;
         self.total_delay_count_over_1ms = 0;
@@ -286,28 +296,40 @@ impl AggregateMetrics {
         self.source_count
     }
 
-    pub fn timer_lag_sum_ns(&self) -> u64 {
-        self.timer_lag_sum_ns
+    pub fn handout_lead_sum_ns(&self) -> u64 {
+        self.handout_lead_sum_ns
     }
 
-    pub fn timer_lag_max_ns(&self) -> u64 {
-        self.timer_lag_max_ns
+    /// Part of the workers' time that they spent polling for a due time.
+    pub fn spin_ratio(&self) -> f64 {
+        match self.worker_ns {
+            0 => 0.0,
+            total => (self.spin_ns as f64 / total as f64).min(1.0),
+        }
     }
 
-    pub fn channel_transit_sum_ns(&self) -> u64 {
-        self.channel_transit_sum_ns
+    pub fn timer_delay_sum_ns(&self) -> u64 {
+        self.timer_delay_sum_ns
     }
 
-    pub fn channel_transit_max_ns(&self) -> u64 {
-        self.channel_transit_max_ns
+    pub fn timer_delay_max_ns(&self) -> u64 {
+        self.timer_delay_max_ns
     }
 
-    pub fn dispatch_gap_sum_ns(&self) -> u64 {
-        self.dispatch_gap_sum_ns
+    pub fn worker_delay_sum_ns(&self) -> u64 {
+        self.worker_delay_sum_ns
     }
 
-    pub fn dispatch_gap_max_ns(&self) -> u64 {
-        self.dispatch_gap_max_ns
+    pub fn worker_delay_max_ns(&self) -> u64 {
+        self.worker_delay_max_ns
+    }
+
+    pub fn task_delay_sum_ns(&self) -> u64 {
+        self.task_delay_sum_ns
+    }
+
+    pub fn task_delay_max_ns(&self) -> u64 {
+        self.task_delay_max_ns
     }
 
     pub fn total_delay_sum_ns(&self) -> u64 {
@@ -400,12 +422,15 @@ mod tests {
             },
             window_start: now,
             window_end: now + Duration::from_secs(1),
-            timer_lag_sum_ns: 0,
-            timer_lag_max_ns: 0,
-            channel_transit_sum_ns: 0,
-            channel_transit_max_ns: 0,
-            dispatch_gap_sum_ns: 0,
-            dispatch_gap_max_ns: 0,
+            handout_lead_sum_ns: 0,
+            spin_ns: 0,
+            worker_ns: 0,
+            timer_delay_sum_ns: 0,
+            timer_delay_max_ns: 0,
+            worker_delay_sum_ns: 0,
+            worker_delay_max_ns: 0,
+            task_delay_sum_ns: 0,
+            task_delay_max_ns: 0,
             total_delay_sum_ns: 0,
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,

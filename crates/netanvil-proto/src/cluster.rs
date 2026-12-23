@@ -311,6 +311,9 @@ pub struct NodeResult {
     /// How long requests were being sent. If the agent had used up all that it
     /// was allowed to send, until the next one would have been due.
     pub duration_secs: f64,
+    /// How many I/O workers sent them.
+    #[serde(default)]
+    pub workers: usize,
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,

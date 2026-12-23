@@ -287,7 +287,13 @@ impl Coordinator {
         let measured_time = self.sending_time(stopped_at).saturating_sub(warmup);
         let incomplete = self.what_is_missing();
         let total = &self.total_aggregate;
-        let result = TestResult::new(total, measured_time, saturation, incomplete);
+        let result = TestResult::new(
+            total,
+            measured_time,
+            self.io_workers.len(),
+            saturation,
+            incomplete,
+        );
         if result.generated_nothing() {
             return Err(NetAnvilError::Engine(format!(
                 "no request was sent: the generator failed all {} times",

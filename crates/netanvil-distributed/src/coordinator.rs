@@ -1386,6 +1386,8 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         None => report.histograms.clone(),
     };
     NodeResult {
+        // Not known, and only needed for figures that are missing as well.
+        workers: 0,
         duration_secs: (report.elapsed_secs - warmup.as_secs_f64()).max(0.0),
         counts: report.measured,
         abandoned_requests: 0,

@@ -744,11 +744,37 @@ fn timestamps_are_epoch_microseconds() {
 
     // Every scheduling-delay component should be 0, since the fixture uses the
     // same instant for intended, sent, actual and dispatch times.
-    for column in ["timer_lag_us", "channel_transit_us", "dispatch_gap_us"] {
+    for column in ["timer_delay_us", "worker_delay_us", "task_delay_us"] {
         assert_eq!(
             col_u64(batch, column).value(0),
             0,
             "{column} should be 0 when intended == actual"
         );
     }
+}
+
+#[test]
+fn a_request_handed_out_before_it_is_due_is_not_delayed_by_that() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = EventSchemaBuilder::new("http")
+        .with_coordinated_omission()
+        .build();
+    let path = dir.path().to_str().unwrap().to_string();
+    let recorder = schema.into_factory(path, TimeAnchor::now())(0);
+
+    let mut result = make_simple_result(1, 200);
+    let due = result.intended_time;
+    result.sent_time = due - std::time::Duration::from_micros(900);
+    result.actual_time = due + std::time::Duration::from_micros(20);
+    result.dispatch_time = due + std::time::Duration::from_micros(500);
+    recorder.record(&result);
+    drop(recorder);
+
+    let batches = read_arrow_file(&format!("{}/events_core_0.arrow", dir.path().display()));
+    let delay = |column| col_u64(&batches[0], column).value(0);
+    assert_eq!(delay("timer_delay_us"), 0);
+    // Each time is rounded, but the parts still add up.
+    assert!((19..=21).contains(&delay("worker_delay_us")));
+    let sum = delay("worker_delay_us") + delay("task_delay_us");
+    assert!((499..=501).contains(&sum), "{sum}");
 }

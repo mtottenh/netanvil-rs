@@ -23,9 +23,10 @@ pub struct RequestContext {
     pub request_id: u64,
     /// When this request SHOULD have been sent (for coordinated omission tracking)
     pub intended_time: Instant,
-    /// When the timer thread dispatched the request to the I/O worker.
+    /// When the timer thread handed the request to the I/O worker, normally
+    /// before `intended_time`.
     pub sent_time: Instant,
-    /// When the I/O worker took the request from its channel.
+    /// When the I/O worker started on the request, never before `intended_time`.
     pub actual_time: Instant,
     /// When the request task started executing. Everything before this point is
     /// client-side delay. During `generate` and `transform`, which run earlier,
@@ -209,7 +210,39 @@ impl Outcome {
     }
 }
 
+/// Who is to blame that a request did not start when it was due. None of the
+/// parts hides anything: together, they are the time from when it was due until
+/// it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delays {
+    /// Handed to the worker after it was due.
+    pub timer: Duration,
+    /// Due and handed out, but the worker was asleep or busy.
+    pub worker: Duration,
+    /// From then until the request task ran: generator, transformer, and other
+    /// tasks of the worker.
+    pub task: Duration,
+}
+
 impl ExecutionResult {
+    /// The parts of the delay before the start of execution. Waiting for the due
+    /// time is not part of it.
+    pub fn delays(&self) -> Delays {
+        let ready = self.sent_time.max(self.intended_time);
+        Delays {
+            timer: ready - self.intended_time,
+            worker: self.actual_time.saturating_duration_since(ready),
+            task: self
+                .dispatch_time
+                .saturating_duration_since(self.actual_time.max(ready)),
+        }
+    }
+
+    /// How long before it was due the request was handed to the worker.
+    pub fn handout_lead(&self) -> Duration {
+        self.intended_time.saturating_duration_since(self.sent_time)
+    }
+
     /// Classify the result. A `status` of at least `error_status_threshold` is
     /// an error, unless the threshold is 0.
     pub fn outcome(&self, error_status_threshold: u16) -> Outcome {
@@ -241,9 +274,9 @@ impl ExecutionResult {
 mod tests {
     use super::*;
 
-    fn outcome(status: Option<u16>, error: Option<ExecutionError>, threshold: u16) -> Outcome {
+    fn result(status: Option<u16>, error: Option<ExecutionError>) -> ExecutionResult {
         let now = Instant::now();
-        let result = ExecutionResult {
+        ExecutionResult {
             request_id: 0,
             intended_time: now,
             sent_time: now,
@@ -256,8 +289,41 @@ mod tests {
             error,
             response_headers: None,
             response_body: None,
-        };
-        result.outcome(threshold)
+        }
+    }
+
+    fn outcome(status: Option<u16>, error: Option<ExecutionError>, threshold: u16) -> Outcome {
+        result(status, error).outcome(threshold)
+    }
+
+    #[test]
+    fn the_parts_of_the_delay_add_up_to_the_whole() {
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let us = Duration::from_micros;
+        // Due, handed out, taken, started; then the lead and the three parts.
+        for ([due, sent, taken, started], lead, parts) in [
+            // Waiting for the due time is not a delay.
+            ([1000, 0, 1000, 1000], 1000, [0, 0, 0]),
+            ([1000, 100, 1020, 1023], 900, [0, 20, 3]),
+            // The timer was behind, and the worker only had to do with the rest.
+            ([1000, 1500, 1520, 1523], 0, [500, 20, 3]),
+        ] {
+            let result = ExecutionResult {
+                intended_time: at(due),
+                sent_time: at(sent),
+                actual_time: at(taken),
+                dispatch_time: at(started),
+                ..result(None, None)
+            };
+            let delays = result.delays();
+            assert_eq!([delays.timer, delays.worker, delays.task], parts.map(us));
+            assert_eq!(
+                delays.timer + delays.worker + delays.task,
+                us(started - due)
+            );
+            assert_eq!(result.handout_lead(), us(lead));
+        }
     }
 
     #[test]

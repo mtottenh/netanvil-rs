@@ -32,9 +32,9 @@ struct CommonBuilders {
 struct OptionalBuilders {
     // Coordinated omission
     intended_us: Option<UInt64Builder>,
-    timer_lag_us: Option<UInt64Builder>,
-    channel_transit_us: Option<UInt64Builder>,
-    dispatch_gap_us: Option<UInt64Builder>,
+    timer_delay_us: Option<UInt64Builder>,
+    worker_delay_us: Option<UInt64Builder>,
+    task_delay_us: Option<UInt64Builder>,
     // Timing
     dns_us: Option<UInt64Builder>,
     tcp_us: Option<UInt64Builder>,
@@ -124,9 +124,9 @@ impl ArrowEventRecorder {
 
         let optional = OptionalBuilders {
             intended_us: schema.include_co.then(|| UInt64Builder::with_capacity(bs)),
-            timer_lag_us: schema.include_co.then(|| UInt64Builder::with_capacity(bs)),
-            channel_transit_us: schema.include_co.then(|| UInt64Builder::with_capacity(bs)),
-            dispatch_gap_us: schema.include_co.then(|| UInt64Builder::with_capacity(bs)),
+            timer_delay_us: schema.include_co.then(|| UInt64Builder::with_capacity(bs)),
+            worker_delay_us: schema.include_co.then(|| UInt64Builder::with_capacity(bs)),
+            task_delay_us: schema.include_co.then(|| UInt64Builder::with_capacity(bs)),
             dns_us: schema
                 .include_timing
                 .then(|| UInt64Builder::with_capacity(bs)),
@@ -237,13 +237,13 @@ impl ArrowEventRecorder {
         if let Some(ref mut b) = optional.intended_us {
             columns.push(Arc::new(b.finish()));
         }
-        if let Some(ref mut b) = optional.timer_lag_us {
+        if let Some(ref mut b) = optional.timer_delay_us {
             columns.push(Arc::new(b.finish()));
         }
-        if let Some(ref mut b) = optional.channel_transit_us {
+        if let Some(ref mut b) = optional.worker_delay_us {
             columns.push(Arc::new(b.finish()));
         }
-        if let Some(ref mut b) = optional.dispatch_gap_us {
+        if let Some(ref mut b) = optional.task_delay_us {
             columns.push(Arc::new(b.finish()));
         }
 
@@ -332,18 +332,19 @@ impl EventRecorder for ArrowEventRecorder {
 
             if self.include_co {
                 let intended_us = self.anchor.to_epoch_us(result.intended_time);
-                let sent_us = self.anchor.to_epoch_us(result.sent_time);
+                // Rounded before they are subtracted, so that the parts still add up.
+                let ready_us = self.anchor.to_epoch_us(result.sent_time).max(intended_us);
                 let dispatch_us = self.anchor.to_epoch_us(result.dispatch_time);
                 o.intended_us.as_mut().unwrap().append_value(intended_us);
-                o.timer_lag_us
+                o.timer_delay_us
                     .as_mut()
                     .unwrap()
-                    .append_value(sent_us.saturating_sub(intended_us));
-                o.channel_transit_us
+                    .append_value(ready_us - intended_us);
+                o.worker_delay_us
                     .as_mut()
                     .unwrap()
-                    .append_value(timestamp_us.saturating_sub(sent_us));
-                o.dispatch_gap_us
+                    .append_value(timestamp_us.saturating_sub(ready_us));
+                o.task_delay_us
                     .as_mut()
                     .unwrap()
                     .append_value(dispatch_us.saturating_sub(timestamp_us));

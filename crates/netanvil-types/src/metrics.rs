@@ -30,21 +30,24 @@ pub struct MetricsSnapshot {
     /// Window end time
     pub window_end: Instant,
     // Decomposed scheduling delay components (all nanoseconds).
-    // timer_lag = T_send - T_intended (timer thread spin-loop overshoot)
-    pub timer_lag_sum_ns: u64,
-    pub timer_lag_max_ns: u64,
-    // channel_transit = T_dequeue - T_send (message sitting in flume channel)
-    pub channel_transit_sum_ns: u64,
-    pub channel_transit_max_ns: u64,
-    // dispatch_gap = T_exec_start - T_dequeue (generate+transform+wait for the
-    // spawned task's first poll)
-    pub dispatch_gap_sum_ns: u64,
-    pub dispatch_gap_max_ns: u64,
-    // Total delay = T_exec_start - T_intended (sum of all three components per request)
+    // See `ExecutionResult::delays` for the three parts.
+    pub timer_delay_sum_ns: u64,
+    pub timer_delay_max_ns: u64,
+    pub worker_delay_sum_ns: u64,
+    pub worker_delay_max_ns: u64,
+    pub task_delay_sum_ns: u64,
+    pub task_delay_max_ns: u64,
+    // From the due time to the start of execution: the sum of the three parts.
     pub total_delay_sum_ns: u64,
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
     pub total_delay_count_over_1ms: u64,
+    /// How long before they were due the requests were handed to the worker.
+    pub handout_lead_sum_ns: u64,
+    /// How long the worker polled while it waited for a due time.
+    pub spin_ns: u64,
+    /// How long the worker was there in this window.
+    pub worker_ns: u64,
     /// When the worker started its latest request of this window.
     pub last_start: Option<Instant>,
     /// Distributions of the tracked response headers (e.g., X-Cache hit/miss).
@@ -274,25 +277,41 @@ pub struct SaturationInfo {
     pub backpressure_drops: u64,
     /// Fraction of total attempted dispatches that were dropped (0.0-1.0).
     pub backpressure_ratio: f64,
-    /// Mean timer lag in nanoseconds (T_send - T_intended).
-    pub timer_lag_mean_ns: u64,
-    /// Max timer lag in nanoseconds.
-    pub timer_lag_max_ns: u64,
-    /// Mean channel transit time in nanoseconds (T_dequeue - T_send).
-    pub channel_transit_mean_ns: u64,
-    /// Max channel transit time in nanoseconds.
-    pub channel_transit_max_ns: u64,
-    /// Mean dispatch gap in nanoseconds (T_exec_start - T_dequeue): request
-    /// generation plus the wait until the request task first runs.
-    pub dispatch_gap_mean_ns: u64,
-    /// Max dispatch gap in nanoseconds.
-    pub dispatch_gap_max_ns: u64,
-    /// Mean total scheduling delay in nanoseconds (T_exec_start - T_intended).
+    /// Mean time in nanoseconds that requests were handed to the worker after they
+    /// were due. Normally 0, because the timer thread hands them out before. If
+    /// not, it does not get its CPU, or has more to do than it can.
+    ///
+    /// This, `worker_delay` and `task_delay` add up to `scheduling_delay` for each
+    /// request, and therefore also their means, but not the maxima.
+    pub timer_delay_mean_ns: u64,
+    /// Max timer delay in nanoseconds.
+    pub timer_delay_max_ns: u64,
+    /// Mean time in nanoseconds from when a request was due and handed out until
+    /// the worker started on it: the worker was asleep, or busy.
+    pub worker_delay_mean_ns: u64,
+    /// Max worker delay in nanoseconds.
+    pub worker_delay_max_ns: u64,
+    /// Mean time in nanoseconds from then until the request task first ran:
+    /// request generation, and the wait for other tasks of the worker.
+    pub task_delay_mean_ns: u64,
+    /// Max task delay in nanoseconds.
+    pub task_delay_max_ns: u64,
+    /// Mean total scheduling delay in nanoseconds, from the due time to the start.
     pub scheduling_delay_mean_ns: u64,
     /// Max total scheduling delay in nanoseconds.
     pub scheduling_delay_max_ns: u64,
     /// Fraction of requests with total scheduling delay > 1ms.
     pub delayed_request_ratio: f64,
+    /// Mean time in nanoseconds that requests were handed to the worker before they
+    /// were due. That is not a delay but the reserve of the timer thread. Normally
+    /// close to a millisecond. `None` without requests.
+    #[serde(default)]
+    pub handout_lead_mean_ns: Option<u64>,
+    /// Part of the time (0.0-1.0) in which workers polled while they waited for a
+    /// due time, so that they start on time. They had nothing else to do then: it
+    /// does not mean that they are busy. 0 if they do not do this.
+    #[serde(default)]
+    pub spin_ratio: f64,
     /// Completed requests relative to those that were due (1.0 = all of them).
     /// Requests that were sent late count as well. If many were, the test took
     /// longer than planned, and the request rate is below the target although

@@ -52,6 +52,23 @@ and control API have `--api-token-file`. To go on without either, start agents w
   the result so far, and ends with 1. It used to end at once, and the agents went on
   without it. Interrupt it twice for that.
 
+### Names of delays
+
+A request is now handed to its worker shortly before it is due, so these figures
+mean something else than before. They are in the `saturation` part of JSON
+results and reports, in the metrics for Prometheus, and in the event log.
+
+| Before | Now | Meaning |
+|---|---|---|
+| `timer_lag_mean_ns`, `timer_lag_max_ns` | `timer_delay_mean_ns`, `timer_delay_max_ns` | handed to the worker after it was due. Normally 0 |
+| `channel_transit_mean_ns`, `channel_transit_max_ns` | `worker_delay_mean_ns`, `worker_delay_max_ns` | due and handed out, but the worker was asleep or busy |
+| `dispatch_gap_mean_ns`, `dispatch_gap_max_ns` | `task_delay_mean_ns`, `task_delay_max_ns` | from then until the request started |
+| `netanvil_timer_lag_*_nanoseconds`, `netanvil_channel_transit_*_nanoseconds`, `netanvil_dispatch_gap_*_nanoseconds` | `netanvil_timer_delay_*_nanoseconds`, `netanvil_worker_delay_*_nanoseconds`, `netanvil_task_delay_*_nanoseconds` | the same |
+| `timer_lag_us`, `channel_transit_us`, `dispatch_gap_us` (event log) | `timer_delay_us`, `worker_delay_us`, `task_delay_us` | the same |
+
+`scheduling_delay` has its old name and meaning. For each request, it is the sum of
+these three, and so are the means, but not the maxima.
+
 ### Arguments
 
 | Before | Now |

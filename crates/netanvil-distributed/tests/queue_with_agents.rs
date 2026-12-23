@@ -589,13 +589,13 @@ fn the_leader_judges_the_result_of_all_agents() {
 
 #[test]
 fn a_leader_does_not_send_private_keys_unencrypted() {
-    let server = recording::http();
     let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     agent.set_nonblocking(true).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let mut test = config(&server, RateConfig::Static { rps: 1.0 });
+    let mut test = config(&recording::http(), RateConfig::Static { rps: 1.0 });
+    test.targets = vec!["https://127.0.0.1:1/".into()];
     let key = "-----BEGIN PRIVATE KEY-----\nexample";
     let cert = "-----BEGIN CERTIFICATE-----\nexample";
     test.tls_client = Some(TlsClientConfig {

@@ -530,7 +530,7 @@ fn unusable_configurations_are_rejected_before_the_start() {
                 )
                 .unwrap(),
             ),
-            ..http()
+            ..config(&["https://127.0.0.1:9".into()], None)
         },
         "client certificate: neither PEM",
     );

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crate::config::{
     ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginType,
-    Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig,
+    Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
+    UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
 use crate::target::{check_target, without_credentials};
@@ -275,6 +276,13 @@ impl TestConfig {
             );
         }
         if let Some(tls) = &self.tls_client {
+            // A plugin returns full URLs, which may well be https.
+            let is_https = |target: &String| {
+                url::Url::parse(target).is_ok_and(|target| target.scheme() == "https")
+            };
+            if self.plugin.is_none() && !self.targets.iter().any(is_https) {
+                return fail("tls_client has no effect without an https:// target or a plugin");
+            }
             if tls.client_cert.is_some() != tls.client_key.is_some() {
                 return fail("tls_client: client_cert and client_key must be given together");
             }
@@ -331,7 +339,22 @@ impl TestConfig {
                 if udp.max_sockets == Some(0) {
                     return fail("udp: max_sockets must be at least 1");
                 }
-                check_duration("udp: loss_timeout", udp.loss_timeout)
+                check_duration("udp: loss_timeout", udp.loss_timeout)?;
+                // Both are about sockets that wait for a reply of their own.
+                let reason = match udp.matching {
+                    _ if !udp.expect_response => "without expect_response",
+                    UdpMatching::Sequenced => "with sequenced matching",
+                    UdpMatching::Raw => return Ok(()),
+                };
+                let default = UdpProtocolConfig::default();
+                let ignored = [
+                    ("max_sockets", udp.max_sockets.is_some()),
+                    ("loss_timeout", udp.loss_timeout != default.loss_timeout),
+                ];
+                match ignored.iter().find(|(_, is_set)| *is_set) {
+                    Some((name, _)) => fail(format!("udp: {name} has no effect {reason}")),
+                    None => Ok(()),
+                }
             }
             ProtocolConfig::Dns(dns) => {
                 if dns.domains.is_empty() && !has_plugin {
@@ -391,17 +414,36 @@ fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
             ));
         }
     }
-    // Other modes have no single responses that a server could delay or cut.
-    let answers = matches!(tcp.mode, TcpTestMode::RR | TcpTestMode::CRR);
+    // Of the modes with a protocol header, only some have single responses that
+    // a server could delay or cut.
+    let mode = tcp.mode;
+    let answers = matches!(mode, TcpTestMode::RR | TcpTestMode::CRR);
+    let is_echo = mode == TcpTestMode::Echo;
+    let sends_only = mode == TcpTestMode::Sink;
+    let receives_only = mode == TcpTestMode::Source;
     let ignored = [
+        ("framing", !is_echo && tcp.framing != TcpFraming::Raw),
+        ("expect_response", !is_echo && !tcp.expect_response),
+        ("payload_hex", receives_only && !tcp.payload.is_empty()),
+        (
+            "request_size",
+            (is_echo || receives_only) && !tcp.request_size.is_zero(),
+        ),
+        (
+            "response_size",
+            (is_echo || sends_only) && !tcp.response_size.is_zero(),
+        ),
         (
             "latency_us",
-            tcp.latency_us.is_some() && !answers && tcp.mode != TcpTestMode::Source,
+            tcp.latency_us.is_some() && !answers && !receives_only,
         ),
         ("error_rate", tcp.error_rate.is_some() && !answers),
     ];
     if let Some((name, _)) = ignored.iter().find(|(_, ignored)| *ignored) {
-        return fail(format!("tcp: {name} has no effect in mode {}", tcp.mode));
+        return fail(format!(
+            "tcp: {name} has no effect in mode {}",
+            mode.names()
+        ));
     }
     // Such a test would pass without having tested anything.
     let sends_nothing = tcp.request_size.is_zero() && tcp.payload.is_empty() && !has_plugin;
@@ -423,7 +465,7 @@ fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
     if let Some(missing) = missing {
         return fail(format!(
             "tcp: the test would not transfer anything: mode {} needs {missing}",
-            tcp.mode
+            mode.names()
         ));
     }
     match tcp.error_rate {
@@ -795,9 +837,10 @@ mod tests {
                 Some("payload"),
                 Some("a request size or a response size"),
             ),
-            ("maerts", Some("payload"), Some("a response size")),
-            ("maerts", Some("request"), Some("a response size")),
-            ("echo", Some("request"), Some("a payload")),
+            // These are ignored, so they are no replacement.
+            ("maerts", Some("payload"), Some("payload_hex")),
+            ("maerts", Some("request"), Some("request_size")),
+            ("echo", Some("request"), Some("request_size")),
             ("echo", Some("framing"), None),
             ("echo", Some("payload"), None),
             ("rr", Some("request"), None),
@@ -831,6 +874,111 @@ mod tests {
         }
     }
 
+    /// Accepting an option means that it has an effect.
+    #[test]
+    fn tcp_options_have_to_fit_the_mode() {
+        type Edit = fn(&mut TcpProtocolConfig);
+        let options: [(&str, Edit, &str); 7] = [
+            (
+                "framing",
+                |t| t.framing = TcpFraming::LengthPrefixed { width: 2 },
+                "echo",
+            ),
+            ("expect_response", |t| t.expect_response = false, "echo"),
+            (
+                "payload_hex",
+                |t| t.payload = vec![1],
+                "echo rr crr stream bidir",
+            ),
+            (
+                "request_size",
+                |t| t.request_size = ValueDistribution::Fixed(9),
+                "rr crr stream bidir",
+            ),
+            (
+                "response_size",
+                |t| t.response_size = ValueDistribution::Fixed(9),
+                "rr crr maerts bidir",
+            ),
+            ("latency_us", |t| t.latency_us = Some(5), "rr crr maerts"),
+            ("error_rate", |t| t.error_rate = Some(5), "rr crr"),
+        ];
+        for mode in ["echo", "rr", "crr", "stream", "maerts", "bidir"] {
+            // Something to transfer.
+            let needed = match mode {
+                "echo" => 2,
+                "maerts" => 4,
+                _ => 3,
+            };
+            for (name, edit, modes) in options {
+                let result = tcp(|t| {
+                    t.mode = mode.parse().unwrap();
+                    t.payload.clear();
+                    options[needed].1(t);
+                    edit(t);
+                });
+                match modes.split(' ').any(|m| m == mode) {
+                    true => result.unwrap(),
+                    false => rejects(result, &format!("tcp: {name} has no effect in mode")),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn udp_options_need_a_reply_to_wait_for() {
+        let udp = |edit: fn(&mut UdpProtocolConfig), matching, expect_response| {
+            let mut options = UdpProtocolConfig {
+                matching,
+                expect_response,
+                ..Default::default()
+            };
+            edit(&mut options);
+            with(|c| {
+                c.targets = vec!["udp://127.0.0.1:9".into()];
+                c.protocol = Some(ProtocolConfig::Udp(options));
+            })
+        };
+        let options: [(&str, fn(&mut UdpProtocolConfig)); 2] = [
+            ("max_sockets", |u| u.max_sockets = Some(5)),
+            ("loss_timeout", |u| u.loss_timeout = Duration::from_secs(5)),
+        ];
+        for (name, edit) in options {
+            udp(edit, UdpMatching::Raw, true).unwrap();
+            for (matching, expect_response, reason) in [
+                (UdpMatching::Sequenced, true, "with sequenced matching"),
+                (UdpMatching::Raw, false, "without expect_response"),
+                (UdpMatching::Sequenced, false, "without expect_response"),
+            ] {
+                let expected = format!("udp: {name} has no effect {reason}");
+                rejects(udp(edit, matching, expect_response), &expected);
+                // As if it had not been given.
+                let default = Duration::from_millis(1000);
+                assert_eq!(UdpProtocolConfig::default().loss_timeout, default);
+                udp(|_| {}, matching, expect_response).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn tls_settings_need_a_target_with_tls() {
+        let check = |targets: &[&str], plugin: bool| {
+            with(|c| {
+                c.targets = targets.iter().map(|t| t.to_string()).collect();
+                c.tls_client = Some(Default::default());
+                c.plugin = plugin.then(|| PluginConfig {
+                    plugin_type: PluginType::Lua,
+                    source: b"x".to_vec(),
+                });
+            })
+        };
+        rejects(check(&["http://a", "http://b"], false), "tls_client");
+        rejects(check(&["http://a/?u=https://b"], false), "tls_client");
+        check(&["http://a", "HTTPS://b"], false).unwrap();
+        check(&["http://a"], true).unwrap();
+        check(&[], true).unwrap();
+    }
+
     #[test]
     fn latency_and_errors_are_only_injected_into_responses() {
         for (mode, latency, errors) in [
@@ -844,8 +992,14 @@ mod tests {
             let with = |latency_us, error_rate| {
                 tcp(|t| {
                     t.mode = mode.parse().unwrap();
-                    t.request_size = ValueDistribution::Fixed(1);
-                    t.response_size = ValueDistribution::Fixed(1);
+                    match mode {
+                        "echo" => {}
+                        "maerts" => {
+                            t.payload.clear();
+                            t.response_size = ValueDistribution::Fixed(1);
+                        }
+                        _ => t.request_size = ValueDistribution::Fixed(1),
+                    }
                     t.latency_us = latency_us;
                     t.error_rate = error_rate;
                 })

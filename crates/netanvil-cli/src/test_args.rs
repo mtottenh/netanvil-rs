@@ -516,8 +516,10 @@ fn differs_from_default(command: &clap::Command, given: &ArgMatches, id: &str) -
             return false;
         };
         let number = |s: &str| s.parse::<f64>().ok();
+        let duration = |s: &str| parse_duration(s).ok();
         value.eq_ignore_ascii_case(&default)
             || number(&value).is_some_and(|n| number(&default) == Some(n))
+            || duration(&value).is_some_and(|d| duration(&default) == Some(d))
     };
     !given.get_raw(id).is_some_and(|mut values| values.all(same))
 }
@@ -554,7 +556,7 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
             For::TcpModes(modes)
                 if protocol == Protocol::Tcp && !modes.contains(&args.payload.mode) =>
             {
-                format!("has no effect with --mode {}", args.payload.mode)
+                format!("has no effect with --mode {}", raw(given, "mode"))
             }
             For::Together(id) if given.value_source(id).is_none() => {
                 format!("has no effect without {}", flag(id))
@@ -661,7 +663,12 @@ impl TestArgs {
                 }
                 None
             }
-            Protocol::Tcp => Some(ProtocolConfig::Tcp(self.payload.tcp(has_plugin)?)),
+            Protocol::Tcp => {
+                let mode_name = raw(given, "mode");
+                Some(ProtocolConfig::Tcp(
+                    self.payload.tcp(&mode_name, has_plugin)?,
+                ))
+            }
             Protocol::Udp => Some(ProtocolConfig::Udp(UdpProtocolConfig {
                 payload: self.payload.read(true)?,
                 expect_response: !self.payload.no_response,
@@ -736,7 +743,8 @@ impl PayloadArgs {
         }
     }
 
-    fn tcp(self, has_plugin: bool) -> Result<TcpProtocolConfig> {
+    /// `mode_name` is what the user calls the mode.
+    fn tcp(self, mode_name: &str, has_plugin: bool) -> Result<TcpProtocolConfig> {
         let payload = self.read(true)?;
         let mode = self.mode;
         let framing = match self.framing.as_str() {
@@ -749,16 +757,16 @@ impl PayloadArgs {
         let sends_chunks = matches!(mode, TcpTestMode::Sink | TcpTestMode::Bidir);
         let request_size = match self.request_size {
             Some(size) => size,
+            // Without an effect.
+            None if matches!(mode, TcpTestMode::Echo | TcpTestMode::Source) => {
+                ValueDistribution::Fixed(0)
+            }
             // As large as the payload that the plugin generates.
             None if has_plugin && payload.is_empty() => ValueDistribution::Fixed(0),
             None if sends_chunks && payload.is_empty() => ValueDistribution::Fixed(u16::MAX),
-            // Echo mode sends the payload as is and ignores the size.
-            None if mode == TcpTestMode::Echo => {
-                ValueDistribution::Fixed(u16::try_from(payload.len()).unwrap_or(u16::MAX))
-            }
             None => ValueDistribution::Fixed(u16::try_from(payload.len()).with_context(|| {
                 format!(
-                    "payload is {} bytes, --mode {mode} allows at most {}",
+                    "payload is {} bytes, --mode {mode_name} allows at most {}",
                     payload.len(),
                     u16::MAX
                 )
@@ -767,10 +775,11 @@ impl PayloadArgs {
         let is_unknown = has_plugin && request_size.is_zero();
         let response_size = match (self.response_size, mode) {
             (Some(size), _) => size,
+            (None, TcpTestMode::Echo | TcpTestMode::Sink) => ValueDistribution::Fixed(0),
             (None, TcpTestMode::Source) => ValueDistribution::Fixed(u16::MAX.into()),
             (None, TcpTestMode::Bidir) if is_unknown => ValueDistribution::Fixed(u16::MAX.into()),
             (None, TcpTestMode::RR | TcpTestMode::CRR) if is_unknown => bail!(
-                "--mode {mode} with a plugin needs --response-size, or --request-size if both \
+                "--mode {mode_name} with a plugin needs --response-size, or --request-size if both \
                  have the same size"
             ),
             (None, _) => request_size.clone().into(),
@@ -1584,6 +1593,10 @@ mod tests {
             "http://a --rate-mode adaptive --rate-config @rate.json --rps 100 --max-rps 10000",
             "http://a --rate-mode adaptive --error-rate-limit 2 --ramp-max-errors 5",
             "redis://a:1 --dns-query-type a --health-sample-rate 0",
+            // The same time in other units.
+            "http://a --udp-loss-timeout 1000ms",
+            "udp://a:1 --udp-matching sequenced --udp-loss-timeout 1.0s",
+            "udp://a:1 --no-response --udp-loss-timeout 1",
         ] {
             config(&files.line(&format!("--url {args}")));
         }
@@ -1647,6 +1660,24 @@ mod tests {
                 "cannot be used with",
             ),
             ("tcp://a:1 --mode stream --chunk-size 5", "--request-size"),
+            // Two modes have two names, and the user need not know the other.
+            (
+                "tcp://a:1 --mode maerts --request-size 10",
+                "--request-size has no effect with --mode maerts",
+            ),
+            (
+                "tcp://a:1 --mode source --request-size 10",
+                "no effect with --mode source",
+            ),
+            (
+                "tcp://a:1 --mode STREAM --response-size 10",
+                "no effect with --mode STREAM",
+            ),
+            ("tcp://a:1 --mode maerts --response-size 0", "maerts/source"),
+            (
+                "udp://a:1 --udp-matching sequenced --udp-loss-timeout 5s",
+                "--udp-loss-timeout has no effect without --udp-matching raw",
+            ),
         ] {
             let files = Files::new();
             let (args, _) = files.args(&("", args, ""));
@@ -1715,6 +1746,7 @@ mod tests {
     fn tcp_options() {
         let options = tcp("--payload-hex 00ff --framing delimiter --delimiter \\x00");
         assert_eq!(options.payload, [0, 0xff]);
+        assert!(options.request_size.is_zero() && options.response_size.is_zero());
         assert_eq!(options.framing, TcpFraming::Delimiter(vec![0]));
         let options = tcp("--payload-hex 00ff --mode crr");
         assert_eq!(options.mode, TcpTestMode::CRR);
@@ -1734,6 +1766,7 @@ mod tests {
         );
         let own = tcp("--mode stream --payload abc");
         assert_eq!(own.request_size, ValueDistribution::Fixed(3));
+        assert!(own.response_size.is_zero());
 
         // Not the size of a payload that there is not.
         let own = tcp("--mode rr --request-size uniform:100,200");

@@ -469,6 +469,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
         }
     }
     let mut key = config(None, None);
+    key.targets = vec!["https://127.0.0.1:1/".into()];
     key.tls_client = Some(TlsClientConfig {
         ca_cert: Some(file(dir.path(), "ca.pem", "x")),
         ..Default::default()
@@ -759,7 +760,7 @@ fn a_leader_cannot_choose_files_of_an_agent() {
         },
         lease_ms: 10_000,
         config: TestConfig {
-            targets: vec!["http://127.0.0.1:1/".into()],
+            targets: vec!["https://127.0.0.1:1/".into()],
             control_trace: Some("trace.jsonl".into()),
             ..Default::default()
         },

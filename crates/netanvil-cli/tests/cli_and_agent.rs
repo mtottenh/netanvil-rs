@@ -213,7 +213,6 @@ fn udp_options_reach_the_executor_directly_and_on_agents() {
         payload: b"ping".to_vec(),
         matching,
         max_sockets,
-        loss_timeout: Duration::from_millis(300),
         ..Default::default()
     };
     let raw: &[&str] = &["--udp-max-sockets", "3", "--udp-loss-timeout", "300ms"];
@@ -221,7 +220,15 @@ fn udp_options_reach_the_executor_directly_and_on_agents() {
     for (args, options, sockets, prefix) in [
         // Plus those that one socket is given up for every 300 ms to see
         // whether the server is still silent: three or four in one second.
-        (raw, options(UdpMatching::Raw, Some(3)), 5..=7, 0),
+        (
+            raw,
+            UdpProtocolConfig {
+                loss_timeout: Duration::from_millis(300),
+                ..options(UdpMatching::Raw, Some(3))
+            },
+            5..=7,
+            0,
+        ),
         (sequenced, options(UdpMatching::Sequenced, None), 1..=1, 8),
     ] {
         let check = |seen: &Datagrams| {

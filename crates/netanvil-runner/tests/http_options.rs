@@ -232,14 +232,22 @@ fn unusable_tls_settings_are_rejected_before_the_start() {
         ca_cert: Some("/does/not/exist.pem".into()),
         ..Default::default()
     };
-    for scheme in ["http", "https"] {
+    // One target with TLS is enough.
+    for (targets, expected) in [
+        (&["https"][..], "CA certificate: neither PEM"),
+        (&["http", "https"], "CA certificate: neither PEM"),
+        (&["http"], "tls_client has no effect"),
+    ] {
+        let url = |scheme: &&str| format!("{scheme}://127.0.0.1:1/");
         let config = TestConfig {
             tls_client: Some(bad_ca.clone()),
-            ..config(format!("{scheme}://127.0.0.1:1/"))
+            targets: targets.iter().map(url).collect(),
+            ..config(url(&"http"))
         };
         let error = prepare(config).err().unwrap().to_string();
         // Not the value itself, which may be a key given by mistake.
-        assert!(error.contains("CA certificate: neither PEM"), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("not/exist"), "{error}");
     }
 }
 

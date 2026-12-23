@@ -76,8 +76,9 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 	The rate changes at these times, whatever *--control-interval* is. With
 	*netanvil-cli-leader*(1), each agent changes its rate when the message of
 	the leader arrives, so that is late by the latency of the network. An
-	agent that does not answer can delay a change for the others by up to a
-	second. One that misses the message gets the next within a few seconds.
+	agent that does not answer can delay a change for the others by up to two
+	seconds, until the leader gives it up. One that always answers just in
+	time, after almost a second, does so for the whole test. One that misses the message gets the next within a few seconds.
 
 # ADAPTIVE MODE
 

@@ -215,8 +215,9 @@ were due have completed, whatever their latency.
 After a cut, the next one has to wait until the metrics can show the effect of
 the first. This feedback delay is the control interval plus the p99 latency plus
 the lag of the smoother; _cooldown.feedback_delay_ overrides it for targets that
-react more slowly. Only if a metric gets twice as bad as the worst one was at the
-first cut, for two windows in a row, the second cut comes earlier.
+react more slowly. Only if a metric is twice as bad as what the first cut was made
+for, for two windows in a row, the second cut comes earlier. That is also the case
+if smoothing still hid at the first cut how bad the metric was.
 
 A limit given as _threshold_from_baseline_ needs a warmup and a latency metric.
 If the warmup yields too few samples, the rate is held until there are enough.

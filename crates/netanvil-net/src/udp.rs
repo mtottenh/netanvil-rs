@@ -94,7 +94,9 @@ impl UdpSockets {
     /// Get a socket that no other request uses, waiting for one if necessary.
     ///
     /// Fails with [`ClientError::PoolExhausted`] if that took so long that a
-    /// reply is not to be expected before the request times out.
+    /// reply is not to be expected before the request times out, or if so many
+    /// requests have piled up behind lost ones that the target could not cope
+    /// with all of them at once.
     pub async fn acquire(
         &self,
         target: SocketAddr,
@@ -160,7 +162,7 @@ impl UdpSockets {
             let until = start + patience * self.loss_timeout;
             if let Ok(checkout) = timeout_at(until, acquire.as_mut()).await {
                 attempt.dequeued();
-                if attempt.can_be_answered(&requests) {
+                if attempt.can_be_answered(&requests) && !requests.turns_away(start) {
                     return Ok(checkout);
                 }
                 if let Checkout::Reused(lease) = checkout {

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::{pin, Pin};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -1191,4 +1192,106 @@ async fn a_socket_that_comes_too_late_is_kept() {
     run_ok(&executor, &spec).await;
     // The one in the middle was not sent.
     assert_eq!((server.datagrams(), server.clients()), (2, 1));
+}
+
+/// While lost requests hold all sockets, others queue up. If the server came
+/// back and got them all at once, it might lose most of them again.
+#[compio::test]
+async fn a_backlog_is_not_sent_at_once_after_an_outage() {
+    const SOCKETS: usize = 20;
+    let server = serve(|s, peer, data, index| {
+        if index >= SOCKETS {
+            s.send_to(data, peer).unwrap();
+        }
+    });
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_millis(300),
+        max_sockets: SOCKETS,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let mut lost: FuturesUnordered<_> = (0..SOCKETS).map(|_| run(&executor, &spec)).collect();
+    while server.datagrams() < SOCKETS {
+        let step = pin!(compio::time::sleep(Duration::from_millis(1)));
+        futures::future::select(lost.next(), step).await;
+    }
+
+    let backlog = join_all((0..100).map(|_| run(&executor, &spec)));
+    let results = {
+        let lost = lost.by_ref().for_each(|_| async {});
+        match futures::future::select(pin!(backlog), pin!(lost)).await {
+            futures::future::Either::Left((results, _)) => results,
+            futures::future::Either::Right(_) => panic!("all sockets were given to the backlog"),
+        }
+    };
+    let answered = results.iter().filter(|r| r.error.is_none()).count();
+    let not_sent = results.iter().filter(|r| {
+        let error = r.error.as_ref();
+        error
+            .is_some_and(|e| matches!(e, ExecutionError::Client(ClientError::PoolExhausted { .. })))
+    });
+    assert_eq!(answered + not_sent.count(), 100);
+    // The one that found out that the server is back, and maybe others that got
+    // the sockets of the first to give up.
+    assert!((1..=3).contains(&answered), "{answered} sent");
+    // Later ones are sent as usual.
+    for _ in 0..50 {
+        run_ok(&executor, &spec).await;
+    }
+}
+
+/// Answers at most `per_second` datagrams, and the same for 50 ms at once.
+fn capped_server(per_second: f64) -> Server {
+    let burst = per_second / 20.0;
+    let (mut tokens, mut last) = (burst, Instant::now());
+    serve(move |s, peer, data, _| {
+        let now = Instant::now();
+        tokens = burst.min(tokens + (now - last).as_secs_f64() * per_second);
+        last = now;
+        if tokens >= 1.0 {
+            tokens -= 1.0;
+            s.send_to(data, peer).unwrap();
+        }
+    })
+}
+
+/// This process gets no CPU for a while. The requests that were due meanwhile
+/// are too many at once, but the rate is one that the server can handle.
+#[compio::test]
+async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
+    const RATE: f64 = 1200.0;
+    let server = capped_server(1300.0);
+    let executor = Rc::new(UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(60),
+        max_sockets: 600,
+        ..Default::default()
+    }));
+    let spec = Rc::new(spec(server.addr, b"ping"));
+    let start = Instant::now();
+    let due = |n: usize| start + Duration::from_secs_f64(n as f64 / RATE);
+    let mut tasks = Vec::new();
+    let mut has_stalled = false;
+    while start.elapsed() < Duration::from_secs(10) {
+        if !has_stalled && start.elapsed() > Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(900));
+            has_stalled = true;
+        }
+        while due(tasks.len()) <= Instant::now() {
+            let (executor, spec) = (executor.clone(), spec.clone());
+            tasks.push(compio::runtime::spawn(async move {
+                run(&executor, &spec).await.error.is_none()
+            }));
+        }
+        compio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Those of the last 6 s. The machine may hold this up once more.
+    let recent = tasks.split_off((4.0 * RATE) as usize);
+    let sent = recent.len();
+    let answered = join_all(recent.into_iter().map(|task| {
+        let mut task = Box::pin(task);
+        async move { task.as_mut().now_or_never().is_some_and(|r| r.unwrap()) }
+    }));
+    let answered = answered.await.into_iter().filter(|ok| *ok).count();
+    assert!(answered * 10 >= sent * 7, "{answered} of {sent}");
 }

@@ -260,6 +260,12 @@ latest replies from the same target: as long as the slowest of them, except for 
 single one that took longer than all others. A request is only sent if it has
 that much time and a little more, or half of *--timeout* before the first reply.
 
+While lost requests hold all sockets, many others can queue up. To send all of
+them once there is room could be more than the server can take, even if the rate
+of the test is not. So if at some time more requests were lost than answered, only
+as many of the queue are sent as were answered then. The others fail at once with
+the same client-side error, as if they had waited too long.
+
 A datagram that was sent after such a wait and got no reply is counted as lost if
 it had as much time as others needed, and at least half of *--timeout*. If it had
 less than that, the target must have answered later ones when the reply was

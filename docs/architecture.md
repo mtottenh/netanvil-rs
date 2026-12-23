@@ -246,6 +246,14 @@ its socket before all others, and has nearly all of its timeout left
 (`Waiting::gets_more_time()`). Until that is answered or has failed, requests
 without a reply are not counted as lost.
 
+Lost requests can hold all sockets for the whole loss timeout, and others queue up
+behind them. Sent in one burst, those can overload a target that easily handles
+the rate of the test, get lost, and hold all sockets next, without end. A single
+stall of the client can start this. So when lost requests are found after a while
+without any, `Waiting::limit_backlog()` looks at how densely they were lost. If at
+some time more were lost than answered, no more of the queue are sent than were
+answered then. The rest fails as `PoolExhausted`.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:

@@ -549,3 +549,37 @@ async fn a_query_that_is_refused_is_lost_even_if_it_had_to_wait_before() {
     assert_eq!((packets.sent, packets.received), (4, 3));
     assert_eq!((packets.lost, packets.given_up), (1, 0));
 }
+
+/// Queries that queued up during an outage are not sent all at once after it.
+#[compio::test]
+async fn a_backlog_is_not_sent_at_once_after_an_outage() {
+    const SOCKETS: usize = 20;
+    let (server, received) = slow_server(Duration::ZERO, SOCKETS);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_millis(300),
+        max_sockets: SOCKETS,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let mut lost: FuturesUnordered<_> = (0..SOCKETS).map(|_| run_with(&executor, &spec)).collect();
+    while received.load(SeqCst) < SOCKETS {
+        let step = pin!(compio::time::sleep(Duration::from_millis(1)));
+        futures::future::select(lost.next(), step).await;
+    }
+
+    let backlog = futures::future::join_all((0..100).map(|_| run_with(&executor, &spec)));
+    let results = {
+        let lost = lost.by_ref().for_each(|_| async {});
+        match futures::future::select(pin!(backlog), pin!(lost)).await {
+            futures::future::Either::Left((results, _)) => results,
+            futures::future::Either::Right(_) => panic!("all sockets were given to the backlog"),
+        }
+    };
+    let answered = results.iter().filter(|r| r.error.is_none()).count();
+    let not_sent = results.iter().filter(|r| pool_exhausted(r)).count();
+    assert_eq!(answered + not_sent, 100);
+    assert!((1..=3).contains(&answered), "{answered} sent");
+    let r = run_with(&executor, &spec).await;
+    assert!(r.error.is_none(), "{r:?}");
+}

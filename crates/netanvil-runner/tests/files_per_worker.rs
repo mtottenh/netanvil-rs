@@ -3,8 +3,6 @@
 //!
 //! In a binary of its own because it counts the open files of the process.
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::time::Duration;
 
 use netanvil_runner::{run, Hooks};
@@ -16,25 +14,26 @@ fn open_files() -> usize {
 
 #[test]
 fn each_worker_needs_two_files() {
-    let during = |workers| {
-        let last = Rc::new(Cell::new(0));
-        let seen = last.clone();
+    // While all workers are ready and none has been told to start or to stop.
+    let ready_with = |workers| {
+        let (ready_tx, ready) = flume::bounded(1);
+        let (gate, gate_rx) = flume::bounded(1);
+        let counting = std::thread::spawn(move || {
+            ready.recv().unwrap();
+            let open = open_files();
+            gate.send(()).unwrap();
+            open
+        });
         let config = TestConfig {
             targets: vec!["http://127.0.0.1:1/".into()],
-            duration: Duration::from_millis(500),
+            duration: Duration::from_millis(100),
             rate: RateConfig::Static { rps: 0.0 },
             num_cores: workers,
-            control_interval: Duration::from_millis(100),
             ..Default::default()
         };
-        run(
-            config,
-            Hooks::new().on_progress(move |_| seen.set(open_files())),
-        )
-        .unwrap();
-        last.get()
+        run(config, Hooks::new().ready(ready_tx).start_gate(gate_rx)).unwrap();
+        counting.join().unwrap()
     };
-    let one = during(1);
-    assert!(one > 0);
-    assert_eq!(during(5) - one, 4 * 2);
+    let one = ready_with(1);
+    assert_eq!(ready_with(5) - one, 4 * 2);
 }

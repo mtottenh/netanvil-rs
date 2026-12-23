@@ -41,6 +41,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// schedule. Leaves room to start the timer thread.
 const START_LEAD: Duration = Duration::from_millis(5);
 
+/// Told which CPUs the threads of a test get.
+pub type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
+
 /// Optional connections between a test run and its surroundings.
 #[derive(Default)]
 pub struct TestOptions {
@@ -69,8 +72,8 @@ pub struct TestOptions {
     /// Invoked when no more requests are sent and the wait for outstanding
     /// ones begins.
     pub on_drain: Option<Box<dyn FnOnce()>>,
-    /// Told which CPUs the threads get, before they are started.
-    pub on_layout: Option<Box<dyn FnOnce(&CoreLayout)>>,
+    /// Invoked before the threads are started.
+    pub on_layout: Option<LayoutCallback>,
 }
 
 /// Builder for configuring and running a load test with any protocol.

@@ -7,7 +7,7 @@ use http::HeaderName;
 use netanvil_core::isolation::CoreLayout;
 use netanvil_core::{
     EventRecorderFactory, GenericGeneratorFactory, GenericTestBuilder, GenericTransformerFactory,
-    HealthCounters, TestResult,
+    HealthCounters, LayoutCallback, TestResult,
 };
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
 use netanvil_plugin::PluginSpec;
@@ -27,8 +27,6 @@ use crate::Hooks;
 const DEFAULT_MAX_CONNECTIONS: usize = 100;
 
 type Start = Box<dyn FnOnce(Hooks, LayoutCallback) -> Result<TestResult> + Send>;
-
-type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
 
 /// A test that is ready to run.
 pub struct PreparedTest {

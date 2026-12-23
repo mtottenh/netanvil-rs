@@ -53,6 +53,15 @@ impl Sockets {
         }
     }
 
+    /// How many sockets are released when this is dropped during the end.
+    #[cfg(test)]
+    pub(crate) fn released_by<T>(&self, dropped: T) -> usize {
+        self.is_closing.set(true);
+        drop(dropped);
+        self.is_closing.set(false);
+        self.released.take().len()
+    }
+
     /// Close those that no operation refers to. Returns how many are left.
     fn close_unused(&self) -> usize {
         let mut released = self.released.borrow_mut();

@@ -459,3 +459,30 @@ fn text(name: &HeaderName, value: &HeaderValue) -> (String, String) {
     let value = String::from_utf8_lossy(value.as_bytes());
     (name.as_str().to_owned(), value.into_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise, the end of the executor would not wait for them.
+    #[compio::test]
+    async fn sockets_of_connections_are_known_to_the_tasks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let executor = HttpExecutor::new();
+        let target = executor.target(&url).unwrap();
+        let progress = Progress::new();
+        let connect = executor
+            .connector
+            .connect(&target.origin.endpoint, &progress);
+        let (stream, _is_h2) = connect.await.unwrap();
+        assert_eq!(executor.tasks.sockets().released_by(stream), 1);
+    }
+
+    #[test]
+    fn requests_are_limited_to_the_configured_time() {
+        let timeout = Duration::from_millis(1234);
+        let executor = HttpExecutor::with_timeout(timeout);
+        assert_eq!(executor.deadlines.duration(), timeout);
+    }
+}

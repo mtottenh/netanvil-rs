@@ -34,6 +34,11 @@ impl Deadlines {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn duration(&self) -> Duration {
+        self.limit
+    }
+
     /// Run `future` until it is done, or for as long as the limit allows. What
     /// is done by then counts, however late it is looked at.
     ///
@@ -246,6 +251,22 @@ mod tests {
         let work = pin!(pending::<()>());
         assert!(limits.limit(&tasks, work).await.is_err());
         assert!(limits.queue.borrow().slots.is_empty());
+        tasks.close();
+    }
+
+    #[compio::test]
+    async fn the_limit_counts_from_the_start_of_the_request() {
+        const LIMIT: Duration = Duration::from_secs(1000);
+        let tasks = Rc::<Tasks>::default();
+        let limits = Deadlines::new(LIMIT);
+        let before = Instant::now();
+        let mut request = pin!(async {
+            let work = pin!(pending::<()>());
+            limits.limit(&tasks, work).await.is_ok()
+        });
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        let deadline = limits.queue.borrow().first_deadline().unwrap();
+        assert!(before + LIMIT <= deadline && deadline <= Instant::now() + LIMIT);
         tasks.close();
     }
 

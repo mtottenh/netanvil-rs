@@ -219,10 +219,11 @@ fn a_silent_stream_server_shows_up_in_the_result() {
         assert_eq!((result.total_requests, result.abandoned_requests), (0, 100));
         assert_eq!(result.packet_loss, None);
         assert_summary_says(&result, "Abandoned:            100");
+        assert_summary_says(&result, "Error rate:              n/a\n");
 
         let result = result_of(with_timeout(config));
         assert_eq!((result.total_requests, result.total_errors), (100, 100));
-        assert_eq!(result.latency_max, Duration::ZERO);
+        assert_eq!(result.latency_max, None);
     }
 }
 
@@ -249,7 +250,7 @@ fn timeouts_with_an_explanation_have_no_latency() {
     for (addr, protocol) in [(incomplete, tcp()), (not_a_response, dns())] {
         let result = result_of(with_timeout(config(&[addr], protocol)));
         assert_eq!((result.total_requests, result.total_errors), (100, 100));
-        assert_eq!(result.latency_max, Duration::ZERO);
+        assert_eq!(result.latency_max, None);
     }
 }
 
@@ -365,7 +366,7 @@ fn refused_connections_have_no_latency() {
     for protocol in [tcp(), redis()] {
         let result = result_of(config(&[addr], protocol));
         assert_eq!((result.total_requests, result.total_errors), (100, 100));
-        assert_eq!(result.latency_max, Duration::ZERO);
+        assert_eq!(result.latency_max, None);
     }
 }
 

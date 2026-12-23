@@ -596,7 +596,7 @@ fn test_tcp_large_payload_sustained() {
         achieved_rps
     );
     assert!(
-        result.latency_p99 < Duration::from_millis(20),
+        result.latency_p99.unwrap() < Duration::from_millis(20),
         "p99 latency too high: {:?} (expected < 20ms)",
         result.latency_p99
     );
@@ -1484,12 +1484,12 @@ fn test_latency_injection() {
     );
     // p50 should reflect the 5ms injection floor.
     assert!(
-        result.latency_p50 >= Duration::from_millis(5),
+        result.latency_p50 >= Some(Duration::from_millis(5)),
         "p50 latency should be >= 5ms with 5ms injection, got {:?}",
         result.latency_p50
     );
     assert!(
-        result.latency_p50 < Duration::from_millis(25),
+        result.latency_p50.unwrap() < Duration::from_millis(25),
         "p50 latency should be < 25ms (bounded above injection), got {:?}",
         result.latency_p50
     );
@@ -2110,12 +2110,12 @@ fn test_udp_latency_injection_udp() {
         result.total_errors
     );
     assert!(
-        result.latency_p50 >= Duration::from_millis(2),
+        result.latency_p50 >= Some(Duration::from_millis(2)),
         "p50 latency should be >= 2ms with 2ms injection, got {:?}",
         result.latency_p50
     );
     assert!(
-        result.latency_p50 < Duration::from_millis(15),
+        result.latency_p50.unwrap() < Duration::from_millis(15),
         "p50 latency should be < 15ms (bounded above), got {:?}",
         result.latency_p50
     );

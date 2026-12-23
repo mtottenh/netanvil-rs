@@ -50,5 +50,6 @@ pub fn worker_config(
         num_workers: core_id + 1,
         metrics_interval,
         drain_timeout: Duration::from_secs(5),
+        permit: None,
     }
 }

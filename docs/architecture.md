@@ -918,7 +918,7 @@ whatever the criteria say. The exit codes of `test` and
 |---|---|
 | 0 | The test ran as configured and met all criteria |
 | 1 | The test could not be started or completed. There may be a result, but it is not that of the whole test |
-| 2 | The arguments or the configuration are wrong, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
+| 2 | The arguments or the configuration are wrong, or need more than the machine allows, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
 | 3 | The test was completed, but did not meet all criteria |
 
 Only the result goes to stdout: a report, or with `--output json` one JSON

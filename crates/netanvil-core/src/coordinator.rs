@@ -190,6 +190,8 @@ pub struct Coordinator {
     give_up_at: Option<Instant>,
     /// How long workers wait for outstanding requests after the test.
     drain_timeout: Duration,
+    /// Time that threads get to exit beyond that.
+    exit_grace: Duration,
     /// Latest (in-flight count, capacity) per worker. Kept outside the
     /// aggregates because a gauge must not be summed over time.
     in_flight: Vec<(u64, u64)>,
@@ -291,6 +293,7 @@ impl Coordinator {
             thread_events,
             give_up_at: None,
             drain_timeout: Duration::ZERO,
+            exit_grace: EXIT_GRACE,
             tick_aggregate: AggregateMetrics::new(),
             total_aggregate: AggregateMetrics::new(),
             test_duration,
@@ -318,6 +321,12 @@ impl Coordinator {
             stall_detector: StallDetector::default(),
             in_flight_limit_warned: false,
         }
+    }
+
+    /// Threads get this much longer to exit, because a single step of a worker
+    /// may take that long.
+    pub fn extend_exit_grace(&mut self, by: Duration) {
+        self.exit_grace = EXIT_GRACE + by;
     }
 
     /// Configure how long workers wait for outstanding requests after the test.
@@ -391,18 +400,17 @@ impl Coordinator {
     ///
     /// Fails if a worker or the timer thread fails: the remaining threads are
     /// stopped at once, because incomplete measurements would be misleading.
+    /// Threads that do not stop at the end are not worth losing everything
+    /// for: they are counted in the result.
     pub fn run(&mut self) -> Result<TestResult> {
         let result = self.run_to_completion();
         if let Err(error) = &result {
             tracing::error!(%error, "test failed, stopping all threads");
-            let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
-            for worker in &self.io_workers {
-                let _ = worker.control_tx.send(WorkerControl::Abort);
-            }
+            self.abort_threads();
             // Further failures are most likely consequences of the first.
             let deadline = *self
                 .give_up_at
-                .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
+                .get_or_insert_with(|| Instant::now() + self.exit_grace);
             while self.running_threads > 0 && self.next_thread_exit(deadline).is_some() {}
         }
         self.join_threads();
@@ -458,6 +466,11 @@ impl Coordinator {
 
         self.stop_workers();
         self.await_drain()?;
+        if self.running_threads > 0 {
+            tracing::error!(count = self.running_threads, "threads did not stop in time");
+            // For when they get to it.
+            self.abort_threads();
+        }
         Ok(self.collect_final_metrics(measured_time))
     }
 
@@ -479,16 +492,20 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Wait until all threads have ended by themselves.
+    fn abort_threads(&self) {
+        let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
+        for worker in &self.io_workers {
+            let _ = worker.control_tx.send(WorkerControl::Abort);
+        }
+    }
+
+    /// Wait until all threads have ended by themselves, or should have.
     fn await_drain(&mut self) -> Result<()> {
-        let deadline = Instant::now() + self.drain_timeout + EXIT_GRACE;
+        let deadline = Instant::now() + self.drain_timeout + self.exit_grace;
         self.give_up_at = Some(deadline);
         while self.running_threads > 0 {
             let Some(exit) = self.next_thread_exit(deadline) else {
-                return Err(NetAnvilError::Engine(format!(
-                    "{} threads did not stop in time",
-                    self.running_threads
-                )));
+                break;
             };
             exit_result(&exit)?;
         }
@@ -509,11 +526,12 @@ impl Coordinator {
         }
     }
 
-    /// Join the threads that have ended. One that is stuck is left behind: it
+    /// Join the threads if all have ended. One that is stuck is left behind: it
     /// owns everything it uses, and waiting for it would block forever.
     fn join_threads(&mut self) {
         if self.running_threads > 0 {
             tracing::error!(count = self.running_threads, "leaving stuck threads behind");
+            // Dropping the handles keeps track of them.
             return;
         }
         let workers = self.io_workers.iter_mut().map(|w| &mut w.thread);
@@ -682,6 +700,9 @@ impl Coordinator {
             WorkerCommand::UpdateMetadata(headers) => Some(TimerCommand::UpdateMetadata(headers)),
             WorkerCommand::Stop => {
                 self.stopped = true;
+                for worker in &self.io_workers {
+                    let _ = worker.control_tx.send(WorkerControl::AbandonQueued);
+                }
                 Some(TimerCommand::Stop)
             }
             WorkerCommand::Hold(hold_cmd) => {
@@ -754,6 +775,7 @@ impl Coordinator {
             in_flight: self.in_flight.iter().map(|(count, _)| count).sum(),
             in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
             stalled: false,
+            client_stuck: false,
         };
         let service = self.total_aggregate.service_time_histogram();
         load.stalled = self.stall_detector.is_stalled(
@@ -856,7 +878,7 @@ impl Coordinator {
         false
     }
 
-    /// Compute the final result, after all workers have ended.
+    /// Compute the final result, after the workers have ended.
     fn collect_final_metrics(&mut self, measured_time: Duration) -> TestResult {
         for (worker, in_flight) in self.io_workers.iter().zip(&mut self.in_flight) {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
@@ -881,6 +903,7 @@ impl Coordinator {
             in_flight_capacity: self.in_flight.iter().map(|(_, capacity)| capacity).sum(),
             // What was never answered has been abandoned by now.
             stalled: false,
+            client_stuck: self.running_threads > 0,
         };
         let saturation = SaturationInfo {
             rate_achievement: achievement(total_requests, self.expected_total),
@@ -919,6 +942,7 @@ impl Coordinator {
             total_bytes_received: bytes_received,
             throughput_send_mbps: bytes_sent as f64 * 8.0 / secs / 1_000_000.0,
             throughput_recv_mbps: bytes_received as f64 * 8.0 / secs / 1_000_000.0,
+            stuck_threads: self.running_threads,
             saturation,
         }
     }

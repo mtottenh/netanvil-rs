@@ -11,8 +11,8 @@ use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     ConnectionConfig, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginType,
-    ProtocolConfig, RateConfig, RedisProtocolConfig, TcpFraming, TcpProtocolConfig, TcpTestMode,
-    TestConfig, UdpProtocolConfig, ValueDistribution,
+    ProtocolConfig, RateConfig, RedisProtocolConfig, SaturationAssessment, TcpFraming,
+    TcpProtocolConfig, TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
 };
 
 fn config(targets: &[String], protocol: Option<ProtocolConfig>) -> TestConfig {
@@ -506,7 +506,7 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
         .commands(command_rx)
         .on_progress(move |_| drop(command_tx.send(WorkerCommand::Stop)));
     let mut plugin = plugin(PluginType::Lua, "function generate() while true do end end");
-    plugin.as_mut().unwrap().limits.call_timeout_ms = 200;
+    plugin.as_mut().unwrap().limits.call_timeout_ms = 300;
     let started = Instant::now();
     let result = run(
         TestConfig {
@@ -518,9 +518,39 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
         hooks,
     )
     .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(60), "stop ignored");
-    assert!(result.generator_errors > 0);
+    // The queue holds hundreds of requests, of which each would take 300 ms.
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "stopped after {elapsed:?}"
+    );
+    assert!((1..30).contains(&result.generator_errors), "{result:?}");
     assert_eq!(result.total_requests, 0);
+    assert!(result.abandoned_requests > 0);
+    // The server has no part in this.
+    assert_eq!(
+        result.saturation.assessment,
+        SaturationAssessment::ClientSaturated
+    );
+}
+
+/// A call may take longer than the engine waits for other threads.
+#[test]
+fn a_test_waits_for_the_longest_call_of_its_plugin() {
+    let mut plugin = plugin(PluginType::Lua, "function generate() while true do end end");
+    plugin.as_mut().unwrap().limits.call_timeout_ms = 8_000;
+    let result = run(
+        TestConfig {
+            duration: Duration::from_secs(1),
+            drain_timeout: Some(Duration::ZERO),
+            plugin,
+            ..config(&["http://127.0.0.1:9".into()], None)
+        },
+        Hooks::new(),
+    )
+    .unwrap();
+    assert_eq!(result.stuck_threads, 0);
+    assert_eq!(result.generator_errors, 1);
 }
 
 #[test]

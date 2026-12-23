@@ -394,6 +394,14 @@ impl PluginLimits {
         Duration::from_millis(self.call_timeout_ms)
     }
 
+    /// The longest that a worker is out of reach because of its plugin. After
+    /// the last look at its commands, it can deliver responses, generate a
+    /// request and deliver again. A plugin that was interrupted in one of these
+    /// is loaded again for the next.
+    pub fn longest_step(&self) -> Duration {
+        self.load_timeout() + 3 * self.call_timeout()
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.memory_mb as usize * 1024 * 1024
     }

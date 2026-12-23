@@ -26,6 +26,13 @@ impl fmt::Display for Report<'_> {
 
         writeln!(f)?;
         writeln!(f, "\u{2501}\u{2501}\u{2501} Results \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}")?;
+        if r.stuck_threads > 0 {
+            writeln!(
+                f,
+                "  INCOMPLETE: {} threads did not stop, their last requests are missing",
+                r.stuck_threads
+            )?;
+        }
         writeln!(f, "  Duration:        {:>10.2?}", r.duration)?;
         writeln!(f, "  Total requests:  {:>10}", r.total_requests)?;
         writeln!(f, "  Total errors:    {:>10}", r.total_errors)?;

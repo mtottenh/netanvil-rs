@@ -710,6 +710,9 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
         coordinator.set_response_signal_configs(config.response_signal_headers.clone());
     }
     coordinator.set_drain_timeout(config.effective_drain_timeout());
+    if let Some(plugin) = &config.plugin {
+        coordinator.extend_exit_grace(plugin.limits.longest_step());
+    }
     if let Some(n) = config.max_requests {
         coordinator.max_requests(n);
     }

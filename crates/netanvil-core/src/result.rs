@@ -54,6 +54,9 @@ pub struct TestResult {
     pub throughput_send_mbps: f64,
     /// Receive throughput in megabits per second.
     pub throughput_recv_mbps: f64,
+    /// Threads that did not stop in time and were left behind. If there are
+    /// any, the result lacks what they did since their last report.
+    pub stuck_threads: usize,
     /// Client/server saturation assessment over the entire test.
     pub saturation: SaturationInfo,
 }

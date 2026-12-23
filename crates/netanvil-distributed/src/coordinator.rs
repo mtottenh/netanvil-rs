@@ -4,6 +4,7 @@
 //! the agents measured, asks the rate controller for a rate and splits that
 //! between the agents. `docs/architecture.md` describes the protocol.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -55,6 +56,9 @@ const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 const FINISH_MARGIN: Duration = Duration::from_secs(5);
 /// How fast the limit of an agent that was saturated is raised, per window.
 const LIMIT_GROWTH: f64 = 1.1;
+/// Bytes of an agent's warnings that are kept. It has a few sentences at most,
+/// unless somebody has taken it over and wants to fill the leader's memory and log.
+const MAX_WARNINGS: usize = 16 * 1024;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
@@ -151,6 +155,8 @@ pub struct NodeOutcome {
     pub addr: String,
     pub status: NodeStatus,
     pub error: Option<String>,
+    /// Limits of its machine that may have influenced the test.
+    pub warnings: Vec<String>,
     pub target_rps: f64,
     /// From the agent's last report if it could not deliver its result.
     pub result: NodeResult,
@@ -181,6 +187,8 @@ struct Node {
     error: Option<String>,
     /// The error is one of the configuration.
     invalid: bool,
+    /// What it said about its machine. Logged already.
+    warnings: Vec<String>,
     /// When the latest report arrived. No earlier than the moment from which
     /// the agent's lease can run.
     reported: Instant,
@@ -450,6 +458,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 lost: false,
                 error: None,
                 invalid: false,
+                warnings: Vec::new(),
                 reported: Instant::now(),
                 reported_at_ms: 0,
                 last_seen: SystemTime::now(),
@@ -583,19 +592,43 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         !self.incomplete_start
     }
 
-    async fn prepare(&mut self) -> Result<()> {
-        let request = Rc::new(PrepareRequest {
-            protocol_version: PROTOCOL_VERSION,
-            release: RELEASE.into(),
-            test: self.test.clone(),
-            lease_ms: self.lease.as_millis() as u64,
-            config: self.config_for_agents(),
+    /// The test for each agent. Those with the same number of workers share one,
+    /// because the configuration can contain a large plugin.
+    fn prepare_requests(&self) -> Vec<Rc<PrepareRequest>> {
+        let workers = self.nodes.iter().map(|node| match self.config.num_cores {
+            0 => node.cores.max(1),
+            configured => configured,
         });
+        let workers: Vec<usize> = workers.collect();
+        let all: usize = workers.iter().sum();
+        // The rate is shared out by workers, until some of them cannot keep up.
+        let load = self.config.planned_load();
+        let mut requests = HashMap::new();
+        let request = |&workers: &usize| {
+            let request = requests.entry(workers).or_insert_with(|| {
+                Rc::new(PrepareRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    release: RELEASE.into(),
+                    test: self.test.clone(),
+                    lease_ms: self.lease.as_millis() as u64,
+                    config: self.config_for_agents(),
+                    planned_load: load.share(workers as f64 / all as f64),
+                })
+            });
+            request.clone()
+        };
+        workers.iter().map(request).collect()
+    }
+
+    async fn prepare(&mut self) -> Result<()> {
+        let requests = self.prepare_requests();
         // The configuration can contain a large plugin.
         let limit = LEADER_START_TIMEOUT / 2;
-        let mut answers: FuturesUnordered<_> = (0..self.nodes.len())
-            .map(|i| {
-                let (client, request) = (self.client.clone(), request.clone());
+        let mut answers: FuturesUnordered<_> = requests
+            .into_iter()
+            .enumerate()
+            .map(|(i, request)| {
+                let client = self.client.clone();
                 let addr = self.nodes[i].addr.clone();
                 async move { (i, within(limit, client.prepare(&addr, &request)).await) }
             })
@@ -1024,6 +1057,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     (None, false) => NodeStatus::Completed,
                 },
                 error: node.error.clone(),
+                warnings: node.warnings.clone(),
                 target_rps: node.rps,
                 result: match (&node.result, &node.report) {
                     (Some(result), _) => result.clone(),
@@ -1194,6 +1228,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     node.workers = report.workers;
                     if report.window.is_some() {
                         node.report = report.window;
+                    }
+                    for warning in report.warnings {
+                        let known: usize = node.warnings.iter().map(String::len).sum();
+                        let fits = known + warning.len() <= MAX_WARNINGS;
+                        if fits && !node.warnings.contains(&warning) {
+                            // They are long, and this is what one has to know first.
+                            tracing::warn!("{} ({}): {warning}", node.id, node.addr);
+                            node.warnings.push(warning);
+                        }
                     }
                     if let Some(e) = report.error {
                         node.invalid |= report.invalid && node.error.is_none();

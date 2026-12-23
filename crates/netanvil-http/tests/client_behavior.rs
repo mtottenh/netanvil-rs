@@ -18,7 +18,7 @@ use http_body_util::BodyExt;
 use netanvil_http::ObserveConfig;
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutor, HttpExecutorFactory};
 use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
-use netanvil_types::{DnsMode, ExecutionError, HttpRequestSpec, HttpVersion};
+use netanvil_types::{ClientError, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion};
 
 fn capture_all(config: HttpConfig) -> HttpConfig {
     HttpConfig {
@@ -515,8 +515,12 @@ fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
         let url = server.url("http");
         let results = join_all((0..2).map(|_| send(&executor, get(&url)))).await;
         assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
-        let error = results[1].error.as_ref().unwrap().to_string();
-        assert!(error.contains("limit of 1 per core"), "{error}");
+        assert!(matches!(
+            results[1].error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 1
+            }))
+        ));
         assert_eq!(results[1].bytes_sent, 0);
     });
 }

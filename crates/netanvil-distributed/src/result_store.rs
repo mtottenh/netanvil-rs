@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
 use netanvil_types::{
-    ClientSignal, HeaderCounts, LossRange, PacketCounterDeltas, SaturationAssessment,
+    ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
+    SaturationAssessment, Verdict,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
-use crate::test_spec::{TestId, TestInfo, TestSpec};
+use crate::test_info::{TestId, TestInfo, TestSpec};
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +110,9 @@ pub struct StoredTestResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_signals: Vec<ClientSignal>,
     pub nodes: Vec<StoredNodeResult>,
+    /// Whether the test has passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -144,8 +148,8 @@ pub struct StoredNodeResult {
 }
 
 impl StoredTestResult {
-    /// Convert from a `DistributedTestResult`.
-    pub fn from_distributed(r: &DistributedTestResult) -> Self {
+    /// Convert from a `DistributedTestResult`, and judge it by these criteria.
+    pub fn from_distributed(r: &DistributedTestResult, criteria: &[Criterion]) -> Self {
         let secs = r.duration.as_secs_f64();
         let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
         let service = |q| ms(quantile_ns(&r.histograms.service_time, q));
@@ -189,8 +193,28 @@ impl StoredTestResult {
             saturation: nodes.iter().filter_map(|n| n.saturation).reduce(worst),
             client_signals,
             nodes,
+            verdict: Some(judge(r, criteria)),
         }
     }
+}
+
+fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
+    let dropped = |n: &NodeOutcome| n.result.saturation.backpressure_drops;
+    let backpressure_drops = r.nodes.iter().map(dropped).sum();
+    let mut verdict = Verdict::new(
+        criteria,
+        &Measured {
+            duration: r.duration,
+            counts: r.counts,
+            abandoned_requests: r.abandoned_requests,
+            backpressure_drops,
+            response_time: &|q| quantile_ns(&r.histograms.response_time, q),
+            service_time: &|q| quantile_ns(&r.histograms.service_time, q),
+        },
+    );
+    // Good values of another test than the one that was asked for prove nothing.
+    verdict.passed &= r.error.is_none() && !r.cancelled;
+    verdict
 }
 
 impl StoredNodeResult {
@@ -281,7 +305,15 @@ impl ResultStore {
                     "ignoring {path:?}: it contains a test with the ID {:?}",
                     entry.info.id.0
                 ),
-                Ok(entry) => index.push((entry.number, entry.info)),
+                Ok(mut entry) => {
+                    // Releases up to 0.1.36 stored them.
+                    if entry.spec.withhold_secrets() {
+                        if let Err(e) = write_entry(&path, &entry) {
+                            tracing::error!("cannot remove the password from {path:?}: {e}");
+                        }
+                    }
+                    index.push((entry.number, entry.info));
+                }
                 Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
             }
         }
@@ -317,9 +349,7 @@ impl ResultStore {
     /// Save a test entry (metadata + spec + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(entry)
-            .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
-        atomic_write(&self.entry_path(&entry.info.id), json.as_bytes())?;
+        write_entry(&self.entry_path(&entry.info.id), entry)?;
         match self.index.iter_mut().find(|(_, i)| i.id == entry.info.id) {
             Some((_, info)) => *info = entry.info.clone(),
             None => self.index.push((entry.number, entry.info.clone())),
@@ -436,6 +466,12 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
     Ok(serde_json::from_value(entry)?)
 }
 
+fn write_entry(path: &Path, entry: &StoredTestEntry) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(entry)
+        .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
+    atomic_write(path, json.as_bytes())
+}
+
 /// Replace a file so that it has either the old or the new content, whatever
 /// happens meanwhile.
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -460,7 +496,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_spec::{format_timestamp, TestStatus};
+    use crate::test_info::{format_timestamp, TestStatus};
     use std::time::SystemTime;
 
     fn make_info(id: &str, status: TestStatus) -> TestInfo {
@@ -472,6 +508,7 @@ mod tests {
             completed_at: None,
             config_summary: "test".into(),
             error: None,
+            invalid: false,
         }
     }
 
@@ -512,6 +549,107 @@ mod tests {
         let loaded = store.load_entry(&test.info.id).unwrap();
         assert_eq!(loaded.result, test.result);
         assert!(store.load_entry(&TestId("../t-1".into())).is_none());
+    }
+
+    fn node_with_drops(backpressure_drops: u64) -> NodeOutcome {
+        NodeOutcome {
+            id: netanvil_types::NodeId("a".into()),
+            addr: String::new(),
+            status: NodeStatus::Completed,
+            error: None,
+            target_rps: 0.0,
+            result: netanvil_proto::cluster::NodeResult {
+                saturation: netanvil_types::SaturationInfo {
+                    backpressure_drops,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    fn distributed() -> DistributedTestResult {
+        let mut histograms = netanvil_metrics::LatencyHistograms::default();
+        let (response, service) = (&mut histograms.response_time, &mut histograms.service_time);
+        response.record_n(20_000_000, 90).unwrap();
+        service.record_n(10_000_000, 90).unwrap();
+        DistributedTestResult {
+            duration: std::time::Duration::from_secs(10),
+            counts: netanvil_types::Counts {
+                requests: 97,
+                errors: 7,
+                timeouts: 4,
+                unanswered: 5,
+                in_flight_drops: 11,
+                generator_errors: 2,
+                ..Default::default()
+            },
+            abandoned_requests: 1,
+            packets: Default::default(),
+            histograms,
+            header_counts: HeaderCounts::new(),
+            nodes: [2, 3].map(node_with_drops).into(),
+            cancelled: false,
+            error: None,
+        }
+    }
+
+    /// Every criterion is about the value that it names.
+    #[test]
+    fn criteria_are_compared_with_the_values_of_the_result() {
+        let criteria: Vec<Criterion> = [
+            "latency-p50 < 1",
+            "service-time-p50 < 1",
+            "rps < 1",
+            "failed-requests < 1",
+            "timeouts < 1",
+            "dropped-requests < 1",
+            "abandoned-requests < 1",
+            "generator-errors < 1",
+            "error-rate < 1",
+        ]
+        .map(|text| text.parse().unwrap())
+        .into();
+        let stored = StoredTestResult::from_distributed(&distributed(), &criteria);
+        // The same as in the fields.
+        assert_eq!((stored.total_requests, stored.total_errors), (97, 7));
+        assert_eq!(
+            (stored.timeouts, stored.generator_errors),
+            (Some(4), Some(2))
+        );
+        assert_eq!(
+            (stored.in_flight_drops, stored.abandoned_requests),
+            (Some(11), Some(1))
+        );
+        let verdict = stored.verdict.unwrap();
+        let actual: Vec<_> = verdict.criteria[1..]
+            .iter()
+            .map(|c| c.actual.unwrap())
+            .collect();
+        let near = |actual: f64, expected: f64| (actual - expected).abs() < 0.1;
+        assert!(near(actual[0], 20.0) && near(actual[1], 10.0), "{actual:?}");
+        assert_eq!(actual[2..8], [9.7, 26.0, 4.0, 11.0, 1.0, 2.0]);
+        assert_eq!(actual[8], 2600.0 / 116.0);
+        assert_eq!(verdict.failures.backpressure_drops, 5);
+
+        let criteria = ["latency-p95 < 1".parse().unwrap()];
+        let stored = StoredTestResult::from_distributed(&distributed(), &criteria);
+        let verdict = stored.verdict.unwrap();
+        // More than 5% have no answer.
+        assert_eq!(verdict.criteria[1].actual, None);
+    }
+
+    #[test]
+    fn only_a_complete_test_can_pass() {
+        let passed = |edit: fn(&mut DistributedTestResult)| {
+            let mut result = distributed();
+            edit(&mut result);
+            let verdict = StoredTestResult::from_distributed(&result, &[]).verdict;
+            verdict.unwrap().passed
+        };
+        assert!(passed(|_| {}));
+        assert!(!passed(|r| r.error = Some("lost an agent".into())));
+        assert!(!passed(|r| r.cancelled = true));
     }
 
     fn mode(path: &Path) -> u32 {
@@ -563,6 +701,30 @@ mod tests {
         ResultStore::open(&dir, 10).unwrap();
         assert_eq!(modes(&dir), (0o755, 0o600, 0o600));
         assert_eq!(mode(&other), 0o644);
+    }
+
+    #[test]
+    fn passwords_that_older_releases_have_stored_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(ResultStore::open(dir.path(), 10).unwrap());
+        for (number, status) in [(1, TestStatus::Completed), (2, TestStatus::Queued)] {
+            let mut entry = entry(number, status);
+            entry.spec.targets = vec!["redis://:c2VjcmV0@a:1".into()];
+            entry.result = Some(StoredTestResult {
+                total_requests: 5,
+                ..Default::default()
+            });
+            let file = dir.path().join(format!("t-{number}.json"));
+            fs::write(file, serde_json::to_string(&entry).unwrap()).unwrap();
+        }
+        let store = ResultStore::open(dir.path(), 10).unwrap();
+        for id in ["t-1", "t-2"] {
+            let text = fs::read_to_string(dir.path().join(format!("{id}.json"))).unwrap();
+            assert!(!text.contains("c2VjcmV0"), "{text}");
+            let mut entry = store.load_entry(&TestId(id.into())).unwrap();
+            assert!(entry.spec.lacks_secrets());
+            assert_eq!(entry.result.unwrap().total_requests, 5);
+        }
     }
 
     #[test]

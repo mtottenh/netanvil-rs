@@ -5,6 +5,7 @@
 - **[Architecture](architecture.md)** — The authoritative design document.
   Covers system architecture, core traits, data types, crate structure,
   extension points, and distributed integration analysis.
+- **[Migration](migration.md)** — What has to be changed when upgrading.
 
 ## Archived Documents
 

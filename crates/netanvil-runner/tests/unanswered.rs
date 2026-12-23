@@ -53,7 +53,7 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
         rate: RateConfig::Static { rps: 200.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(30),
+            request_timeout: Some(Duration::from_secs(30)),
             ..Default::default()
         },
         drain_timeout: Some(Duration::from_millis(500)),
@@ -67,7 +67,7 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
 fn with_timeout(config: TestConfig) -> TestConfig {
     TestConfig {
         connections: ConnectionConfig {
-            request_timeout: Duration::from_millis(300),
+            request_timeout: Some(Duration::from_millis(300)),
             ..Default::default()
         },
         drain_timeout: Some(Duration::from_secs(10)),

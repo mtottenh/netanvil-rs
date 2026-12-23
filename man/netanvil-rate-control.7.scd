@@ -31,7 +31,7 @@ invocation.
 	satisfies all of them. See *CONSTRAINT ARBITRATION* below.
 
 The former modes _pid_ and _ramp_ are rejected with an error. *adaptive* covers
-both: a setpoint constraint does what _pid_ did, and *adaptive* without a latency
+both: *--setpoint* does what _pid_ did, and *adaptive* without a latency
 option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 
 # COMMON FLAGS
@@ -39,7 +39,7 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 *--rps* _N_
 	Target requests per second. For *static*, this is the held rate. For
 	*adaptive*, this is the warmup rate, limited to 100 and to the range set by
-	*--pid-min-rps* and *--pid-max-rps*. Default: _100_.
+	*--min-rps* and *--max-rps*. An error for *step*. Default: _100_.
 
 *--rate-mode* _MODE_
 	Rate control mode. One of _static_, _step_, _adaptive_.
@@ -48,12 +48,17 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 *--scheduler* _DISCIPLINE_
 	Arrival-time scheduling discipline. _constant_ spaces requests at fixed
 	intervals (lowest jitter). _poisson_ samples exponential interarrivals
-	(realistic bursty load). Default: _constant_.
+	(realistic bursty load), and _poisson:SEED_ the same ones in every test.
+	Default: _constant_.
+
+*--control-interval* _DURATION_
+	How often the rate is adjusted, at least 1s. Default: _3s_.
 
 *--rate-config* _FILE_
 	Load a complete rate configuration from a JSON file. The file should
 	contain a serialized *RateConfig::Adaptive* object. Used with *--rate-mode
-	adaptive*, where it replaces all other rate flags. Use for complex
+	adaptive* and the _Adaptive_ configuration only, together with no other
+	rate flag. Use for complex
 	constraint arrangements that are tedious to express on the command line.
 	Unknown fields and values that make no sense are errors.
 
@@ -74,7 +79,7 @@ compares one metric with one limit or target, and the lowest rate that any of
 them asks for is used. Without further options it limits p99 latency to a
 multiple of what was measured during warmup.
 
-*--pid-min-rps* _N_, *--pid-max-rps* _N_
+*--min-rps* _N_, *--max-rps* _N_
 	Range of the rate. Defaults: _10_ and _10000_. With a minimum of _0_ the
 	controller still sends 1 request per second, because without requests it
 	could not notice that the target has recovered.
@@ -82,9 +87,24 @@ multiple of what was measured during warmup.
 *--latency-limit* _MS_
 	Threshold constraint: keep p99 latency below this value.
 
+*--limit* _"METRIC < VALUE"_ (repeatable)
+	Threshold constraint: keep any metric below this value. The metrics are
+	_latency-p50_, _latency-p90_, _latency-p99_ (ms), _error-rate_ (percent),
+	_throughput-send_, _throughput-recv_ (Mbps) and _external:NAME_, see
+	*EXTERNAL SIGNALS*. For a signal of which low values are bad, use
+	_"external:NAME > VALUE"_. A limit on a latency or on the error rate takes
+	the place of the default one.
+
+*--setpoint* _METRIC=VALUE_
+	Setpoint (PID) constraint: keep a metric at this value. The metrics are the
+	same.
+
 *--latency-setpoint* _MS_
-	Setpoint (PID) constraint: keep p99 latency at this value, with gains that
-	are tuned automatically.
+	The same as *--setpoint* _latency-p99=MS_.
+
+*--gains* _KP,KI,KD_
+	Gains for the setpoint, see *Setpoint constraints*. Without them, they are
+	tuned automatically.
 
 *--error-rate-limit* _PERCENT_
 	Threshold constraint: keep the error rate below this value. Takes the place
@@ -95,8 +115,8 @@ multiple of what was measured during warmup.
 	latency is measured. Default: _10s_.
 
 *--ramp-multiplier* _FACTOR_
-	Latency limit as a multiple of the baseline, unless *--latency-limit* or
-	*--latency-setpoint* is given. Default: _3.0_.
+	Latency limit as a multiple of the baseline, unless there is another limit
+	on a latency or a setpoint. Default: _3.0_.
 
 *--baseline-floor* _MS_
 	Lowest baseline to assume. Prevents sub-millisecond services from getting
@@ -106,7 +126,12 @@ multiple of what was measured during warmup.
 *--ramp-max-errors* _PERCENT_
 	Maximum error rate. Default: _5.0_.
 
-*--pid-autotune-duration* _DURATION_
+*--additive-increase* _RPS_
+	Growth per 3 seconds as long as no limit is near, instead of 10%. The
+	limit of 20% per 3 seconds still applies, so at low rates the growth is
+	less. _rate_change_limits_ in *--rate-config* changes that.
+
+*--autotune-duration* _DURATION_
 	How long automatic tuning may wait for the target to respond to a change of
 	the rate. It ends earlier when the response is complete, and is raised to 12
 	control intervals, to 36s and to three feedback delays if it is shorter. If
@@ -118,10 +143,9 @@ _--rate-mode adaptive --latency-limit 500 --error-rate-limit 1.0_ composes a
 latency limit with an error cap. A limit of 1% on timeouts and on requests
 dropped at the in-flight limit is always added.
 
-For more complex arrangements (external signals, custom smoothing, explicit PID
-gains), write a JSON config and pass it with *--rate-config*. The options
-*--pid-metric*, *--pid-target*, *--pid-kp*, *--pid-ki*, *--pid-kd* and
-*--pid-constraint* belong to the former _pid_ mode and have no effect.
+For more complex arrangements (custom smoothing, backoff, persistence), write a
+JSON config and pass it with *--rate-config*. Options that have no effect on the
+rate mode or in combination with others are errors.
 
 # CONSTRAINT ARBITRATION
 
@@ -261,14 +285,21 @@ the new limit after a sudden loss of capacity.
 # EXTERNAL SIGNALS
 
 The controller can consume signals from HTTP response headers as an additional
-metric source.
+metric source. A limit or setpoint for a signal that nothing provides is an
+error. With *--api-port*, it is only a warning, as the signal can be pushed.
 
 *--response-signal* _SPEC_ (repeatable)
 	Extract a numeric value from a response header. Format: _Name_ or
 	_Name:aggregation_ where aggregation is _mean_ (default), _max_, or
-	_last_. A constraint in *--rate-config* uses it as
+	_last_. *--limit* and *--setpoint* use it as _external:X-Load_. A
+	constraint in *--rate-config* uses it as
 	_"metric": { "name": "X-Load" }_, with
 	_"direction": "LowerIsWorse"_ if low values are the bad ones.
+
+*--external-metrics-url* _URL_, *--external-metrics-field* _FIELD_
+	Poll a JSON object and use this field of it, as _external:FIELD_. For
+	*netanvil-cli test*(1), the URL has to be http://. A leader also accepts
+	https://.
 
 Signals can also be pushed with *PUT /signal* on the control API. A pushed value
 is used until it is replaced, for at most 9 seconds. A source that stops pushing
@@ -302,6 +333,10 @@ Track p99 at 200ms:
 Adaptive with latency ceiling and error cap:
 
 	netanvil-cli test --rate-mode adaptive --latency-limit 500 --error-rate-limit 1.0 [...]
+
+Keep the queue of the target at 50 entries, as it reports in a header:
+
+	netanvil-cli test --rate-mode adaptive --response-signal X-Queue --setpoint external:X-Queue=50 [...]
 
 Full adaptive config from JSON:
 

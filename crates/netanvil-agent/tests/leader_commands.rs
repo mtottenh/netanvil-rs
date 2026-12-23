@@ -196,7 +196,7 @@ fn counters_only_go_up_and_agree_with_the_result() {
     let (agent, server) = (start_agent(), recording::http());
     let mut test = config(&server, 5);
     test.targets.push(silent_target());
-    test.connections.request_timeout = Duration::from_secs(2);
+    test.connections.request_timeout = Some(Duration::from_secs(2));
     test.connections.max_in_flight_per_core = 50.into();
     assert_eq!(agent.prepare("t", LONG, &test), None);
     agent.await_phase("t", TestPhase::Ready);

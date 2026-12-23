@@ -48,7 +48,7 @@ fn make_tcp_test_config(
         num_cores: 1,
         error_status_threshold: 0,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -126,7 +126,7 @@ fn distributed_udp_test_with_two_agents() {
         num_cores: 1,
         error_status_threshold: 0,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(10)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),

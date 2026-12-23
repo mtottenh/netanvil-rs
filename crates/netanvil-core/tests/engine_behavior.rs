@@ -529,6 +529,52 @@ fn a_warmup_as_long_as_the_test_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_limited_number_of_requests_is_exact() {
+    let config = |rps| TestConfig {
+        max_requests: Some(50),
+        num_cores: 2,
+        ..an_hour_at(rps)
+    };
+    let start = Instant::now();
+    // All of them are due long before the coordinator hears of the first one.
+    let result = run_test(config(1000.0), |_| MockExecutor::instant()).unwrap();
+    assert_eq!(result.total_requests, 50);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // The time in which nothing was sent any more does not count.
+    let rate = result.request_rate;
+    assert!((600.0..=1100.0).contains(&rate), "{rate}");
+    assert!(result.saturation.rate_achievement > 0.8);
+
+    // The warmup is not part of the 50.
+    let warmup = TestConfig {
+        warmup_duration: Some(Duration::from_millis(300)),
+        ..config(1000.0)
+    };
+    let result = run_test(warmup, |_| MockExecutor::instant()).unwrap();
+    assert_eq!(result.total_requests, 50);
+}
+
+#[test]
+fn requests_that_were_not_sent_do_not_count_as_requests() {
+    let config = TestConfig {
+        max_requests: Some(50),
+        connections: ConnectionConfig {
+            max_in_flight_per_core: 2.into(),
+            ..Default::default()
+        },
+        ..an_hour_at(1000.0)
+    };
+    let latency = Duration::from_millis(20);
+    let result = run_test(config, move |_| MockExecutor::with_latency(latency)).unwrap();
+    assert!(result.saturation.in_flight_drops > 100);
+    assert_eq!(result.total_requests, 50);
+}
+
+// ---------------------------------------------------------------------------
 // Recording failures
 // ---------------------------------------------------------------------------
 

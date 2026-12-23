@@ -30,7 +30,7 @@ use netanvil_types::{
 
 use tokio::time::Instant;
 
-use crate::allocation::{allocate, Capacity};
+use crate::allocation::{allocate, divide, Capacity};
 use crate::client::{NodeClient, NodeError};
 use crate::node_window::NodeWindows;
 
@@ -184,6 +184,8 @@ struct Node {
     rps: f64,
     /// See [`Capacity::limit`].
     limit: Option<f64>,
+    /// Requests that it may send in total, if they are limited.
+    allowed: u64,
 }
 
 impl Node {
@@ -201,6 +203,14 @@ impl Node {
             tracing::error!(node = %self.id, "{why}");
             self.error = Some(why);
         }
+    }
+
+    /// Requests that it has used of those it was allowed to send, as far as is
+    /// known.
+    fn used(&self) -> u64 {
+        let counts = self.counts();
+        let in_flight = self.report.as_ref().map_or(0, |r| r.in_flight);
+        counts.requests + counts.unsent() + in_flight
     }
 
     fn counts(&self) -> Counts {
@@ -439,6 +449,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 stop_confirmed: false,
                 rps: 0.0,
                 limit: None,
+                allowed: 0,
             });
         }
         *self.agents.lock().unwrap() = agents;
@@ -501,7 +512,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         )?;
         self.control.start(controller);
         self.generating = true;
-        self.share_out(&(0..self.nodes.len()).collect::<Vec<_>>());
+        let all: Vec<_> = (0..self.nodes.len()).collect();
+        self.share_out(&all);
+        self.allow_requests(&all);
         Ok(started)
     }
 
@@ -694,9 +707,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     // --- Load ----------------------------------------------------------------
 
     async fn generate_load(&mut self, started: Instant) -> End {
-        // Agents are not left alone for a whole control interval if it is long.
         let heartbeats = heartbeats_per_interval(self.config.control_interval);
-        let length = self.config.control_interval / heartbeats;
+        let length = self.heartbeat();
         let mut count = 0;
         let end = started + self.config.duration;
         let mut ticker = tokio::time::interval_at(started + length, length);
@@ -789,6 +801,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         // Every time, since an agent may have missed the last one.
         let running = self.which(Node::is_running);
         self.share_out(&running);
+        self.allow_requests(&running);
         let seq = self.next_seq();
         let requests = self.requests(limit, &running, |client, node| {
             let (addr, request) = (node.addr.clone(), self.rate_request(node, seq));
@@ -838,6 +851,46 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 node.limit = None;
             }
         }
+    }
+
+    /// Decide how many requests each of the agents in `among` may send, so that
+    /// all together never send more than the test allows. Each gets enough for
+    /// the time until it is told again. An agent that was given more than that
+    /// could be slower than expected, and then others would lack them.
+    fn allow_requests(&mut self, among: &[usize]) {
+        let Some(limit) = self.limits.requests else {
+            return;
+        };
+        let counts = self.counts();
+        // One that does not send any more has no use for the rest.
+        let given = self.nodes.iter().enumerate().map(|(i, node)| {
+            let counts = node.counts();
+            match among.contains(&i) {
+                true => node.allowed,
+                false => counts.requests + counts.unsent(),
+            }
+        });
+        // What was not sent after all is replaced.
+        let total = limit.saturating_add(counts.unsent());
+        let available = total.saturating_sub(given.sum());
+        // What is known about an agent is up to one report and one heartbeat
+        // old, and it takes as long until the next request arrives.
+        let ahead = 2 * (REPORT_INTERVAL + self.heartbeat()) + REPORT_INTERVAL;
+        let mut wanted = Vec::with_capacity(among.len());
+        for &i in among {
+            let node = &self.nodes[i];
+            let needed = node.used() + (node.rps * ahead.as_secs_f64()).ceil() as u64;
+            wanted.push(needed.saturating_sub(node.allowed));
+        }
+        for (&i, more) in among.iter().zip(divide(available, &wanted)) {
+            self.nodes[i].allowed += more;
+        }
+    }
+
+    /// Time between two ticks. Agents are not left alone for a whole control
+    /// interval if it is long.
+    fn heartbeat(&self) -> Duration {
+        self.config.control_interval / heartbeats_per_interval(self.config.control_interval)
     }
 
     // --- After the load ------------------------------------------------------
@@ -1021,6 +1074,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             test: self.test.clone(),
             seq,
             rps: node.rps,
+            max_requests: self.limits.requests.map(|_| node.allowed),
             heard_ms: node.reported_at_ms,
         }
     }

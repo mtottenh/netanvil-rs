@@ -84,6 +84,8 @@ pub(crate) struct SaturationDetector {
     last_tick: Instant,
     /// Nothing is due any more from then on, `None` if that is too far away.
     end: Option<Instant>,
+    /// Since when the timer thread may not send any more.
+    paused_since: Option<Instant>,
     /// End of the warmup, which is no part of the result.
     measure_from: Instant,
     /// How old the workers' reports can be.
@@ -113,6 +115,7 @@ impl SaturationDetector {
             target: 0.0,
             last_tick: start,
             end: start.checked_add(test_duration),
+            paused_since: None,
             measure_from: start,
             // Workers report twice per tick.
             report_interval: control_interval / 2,
@@ -127,6 +130,11 @@ impl SaturationDetector {
 
     pub fn measure_from(&mut self, time: Instant) {
         self.measure_from = time;
+    }
+
+    /// Nothing is due from `since` on, until this is called with `None`.
+    pub fn pause(&mut self, since: Option<Instant>) {
+        self.paused_since = since;
     }
 
     pub fn end_warmup(&mut self, timer: &TimerStats) {
@@ -153,7 +161,8 @@ impl SaturationDetector {
     /// Requests that were due between two times.
     fn due(&self, from: Instant, until: Instant) -> f64 {
         // Even if this tick is late.
-        let until = self.end.map_or(until, |end| until.min(end));
+        let ends = [self.end, self.paused_since];
+        let until = ends.into_iter().flatten().fold(until, Instant::min);
         self.target * until.saturating_duration_since(from).as_secs_f64()
     }
 

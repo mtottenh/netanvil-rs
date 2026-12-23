@@ -72,6 +72,8 @@ struct Fake {
     heard: Duration,
     /// Rates with the time from which they applied.
     rates: Vec<(Instant, f64)>,
+    /// The same for the number of requests that it may send.
+    allowed: Vec<(Instant, u64)>,
     last_seq: u64,
 }
 
@@ -108,6 +110,7 @@ fn agent(id: &str) -> Fake {
         stops: 0,
         heard: Duration::ZERO,
         rates: Vec::new(),
+        allowed: Vec::new(),
         last_seq: 0,
     }
 }
@@ -186,25 +189,37 @@ impl Fake {
         rate.map_or(0.0, |(_, rps)| rps.min(self.capacity_at(time)))
     }
 
-    /// Requests sent until a time, in steps of 10 ms.
-    fn sent_until(&self, until: f64) -> f64 {
+    /// Requests that were sent and that could not be generated until a time, in
+    /// steps of 10 ms. Together they are never more than it is allowed to send.
+    fn sent_until(&self, until: f64) -> (f64, f64) {
         let Some(started) = self.started else {
-            return 0.0;
+            return (0.0, 0.0);
         };
         let steps = (until * 100.0).round() as u32;
-        (0..steps)
-            .map(|i| self.rate_at(started + Duration::from_millis(10) * i + secs(0.001)) / 100.0)
-            .sum()
+        (0..steps).fold((0.0_f64, 0.0_f64), |(sent, unsent), i| {
+            let time = started + Duration::from_millis(10) * i + secs(0.001);
+            let allowed = self.allowed.iter().rev().find(|(from, _)| *from <= time);
+            let allowed = allowed.map_or(f64::INFINITY, |(_, n)| *n as f64);
+            let more_sent = sent + self.rate_at(time) / 100.0;
+            let more_sent = more_sent.min(allowed - unsent.ceil()).max(sent);
+            let more_unsent = unsent + self.generator_errors / 100.0;
+            if more_unsent.ceil() + more_sent.ceil() > allowed {
+                return (more_sent, unsent);
+            }
+            (more_sent, more_unsent)
+        })
     }
 
     fn counts(&self, until: f64) -> Counts {
-        let requests = self.sent_until(until).round() as u64;
+        let (sent, unsent) = self.sent_until(until);
+        let requests = sent.round() as u64;
         Counts {
             requests,
             errors: (self.refused * until) as u64,
+            not_connected: (self.refused * until) as u64,
             bytes_sent: requests * 10,
             bytes_received: requests * 1000,
-            generator_errors: (self.generator_errors * until) as u64,
+            generator_errors: unsent.ceil() as u64,
             ..Default::default()
         }
     }
@@ -327,6 +342,11 @@ impl Cluster {
             }
             a.started.get_or_insert_with(Instant::now);
             a.rates.push((Instant::now(), request.rps));
+            if let Some(n) = request.max_requests {
+                let before = a.allowed.last().map_or(0, |(_, n)| *n);
+                assert!(n >= before, "{n} < {before}");
+                a.allowed.push((Instant::now(), n));
+            }
             Ok(())
         })
         .await
@@ -776,11 +796,11 @@ async fn limits_apply_to_all_agents_together() {
         refused: 10.0,
         ..agent(id)
     };
-    for limit in [
-        limited(|c| c.max_requests = Some(1000)),
-        limited(|c| c.target_bytes = Some(1_000_000)),
-        limited(|c| c.autostop_threshold = Some(300)),
-        limited(|c| c.refusestop_threshold = Some(200)),
+    for (exact, limit) in [
+        (true, limited(|c| c.max_requests = Some(1000))),
+        (false, limited(|c| c.target_bytes = Some(1_000_000))),
+        (false, limited(|c| c.autostop_threshold = Some(300))),
+        (false, limited(|c| c.refusestop_threshold = Some(200))),
     ] {
         let cluster = Cluster::of(&[failing("a"), failing("b")]);
         let seen = run(&cluster, coordinator(&cluster, limit)).await;
@@ -788,13 +808,43 @@ async fn limits_apply_to_all_agents_together() {
         assert_eq!(result.error, None);
         // Checked once per control interval of 3 seconds.
         let requests = result.counts.requests;
-        assert!((1000..=1300).contains(&requests), "{requests}");
+        match exact {
+            true => assert_eq!(requests, 1000),
+            false => assert!((1000..=1300).contains(&requests), "{requests}"),
+        }
         let sent = &cluster.get("a").config.unwrap().config;
         assert_eq!(sent.max_requests, None);
         assert_eq!(sent.target_bytes, None);
         assert_eq!(sent.autostop_threshold, None);
         assert_eq!(sent.refusestop_threshold, None);
     }
+}
+
+/// Agents that differ in every way, and messages that get lost.
+#[tokio::test(start_paused = true)]
+async fn a_limited_number_of_requests_is_exact_and_does_not_slow_the_load_down() {
+    let weak = Fake {
+        capacity: 20.0,
+        generator_errors: 1.0,
+        ..agent("b")
+    };
+    let distant = Fake {
+        delay: 0.3,
+        silent: 20.0..24.0,
+        ..agent("c")
+    };
+    let cluster = Cluster::of(&[agent("a"), weak, distant]);
+    let config = TestConfig {
+        max_requests: Some(5000),
+        ..config(3600)
+    };
+    let before = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    let result = seen.result();
+    assert_eq!((&result.error, result.counts.requests), (&None, 5000));
+    // At 100 rps.
+    let secs = before.elapsed().as_secs_f64();
+    assert!((50.0..75.0).contains(&secs), "{secs}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1356,7 +1406,7 @@ async fn a_stop_is_repeated_until_it_is_confirmed() {
     };
     let cluster = Cluster::of(&[deaf]);
     let config = TestConfig {
-        max_requests: Some(1000),
+        target_bytes: Some(1_000_000),
         ..config(3600)
     };
     let before = Instant::now();

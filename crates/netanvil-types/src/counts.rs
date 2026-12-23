@@ -48,6 +48,11 @@ impl Counts {
         }
     }
 
+    /// Requests that were due, but not sent after all.
+    pub fn unsent(&self) -> u64 {
+        self.in_flight_drops + self.generator_errors
+    }
+
     /// Requests that were not answered at all, not even with an error.
     pub fn unanswered(&self) -> u64 {
         self.errors.saturating_sub(self.rejected)

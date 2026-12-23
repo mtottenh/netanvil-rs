@@ -82,10 +82,10 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   _targets_, _duration_ and _rate_. Among the optional fields are _timeout_,
   _drain_timeout_, _max_in_flight_, _max_requests_, _autostop_threshold_,
   _external_metrics_url_ with _external_metrics_field_, and
-  _response_signal_headers_. _max_requests_ and the other limits for the whole
-  test are checked whenever the agents have reported, which is once per control
-  interval and at least every 3 seconds. Until then the load goes on, so the
-  result can have more requests than _max_requests_.
+  _response_signal_headers_. _max_requests_ is the exact number of requests of all
+  agents together. The other limits for the whole test are checked whenever the
+  agents have reported, which is once per control interval and at least every 3
+  seconds. Until then the load goes on, so the result can exceed them.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.

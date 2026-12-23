@@ -102,6 +102,10 @@ pub struct RateRequest {
     /// Greater than in every earlier request for this test.
     pub seq: u64,
     pub rps: f64,
+    /// How many requests the agent may send during the whole test, not counting
+    /// those of the warmup. Never less than before. `None` = any number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u64>,
     /// See [`ReportRequest::heard_ms`].
     pub heard_ms: u64,
 }

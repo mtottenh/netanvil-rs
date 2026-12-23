@@ -58,7 +58,8 @@ pub struct TestOptions {
     /// If set, the ready test waits for a message before it generates load.
     /// Closing the channel cancels the test.
     pub start_gate: Option<flume::Receiver<()>>,
-    /// If set, no request is sent after it has expired.
+    /// If set, no more requests are sent than it allows. The test goes on when
+    /// they are used up.
     pub send_permit: Option<SendPermit>,
     /// Invoked each coordinator tick before `on_progress`, with everything
     /// measured since the previous tick, warmup included, and everything
@@ -284,6 +285,14 @@ where
 
         let start_time = Instant::now() + START_LEAD;
         clock.start(start_time);
+        // Checking one takes time, so there is only one if it is needed.
+        let permit = send_permit.or_else(|| config.max_requests.map(|_| SendPermit::unlimited()));
+        if let Some(permit) = &permit {
+            permit.count_from(start_time + plan.warmup);
+            if let Some(n) = config.max_requests {
+                permit.allow_requests(n);
+            }
+        }
         for worker in &io_workers {
             let _ = worker.control_tx.send(WorkerControl::Start {
                 at: start_time,
@@ -291,13 +300,17 @@ where
             });
         }
         let schedulers = build_schedulers(config, initial_rps, plan.num_workers(), start_time);
-        let timer_handle =
-            spawn_timer(schedulers, links, plan.layout.timer, events_tx, send_permit).map_err(
-                |error| {
-                    abort_workers(&io_workers);
-                    error
-                },
-            )?;
+        let timer_handle = spawn_timer(
+            schedulers,
+            links,
+            plan.layout.timer,
+            events_tx,
+            permit.clone(),
+        )
+        .map_err(|error| {
+            abort_workers(&io_workers);
+            error
+        })?;
 
         let mut coordinator = Coordinator::new(
             rate_controller,
@@ -309,6 +322,9 @@ where
             plan.control_interval,
         );
         configure_coordinator(&mut coordinator, config);
+        if let Some(permit) = permit {
+            coordinator.set_send_permit(permit);
+        }
         coordinator.warmup_duration(plan.warmup);
         for command in early_commands {
             coordinator.handle_external_command(command);

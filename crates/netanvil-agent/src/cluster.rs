@@ -144,6 +144,7 @@ async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Va
         return Err(wrong_phase("start", test));
     }
     // Before the go-ahead, so that the first request already has this rate.
+    test.allow_requests(request.max_requests);
     let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
     if test.commands.send(rate).is_err() || !test.begin() {
         return Err(wrong_phase("start", test));
@@ -161,6 +162,7 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     if !running || test.commands.send(rate).is_err() {
         return Err(wrong_phase("change the rate", test));
     }
+    test.allow_requests(request.max_requests);
     test.last_seq = request.seq;
     Ok(done())
 }

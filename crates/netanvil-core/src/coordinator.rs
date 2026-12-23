@@ -15,11 +15,15 @@ use crate::result::TestResult;
 use crate::saturation::SaturationDetector;
 use crate::scheduler::is_valid_rate;
 use crate::threads::Threads;
-use crate::timer_thread::TimerThreadHandle;
+use crate::timer_thread::{SendPermit, TimerThreadHandle};
 
 /// How often to compare the results with the limits, if there are any. Workers
 /// report as often.
 pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How often to look whether all allowed requests have been sent. The time after
+/// that does not count, so this decides how accurate the rate of a short test is.
+const PERMIT_CHECK_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Orchestrates a load test by distributing rate targets to workers
 /// and collecting metrics.
@@ -31,6 +35,10 @@ pub struct Coordinator {
     control: ControlLoop,
     signals: Signals,
     limits: Limits,
+    /// How many requests may be sent, if that is limited.
+    permit: Option<SendPermit>,
+    /// Since when no more may be sent.
+    used_up_since: Option<Instant>,
     saturation: SaturationDetector,
     threads: Threads,
     /// I/O worker handles (metrics collection only — commands go via timer thread).
@@ -91,6 +99,8 @@ impl Coordinator {
             control,
             signals: Signals::default(),
             limits: Limits::default(),
+            permit: None,
+            used_up_since: None,
             saturation: SaturationDetector::new(
                 num_workers,
                 start_time,
@@ -126,6 +136,12 @@ impl Coordinator {
     /// End the test early if one of these is reached.
     pub fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
+    }
+
+    /// The permit that the timer thread follows. A limit for the number of
+    /// requests needs one, or the test only ends when there are too many.
+    pub fn set_send_permit(&mut self, permit: SendPermit) {
+        self.permit = Some(permit);
     }
 
     /// Exclude requests scheduled during the first `d` from the results.
@@ -240,7 +256,10 @@ impl Coordinator {
 
         // Rates refer to the time during which measured requests were sent.
         let warmup = self.measure_from - self.start_time;
-        let sending_time = self.start_time.elapsed().min(self.test_duration);
+        let sending_until = self.used_up_since.unwrap_or_else(Instant::now);
+        let sending_time = sending_until
+            .saturating_duration_since(self.start_time)
+            .min(self.test_duration);
         let measured_time = sending_time.saturating_sub(warmup);
         tracing::info!(
             elapsed_secs = format!("{:.1}", sending_time.as_secs_f64()),
@@ -276,6 +295,9 @@ impl Coordinator {
             if !self.limits.is_empty() {
                 wake_at = wake_at.min(Instant::now() + LIMIT_CHECK_INTERVAL);
             }
+            if self.permit.as_ref().is_some_and(SendPermit::is_counted) {
+                wake_at = wake_at.min(Instant::now() + PERMIT_CHECK_INTERVAL);
+            }
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
             }
@@ -294,6 +316,21 @@ impl Coordinator {
         }
     }
 
+    /// See whether all requests have been sent. Those that were not sent after
+    /// all do not count, and are replaced.
+    fn check_permit(&mut self) {
+        let Some(permit) = &self.permit else { return };
+        if let Some(limit) = self.limits.requests {
+            let counts = self.total_aggregate.counts();
+            permit.allow_requests(limit.saturating_add(counts.unsent()));
+        }
+        self.used_up_since = match permit.is_used_up() {
+            true => self.used_up_since.or_else(|| Some(Instant::now())),
+            false => None,
+        };
+        self.saturation.pause(self.used_up_since);
+    }
+
     /// Take what the workers have reported.
     fn collect(&mut self) {
         for (i, worker) in self.io_workers.iter().enumerate() {
@@ -307,6 +344,7 @@ impl Coordinator {
                 recycle(worker, snapshot);
             }
         }
+        self.check_permit();
     }
 
     /// Single control loop iteration.

@@ -250,8 +250,8 @@ which `ExecutionResult::outcome()` derives in one place:
 |---------|---------|---------|
 | `Success` | The target answered as it should | Recorded |
 | `Rejected` | The target answered with an error, e.g. a status at or above `error_status_threshold`, or SERVFAIL | None |
-| `NotConnected` | No usable connection to the target: refused, or a failed TLS handshake | None |
-| `TimedOut` | No complete answer within the request timeout | None |
+| `NotConnected` | No usable connection to the target: refused, unknown host, or a failed TLS handshake | None |
+| `TimedOut` | No connection within the connect timeout, or no complete answer within the request timeout | None |
 | `Broken` | The exchange failed: connection reset or protocol error | None |
 | `GaveUp` | No connection or socket to spare in the client, although the request waited | None |
 | `NotIssued` | The load generator could not issue the request: invalid, no ports or file descriptors | None |

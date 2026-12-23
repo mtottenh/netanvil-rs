@@ -71,13 +71,11 @@ impl Connector {
         let limit = self.config.connect_timeout;
         match compio::time::timeout(limit, self.open(endpoint, progress, &phase)).await {
             Ok(result) => result,
-            Err(_elapsed) => {
-                let message = format!("{} not finished after {limit:?}", phase.get());
-                Err(match phase.get() {
-                    TLS_HANDSHAKE => ExecutionError::Tls(message),
-                    _ => ExecutionError::Connect(message),
-                })
-            }
+            // Unlike a refusal, this says that the target is slow.
+            Err(_elapsed) => Err(ExecutionError::TimedOut(format!(
+                "{} not finished after {limit:?}",
+                phase.get()
+            ))),
         }
     }
 
@@ -98,7 +96,7 @@ impl Connector {
             return Ok((HttpStream::plain(io), wants_h2));
         }
 
-        phase.set(TLS_HANDSHAKE);
+        phase.set("TLS handshake");
         let connector = futures_rustls::TlsConnector::from(self.tls()?);
         let name = self.config.tls.sni_override.as_deref();
         let name = name.unwrap_or(&endpoint.host).to_owned();
@@ -191,8 +189,6 @@ impl Connector {
             .map_err(ExecutionError::Tls)
     }
 }
-
-const TLS_HANDSHAKE: &str = "TLS handshake";
 
 pub(crate) fn load_tls(config: &HttpConfig) -> TlsSetup {
     tls::build_tls_config(&config.tls, config.http_version)

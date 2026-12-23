@@ -3,10 +3,12 @@
 //!
 //! The errors themselves are allowed. In each test, requests get stuck in a
 //! different place: UDP requests have to give up their socket to others, TCP
-//! and HTTP requests wait in vain for one of the few connections.
+//! and HTTP requests wait in vain for one of the few connections, or for the
+//! server to accept them.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -157,4 +159,27 @@ fn an_http_server_that_goes_mute_gets_less_load() {
     let mut config = latency_limited(format!("http://{addr}/"), 300.0, 25);
     config.connections.max_connections_per_core = Some(5);
     assert_backs_off_from_silence(config);
+}
+
+/// Half of the requests go to a server with a full accept queue. Whichever
+/// timeout ends them, they have waited for longer than the limit.
+#[test]
+fn an_http_server_that_does_not_accept_gets_less_load() {
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let healthy = going_mute(reply, Duration::from_secs(3600));
+    let full = TcpListener::bind("127.0.0.1:0").unwrap();
+    // SAFETY: plain system call on a descriptor that is open.
+    assert_eq!(unsafe { libc::listen(full.as_raw_fd(), 0) }, 0);
+    let addr = full.local_addr().unwrap();
+    let fill = |_| TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+    let _queued: Vec<_> = (0..4).map(fill).collect();
+
+    let mut config = latency_limited(format!("http://{healthy}/"), 50.0, 12);
+    config.targets.push(format!("http://{addr}/"));
+    config.connections.connect_timeout = Duration::from_secs(1);
+    let (result, rates) = rates_of(config);
+    assert!(result.timeouts > 0);
+    assert_eq!(result.not_connected, 0);
+    let last = *rates.last().unwrap();
+    assert!(last < 50.0, "kept up the load: {rates:?}");
 }

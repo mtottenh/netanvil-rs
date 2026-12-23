@@ -1,7 +1,7 @@
 //! Socket creation.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use compio::driver::op::Connect;
@@ -77,7 +77,17 @@ impl ConnectOptions {
     }
 
     fn tcp_with_nodelay(&self, target: SocketAddr, nodelay: bool) -> io::Result<TcpStream> {
-        let socket = self.socket(target, Type::STREAM, Protocol::TCP)?;
+        let source = self.source_for(target)?;
+        let socket = Socket::new(
+            Domain::for_address(target),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        // Without a source address, leave the port to `connect`. It can use the
+        // same one for connections to several targets.
+        if let Some(source) = source {
+            socket.bind(&SocketAddr::new(source, 0).into())?;
+        }
         socket.set_tcp_nodelay(nodelay)?;
         if self.linger.is_some() {
             socket.set_linger(self.linger)?;
@@ -90,40 +100,54 @@ impl ConnectOptions {
     /// A connected socket only receives datagrams from `target`, and reports
     /// ICMP "port unreachable" as an error instead of staying silent.
     pub fn udp_socket(&self, target: SocketAddr) -> io::Result<UdpSocket> {
-        let socket = self.socket(target, Type::DGRAM, Protocol::UDP)?;
+        let source = self.source_for(target)?;
+        let socket = Socket::new(
+            Domain::for_address(target),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
         socket.set_recv_buffer_size(UDP_SOCKET_BUFFER)?;
         socket.set_send_buffer_size(UDP_SOCKET_BUFFER)?;
-        // Only notes the address, so this does not block.
-        socket.connect(&target.into())?;
+        connect_udp(&socket, source, target)?;
         UdpSocket::from_std(socket.into())
     }
 
-    /// A socket bound to the source address, if there is one.
-    fn socket(&self, target: SocketAddr, kind: Type, protocol: Protocol) -> io::Result<Socket> {
-        let source = self.bind_addr(target)?;
-        let socket = Socket::new(Domain::for_address(target), kind, Some(protocol))?;
-        if let Some(source) = source {
-            socket.bind(&source.into())?;
-        }
-        Ok(socket)
-    }
-
-    /// Local address to bind. Has to be in the family of `target`: a socket of
-    /// one family cannot send to the other. `None` leaves it to the kernel.
-    fn bind_addr(&self, target: SocketAddr) -> io::Result<Option<SocketAddr>> {
+    /// The configured source address. Has to be in the family of `target`: a
+    /// socket of one family cannot send to the other.
+    fn source_for(&self, target: SocketAddr) -> io::Result<Option<IpAddr>> {
         match self.source_addr {
             Some(ip) if ip.is_ipv4() != target.is_ipv4() => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("source address {ip} and target {target} are of different families"),
             )),
-            source => Ok(source.map(|ip| SocketAddr::new(ip, 0))),
+            source => Ok(source),
         }
     }
 }
 
+/// Choose a local port and note the address of the target. Neither blocks.
+fn connect_udp(socket: &Socket, source: Option<IpAddr>, target: SocketAddr) -> io::Result<()> {
+    let any = match target {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    // Connecting would choose a port as well. But if none is free, it fails with
+    // "Resource temporarily unavailable", which can mean anything.
+    socket.bind(&SocketAddr::new(source.unwrap_or(any), 0).into())?;
+    socket.connect(&target.into())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
+
+    use netanvil_types::{ClientError, ExecutionError};
+
     use super::*;
+    use crate::error::classify_connect;
+
+    /// Not in `libc` yet.
+    const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -140,17 +164,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn source_address_must_match_target_family() {
+    #[compio::test]
+    async fn source_address_must_match_target_family() {
         let opts = ConnectOptions {
             source_addr: Some("127.0.0.2".parse().unwrap()),
             ..Default::default()
         };
-        assert_eq!(
-            opts.bind_addr(addr("127.0.0.1:9")).unwrap(),
-            Some(addr("127.0.0.2:0"))
+        let local = opts.udp_socket(addr("127.0.0.1:9")).unwrap().local_addr();
+        assert_eq!(local.unwrap().ip().to_string(), "127.0.0.2");
+        for error in [
+            opts.udp_socket(addr("[::1]:9")).err(),
+            opts.tcp_socket(addr("[::1]:9")).err(),
+        ] {
+            assert_eq!(error.unwrap().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// The kernel can be told which ports to choose from for a socket. Here it
+    /// is only one, and that is taken.
+    #[test]
+    fn a_lack_of_ports_is_told_from_other_errors() {
+        let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = u32::from(taken.local_addr().unwrap().port());
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let ports = port << 16 | port;
+        // SAFETY: the pointer is to an integer of the given size.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                IP_LOCAL_PORT_RANGE,
+                std::ptr::from_ref(&ports).cast(),
+                size_of_val(&ports) as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            eprintln!("needs Linux 6.3: {}", io::Error::last_os_error());
+            return;
+        }
+        let error = connect_udp(&socket, None, addr("127.0.0.1:9")).unwrap_err();
+        let error = classify_connect(error);
+        assert!(
+            matches!(
+                error,
+                ExecutionError::Client(ClientError::PortsExhausted(_))
+            ),
+            "{error:?}"
         );
-        assert!(opts.bind_addr(addr("[::1]:9")).is_err());
     }
 
     #[compio::test]

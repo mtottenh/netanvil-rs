@@ -11,6 +11,8 @@ pub mod in_flight;
 pub mod io_worker;
 pub mod isolation;
 pub mod limits;
+#[cfg(target_os = "linux")]
+mod open_files;
 pub mod progress;
 pub mod report;
 mod request_tasks;

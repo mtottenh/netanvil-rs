@@ -273,6 +273,11 @@ where
             permit.allow_requests(n);
         }
 
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::open_files::make_room(plan.max_open_files()) {
+            tracing::debug!("no room for all sockets, opening them can take longer: {e}");
+        }
+
         let (events_tx, events_rx) = flume::unbounded();
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
         let setup = await_workers(
@@ -428,6 +433,14 @@ impl Plan {
 
     fn num_workers(&self) -> usize {
         self.layout().workers.len()
+    }
+
+    /// Every request needs at most one socket. It can get it before that of an
+    /// earlier one is closed.
+    #[cfg(target_os = "linux")]
+    fn max_open_files(&self) -> usize {
+        let requests = self.in_flight_limit.unwrap_or(usize::MAX);
+        requests.saturating_mul(2 * self.num_workers())
     }
 
     fn layout(&self) -> &CoreLayout {

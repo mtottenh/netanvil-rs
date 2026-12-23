@@ -450,6 +450,33 @@ fn all_threads_stay_on_the_allowed_cpus() {
 // Setup
 // ---------------------------------------------------------------------------
 
+/// A number from a file under `/proc/self`.
+#[cfg(target_os = "linux")]
+fn proc_self(file: &str, name: &str) -> usize {
+    let text = std::fs::read_to_string(format!("/proc/self/{file}")).unwrap();
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    let first = line.unwrap().split_whitespace().next().unwrap();
+    first.parse().unwrap_or(usize::MAX)
+}
+
+/// If the table of open files has to grow, whoever opens the next one waits for
+/// milliseconds.
+#[test]
+#[cfg(target_os = "linux")]
+fn there_is_room_for_all_sockets_before_the_test_starts() {
+    let mut config = one_second_at(10.0);
+    config.num_cores = 2;
+    // More than all other tests in this process have.
+    config.connections.max_in_flight_per_core = 3_000.into();
+    let allowed = proc_self("limits", "Max open files");
+    run_test(config, move |_| {
+        let room = proc_self("status", "FDSize:");
+        assert!(room >= allowed.min(2 * 3_000), "room for {room} files");
+        MockExecutor::instant()
+    })
+    .unwrap();
+}
+
 #[test]
 fn a_stop_during_setup_is_honoured_at_once() {
     let (tx, rx) = flume::unbounded();

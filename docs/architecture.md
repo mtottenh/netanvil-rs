@@ -172,7 +172,10 @@ gets its original affinity back when the test ends.
 
 ### Life of a test
 
-1. The configuration is validated and the rate controller is built.
+1. The configuration is validated and the rate controller is built. The kernel's
+   table of open files gets room for all sockets the test can need. If it had to
+   grow later, every thread that opens a file would wait for 10 to 35 ms
+   (`open_files.rs`).
 2. The workers start and build their pipelines. The schedule starts only when
    all of them are ready, so setup time is not measured. Constant-rate workers
    are staggered by a fraction of their interval; Poisson workers have

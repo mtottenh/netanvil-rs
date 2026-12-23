@@ -645,11 +645,13 @@ fn a_signal_ends_a_leader_that_cannot_write_its_result() {
     let criteria = (0..50).flat_map(|i| ["--require".into(), format!("rps > {i}")]);
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let agent = start_agent(None);
+        let temporary = tempfile::tempdir().unwrap();
         let mut child = cli(&format!(
             "leader --workers {agent} --url http://{}/ --rps 50 --duration 1s --cores 1 \
              --output json",
             server.addr
         ))
+        .env("TMPDIR", temporary.path())
         .args(criteria.clone())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -694,6 +696,9 @@ fn a_signal_ends_a_leader_that_cannot_write_its_result() {
         drop(stdout);
         let ended = ended.expect("the leader ignored the signal");
         assert_eq!(ended.signal(), Some(signal), "{ended}");
+        // It had no chance to remove anything at that point.
+        let left: Vec<_> = temporary.path().read_dir().unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }
 

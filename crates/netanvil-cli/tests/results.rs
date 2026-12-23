@@ -304,6 +304,13 @@ fn server_that_stops_answering(answers: usize) -> std::net::SocketAddr {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let (mut stream, seen) = (stream.unwrap(), seen.clone());
+            if seen.load(Ordering::Relaxed) >= answers {
+                // The kernel still accepts some, and the others wait for that.
+                // Thousands of them would be too many for this process.
+                loop {
+                    std::thread::park();
+                }
+            }
             std::thread::spawn(move || {
                 let lines = BufReader::new(stream.try_clone().unwrap()).lines();
                 for line in lines.map_while(Result::ok) {
@@ -345,6 +352,75 @@ fn a_target_that_stops_answering_does_not_pass() {
             assert_eq!(criteria[1]["met"], false, "{result}");
             assert!(criteria[2]["actual"].as_f64().unwrap() > 80.0, "{result}");
         }
+    }
+}
+
+/// Once as many requests are waiting as the limit allows, the others are not
+/// sent. They must not be forgotten.
+#[test]
+fn a_target_that_fills_the_in_flight_limit_does_not_pass() {
+    let _alone = alone();
+    // Those that wait are too few to fail the first two.
+    let criteria = [
+        "latency-p90 < 200",
+        "error-rate <= 10",
+        "latency-p10 < 1000",
+    ];
+    for (load, answers, limit) in [
+        // The default limit is 4096 per core.
+        ("--rps 8000 --duration 6s", 40_000, 4096),
+        ("--rps 200 --duration 2s --max-in-flight 5", 200, 5),
+    ] {
+        let agent = start_agent(None);
+        for command in ["test".into(), format!("leader --workers {agent}")] {
+            for format in ["json", "text"] {
+                if (format, limit) == ("text", 4096) {
+                    continue;
+                }
+                let server = server_that_stops_answering(answers);
+                let args = format!(
+                    "{command} --url http://{server}/ {load} --cores 1 --drain-timeout 500ms \
+                     --output {format}"
+                );
+                let mut command = cli(&args);
+                for criterion in criteria {
+                    command.args(["--require", criterion]);
+                }
+                let ended = Ended::new(command.output().unwrap());
+                assert_eq!(ended.code, 3, "{args}: {}", ended.stderr);
+                if format == "text" {
+                    let not_sent = "not sent because the in-flight limit was reached";
+                    assert!(ended.stdout.contains(not_sent), "{}", ended.stdout);
+                    assert!(ended.stdout.contains("--max-in-flight"));
+                    continue;
+                }
+                let verdict = &ended.json()["verdict"];
+                let failures = &verdict["failures"];
+                assert_eq!(failures["abandoned"], limit, "{verdict}");
+                assert!(failures["in_flight_drops"].as_u64().unwrap() > 100);
+                let met: Vec<_> = (0..4).map(|i| &verdict["criteria"][i]["met"]).collect();
+                assert_eq!(met, [true, false, false, true], "{verdict}");
+                let reason = verdict["criteria"][1]["reason"].as_str().unwrap();
+                assert!(reason.contains("in-flight limit"), "{reason}");
+            }
+        }
+    }
+}
+
+/// A low limit is no reason to fail as long as it is not reached.
+#[test]
+fn a_target_that_stays_below_the_in_flight_limit_passes() {
+    let _alone = alone();
+    let server = recording::http();
+    for args in both_ways(&server, "--max-in-flight 40 --output json") {
+        let mut command = cli(&args);
+        command.args(["--require", "latency-p99 < 5000"]);
+        command.args(["--require", "error-rate <= 0"]);
+        let ended = Ended::new(command.output().unwrap());
+        assert_eq!(ended.code, 0, "{args}: {}", ended.stdout);
+        let verdict = &ended.json()["verdict"];
+        assert_eq!(verdict["failures"]["in_flight_drops"], 0, "{verdict}");
+        assert!(verdict["notes"].is_null(), "{verdict}");
     }
 }
 

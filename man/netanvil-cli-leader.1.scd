@@ -82,8 +82,8 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core of each agent: _auto_, _unlimited_
-	or a number. Requests beyond the limit are dropped and counted in the
-	results. _auto_ allows for as many as the rate and *--timeout* can
+	or a number. Requests beyond the limit are not sent. They count as failed
+	and as slow for *--require*. _auto_ allows for as many as the rate and *--timeout* can
 	produce, between 1024 and 4096. Default: _auto_.
 
 # END AND RESULT OF THE TEST

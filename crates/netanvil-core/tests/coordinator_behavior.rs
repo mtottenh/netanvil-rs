@@ -387,12 +387,15 @@ fn criteria_are_compared_with_the_values_of_the_result() {
     ]
     .map(|text| text.parse().unwrap())
     .into();
-    let verdict = result_of(report).judge(&criteria);
+    let mut result = result_of(report);
+    result.saturation.backpressure_drops = 5;
+    let verdict = result.judge(&criteria);
     let actual: Vec<_> = verdict.criteria[1..].iter().map(|c| c.actual).collect();
     let near = |actual: Option<f64>, expected: f64| (actual.unwrap() - expected).abs() < 0.1;
     assert!(near(actual[0], 20.0) && near(actual[1], 10.0), "{actual:?}");
-    let counts = [97.0, 90.0, 10.0, 4.0, 11.0, 1.0, 2.0, 10.0].map(Some);
-    assert_eq!(actual[2..10], counts);
+    let counts = [97.0, 90.0, 26.0, 4.0, 11.0, 1.0, 2.0].map(Some);
+    assert_eq!(actual[2..9], counts);
+    assert_eq!(actual[9], Some(2600.0 / 116.0));
     assert_eq!(actual[10], None, "more than 5% have no answer");
 }
 

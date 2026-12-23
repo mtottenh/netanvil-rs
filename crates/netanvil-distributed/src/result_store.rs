@@ -200,12 +200,15 @@ impl StoredTestResult {
 }
 
 fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
+    let dropped = |n: &NodeOutcome| n.result.saturation.backpressure_drops;
+    let backpressure_drops = r.nodes.iter().map(dropped).sum();
     let mut verdict = Verdict::new(
         criteria,
         &Measured {
             duration: r.duration,
             counts: r.counts,
             abandoned_requests: r.abandoned_requests,
+            backpressure_drops,
             response_time: &|q| quantile_ns(&r.histograms.response_time, q),
             service_time: &|q| quantile_ns(&r.histograms.service_time, q),
         },
@@ -548,6 +551,23 @@ mod tests {
         assert!(store.load_entry(&TestId("../t-1".into())).is_none());
     }
 
+    fn node_with_drops(backpressure_drops: u64) -> NodeOutcome {
+        NodeOutcome {
+            id: netanvil_types::NodeId("a".into()),
+            addr: String::new(),
+            status: NodeStatus::Completed,
+            error: None,
+            target_rps: 0.0,
+            result: netanvil_proto::cluster::NodeResult {
+                saturation: netanvil_types::SaturationInfo {
+                    backpressure_drops,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }
+    }
+
     fn distributed() -> DistributedTestResult {
         let mut histograms = netanvil_metrics::LatencyHistograms::default();
         let (response, service) = (&mut histograms.response_time, &mut histograms.service_time);
@@ -568,7 +588,7 @@ mod tests {
             packets: Default::default(),
             histograms,
             header_counts: HeaderCounts::new(),
-            nodes: Vec::new(),
+            nodes: [2, 3].map(node_with_drops).into(),
             cancelled: false,
             error: None,
         }
@@ -602,7 +622,9 @@ mod tests {
             .collect();
         let near = |actual: f64, expected: f64| (actual - expected).abs() < 0.1;
         assert!(near(actual[0], 20.0) && near(actual[1], 10.0), "{actual:?}");
-        assert_eq!(actual[2..], [9.7, 10.0, 4.0, 11.0, 1.0, 2.0, 10.0]);
+        assert_eq!(actual[2..8], [9.7, 26.0, 4.0, 11.0, 1.0, 2.0]);
+        assert_eq!(actual[8], 2600.0 / 116.0);
+        assert_eq!(verdict.failures.backpressure_drops, 5);
 
         let criteria = ["latency-p95 < 1".parse().unwrap()];
         let stored = StoredTestResult::from_distributed(&distributed(), &criteria);

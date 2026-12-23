@@ -12,6 +12,7 @@ impl TestResult {
                 duration: self.duration,
                 counts: self.counts,
                 abandoned_requests: self.abandoned_requests,
+                backpressure_drops: self.saturation.backpressure_drops,
                 response_time: &|q| quantile_ns(&self.histograms.response_time, q),
                 service_time: &|q| quantile_ns(&self.histograms.service_time, q),
             },

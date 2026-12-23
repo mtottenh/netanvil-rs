@@ -73,7 +73,8 @@ The following rate-mode flags are documented in full in
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
-	Requests beyond the limit are dropped and counted in the results.
+	Requests beyond the limit are not sent. They count as failed and as slow
+	for *--require*, as earlier requests had no answer in time.
 	_auto_ allows for as many as the rate and *--timeout* can produce, between
 	1024 and 4096. Default: _auto_.
 	Raise it for a slow server at a high rate: about rate × latency / cores
@@ -90,21 +91,41 @@ The following rate-mode flags are documented in full in
 	- _latency-pN_ and _service-time-pN_: any percentile, such as
 	  _latency-p99.9_, in milliseconds. The service time does not include the
 	  time that a request waited inside of the client.
-	- _error-rate_: failed requests in percent of all that were due and not
-	  dropped
+	- _error-rate_: failed requests in percent of all that were due
 	- _rps_: completed requests per second
 	- _throughput-send_, _throughput-recv_: in Mbps
 	- _requests_, _successful-requests_, _failed-requests_, _timeouts_,
 	  _dropped-requests_, _abandoned-requests_, _generator-errors_: numbers
 
-	Requests that were abandoned at the end of the test or that the plugin
-	did not generate have failed, like those with an error.
+	Every request that was due and did not succeed has failed, also if it was
+	never sent. Latencies are those of successful requests. A request that got
+	no answer counts as slower than any of them: with 2% of these, there is no
+	_latency-p99_, and a criterion about it is not met.
 
-	Latencies are those of successful requests. A request that got no answer
-	counts as slower than any of them: with 2% of these, there is no
-	_latency-p99_, and a criterion about it is not met. Requests that the
-	target turned down, with an error or by refusing the connection, only
-	count for _error-rate_.
+[[ *Request*
+:[ *Failed*
+:[ *Slow*
+|  Got no answer until *--timeout* or the end of the test
+:  yes
+:  yes
+|  Not sent at the limit of *--max-in-flight* (_dropped-requests_)
+:  yes
+:  yes
+|  Answered with an error, or connection refused
+:  yes
+:  no
+|  Not sent because the load generator was too slow, or because the plugin did
+   not generate it
+:  yes
+:  no
+
+	The verdict lists how many there were of each kind. The _Error rate_ of
+	the report above it, _error_rate_ in JSON, is only about requests with an
+	outcome.
+
+	A test that keeps *--max-in-flight* requests waiting on purpose, at a rate
+	that the target cannot reach, does not meet criteria for _error-rate_ or
+	latency. Use _rps_, _timeouts_ or _abandoned-requests_ there.
 
 	At least one successful request is always required.
 

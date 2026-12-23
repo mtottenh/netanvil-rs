@@ -129,7 +129,7 @@ pub fn finish(
         });
     }
     if !verdict.passed {
-        for failure in verdict.failures() {
+        for failure in verdict.not_met() {
             note(format_args!("Not met: {failure}\n"));
         }
         return Ok(NOT_PASSED.into());
@@ -143,6 +143,9 @@ fn judge(out: &mut String, verdict: &Verdict, error: Option<&anyhow::Error>) -> 
     for criterion in &verdict.criteria {
         let state = if criterion.met { "met    " } else { "not met" };
         writeln!(out, "  {state}  {criterion}")?;
+    }
+    for note in &verdict.notes {
+        writeln!(out, "  Note: {note}")?;
     }
     if let Some(error) = error {
         writeln!(out, "  Not the complete result: {error:#}")?;
@@ -264,7 +267,11 @@ impl Printable for StoredTestResult {
         }
         writeln!(out, "  Avg RPS:        {:.1}", result.request_rate)?;
         if let Some(error_rate) = result.error_rate {
-            writeln!(out, "  Error rate:     {:.4}%", error_rate * 100.0)?;
+            writeln!(
+                out,
+                "  Error rate:     {:.4}% of the requests with an outcome",
+                error_rate * 100.0
+            )?;
         }
         writeln!(out, "  Latency p50:    {}", latency(result.latency_p50_ms))?;
         writeln!(out, "  Latency p90:    {}", latency(result.latency_p90_ms))?;

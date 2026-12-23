@@ -72,8 +72,10 @@ the measurements it has:
 
 *verdict*
 	Whether the test was completed and has _passed_, and the _criteria_ with
-	the measured _actual_ values. If there is none, _reason_ says why. Missing
-	if there is no result.
+	the measured _actual_ values. If there is none, _reason_ says why.
+	_failures_ has the number of requests that count as failed, by what became
+	of them, and _notes_ explain those that were never sent. Missing if there
+	is no result.
 
 *error*
 	Why the test could not be started, or why the result is not complete.

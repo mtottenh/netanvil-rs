@@ -824,6 +824,22 @@ lies among them has no value, and a criterion without a value is not met.
 Requests that the target turned down only do this if nothing else happened, and
 those that the client did not issue never.
 
+Requests that were due but never sent all count as failed, because the test did
+not show that the target can handle them. Whether they are also slow depends on
+whose fault it is:
+
+- *At the in-flight limit*: slow. As many requests as the limit allows had no
+  answer, and this one would have waited behind them. Otherwise a target that
+  hangs would only fail the few requests that fill the limit.
+- *A worker was behind (backpressure), or the generator failed*: not slow. Nothing
+  is known about the target.
+
+The verdict has the numbers of each kind and says what can be done, since a limit
+that was set too low for a healthy target has the same effect as one that hangs.
+A worker that is too busy to process the answers it has got also reaches its
+limit. That cannot be told from the requests, but such a test has client signals
+in its saturation assessment.
+
 Whether a test ran and whether it passed are different questions. A test that
 lost an agent, was stopped, or lost records of its event log or control trace is
 not the one that was asked for. Its result has an `error`, and it has not passed,

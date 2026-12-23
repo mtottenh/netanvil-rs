@@ -91,6 +91,10 @@ of the machine's memory. An agent refuses tests that ask for more.
 
 A single request can be at most an eighth as large as the memory limit.
 
+All but hybrid plugins are loaded twice: once to check them, and then on every core.
+The cores have 30 seconds for that, even if the limit is higher. Agents have 30 seconds
+for both together.
+
 A plugin that exceeds a limit while it is loading fails the start of the test.
 Later, the call is stopped and counts as a [generator error](#errors). What
 happens to the plugin's own state depends on the runtime:
@@ -251,11 +255,85 @@ they all accept the same fields.
 
 ### Distributed Mode
 
-In distributed mode, the leader embeds the plugin script/module in the test
-configuration sent to agents. Each agent instantiates the plugin locally and
-uses it to generate requests for whatever protocol the test targets. No special
-configuration is needed — if the plugin works in standalone mode, it works in
-distributed mode.
+All types of plugins run on agents too, with the protocols in the table above. The
+leader sends the plugin along with the test, so the file only has to exist where the
+leader is started. `leader` has the same options for plugins as `test`:
+
+```bash
+netanvil-cli leader --workers agent1:9090,agent2:9090 \
+  --agent-token-file netanvil.token \
+  --url http://api.example.com --plugin generator.lua \
+  --rps 20000 --duration 60s
+```
+
+In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, and
+`plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm` or `Js`:
+
+```json
+{
+  "targets": ["http://api.example.com"],
+  "duration": "60s",
+  "rate": { "type": "Static", "rps": 20000 },
+  "plugin": {
+    "plugin_type": "Rhai",
+    "source": "Zm4gZ2VuZXJhdGUoY3R4KSB7ICN7IHVybDogdGFyZ2V0c1swXSB9IH0=",
+    "limits": { "call_timeout_ms": 500 }
+  }
+}
+```
+
+A plugin that works in a local test can still be refused by an agent, or behave
+differently there:
+
+|                         | Local test | Agent |
+|-------------------------|------------|-------|
+| JavaScript              | Needs a build with `--features v8` | Also needs `--allow-js-plugins` |
+| Version of Lua          | That of the build | That of the agent's build |
+| `--plugin-load-timeout` | Up to 60 s | Up to 30 s, or `--max-plugin-load-timeout` |
+| `--plugin-call-timeout` | Up to 10 s | Up to 5 s, or `--max-plugin-call-timeout` |
+| `--plugin-memory`       | Up to 2048 MiB | Up to a share of the memory, or `--max-plugin-memory` |
+| Time to load the plugin [twice](#limits-and-access) | 30 s for the second time | 30 s for both |
+| `update_targets`        | Called after `PUT /targets` | Only called after `PUT /targets` on the agent itself. A leader cannot change the targets of a running test |
+
+If an agent refuses the plugin, the test does not start on the others either, and the
+leader shows which agent it was and why.
+
+Every core of every agent has its own instance of the plugin, and these know nothing of
+each other. What to consider when writing one:
+
+- **State** is not shared. Variables, counters and pools exist once for each instance.
+  On two agents with four cores each, eight instances begin with the first user of a
+  pool. An instance only counts its own requests and only gets the responses to
+  those. If requests should change at the same time everywhere, use the time instead
+  of a counter, for example `os.time()`. The clocks of the agents have to agree then.
+- **IDs** repeat. `ctx.request_id` and `ctx.core_id` start at 0 on every agent, and so
+  do `{request_id}`, `{core_id}` and `{seq}` of hybrid plugins. Nothing tells a plugin
+  which agent it runs on. Where IDs have to be unique in the whole test, add a random
+  number:
+
+  ```lua
+  local instance = string.format("%08x", math.random(0, 2^32 - 1))
+
+  function generate(ctx)
+      return {
+          url = "http://api.example.com/",
+          headers = {{"X-Request-ID", instance .. "-" .. ctx.request_id}},
+      }
+  end
+  ```
+
+- **Random numbers** differ between all instances in Lua, JavaScript and WASM. In
+  hybrid plugins, `configure` runs once for each agent, so a random number in a
+  pattern differs between agents but not between their cores. A script that calls
+  `math.randomseed` with a fixed value or `ctx.core_id` sends the same requests from
+  all agents. Rhai has no random numbers, so the agents send the same there.
+- **Files** cannot be read by any plugin, on whatever machine. Data such as a pool of
+  users has to be in the script.
+- **Names** of targets are looked up by every agent itself, and `localhost` is its own
+  machine.
+
+What a plugin prints, and why it failed to generate a request, is in the log of the
+agent. The leader only shows the number of generator errors.
 
 ---
 
@@ -399,7 +477,8 @@ Lua 5.4 can be used there.
 - **Math/randomness**: Lua's `math.random()` for probabilistic workloads. Every
   core starts with a different random seed. A script that calls
   `math.randomseed` itself, for repeatable runs, should include `ctx.core_id`;
-  otherwise all cores send the same requests
+  otherwise all cores send the same requests. With several agents, they still do on
+  [every agent](#distributed-mode)
 
 ### Limitations
 
@@ -1144,11 +1223,12 @@ function on_response(result)   -- called with the result of each request
 function response_config()     -- returns { headers = bool, body = bool }: what on_response needs
 ```
 
-**ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil)
+**ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil).
+The last two are not used yet: they are always `false` and `nil`.
 
-`request_id` is unique, but the cores take turns in one numbering, so on one core
-`ctx.request_id % N` can pick the same target every time. Count with a variable
-of your own to rotate through targets.
+`request_id` is unique on one machine, but [not between agents](#distributed-mode). The
+cores take turns in one numbering, so on one core `ctx.request_id % N` can pick the
+same target every time. Count with a variable of your own to rotate through targets.
 
 **Return table** (shape depends on protocol detected from `--url`):
 
@@ -1232,7 +1312,7 @@ like any other failure of `on_response`.
 
   | Offset | Type   | Field        | Description                              |
   |--------|--------|--------------|------------------------------------------|
-  | 0      | u64    | request_id   | Unique request ID; workers take turns, so see core_id for the core  |
+  | 0      | u64    | request_id   | Unique on this machine, not between agents; workers take turns |
   | 8      | u32    | core_id      | Which core is executing (0-based)        |
   | 12     | u8     | flags        | Bit 0: is_sampled, Bit 1: has_session_id |
   | 13     | [u8;3] | _pad         | Alignment padding                        |

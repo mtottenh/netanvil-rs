@@ -764,11 +764,12 @@ allowed to, so the limit is exact only as long as no agent is lost. A lost agent
 whose result can be fetched at the end counts with all its requests.
 
 The duration of the test is that of the agent that sent for the longest time. If
-`max_requests` ends the test, that includes the time until this agent's next
-request would have been due. Each agent has only a part of the rate, so this is
-longer than the time until the next request of the whole cluster. The rate comes
-out too low if there are only a few requests per agent: two requests at 0.5 per
-second on three agents take 6 seconds by this measure, not 4.
+`max_requests` ended the test, each agent reports the time until its own next
+request would have been due. That is later than the next one of the whole
+cluster, because an agent has only a part of the rate. The leader therefore takes
+the average of these times, but at least the time until the last request was
+sent. So two requests at 0.5 per second take 4 seconds on three agents, as they do
+on one.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with

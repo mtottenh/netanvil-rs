@@ -201,10 +201,9 @@ of options:
 
 _max_requests_ is the exact number of requests of all agents together. Only if an
 agent is lost there can be more, because the others replace what it did not
-report. With only a few requests per agent, the reported duration is too long and
-the rate too low. The other limits for the whole test are checked whenever the
-agents have reported, which is once per control interval and at least every 3
-seconds. Until then the load goes on, so the result can exceed them.
+report. The other limits for the whole test are checked whenever the agents have
+reported, which is once per control interval and at least every 3 seconds. Until
+then the load goes on, so the result can exceed them.
 
 Passwords for Redis, private keys in _tls_client_, and an
 _external_metrics_url_ with a password are only kept in memory. What is stored and

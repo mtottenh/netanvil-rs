@@ -1026,11 +1026,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             histograms.merge(&node.result.histograms);
             merge_header_counts(&mut header_counts, &node.result.header_counts);
         }
-        let sending = nodes.iter().map(|n| n.result.duration_secs);
-        let longest = sending.fold(0.0, f64::max);
+        let used_up = |limit| counts.requests >= limit;
+        let sending = match self.limits.requests.is_some_and(used_up) {
+            true => time_to_send_all(&nodes),
+            false => nodes.iter().map(sending_secs).fold(0.0, f64::max),
+        };
         DistributedTestResult {
-            duration: match Duration::try_from_secs_f64(longest) {
-                Ok(longest) if !longest.is_zero() => longest,
+            duration: match Duration::try_from_secs_f64(sending) {
+                Ok(sending) if !sending.is_zero() => sending,
                 _ => elapsed,
             },
             counts,
@@ -1301,6 +1304,29 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 }
 
+fn sending_secs(node: &NodeOutcome) -> f64 {
+    node.result.duration_secs
+}
+
+/// How long it took to send a limited number of requests, in seconds.
+///
+/// The time of a node lasts until its own next request would have been due. At
+/// its part of the rate, that is later than the next one of all nodes. On
+/// average, their times are as long as this number of requests takes at the
+/// whole rate. But a node can be behind the others, and it sent its last request
+/// one interval before the end of its time.
+fn time_to_send_all(nodes: &[NodeOutcome]) -> f64 {
+    let rate: f64 = nodes.iter().map(|n| n.target_rps).sum();
+    let weighted = nodes.iter().map(|n| sending_secs(n) * n.target_rps);
+    let average = weighted.sum::<f64>() / rate;
+    let last_sent = nodes.iter().map(|n| match n.target_rps > 0.0 {
+        true => sending_secs(n) - n.target_rps.recip(),
+        false => sending_secs(n),
+    });
+    // Without a rate, the average is not a number and does not count.
+    last_sent.fold(average, f64::max)
+}
+
 /// What is known about a node that did not deliver its result.
 fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
     let histograms = match &report.warmup {
@@ -1374,6 +1400,41 @@ mod tests {
         report.warmup = None;
         let result = last_known_result(&report, Duration::ZERO);
         assert_eq!(result.histograms.response_time.len(), 100);
+    }
+
+    #[test]
+    fn a_few_requests_take_as_long_as_on_one_node() {
+        let time = |nodes: &[(f64, f64)]| {
+            let nodes = nodes
+                .iter()
+                .map(|&(duration_secs, target_rps)| NodeOutcome {
+                    id: NodeId("a".into()),
+                    addr: "a:1".into(),
+                    status: NodeStatus::Completed,
+                    error: None,
+                    target_rps,
+                    result: NodeResult {
+                        duration_secs,
+                        ..Default::default()
+                    },
+                });
+            time_to_send_all(&nodes.collect::<Vec<_>>())
+        };
+        let near = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() < 1e-6, "{actual}, not {expected}");
+        };
+        near(time(&[(0.75, 4.0)]), 0.75);
+        // Two requests at 0.5 rps, and five at 1 rps. All agents begin at once.
+        let sixth = 1.0 / 6.0;
+        near(time(&[(6.0, sixth), (6.0, sixth), (0.0, sixth)]), 4.0);
+        let third = 1.0 / 3.0;
+        near(time(&[(6.0, third), (6.0, third), (3.0, third)]), 5.0);
+        // 60 and 20 requests at different rates.
+        near(time(&[(2.0, 30.0), (2.0, 10.0)]), 2.0);
+        // One was behind, and one was lost before it had sent anything.
+        near(time(&[(9.0, 10.0), (3.0, 10.0), (0.0, 10.0)]), 8.9);
+        // Paused after the last request.
+        near(time(&[(5.0, 0.0), (4.0, 0.0)]), 5.0);
     }
 
     #[test]

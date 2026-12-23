@@ -914,6 +914,22 @@ async fn a_limited_number_of_requests_is_exact_and_does_not_slow_the_load_down()
     assert!((50.0..75.0).contains(&secs), "{secs}");
 }
 
+/// The time until the next request only matters if there may not be one.
+#[tokio::test(start_paused = true)]
+async fn a_test_that_does_not_use_up_its_requests_is_as_long_as_planned() {
+    let failing = Fake {
+        fails_at: Some(4.0),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), failing]);
+    let config = TestConfig {
+        max_requests: Some(1_000_000),
+        ..config(10)
+    };
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().duration, secs(10.0));
+}
+
 /// Requests in flight are not in the counts yet, but have been sent.
 #[tokio::test(start_paused = true)]
 async fn slow_answers_do_not_keep_an_agent_from_its_share_of_the_requests() {

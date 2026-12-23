@@ -348,6 +348,44 @@ fn a_rate_too_low_to_matter_does_not_lose_the_remaining_wait() {
     assert!(next.abs_diff(Duration::from_secs(1)) < Duration::from_micros(1));
 }
 
+/// Whether the interval is a whole number of nanoseconds or not.
+#[test]
+fn the_number_of_requests_is_exact() {
+    let start = Instant::now();
+    let count = |rps: f64, secs, phase, change: bool| {
+        let duration = Some(Duration::from_secs(secs));
+        let mut scheduler = ConstantRateScheduler::with_phase(rps, start, duration, phase);
+        let mut n = 0;
+        while let Some(at) = scheduler.next_request_time() {
+            n += 1;
+            if change && n % 7 == 0 {
+                // A pause and other rates take nothing from the wait.
+                for rps in [rps * 3.0, 0.0, rps] {
+                    scheduler.update_rate(rps, at);
+                }
+            }
+        }
+        n
+    };
+    for change in [false, true] {
+        assert_eq!(count(3.0, 10, 0.0, change), 30);
+        assert_eq!(count(3.0, 3600, 0.0, change), 10_800);
+        assert_eq!(count(7.0, 1000, 0.0, change), 7_000);
+        assert_eq!(count(1.0 / 3.0, 9, 0.0, change), 3);
+        assert_eq!(count(30_000.0, 100, 0.0, change), 3_000_000);
+        // Three workers of a test with one request per second.
+        let of_worker = |i| count(1.0 / 3.0, 10, i as f64 / 3.0, change);
+        assert_eq!([0, 1, 2].map(of_worker), [4, 3, 3]);
+    }
+
+    // The same if it falls behind.
+    let duration = Some(Duration::from_secs(10));
+    let mut scheduler = ConstantRateScheduler::new(3.0, start, duration);
+    let skipped = scheduler.skip_overdue(start + Duration::from_secs(4));
+    let rest = std::iter::from_fn(|| scheduler.next_request_time()).count();
+    assert_eq!((skipped, rest), (12, 18));
+}
+
 #[test]
 fn skipping_overdue_requests_counts_each_once() {
     let start = Instant::now();

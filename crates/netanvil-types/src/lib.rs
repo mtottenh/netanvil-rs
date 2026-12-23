@@ -13,6 +13,7 @@ pub mod error;
 pub mod metrics;
 pub mod node;
 pub mod parse;
+pub mod placement;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
@@ -48,6 +49,7 @@ pub use metrics::{
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
+pub use placement::Placement;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
     ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence, Outcome,

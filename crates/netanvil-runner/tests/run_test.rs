@@ -9,7 +9,7 @@ use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_runner::{prepare, run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
+    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput, Placement,
     PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result, TcpFraming,
     TcpProtocolConfig, TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
 };
@@ -724,7 +724,7 @@ fn a_ready_test_waits_for_the_go_ahead() {
     let started = start(gate_rx, flume::unbounded().1);
     std::thread::sleep(Duration::from_millis(1500));
     assert!(server.requests().is_empty(), "load before the go-ahead");
-    gate_tx.send(()).unwrap();
+    gate_tx.send(Placement::alone(1)).unwrap();
     let result = started.join().unwrap().unwrap();
     // The wait is not part of the test.
     assert!(result.total_requests >= 8, "{result:?}");

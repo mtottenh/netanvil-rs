@@ -162,7 +162,8 @@ gets its original affinity back when the test ends.
 2. The workers start and build their pipelines. The schedule starts only when
    all of them are ready, so setup time is not measured. Constant-rate workers
    are staggered by a fraction of their interval; Poisson workers have
-   independent random streams. The test fails if the workers are not ready
+   independent random streams. In a distributed test, both go by the place of a
+   worker among those of all agents. The test fails if the workers are not ready
    after 30 seconds, if it is stopped before that, or if whoever asked for a
    ready signal is gone.
 3. The timer thread dispatches requests until the test ends or is stopped. If it
@@ -655,7 +656,7 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | Command | Carries, besides the test | Effect |
 |---------|---------------------------|--------|
 | `prepare` | protocol version, `TestConfig`, lease | Load everything the test needs. Answers at once; progress shows in reports |
-| `start` | sequence number, rps, time of the last report received | Generate load. Only accepted when ready |
+| `start` | the same as `rate`, and which of all workers are the agent's | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
 | `report` | time of the last report received | Return phase, latest window and running totals |
 | `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
@@ -760,6 +761,12 @@ An agent's weight is the number of I/O workers it runs. An agent that reports
 itself saturated gets what it has shown it can do, and the others take the rest
 as long as they are not saturated themselves. A share that is too small to
 schedule is a rate of 0.
+
+`start` tells an agent which place its workers have among those of all agents. So
+as long as the shares follow the number of workers, a cluster sends the same
+requests at the same times as one machine with as many workers: evenly spaced at a
+constant rate, one after the other at a low one, and reproducible with a seed. If an
+agent is lost, the others keep their places and only take over its rate.
 
 ### How a test ends
 

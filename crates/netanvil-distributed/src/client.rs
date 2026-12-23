@@ -3,8 +3,8 @@
 use std::future::Future;
 
 use netanvil_proto::cluster::{
-    NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest, TestOutcome,
-    TestReport, TestRequest,
+    NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
+    StartRequest, TestOutcome, TestReport, TestRequest,
 };
 use netanvil_serve::Token;
 use netanvil_types::TlsConfig;
@@ -41,7 +41,7 @@ pub trait NodeClient {
     fn start(
         &self,
         addr: &str,
-        request: &RateRequest,
+        request: &StartRequest,
     ) -> impl Future<Output = Result<(), NodeError>>;
     fn set_rate(
         &self,
@@ -191,7 +191,7 @@ impl NodeClient for HttpNodeClient {
         self.order(addr, "prepare", request).await
     }
 
-    async fn start(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
+    async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
         self.order(addr, "start", request).await
     }
 

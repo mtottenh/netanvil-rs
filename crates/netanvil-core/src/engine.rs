@@ -11,8 +11,8 @@ use netanvil_metrics::{
     AggregateMetrics, CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
 };
 use netanvil_types::{
-    EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, RateConfig, RequestExecutor,
-    RequestScheduler, Result, SchedulerConfig, TestConfig,
+    EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, Placement, RateConfig,
+    RequestExecutor, RequestScheduler, Result, SchedulerConfig, TestConfig,
 };
 
 use crate::clock::Clock;
@@ -58,7 +58,7 @@ pub struct TestOptions {
     pub ready_tx: Option<flume::Sender<()>>,
     /// If set, the ready test waits for a message before it generates load.
     /// Closing the channel cancels the test.
-    pub start_gate: Option<flume::Receiver<()>>,
+    pub start_gate: Option<flume::Receiver<Placement>>,
     /// If set, no more requests are sent than it allows. The test goes on when
     /// they are used up.
     pub send_permit: Option<SendPermit>,
@@ -172,7 +172,7 @@ where
     }
 
     /// Make the ready test wait for a message before it generates load.
-    pub fn start_gate(mut self, rx: flume::Receiver<()>) -> Self {
+    pub fn start_gate(mut self, rx: flume::Receiver<Placement>) -> Self {
         self.options.start_gate = Some(rx);
         self
     }
@@ -285,17 +285,18 @@ where
             _ => Ok(early_commands),
         })
         .and_then(|mut early_commands| {
-            if let Some(gate) = start_gate {
-                await_start(
+            let placement = match start_gate {
+                Some(gate) => await_start(
                     &gate,
                     &events_rx,
                     external_commands.as_ref(),
                     &mut early_commands,
-                )?;
-            }
-            Ok(early_commands)
+                )?,
+                None => Placement::alone(plan.num_workers()),
+            };
+            Ok((early_commands, placement))
         });
-        let early_commands = setup.map_err(|error| {
+        let (early_commands, placement) = setup.map_err(|error| {
             abort_workers(&io_workers);
             error
         })?;
@@ -317,7 +318,8 @@ where
                 measure_from: start_time + plan.warmup,
             });
         }
-        let schedulers = build_schedulers(config, initial_rps, plan.num_workers(), start_time);
+        let num_workers = plan.num_workers();
+        let schedulers = build_schedulers(config, initial_rps, num_workers, placement, start_time);
         let timer_handle = spawn_timer(
             schedulers,
             links,
@@ -471,19 +473,22 @@ fn warn_if_too_short_for_adaptive(config: &TestConfig, control_interval: Duratio
     }
 }
 
+/// The schedulers of `num_workers` workers with a rate of `rps` altogether.
 fn build_schedulers(
     config: &TestConfig,
-    total_rps: f64,
+    rps: f64,
     num_workers: usize,
+    placement: Placement,
     start: Instant,
 ) -> Vec<Box<dyn RequestScheduler>> {
-    let rps = total_rps / num_workers as f64;
+    let rps = rps / num_workers as f64;
     let duration = Some(config.duration);
-    (0..num_workers)
+    (placement.first_worker..)
+        .take(num_workers)
         .map(|worker| -> Box<dyn RequestScheduler> {
             match config.scheduler {
                 SchedulerConfig::ConstantRate => {
-                    let phase = worker as f64 / num_workers as f64;
+                    let phase = worker as f64 / placement.total_workers as f64;
                     Box::new(ConstantRateScheduler::with_phase(
                         rps, start, duration, phase,
                     ))
@@ -734,11 +739,11 @@ fn take_early_commands(
 
 /// Wait for the go-ahead, for as long as it takes. The workers are idle.
 fn await_start(
-    gate: &flume::Receiver<()>,
+    gate: &flume::Receiver<Placement>,
     events_rx: &flume::Receiver<ThreadEvent>,
     commands_rx: Option<&flume::Receiver<WorkerCommand>>,
     commands: &mut Vec<WorkerCommand>,
-) -> Result<()> {
+) -> Result<Placement> {
     loop {
         let go = gate.recv_timeout(SETUP_POLL_INTERVAL);
         for event in events_rx.try_iter() {
@@ -748,7 +753,7 @@ fn await_start(
         }
         take_early_commands(commands_rx, commands)?;
         match go {
-            Ok(()) => return Ok(()),
+            Ok(placement) => return Ok(placement),
             Err(flume::RecvTimeoutError::Timeout) => {}
             Err(flume::RecvTimeoutError::Disconnected) => {
                 return Err(NetAnvilError::Engine(
@@ -881,11 +886,23 @@ mod tests {
     #[test]
     fn constant_rate_workers_are_evenly_staggered() {
         let start = Instant::now();
-        let schedulers = build_schedulers(&TestConfig::default(), 100.0, 4, start);
-        let first: Vec<_> = schedulers.iter().map(|s| s.peek()).collect();
+        let first = |rps, workers, placement| -> Vec<_> {
+            build_schedulers(&TestConfig::default(), rps, workers, placement, start)
+                .iter()
+                .map(|s| s.peek())
+                .collect()
+        };
         // 25 rps per worker: 40ms apart, so 10ms between workers.
         let expected = [0, 10, 20, 30].map(|ms| NextRequest::At(start + Duration::from_millis(ms)));
-        assert_eq!(first, expected);
+        assert_eq!(first(100.0, 4, Placement::alone(4)), expected);
+
+        // The same on two machines of different sizes.
+        let place = |first_worker| Placement {
+            first_worker,
+            total_workers: 4,
+        };
+        assert_eq!(first(25.0, 1, place(0)), expected[..1]);
+        assert_eq!(first(75.0, 3, place(1)), expected[1..]);
     }
 
     #[test]
@@ -895,14 +912,20 @@ mod tests {
             ..Default::default()
         };
         let start = Instant::now();
-        let first = || -> Vec<_> {
-            build_schedulers(&config, 100.0, 4, start)
+        let first = |first_worker, workers| -> Vec<_> {
+            let placement = Placement {
+                first_worker,
+                total_workers: 4,
+            };
+            build_schedulers(&config, 25.0 * workers as f64, workers, placement, start)
                 .iter()
                 .map(|s| s.peek())
                 .collect()
         };
-        let times = first();
-        assert_eq!(times, first());
+        let times = first(0, 4);
+        assert_eq!(times, first(0, 4));
+        // Whichever machines they run on.
+        assert_eq!(times, [first(0, 1), first(1, 3)].concat());
         for (i, a) in times.iter().enumerate() {
             assert!(!times[i + 1..].contains(a), "{times:?}");
         }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_proto::cluster::*;
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{RateConfig, TestConfig};
+use netanvil_types::{Placement, RateConfig, TestConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -90,14 +90,25 @@ impl Agent {
         rps: f64,
         max_requests: Option<u64>,
     ) -> Option<RefusalCode> {
-        let request = RateRequest {
+        let rate = self.rate_request(id, seq, rps, max_requests);
+        match command {
+            "start" => self.start(rate, Placement::alone(1)),
+            _ => self.command(command, &rate),
+        }
+    }
+
+    fn rate_request(&self, id: &str, seq: u64, rps: f64, max_requests: Option<u64>) -> RateRequest {
+        RateRequest {
             test: test_ref(id),
             seq,
             rps,
             max_requests,
             heard_ms: self.heard.get(),
-        };
-        self.command(command, &request)
+        }
+    }
+
+    fn start(&self, rate: RateRequest, placement: Placement) -> Option<RefusalCode> {
+        self.command("start", &StartRequest { rate, placement })
     }
 
     fn about(&self, command: &str, id: &str) -> Option<RefusalCode> {
@@ -171,6 +182,31 @@ fn config(server: &Recording, seconds: u64) -> TestConfig {
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
+}
+
+#[test]
+fn an_agent_sends_when_it_is_its_turn() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    assert_eq!(agent.prepare("t", LONG, &config(&server, 2)), None);
+    agent.await_phase("t", TestPhase::Ready);
+    let start = |id, seq, first_worker| {
+        let place = Placement {
+            first_worker,
+            total_workers: 5,
+        };
+        agent.start(agent.rate_request(id, seq, 0.2, None), place)
+    };
+    assert_eq!(start("t", 1, 5), Some(RefusalCode::Invalid));
+    // The fourth of five workers, and one request per second altogether.
+    assert_eq!(start("t", 2, 3), None);
+    assert_eq!(agent.result("t").result.unwrap().counts.requests, 0);
+
+    assert_eq!(agent.prepare("u", LONG, &config(&server, 5)), None);
+    agent.await_phase("u", TestPhase::Ready);
+    assert_eq!(start("u", 1, 3), None);
+    let sent = agent.result("u").result.unwrap().counts.requests;
+    assert_eq!((sent, server.requests().len()), (1, 1));
 }
 
 #[test]

@@ -17,15 +17,15 @@ use netanvil_core::Limits;
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
     heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
-    RefusalCode, ReportRequest, TestPhase, TestRef, TestReport, TestRequest, WindowReport,
-    PROTOCOL_VERSION, RELEASE,
+    RefusalCode, ReportRequest, StartRequest, TestPhase, TestRef, TestReport, TestRequest,
+    WindowReport, PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::{
     ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    PacketCounterDeltas, RateConfig, RateController, Result, SaturationAssessment, SaturationInfo,
-    SignalStore, TestConfig, MIN_RPS,
+    PacketCounterDeltas, Placement, RateConfig, RateController, Result, SaturationAssessment,
+    SaturationInfo, SignalStore, TestConfig, MIN_RPS,
 };
 
 use tokio::time::Instant;
@@ -166,6 +166,8 @@ struct Node {
     addr: String,
     cores: usize,
     workers: usize,
+    /// Its place among the agents, known when all are ready.
+    placement: Placement,
     /// `None` until the agent was asked to prepare the test.
     phase: Option<TestPhase>,
     /// Whether the agent has confirmed that it got the test.
@@ -440,6 +442,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 addr: addr.clone(),
                 cores: node.cores,
                 workers: node.cores,
+                placement: Placement::alone(node.cores),
                 phase: None,
                 accepted: false,
                 lost: false,
@@ -516,6 +519,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         )?;
         self.control.start(controller);
         self.generating = true;
+        let (mut first_worker, total_workers) = (0, self.nodes.iter().map(|n| n.workers).sum());
+        for node in &mut self.nodes {
+            node.placement = Placement {
+                first_worker,
+                total_workers,
+            };
+            first_worker += node.workers;
+        }
         let all: Vec<_> = (0..self.nodes.len()).collect();
         self.share_out(&all);
         self.allow_requests(&all);
@@ -532,7 +543,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         loop {
             let seq = self.next_seq();
             let requests = self.requests(self.patience(), &waiting, |client, node| {
-                let (addr, request) = (node.addr.clone(), self.rate_request(node, seq));
+                let addr = node.addr.clone();
+                let request = StartRequest {
+                    rate: self.rate_request(node, seq),
+                    placement: node.placement,
+                };
                 Box::pin(async move { client.start(&addr, &request).await })
             });
             let answers = self.while_obeying(requests).await;

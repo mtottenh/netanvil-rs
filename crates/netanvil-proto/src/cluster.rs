@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
 use netanvil_types::{
-    HeaderCounts, NodeInfo, PacketCounterDeltas, SaturationInfo, SignalValues, TestConfig,
+    HeaderCounts, NodeInfo, PacketCounterDeltas, Placement, SaturationInfo, SignalValues,
+    TestConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -145,7 +146,15 @@ pub struct PrepareRequest {
     pub config: TestConfig,
 }
 
-/// `start` and `rate`: generate load at this rate from now on.
+/// `start`: begin to generate load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartRequest {
+    pub rate: RateRequest,
+    /// Which of the workers of all agents are those of this one.
+    pub placement: Placement,
+}
+
+/// `rate`: generate load at this rate from now on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateRequest {
     pub test: TestRef,

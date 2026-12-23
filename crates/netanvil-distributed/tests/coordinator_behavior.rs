@@ -16,7 +16,7 @@ use netanvil_distributed::{
 use netanvil_proto::cluster::*;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeInfo,
-    NodeState, PacketCounterDeltas, RateController, RateDecision, ResponseSignalConfig,
+    NodeState, PacketCounterDeltas, Placement, RateController, RateDecision, ResponseSignalConfig,
     SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
@@ -83,6 +83,7 @@ struct Fake {
     /// The same for the number of requests that it may send.
     allowed: Vec<(Instant, u64)>,
     last_seq: u64,
+    placement: Option<Placement>,
 }
 
 fn agent(id: &str) -> Fake {
@@ -123,6 +124,7 @@ fn agent(id: &str) -> Fake {
         rates: Vec::new(),
         allowed: Vec::new(),
         last_seq: 0,
+        placement: None,
     }
 }
 
@@ -413,11 +415,16 @@ impl NodeClient for Cluster {
         answer
     }
 
-    async fn start(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
+    async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
         if self.loses(addr, |a| &mut a.lost_starts) {
             std::future::pending::<()>().await;
         }
-        let answer = self.rate_command(addr, request, TestPhase::Ready).await;
+        let answer = self
+            .rate_command(addr, &request.rate, TestPhase::Ready)
+            .await;
+        if let Some(agent) = self.0.borrow_mut().get_mut(addr) {
+            agent.placement = Some(request.placement);
+        }
         if self.loses(addr, |a| &mut a.lost_start_answers) {
             std::future::pending::<()>().await;
         }
@@ -792,6 +799,21 @@ async fn the_others_take_over_from_a_lost_agent() {
         last_tick.window.request_rate, 100.0,
         "without the lost agent"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_know_their_place_among_all_workers() {
+    let mut agents = [agent("a"), agent("b"), agent("c")];
+    (agents[1].workers, agents[2].workers) = (3, 2);
+    // It is told twice.
+    agents[1].lost_starts = 1;
+    let cluster = Cluster::of(&agents);
+    run(&cluster, coordinator(&cluster, config(5))).await;
+    let place = |id| {
+        let place = cluster.get(id).placement.unwrap();
+        (place.first_worker, place.total_workers)
+    };
+    assert_eq!(["a", "b", "c"].map(place), [(0, 6), (1, 6), (4, 6)]);
 }
 
 #[tokio::test(start_paused = true)]

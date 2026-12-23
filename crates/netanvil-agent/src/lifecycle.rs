@@ -12,7 +12,7 @@ use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::Hooks;
-use netanvil_types::{NetAnvilError, NodeId, NodeState, SubmissionPolicy, TestConfig};
+use netanvil_types::{NetAnvilError, NodeId, NodeState, Placement, SubmissionPolicy, TestConfig};
 
 use crate::progress::Progress;
 
@@ -53,7 +53,7 @@ pub(crate) struct Test {
     pub workers: usize,
     pub commands: flume::Sender<WorkerCommand>,
     /// Lets the ready test begin. `None` if it begins by itself.
-    gate: Option<flume::Sender<()>>,
+    gate: Option<flume::Sender<Placement>>,
     /// Sequence number of the last rate command.
     pub last_seq: u64,
     pub progress: Progress,
@@ -213,11 +213,12 @@ impl Test {
     }
 
     /// Let the ready test begin. False if it is not waiting for that.
-    pub fn begin(&mut self) -> bool {
+    pub fn begin(&mut self, placement: Placement) -> bool {
         if self.phase != TestPhase::Ready {
             return false;
         }
-        let begun = self.gate.take().is_some_and(|gate| gate.send(()).is_ok());
+        let gate = self.gate.take();
+        let begun = gate.is_some_and(|gate| gate.send(placement).is_ok());
         if begun {
             self.phase = TestPhase::Running;
         }

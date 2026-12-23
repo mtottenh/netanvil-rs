@@ -589,6 +589,98 @@ fn a_second_signal_ends_the_leader_at_once() {
     assert!(start.elapsed() < std::time::Duration::from_secs(9));
 }
 
+/// A reader that has stopped reading, such as a pager, must not keep the leader
+/// alive.
+#[test]
+fn a_signal_ends_a_leader_that_cannot_write_its_result() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+    let _alone = alone();
+    let server = recording::http();
+    // They are in the result, which has to be larger than the pipe.
+    let criteria = (0..50).flat_map(|i| ["--require".into(), format!("rps > {i}")]);
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let agent = start_agent(None);
+        let mut child = cli(&format!(
+            "leader --workers {agent} --url http://{}/ --rps 50 --duration 1s --cores 1 \
+             --output json",
+            server.addr
+        ))
+        .args(criteria.clone())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let fd = stdout.as_raw_fd();
+        // SAFETY: `stdout` is open. The smallest pipe has a page.
+        let capacity = unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096) };
+        assert_eq!(capacity, 4096);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let wait = || {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut unread = 0;
+        while unread < capacity {
+            // SAFETY: this request writes one integer.
+            assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut unread) }, 0);
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the result is too small"
+            );
+            wait();
+        }
+        let pid = child.id().try_into().unwrap();
+        // SAFETY: it is a child that nobody has waited for yet.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        // Closing the pipe would end the leader as well.
+        let mut ended = None;
+        for _ in 0..100 {
+            ended = child.try_wait().unwrap();
+            if ended.is_some() {
+                break;
+            }
+            wait();
+        }
+        if ended.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        drop(stdout);
+        let ended = ended.expect("the leader ignored the signal");
+        assert_eq!(ended.signal(), Some(signal), "{ended}");
+    }
+}
+
+/// What the agent did is only half of the answer to why there is no result.
+#[test]
+fn an_interrupted_leader_mentions_the_signal_and_the_agent_that_did_not_answer() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let mut child = cli(&format!(
+        "leader --workers {addr} --url http://127.0.0.1:1/ --duration 1s --output json"
+    ))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let log = BufReader::new(child.stderr.take().unwrap());
+    let log = std::thread::spawn(move || log.lines().map_while(Result::ok).collect::<Vec<_>>());
+    // The leader waits for the agent now, so it has its signal handlers.
+    let _connection = silent.accept().unwrap();
+    let pid = child.id().try_into().unwrap();
+    // SAFETY: it is a child that nobody has waited for yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let ended = Ended::new(child.wait_with_output().unwrap());
+    assert_eq!(ended.code, 1, "{:?}", log.join().unwrap());
+    let error = ended.json()["error"].to_string();
+    assert!(error.contains("stopped by a signal"), "{error}");
+    assert!(error.contains(&addr.to_string()), "{error}");
+}
+
 /// The result matters more than what is said about it.
 #[test]
 fn a_stderr_that_cannot_be_written_does_not_cost_the_result() {

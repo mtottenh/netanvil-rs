@@ -83,7 +83,8 @@ the measurements it has:
 
 *leader* stops its agents and writes the result when it is interrupted for the
 first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only an
-_error_. *test* ends at once and writes nothing.
+_error_. A signal while it writes the result ends it without another word. *test*
+ends at once and writes nothing.
 
 # EXIT STATUS
 

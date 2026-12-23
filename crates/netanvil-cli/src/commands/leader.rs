@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -94,6 +95,8 @@ pub fn run(
         .build()
         .context("failed to create tokio runtime")?;
 
+    let was_interrupted = Cell::new(false);
+    let interrupted_once = &was_interrupted;
     let abandoned = rt.block_on(async move {
         let mut signals = Signals::new()?;
         let scheduler = scheduler_queue.run_scheduler(queue_config);
@@ -139,6 +142,7 @@ pub fn run(
         // The test then ends like any other, with a result.
         let interrupted = async {
             signals.next().await;
+            interrupted_once.set(true);
             tracing::warn!(
                 "stopping the agents; to leave at once, interrupt this again: the agents then \
                  stop when they notice that this leader is gone"
@@ -154,6 +158,7 @@ pub fn run(
             _ = progress_poll => false,
             _ = interrupted => true,
         };
+        signals.stop();
         shown.end();
         anyhow::Ok(abandoned)
     })?;
@@ -164,8 +169,19 @@ pub fn run(
     let info = result_queue.get_info(&result_test_id);
     let info = info.context("the test is not known any more")?;
     let error = match info.status {
-        TestStatus::Cancelled => Some(anyhow!("the test was stopped by a signal")),
+        // The signal came too late to change anything.
+        TestStatus::Completed => None,
         _ => info.error.map(|error| explain(&error, is_open)),
+    };
+    let error = match error {
+        // Whoever stopped the test needs to know what else went wrong.
+        Some(error) if was_interrupted.get() => {
+            Some(anyhow!("the test was stopped by a signal; {error}"))
+        }
+        None if info.status == TestStatus::Cancelled => {
+            Some(anyhow!("the test was stopped by a signal"))
+        }
+        error => error,
     };
     let error = match error {
         Some(error) if info.invalid => return Err(Failure::usage(error)),
@@ -200,6 +216,16 @@ impl Signals {
         tokio::select! {
             _ = interrupt.recv() => {},
             _ = terminate.recv() => {},
+        }
+    }
+
+    /// Lets signals end this program again. Tokio keeps its handlers for good,
+    /// so without this, nobody could interrupt a write that blocks.
+    fn stop(self) {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: the default action runs no code of this program. Tokio
+            // does not need its handler, as nothing waits for signals any more.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
         }
     }
 }

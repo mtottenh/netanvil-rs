@@ -27,6 +27,7 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+libc = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3"
 
@@ -38,7 +39,6 @@ netanvil-test-servers = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 mlua = { version = "0.10", features = ["luajit", "vendored", "send"] }
 tempfile = "3"
-libc = { workspace = true }
 
 [package.metadata.deb]
 maintainer = "NetAnvil-RS Contributors"

@@ -1,114 +1,246 @@
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::io::{Error, ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 /// Largest accepted answer.
-const MAX_ANSWER_BYTES: u64 = 1024 * 1024;
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// How long one poll may take, from the connect to the end of the answer.
+const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Polls an external HTTP endpoint for a JSON metric value.
 ///
 /// Used for server-side metrics like proxy load, queue depth, etc.
 /// The endpoint must return a JSON object; we extract the named field.
 pub struct HttpSignalPoller {
-    url: String,
     field: String,
-    host: String,
+    /// Host and port.
     addr: String,
-    path: String,
+    request: String,
     timeout: Duration,
 }
 
 impl HttpSignalPoller {
-    pub fn new(url: &str, field: &str) -> Option<Self> {
-        // Parse "http://host:port/path" minimally
-        let url = url.trim();
-        let without_scheme = url.strip_prefix("http://")?;
-        let (host_port, path) = match without_scheme.find('/') {
-            Some(i) => (&without_scheme[..i], &without_scheme[i..]),
-            None => (without_scheme, "/"),
-        };
-
-        Some(Self {
-            url: url.to_string(),
+    /// Fails unless the URL is one of plain HTTP, without a user name.
+    pub fn new(url: &str, field: &str) -> Result<Self, String> {
+        // What is sent is taken from the parsed URL, in which everything that
+        // could end a line is encoded.
+        let url = url::Url::parse(url).map_err(|e| e.to_string())?;
+        let host = url.host_str().filter(|_| url.scheme() == "http");
+        let host = host.ok_or("only http:// is supported")?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("a user name or password is not supported".into());
+        }
+        let port = url.port_or_known_default().unwrap_or(80);
+        let addr = format!("{host}:{port}");
+        let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        Ok(Self {
+            request: format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
             field: field.to_string(),
-            host: host_port.to_string(),
-            addr: host_port.to_string(),
-            path: path.to_string(),
-            timeout: Duration::from_secs(2),
+            addr,
+            timeout: POLL_TIMEOUT,
         })
     }
 
-    /// Poll the endpoint and return the extracted signal value.
-    pub fn poll(&self) -> Option<(String, f64)> {
-        tracing::debug!(url = %self.url, field = %self.field, "polling external signal");
-        let mut stream = TcpStream::connect(&self.addr).ok().or_else(|| {
-            tracing::warn!(addr = %self.addr, "failed to connect to external metrics endpoint");
-            None
-        })?;
-        stream.set_read_timeout(Some(self.timeout)).ok()?;
-        stream.set_write_timeout(Some(self.timeout)).ok()?;
+    /// Poll the endpoint and return the value.
+    pub fn poll(&self) -> Result<f64, String> {
+        let answer = self.exchange().map_err(|e| e.to_string())?;
+        // What the server says is not repeated, as it can be long.
+        let body = answer.split_once("\r\n\r\n").map(|(_, body)| body);
+        let json: serde_json::Value = body
+            .and_then(|body| serde_json::from_str(body).ok())
+            .ok_or("the answer is not JSON")?;
+        let value = json.get(&self.field).and_then(|v| v.as_f64());
+        value.ok_or_else(|| "the answer has no such number".into())
+    }
 
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.path, self.host,
-        );
-        stream.write_all(request.as_bytes()).ok()?;
-
-        let mut response = String::new();
-        // Whoever answers may never stop.
-        let mut answer = stream.take(MAX_ANSWER_BYTES);
-        answer.read_to_string(&mut response).ok()?;
-
-        // Extract body after headers
-        let body = response.split("\r\n\r\n").nth(1)?;
-
-        // Parse JSON and extract field
-        let json: serde_json::Value = serde_json::from_str(body).ok().or_else(|| {
-            tracing::warn!(body = %body, "failed to parse external metrics JSON");
-            None
-        })?;
-        let value = json.get(&self.field)?.as_f64()?;
-
-        tracing::debug!(field = %self.field, value, "external signal polled");
-        Some((self.field.clone(), value))
+    fn exchange(&self) -> std::io::Result<String> {
+        let deadline = Instant::now() + self.timeout;
+        let left = || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match left.is_zero() {
+                true => Err(Error::new(ErrorKind::TimedOut, "it takes too long")),
+                false => Ok(left),
+            }
+        };
+        let mut stream = Err(Error::new(ErrorKind::NotFound, "no such host"));
+        for addr in self.addr.to_socket_addrs()? {
+            stream = TcpStream::connect_timeout(&addr, left()?);
+            if stream.is_ok() {
+                break;
+            }
+        }
+        let mut stream = stream?;
+        stream.set_write_timeout(Some(left()?))?;
+        stream.write_all(self.request.as_bytes())?;
+        let mut answer = Vec::new();
+        let mut chunk = [0; 4096];
+        loop {
+            stream.set_read_timeout(Some(left()?))?;
+            match stream.read(&mut chunk)? {
+                0 => break,
+                n => answer.extend_from_slice(&chunk[..n]),
+            }
+            if answer.len() > MAX_ANSWER_BYTES {
+                return Err(Error::new(ErrorKind::InvalidData, "the answer is too long"));
+            }
+        }
+        String::from_utf8(answer)
+            .map_err(|_| Error::new(ErrorKind::InvalidData, "the answer is not text"))
     }
 }
 
-/// Create a signal source closure from TestConfig fields.
-pub fn make_signal_source(url: Option<&str>, field: Option<&str>) -> Option<crate::SignalSourceFn> {
-    let url = url?;
-    let field = field?;
-    let poller = HttpSignalPoller::new(url, field)?;
-
-    Some(Box::new(move || match poller.poll() {
-        Some(signal) => vec![signal],
-        None => {
-            tracing::warn!("failed to poll external signal from {}", poller.url);
-            Vec::new()
-        }
+/// Poll the endpoint of a test on a thread of its own, so that a slow one does
+/// not delay the control loop, which also has to stop the test.
+///
+/// Whenever the loop asks, it gets the value that came in since it last did.
+/// Polling twice per `control_interval` makes sure that there is one.
+pub fn make_signal_source(
+    poller: HttpSignalPoller,
+    control_interval: Duration,
+) -> std::io::Result<crate::SignalSourceFn> {
+    let field = poller.field.clone();
+    let (value_tx, value_rx) = flume::unbounded();
+    let (stop_tx, stop_rx) = flume::bounded::<()>(0);
+    std::thread::Builder::new()
+        .name("netanvil-signal".into())
+        .spawn(move || loop {
+            let next = Instant::now() + control_interval / 2;
+            match poller.poll() {
+                Ok(value) => {
+                    tracing::debug!(field = %poller.field, value, "external signal polled");
+                    let _ = value_tx.send(value);
+                }
+                Err(e) => {
+                    tracing::warn!("cannot get the external signal {:?}: {e}", poller.field)
+                }
+            }
+            // Ends as soon as the source is dropped.
+            if stop_rx.recv_deadline(next) == Err(flume::RecvTimeoutError::Disconnected) {
+                return;
+            }
+        })?;
+    Ok(Box::new(move || {
+        let _ends_with_this = &stop_tx;
+        let latest = value_rx.try_iter().last();
+        latest
+            .map(|value| (field.clone(), value))
+            .into_iter()
+            .collect()
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    /// Runs `serve` for each connection, after the request, which it gets.
+    fn server(serve: impl Fn(TcpStream, String) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).unwrap_or(0);
+                serve(stream, String::from_utf8_lossy(&request[..n]).into());
+            }
+        });
+        url
+    }
+
+    fn answer(mut stream: &TcpStream, body: &str) {
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{body}");
+    }
 
     #[test]
     fn a_long_answer_is_not_read() {
         let poll = |padding: usize| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/", listener.local_addr().unwrap());
-            let server = std::thread::spawn(move || {
-                let mut stream = listener.accept().unwrap().0;
-                let _ = stream.read(&mut [0; 4096]);
-                let body = format!("{}{}", " ".repeat(padding), r#"{"load": 1}"#);
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{body}");
+            let url = server(move |stream, _| {
+                answer(&stream, &(" ".repeat(padding) + r#"{"load": 1}"#));
             });
-            let signal = HttpSignalPoller::new(&url, "load").unwrap().poll();
-            server.join().unwrap();
-            signal
+            HttpSignalPoller::new(&url, "load").unwrap().poll()
         };
-        assert_eq!(poll(10), Some(("load".into(), 1.0)));
-        assert_eq!(poll(MAX_ANSWER_BYTES as usize), None);
+        assert_eq!(poll(10), Ok(1.0));
+        assert!(poll(MAX_ANSWER_BYTES).is_err());
+    }
+
+    #[test]
+    fn a_url_cannot_add_headers() {
+        let (seen_tx, seen) = flume::unbounded();
+        let url = server(move |stream, request| {
+            answer(&stream, r#"{"load": 1}"#);
+            seen_tx.send(request).unwrap();
+        });
+        let url = format!("{url}a?b=\r\nInjected: 1 \r\n#c");
+        assert_eq!(HttpSignalPoller::new(&url, "load").unwrap().poll(), Ok(1.0));
+        let request = seen.recv().unwrap();
+        assert!(!request.contains("\nInjected"), "{request:?}");
+        assert!(request.starts_with("GET /a?b="), "{request:?}");
+        assert!(HttpSignalPoller::new("https://localhost/", "load").is_err());
+        assert!(HttpSignalPoller::new("localhost", "load").is_err());
+        assert!(HttpSignalPoller::new("http://user@localhost/", "load").is_err());
+    }
+
+    /// Something always comes, but never the end.
+    fn dripping() -> String {
+        server(|mut stream, _| {
+            answer(&stream, "");
+            while stream.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    }
+
+    #[test]
+    fn the_whole_answer_has_one_deadline() {
+        let mut poller = HttpSignalPoller::new(&dripping(), "load").unwrap();
+        poller.timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        assert!(poller.poll().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_slow_endpoint_does_not_delay_the_caller() {
+        let poller = HttpSignalPoller::new(&dripping(), "load").unwrap();
+        let mut source = make_signal_source(poller, Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        assert!(source().is_empty());
+        assert!(started.elapsed() < POLL_TIMEOUT / 2);
+    }
+
+    #[test]
+    fn each_value_is_returned_once_and_polling_ends_with_the_source() {
+        let (polled_tx, polled) = flume::unbounded();
+        let url = server(move |stream, _| {
+            answer(&stream, r#"{"load": 7}"#);
+            let _ = polled_tx.send(());
+        });
+        let poller = HttpSignalPoller::new(&url, "load").unwrap();
+        // The next poll is far away.
+        let mut source = make_signal_source(poller, Duration::from_secs(3600)).unwrap();
+        let started = Instant::now();
+        let first = loop {
+            let signals = source();
+            if !signals.is_empty() || started.elapsed() > Duration::from_secs(20) {
+                break signals;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(first, [("load".to_string(), 7.0)]);
+        assert!(source().is_empty(), "not a new value");
+        drop(source);
+
+        let poller = HttpSignalPoller::new(&url, "load").unwrap();
+        let source = make_signal_source(poller, Duration::from_millis(100)).unwrap();
+        for _ in 0..3 {
+            polled.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        drop(source);
+        std::thread::sleep(Duration::from_millis(200));
+        polled.drain();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(polled.is_empty(), "still polling");
     }
 }

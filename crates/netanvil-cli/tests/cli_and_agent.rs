@@ -111,13 +111,15 @@ fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
     let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let url = format!("udp://{}", server.local_addr().unwrap());
     let args = "--payload ping --rps 100 --duration 500ms --drain-timeout 300ms --cores 1";
-    let run = |output| {
-        let mut all = vec!["test", "--url", &url, "--output", output];
+    let run_as = |command: &[&str], output| {
+        let mut all = command.to_vec();
+        all.extend(["--url", &url, "--output", output]);
         all.extend(args.split(' '));
         let output = cli(&all);
         assert_eq!(output.status.code(), NOT_PASSED, "{output:?}");
         output
     };
+    let run = |output| run_as(&["test"], output);
     let summary = String::from_utf8(run("text").stdout).unwrap();
     for expected in [
         "Abandoned:             50",
@@ -129,6 +131,12 @@ fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
     assert_eq!(json["packets_lost"], 50);
     assert_eq!(json["packets_received"], 0);
     assert_eq!(json["abandoned_requests"], 50);
+
+    let agent = start_agent();
+    let leader = run_as(&["leader", "--workers", &agent], "text");
+    let summary = String::from_utf8(leader.stdout).unwrap();
+    let expected = "Packet loss:    100.00% (50 of 50 datagrams got no reply)";
+    assert!(summary.contains(expected), "no {expected:?} in {summary}");
 }
 
 /// The datagrams a server received, by sender.

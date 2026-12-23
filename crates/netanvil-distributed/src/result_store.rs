@@ -590,8 +590,12 @@ mod tests {
         ]
         .map(|text| text.parse().unwrap())
         .into();
-        let verdict = StoredTestResult::from_distributed(&distributed(), &criteria).verdict;
-        let verdict = verdict.unwrap();
+        let stored = StoredTestResult::from_distributed(&distributed(), &criteria);
+        // The same as in the fields.
+        assert_eq!((stored.total_requests, stored.total_errors), (97, 7));
+        assert_eq!((stored.timeouts, stored.generator_errors), (4, 2));
+        assert_eq!((stored.in_flight_drops, stored.abandoned_requests), (11, 1));
+        let verdict = stored.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]
             .iter()
             .map(|c| c.actual.unwrap())
@@ -599,6 +603,12 @@ mod tests {
         let near = |actual: f64, expected: f64| (actual - expected).abs() < 0.1;
         assert!(near(actual[0], 20.0) && near(actual[1], 10.0), "{actual:?}");
         assert_eq!(actual[2..], [9.7, 10.0, 4.0, 11.0, 1.0, 2.0, 10.0]);
+
+        let criteria = ["latency-p95 < 1".parse().unwrap()];
+        let stored = StoredTestResult::from_distributed(&distributed(), &criteria);
+        let verdict = stored.verdict.unwrap();
+        // More than 5% have no answer.
+        assert_eq!(verdict.criteria[1].actual, None);
     }
 
     #[test]

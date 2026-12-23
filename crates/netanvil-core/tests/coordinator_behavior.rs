@@ -383,7 +383,7 @@ fn criteria_are_compared_with_the_values_of_the_result() {
         "abandoned-requests < 1",
         "generator-errors < 1",
         "error-rate < 1",
-        "latency-p99 < 1",
+        "latency-p95 < 1",
     ]
     .map(|text| text.parse().unwrap())
     .into();
@@ -393,7 +393,7 @@ fn criteria_are_compared_with_the_values_of_the_result() {
     assert!(near(actual[0], 20.0) && near(actual[1], 10.0), "{actual:?}");
     let counts = [97.0, 90.0, 10.0, 4.0, 11.0, 1.0, 2.0, 10.0].map(Some);
     assert_eq!(actual[2..10], counts);
-    assert_eq!(actual[10], None, "more than 1% have no answer");
+    assert_eq!(actual[10], None, "more than 5% have no answer");
 }
 
 /// The summary after a test in which `report` was all a worker had to say.

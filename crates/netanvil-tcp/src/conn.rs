@@ -27,9 +27,9 @@ pub(crate) struct Agreement {
 }
 
 impl Key for Agreement {
-    type Scope = SocketAddr;
+    type Target = SocketAddr;
 
-    fn scope(&self) -> SocketAddr {
+    fn target(&self) -> SocketAddr {
         self.target
     }
 }

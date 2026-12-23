@@ -11,22 +11,6 @@ use compio::net::{SocketOpts, TcpStream, UdpSocket};
 /// hiccup in the client would show up as packet loss on the network.
 const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
-/// How many sockets each core may reasonably hold open: half of the file
-/// descriptors this process may use, spread over the cores. The other half is
-/// left to connections of other kinds, files, and the control plane.
-pub fn socket_budget() -> usize {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the pointer is to a valid, writable struct.
-    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-    let descriptors = if rc == 0 { limit.rlim_cur } else { 1024 };
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    // The upper bound is about local ports, of which there are 28k by default.
-    (usize::try_from(descriptors).unwrap_or(usize::MAX) / 2 / cores).clamp(64, 4096)
-}
-
 /// How client sockets are created.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
@@ -139,6 +123,27 @@ mod tests {
             addr("127.0.0.2:0")
         );
         assert!(opts.bind_addr(addr("[::1]:9")).is_err());
+    }
+
+    #[compio::test]
+    async fn udp_buffers_are_as_large_as_the_system_allows() {
+        let allowed = |file: &str| {
+            let path = format!("/proc/sys/net/core/{file}");
+            let max: usize = std::fs::read_to_string(path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // The kernel doubles the size, to make up for its bookkeeping.
+            2 * max.min(UDP_SOCKET_BUFFER)
+        };
+        let socket = ConnectOptions::default()
+            .connect_udp(addr("127.0.0.1:9"))
+            .await
+            .unwrap();
+        let socket = socket2::SockRef::from(&socket);
+        assert_eq!(socket.recv_buffer_size().unwrap(), allowed("rmem_max"));
+        assert_eq!(socket.send_buffer_size().unwrap(), allowed("wmem_max"));
     }
 
     #[compio::test]

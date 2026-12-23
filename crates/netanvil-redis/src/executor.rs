@@ -1,5 +1,6 @@
 //! Redis request executor implementing [`RequestExecutor`].
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use netanvil_net::{
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
+use netanvil_types::target::Targets;
 use netanvil_types::RequestExecutor;
 
 use crate::resp::{self, RespValue};
@@ -32,6 +34,8 @@ pub struct RedisConfig {
     pub db: Option<u16>,
     /// Connections open at once per core and target. 0 = unlimited.
     pub max_connections: usize,
+    /// Connections open at once per core over all targets. 0 = unlimited.
+    pub max_total_connections: usize,
     /// Close connections that were idle for longer than this.
     pub idle_timeout: Option<Duration>,
     /// Larger replies are an error.
@@ -46,6 +50,7 @@ impl Default for RedisConfig {
             password: None,
             db: None,
             max_connections: 0,
+            max_total_connections: 0,
             idle_timeout: None,
             max_response_bytes: 64 * 1024 * 1024,
             connect: ConnectOptions::default(),
@@ -100,6 +105,7 @@ impl RedisExecutor {
         Self {
             pool: Pool::new(PoolConfig {
                 max_connections: config.max_connections,
+                max_total: config.max_total_connections,
                 idle_timeout: config.idle_timeout,
             }),
             write_buffers: BufferCache::new(WRITE_BUFFER),
@@ -121,6 +127,11 @@ impl RequestExecutor for RedisExecutor {
                 self.request(spec, &attempt),
             )
             .await
+    }
+
+    fn update_targets(&self, targets: &Targets) {
+        let current: HashSet<_> = targets.addrs().iter().collect();
+        self.pool.retire(|target| current.contains(target));
     }
 }
 

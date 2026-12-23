@@ -161,6 +161,10 @@ pub trait RequestExecutor {
         context: &RequestContext,
     ) -> impl Future<Output = ExecutionResult>;
 
+    /// The targets of the test changed. Requests to other targets may still be
+    /// running; what the executor keeps open for later ones can be closed.
+    fn update_targets(&self, _targets: &Targets) {}
+
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
     fn packet_counter_source(&self) -> Option<Self::PacketSource> {

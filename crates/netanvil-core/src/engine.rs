@@ -296,10 +296,7 @@ impl Plan {
         }
         warn_if_too_short_for_adaptive(config, control_interval);
 
-        let num_workers = match config.num_cores {
-            0 => isolation::default_worker_count(),
-            n => n,
-        };
+        let num_workers = isolation::worker_count(config.num_cores);
         let allowed = isolation::allowed_cpus();
         let layout = CoreLayout::new(&allowed, num_workers);
         tracing::info!(allowed_cpus = ?allowed, ?layout, "thread pinning layout");

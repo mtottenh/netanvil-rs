@@ -309,7 +309,10 @@ where
                         // each tick sees the window that has just ended.
                         next_report = at + config.metrics_interval.mul_f64(0.9);
                     }
-                    WorkerControl::UpdateTargets(targets) => self.generator.update_targets(targets),
+                    WorkerControl::UpdateTargets(targets) => {
+                        self.executor.update_targets(&targets);
+                        self.generator.update_targets(targets);
+                    }
                     WorkerControl::UpdateMetadata(headers) => {
                         self.transformer.update_metadata(headers)
                     }

@@ -13,8 +13,9 @@ use netanvil_tcp::{
     ConnectOptions, SimpleTcpGenerator, TcpConfig, TcpExecutor, TcpFraming, TcpRequestSpec,
     TcpTestMode,
 };
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ConnectionPolicy, CountDistribution, ExecutionError, ExecutionResult,
+    ClientError, ConnectionPolicy, CountDistribution, ExecutionError, ExecutionResult, Protocol,
     RequestContext, RequestExecutor, RequestGenerator, ValueDistribution,
 };
 
@@ -88,6 +89,17 @@ fn assert_protocol_error(result: &ExecutionResult, parts: &[&str]) {
     let Some(ExecutionError::Protocol(message)) = &result.error else {
         panic!("{:?}", result.error);
     };
+    assert_parts(message, parts);
+}
+
+fn assert_timeout_with(result: &ExecutionResult, parts: &[&str]) {
+    let Some(ExecutionError::TimedOut(message)) = &result.error else {
+        panic!("{:?}", result.error);
+    };
+    assert_parts(message, parts);
+}
+
+fn assert_parts(message: &str, parts: &[&str]) {
     for part in parts {
         assert!(message.contains(part), "{part:?} not in {message:?}");
     }
@@ -346,7 +358,7 @@ async fn reply_shorter_than_the_request_says_so() {
     let server = serve(|s, _| echo(s, |s, _| s.write_all(b"ok\n")));
     let executor = pool_of(1, Duration::from_secs(1));
     let r = run(&executor, &echo_spec(server.addr, b"12345678")).await;
-    assert_protocol_error(&r, &["3 of 8 bytes", "--framing"]);
+    assert_timeout_with(&r, &["3 of 8 bytes", "--framing"]);
     assert_eq!((r.bytes_sent, r.response_size), (8, 3));
 }
 
@@ -369,7 +381,7 @@ async fn unterminated_reply_says_so() {
         ..echo_spec(server.addr, b"12345678")
     };
     let r = run(&pool_of(1, Duration::from_secs(1)), &spec).await;
-    assert_protocol_error(&r, &["10 bytes", "--delimiter"]);
+    assert_timeout_with(&r, &["10 bytes", "--delimiter"]);
 }
 
 #[compio::test]
@@ -379,6 +391,76 @@ async fn reply_longer_than_the_request_is_an_error() {
     for _ in 0..3 {
         let r = run(&executor, &echo_spec(server.addr, b"PING")).await;
         assert_protocol_error(&r, &["3 bytes received after", "4 bytes", "--framing"]);
+    }
+}
+
+#[compio::test]
+async fn reply_with_several_delimiters_says_so() {
+    let server = serve(|s, _| echo(s, |s, _| s.write_all(b"one\ntwo\n")));
+    let spec = TcpRequestSpec {
+        framing: TcpFraming::Delimiter(b"\n".to_vec()),
+        ..echo_spec(server.addr, b"12345678")
+    };
+    let r = run(&pool_of(1, TIMEOUT), &spec).await;
+    assert_protocol_error(&r, &["4 bytes received after", "after the first delimiter"]);
+}
+
+#[compio::test]
+async fn connections_to_removed_targets_are_closed() {
+    let (removed, kept) = (echo_server(), echo_server());
+    let executor = pool_of(0, TIMEOUT);
+    for server in [&removed, &kept] {
+        run_ok(&executor, &echo_spec(server.addr, b"ping")).await;
+    }
+    let targets = Targets::resolve(vec![kept.addr.to_string()], Protocol::Tcp).unwrap();
+    executor.update_targets(&targets);
+    eventually("closed", || removed.closed.load(SeqCst) == 1).await;
+    run_ok(&executor, &echo_spec(kept.addr, b"ping")).await;
+    assert_eq!(kept.accepted.load(SeqCst), 1);
+}
+
+#[compio::test]
+async fn stalled_targets_leave_connections_for_the_others() {
+    let (stalled, healthy) = (silent_server(), echo_server());
+    let executor = TcpExecutor::with_config(TcpConfig {
+        request_timeout: Duration::from_millis(500),
+        max_total_connections: 8,
+        ..Default::default()
+    });
+    let spec = echo_spec(stalled.addr, b"ping");
+    let hoard = join_all((0..40).map(|_| run(&executor, &spec)));
+    let others = async {
+        compio::time::sleep(Duration::from_millis(100)).await;
+        let spec = echo_spec(healthy.addr, b"ping");
+        let mut answered = 0;
+        for _ in 0..20 {
+            answered += usize::from(run(&executor, &spec).await.error.is_none());
+        }
+        answered
+    };
+    let (_, answered) = futures::join!(hoard, others);
+    assert_eq!(answered, 20);
+    // Once it had a connection, it kept it.
+    assert_eq!(healthy.accepted.load(SeqCst), 1);
+    assert!(stalled.accepted.load(SeqCst) >= 8);
+}
+
+#[compio::test]
+async fn source_connection_closed_by_the_server_is_replaced() {
+    // Exactly one chunk per connection.
+    let server = serve(|mut s, _| {
+        let _ = s.read(&mut [0; 64]);
+        let _ = s.write_all(&[0; 1000]);
+    });
+    let executor = pool_of(1, TIMEOUT);
+    let spec = TcpRequestSpec {
+        mode: TcpTestMode::Source,
+        response_size: 1000,
+        ..echo_spec(server.addr, b"")
+    };
+    for i in 1..=3 {
+        run_ok(&executor, &spec).await;
+        eventually("closed", || server.closed.load(SeqCst) == i).await;
     }
 }
 

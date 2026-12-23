@@ -10,8 +10,10 @@ use futures::future::join_all;
 use netanvil_redis::{
     encode_command, RedisConfig, RedisExecutor, RedisRequestSpec, SimpleRedisGenerator,
 };
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, RequestContext, RequestExecutor, RequestGenerator,
+    ClientError, ExecutionError, ExecutionResult, Protocol, RequestContext, RequestExecutor,
+    RequestGenerator,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -341,4 +343,19 @@ async fn each_target_gets_its_own_commands() {
     for server in &servers {
         assert_eq!((server.connections(), server.commands()), (1, 5));
     }
+}
+
+#[compio::test]
+async fn connections_to_removed_targets_are_not_reused() {
+    let (removed, kept) = (start(), start());
+    let executor = RedisExecutor::new(TIMEOUT);
+    for server in [&removed, &kept] {
+        assert!(run(&executor, server, &["PING"]).await.error.is_none());
+    }
+    let targets = Targets::resolve(vec![kept.addr.to_string()], Protocol::Redis).unwrap();
+    executor.update_targets(&targets);
+    for server in [&removed, &kept] {
+        assert!(run(&executor, server, &["PING"]).await.error.is_none());
+    }
+    assert_eq!((removed.connections(), kept.connections()), (2, 1));
 }

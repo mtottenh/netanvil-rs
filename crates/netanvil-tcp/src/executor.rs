@@ -1,6 +1,7 @@
 //! TCP request executor implementing [`RequestExecutor`].
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::pin::pin;
@@ -14,6 +15,7 @@ use netanvil_net::{
     Lease, Pool, PoolConfig, StreamReader, REPLY_STALLED,
 };
 use netanvil_sampling::Sampler;
+use netanvil_types::target::Targets;
 use netanvil_types::{
     ConnectionPolicy, ExecutionError, ExecutionResult, RequestContext, RequestExecutor,
 };
@@ -41,6 +43,8 @@ pub struct TcpConfig {
     pub request_timeout: Duration,
     /// Connections open at once per core and target. 0 = unlimited.
     pub max_connections: usize,
+    /// Connections open at once per core over all targets. 0 = unlimited.
+    pub max_total_connections: usize,
     /// Close connections that were idle for longer than this.
     pub idle_timeout: Option<Duration>,
     pub policy: ConnectionPolicy,
@@ -52,6 +56,7 @@ impl Default for TcpConfig {
         Self {
             request_timeout: Duration::from_secs(30),
             max_connections: 0,
+            max_total_connections: 0,
             idle_timeout: None,
             policy: ConnectionPolicy::KeepAlive,
             connect: ConnectOptions::default(),
@@ -67,7 +72,9 @@ impl Default for TcpConfig {
 /// # Requests beyond the connection limit
 ///
 /// The limit applies to each target separately, so that one that stalls does not
-/// take connections away from the others. A request that finds every connection
+/// take connections away from the others. A second limit, for all targets
+/// together, bounds the file descriptors of tests with many targets; within it,
+/// [`Pool`] keeps targets that stall from shutting out the others. A request that finds every connection
 /// to its target busy waits for one, and the wait is
 /// part of its latency: in an open-loop test it is delay a real client with
 /// this many connections would see. The request timeout bounds the wait; a
@@ -134,9 +141,7 @@ impl TcpExecutor {
             ConnectionPolicy::Mixed {
                 connection_lifetime: Some(dist),
                 ..
-            } => {
-                Some(Sampler::new(dist).expect("distribution was validated with the config"))
-            }
+            } => Some(Sampler::new(dist).expect("distribution was validated with the config")),
             _ => None,
         };
         Self {
@@ -146,6 +151,7 @@ impl TcpExecutor {
             lifetime,
             pool: Pool::new(PoolConfig {
                 max_connections: config.max_connections,
+                max_total: config.max_total_connections,
                 idle_timeout: config.idle_timeout,
             }),
             rr_sizes: Cell::new(None),
@@ -164,6 +170,11 @@ impl RequestExecutor for TcpExecutor {
         attempt
             .run(context, self.request_timeout, self.request(spec, &attempt))
             .await
+    }
+
+    fn update_targets(&self, targets: &Targets) {
+        let current: HashSet<_> = targets.addrs().iter().collect();
+        self.pool.retire(|target| current.contains(target));
     }
 }
 
@@ -431,7 +442,7 @@ async fn receive(
     // In a stream, more is always on its way.
     if spec.mode != TcpTestMode::Source && !reader.buffered().is_empty() {
         let hint = match spec.mode {
-            TcpTestMode::Echo => mismatch_hint(&spec.framing),
+            TcpTestMode::Echo => framing::surplus_hint(&spec.framing),
             _ => "the server does not follow the test protocol",
         };
         return Err(ExecutionError::Protocol(format!(
@@ -490,4 +501,39 @@ async fn expect_sizes_ack(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn only_connections_with_replies_send_small_packets_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let executor = TcpExecutor::new();
+        for (mode, nodelay) in [
+            (TcpTestMode::Echo, true),
+            (TcpTestMode::RR, true),
+            (TcpTestMode::CRR, true),
+            (TcpTestMode::Source, true),
+            (TcpTestMode::Sink, false),
+            (TcpTestMode::Bidir, false),
+        ] {
+            let agreement = executor.agreement(&TcpRequestSpec {
+                target: listener.local_addr().unwrap(),
+                payload: b"ping".to_vec(),
+                framing: TcpFraming::Raw,
+                expect_response: true,
+                response_max_bytes: 0,
+                mode,
+                request_size: 4,
+                response_size: 4,
+                latency_us: None,
+                error_rate: None,
+            });
+            let attempt = Attempt::start();
+            let mut lease = executor.checkout(&agreement, &attempt).await.unwrap();
+            assert_eq!(lease.conn().stream.nodelay().unwrap(), nodelay, "{mode}");
+        }
+    }
 }

@@ -33,6 +33,14 @@ pub fn allowed_cpus() -> Vec<usize> {
     cpus
 }
 
+/// How many I/O workers a test with `num_cores` in its configuration runs.
+pub fn worker_count(num_cores: usize) -> usize {
+    match num_cores {
+        0 => default_worker_count(),
+        n => n,
+    }
+}
+
 /// How many I/O workers to run by default: one per available CPU, minus one
 /// each for the timer thread and the coordinator.
 pub fn default_worker_count() -> usize {

@@ -120,7 +120,8 @@ pub async fn read_framed<S: AsyncRead>(
     }
 }
 
-/// What to tell the user when replies do not end where `framing` expects.
+/// What to tell the user when the end of a reply that `framing` expects does not
+/// come.
 pub fn mismatch_hint(framing: &TcpFraming) -> &'static str {
     match framing {
         TcpFraming::Raw => {
@@ -132,6 +133,16 @@ pub fn mismatch_hint(framing: &TcpFraming) -> &'static str {
             "the reply does not match its length prefix; check --framing"
         }
         TcpFraming::FixedSize(_) => "the reply is not of the fixed size; check --framing",
+    }
+}
+
+/// What to tell the user when replies go on after the end that `framing` found.
+pub fn surplus_hint(framing: &TcpFraming) -> &'static str {
+    match framing {
+        TcpFraming::Delimiter(_) => {
+            "replies go on after the first delimiter; check --framing and --delimiter"
+        }
+        _ => mismatch_hint(framing),
     }
 }
 

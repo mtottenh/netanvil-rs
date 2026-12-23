@@ -404,7 +404,11 @@ fn a_cancelled_test_keeps_its_result() {
     let info = wait_for(&leader, &id);
     assert_eq!((info.status, info.error), (TestStatus::Cancelled, None));
     let sent = server.requests().len() as u64;
-    assert_eq!(leader.get_result(&id).unwrap().total_requests, sent);
+    let result = leader.get_result(&id).unwrap();
+    assert_eq!(result.total_requests, sent);
+    // This was not the test that somebody wanted to know about.
+    let verdict = result.verdict.unwrap();
+    assert!(verdict.criteria[0].met && !verdict.passed, "{verdict:?}");
     assert_eq!((state_of(&a), state_of(&b)), ("idle".into(), "idle".into()));
 }
 

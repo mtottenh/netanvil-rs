@@ -225,7 +225,7 @@ impl Measured<'_> {
 /// Whether a test has passed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {
-    /// Whether all criteria are met.
+    /// Whether the test was completed and all criteria are met.
     pub passed: bool,
     pub criteria: Vec<Judgement>,
 }

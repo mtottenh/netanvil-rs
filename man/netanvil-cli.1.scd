@@ -71,7 +71,7 @@ document, also if the arguments are wrong or the test cannot run. In addition to
 the measurements it has:
 
 *verdict*
-	Whether the test has _passed_, and the _criteria_ with the measured
+	Whether the test was completed and has _passed_, and the _criteria_ with the measured
 	_actual_ values. Missing if there is no result.
 
 *error*

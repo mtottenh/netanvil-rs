@@ -391,6 +391,8 @@ fn agents_write_event_logs_for_the_leader() {
 
 #[test]
 fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     for (args, expected) in [
         (
             "--external-metrics-url http://a/",
@@ -402,8 +404,13 @@ fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
             "http or https",
         ),
     ] {
-        let ended = run(&format!("leader-server --workers 127.0.0.1:1 {args}"));
-        assert_eq!(ended.code, 2);
+        // The address is taken, so that it ends even if it accepts the options.
+        let ended = run(&format!(
+            "leader-server --workers 127.0.0.1:1 --listen {} --results-dir {} {args}",
+            taken.local_addr().unwrap(),
+            dir.path().display()
+        ));
+        assert_eq!(ended.code, 2, "{}", ended.stderr);
         assert!(ended.stderr.contains(expected), "{}", ended.stderr);
     }
 }

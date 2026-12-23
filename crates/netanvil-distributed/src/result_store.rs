@@ -149,7 +149,7 @@ impl StoredTestResult {
 }
 
 fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
-    Verdict::new(
+    let mut verdict = Verdict::new(
         criteria,
         &Measured {
             duration: r.duration,
@@ -164,7 +164,10 @@ fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
             response_time: &|q| quantile_ns(&r.histograms.response_time, q),
             service_time: &|q| quantile_ns(&r.histograms.service_time, q),
         },
-    )
+    );
+    // Good values of another test than the one that was asked for prove nothing.
+    verdict.passed &= r.error.is_none() && !r.cancelled;
+    verdict
 }
 
 impl StoredNodeResult {

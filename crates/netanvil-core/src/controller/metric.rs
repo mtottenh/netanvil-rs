@@ -11,6 +11,8 @@ use super::evidence::Evidence;
 
 /// Bytes per second in one Mbps.
 const BYTES_PER_MBIT: f64 = 125_000.0;
+/// The fraction of requests above which the others are not typical any more.
+const MAJORITY: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reading {
@@ -25,8 +27,22 @@ pub enum Reading {
 pub struct MetricSource {
     metric: MetricRef,
     last_seen: Instant,
-    /// Failure counts, for metrics that depend on them.
+    failures: Failures,
+}
+
+/// Failure counts, for metrics that depend on them.
+#[derive(Default)]
+struct Failures {
     evidence: Evidence,
+    /// Requests without service, to tell whether they are the majority.
+    majority: Evidence,
+}
+
+impl Failures {
+    fn clear(&mut self) {
+        self.evidence.clear();
+        self.majority.clear();
+    }
 }
 
 impl MetricSource {
@@ -34,7 +50,7 @@ impl MetricSource {
         Self {
             metric,
             last_seen: now,
-            evidence: Evidence::default(),
+            failures: Failures::default(),
         }
     }
 
@@ -48,19 +64,19 @@ impl MetricSource {
     /// Control was handed back after a break.
     pub fn restart(&mut self, now: Instant) {
         self.last_seen = now;
-        self.evidence.clear();
+        self.failures.clear();
     }
 
     /// The rate was reduced: failures counted so far belong to the old rate.
     pub fn rate_was_cut(&mut self) {
-        self.evidence.clear();
+        self.failures.clear();
     }
 
     /// Read the metric. If it is going to be compared with a `limit`, failure
     /// fractions take into account how many requests they are based on.
     pub fn read(&mut self, ctx: &EvalContext, limit: Option<f64>) -> Reading {
         let value = match &self.metric {
-            MetricRef::Internal(metric) => internal(metric, ctx, limit, &mut self.evidence),
+            MetricRef::Internal(metric) => internal(metric, ctx, limit, &mut self.failures),
             MetricRef::External(ext) => ctx
                 .summary
                 .external_signals
@@ -91,7 +107,7 @@ fn internal(
     metric: &InternalMetric,
     ctx: &EvalContext,
     limit: Option<f64>,
-    evidence: &mut Evidence,
+    failures: &mut Failures,
 ) -> Option<f64> {
     let s = ctx.summary;
     let total = s.total_requests as f64;
@@ -101,15 +117,17 @@ fn internal(
             return None;
         }
         let value = match limit {
-            Some(limit) => evidence.judge(ctx.now, failed, total, limit / unit),
+            Some(limit) => failures
+                .evidence
+                .judge(ctx.now, failed, total, limit / unit),
             None => failed / total,
         };
         Some(value * unit)
     };
     match metric {
-        InternalMetric::LatencyP50 => latency_ms(ctx, s.latency_p50_ns, 0.50, evidence),
-        InternalMetric::LatencyP90 => latency_ms(ctx, s.latency_p90_ns, 0.90, evidence),
-        InternalMetric::LatencyP99 => latency_ms(ctx, s.latency_p99_ns, 0.99, evidence),
+        InternalMetric::LatencyP50 => latency_ms(ctx, s.latency_p50_ns, 0.50, failures),
+        InternalMetric::LatencyP90 => latency_ms(ctx, s.latency_p90_ns, 0.90, failures),
+        InternalMetric::LatencyP99 => latency_ms(ctx, s.latency_p99_ns, 0.99, failures),
         InternalMetric::ErrorRate => {
             // A request that could not be generated was due and failed.
             let ungenerated = s.generator_errors as f64;
@@ -137,25 +155,27 @@ fn internal(
 /// connection, are left out, because a test can allow for some of them with an
 /// `ErrorRate` constraint. But a target that turns down most of them does not
 /// meet any limit either: a typical request gets no service at all, and the
-/// latency of the few others would let the rate grow without end. Requests that
-/// never involved the target do not count at all.
+/// latency of the few others would let the rate grow without end. At a low rate
+/// it takes several windows to tell most from many. Requests that never involved
+/// the target do not count at all.
 fn latency_ms(
     ctx: &EvalContext,
     recorded_ns: Option<u64>,
     quantile: f64,
-    evidence: &mut Evidence,
+    failures: &mut Failures,
 ) -> Option<f64> {
     let s = ctx.summary;
     let total = s.total_requests.saturating_sub(s.not_issued_count);
     if total > 0 {
         let tail = 1.0 - quantile;
         let without_service = s.total_errors.saturating_sub(s.not_issued_count);
-        let failed = match without_service > total / 2 {
-            true => without_service,
-            false => s.unanswered_count,
+        let exceeds = |evidence: &mut Evidence, failed: u64, limit: f64| {
+            evidence.judge(ctx.now, failed as f64, total as f64, limit) > limit
         };
-        let (failed, total) = (failed as f64, total as f64);
-        if evidence.judge(ctx.now, failed, total, tail) > tail {
+        // Both keep their history up to date.
+        let most = exceeds(&mut failures.majority, without_service, MAJORITY);
+        let tail = exceeds(&mut failures.evidence, s.unanswered_count, tail);
+        if most || tail {
             return Some(f64::INFINITY);
         }
     }

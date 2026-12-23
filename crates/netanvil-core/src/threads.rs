@@ -56,7 +56,7 @@ impl Threads {
             }
             match selector.wait_deadline(deadline) {
                 Ok(Wake::Command(command)) => return Ok(Some(command)),
-                Ok(Wake::Event(Ok(ThreadEvent::WorkerReady))) => {}
+                Ok(Wake::Event(Ok(ThreadEvent::Ready))) => {}
                 Ok(Wake::Event(Ok(ThreadEvent::Exited(exit)))) => {
                     self.running = self.running.saturating_sub(1);
                     exit_result(&exit)?;
@@ -96,7 +96,7 @@ impl Threads {
     fn next_exit(&mut self, deadline: Instant) -> Option<ThreadExit> {
         loop {
             match self.events.as_ref()?.recv_deadline(deadline) {
-                Ok(ThreadEvent::WorkerReady) => {}
+                Ok(ThreadEvent::Ready) => {}
                 Ok(ThreadEvent::Exited(exit)) => {
                     self.running = self.running.saturating_sub(1);
                     return Some(exit);

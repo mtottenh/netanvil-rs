@@ -45,6 +45,9 @@ and control API have `--api-token-file`. To go on without either, start agents w
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
   of the next control interval. Commands for a running test, such as holding the
   rate or stopping, also take effect at once on a single node.
+- **The duration in a result can be longer than the one that was asked for**, and
+  the rates lower, if the load generator was behind at the end. What it sent late
+  used to count, but not the time in which it did.
 - **Requests that run into the connect timeout count as timeouts**, no longer as
   failed connections, so `refusestop_threshold` does not include them.
 - **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as

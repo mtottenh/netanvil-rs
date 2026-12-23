@@ -200,7 +200,10 @@ fn timer_plus_workers_rate_change_mid_test() {
     let cmd_tx_clone = cmd_tx.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(1));
-        let _ = cmd_tx_clone.send(TimerCommand::UpdateRate(800.0));
+        let _ = cmd_tx_clone.send(TimerCommand::UpdateRate {
+            rps: 800.0,
+            at: Instant::now(),
+        });
     });
 
     timer_join.join().unwrap();

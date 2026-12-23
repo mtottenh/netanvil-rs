@@ -21,6 +21,11 @@ use crate::timer_thread::{SendPermit, TimerThreadHandle};
 /// report as often.
 pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// A test takes longer than planned if its last request was sent late by more
+/// than this part of it. Every request is a bit late, and counting that would
+/// make each rate slightly lower than the one asked for.
+const NEGLIGIBLE_PART: u32 = 1000;
+
 /// Orchestrates a load test by distributing rate targets to workers
 /// and collecting metrics.
 ///
@@ -211,11 +216,15 @@ impl Coordinator {
         result
     }
 
+    /// The rate that applies from the start, including the commands so far.
+    pub(crate) fn initial_rate(&mut self) -> f64 {
+        self.control.update(None)
+    }
+
     fn run_to_completion(&mut self) -> Result<TestResult> {
-        // A command that arrived before the start may have changed it.
-        let initial_rps = self.control.update(None);
+        let initial_rps = self.initial_rate();
         self.saturation.start(initial_rps);
-        self.set_rate(initial_rps);
+        self.set_rate(initial_rps, self.start_time);
 
         tracing::info!(
             initial_rps,
@@ -253,14 +262,9 @@ impl Coordinator {
         }
 
         // Rates refer to the time during which measured requests were sent.
-        let warmup = self.measure_from - self.start_time;
-        let sending_until = self.used_up_since().unwrap_or_else(Instant::now);
-        let sending_time = sending_until
-            .saturating_duration_since(self.start_time)
-            .min(self.test_duration);
-        let measured_time = sending_time.saturating_sub(warmup);
+        let stopped_at = Instant::now();
         tracing::info!(
-            elapsed_secs = format!("{:.1}", sending_time.as_secs_f64()),
+            elapsed_secs = format!("{:.1}", self.sending_time(stopped_at).as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
             total_errors = self.total_aggregate.total_errors(),
             final_rps = format!("{:.1}", self.control.rate()),
@@ -275,6 +279,9 @@ impl Coordinator {
         self.collect();
         let stats = &self.timer_handle.stats;
         let saturation = self.saturation.finish(&self.total_aggregate, stats);
+        // Only now have the workers reported all starts.
+        let warmup = self.measure_from - self.start_time;
+        let measured_time = self.sending_time(stopped_at).saturating_sub(warmup);
         let incomplete = self.what_is_missing();
         let total = &self.total_aggregate;
         let result = TestResult::new(total, measured_time, saturation, incomplete);
@@ -285,6 +292,19 @@ impl Coordinator {
             )));
         }
         Ok(result)
+    }
+
+    /// How long requests were sent, including the warmup: until `stopped_at`, or
+    /// until one more would have been due if no more were allowed. A worker that
+    /// was behind has sent the rest after that.
+    fn sending_time(&self, stopped_at: Instant) -> Duration {
+        let since_start = |time: Instant| time.saturating_duration_since(self.start_time);
+        let end = self.used_up_since().unwrap_or(stopped_at);
+        let planned = since_start(end).min(self.test_duration);
+        match self.total_aggregate.last_start().map(since_start) {
+            Some(last) if last > planned + planned / NEGLIGIBLE_PART => last,
+            _ => planned,
+        }
     }
 
     fn what_is_missing(&mut self) -> Option<String> {
@@ -382,14 +402,15 @@ impl Coordinator {
         // What was due follows from the target of the past interval, not from
         // the new decision.
         let target_rps = self.control.update(Some(&summary));
+        let now = Instant::now();
         let saturation = self.saturation.tick(
-            Instant::now(),
+            now,
             &self.tick_aggregate,
             &self.total_aggregate,
             &self.timer_handle.stats,
             target_rps,
         );
-        self.set_rate(target_rps);
+        self.set_rate(target_rps, now);
 
         let current_rps = self.saturation.request_rate();
         tracing::info!(
@@ -483,8 +504,8 @@ impl Coordinator {
     }
 
     /// The timer thread distributes the total rate to the workers.
-    fn set_rate(&self, total_rps: f64) {
-        let command = TimerCommand::UpdateRate(total_rps);
+    fn set_rate(&self, rps: f64, at: Instant) {
+        let command = TimerCommand::UpdateRate { rps, at };
         let _ = self.timer_handle.command_tx.send(command);
     }
 }

@@ -146,6 +146,11 @@ generated) gives its permission back at once, so that another one replaces it.
 The test ends when the last request is complete. Its duration and rates refer to
 the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
 
+A worker that is behind when the test ends still sends what is in its channel.
+The duration and the rates of the result then refer to the time until the last
+request was sent, if that is more than 0.1% longer. So they do not claim a rate
+that the client did not achieve.
+
 ### Threads and CPUs
 
 The CPUs the process may use (its affinity mask) are assigned in order: the
@@ -159,24 +164,28 @@ gets its original affinity back when the test ends.
 ### Life of a test
 
 1. The configuration is validated and the rate controller is built.
-2. The workers start and build their pipelines. The schedule starts only when
-   all of them are ready, so setup time is not measured. Constant-rate workers
+2. The workers start and build their pipelines, and the timer thread takes its
+   CPU and priority. The schedule starts only when all of them are ready, so
+   setup time is neither measured nor missing from it. Constant-rate workers
    are staggered by a fraction of their interval; Poisson workers have
-   independent random streams. The test fails if the workers are not ready
-   after 30 seconds, if it is stopped before that, or if whoever asked for a
-   ready signal is gone.
+   independent random streams. The test fails if a thread is not ready after
+   30 seconds, if it is stopped before that, or if whoever asked for a ready
+   signal is gone.
 3. The timer thread dispatches requests until the test ends or is stopped. If it
-   is behind then, it first dispatches everything that is already due.
+   is behind then, it first dispatches everything that is already due. Every
+   change of the rate has the time at which it was decided, and the schedule
+   changes at that time, however late the timer thread gets to it.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
    requests are cancelled and reported as abandoned, and connections are closed.
    UDP and DNS datagrams without a reply by then count as lost.
 
-Every dispatched request ends up in exactly one of three counters: completed,
-dropped at the in-flight limit, or abandoned. A panic while executing a request
-counts as an error of that request. If a worker (including its metrics) or the
-timer thread itself fails, the other threads are stopped at once and the test
-returns an error.
+Every scheduled request is either dispatched or counted as dropped, unless a
+limit on the number of requests forbids it. Every dispatched request ends up in
+exactly one of three counters: completed, dropped at the in-flight limit, or
+abandoned. A panic while executing a request counts as an error of that request.
+If a worker (including its metrics) or the timer thread itself fails, the other
+threads are stopped at once and the test returns an error.
 
 Requests that were due during the configured warmup period reach the rate
 controller but are left out of the results, however late they complete. The
@@ -319,10 +328,11 @@ faster. So:
   answer (`TimedOut`, `Broken`, `GaveUp`) as slower than any limit. When more
   than 1% are like that, the p99 lies among them, and a p99 constraint is
   violated however fast the others are. Requests that were turned down
-  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
-  many are acceptable is up to error rate constraints. But when more than half of
-  all requests fail, no latency limit is met: otherwise the few that are served
-  quickly would let the rate grow without end. `NotIssued` says nothing about the target.
+  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse.
+  How many are acceptable is up to error rate constraints. But when more than
+  half of all requests fail (judged from several windows if they are few), no
+  latency limit is met: otherwise the few that are served quickly would let the
+  rate grow without end. `NotIssued` says nothing about the target.
   `Outcome::latency_evidence()` decides this for each outcome.
 
 The two histograms answer different questions:
@@ -806,11 +816,22 @@ cluster. The leader enforces them whenever the agents have reported. For
 `max_requests` it divides the permission: every `start` and `rate` says how many
 requests the agent may send in total. The leader never grants more than the
 limit altogether, and grants each agent only what it needs until the next
-requests, so that a slow agent does not keep much of it. What a lost agent has
-not used as of its last report is given to the others. It may have sent more
-since then, at most what it was allowed to, so the limit is exact only as long
-as no agent is lost. A lost agent whose result can be fetched at the end counts
-with all its requests.
+requests, so that a slow agent does not keep much of it. It never takes back
+what it has granted, because it could not know whether the agent has just used
+it. The requests of a few seconds are therefore shared out at the start, and if
+one agent is much slower than the others, a short test takes as long as that one
+needs for its share. What a lost agent has not used as of its last report is
+given to the others. It may have sent more since then, at most what it was
+allowed to, so the limit is exact only as long as no agent is lost. A lost agent
+whose result can be fetched at the end counts with all its requests.
+
+The duration of the test is that of the agent that sent for the longest time. If
+`max_requests` ended the test, each agent reports the time until its own next
+request would have been due. That is later than the next one of the whole
+cluster, because an agent has only a part of the rate. The leader therefore takes
+the average of these times, but at least the time until the last request was
+sent. So two requests at 0.5 per second take 4 seconds on three agents, as they do
+on one.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with

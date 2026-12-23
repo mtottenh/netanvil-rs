@@ -3,7 +3,8 @@
 //! The lists of the kernel are taken as they are, even if they name CPUs that are
 //! not online according to another file. In a container, that file can be made up,
 //! while all others are those of the host. The kernel itself leaves CPUs that are
-//! offline out of its lists.
+//! offline out of its lists. Only old versions list them in NUMA domains, so a CPU
+//! without a `topology` directory does not count, unless it is usable.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -36,20 +37,25 @@ pub(crate) fn topology_at(root: &Path, usable: &CpuSet) -> Topology {
         problems: Vec::new(),
     };
     let online = sysfs.unless_wrong("online CPUs", sysfs.online());
-    let numa_domains = sysfs.unless_wrong("NUMA domain", sysfs.numa_domains());
+    let mut numa_domains = sysfs.unless_wrong("NUMA domain", sysfs.numa_domains());
     let numa_distances = sysfs.unless_wrong("NUMA distance", sysfs.numa_distances(&numa_domains));
 
     let listed = numa_domains.iter().map(|domain| &domain.cpus);
     let cpus = union(listed.chain(&online).chain([usable]));
-    let (found, knows_siblings) = match sysfs.cores(&cpus, Sysfs::siblings) {
+    let offline = |sysfs: &Sysfs, cpu| !usable.contains(cpu) && sysfs.is_offline(cpu);
+    let (found, knows_siblings) = match sysfs.cores(&cpus, offline, Sysfs::siblings) {
         Ok(found) => (found, true),
         Err(problem) => {
             sysfs.report("siblings", problem);
             // This cannot fail.
-            let found = sysfs.cores(&cpus, |_, cpu| Ok(CpuSet::from_iter([cpu])));
+            let found = sysfs.cores(&cpus, offline, |_, cpu| Ok(CpuSet::from_iter([cpu])));
             (found.unwrap_or_default(), false)
         }
     };
+    let online = union(found.iter().map(|core| &core.cpus));
+    for domain in &mut numa_domains {
+        domain.cpus = &domain.cpus & &online;
+    }
     let last_level_caches = sysfs.unless_wrong("last-level cache", distinct_caches(&found));
 
     let caches = sysfs.column("last-level cache", &found, |core| {
@@ -92,7 +98,7 @@ pub(crate) fn topology_at(root: &Path, usable: &CpuSet) -> Topology {
     });
     let packages = group_by(&cores, |core| core.package).map(|(id, cpus)| Package { id, cpus });
     Topology {
-        cpus: union(cores.iter().map(|core| &core.cpus)),
+        cpus: online,
         knows_siblings,
         core_kinds: core_kinds.collect(),
         last_level_caches,
@@ -158,12 +164,19 @@ impl Sysfs<'_> {
     fn cores(
         &mut self,
         cpus: &CpuSet,
+        is_offline: impl Fn(&Self, CpuId) -> bool,
         siblings: fn(&Self, CpuId) -> Fact<CpuSet>,
     ) -> Fact<Vec<Found>> {
         let mut cpus = cpus.clone();
         let mut seen = CpuSet::new();
-        let mut cores = Vec::new();
+        let mut offline = CpuSet::new();
+        let mut cores: Vec<Found> = Vec::new();
         while let Some(cpu) = (&cpus - &seen).first() {
+            if is_offline(self, cpu) {
+                offline = &offline | &CpuSet::from_iter([cpu]);
+                seen = &seen | &offline;
+                continue;
+            }
             let siblings = siblings(self, cpu)?;
             let cache = self.last_level_cache(cpu, &siblings);
             let cache = self.unless_wrong("last-level cache", cache);
@@ -183,6 +196,10 @@ impl Sysfs<'_> {
                 ),
             });
         }
+        for cache in cores.iter_mut().flat_map(|core| &mut core.last_level_cache) {
+            cache.cpus = &cache.cpus - &offline;
+            cache.id = cache.cpus.first().map_or(cache.id, CacheId);
+        }
         disjoint("core", cores.iter().map(|core| &core.cpus))?;
         cores.sort_by_key(|core| core.id);
         Ok(cores)
@@ -196,8 +213,14 @@ impl Sysfs<'_> {
         self.root.join(format!("devices/system/cpu/cpu{cpu}"))
     }
 
+    fn is_offline(&self, cpu: CpuId) -> bool {
+        matches!(self.cpu(cpu).join("topology").try_exists(), Ok(false))
+    }
+
+    /// Zero means that the firmware or the driver does not know.
     fn number(&self, cpu: CpuId, file: &str) -> Fact<Option<u32>> {
-        read(&self.cpu(cpu).join(file))
+        let number = read(&self.cpu(cpu).join(file))?;
+        Ok(number.filter(|number| *number != 0))
     }
 
     fn siblings(&self, cpu: CpuId) -> Fact<CpuSet> {
@@ -637,6 +660,34 @@ mod tests {
         assert_eq!(topology.problems(), NOTHING);
         assert_eq!(cores(&topology), ["0,8", "1,9", "2,10", "4,12", "5"]);
         assert_eq!(caches(&topology), ["0-2,4-5,8-10,12"]);
+
+        // Old kernels still list them in some files.
+        let files = machine.write();
+        files.write(&format!("{NODE}/node0/cpulist"), "0-15");
+        for cpu in &machine.cpus {
+            let file = format!("{CPU}/cpu{cpu}/cache/index1/shared_cpu_list");
+            files.write(&file, "0-15");
+        }
+        let usable = topology.cpus();
+        assert_eq!(files.topology(usable), topology);
+        // A CPU that can be used is there, whatever the files say.
+        let topology = files.topology(&(usable | &cpus("3")));
+        assert!(topology.core_of(CpuId(3)).is_some());
+        assert!(!topology.knows_siblings());
+        assert!(topology.problems()[0].contains("the siblings of CPU 3"));
+    }
+
+    #[test]
+    fn a_speed_of_zero_is_not_known() {
+        let topology = Machine {
+            capacity: Some(|_| 0),
+            max_mhz: Some(|cpu| if cpu == 0 { 0 } else { 3000 }),
+            ..Machine::simple(4)
+        }
+        .topology();
+        assert_eq!(kinds(&topology), NOTHING);
+        let expected = "the maximum frequency of CPUs 0 is unknown";
+        assert_eq!(topology.problems(), [expected]);
     }
 
     #[test]

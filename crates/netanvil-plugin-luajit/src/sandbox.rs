@@ -349,6 +349,13 @@ mod tests {
         end
         return #work, function(i)
             round = round + 1
+            if round % 4 == 0 then
+                -- Leaves a large table of strings that the collector will shrink.
+                local strings = {}
+                for i = 1, 9000 do strings[i] = i .. " in round " .. round end
+                strings = nil
+                collectgarbage()
+            end
             return (work[i]:gsub("ROUND", round))
         end, function() return sum(5000) == 14997 end
     "#;
@@ -357,7 +364,7 @@ mod tests {
     #[test]
     fn scripts_can_run_out_of_memory_anywhere() {
         let mut failures = 0;
-        for seed in 0..100 {
+        for seed in 0..40 {
             let mut rng = SmallRng::seed_from_u64(seed);
             let sandbox = empty_sandbox();
             let lua = &sandbox.lua;

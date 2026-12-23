@@ -617,6 +617,29 @@ fn a_late_worker_does_not_make_the_rate_look_higher() {
     assert!(result.duration >= 19 * pause, "{:?}", result.duration);
 }
 
+/// A request that could not be generated is not one of them.
+#[test]
+fn a_limited_number_of_requests_does_not_include_generator_errors() {
+    let config = TestConfig {
+        max_requests: Some(50),
+        num_cores: 1,
+        // Would end the test without them, too, but with fewer requests.
+        duration: Duration::from_secs(5),
+        ..an_hour_at(1000.0)
+    };
+    let result = http_test(config, |_| MockExecutor::instant())
+        .generator_factory(Box::new(|_| {
+            generator(|n| match n % 2 {
+                0 => Err(GenerateError("deliberate".into())),
+                _ => Ok(()),
+            })
+        }))
+        .run()
+        .unwrap();
+    assert_eq!(result.total_requests, 50);
+    assert!(result.generator_errors >= 49);
+}
+
 /// Calls a closure with the number of earlier calls.
 struct FnGenerator<F> {
     calls: u64,

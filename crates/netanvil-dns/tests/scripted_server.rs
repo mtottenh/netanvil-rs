@@ -1,6 +1,6 @@
 //! Executor behaviour against servers with controlled responses.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -152,16 +152,24 @@ async fn stray_datagrams_do_not_fail_the_query() {
     assert_eq!(r.status, Some(3));
 }
 
+/// A UDP socket, and what `bind_tcp` makes of the TCP port with the same number.
+fn same_port<T>(bind_tcp: impl Fn(SocketAddr) -> io::Result<T>) -> (UdpSocket, T) {
+    // Any connection on this machine may use that port. Then try another one.
+    for _ in 0..1000 {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        match bind_tcp(udp.local_addr().unwrap()) {
+            Ok(tcp) => return (udp, tcp),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("found no port that is free over UDP and TCP");
+}
+
 /// Answer over UDP with a truncated response, and over TCP with what `respond`
 /// makes of the query, in several parts.
 fn serve_tcp(respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) -> SocketAddr {
-    // Both protocols on the same port; retry if another process has it.
-    let (listener, udp) = loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        if let Ok(udp) = UdpSocket::bind(listener.local_addr().unwrap()) {
-            break (listener, udp);
-        }
-    };
+    let (udp, listener) = same_port(TcpListener::bind);
     serve_socket(udp, truncated);
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -216,11 +224,15 @@ async fn response_over_tcp_must_answer_the_query() {
 
 #[compio::test]
 async fn failed_tcp_retry_is_an_error() {
-    let server = serve(truncated);
     // Nobody listens on the TCP port. It has to be taken, though, or the client
     // may get it for its own end and connect to itself.
-    let port = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    port.bind(&server.into()).unwrap();
+    let (udp, _tcp) = same_port(|addr| {
+        let (domain, kind) = (socket2::Domain::IPV4, socket2::Type::STREAM);
+        let socket = socket2::Socket::new(domain, kind, None)?;
+        socket.bind(&addr.into())?;
+        Ok(socket)
+    });
+    let server = serve_socket(udp, truncated);
     let r = run(DnsConfig::default(), &spec(server)).await;
     let error = r.error.unwrap();
     assert!(error.to_string().contains("over TCP"), "{error}");

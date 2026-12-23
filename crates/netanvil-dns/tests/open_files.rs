@@ -45,11 +45,16 @@ fn context() -> RequestContext {
 
 #[compio::test]
 async fn socket_limit_holds_while_queries_over_tcp_time_out() {
-    // Accepted by the kernel, but never answered.
-    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let server = tcp.local_addr().unwrap();
-    // Asks to repeat every query over TCP.
-    let udp = UdpSocket::bind(server).unwrap();
+    // Over TCP, queries are accepted by the kernel, but never answered. Over UDP,
+    // the answer to every query is to repeat it over TCP.
+    // Something else may use the same port for the other protocol.
+    let same_port = |_| {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpListener::bind(udp.local_addr().unwrap()).ok()?;
+        Some((udp, tcp))
+    };
+    let (udp, _tcp) = (0..1000).find_map(same_port).expect("no free port");
+    let server = udp.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0; 512];
         loop {

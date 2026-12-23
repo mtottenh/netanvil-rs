@@ -16,7 +16,7 @@ where
     F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
     let method = config.method.parse().expect("valid HTTP method");
-    let generators = netanvil_http::generator_factory(config.targets.clone(), method);
+    let generators = netanvil_http::generator_factory(config.targets.clone(), method, None);
     let transformers = netanvil_http::transformer_factory(
         config.headers.clone(),
         config.connections.connection_policy.clone(),

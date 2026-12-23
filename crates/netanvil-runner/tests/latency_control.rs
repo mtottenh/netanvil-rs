@@ -35,7 +35,7 @@ fn latency_limited(target: String, initial_rps: f64, duration_secs: u64) -> Test
         rate,
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         drain_timeout: Some(Duration::from_millis(100)),
@@ -108,7 +108,7 @@ fn a_udp_server_at_its_limit_is_not_overloaded_further() {
     const CAPACITY: f64 = 1300.0;
     let addr = capped_udp(CAPACITY);
     let mut config = latency_limited(format!("udp://{addr}"), 1200.0, 17);
-    config.connections.request_timeout = Duration::from_secs(60);
+    config.connections.request_timeout = Some(Duration::from_secs(60));
     config.protocol = Some(ProtocolConfig::Udp(UdpProtocolConfig {
         payload: b"hello".to_vec(),
         // More than get lost in a second, or requests would have to wait for a

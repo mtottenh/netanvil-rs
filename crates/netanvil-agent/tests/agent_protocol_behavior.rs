@@ -120,7 +120,7 @@ fn make_tcp_config(
         num_cores: 1,
         error_status_threshold: 0,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -201,7 +201,7 @@ fn agent_runs_tcp_sink_test() {
         num_cores: 1,
         error_status_threshold: 0,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -243,7 +243,7 @@ fn agent_runs_tcp_source_test() {
         num_cores: 1,
         error_status_threshold: 0,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -284,7 +284,7 @@ fn agent_runs_udp_test() {
         num_cores: 1,
         error_status_threshold: 0,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),

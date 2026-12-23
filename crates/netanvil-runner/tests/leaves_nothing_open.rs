@@ -56,7 +56,7 @@ fn config(target: SocketAddr, protocol: ProtocolConfig) -> TestConfig {
         rate: RateConfig::Static { rps: 200.0 },
         num_cores: 2,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(30),
+            request_timeout: Some(Duration::from_secs(30)),
             ..Default::default()
         },
         drain_timeout: Some(Duration::from_millis(200)),

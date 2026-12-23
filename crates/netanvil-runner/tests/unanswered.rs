@@ -273,7 +273,7 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
     let kept = recording::tcp_echo();
     let mut config = config(&[removed], tcp());
     config.duration = Duration::from_secs(3);
-    config.connections.max_connections_per_core = 1;
+    config.connections.max_connections_per_core = Some(1);
     let (tx, rx) = flume::unbounded();
     let updates = std::thread::spawn({
         let kept = kept.addr.to_string();
@@ -297,7 +297,7 @@ fn the_connection_limit_applies() {
     for protocol in [tcp(), redis()] {
         let (addr, accepted) = silent_tcp();
         let mut config = config(&[addr], protocol);
-        config.connections.max_connections_per_core = 3;
+        config.connections.max_connections_per_core = Some(3);
         assert_eq!(result_of(config).abandoned_requests, 100);
         assert_eq!(accepted.load(SeqCst), 3);
     }

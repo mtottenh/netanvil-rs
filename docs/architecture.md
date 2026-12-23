@@ -42,9 +42,20 @@ compio is thread-per-core: each I/O worker runs its own event loop on a pinned
 core. Tasks are `!Send`, so per-core state uses `Rc<RefCell<...>>` instead of
 `Arc<Mutex<...>>`. Cross-core communication goes through `flume` channels.
 
-For HTTP, the executor uses cyper (a compio-to-hyper bridge) for HTTP/1.1 and
-HTTP/2 support. A local fork of compio adds linked SQE support for io_uring
-(see the `[patch.crates-io]` section in the workspace `Cargo.toml`).
+For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
+on compio sockets. It opens and pools the connections itself: that way each
+request can report how long its name resolution, TCP connect and TLS handshake
+took and which of them failed, and connection limits and policies are exact. TLS
+is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
+nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
+certificates and trusted roots are loaded once, when the test is prepared.
+Requests that need the same host name at the same time share one lookup. HTTP/1.1 connections carry one request at a time and are reused most
+recently used first. All HTTP/2 requests of a core to one target share one
+connection.
+
+compio comes from a fork with linked SQE support for io_uring (see the
+`[patch.crates-io]` section in the workspace `Cargo.toml`), which
+`netanvil-test-server` uses.
 
 ## Thread model
 
@@ -276,7 +287,7 @@ implementations (generator, transformer, executor) in its own crate:
 
 | Protocol | Crate | Executor |
 |----------|-------|----------|
-| HTTP/1.1, HTTP/2 | `netanvil-http` | cyper + hyper |
+| HTTP/1.1, HTTP/2 | `netanvil-http` | hyper on compio sockets, rustls |
 | TCP | `netanvil-tcp` | compio-net, with framing (raw, length-prefix, delimiter, fixed) |
 | UDP | `netanvil-udp` | compio-net, with loss tracking |
 | DNS | `netanvil-dns` | UDP with TCP retry, wire-format encoding/decoding |
@@ -400,7 +411,7 @@ netanvil-proto          Leader/agent messages and mTLS setup.
 netanvil-sampling       Distribution sampling and lifecycle counters.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
-netanvil-http           HTTP executor (compio + cyper + hyper), generator, transformers.
+netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection pool, buffered reads and error classification
                         shared by the TCP, UDP, DNS and Redis executors.
 netanvil-tcp            TCP executor with framing strategies.
@@ -454,7 +465,7 @@ layer:
 
 | Decision | Choice | Why |
 |----------|--------|-----|
-| Async runtime | compio | Thread-per-core, io_uring, hyper bridge via cyper |
+| Async runtime | compio | Thread-per-core, io_uring |
 | Timer thread model | Dedicated spin-loop thread | Timing precision independent of I/O load |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
 | Control plane | Synchronous main-thread loop | 10–100 Hz loop does not need async |
@@ -468,9 +479,11 @@ layer:
 
 ## Open questions
 
-1. **cyper maturity.** The compio-to-hyper bridge is pre-1.0. Connection
-   pooling, HTTP/2 multiplexing, and TLS session resumption under high
-   concurrency need ongoing validation.
+1. **HTTP/2 on one connection.** All HTTP/2 requests of a core to one target
+   share a connection, so beyond the server's stream limit they queue in the
+   client. The wait counts as latency, but nothing says that it happened. When
+   the server ends the connection or refuses streams, requests that it did not
+   process are sent again.
 
 2. **io_uring completion latency.** Under extreme load, io_uring completion
    processing in I/O workers may delay `recv_async()`, increasing the gap

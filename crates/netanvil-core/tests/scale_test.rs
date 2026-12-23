@@ -81,7 +81,7 @@ fn run_at_rate(
         rate: RateConfig::Static { rps: target_rps },
         num_cores,
         connections: ConnectionConfig {
-            max_connections_per_core: 500,
+            max_connections_per_core: Some(500),
             request_timeout: Duration::from_secs(10),
             ..Default::default()
         },

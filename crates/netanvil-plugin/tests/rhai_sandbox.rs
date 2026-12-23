@@ -338,23 +338,61 @@ fn nesting_is_harmless() {
     }
 }
 
+/// The outcome of a script that runs `statement` in one of the places from where
+/// scripts are called, and nothing special in the others.
+fn run_in(place: &str, statement: &str) -> Result<String, String> {
+    let at = |name| if name == place { statement } else { "" };
+    let script = format!(
+        r#"{}
+        fn init(targets) {{ {} }}
+        fn update_targets(targets) {{ {} }}
+        fn response_config() {{ {} #{{ headers: true, body: true }} }}
+        fn on_response(r) {{ {} }}
+        fn generate(ctx) {{ {} #{{ url: "x" }} }}"#,
+        at("load"),
+        at("init"),
+        at("update_targets"),
+        at("response_config"),
+        at("on_response"),
+        at("generate"),
+    );
+    let mut generator = load_with(&script, PATIENT).map_err(|e| e.to_string())?;
+    generator.on_response(&response(b"ok".to_vec()));
+    let targets = Targets::resolve(vec!["http://127.0.0.1:1/".into()], Protocol::Http).unwrap();
+    generator.update_targets(targets);
+    url(&mut generator)
+}
+
 #[test]
 fn scripts_reach_nothing_outside() {
-    let result = "#{ url: \"x\" }";
-    assert_eq!(run(&format!("let f = Fn(\"g\"); {result}")).unwrap(), "x");
-    for statement in [
-        "import \"x\" as x;",
-        "import \"/etc/passwd\" as x;",
-        "eval(\"1\");",
-        "let f = Fn(\"g\").curry(1);",
-        "sleep(1);",
-        "sleep(1.5);",
-        "open_file(\"/etc/passwd\");",
-        "env(\"PATH\");",
+    for place in [
+        "load",
+        "init",
+        "update_targets",
+        "response_config",
+        "on_response",
+        "generate",
     ] {
-        let start = Instant::now();
-        run(&format!("{statement} {result}")).expect_err(statement);
-        assert!(start.elapsed() < Duration::from_millis(900), "{statement}");
+        assert_eq!(run_in(place, "let f = Fn(\"g\");").unwrap(), "x");
+        // That the statement is executed there.
+        let error = run_in(place, "throw \"executed\";").unwrap_err();
+        assert!(error.contains("executed"), "{place}: {error}");
+        for (statement, reason) in [
+            ("import \"x\" as x;", "import"),
+            ("import \"/etc/passwd\" as x;", "import"),
+            ("eval(\"1\");", "eval"),
+            ("let f = Fn(\"g\").curry(1);", "compile"),
+            ("sleep(1);", "sleep"),
+            ("sleep(1.5);", "sleep"),
+            ("open_file(\"/etc/passwd\");", "open_file"),
+            ("env(\"PATH\");", "env"),
+        ] {
+            let start = Instant::now();
+            let error = run_in(place, statement).expect_err(statement);
+            assert!(error.contains(reason), "{place}: {statement}: {error}");
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(900), "{place}: {statement}");
+        }
     }
 }
 

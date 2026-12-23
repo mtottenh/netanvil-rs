@@ -213,19 +213,20 @@ agents.
 
 If it is not known which CPUs share a core, each counts as one. The fastest kind
 still comes first, and within a kind the order is numeric, because most machines
-number the second threads last. Anything else that is not known counts as far away. The log says what is not known and why. In a
-virtual machine, all of this is only as good as what the hypervisor makes up.
+number the second threads last. Anything else that is not known counts as far away.
+The log says what is not known and why. In a virtual machine, all of this is only as
+good as what the hypervisor makes up.
 
 Other programs, and threads that this one has started before the test (control
 API, writer of the event log), may still run on any CPU, unless an agent keeps
 them away with `--isolate-cpus`.
 
-CPUs in use by another test in the same process are left out, and so are those
-next to its timer, unless that core is more than a quarter of the machine. A core of
-its own is then worth more for the timer than a fast one: it gets a slow core rather
-than one on which another test runs. With `--cpu-layout`, a test waits a few seconds
-for threads of the one before, and fails if its CPUs are still in use. Processes do not know of each other: to run two at the same
-time, for example two agents, give each its own CPUs with `taskset`,
+CPUs in use by another test in the same process are left out, and so are those next
+to its timer, unless there are no others. A core of its own is then worth more for
+the timer than a fast one: it gets a slow core rather than one on which another test
+runs. With `--cpu-layout`, a test waits a few seconds for threads of the one before,
+and fails if its CPUs are still in use. Processes do not know of each other: to run
+two at the same time, for example two agents, give each its own CPUs with `taskset`,
 `--cpu-layout` or a container. The calling thread gets its original affinity back
 when the test ends.
 

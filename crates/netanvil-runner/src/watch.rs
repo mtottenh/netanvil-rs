@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use netanvil_core::isolation::allowed_cpus;
-use netanvil_core::placement::CoreLayout;
+use netanvil_core::placement::{is_layout_chosen, CoreLayout};
 use netanvil_core::TestResult;
 use netanvil_topology::{CpuId, CpuSet, NumaDomainId, Topology};
 
@@ -61,8 +61,8 @@ impl Watch {
     ) -> Vec<String> {
         let (rate, received_on_cpu) = (result.request_rate, result.received_on_cpu);
         let time = self.started.elapsed();
-        let cores = |domain| cores_in(domain, &Topology::detect(), &allowed_cpus());
-        self.explain(destinations, rate, received_on_cpu, time, cores)
+        let cpus = || (Topology::detect(), allowed_cpus());
+        self.explain(destinations, rate, received_on_cpu, time, cpus)
     }
 
     fn explain(
@@ -71,7 +71,7 @@ impl Watch {
         rate: f64,
         received_on_cpu: (u64, u64),
         time: Duration,
-        cores_in: impl Fn(NumaDomainId) -> Option<Vec<CpuSet>>,
+        cpus: impl FnOnce() -> (Topology, CpuSet),
     ) -> Vec<String> {
         let mut warnings = Vec::new();
         warnings.extend(self.throttled_since_start().and_then(throttled));
@@ -90,8 +90,15 @@ impl Watch {
         warnings.extend(self.timer.and_then(|cpu| interrupted_timer(&nic, cpu, own)));
         if rate >= EASY_RATE {
             warnings.extend(few_queues(&nic, self.workers.len(), rate));
-            let near = nic.numa_domain.and_then(|id| cores_in(NumaDomainId(id)));
-            warnings.extend(distant_workers(&nic, &self.workers, near.as_deref()));
+            let (topology, usable) = cpus();
+            let is_chosen = is_layout_chosen();
+            warnings.extend(distant_workers(
+                &nic,
+                &self.workers,
+                &topology,
+                &usable,
+                is_chosen,
+            ));
             warnings.extend(wrong_cpu(&nic, self.workers.len(), received_on_cpu));
         }
         warnings
@@ -179,41 +186,39 @@ fn few_queues(nic: &Nic, workers: usize, rate: f64) -> Option<String> {
     })
 }
 
-/// The physical cores in a NUMA domain: of each, the CPUs that this process may
-/// use. `None` if they are not known.
-fn cores_in(domain: NumaDomainId, topology: &Topology, usable: &CpuSet) -> Option<Vec<CpuSet>> {
-    let mut domains = topology.numa_domains().iter();
-    if !topology.knows_siblings() || !domains.any(|other| other.id == domain) {
-        return None;
-    }
-    let cores = topology.cores().iter();
-    let cores = cores.filter(|core| core.numa_domain == Some(domain));
-    let cores = cores.map(|core| &core.cpus & usable);
-    Some(cores.filter(|cpus| !cpus.is_empty()).collect())
-}
-
-/// `near` are the [cores in the NUMA domain](cores_in) of the device.
+/// `usable` are the CPUs that this process may use.
 fn distant_workers(
     nic: &Nic,
     workers: &[Option<CpuId>],
-    near: Option<&[CpuSet]>,
+    topology: &Topology,
+    usable: &CpuSet,
+    is_layout_chosen: bool,
 ) -> Option<String> {
-    let (domain, near) = (nic.numa_domain?, near?);
-    let is_near = |cpu| near.iter().any(|core| core.contains(cpu));
-    let distant = workers
-        .iter()
-        .flatten()
-        .filter(|cpu| !is_near(**cpu))
+    let id = NumaDomainId(nic.numa_domain?);
+    let is_distant = |cpu: &&CpuId| {
+        let domain = topology.core_of(**cpu).and_then(|core| core.numa_domain);
+        domain.is_some_and(|domain| domain != id)
+    };
+    let distant = workers.iter().flatten().filter(is_distant).count();
+    let mut domains = topology.numa_domains().iter();
+    let near = &domains.find(|domain| domain.id == id)?.cpus & usable;
+    let cores = topology.cores().iter();
+    let cores = cores
+        .filter(|core| !(&core.cpus & &near).is_empty())
         .count();
     // Otherwise there is nothing better on one machine: two workers on the same
     // core would lose more than the distance costs. The other two cores are for
     // the timer thread and the coordinator.
-    let would_fit = workers.len() + 2 <= near.len();
+    let would_fit = topology.knows_siblings() && workers.len() + 2 <= cores;
     (distant > 0 && would_fit).then(|| {
+        let advice = match is_layout_chosen {
+            true => format!("use its CPUs in --cpu-layout ({near})"),
+            false => format!("start this program with numactl --cpunodebind={id} --membind={id}"),
+        };
         format!(
             "{distant} of {} workers ran in another NUMA domain than {}, which is in domain \
-             {domain}. Every packet for them crosses between the domains. All would fit in that \
-             one: start this program with numactl --cpunodebind={domain} --membind={domain}",
+             {id}. Every packet for them crosses between the domains. All would fit in that \
+             one: {advice}",
             workers.len(),
             nic.name
         )
@@ -306,7 +311,10 @@ mod tests {
             ..Default::default()
         });
         let time = Duration::from_secs(10);
-        watch.explain(destinations.as_ref(), rate, received, time, |_| None)
+        watch.explain(destinations.as_ref(), rate, received, time, || {
+            // It has no NUMA domain 1.
+            (testing::Machine::simple(64).topology(), cpus("0-63"))
+        })
     }
 
     const FAR: &str = "http://198.51.100.1/";
@@ -389,11 +397,16 @@ mod tests {
             numa_domain,
             interrupts: Vec::new(),
         };
-        // 16 cores with two CPUs each.
-        let core = |cpu| CpuSet::from_iter([cpu, cpu + 32].map(CpuId));
-        let near: Vec<_> = (16..32).map(core).collect();
+        // Two NUMA domains with 16 cores each. CPUs n and n + 32 share one.
+        let machine = testing::Machine {
+            core: |cpu| cpu % 32,
+            numa_domain: Some(|cpu| cpu % 32 / 16),
+            ..testing::Machine::simple(64)
+        };
+        let topology = machine.topology();
+        let all = cpus("0-63");
         let distant =
-            |workers: &[Option<CpuId>]| distant_workers(&nic(Some(1)), workers, Some(&near));
+            |workers: &[_]| distant_workers(&nic(Some(1)), workers, &topology, &all, false);
         let warning = distant(&from(14, 14)).unwrap();
         for part in [
             "2 of 14 workers ran in another NUMA domain",
@@ -406,39 +419,49 @@ mod tests {
         assert_eq!(distant(&from(48, 14)), None);
         // They are no room for further workers, though.
         assert_eq!(distant(&from(14, 15)), None);
-        // Not pinned, or not known.
+        // Not pinned.
         assert_eq!(distant(&[None]), None);
-        assert_eq!(distant_workers(&nic(Some(1)), &from(0, 1), None), None);
-        assert_eq!(distant_workers(&nic(None), &from(0, 1), Some(&near)), None);
+
+        let one = |nic, topology: &Topology, usable: &str| {
+            distant_workers(&nic, &from(0, 1), topology, &cpus(usable), true)
+        };
+        // Who has chosen the CPUs has to choose others.
+        let warning = one(nic(Some(1)), &topology, "0-63").unwrap();
+        let expected = "use its CPUs in --cpu-layout (16-31,48-63)";
+        assert!(warning.contains(expected), "{warning}");
+        // Only two cores in the domain can be used.
+        assert_eq!(one(nic(Some(1)), &topology, "0-17,48-49"), None);
+        assert_eq!(one(nic(None), &topology, "0-63"), None);
+        assert_eq!(one(nic(Some(2)), &topology, "0-63"), None);
+
+        // It is not known where CPU 0 is, or which CPUs share a core.
+        for (file, text) in [
+            ("node/node0/cpulist", "1-15,33-47"),
+            ("cpu/cpu5/topology/core_cpus_list", "?"),
+        ] {
+            let files = machine.write();
+            files.write(&format!("devices/system/{file}"), text);
+            assert_eq!(
+                one(nic(Some(1)), &files.topology(&all), "0-63"),
+                None,
+                "{file}"
+            );
+        }
     }
 
     #[test]
     fn workers_far_from_the_device_are_found_with_the_topology() {
         // The device is in NUMA domain 1, which has cores 6 to 11 on this machine.
         let fixture = machine();
-        let topology = testing::Machine::epyc_7451().topology();
-        let after = |workers, usable: &str| {
-            let watch = start(&fixture, 1, workers);
-            let destinations = Destinations::of(&TestConfig {
-                targets: vec![FAR.into()],
-                ..Default::default()
-            });
-            let time = Duration::from_secs(10);
-            let near = |domain| cores_in(domain, &topology, &cpus(usable));
-            watch.explain(destinations.as_ref(), 60_000.0, (0, 0), time, near)
-        };
-        assert_only(&after(2, "0-95"), "2 of 2 workers ran in another NUMA");
-        // Two workers, the timer and the coordinator need four cores. A second
-        // thread is none.
-        assert_only(&after(2, "0-9"), "2 of 2 workers ran in another NUMA");
-        assert!(after(2, "0-8,54-56").is_empty());
-
-        let cores = |id, topology: &Topology| cores_in(NumaDomainId(id), topology, &cpus("0-6,54"));
-        assert_eq!(cores(1, &topology), Some(vec![cpus("6,54")]));
-        assert_eq!(cores(8, &topology), None);
-        let files = testing::Machine::epyc_7451().write();
-        files.write("devices/system/cpu/cpu0/topology/core_cpus_list", "?");
-        assert_eq!(cores(1, &files.topology(&cpus("0-95"))), None);
+        let watch = start(&fixture, 1, 2);
+        let destinations = Destinations::of(&TestConfig {
+            targets: vec![FAR.into()],
+            ..Default::default()
+        });
+        let time = Duration::from_secs(10);
+        let epyc = || (testing::Machine::epyc_7451().topology(), cpus("0-95"));
+        let warnings = watch.explain(destinations.as_ref(), 60_000.0, (0, 0), time, epyc);
+        assert_only(&warnings, "2 of 2 workers ran in another NUMA");
     }
 
     #[test]

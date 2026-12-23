@@ -30,6 +30,11 @@ pub fn choose_layout(layout: CoreLayout) -> Result<()> {
     Ok(())
 }
 
+/// Whether the user has [chosen the layout](choose_layout).
+pub fn is_layout_chosen() -> bool {
+    CHOSEN.lock().unwrap().is_some()
+}
+
 /// How many I/O workers a test with `num_cores` in its configuration runs.
 pub fn worker_count(num_cores: usize) -> usize {
     match num_cores {
@@ -160,11 +165,11 @@ impl CpuClaim {
     ) -> Self {
         *taken = &*taken | &layout.cpus();
         let timer_core = &pool.core_cpus(layout.timer) & &pool.usable;
-        // Otherwise a virtual machine whose CPUs all claim to be on one core would
-        // have none left for another test.
-        let kept_free = match pool.can_leave_to_timer(&timer_core) {
-            true => &timer_core - taken,
-            false => CpuSet::new(),
+        // A virtual machine whose CPUs all claim to be on one core would have none
+        // left for another test.
+        let kept_free = match pool.usable.is_subset(&timer_core) {
+            true => CpuSet::new(),
+            false => &timer_core - taken,
         };
         *taken = &*taken | &kept_free;
         Self {
@@ -1314,6 +1319,22 @@ mod tests {
         );
         // Still nothing for other programs.
         assert_eq!(first.hot_cpus(), cpus("0-1,3-5"));
+    }
+
+    #[test]
+    fn two_timers_are_never_on_one_core_of_several() {
+        for (cpus, expected) in [
+            // Not on CPU 1, although it is a third of the machine that is unused.
+            (6, "timer=3:workers=5"),
+            // Threads that are not pinned can go wherever there is time left.
+            (4, "no CPUs"),
+        ] {
+            let claims = no_claims();
+            let pool = pool(&Machine::with_siblings(cpus));
+            let claim = || CpuClaim::among(pool.clone(), 1, claims);
+            let (_first, second) = (claim(), claim());
+            assert_eq!(second.layout().to_string(), expected, "{cpus}");
+        }
     }
 
     #[test]

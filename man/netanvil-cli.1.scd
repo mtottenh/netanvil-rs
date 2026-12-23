@@ -174,7 +174,8 @@ mentioned. *netanvil-cli* never changes any of these settings.
 	several domains. Linux calls them nodes, and the one of the card is in
 	_/sys/class/net/DEV/device/numa_node_. If it has enough cores for all
 	workers and two more, start the test there with
-	*numactl -N N -m N*, where _N_ is its number.
+	*numactl -N N -m N*, where _N_ is its number, or use its CPUs in
+	*--cpu-layout*.
 
 One more thing can matter, but is not checked:
 

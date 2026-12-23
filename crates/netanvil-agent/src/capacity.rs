@@ -135,24 +135,23 @@ mod tests {
 
     #[test]
     fn abandoned_threads_do_not_pile_up() {
-        let mut threads = Vec::new();
-        let (end, ended) = std::sync::mpsc::channel::<()>();
-        let ended = std::sync::Arc::new(std::sync::Mutex::new(ended));
-        let mut spawn = |due: Instant| {
+        let (end, ended) = flume::bounded::<()>(0);
+        let loading = |due: Instant| {
             let ended = ended.clone();
-            let thread = std::thread::spawn(move || {
-                let _ = ended.lock().unwrap().recv();
-            });
-            threads.push(LoadingThread { thread, due });
-            stuck(threads.iter())
+            let thread = std::thread::spawn(move || drop(ended.recv()));
+            LoadingThread { thread, due }
         };
-        let later = Instant::now() + Duration::from_secs(3600);
-        assert_eq!(spawn(later), 0);
-        assert_eq!(spawn(later), 1);
-        assert_eq!(spawn(Instant::now()), 2);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3600);
+        let threads = [loading(later), loading(later), loading(now), loading(now)];
+        assert_eq!(stuck(threads[..1].iter()), 0);
+        assert_eq!(stuck(threads[..2].iter()), 1);
+        assert_eq!(stuck(threads[2..3].iter()), 1);
+        assert_eq!(stuck(threads[1..].iter()), 2);
         drop(end);
-        while stuck(threads.iter()) > 0 {
+        while threads.iter().any(LoadingThread::is_running) {
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(stuck(threads.iter()), 0);
     }
 }

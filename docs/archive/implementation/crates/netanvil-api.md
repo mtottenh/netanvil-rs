@@ -6,9 +6,9 @@ The `netanvil-api` crate provides the external API server for NetAnvil-RS, expos
 
 ## Related Design Documents
 
-- [External API Design](../../section-5-1-external-api-design.md) - Complete API specification
-- [Job Scheduling System](../../section-5-2-job-scheduling-design.md) - Job management APIs
-- [Distributed Coordination](../../section-4-2-distributed-coordination-design.md) - Cluster management context
+- [External API Design](../../design/section-5-1-external-api-design.md) - Complete API specification
+- [Job Scheduling System](../../design/section-5-2-job-scheduling-design.md) - Job management APIs
+- [Distributed Coordination](../../design/section-4-2-distributed-coordination-design.md) - Cluster management context
 
 ## Architecture
 

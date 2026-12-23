@@ -50,7 +50,8 @@ report viewer reads from *--results-dir* to render per-test summaries.
 *--artifact-dir* _DIR_
 	Directory in which submitted tests may create files, which is created if
 	necessary. The _control_trace_ of a test is then the name of a new file
-	in it. Without this option, tests that have one are refused.
+	in it. Without this option, tests that have one are refused. Event logs
+	are written by the agents, each to its own *--artifact-dir*.
 
 *--no-submitted-metrics-url*
 	Refuse tests that have an _external_metrics_url_. The leader would poll
@@ -131,8 +132,9 @@ if only some of them are given.
 # EXTERNAL METRICS
 
 *--external-metrics-url* _URL_
-	Optional URL to poll for external metrics during tests that do not have
-	an _external_metrics_url_ of their own.
+	URL (http or https) to poll for external metrics during tests that do not
+	have an _external_metrics_url_ of their own. Requires
+	*--external-metrics-field*.
 
 *--external-metrics-field* _FIELD_
 	JSON field name to extract from *--external-metrics-url* responses.
@@ -142,13 +144,9 @@ if only some of them are given.
 The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 
 - *POST /tests* -- submit a new test specification (JSON). Required are
-  _targets_, _duration_ and _rate_. Unknown fields are errors. Among the optional fields are _timeout_,
-  _drain_timeout_, _max_in_flight_, _max_requests_, _autostop_threshold_,
-  _external_metrics_url_ with _external_metrics_field_, and
-  _response_signal_headers_. _max_requests_ and the other limits for the whole
-  test are checked whenever the agents have reported, which is once per control
-  interval and at least every 3 seconds. Until then the load goes on, so the
-  result can have more requests than _max_requests_.
+  _targets_, _duration_ and _rate_. Everything that *netanvil-cli-leader*(1) can
+  do has a field. Unknown fields are errors, as are options that have no effect on
+  the test. See *TEST SPECIFICATION*.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.
@@ -156,7 +154,9 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   test that failed, _error_ says why, for example which agent rejected it.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
-  cancelled or during which an agent failed. It has the state of each agent.
+  cancelled or during which an agent failed. It has the state of each agent,
+  and in _verdict_ whether the test has passed its _criteria_. A test that did
+  not is _completed_ nevertheless.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
   _Unreachable_ as _state_.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
@@ -164,6 +164,52 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 
 See the *netanvil-distributed* crate source for the authoritative endpoint list and
 request/response schemas.
+
+# TEST SPECIFICATION
+
+Durations are text, such as _"30s"_. The names of most fields correspond to those
+of options:
+
+[[ *Field*
+:- *Option*
+|  _targets_, _plugin_, _num_cores_, _scheduler_
+:  *--url*, *--plugin*, *--cores*, *--scheduler*
+|  _rate_, _control_interval_
+:  those of *netanvil-rate-control*(7)
+|  _method_, _headers_, _body_
+:  *--method*, *--header*, *--payload*. The body is text, or _{"base64": "..."}_
+|  _error_status_threshold_, _tracked_response_headers_, _md5_check_enabled_
+:  *--error-threshold*, *--track-header*, *--check-md5*
+|  _protocol_
+:  the options for TCP, UDP, DNS and Redis. Required for these targets
+|  _http_version_, _connection_policy_, _bandwidth_limit_bps_
+:  *--http-version*, *--connection-policy*, *--bandwidth*
+|  _timeout_, _connect_timeout_, _max_connections_, _max_in_flight_, _dns_mode_
+:  the same
+|  _tls_client_
+:  *--target-\**. Certificates and keys are PEM text, not paths
+|  _criteria_, _warmup_duration_
+:  *--require*, *--warmup*
+|  _max_requests_, _autostop_threshold_, _refusestop_threshold_, _target_bytes_
+:  *--max-requests*, *--max-errors*, *--max-refused*, *--max-bytes*
+|  _drain_timeout_, _graceful_shutdown_
+:  *--drain-timeout*. _false_ is the same as _"0s"_
+|  _external_metrics_url_, _external_metrics_field_, _response_signal_headers_
+:  *--external-metrics-url*, *--external-metrics-field*, *--response-signal*
+|  _event_log_, _control_trace_, _health_sample_rate_
+:  *--event-log-dir*, *--control-trace*, *--health-sample-rate*
+
+_max_requests_ and the other limits for the whole test are checked whenever the
+agents have reported, which is once per control interval and at least every 3
+seconds. Until then the load goes on, so the result can have more requests than
+_max_requests_.
+
+Passwords for Redis, private keys in _tls_client_, and an
+_external_metrics_url_ with a password are only kept in memory. What is stored and
+returned has _[not stored]_ in their place. If the daemon is restarted while such
+a test is queued, the test fails and has to be submitted again. _headers_ and
+_body_ are stored as they are, even if they contain credentials. A test with a
+private key only runs if the daemon has certificates for the agents.
 
 # ENVIRONMENT
 
@@ -187,7 +233,7 @@ Production deployment with mTLS to agents and dedicated metrics port:
 
 Submit a test via curl:
 
-	curl -X POST http://localhost:8080/tests -H "Authorization: Bearer $(cat api.token)" -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}}'
+	curl -X POST http://localhost:8080/tests -H "Authorization: Bearer $(cat api.token)" -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
 
 # SEE ALSO
 

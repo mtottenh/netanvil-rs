@@ -479,12 +479,12 @@ which does not compile if one is added without a decision.
 
 | Field | On an agent | On a leader |
 |-------|-------------|-------------|
-| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Not in `TestSpec` |
+| `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Only a name; the agents create it |
 | `control_trace` | Name of a new file in `--artifact-dir`, likewise | The same |
-| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | Not in `TestSpec`, which is stored |
+| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
 | `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |
-| `targets`, `method`, `headers`, `protocol` | Sent to the target, never opened as a file | Passed on |
+| `targets`, `method`, `headers`, `body`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
 
 Fields that do not exist are errors, in a `TestSpec` as well as in a `TestConfig`.
@@ -495,6 +495,12 @@ target unless the connection to its agents is encrypted. Other credentials,
 because most tests with such a header would otherwise not run in a private
 network. Without TLS, whoever can listen there can read them. A token does not
 change that.
+
+**Secrets on the disk of the leader.** Redis passwords, private keys and an
+`external_metrics_url` with a password are only in the memory of the daemon. The
+stored test, which the API also returns, has `[not stored]` in their place.
+Headers and bodies are stored, since they usually are what makes a test
+understandable later. The files are only readable for the user of the daemon.
 
 A name has only letters, digits, `.`, `_` and `-`, and does not begin with a dot.
 The file or directory must not exist, not even as a symbolic link, and is created

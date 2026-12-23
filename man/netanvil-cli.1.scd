@@ -54,18 +54,49 @@ Four operational modes are exposed as subcommands:
 
 # ENVIRONMENT
 
+*NETANVIL_REDIS_PASSWORD*
+	Password for Redis targets, unless *--redis-password-file* is given. All
+	child processes inherit it, so prefer the file.
+
 *RUST_LOG*
 	Controls log verbosity via the tracing-subscriber crate. Takes
 	precedence over *--debug*. Examples: *RUST_LOG=info*,
 	*RUST_LOG=netanvil_core=debug,netanvil_http=info*.
 
+# RESULTS
+
+*test* and *leader* write the result to stdout, and everything else, such as the
+log and the progress, to stderr. With *--output json*, stdout has exactly one JSON
+document, also if the arguments are wrong or the test cannot run. In addition to
+the measurements it has:
+
+*verdict*
+	Whether the test has _passed_, and the _criteria_ with the measured
+	_actual_ values. Missing if there is no result.
+
+*error*
+	Why the test could not be started or completed. Missing if it was.
+
+A process that is ended by a signal writes nothing.
+
 # EXIT STATUS
 
 *0*
-	Test completed successfully.
+	The test was completed and met all criteria. The other commands ended
+	normally.
 
 *1*
-	Configuration error, I/O failure, or test aborted.
+	The test could not be started or completed, or the result could not be
+	written. If there is a result, it is not that of the test that was asked
+	for, for example because an agent was lost.
+
+*2*
+	The arguments or the configuration are wrong. Nothing was sent to the
+	target.
+
+*3*
+	The test was completed, but did not meet a criterion of *--require*, or not
+	a single request succeeded.
 
 # CONCEPTS
 

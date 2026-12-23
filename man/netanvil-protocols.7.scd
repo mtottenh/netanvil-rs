@@ -25,7 +25,9 @@ Multiple *--url* arguments select round-robin across targets.
 # HTTP OPTIONS
 
 *--method* _METHOD_
-	HTTP method: _GET_, _POST_, _PUT_, _DELETE_, etc. Default: _GET_.
+	HTTP method: _GET_, _POST_, _PUT_, _DELETE_, etc. Default: _GET_. Methods
+	are case-sensitive, so these have to be in upper case. Any other name is
+	sent as it is.
 
 *--http-version* _VERSION_
 	_1.1_ (default), _2_ (h2 over TLS), _2c_ (h2 cleartext), or _auto_ (ALPN
@@ -66,6 +68,16 @@ Multiple *--url* arguments select round-robin across targets.
 	real server-side backpressure. Accepts human-friendly values
 	(_56k_, _384k_, _1m_, _10m_) or raw bps (_56000_).
 
+*--payload* _TEXT_, *--payload-hex* _HEX_, *--payload-file* _PATH_
+	Body of every request. The text is sent as it is. Set the Content-Type
+	with *-H*. Not together with a plugin.
+
+*--track-header* _NAME_ (repeatable)
+	Count how often each value of this response header occurs.
+
+*--check-md5*
+	Compare the body of each response with its Content-MD5 header.
+
 *--timeout* _DURATION_
 	Per-request timeout. Default: _30s_.
 
@@ -98,6 +110,12 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--target-insecure*
 	Do not verify certificates.
+
+*--target-ciphers* _LIST_
+	Cipher suites to offer, in OpenSSL syntax.
+
+*--target-no-resumption*
+	Make a full handshake for every connection.
 
 The *--target-* files are read by the command that starts the test and sent to
 the agents with it. A leader refuses to send a private key to agents over
@@ -141,26 +159,32 @@ by *netanvil-test-server*(1).
 
 *rr*
 	Request-response mode: send request, read response of a potentially
-	different size. Requires *--request-size* and *--response-size*.
+	different size. See *--request-size* and *--response-size*.
+
+*crr*
+	Like *rr*, with a new connection for each request.
 
 *stream*
-	Write-only: continuously send *--chunk-size* chunks. Measures outbound
+	Write-only: each request sends *--request-size* bytes. Measures outbound
 	throughput.
 
 *maerts*
-	Read-only (reverse of stream): continuously read chunks from the server.
+	Read-only (reverse of stream): each request reads *--response-size*
+	bytes.
 
 *bidir*
 	Concurrent read and write.
 
 ## TCP-specific flags
 
-*--chunk-size* _BYTES_
-	Chunk size for *stream*/*maerts*/*bidir* modes. Default: _65536_.
+*--request-size* _SPEC_
+	Bytes to send per request, in all modes but *echo* and *maerts*. See
+	*SIZE DISTRIBUTIONS* below. Default: the size of the payload, or _65535_
+	for *stream* and *bidir* without a payload.
 
-*--request-size* _SPEC_, *--response-size* _SPEC_
-	Payload size distribution for *rr*, *source*, and *bidir* modes. See
-	*SIZE DISTRIBUTIONS* below.
+*--response-size* _SPEC_
+	Bytes to receive per request, in all modes but *echo* and *stream*.
+	Default: the request size, or _65535_ for *maerts*.
 
 *--no-response*
 	Fire-and-forget: don't wait for a response. Useful for UDP or TCP write
@@ -185,18 +209,44 @@ DNS targets (_dns://HOST:PORT_) issue DNS queries and measure response time.
 
 *--dns-domains* _LIST_
 	Comma-separated list of domain names to query. Queries are issued
-	round-robin across the list.
+	round-robin across the list. Default: _example.com_.
 
 *--dns-query-type* _TYPE_
 	Query type: _A_, _AAAA_, _MX_, _CNAME_, _TXT_, _NS_, _SOA_, _PTR_,
 	_SRV_, or _ANY_. Default: _A_.
 
+*--dns-no-recursion*
+	Do not set the flag that asks the server to query others (RD).
+
+# REDIS OPTIONS
+
+Redis targets (_redis://HOST:PORT_) are sent one command per request.
+
+*--redis-command* _NAME_
+	The command. Default: _PING_.
+
+*--redis-arg* _ARG_ (repeatable)
+	An argument of the command. *--redis-command* _SET_ *--redis-arg* _key_
+	*--redis-arg* _"a value"_ sends a command with two arguments.
+
+*--redis-db* _N_
+	Database to select on each connection.
+
+*--redis-password-file* _PATH_
+	File with the password (AUTH). Without this option, the environment
+	variable _NETANVIL_REDIS_PASSWORD_ is used if it is set. There is no
+	option for the password itself, because other users of the machine could
+	see it. A leader sends it to its agents, unencrypted unless mTLS is used.
+	It is neither logged nor stored.
+
 # PAYLOADS
 
-TCP and UDP protocols accept exactly one of the following payload sources:
+TCP and UDP accept one of the following payload sources. For HTTP, they give the
+body of the requests.
 
 *--payload* _STRING_
-	UTF-8 string payload, sent verbatim.
+	UTF-8 string payload. For TCP and UDP, _\\r_, _\\n_ and _\\t_ stand for
+	control characters.
 
 *--payload-hex* _HEX_
 	Hex-encoded bytes, e.g. _deadbeef_ for the four bytes 0xDE 0xAD 0xBE

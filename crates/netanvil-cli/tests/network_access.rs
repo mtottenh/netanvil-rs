@@ -1000,6 +1000,102 @@ fn an_agent_uses_the_certificates_in_a_test() {
     assert!(answers.load(Ordering::SeqCst) > before + 30, "{said}");
 }
 
+/// The key only gets to the agents, and nobody finds it on the leader.
+#[test]
+fn a_submitted_test_can_have_certificates_for_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(gen_certs(dir.path(), &[], &[]).status.success());
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
+    let files = |who: &str| {
+        let (cert, key) = (path(&format!("{who}.crt")), path(&format!("{who}.key")));
+        let ca = path("ca.crt");
+        ["--tls-ca", &ca, "--tls-cert", &cert, "--tls-key", &key].map(str::to_owned)
+    };
+    let (target, answers) = https_server(&TlsConfig {
+        ca_cert: path("ca.crt"),
+        cert: path("agent-localhost.crt"),
+        key: path("agent-localhost.key"),
+    });
+    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+    let agent = Running::start(command(&args).args(files("agent-localhost")));
+    let worker = agent.addr("agent").replace("127.0.0.1", "localhost");
+
+    let results = path("results");
+    let leader = |tls: &[String]| {
+        let args = ["leader-server", "--workers", &worker, "--results-dir"];
+        let more = [&results, "--listen", "127.0.0.1:0"];
+        let leader = Running::start(command(&args).args(more).args(tls));
+        let addr = leader.addr("leader API");
+        (leader, addr)
+    };
+    let key = read("leader.key");
+    let secret = &key.lines().nth(2).unwrap()[..24];
+    let test = json!({
+        "targets": [format!("https://localhost:{}/", target.port())],
+        "duration": "1s",
+        "rate": {"type": "Static", "rps": 50.0},
+        "num_cores": 1,
+        "tracked_response_headers": ["X-Cache"],
+        "md5_check_enabled": true,
+        "tls_client": {
+            "ca_cert": read("ca.crt"),
+            "client_cert": read("leader.crt"),
+            "client_key": key,
+        },
+    });
+    let run = |addr: &str| {
+        let (status, answer) = post(addr, "/tests", EXAMPLE, &test);
+        assert_eq!(status, 200, "{answer}");
+        let id = answer["test"]["id"].as_str().unwrap().to_owned();
+        let started = Instant::now();
+        loop {
+            let info = client().get(format!("http://{addr}/tests/{id}")).send();
+            let info = info.unwrap().text().unwrap();
+            assert!(!info.contains(secret), "{info}");
+            let info: Value = serde_json::from_str(&info).unwrap();
+            if ["completed", "failed"].contains(&info["status"].as_str().unwrap()) {
+                break info;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{info}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let (daemon, addr) = leader(&files("leader"));
+    let info = run(&addr);
+    assert_eq!(info["status"], "completed", "{info}");
+    let url = format!(
+        "http://{addr}/tests/{}/result",
+        info["id"].as_str().unwrap()
+    );
+    let answer: Value = client().get(url).send().unwrap().json().unwrap();
+    let result = &answer["result"];
+    assert_eq!(result["total_errors"], 0, "{answer}");
+    assert_eq!(result["verdict"]["passed"], true, "{result}");
+    let answered = answers.load(Ordering::SeqCst);
+    assert!(answered > 30);
+    assert!(!daemon.log().contains(secret) && !agent.log().contains(secret));
+    drop(daemon);
+
+    // Not without encryption.
+    let (daemon, addr) = leader(&[]);
+    let info = run(&addr);
+    assert_eq!(info["status"], "failed", "{info}");
+    let error = info["error"].as_str().unwrap();
+    assert!(error.contains("unencrypted"), "{error}");
+    assert_eq!(answers.load(Ordering::SeqCst), answered);
+    drop(daemon);
+
+    let mut stored = 0;
+    for file in std::fs::read_dir(&results).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        stored += usize::from(text.contains("[not stored]"));
+    }
+    assert_eq!(stored, 2);
+}
+
 const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
 
 /// Run it for a directory.

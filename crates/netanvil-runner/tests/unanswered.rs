@@ -256,6 +256,7 @@ fn timeouts_with_an_explanation_have_no_latency() {
 #[test]
 fn connections_to_removed_targets_are_closed_during_the_test() {
     let closed_at = Arc::new(Mutex::new(None));
+    let (reached, was_reached) = std::sync::mpsc::channel();
     let removed = {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -265,6 +266,7 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
             let mut buf = [0; 512];
             while let Ok(n @ 1..) = stream.read(&mut buf) {
                 let _ = stream.write_all(&buf[..n]);
+                let _ = reached.send(());
             }
             *closed_at.lock().unwrap() = Some(Instant::now());
         });
@@ -278,7 +280,8 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
     let updates = std::thread::spawn({
         let kept = kept.addr.to_string();
         move || {
-            std::thread::sleep(Duration::from_millis(500));
+            // The start can take a while on a busy machine.
+            was_reached.recv().unwrap();
             let targets = Targets::resolve(vec![kept], Protocol::Tcp).unwrap();
             tx.send(WorkerCommand::UpdateTargets(targets)).unwrap();
         }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::run_test;
-use netanvil_http::HttpExecutor;
+use netanvil_http::{HttpConfig, HttpExecutor};
 use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
 
 fn start_port_tracking_server() -> (SocketAddr, Arc<Mutex<HashSet<u16>>>) {
@@ -77,10 +77,11 @@ fn always_new_policy_creates_many_connections() {
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
-    .unwrap();
+    let http = HttpConfig {
+        connection_policy: config.connections.connection_policy.clone(),
+        ..Default::default()
+    };
+    let result = run_test(config, move |_| HttpExecutor::with_config(http.clone())).unwrap();
 
     let unique_ports = ports.lock().unwrap().len();
     let total_requests = result.total_requests;
@@ -113,10 +114,11 @@ fn keepalive_policy_reuses_connections() {
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
-    .unwrap();
+    let http = HttpConfig {
+        connection_policy: config.connections.connection_policy.clone(),
+        ..Default::default()
+    };
+    let result = run_test(config, move |_| HttpExecutor::with_config(http.clone())).unwrap();
 
     let unique_ports = ports.lock().unwrap().len();
     let total_requests = result.total_requests;
@@ -151,10 +153,11 @@ fn mixed_policy_produces_both_new_and_reused_connections() {
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
-    .unwrap();
+    let http = HttpConfig {
+        connection_policy: config.connections.connection_policy.clone(),
+        ..Default::default()
+    };
+    let result = run_test(config, move |_| HttpExecutor::with_config(http.clone())).unwrap();
 
     let unique_ports = ports.lock().unwrap().len();
     let total_requests = result.total_requests;

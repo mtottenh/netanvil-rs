@@ -6,8 +6,8 @@ The `netanvil-metrics` crate provides high-performance, lock-free metrics collec
 
 ## Related Design Documents
 
-- [Metrics Registry Design](../../section-2-10-metrics-registry.md) - Complete metrics architecture
-- [Architecture Overview](../../section-1-architecture.md) - Lock-free design principles
+- [Metrics Registry Design](../../design/section-2-10-metrics-registry.md) - Complete metrics architecture
+- [Architecture Overview](../../design/section-1-architecture.md) - Lock-free design principles
 
 ## Key Components
 

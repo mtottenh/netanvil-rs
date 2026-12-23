@@ -47,9 +47,12 @@ fn overload_drops(server: std::net::SocketAddr) -> u64 {
 /// that a late reply is not mistaken for a lost one.
 const OVERLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Assert that hardly any request failed other than by [`overload_drops`].
+/// Assert that hardly any reply is missing other than by [`overload_drops`].
 ///
-/// Drops explain errors, but a server that stopped reading drops everything.
+/// Counts datagrams rather than failed requests: a request whose reply went
+/// missing shortly before the end of the test never fails.
+///
+/// Drops explain anything, but a server that stopped reading drops everything.
 /// So at least `min_answered` requests must have been answered whatever the
 /// reason, and the server must still answer when the load is over.
 fn assert_only_overload_loss(
@@ -58,14 +61,17 @@ fn assert_only_overload_loss(
     min_answered: u64,
 ) {
     let drops = overload_drops(server);
-    let unexplained = result.total_errors.saturating_sub(drops);
+    let (sent, answered) = (result.packets_sent, result.packets_received);
     assert!(
-        (unexplained as f64) < result.total_requests as f64 * 0.01,
-        "{} of {} requests failed, but the server only missed {drops} datagrams",
-        result.total_errors,
-        result.total_requests
+        (answered + drops) as f64 >= sent as f64 * 0.99,
+        "{answered} of {sent} datagrams were answered, but the server only missed {drops}"
     );
-    let answered = result.total_requests - result.total_errors;
+    assert!(
+        result.total_errors <= sent - answered,
+        "{} requests failed, but only {} datagrams got no reply",
+        result.total_errors,
+        sent - answered
+    );
     assert!(
         answered >= min_answered,
         "only {answered} requests were answered, expected {min_answered}; \
@@ -658,6 +664,7 @@ fn test_udp_small_packet_flood() {
 /// Validates that server-generated write buffers contain non-zero data
 /// (PRNG fill is working, not sending all-zeros).
 #[compio::test]
+#[serial_test::serial]
 async fn test_response_data_has_entropy() {
     use compio::buf::BufResult;
     use compio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1551,6 +1558,7 @@ fn build_udp_protocol_header(
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_rr_unconnected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1576,6 +1584,7 @@ async fn test_udp_rr_unconnected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_rr_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1628,6 +1637,7 @@ async fn test_udp_rr_connected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_sink_unconnected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1651,6 +1661,7 @@ async fn test_udp_sink_unconnected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_sink_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1694,6 +1705,7 @@ async fn test_udp_sink_connected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_source_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1734,6 +1746,7 @@ async fn test_udp_source_connected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_source_unconnected_rejected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1758,6 +1771,7 @@ async fn test_udp_source_unconnected_rejected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_bidir_connected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1812,6 +1826,7 @@ async fn test_udp_bidir_connected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_bidir_unconnected_rejected() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1834,6 +1849,7 @@ async fn test_udp_bidir_unconnected_rejected() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_echo_fallback() {
     use compio::buf::BufResult;
 
@@ -1859,6 +1875,7 @@ async fn test_udp_echo_fallback() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_rr_error_injection() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;
@@ -1893,6 +1910,7 @@ async fn test_udp_rr_error_injection() {
 }
 
 #[compio::test]
+#[serial_test::serial]
 async fn test_udp_crr_treated_as_rr() {
     use compio::buf::BufResult;
     use netanvil_test_servers::protocol;

@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_runner::Hooks;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
@@ -306,16 +307,38 @@ fn a_test_abandoned_while_its_workers_load_is_stopped() {
     server.set_start_timeout(Duration::from_millis(2300));
     let agent = Agent::serve(server);
     let target = recording::http();
-    let (status, error) = agent.start_test(&slow_plugin(&target, 2.0));
-    assert_eq!(status, 500);
-    assert!(error.contains("timed out"), "{error}");
-    // The worker needs almost two seconds more.
-    let failed = Instant::now();
-    wait_until("the node is free", || agent.is_idle());
-    assert!(failed.elapsed() < Duration::from_secs(1), "not stopped");
+    let abandon = || {
+        let (status, error) = agent.start_test(&slow_plugin(&target, 2.0));
+        assert_eq!(status, 500);
+        assert!(error.contains("timed out"), "{error}");
+        // The worker needs almost two seconds more.
+        let failed = Instant::now();
+        wait_until("the node is free", || agent.is_idle());
+        assert!(failed.elapsed() < Duration::from_secs(1), "not stopped");
+    };
+    abandon();
     let result = agent.get("/test/result");
     assert!(result["error"].as_str().unwrap().contains("timed out"));
-    std::thread::sleep(Duration::from_secs(3));
+
+    // The next test waits until the worker has ended.
+    let next = recording::http();
+    let next = config("http", &next, None);
+    assert_eq!(agent.start_test(&next), (200, "".into()));
+    agent.finish();
+    abandon();
+    let test = TestRef {
+        test_id: "test".into(),
+        leader_id: "leader".into(),
+    };
+    let request = PrepareRequest {
+        protocol_version: PROTOCOL_VERSION,
+        release: RELEASE.into(),
+        test,
+        lease_ms: 5000,
+        config: next,
+    };
+    let reply = agent.send("POST", "/cluster/prepare", &request);
+    assert_eq!(reply, (200, "".into()));
     assert!(target.requests().is_empty());
 }
 

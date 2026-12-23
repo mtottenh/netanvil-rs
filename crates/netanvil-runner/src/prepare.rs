@@ -46,7 +46,7 @@ pub fn prepare(config: TestConfig) -> Result<PreparedTest> {
 }
 
 fn assemble_for_protocol(config: TestConfig) -> Result<PreparedTest> {
-    let timeout = config.connections.request_timeout;
+    let timeout = config.request_timeout();
     match config.protocol.clone() {
         None => prepare_http(config),
         Some(ProtocolConfig::Tcp(tcp)) => {
@@ -255,7 +255,7 @@ fn prepare_http(config: TestConfig) -> Result<PreparedTest> {
 
     let connections = &config.connections;
     let executors = HttpExecutorFactory::new(HttpConfig {
-        request_timeout: connections.request_timeout,
+        request_timeout: config.request_timeout(),
         connect_timeout: connections.connect_timeout,
         max_connections: connections.max_connections_per_core.unwrap_or(0),
         abandon_connections: matches!(connections.connection_policy, ConnectionPolicy::NoReuse),

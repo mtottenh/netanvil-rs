@@ -215,6 +215,28 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     assert!(!server.requests().is_empty());
 }
 
+/// The default of the protocol, not the 30 seconds of others: with those, the
+/// requests would be abandoned after the longest default drain of 10 seconds.
+#[test]
+fn lost_datagrams_time_out_without_a_configured_timeout() {
+    let agent = Agent::start();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let test = TestConfig {
+        targets: vec![format!("udp://{}", silent.local_addr().unwrap())],
+        rate: RateConfig::Static { rps: 10.0 },
+        duration: Duration::from_millis(500),
+        num_cores: 1,
+        protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
+            payload: b"ping".to_vec(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    let result = agent.finish();
+    assert_eq!(result["timeouts"], 5, "{result}");
+}
+
 /// A test whose plugin takes `seconds` of CPU time to load.
 fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
     let script = format!(

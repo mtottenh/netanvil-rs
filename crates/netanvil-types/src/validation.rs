@@ -223,7 +223,7 @@ impl TestConfig {
 
     fn validate_connections(&self) -> Result<()> {
         let c = &self.connections;
-        check_duration("connections.request_timeout", c.request_timeout)?;
+        check_duration("connections.request_timeout", self.request_timeout())?;
         check_duration("connections.connect_timeout", c.connect_timeout)?;
         if let ConnectionPolicy::Mixed {
             persistent_ratio,
@@ -658,7 +658,7 @@ mod tests {
             "control_interval",
         );
         rejects(
-            with(|c| c.connections.request_timeout = Duration::ZERO),
+            with(|c| c.connections.request_timeout = Some(Duration::ZERO)),
             "request_timeout",
         );
         rejects(

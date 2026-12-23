@@ -567,6 +567,13 @@ impl TestConfig {
         }
     }
 
+    /// Limit on a whole request: what was configured, or else the default of the
+    /// protocol.
+    pub fn request_timeout(&self) -> Duration {
+        let default = || self.protocol_kind().default_request_timeout();
+        self.connections.request_timeout.unwrap_or_else(default)
+    }
+
     /// How long workers wait for in-flight requests at the end of the test.
     ///
     /// By default just over the request timeout, so that every request gets
@@ -579,7 +586,7 @@ impl TestConfig {
         if !self.graceful_shutdown {
             return Duration::ZERO;
         }
-        let default = self.connections.request_timeout.saturating_add(MARGIN);
+        let default = self.request_timeout().saturating_add(MARGIN);
         self.drain_timeout
             .unwrap_or(default.min(MAX_DEFAULT))
             .min(MAX)
@@ -719,8 +726,10 @@ pub struct ConnectionConfig {
     /// Limit on opening an HTTP connection: name resolution, TCP connect and
     /// TLS handshake together. The request timeout applies as well.
     pub connect_timeout: Duration,
-    /// Per-request timeout
-    pub request_timeout: Duration,
+    /// Limit on a whole request. `None` is the default of the protocol, see
+    /// [`TestConfig::request_timeout`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout: Option<Duration>,
     /// Connection lifecycle policy
     pub connection_policy: ConnectionPolicy,
     /// Which addresses of an HTTP target to connect to, and in which order.
@@ -826,7 +835,7 @@ impl Default for ConnectionConfig {
         Self {
             max_connections_per_core: None,
             connect_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(30),
+            request_timeout: None,
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,
             max_in_flight_per_core: InFlightCap::Auto,
@@ -1945,15 +1954,42 @@ mod tests {
         assert_eq!(InFlightCap::from(7).resolve(None, timeout, 2), Some(7));
     }
 
+    /// Also in a configuration that was not made from arguments or a `TestSpec`.
+    #[test]
+    fn the_default_request_timeout_depends_on_the_protocol() {
+        let timeout = |protocol: Option<ProtocolConfig>, connections: serde_json::Value| {
+            let mut config = serde_json::to_value(TestConfig::default()).unwrap();
+            assert_eq!(config["connections"].get("request_timeout"), None);
+            config["protocol"] = serde_json::to_value(protocol).unwrap();
+            let own = config["connections"].as_object_mut().unwrap();
+            own.extend(connections.as_object().unwrap().clone());
+            let config: TestConfig = serde_json::from_value(config).unwrap();
+            config.request_timeout().as_secs()
+        };
+        let none = serde_json::json!({});
+        let udp = || Some(ProtocolConfig::Udp(Default::default()));
+        for (protocol, seconds) in [
+            (None, 30),
+            (Some(ProtocolConfig::Tcp(Default::default())), 30),
+            (Some(ProtocolConfig::Redis(Default::default())), 30),
+            (udp(), 5),
+            (Some(ProtocolConfig::Dns(Default::default())), 5),
+        ] {
+            assert_eq!(timeout(protocol, none.clone()), seconds);
+        }
+        let explicit = serde_json::json!({ "request_timeout": Duration::from_secs(30) });
+        assert_eq!(timeout(udp(), explicit), 30);
+    }
+
     #[test]
     fn drain_timeout_follows_the_request_timeout_up_to_a_cap() {
         let mut config = TestConfig::default();
-        config.connections.request_timeout = Duration::from_secs(2);
+        config.connections.request_timeout = Some(Duration::from_secs(2));
         assert_eq!(
             config.effective_drain_timeout(),
             Duration::from_millis(2250)
         );
-        config.connections.request_timeout = Duration::from_secs(60);
+        config.connections.request_timeout = Some(Duration::from_secs(60));
         assert_eq!(config.effective_drain_timeout(), Duration::from_secs(10));
         config.drain_timeout = Some(Duration::from_secs(45));
         assert_eq!(config.effective_drain_timeout(), Duration::from_secs(45));

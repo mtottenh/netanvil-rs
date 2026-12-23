@@ -132,7 +132,7 @@ fn with_api_test(
         rate: RateConfig::Static { rps },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -242,7 +242,7 @@ fn post_stop_terminates_test_early() {
         rate: RateConfig::Static { rps: 50.0 },
         num_cores: 1,
         connections: ConnectionConfig {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),

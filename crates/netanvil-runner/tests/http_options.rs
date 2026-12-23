@@ -189,7 +189,7 @@ fn connection_options_take_effect() {
         &format!("http://{silent_addr}/"),
         ConnectionConfig {
             max_connections_per_core: Some(1),
-            request_timeout: Duration::from_millis(400),
+            request_timeout: Some(Duration::from_millis(400)),
             ..Default::default()
         },
     ));

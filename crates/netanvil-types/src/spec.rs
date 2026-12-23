@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     without_values, BoundsConfig, ConnectionConfig, ConnectionPolicy, ConstraintConfig,
     CooldownPolicyConfig, DnsMode, EventLogOutput, FloorPolicyConfig, GainsConfig, HttpVersion,
-    InFlightCap, IncreasePolicyConfig, PluginConfig, Protocol, ProtocolConfig,
-    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
-    SchedulerConfig, SetpointConstraintConfig, TestConfig, TlsClientConfig, WarmupConfig,
+    InFlightCap, IncreasePolicyConfig, PluginConfig, ProtocolConfig, RateChangeLimitsConfig,
+    RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, TestConfig, TlsClientConfig, WarmupConfig,
 };
 use crate::criteria::Criterion;
 use crate::parse::parse_duration;
@@ -492,15 +492,6 @@ impl TestSpec {
         let rate = convert_rate(rate)?;
         rate.validate().map_err(|e| SpecError(e.to_string()))?;
         let default = ConnectionConfig::default();
-        let request_timeout = match timeout {
-            Some(timeout) => parse("timeout", timeout)?,
-            None => {
-                let explicit = protocol.as_ref().map(ProtocolConfig::kind);
-                let implied = || Some(Protocol::from_target(targets.first()?));
-                let protocol = explicit.or_else(implied).unwrap_or(Protocol::Http);
-                protocol.default_request_timeout()
-            }
-        };
         Ok(TestConfig {
             targets,
             method,
@@ -514,7 +505,7 @@ impl TestSpec {
                 max_connections_per_core: max_connections,
                 connect_timeout: optional("connect_timeout", connect_timeout)?
                     .unwrap_or(default.connect_timeout),
-                request_timeout,
+                request_timeout: optional("timeout", timeout)?,
                 connection_policy: connection_policy.unwrap_or(default.connection_policy),
                 dns_mode,
                 max_in_flight_per_core: max_in_flight,
@@ -797,36 +788,6 @@ fn convert_gains_spec(spec: GainsSpecConfig) -> Result<GainsConfig, SpecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_timeout_depends_on_the_protocol() {
-        let timeout = |target: &str, more: serde_json::Value| {
-            let mut spec = serde_json::json!({
-                "targets": [target],
-                "duration": "10s",
-                "rate": { "type": "Static", "rps": 100.0 },
-            });
-            let more = more.as_object().unwrap().clone();
-            spec.as_object_mut().unwrap().extend(more);
-            let spec: TestSpec = serde_json::from_value(spec).unwrap();
-            spec.into_config()
-                .unwrap()
-                .connections
-                .request_timeout
-                .as_secs()
-        };
-        let none = || serde_json::json!({});
-        assert_eq!(timeout("http://localhost", none()), 30);
-        assert_eq!(timeout("tcp://localhost:1", none()), 30);
-        assert_eq!(timeout("udp://localhost:1", none()), 5);
-        assert_eq!(timeout("dns://localhost:1", none()), 5);
-        let explicit = serde_json::json!({ "timeout": "30s" });
-        assert_eq!(timeout("udp://localhost:1", explicit), 30);
-        // The section says it if the target does not.
-        let udp = ProtocolConfig::Udp(Default::default());
-        let udp = serde_json::json!({ "protocol": udp });
-        assert_eq!(timeout("localhost:1", udp), 5);
-    }
 
     /// As the last release has stored them, with all fields.
     #[test]
@@ -1158,7 +1119,7 @@ mod tests {
         };
         let config = spec.into_config().unwrap();
         assert_eq!(config.duration, Duration::from_secs(120));
-        assert_eq!(config.connections.request_timeout, Duration::from_secs(10));
+        assert_eq!(config.request_timeout(), Duration::from_secs(10));
         assert_eq!(config.method, "POST");
         assert_eq!(config.num_cores, 4);
         assert_eq!(config.error_status_threshold, 500);

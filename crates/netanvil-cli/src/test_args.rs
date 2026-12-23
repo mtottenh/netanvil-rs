@@ -1774,7 +1774,7 @@ mod tests {
 
     #[test]
     fn the_default_timeout_depends_on_the_protocol() {
-        let timeout = |args: &str| config(&format!("--url {args}")).connections.request_timeout;
+        let timeout = |args: &str| config(&format!("--url {args}")).request_timeout();
         for (args, seconds) in [
             ("http://a", 30),
             ("redis://a:1", 30),

@@ -1330,7 +1330,7 @@ fn control_timing(test: &TestConfig) -> netanvil_core::ControlTiming {
         // The latest window that an agent can report ended up to one interval
         // ago, and the one in which the rate changed shows the old rate in part.
         metrics_delay: REPORT_INTERVAL * 2,
-        request_timeout: test.connections.request_timeout,
+        request_timeout: test.request_timeout(),
         test_duration: test.duration,
     }
 }
@@ -1375,7 +1375,7 @@ mod tests {
             duration: Duration::from_secs(600),
             ..Default::default()
         };
-        test.connections.request_timeout = Duration::from_secs(7);
+        test.connections.request_timeout = Some(Duration::from_secs(7));
         let timing = control_timing(&test);
         assert_eq!(timing.control_interval, Duration::from_secs(5));
         // Agents measure once per second, whatever the control interval.

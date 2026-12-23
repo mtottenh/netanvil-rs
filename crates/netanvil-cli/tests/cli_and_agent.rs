@@ -30,11 +30,14 @@ fn start_agent() -> String {
     addr
 }
 
+/// The exit code if no request was answered.
+const NOT_PASSED: Option<i32> = Some(3);
+
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
         .args(args)
-        // The log goes to the same place as the results.
-        .env("RUST_LOG", "off")
+        .env_remove("RUST_LOG")
+        .env_remove("NETANVIL_REDIS_PASSWORD")
         .output()
         .unwrap()
 }
@@ -97,7 +100,7 @@ fn the_scheduler_argument_reaches_the_test() {
             .output()
             .unwrap();
         assert!(output.status.success());
-        let log = String::from_utf8_lossy(&output.stdout);
+        let log = String::from_utf8_lossy(&output.stderr);
         assert!(log.contains(&format!("scheduler={expected}")), "{log}");
     }
 }
@@ -108,14 +111,16 @@ fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
     let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let url = format!("udp://{}", server.local_addr().unwrap());
     let args = "--payload ping --rps 100 --duration 500ms --drain-timeout 300ms --cores 1";
-    let run = |output| {
-        let mut all = vec!["test", "--url", &url, "--output", output];
+    let run_as = |command: &[&str], output| {
+        let mut all = command.to_vec();
+        all.extend(["--url", &url, "--output", output]);
         all.extend(args.split(' '));
         let output = cli(&all);
-        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.status.code(), NOT_PASSED, "{output:?}");
         output
     };
-    let summary = String::from_utf8(run("text").stderr).unwrap();
+    let run = |output| run_as(&["test"], output);
+    let summary = String::from_utf8(run("text").stdout).unwrap();
     for expected in [
         "Abandoned:             50",
         "Packet loss:         100.00% (50 of 50 datagrams got no reply)",
@@ -126,6 +131,12 @@ fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
     assert_eq!(json["packets_lost"], 50);
     assert_eq!(json["packets_received"], 0);
     assert_eq!(json["abandoned_requests"], 50);
+
+    let agent = start_agent();
+    let leader = run_as(&["leader", "--workers", &agent], "text");
+    let summary = String::from_utf8(leader.stdout).unwrap();
+    let expected = "Packet loss:    100.00% (50 of 50 datagrams got no reply)";
+    assert!(summary.contains(expected), "no {expected:?} in {summary}");
 }
 
 /// The datagrams a server received, by sender.
@@ -195,14 +206,13 @@ fn moderate_loss_does_not_stop_a_udp_test() {
 }
 
 #[test]
-fn udp_options_reach_the_executor_directly_and_on_an_agent() {
+fn udp_options_reach_the_executor_directly_and_on_agents() {
     let _alone = alone();
     let agent = start_agent();
     let options = |matching, max_sockets| UdpProtocolConfig {
         payload: b"ping".to_vec(),
         matching,
         max_sockets,
-        loss_timeout: Duration::from_millis(300),
         ..Default::default()
     };
     let raw: &[&str] = &["--udp-max-sockets", "3", "--udp-loss-timeout", "300ms"];
@@ -210,7 +220,15 @@ fn udp_options_reach_the_executor_directly_and_on_an_agent() {
     for (args, options, sockets, prefix) in [
         // Plus those that one socket is given up for every 300 ms to see
         // whether the server is still silent: three or four in one second.
-        (raw, options(UdpMatching::Raw, Some(3)), 5..=7, 0),
+        (
+            raw,
+            UdpProtocolConfig {
+                loss_timeout: Duration::from_millis(300),
+                ..options(UdpMatching::Raw, Some(3))
+            },
+            5..=7,
+            0,
+        ),
         (sequenced, options(UdpMatching::Sequenced, None), 1..=1, 8),
     ] {
         let check = |seen: &Datagrams| {
@@ -220,14 +238,17 @@ fn udp_options_reach_the_executor_directly_and_on_an_agent() {
                 assert_eq!(&datagram[prefix..], b"ping", "{args:?}");
             }
         };
-        let (addr, seen) = silent_udp_server();
-        let url = format!("udp://{addr}");
-        let mut all = vec!["test", "--url", &url, "--payload", "ping", "--rps", "100"];
-        all.extend(["--duration", "1s", "--drain-timeout", "0s", "--cores", "1"]);
-        all.extend(args);
-        let output = cli(&all);
-        assert!(output.status.success(), "{output:?}");
-        check(&seen);
+        for command in [&["test"][..], &["leader", "--workers", &agent]] {
+            let (addr, seen) = silent_udp_server();
+            let url = format!("udp://{addr}");
+            let mut all = command.to_vec();
+            all.extend(["--url", &url, "--payload", "ping", "--rps", "100"]);
+            all.extend(["--duration", "1s", "--drain-timeout", "0s", "--cores", "1"]);
+            all.extend(args);
+            let output = cli(&all);
+            assert_eq!(output.status.code(), NOT_PASSED, "{output:?}");
+            check(&seen);
+        }
 
         let (addr, seen) = silent_udp_server();
         run_on_agent(
@@ -265,7 +286,7 @@ fn silent_tcp_servers(count: usize) -> (Vec<String>, Arc<AtomicUsize>) {
     (urls.collect(), accepted)
 }
 
-/// Run a test after `ulimit`.
+/// Run a test after `ulimit`, against a server that does not answer.
 fn cli_with_limit(ulimit: &str, args: &[&str]) {
     let output = Command::new("sh")
         .args(["-c", &format!("ulimit {ulimit} && exec \"$0\" \"$@\"")])
@@ -274,7 +295,7 @@ fn cli_with_limit(ulimit: &str, args: &[&str]) {
         .env("RUST_LOG", "off")
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), NOT_PASSED, "{output:?}");
 }
 
 #[test]
@@ -393,7 +414,9 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
         args.extend(extra);
         let output = cli(&args);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{extra:?}: {stderr}");
+        // The server does not speak HTTP/2, so no request succeeds.
+        let code = if extra.contains(&"2c") { 3 } else { 0 };
+        assert_eq!(output.status.code(), Some(code), "{extra:?}: {stderr}");
         let by_cli = observe(&by_cli);
 
         let by_agent = recording::http_with_headers();
@@ -454,7 +477,7 @@ fn a_distributed_test_that_agents_reject_fails_the_command() {
     let _alone = alone();
     let workers = format!("{},{}", start_agent(), start_agent());
     let mut args = vec!["leader", "--workers", &workers, "--duration", "5s"];
-    args.extend(["--url", "tcp://no-such-host.invalid:80"]);
+    args.extend(["--url", "tcp://no-such-host.invalid:80", "--payload", "x"]);
     let output = cli(&args);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -503,7 +526,8 @@ fn drain_and_in_flight_limits_reach_the_agents() {
         started.elapsed() < Duration::from_secs(8),
         "drained too long"
     );
-    assert!(output.status.success());
+    // No request succeeded.
+    assert_eq!(output.status.code(), Some(3));
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["abandoned_requests"], 7);
     assert!(result["in_flight_drops"].as_u64().unwrap() > 50, "{result}");
@@ -513,7 +537,7 @@ fn drain_and_in_flight_limits_reach_the_agents() {
     let output = cli(&args);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("invalid --drain-timeout"), "{stderr}");
+    assert!(stderr.contains("'--drain-timeout"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 

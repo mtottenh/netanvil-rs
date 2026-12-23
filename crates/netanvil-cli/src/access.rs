@@ -111,6 +111,15 @@ pub struct MetricsAccess {
 }
 
 impl MetricsAccess {
+    /// `port` is that of `--metrics-port`. Without one, a token has no effect.
+    pub fn check_used(&self, port: Option<u16>) -> Result<()> {
+        ensure!(
+            port.is_some() || self.metrics_token_file.is_none(),
+            "--metrics-token-file has no effect without --metrics-port"
+        );
+        Ok(())
+    }
+
     pub fn load(self) -> Result<Option<Token>> {
         token(self.metrics_token_file.as_deref(), METRICS_TOKEN)
     }
@@ -271,6 +280,16 @@ pub struct ApiToken {
 }
 
 impl ApiToken {
+    /// Without an API, a token has no effect.
+    pub fn check_unused(&self) -> Result<()> {
+        let is_given = self.api_token_file.is_some();
+        ensure!(
+            !is_given,
+            "--api-token-file has no effect without --api-port"
+        );
+        Ok(())
+    }
+
     pub fn load(self) -> Result<Option<Token>> {
         token(self.api_token_file.as_deref(), API_TOKEN)
     }

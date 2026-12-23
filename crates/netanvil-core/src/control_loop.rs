@@ -72,6 +72,13 @@ impl ControlLoop {
         }
     }
 
+    /// Complete what the controller has recorded about its decisions. Fails if
+    /// some of that is lost.
+    pub fn finish(&mut self) -> Result<(), String> {
+        let controller = self.controller.as_mut();
+        controller.map_or(Ok(()), |controller| controller.finish())
+    }
+
     /// Change a parameter of the controller.
     pub fn reconfigure(
         &mut self,
@@ -155,6 +162,9 @@ mod tests {
         fn resume_from(&mut self, rps: f64) {
             self.0 = rps;
         }
+        fn finish(&mut self) -> Result<(), String> {
+            Err("no space".into())
+        }
     }
 
     #[test]
@@ -173,6 +183,14 @@ mod tests {
         control.hold(HoldCommand::Hold(50.0));
         assert_eq!(control.update(None), 50.0);
         assert_eq!(control.view().unwrap().held_rps, Some(50.0));
+    }
+
+    #[test]
+    fn the_controller_can_say_that_its_record_is_incomplete() {
+        let mut control = ControlLoop::default();
+        assert_eq!(control.finish(), Ok(()), "it has not started");
+        control.start(Box::new(Counting(1.0)));
+        assert_eq!(control.finish(), Err("no space".into()));
     }
 
     #[test]

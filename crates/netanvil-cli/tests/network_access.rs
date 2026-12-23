@@ -46,12 +46,12 @@ impl Drop for Running {
 impl Running {
     fn start(command: &mut Command) -> Self {
         let mut process = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let log = Arc::new(Mutex::new(String::new()));
-        let (output, copy) = (process.stdout.take().unwrap(), log.clone());
+        let (output, copy) = (process.stderr.take().unwrap(), log.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 *copy.lock().unwrap() += &(line + "\n");
@@ -85,10 +85,17 @@ impl Running {
 /// Run a command that has to fail, and return what it says.
 fn failure(args: &[&str]) -> String {
     let mut process = command(args)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // The log goes there as well, and would fill the pipe.
+    let mut stderr = process.stderr.take().unwrap();
+    let said = std::thread::spawn(move || {
+        let mut said = String::new();
+        stderr.read_to_string(&mut said).unwrap();
+        said
+    });
     let started = Instant::now();
     let status = loop {
         if let Some(status) = process.try_wait().unwrap() {
@@ -100,10 +107,8 @@ fn failure(args: &[&str]) -> String {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let mut said = String::new();
-    process.stderr.unwrap().read_to_string(&mut said).unwrap();
     assert!(!status.success(), "{args:?} succeeded");
-    said
+    said.join().unwrap()
 }
 
 fn client() -> reqwest::blocking::Client {
@@ -406,8 +411,7 @@ fn a_leader_needs_the_token_of_its_agents() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{said}");
     assert!(!target.requests().is_empty());
-    let log = String::from_utf8_lossy(&output.stdout);
-    assert!(!log.contains(EXAMPLE), "{log}");
+    assert!(!said.contains(EXAMPLE), "{said}");
 }
 
 #[test]
@@ -423,6 +427,19 @@ fn a_metrics_port_only_has_metrics() {
     assert_eq!(get(&addr, "/info", Some(METRICS)), 404);
 }
 
+/// The others have no decisions to record in a control trace.
+fn adaptive_rate() -> Value {
+    json!({"Adaptive": {
+        "bounds": {"min_rps": 20.0, "max_rps": 50.0},
+        "constraints": [{
+            "type": "Threshold",
+            "id": "errors",
+            "metric": "ErrorRate",
+            "threshold": 50.0,
+        }],
+    }})
+}
+
 #[test]
 fn a_test_cannot_choose_files_of_an_agent() {
     let dir = tempfile::tempdir().unwrap();
@@ -432,17 +449,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
         targets: vec![format!("http://{}/", target.addr)],
         duration: Duration::from_millis(2500),
         control_interval: Duration::from_secs(1),
-        // The others have no decisions to record.
-        rate: serde_json::from_value(json!({"Adaptive": {
-            "bounds": {"min_rps": 20.0, "max_rps": 50.0},
-            "constraints": [{
-                "type": "Threshold",
-                "id": "errors",
-                "metric": "ErrorRate",
-                "threshold": 50.0,
-            }],
-        }}))
-        .unwrap(),
+        rate: serde_json::from_value(adaptive_rate()).unwrap(),
         num_cores: 1,
         event_log: event_log.map(|dir| EventLogOutput {
             output_dir: dir.into(),
@@ -465,6 +472,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
         }
     }
     let mut key = config(None, None);
+    key.targets = vec!["https://127.0.0.1:1/".into()];
     key.tls_client = Some(TlsClientConfig {
         ca_cert: Some(file(dir.path(), "ca.pem", "x")),
         ..Default::default()
@@ -513,21 +521,33 @@ fn a_test_cannot_choose_files_of_a_leader() {
     let artifacts = dir.path().join("artifacts");
     let outside = dir.path().join("outside");
     let outside = outside.to_str().unwrap();
-    let with = |field: &str, value: &str| {
+    let traced = |name: &str| {
         let mut spec = submission();
-        spec[field] = value.into();
+        // A submission has the same fields, but the type is one of them.
+        spec["rate"] = adaptive_rate()["Adaptive"].take();
+        spec["rate"]["type"] = "Adaptive".into();
+        spec["control_trace"] = name.into();
         spec
     };
     let refused = |addr: &str, spec: &Value| {
         let (status, answer) = post(addr, "/tests", EXAMPLE, spec);
-        assert!([200, 400].contains(&status), "{answer}");
-        status == 400
+        if status == 200 {
+            return false;
+        }
+        assert_eq!(status, 400, "{answer}");
+        // What is refused is the file or the URL, not anything else.
+        let error = answer["error"].as_str().unwrap();
+        let names = ["control_trace", "external_metrics_url"];
+        assert!(names.iter().any(|name| error.contains(name)), "{error}");
+        assert!(!error.contains("no effect"), "{error}");
+        true
     };
     let leader = Running::start(&mut command(&daemon(results, "0", &[])));
     let addr = leader.addr("leader API");
-    assert!(refused(&addr, &with("control_trace", outside)));
-    assert!(refused(&addr, &with("control_trace", "name")));
-    let mut metrics = with("external_metrics_url", "http://127.0.0.1:1/");
+    assert!(refused(&addr, &traced(outside)));
+    assert!(refused(&addr, &traced("name")));
+    let mut metrics = submission();
+    metrics["external_metrics_url"] = "http://127.0.0.1:1/".into();
     metrics["external_metrics_field"] = "load".into();
     assert!(!refused(&addr, &metrics));
     drop(leader);
@@ -541,9 +561,9 @@ fn a_test_cannot_choose_files_of_a_leader() {
     let addr = leader.addr("leader API");
     assert!(refused(&addr, &metrics));
     for bad in [outside, "../outside", ".."] {
-        assert!(refused(&addr, &with("control_trace", bad)));
+        assert!(refused(&addr, &traced(bad)));
     }
-    let named = with("control_trace", "trace.jsonl");
+    let named = traced("trace.jsonl");
     let (status, answer) = post(&addr, "/tests", EXAMPLE, &named);
     assert_eq!(status, 200, "{answer}");
     let started = Instant::now();
@@ -755,14 +775,17 @@ fn a_leader_cannot_choose_files_of_an_agent() {
         },
         lease_ms: 10_000,
         config: TestConfig {
-            targets: vec!["http://127.0.0.1:1/".into()],
+            targets: vec!["https://127.0.0.1:1/".into()],
             control_trace: Some("trace.jsonl".into()),
+            rate: serde_json::from_value(adaptive_rate()).unwrap(),
             ..Default::default()
         },
     };
     let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
     assert_eq!(status, 400, "{answer}");
-    assert!(answer["error"].as_str().unwrap().contains("control_trace"));
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("control_trace"), "{error}");
+    assert!(!error.contains("no effect"), "{error}");
     request.config.control_trace = None;
     let dir = tempfile::tempdir().unwrap();
     request.config.tls_client = Some(TlsClientConfig {
@@ -994,6 +1017,102 @@ fn an_agent_uses_the_certificates_in_a_test() {
     assert!(output.status.success(), "{said}");
     assert!(!said.contains(secret) && !agent.log().contains(secret));
     assert!(answers.load(Ordering::SeqCst) > before + 30, "{said}");
+}
+
+/// The key only gets to the agents, and nobody finds it on the leader.
+#[test]
+fn a_submitted_test_can_have_certificates_for_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(gen_certs(dir.path(), &[], &[]).status.success());
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
+    let files = |who: &str| {
+        let (cert, key) = (path(&format!("{who}.crt")), path(&format!("{who}.key")));
+        let ca = path("ca.crt");
+        ["--tls-ca", &ca, "--tls-cert", &cert, "--tls-key", &key].map(str::to_owned)
+    };
+    let (target, answers) = https_server(&TlsConfig {
+        ca_cert: path("ca.crt"),
+        cert: path("agent-localhost.crt"),
+        key: path("agent-localhost.key"),
+    });
+    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+    let agent = Running::start(command(&args).args(files("agent-localhost")));
+    let worker = agent.addr("agent").replace("127.0.0.1", "localhost");
+
+    let results = path("results");
+    let leader = |tls: &[String]| {
+        let args = ["leader-server", "--workers", &worker, "--results-dir"];
+        let more = [&results, "--listen", "127.0.0.1:0"];
+        let leader = Running::start(command(&args).args(more).args(tls));
+        let addr = leader.addr("leader API");
+        (leader, addr)
+    };
+    let key = read("leader.key");
+    let secret = &key.lines().nth(2).unwrap()[..24];
+    let test = json!({
+        "targets": [format!("https://localhost:{}/", target.port())],
+        "duration": "1s",
+        "rate": {"type": "Static", "rps": 50.0},
+        "num_cores": 1,
+        "tracked_response_headers": ["X-Cache"],
+        "md5_check_enabled": true,
+        "tls_client": {
+            "ca_cert": read("ca.crt"),
+            "client_cert": read("leader.crt"),
+            "client_key": key,
+        },
+    });
+    let run = |addr: &str| {
+        let (status, answer) = post(addr, "/tests", EXAMPLE, &test);
+        assert_eq!(status, 200, "{answer}");
+        let id = answer["test"]["id"].as_str().unwrap().to_owned();
+        let started = Instant::now();
+        loop {
+            let info = client().get(format!("http://{addr}/tests/{id}")).send();
+            let info = info.unwrap().text().unwrap();
+            assert!(!info.contains(secret), "{info}");
+            let info: Value = serde_json::from_str(&info).unwrap();
+            if ["completed", "failed"].contains(&info["status"].as_str().unwrap()) {
+                break info;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{info}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let (daemon, addr) = leader(&files("leader"));
+    let info = run(&addr);
+    assert_eq!(info["status"], "completed", "{info}");
+    let url = format!(
+        "http://{addr}/tests/{}/result",
+        info["id"].as_str().unwrap()
+    );
+    let answer: Value = client().get(url).send().unwrap().json().unwrap();
+    let result = &answer["result"];
+    assert_eq!(result["total_errors"], 0, "{answer}");
+    assert_eq!(result["verdict"]["passed"], true, "{result}");
+    let answered = answers.load(Ordering::SeqCst);
+    assert!(answered > 30);
+    assert!(!daemon.log().contains(secret) && !agent.log().contains(secret));
+    drop(daemon);
+
+    // Not without encryption.
+    let (daemon, addr) = leader(&[]);
+    let info = run(&addr);
+    assert_eq!(info["status"], "failed", "{info}");
+    let error = info["error"].as_str().unwrap();
+    assert!(error.contains("unencrypted"), "{error}");
+    assert_eq!(answers.load(Ordering::SeqCst), answered);
+    drop(daemon);
+
+    let mut stored = 0;
+    for file in std::fs::read_dir(&results).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        stored += usize::from(text.contains("[not stored]"));
+    }
+    assert_eq!(stored, 2);
 }
 
 const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");

@@ -353,6 +353,12 @@ pub trait RateController {
         }
     }
 
+    /// Called when the test ends. A controller that records its decisions has to
+    /// complete that record, and to say if some of it is lost.
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Return the name of the binding constraint from the last tick.
     /// Default: None (controller doesn't track binding constraints).
     fn last_binding(&self) -> Option<&str> {

@@ -162,11 +162,11 @@ impl TraceRecorder {
         }
     }
 
-    /// Flush any buffered data.
-    pub fn flush(&mut self) {
+    /// Write what is buffered. Fails if any tick could not be written.
+    pub fn finish(&mut self) -> Result<(), String> {
         match self {
-            Self::Noop => {}
-            Self::Jsonl(r) => r.flush(),
+            Self::Noop => Ok(()),
+            Self::Jsonl(r) => r.finish(),
         }
     }
 }
@@ -180,8 +180,10 @@ impl TraceRecorder {
 /// Readable by Python, Polars (`read_ndjson`), jq, DuckDB.
 /// Typical size: ~200 bytes/tick → 100 Hz × 1 hr ≈ 70 MB.
 pub struct JsonlTraceRecorder {
+    path: String,
     writer: BufWriter<std::fs::File>,
-    ticks_written: u64,
+    /// Why the file is not complete.
+    error: Option<std::io::Error>,
 }
 
 impl JsonlTraceRecorder {
@@ -195,30 +197,34 @@ impl JsonlTraceRecorder {
         }
         let file = std::fs::File::create(path)?;
         Ok(Self {
+            path: path.into(),
             writer: BufWriter::with_capacity(64 * 1024, file),
-            ticks_written: 0,
+            error: None,
         })
     }
 
     fn record(&mut self, tick: &TickRecord) {
-        let result = serde_json::to_writer(&mut self.writer, tick)
-            .map_err(|e| e.to_string())
-            .and_then(|_| self.writer.write_all(b"\n").map_err(|e| e.to_string()));
-        if let Err(e) = result {
-            if self.ticks_written == 0 {
-                tracing::warn!("control trace: failed to write tick record: {e}");
-            }
+        // After a gap or half a line, the rest would be misleading.
+        if self.error.is_some() {
+            return;
         }
-        self.ticks_written += 1;
+        let written = serde_json::to_writer(&mut self.writer, tick)
+            .map_err(std::io::Error::from)
+            .and_then(|()| self.writer.write_all(b"\n"));
+        if let Err(e) = written {
+            tracing::warn!("cannot write the control trace '{}': {e}", self.path);
+            self.error = Some(e);
+        }
     }
 
-    fn flush(&mut self) {
-        let _ = self.writer.flush();
-    }
-}
-
-impl Drop for JsonlTraceRecorder {
-    fn drop(&mut self) {
-        let _ = self.writer.flush();
+    fn finish(&mut self) -> Result<(), String> {
+        let flushed = self.writer.flush();
+        match self.error.take().map_or(flushed, Err) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(format!(
+                "the control trace '{}' is incomplete: {e}",
+                self.path
+            )),
+        }
     }
 }

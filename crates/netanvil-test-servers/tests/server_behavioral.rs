@@ -193,7 +193,7 @@ fn test_tcp_connection_storm() {
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Duration::from_secs(2),
+            request_timeout: Some(Duration::from_secs(2)),
             ..Default::default()
         },
         ..Default::default()
@@ -402,7 +402,7 @@ fn test_tcp_multicore_connections_distributed() {
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: TIMEOUT,
+            request_timeout: Some(TIMEOUT),
             ..Default::default()
         },
         ..Default::default()
@@ -1135,7 +1135,7 @@ fn test_server_metrics_connections_tracked() {
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Duration::from_secs(2),
+            request_timeout: Some(Duration::from_secs(2)),
             ..Default::default()
         },
         ..Default::default()
@@ -1333,7 +1333,7 @@ fn test_crr_mode() {
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         ..Default::default()
@@ -1515,7 +1515,7 @@ fn test_error_injection() {
         error_status_threshold: 0,
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         ..Default::default()

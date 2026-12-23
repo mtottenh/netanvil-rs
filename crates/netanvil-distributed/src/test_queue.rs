@@ -9,7 +9,9 @@ use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::Token;
-use netanvil_types::{ControllerView, HoldCommand, SubmissionPolicy, TestConfig, TlsConfig};
+use netanvil_types::{
+    ControllerView, HoldCommand, NetAnvilError, SubmissionPolicy, TestConfig, TlsConfig,
+};
 
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
@@ -20,7 +22,7 @@ use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
 use crate::secrets::check_secrets;
 use crate::signal::HttpSignalPoller;
-use crate::test_spec::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the test queue, accessible from the HTTP server
 /// and the scheduler.
@@ -47,7 +49,7 @@ struct QueueInner {
 struct QueueEntry {
     info: TestInfo,
     config: TestConfig,
-    /// Tests without a spec are not stored.
+    /// What is stored, without secrets. Tests without a spec are not stored.
     spec: Option<TestSpec>,
     number: u64,
 }
@@ -100,7 +102,7 @@ pub enum EnqueueError {
 }
 
 /// How a test ended.
-type Outcome = Result<DistributedTestResult, String>;
+type Outcome = Result<DistributedTestResult, NetAnvilError>;
 
 impl TestQueue {
     /// Create a new test queue backed by the given result store. Continues with
@@ -157,8 +159,10 @@ impl TestQueue {
 
     /// Enqueue a test from a `TestSpec` (API path). Fails without queueing
     /// anything when the spec is not a valid test or cannot be stored.
-    pub fn enqueue(&self, spec: TestSpec) -> Result<TestId, EnqueueError> {
+    pub fn enqueue(&self, mut spec: TestSpec) -> Result<TestId, EnqueueError> {
         let config = checked_config(spec.clone(), &self.policy).map_err(EnqueueError::Invalid)?;
+        // From here on, only the configuration in memory has them.
+        spec.withhold_secrets();
         let summary = spec.summary();
         self.enqueue_inner(config, Some(spec), summary)
     }
@@ -195,6 +199,7 @@ impl TestQueue {
                 completed_at: None,
                 config_summary,
                 error: None,
+                invalid: false,
             },
             config,
             spec,
@@ -423,16 +428,17 @@ impl TestQueue {
                 commands: coordinator.commands(),
             });
         }
-        let outcome = coordinator.run().await.map_err(|e| e.to_string());
+        let outcome = coordinator.run().await;
         self.record_outcome(outcome);
     }
 
     /// Record how the running test ended.
     fn record_outcome(&self, outcome: Outcome) {
         let mut inner = self.inner.lock().unwrap();
-        let Some(running) = inner.running.take() else {
+        let Some(mut running) = inner.running.take() else {
             return;
         };
+        let criteria = &running.entry.config.criteria;
         let (status, result, error) = match outcome {
             Ok(r) => {
                 let status = match &r.error {
@@ -442,11 +448,19 @@ impl TestQueue {
                 };
                 (
                     status,
-                    Some(StoredTestResult::from_distributed(&r)),
+                    Some(StoredTestResult::from_distributed(&r, criteria)),
                     r.error,
                 )
             }
-            Err(e) => (TestStatus::Failed, None, Some(e)),
+            Err(e) => {
+                running.entry.info.invalid = matches!(e, NetAnvilError::Config(_));
+                let why = match e {
+                    // Those of the agents say so already.
+                    NetAnvilError::Config(why) => why,
+                    e => e.to_string(),
+                };
+                (TestStatus::Failed, None, Some(why))
+            }
         };
         inner.finish(running.entry, status, result, error);
     }
@@ -532,7 +546,12 @@ fn save(store: &mut ResultStore, entry: &StoredTestEntry) -> bool {
     }
 }
 
-fn checked_config(spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
+fn checked_config(mut spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
+    if spec.lacks_secrets() {
+        return Err(
+            "the password or private key of this test was not stored; submit the test again".into(),
+        );
+    }
     let config = spec.into_config().map_err(|e| e.to_string())?;
     config.validate().map_err(|e| e.to_string())?;
     policy.check(&config).map_err(|e| e.to_string())?;

@@ -198,7 +198,7 @@ fn moderate_loss_does_not_stop_a_udp_test() {
 }
 
 #[test]
-fn udp_options_reach_the_executor_directly_and_on_an_agent() {
+fn udp_options_reach_the_executor_directly_and_on_agents() {
     let _alone = alone();
     let agent = start_agent();
     let options = |matching, max_sockets| UdpProtocolConfig {
@@ -223,14 +223,17 @@ fn udp_options_reach_the_executor_directly_and_on_an_agent() {
                 assert_eq!(&datagram[prefix..], b"ping", "{args:?}");
             }
         };
-        let (addr, seen) = silent_udp_server();
-        let url = format!("udp://{addr}");
-        let mut all = vec!["test", "--url", &url, "--payload", "ping", "--rps", "100"];
-        all.extend(["--duration", "1s", "--drain-timeout", "0s", "--cores", "1"]);
-        all.extend(args);
-        let output = cli(&all);
-        assert_eq!(output.status.code(), NOT_PASSED, "{output:?}");
-        check(&seen);
+        for command in [&["test"][..], &["leader", "--workers", &agent]] {
+            let (addr, seen) = silent_udp_server();
+            let url = format!("udp://{addr}");
+            let mut all = command.to_vec();
+            all.extend(["--url", &url, "--payload", "ping", "--rps", "100"]);
+            all.extend(["--duration", "1s", "--drain-timeout", "0s", "--cores", "1"]);
+            all.extend(args);
+            let output = cli(&all);
+            assert_eq!(output.status.code(), NOT_PASSED, "{output:?}");
+            check(&seen);
+        }
 
         let (addr, seen) = silent_udp_server();
         run_on_agent(

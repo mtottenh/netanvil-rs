@@ -427,6 +427,19 @@ fn a_metrics_port_only_has_metrics() {
     assert_eq!(get(&addr, "/info", Some(METRICS)), 404);
 }
 
+/// The others have no decisions to record in a control trace.
+fn adaptive_rate() -> Value {
+    json!({"Adaptive": {
+        "bounds": {"min_rps": 20.0, "max_rps": 50.0},
+        "constraints": [{
+            "type": "Threshold",
+            "id": "errors",
+            "metric": "ErrorRate",
+            "threshold": 50.0,
+        }],
+    }})
+}
+
 #[test]
 fn a_test_cannot_choose_files_of_an_agent() {
     let dir = tempfile::tempdir().unwrap();
@@ -436,17 +449,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
         targets: vec![format!("http://{}/", target.addr)],
         duration: Duration::from_millis(2500),
         control_interval: Duration::from_secs(1),
-        // The others have no decisions to record.
-        rate: serde_json::from_value(json!({"Adaptive": {
-            "bounds": {"min_rps": 20.0, "max_rps": 50.0},
-            "constraints": [{
-                "type": "Threshold",
-                "id": "errors",
-                "metric": "ErrorRate",
-                "threshold": 50.0,
-            }],
-        }}))
-        .unwrap(),
+        rate: serde_json::from_value(adaptive_rate()).unwrap(),
         num_cores: 1,
         event_log: event_log.map(|dir| EventLogOutput {
             output_dir: dir.into(),
@@ -518,21 +521,33 @@ fn a_test_cannot_choose_files_of_a_leader() {
     let artifacts = dir.path().join("artifacts");
     let outside = dir.path().join("outside");
     let outside = outside.to_str().unwrap();
-    let with = |field: &str, value: &str| {
+    let traced = |name: &str| {
         let mut spec = submission();
-        spec[field] = value.into();
+        // A submission has the same fields, but the type is one of them.
+        spec["rate"] = adaptive_rate()["Adaptive"].take();
+        spec["rate"]["type"] = "Adaptive".into();
+        spec["control_trace"] = name.into();
         spec
     };
     let refused = |addr: &str, spec: &Value| {
         let (status, answer) = post(addr, "/tests", EXAMPLE, spec);
-        assert!([200, 400].contains(&status), "{answer}");
-        status == 400
+        if status == 200 {
+            return false;
+        }
+        assert_eq!(status, 400, "{answer}");
+        // What is refused is the file or the URL, not anything else.
+        let error = answer["error"].as_str().unwrap();
+        let names = ["control_trace", "external_metrics_url"];
+        assert!(names.iter().any(|name| error.contains(name)), "{error}");
+        assert!(!error.contains("no effect"), "{error}");
+        true
     };
     let leader = Running::start(&mut command(&daemon(results, "0", &[])));
     let addr = leader.addr("leader API");
-    assert!(refused(&addr, &with("control_trace", outside)));
-    assert!(refused(&addr, &with("control_trace", "name")));
-    let mut metrics = with("external_metrics_url", "http://127.0.0.1:1/");
+    assert!(refused(&addr, &traced(outside)));
+    assert!(refused(&addr, &traced("name")));
+    let mut metrics = submission();
+    metrics["external_metrics_url"] = "http://127.0.0.1:1/".into();
     metrics["external_metrics_field"] = "load".into();
     assert!(!refused(&addr, &metrics));
     drop(leader);
@@ -546,9 +561,9 @@ fn a_test_cannot_choose_files_of_a_leader() {
     let addr = leader.addr("leader API");
     assert!(refused(&addr, &metrics));
     for bad in [outside, "../outside", ".."] {
-        assert!(refused(&addr, &with("control_trace", bad)));
+        assert!(refused(&addr, &traced(bad)));
     }
-    let named = with("control_trace", "trace.jsonl");
+    let named = traced("trace.jsonl");
     let (status, answer) = post(&addr, "/tests", EXAMPLE, &named);
     assert_eq!(status, 200, "{answer}");
     let started = Instant::now();
@@ -762,12 +777,15 @@ fn a_leader_cannot_choose_files_of_an_agent() {
         config: TestConfig {
             targets: vec!["https://127.0.0.1:1/".into()],
             control_trace: Some("trace.jsonl".into()),
+            rate: serde_json::from_value(adaptive_rate()).unwrap(),
             ..Default::default()
         },
     };
     let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
     assert_eq!(status, 400, "{answer}");
-    assert!(answer["error"].as_str().unwrap().contains("control_trace"));
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("control_trace"), "{error}");
+    assert!(!error.contains("no effect"), "{error}");
     request.config.control_trace = None;
     let dir = tempfile::tempdir().unwrap();
     request.config.tls_client = Some(TlsClientConfig {

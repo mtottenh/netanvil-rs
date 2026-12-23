@@ -10,7 +10,7 @@ use std::time::Duration;
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::{GenericTestBuilder, HealthCounters};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
 
 // ---------------------------------------------------------------------------
 // Test HTTP server (target for load test)
@@ -155,7 +155,7 @@ fn http_test(
 {
     let method = config.method.parse().unwrap();
     let generators = netanvil_http::generator_factory(config.targets.clone(), method, None);
-    let transformers = netanvil_http::transformer_factory(vec![], ConnectionPolicy::KeepAlive);
+    let transformers = netanvil_http::transformer_factory(vec![]);
     GenericTestBuilder::new(
         config,
         |_| HttpExecutor::with_timeout(Duration::from_secs(5)),

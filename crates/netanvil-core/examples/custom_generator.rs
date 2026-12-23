@@ -144,10 +144,7 @@ fn main() {
 
     // The generator factory is called once per core. Each core gets its own
     // ApiWorkloadGenerator with a disjoint user ID range.
-    let transformers = transformer_factory(
-        config.headers.clone(),
-        config.connections.connection_policy.clone(),
-    );
+    let transformers = transformer_factory(config.headers.clone());
     let result = GenericTestBuilder::new(
         config,
         // Executor factory: one HTTP client per core

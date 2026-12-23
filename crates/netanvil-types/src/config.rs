@@ -876,8 +876,8 @@ impl std::str::FromStr for DnsMode {
 
 /// How connections to the target are managed.
 ///
-/// Connections are closed by sending `Connection: close` with a request. Over
-/// HTTP/2, which has no such header, the client closes the connection itself
+/// HTTP/1.1 connections are closed by sending `Connection: close` with the last
+/// request. Over HTTP/2, which has no such header, the client closes the connection itself
 /// once the response is complete.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -909,10 +909,8 @@ pub enum ConnectionPolicy {
         /// Fraction of requests that reuse existing connections (0.0-1.0).
         /// The remainder send `Connection: close`.
         persistent_ratio: f64,
-        /// Connection lifetime in number of requests. When set, each
-        /// simulated connection closes after this many requests and a
-        /// new one is opened. The count is sampled from the distribution
-        /// each time a connection is "opened".
+        /// How many requests a connection carries before it is closed,
+        /// sampled for each connection.
         /// None = unlimited (close only based on persistent_ratio).
         connection_lifetime: Option<CountDistribution>,
     },

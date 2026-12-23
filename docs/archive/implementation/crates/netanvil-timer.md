@@ -6,8 +6,8 @@ The `netanvil-timer` crate provides high-precision timing primitives essential f
 
 ## Related Design Documents
 
-- [Request Scheduler Design](../../section-2-3-request-scheduler.md) - Precision timing requirements
-- [Architecture Overview](../../section-1-architecture.md) - Performance principles
+- [Request Scheduler Design](../../design/section-2-3-request-scheduler.md) - Precision timing requirements
+- [Architecture Overview](../../design/section-1-architecture.md) - Performance principles
 
 ## Key Components
 

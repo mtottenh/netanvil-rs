@@ -95,13 +95,15 @@ they are, and `get` is not `GET` for a server.
 
 - The errors above also apply to JSON: `TestConfig` and `TestSpec` with options that
   have no effect are refused. That is `tls_client` without an `https://` target or a
-  plugin, everything that is only for another protocol, and in the section of the
-  protocol:
+  plugin, `control_trace` without an adaptive rate, `method` with a plugin, everything
+  that is only for another protocol, such as `method` and `error_status_threshold` for
+  a `udp://` target, and in the section of the protocol:
   - TCP: `framing` other than `raw` and `expect_response: false` except in mode
     `echo`, `request_size` in `echo` and `maerts`, `response_size` in `echo` and
     `stream`, `payload_hex` in `maerts`, `latency_us` and `error_rate` as on the
     command line. The size of the messages in `echo` is that of the payload, so
-    leave the sizes at 0.
+    leave the sizes at 0. In `rr` and `crr`, `payload_hex` needs a `request_size`:
+    without one, nothing of the payload would be sent.
   - UDP: `max_sockets`, and a `loss_timeout` other than 1 second, with `sequenced`
     matching or without `expect_response`.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A

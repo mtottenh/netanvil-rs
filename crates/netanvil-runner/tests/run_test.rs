@@ -782,10 +782,19 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         domains: vec!["a.example".into()],
         ..Default::default()
     };
-    run_clean(TestConfig {
-        error_status_threshold: 3,
-        ..config(&[target], Some(ProtocolConfig::Dns(options)))
-    });
+    let config = |error_status_threshold| TestConfig {
+        error_status_threshold,
+        ..config(
+            std::slice::from_ref(&target),
+            Some(ProtocolConfig::Dns(options.clone())),
+        )
+    };
+    run_clean(config(TestConfig::default().error_status_threshold));
+    // It would look as if this made an error of that answer.
+    rejects(
+        config(3),
+        "error_status_threshold is only supported for HTTP",
+    );
 }
 
 /// The rate controller has to tell a target that hangs from an idle one.

@@ -51,7 +51,8 @@ pub struct TestConfig {
     pub control_interval: Duration,
     /// HTTP status codes >= this threshold count as errors in metrics.
     /// Set to 0 to disable HTTP error classification (only transport errors count).
-    /// Default: 400 (all 4xx and 5xx are errors).
+    /// Default: 400 (all 4xx and 5xx are errors). Other protocols have no such
+    /// codes and accept no other value than these two.
     pub error_status_threshold: u16,
     /// Optional URL to poll for external metrics (JSON object).
     /// Used with PID `TargetMetric::External` to control rate based on

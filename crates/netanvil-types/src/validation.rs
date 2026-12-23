@@ -81,6 +81,11 @@ impl TestConfig {
         self.validate_targets(protocol)?;
         self.validate_rates()?;
         self.rate.validate()?;
+        if self.control_trace.is_some() && !matches!(self.rate, RateConfig::Adaptive { .. }) {
+            return fail(
+                "control_trace has no effect without an adaptive rate, which is what it records",
+            );
+        }
         check_duration("duration", self.duration)?;
         check_duration("control_interval", self.control_interval)?;
         if self.control_interval > MAX_CONTROL_INTERVAL {
@@ -243,6 +248,9 @@ impl TestConfig {
 
     fn validate_http(&self) -> Result<()> {
         check_method(&self.method)?;
+        if self.plugin.is_some() && self.method != TestConfig::default().method {
+            return fail("method has no effect with a plugin, which generates the whole request");
+        }
         if self.body.is_some() && self.plugin.is_some() {
             return fail("body has no effect with a plugin, which generates the whole request");
         }
@@ -295,6 +303,13 @@ impl TestConfig {
         let connections = &self.connections;
         let default = ConnectionConfig::default();
         let http_only = [
+            ("method", self.method != TestConfig::default().method),
+            (
+                "error_status_threshold",
+                // 0 is what applies to the others.
+                ![0, TestConfig::default().error_status_threshold]
+                    .contains(&self.error_status_threshold),
+            ),
             ("tls_client", self.tls_client.is_some()),
             ("headers", !self.headers.is_empty()),
             ("body", self.body.is_some()),
@@ -445,6 +460,14 @@ fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
             mode.names()
         ));
     }
+    if answers && !has_plugin && !tcp.payload.is_empty() && tcp.request_size.is_zero() {
+        return fail(format!(
+            "tcp: payload_hex has no effect with a request_size of 0 in mode {}; set request_size \
+             to the size of the payload, which is {} bytes",
+            mode.names(),
+            tcp.payload.len()
+        ));
+    }
     // Such a test would pass without having tested anything.
     let sends_nothing = tcp.request_size.is_zero() && tcp.payload.is_empty() && !has_plugin;
     let missing = match tcp.mode {
@@ -533,7 +556,9 @@ mod tests {
     #[test]
     fn options_without_effect_on_the_protocol_are_errors() {
         type Edit = fn(&mut TestConfig);
-        let http_only: [(&str, Edit); 9] = [
+        let http_only: [(&str, Edit); 11] = [
+            ("method", |c| c.method = "POST".into()),
+            ("error_status_threshold", |c| c.error_status_threshold = 500),
             ("tls_client", |c| c.tls_client = Some(Default::default())),
             ("headers", |c| c.headers = vec![("a".into(), "b".into())]),
             ("body", |c| c.body = Some(RequestBody(vec![1]))),
@@ -587,6 +612,7 @@ mod tests {
                 })
             };
             edited(|_| {}).unwrap();
+            edited(|c| c.error_status_threshold = 0).unwrap();
             for (name, edit) in http_only {
                 rejects(edited(edit), &format!("{name} is only supported for HTTP"));
             }
@@ -820,6 +846,13 @@ mod tests {
             c.plugin = plugin(PluginType::Lua, b"x");
         })
         .unwrap();
+        rejects(
+            with(|c| {
+                c.method = "POST".into();
+                c.plugin = plugin(PluginType::Lua, b"x");
+            }),
+            "method has no effect with a plugin",
+        );
     }
 
     #[test]
@@ -832,11 +865,8 @@ mod tests {
             ("stream", None, Some("a request size or a payload")),
             ("bidir", None, Some("a request size or a payload")),
             ("maerts", None, Some("a response size")),
-            (
-                "rr",
-                Some("payload"),
-                Some("a request size or a response size"),
-            ),
+            ("rr", Some("payload"), Some("request_size of 0")),
+            ("crr", Some("payload"), Some("request_size of 0")),
             // These are ignored, so they are no replacement.
             ("maerts", Some("payload"), Some("payload_hex")),
             ("maerts", Some("request"), Some("request_size")),
@@ -872,6 +902,50 @@ mod tests {
                 None => result.unwrap(),
             }
         }
+    }
+
+    /// The size decides how much is sent. A plugin brings its own payload.
+    #[test]
+    fn a_tcp_payload_needs_a_request_size_to_be_sent() {
+        for (mode, is_exchange) in [("rr", true), ("crr", true), ("stream", false)] {
+            let result = |request_size, has_plugin| {
+                let options = TcpProtocolConfig {
+                    mode: mode.parse().unwrap(),
+                    payload: b"ping".to_vec(),
+                    request_size: ValueDistribution::Fixed(request_size),
+                    response_size: ValueDistribution::Fixed(if is_exchange { 9 } else { 0 }),
+                    ..Default::default()
+                };
+                validate_tcp(&options, has_plugin)
+            };
+            match is_exchange {
+                true => rejects(result(0, false), "size of the payload, which is 4 bytes"),
+                false => result(0, false).unwrap(),
+            }
+            result(4, false).unwrap();
+            result(0, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_adaptive_rates_have_decisions_to_trace() {
+        let traced = |rate| {
+            with(|c| {
+                c.rate = rate;
+                c.control_trace = Some("trace.jsonl".into());
+            })
+        };
+        let steps = vec![(Duration::ZERO, 5.0)];
+        for rate in [RateConfig::Static { rps: 5.0 }, RateConfig::Step { steps }] {
+            rejects(traced(rate), "control_trace has no effect");
+        }
+        let adaptive = serde_json::json!({"Adaptive": {
+            "bounds": {"min_rps": 20.0, "max_rps": 50.0},
+            "constraints": [{
+                "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0,
+            }],
+        }});
+        traced(serde_json::from_value(adaptive).unwrap()).unwrap();
     }
 
     /// Accepting an option means that it has an effect.

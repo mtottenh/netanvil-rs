@@ -61,6 +61,7 @@ impl Agent {
 
     /// The answer to a leader.
     fn prepare(&self, script: &str) -> Value {
+        let config = Self::config(script);
         let request = PrepareRequest {
             protocol_version: PROTOCOL_VERSION,
             release: RELEASE.into(),
@@ -69,7 +70,8 @@ impl Agent {
                 leader_id: "l".into(),
             },
             lease_ms: 5000,
-            config: Self::config(script),
+            planned_load: config.planned_load(),
+            config,
         };
         let post = self.client.post(format!("{}/cluster/prepare", self.url));
         post.json(&request).send().unwrap().json().unwrap()

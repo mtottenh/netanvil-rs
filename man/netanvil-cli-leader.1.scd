@@ -230,7 +230,9 @@ the address in *--workers*.
 
 Every agent has to take part. If one cannot be reached, runs another release
 with a different protocol, has the same *--node-id* as another or rejects the
-test, no load is generated and the command names each such agent.
+test, no load is generated and the command names each such agent. An agent also
+rejects a test for which its machine has too few open files or local ports; see
+*LIMITS OF THE MACHINE* in *netanvil-cli*(1).
 
 An agent that fails during the test, or that does not answer for three and a
 half control intervals (10.5 seconds), is replaced by the others, which take

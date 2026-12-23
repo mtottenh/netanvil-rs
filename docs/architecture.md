@@ -207,6 +207,47 @@ signal, the report and a one-time warning say so and suggest a higher limit.
 Requests can also be unfinished because the drain timeout is short compared to
 the latency.
 
+### Limits of the machine
+
+`netanvil-runner` compares the planned load with the machine before the test
+(`preflight.rs`), and looks at counters of the kernel before and after it
+(`watch.rs`). Both only judge facts: `machine.rs` reads the files of the kernel,
+below a root directory that tests replace, and `servers.rs` finds the addresses
+of the targets. A missing file means that a limit is not known, and nothing is
+said about it.
+
+A test is **refused** only if it could not send anything, whatever the target
+does: if the open files are not enough for the runtime of each worker and one
+connection, or if there is no local port. All else is a **warning**:
+
+- *UDP sockets, with a configured limit.* The default limit leaves some local ports
+  free: all workers together use nine tenths of them at most.
+- *Ports, with a new connection per request.* They only run out if this side
+  closes connections first, which is up to the target.
+- *Ports and files, with a limit on connections.* The limit is what a slow target
+  would lead to. A connection is only opened when it is needed.
+- *A CPU quota.* It delays requests but does not prevent them. The preflight check
+  only compares it with the timer thread, which spins shortly before each
+  request and sleeps otherwise (`timer_cpu_share`), and only if that has no real-time priority, as the
+  quota does not apply then. After the test, the number of throttled periods tells
+  what really happened.
+- *Interrupts and queues of the network device.* These need a high rate to
+  matter, so there is a threshold for each, and nothing is said about targets that
+  are not behind a hardware device.
+
+Each address and port of a target has all local ports to itself, so ports are
+counted for each server, however many names it has. That can need DNS. It is only
+asked if the ports for one address are not enough for all requests together, and
+for two seconds at most: a warning must not delay a test or its result.
+
+The check for workers in another NUMA domain than the network device says nothing
+yet, because the runner does not know which cores belong to one. Linux calls such
+a domain a node, which is an agent here.
+
+Warnings are logged and are part of the result. An agent does not find the rate in
+its configuration, so `prepare` tells it separately what to expect. Its warnings
+are part of its reports.
+
 ### In-flight limit
 
 Each worker limits its concurrent requests. Requests beyond the limit are
@@ -673,10 +714,10 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 
 | Command | Carries, besides the test | Effect |
 |---------|---------------------------|--------|
-| `prepare` | protocol version, `TestConfig`, lease | Load everything the test needs. Answers at once; progress shows in reports |
+| `prepare` | protocol version, `TestConfig`, lease, planned load | Load everything the test needs. Answers at once; progress shows in reports |
 | `start` | sequence number, rps, time of the last report received | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
-| `report` | time of the last report received | Return phase, latest window and running totals |
+| `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
 | `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 
@@ -899,7 +940,7 @@ whatever the criteria say. The exit codes of `test` and
 |---|---|
 | 0 | The test ran as configured and met all criteria |
 | 1 | The test could not be started or completed. There may be a result, but it is not that of the whole test |
-| 2 | The arguments or the configuration are wrong, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
+| 2 | The arguments or the configuration are wrong, or need more than the machine allows, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
 | 3 | The test was completed, but did not meet all criteria |
 
 Only the result goes to stdout: a report, or with `--output json` one JSON
@@ -931,7 +972,8 @@ netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
 netanvil-plugin-lua54   The same with Lua 5.4, in builds without LuaJIT.
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
 netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
-netanvil-runner         Turns a TestConfig into a running test.
+netanvil-runner         Turns a TestConfig into a running test, and compares it with
+                        the machine.
 netanvil-agent          Remotely controlled node: runs tests on request.
 netanvil-cli            CLI entry point.
 ```

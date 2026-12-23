@@ -317,6 +317,9 @@ impl Printable for StoredTestResult {
             if let Some(error) = &node.error {
                 writeln!(out, "      {}: {error}", node.status)?;
             }
+            for warning in &node.warnings {
+                writeln!(out, "      warning: {warning}")?;
+            }
         }
         writeln!(out, "────────────────────────────────")?;
         Ok(out)

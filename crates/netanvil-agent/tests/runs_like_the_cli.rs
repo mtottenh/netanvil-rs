@@ -341,6 +341,7 @@ fn the_submission_policy_applies_to_every_plugin_type() {
                     leader_id: "l".into(),
                 },
                 lease_ms: 5000,
+                planned_load: test.planned_load(),
                 config: test,
             };
             let url = format!("{}/cluster/prepare", agent.url);
@@ -486,6 +487,7 @@ fn a_test_abandoned_while_its_workers_load_is_stopped() {
         release: RELEASE.into(),
         test,
         lease_ms: 5000,
+        planned_load: next.planned_load(),
         config: next,
     };
     let reply = agent.send("POST", "/cluster/prepare", &request);

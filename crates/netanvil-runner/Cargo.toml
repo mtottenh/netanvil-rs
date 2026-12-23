@@ -23,6 +23,7 @@ netanvil-plugin-v8 = { workspace = true, optional = true }
 http = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [features]
 # The Lua interpreter: exactly one of the first two. A program cannot contain both.

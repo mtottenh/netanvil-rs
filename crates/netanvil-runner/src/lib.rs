@@ -5,7 +5,8 @@
 //!
 //! Starting a test has two steps. [`prepare`] does everything that can fail
 //! because of the configuration: validation, name resolution, loading the
-//! plugin, reading certificates and creating the event log directory.
+//! plugin, reading certificates, creating the event log directory, and checking
+//! whether this machine has enough ports, files and CPU time.
 //! [`PreparedTest::run`] then generates load. A configuration problem is
 //! therefore reported before the test counts as started.
 //!
@@ -22,8 +23,12 @@
 //! # Ok::<(), netanvil_types::NetAnvilError>(())
 //! ```
 
+mod machine;
 mod plugin;
+mod preflight;
 mod prepare;
+mod servers;
+mod watch;
 
 #[cfg(not(any(feature = "luajit", feature = "lua54")))]
 compile_error!("one of the features `luajit` and `lua54` is needed");
@@ -34,8 +39,9 @@ use netanvil_core::{
 pub use netanvil_net::raise_descriptor_limit;
 use netanvil_types::{Result, TestConfig};
 
+pub use machine::Machine;
 pub use plugin::allow_js_plugins;
-pub use prepare::{prepare, PreparedTest};
+pub use prepare::{prepare, prepare_on, PreparedTest};
 
 /// Optional connections between a running test and its caller.
 ///

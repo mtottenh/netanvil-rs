@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_core::{leftover_threads, GenericTestBuilder};
 use netanvil_types::{
-    ConnectionPolicy, ExecutionResult, GenerateError, HttpRequestSpec, NoopPacketSource,
-    RequestContext, RequestExecutor, RequestGenerator, TestConfig,
+    ExecutionResult, GenerateError, HttpRequestSpec, NoopPacketSource, RequestContext,
+    RequestExecutor, RequestGenerator, TestConfig,
 };
 
 /// Does not come back from its first call until the test is over.
@@ -46,7 +46,7 @@ fn stuck_threads_are_counted_until_they_end() {
         config,
         |_| Unused,
         Box::new(move |_| Box::new(Stuck(stuck.clone()))),
-        netanvil_http::transformer_factory(vec![], ConnectionPolicy::KeepAlive),
+        netanvil_http::transformer_factory(vec![]),
     )
     .run()
     .unwrap();

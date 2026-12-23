@@ -939,7 +939,8 @@ mod tests {
                 c.protocol = Some(ProtocolConfig::Udp(options));
             })
         };
-        let options: [(&str, fn(&mut UdpProtocolConfig)); 2] = [
+        type Edit = fn(&mut UdpProtocolConfig);
+        let options: [(&str, Edit); 2] = [
             ("max_sockets", |u| u.max_sockets = Some(5)),
             ("loss_timeout", |u| u.loss_timeout = Duration::from_secs(5)),
         ];

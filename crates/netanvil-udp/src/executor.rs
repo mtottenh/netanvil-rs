@@ -145,8 +145,9 @@ impl<'a> Datagram<'a> {
         self.tracker.borrow_mut().on_sent(self.seq, true);
     }
 
-    fn answered(&self) {
+    fn answered(self) {
         self.tracker.borrow_mut().on_receive(self.seq);
+        std::mem::forget(self);
     }
 
     /// The request stopped waiting although the reply may still come.

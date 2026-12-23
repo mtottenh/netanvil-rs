@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use netanvil_plugin::{PluginError, PluginSetup};
 use netanvil_plugin_luajit::{config_from_lua, LuaJitGenerator};
 use netanvil_types::{
-    ExecutionResult, HttpRequestSpec, PluginLimits, RequestContext, RequestGenerator,
-    TimingBreakdown,
+    target::Targets, ExecutionResult, HttpRequestSpec, PluginLimits, Protocol, RequestContext,
+    RequestGenerator, TimingBreakdown,
 };
 
 const LIMITS: PluginLimits = PluginLimits {
@@ -628,6 +628,117 @@ fn scripts_reach_nothing_outside_of_their_state() {
         table.foreach table.foreachi table.getn table.insert table.maxn table.move table.remove \
         table.sort tonumber tostring type unpack xpcall";
     assert_eq!(names.join(" "), expected);
+}
+
+/// `outside(...)` names everything that can be reached from its arguments, from
+/// the environment, from metatables and from the errors of all functions, but is
+/// not one of the functions that the environment has by name.
+const OUTSIDE: &str = "
+    local loaders = {
+        'io', 'package', 'require', 'module', 'debug', 'ffi', 'jit', 'load', 'loadstring',
+        'loadfile', 'dofile', 'getfenv', 'setfenv', 'newproxy',
+    }
+    local others = { 'execute', 'exit', 'getenv', 'remove', 'rename', 'setlocale', 'tmpname' }
+    local library = {}
+    for _, value in pairs(_G) do
+        if type(value) == 'function' then library[value] = true end
+        if type(value) == 'table' then
+            for _, member in pairs(value) do
+                if type(member) == 'function' then library[member] = true end
+            end
+        end
+    end
+    function outside(...)
+        local seen, found = {}, {}
+        local function visit(value, path)
+            local metatable = getmetatable(value)
+            if metatable ~= nil and not seen[metatable] then
+                seen[metatable] = true
+                visit(metatable, path .. ' metatable')
+            end
+            if type(value) == 'userdata' then found[#found + 1] = path end
+            if type(value) == 'function' and not library[value] and _G[path:sub(4)] ~= value then
+                found[#found + 1] = path
+            end
+            if type(value) == 'table' and not seen[value] then
+                seen[value] = true
+                for key, member in next, value do
+                    visit(key, path .. ' key')
+                    visit(member, path .. '.' .. tostring(key))
+                end
+            end
+        end
+        for i = 1, select('#', ...) do visit((select(i, ...)), 'argument ' .. i) end
+        visit(_G, '_G')
+        for _, value in ipairs({ '', 1, true, print, coroutine.create(print) }) do
+            visit(value, type(value))
+        end
+        visit(nil, 'nil')
+        for f in pairs(library) do
+            for _, arguments in ipairs({ {}, { {} }, { '', {} } }) do
+                if f ~= coroutine.yield then
+                    local ok, message = pcall(f, arguments[1], arguments[2])
+                    if not ok then visit(message, 'error') end
+                end
+            end
+        end
+        for _, name in ipairs(loaders) do
+            if _G[name] ~= nil then found[#found + 1] = name end
+        end
+        for _, name in ipairs(others) do
+            if os[name] ~= nil then found[#found + 1] = 'os.' .. name end
+        end
+        if ('').dump ~= nil then found[#found + 1] = 'string.dump' end
+        return '[' .. table.concat(found, ', ') .. ']'
+    end
+";
+
+/// Wherever a script is called, it finds the same confined environment.
+#[test]
+fn no_entry_point_and_no_value_leads_outside() {
+    let script = format!(
+        "{OUTSIDE}
+        local seen = {{ 'load ' .. outside() }}
+        local function note(name, ...) seen[#seen + 1] = name .. ' ' .. outside(...) end
+        function init(targets) note('init', targets) end
+        function update_targets(targets) note('update_targets', targets) end
+        function response_config()
+            note('response_config')
+            return {{ headers = true, body = true }}
+        end
+        function on_response(response) note('on_response', response) end
+        function generate(ctx)
+            note('generate', ctx)
+            coroutine.wrap(function() note('coroutine', coroutine.running()) end)()
+            return {{ method = 'GET', url = table.concat(seen, '; ') }}
+        end"
+    );
+    let mut generator = load_with(&script, PATIENT).unwrap();
+    generator.on_response(&response());
+    let targets = Targets::resolve(vec!["http://127.0.0.1:1/".into()], Protocol::Http).unwrap();
+    generator.update_targets(targets);
+    let mut seen: Vec<_> = url(&mut generator)
+        .unwrap()
+        .split("; ")
+        .map(String::from)
+        .collect();
+    seen.sort();
+    let expected = [
+        "coroutine",
+        "generate",
+        "init",
+        "load",
+        "on_response",
+        "response_config",
+        "update_targets",
+    ];
+    assert_eq!(seen, expected.map(|name| format!("{name} []")));
+
+    // Hybrid plugins.
+    let script =
+        format!("{PRELUDE}{OUTSIDE} function configure() error('found ' .. outside()) end");
+    let error = config_from_lua(&script, PATIENT).err().unwrap().to_string();
+    assert!(error.contains("found []"), "{error}");
 }
 
 #[test]

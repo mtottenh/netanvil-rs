@@ -6,9 +6,9 @@ The `netanvil-crdt` crate implements distributed state management using the prov
 
 ## Related Design Documents
 
-- [CRDT Library Integration](../../section-4-4-crdt-library-integration.md) - Primary design reference
-- [CRDT Implementation Design](../../section-4-3-crdt-implementation-design.md) - Theoretical background
-- [Distributed Coordination](../../section-4-2-distributed-coordination-design.md) - Integration context
+- [CRDT Library Integration](../../design/section-4-4-crdt-library-integration.md) - Primary design reference
+- [CRDT Implementation Design](../../design/section-4-3-crdt-implementation-design.md) - Theoretical background
+- [Distributed Coordination](../../design/section-4-2-distributed-coordination-design.md) - Integration context
 
 ## Key Components
 

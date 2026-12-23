@@ -6,6 +6,8 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 
 mod access;
 mod commands;
+#[cfg(test)]
+mod doc_tests;
 mod output;
 mod parsing;
 mod rate_args;

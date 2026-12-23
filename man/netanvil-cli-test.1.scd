@@ -273,9 +273,11 @@ Plugin-driven request generation with Lua:
 
 Live control API on port 8080 -- start the test in the background then poll:
 
-	netanvil-cli test --url http://target:8080/ --api-port 8080 --duration 1h
+	```
+	netanvil-cli test --url http://target:8080/ --api-port 8080 --duration 1h &
 	curl http://localhost:8080/metrics
 	curl -X PUT http://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
+	```
 
 # SEE ALSO
 

@@ -590,10 +590,12 @@ fn the_agent_command_sets_the_largest_limits_for_plugins() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("plugin.lua");
-    let script = "function generate() return { url = 'http://127.0.0.1:9/' } end";
+    let server = netanvil_test_servers::recording::http();
+    let url = format!("http://{}/", server.addr);
+    let script = format!("function generate() return {{ url = '{url}' }} end");
     std::fs::write(&path, script).unwrap();
     let plugin = ["--plugin", path.to_str().unwrap()];
-    let base = ["leader", "--workers", &agent, "--url", "http://127.0.0.1:9"];
+    let base = ["leader", "--workers", &agent, "--url", &url];
     let within = [
         ["--plugin-memory", "50"],
         ["--plugin-load-timeout", "3s"],
@@ -607,8 +609,8 @@ fn the_agent_command_sets_the_largest_limits_for_plugins() {
         let mut limits = within;
         limits[changed][1] = value;
         let output = cli(&[&base[..], &plugin, limits.as_flattened()].concat());
-        assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
         assert!(stderr.contains(expected), "{stderr}");
     }
     let short = ["--duration", "1s"];

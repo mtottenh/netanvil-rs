@@ -186,19 +186,20 @@ impl Test {
             return;
         }
         if self.loading {
-            // A leader knows that it has stopped the test. Whoever started one
-            // by hand still waits for it.
-            let error = match self.owner {
-                Some(_) => None,
-                None => Some("stopped before the test started".into()),
-            };
             self.finish(Outcome {
-                error,
+                error: self.stopped_early(),
                 ..Default::default()
             });
         } else {
             let _ = self.commands.send(WorkerCommand::Stop);
         }
+    }
+
+    /// What to report if the test was stopped before it started. A leader knows
+    /// that it has done so. Whoever started a test by hand still waits for it.
+    fn stopped_early(&self) -> Option<String> {
+        let by_hand = self.owner.is_none();
+        by_hand.then(|| NetAnvilError::StoppedEarly.to_string())
     }
 
     /// Like [`stop`](Self::stop), but the test counts as failed.
@@ -488,7 +489,7 @@ impl Agent {
             ),
             Err(e) => tracing::error!("test failed: {e}"),
         }
-        let (outcome, error) = match result {
+        let (mut outcome, error) = match result {
             Ok(result) => (
                 Outcome {
                     result: Some(result),
@@ -506,6 +507,9 @@ impl Agent {
             ),
         };
         if let Some(test) = self.lock().unfinished(number) {
+            if matches!(error, Some(NetAnvilError::StoppedEarly)) {
+                outcome.error = test.stopped_early();
+            }
             test.finish(outcome);
         }
         // Only now, so that a client told of a failure finds the node idle.

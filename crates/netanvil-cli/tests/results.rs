@@ -541,6 +541,18 @@ fn a_test_that_is_stopped_does_not_pass() {
 /// Ends a leader with `signal` once its test runs. Returns how it ended and the
 /// address of its agent.
 fn interrupt_leader(target: SocketAddr, signals: usize, signal: libc::c_int) -> (Ended, String) {
+    let moments = [" RPS target | ", "stopping the agents"];
+    interrupt_leader_at(moments, 0, target, signals, signal)
+}
+
+/// The signals are sent `millis` after `moments` appear in the log.
+fn interrupt_leader_at(
+    moments: [&str; 2],
+    millis: u64,
+    target: SocketAddr,
+    signals: usize,
+    signal: libc::c_int,
+) -> (Ended, String) {
     use std::io::{BufRead, BufReader};
     let agent = start_agent(None);
     let mut child = cli(&format!(
@@ -553,10 +565,10 @@ fn interrupt_leader(target: SocketAddr, signals: usize, signal: libc::c_int) -> 
     .unwrap();
     let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut seen = String::new();
-    for i in 0..signals {
-        let expected = [" RPS target | ", "stopping the agents"][i];
+    for expected in &moments[..signals] {
         let line = log.find(|line| line.as_ref().unwrap().contains(expected));
         seen += &line.expect("the leader ended too early").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(millis));
         let pid = child.id().try_into().unwrap();
         // SAFETY: it is a child that nobody has waited for yet.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
@@ -587,6 +599,21 @@ fn a_leader_that_is_interrupted_stops_its_agents_and_has_a_result() {
         assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
         assert_eq!(result["error"], "the test was stopped by a signal");
         assert_eq!(result["verdict"]["passed"], false);
+    }
+}
+
+/// The agents then say that the test was stopped, which the leader has done.
+#[test]
+fn stopping_a_test_before_it_starts_is_not_a_failure_of_the_agents() {
+    let _alone = alone();
+    let server = recording::http();
+    // Different stages of the preparation.
+    for millis in [0, 5, 10, 20, 40] {
+        let moments = ["found agent at", ""];
+        let (ended, agent) = interrupt_leader_at(moments, millis, server.addr, 1, libc::SIGINT);
+        assert_eq!(ended.code, 1, "{}", ended.stderr);
+        assert_eq!(ended.json()["error"], "the test was stopped by a signal");
+        assert_eq!(state_of(&agent), "Idle");
     }
 }
 

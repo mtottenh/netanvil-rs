@@ -723,9 +723,7 @@ fn take_early_commands(
 ) -> Result<()> {
     for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
         if matches!(command, WorkerCommand::Stop) {
-            return Err(NetAnvilError::Engine(
-                "stopped before the test started".into(),
-            ));
+            return Err(NetAnvilError::StoppedEarly);
         }
         commands.push(command);
     }

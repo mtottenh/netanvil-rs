@@ -559,6 +559,15 @@ fn stopping_a_test_before_it_is_ready_is_not_a_failure() {
     assert_eq!(agent.about("stop", "t"), None);
     let outcome = agent.result("t");
     assert!(outcome.error.is_none() && outcome.result.is_none());
+
+    // Now only the start is missing.
+    let ready = config(&server, 3);
+    assert_eq!(agent.prepare("t2", LONG, &ready), None);
+    agent.await_phase("t2", TestPhase::Ready);
+    assert_eq!(agent.about("stop", "t2"), None);
+    let outcome = agent.result("t2");
+    assert!(outcome.error.is_none() && outcome.result.is_none());
+    assert_eq!(server.requests().len(), 0);
 }
 
 #[test]

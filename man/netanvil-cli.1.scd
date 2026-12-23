@@ -86,13 +86,15 @@ What the kernel does not tell, for example in a container, is not mentioned.
 	side that closes a connection first cannot use its port again for 60
 	seconds. If that is this machine, a test with a new connection for each
 	request cannot do more than 470 per second to one address and port for
-	longer than a minute. Loopback targets do not have this problem.
+	longer than a minute. For loopback targets, the kernel only waits for a
+	second.
 
 	Reuse connections (*--connection-policy* _keepalive_), use more target
-	addresses or ports or more agents, widen the range
-	(*sysctl -w net.ipv4.ip_local_port_range="1024 65535"*; reserve the ports of services
-	on this machine with _net.ipv4.ip_local_reserved_ports_), or allow ports
-	to be reused after a second (*sysctl -w net.ipv4.tcp_tw_reuse=1*).
+	addresses, ports or agents, or widen the range
+	(*sysctl -w net.ipv4.ip_local_port_range="1024 65535"*). If services on
+	this machine listen on ports in the new range, reserve those with
+	_net.ipv4.ip_local_reserved_ports_. Or let the kernel reuse ports after a
+	second (*sysctl -w net.ipv4.tcp_tw_reuse=1*).
 
 *Open files*
 	Every connection is an open file, and each worker needs two more. The
@@ -107,23 +109,34 @@ What the kernel does not tell, for example in a container, is not mentioned.
 	of a load generator; reserve whole CPUs for it instead.
 
 *Network card*
-	Only for targets that are reached through a hardware device, and high
-	rates. The device can interrupt the CPU of the timer thread: move its
-	interrupts with _/proc/irq/N/smp_affinity_list_, or the test with
-	*taskset*. It can have fewer receive queues than there are workers: use
-	more (*ethtool -L*), or RPS (_/sys/class/net/DEV/queues/rx-\*/rps_cpus_).
-	Responses can arrive on another CPU than that of the worker
-	that waits for them, which is only measured if _health_sample_rate_ is set
-	in the configuration: use aRFS or RFS.
+	This is only about high rates, and targets that are reached through a
+	hardware device.
 
-The NUMA node of the network card is not checked. It is in
-_/sys/class/net/DEV/device/numa_node_. If the workers fit on that node, start the
-test with *numactl --cpunodebind=N --membind=N*.
+	The device can interrupt the CPU of the timer thread. Move its interrupts
+	to other CPUs (_/proc/irq/N/smp_affinity_list_), or the test (*taskset*).
 
-Idle states of CPUs are not checked. If a CPU sleeps deeply between two requests,
-it takes up to some hundred microseconds to wake up, which is part of low
-latencies. To compare, run *cpupower idle-set -D 10* for the duration of the
-test.
+	It can have fewer receive queues than there are workers. Use more of them
+	(*ethtool -L*), or let the kernel spread the work
+	(_/sys/class/net/DEV/queues/rx-\*/rps_cpus_).
+
+	Responses can arrive on another CPU than that of the worker that waits
+	for them. This is only measured with *--health-sample-rate*. Use aRFS
+	(*ethtool -K DEV ntuple on*) or RFS (_net.core.rps_sock_flow_entries_).
+
+Two more things can matter, but are not checked:
+
+*NUMA domains*
+	A server with several sockets has several. Linux calls them nodes, and
+	the one of the network card is in
+	_/sys/class/net/DEV/device/numa_node_. If it has enough cores for all
+	workers and two more, start the test there with
+	*numactl --cpunodebind=N --membind=N*.
+
+*Idle CPUs*
+	A CPU that sleeps deeply between two requests takes up to some hundred
+	microseconds to wake up, which is part of low latencies. To compare, use
+	*cpupower idle-set -D 10* before a test, and *cpupower idle-set -E*
+	after it.
 
 # CONCEPTS
 

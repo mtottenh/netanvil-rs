@@ -211,8 +211,9 @@ the latency.
 
 `netanvil-runner` compares the planned load with the machine before the test
 (`preflight.rs`), and looks at counters of the kernel before and after it
-(`watch.rs`). `machine.rs` reads the files for both, below a root directory that
-tests replace. A missing file means that a limit is not known, and nothing is
+(`watch.rs`). Both only judge facts: `machine.rs` reads the files of the kernel,
+below a root directory that tests replace, and `servers.rs` finds the addresses
+of the targets. A missing file means that a limit is not known, and nothing is
 said about it.
 
 A test is **refused** only if it could not send anything, whatever the target
@@ -228,12 +229,18 @@ connection, or if there is no local port. All else is a **warning**:
   request and sleeps otherwise, and only if that has no real-time priority, as the
   quota does not apply then. After the test, the number of throttled periods tells
   what really happened.
-- *Interrupts and queues of the network device.* These need a high
-  rate to matter, so there is a threshold for each, and nothing is said about
-  targets that are not behind a hardware device.
+- *Interrupts and queues of the network device.* These need a high rate to
+  matter, so there is a threshold for each, and nothing is said about targets that
+  are not behind a hardware device.
 
-The check for workers on another NUMA node than the network device says nothing
-yet, because the runner does not know which CPUs belong to a node.
+Each address and port of a target has all local ports to itself, so ports are
+counted for each server, however many names it has. That can need DNS. It is only
+asked if the ports for one address are not enough for all requests together, and
+for two seconds at most: a warning must not delay a test or its result.
+
+The check for workers in another NUMA domain than the network device says nothing
+yet, because the runner does not know which cores belong to one. Linux calls such
+a domain a node, which is an agent here.
 
 Warnings are logged and are part of the result. An agent does not find the rate in
 its configuration, so `prepare` tells it separately what to expect. Its warnings

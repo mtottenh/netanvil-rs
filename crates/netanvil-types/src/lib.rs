@@ -21,6 +21,7 @@ pub mod spec;
 pub mod submission;
 pub mod target;
 pub mod tcp_spec;
+pub mod text;
 pub mod traits;
 pub mod udp_spec;
 mod validate;

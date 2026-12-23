@@ -7,6 +7,7 @@ use netanvil_proto::cluster::{
     StartRequest, TestOutcome, TestReport, TestRequest,
 };
 use netanvil_serve::{Token, MAX_BODY_BYTES};
+use netanvil_types::text::printable;
 use netanvil_types::TlsConfig;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::de::DeserializeOwned;
@@ -16,14 +17,14 @@ use serde::{Deserialize, Serialize};
 /// 100 KB.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
-/// Why a request to an agent had no success.
+/// Why a request to an agent had no success. Often in the agent's own words.
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     /// It is unknown whether the agent carried the request out.
-    #[error("{0}")]
+    #[error("{}", printable(.0))]
     NoAnswer(String),
     /// The agent did not carry the request out.
-    #[error("{message}")]
+    #[error("{}", printable(message))]
     Refused { code: RefusalCode, message: String },
 }
 

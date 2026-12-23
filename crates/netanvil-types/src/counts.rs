@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::SignalAggregation;
 use crate::request::{LatencyEvidence, Outcome};
+use crate::text::printable;
 
 /// Counters of what became of the requests of a test, or of a part of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +168,7 @@ impl HeaderValues {
         let mut shown = Vec::new();
         for (value, count) in all.into_iter().take(n) {
             // What a server sends must not control the terminal.
-            shown.push((value.escape_debug().to_string(), *count));
+            shown.push((printable(value).into_owned(), *count));
         }
         if rest > 0 {
             shown.push(("(other values)".into(), rest));

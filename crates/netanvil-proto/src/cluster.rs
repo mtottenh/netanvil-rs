@@ -13,6 +13,7 @@ use netanvil_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use netanvil_types::text::printable;
 pub use netanvil_types::Counts;
 
 /// Version of the messages in this module. Raise it with every change that an
@@ -66,7 +67,8 @@ pub struct TestRef {
 
 impl std::fmt::Display for TestRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "test {} of leader {}", self.test_id, self.leader_id)
+        let (test, leader) = (printable(&self.test_id), printable(&self.leader_id));
+        write!(f, "test {test} of leader {leader}")
     }
 }
 
@@ -103,8 +105,8 @@ impl NodeVersion {
             return Ok(());
         }
         let release = match self.release.as_str() {
-            "" => "an older release",
-            release => release,
+            "" => "an older release".into(),
+            release => printable(release),
         };
         Err(format!(
             "it runs {release} with version {} of the cluster protocol, this leader runs \
@@ -231,6 +233,73 @@ pub enum TestPhase {
     Draining,
     /// Over, whether it succeeded or not.
     Finished,
+}
+
+/// More I/O workers than any machine has.
+const MAX_WORKERS: usize = 1 << 16;
+
+fn check_time(name: &str, secs: f64) -> Result<(), String> {
+    match Duration::try_from_secs_f64(secs) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!("{name} is not a time: {secs}")),
+    }
+}
+
+/// For rates and ratios.
+fn check_rates(name: &str, values: &[f64]) -> Result<(), String> {
+    match values.iter().find(|v| !v.is_finite() || **v < 0.0) {
+        None => Ok(()),
+        Some(value) => Err(format!("{name} cannot be {value}")),
+    }
+}
+
+fn check_saturation(s: &SaturationInfo) -> Result<(), String> {
+    let values = [
+        s.backpressure_ratio,
+        s.delayed_request_ratio,
+        s.rate_achievement,
+        s.cpu_affinity_ratio,
+        s.tcp_rtt_mean_ms,
+        s.tcp_rtt_max_ms,
+        s.tcp_retransmit_ratio,
+    ];
+    check_rates("saturation", &values)
+}
+
+impl TestReport {
+    /// Whether the leader can calculate with this.
+    pub fn check(&self) -> Result<(), String> {
+        if self.workers > MAX_WORKERS {
+            return Err(format!("no agent has {} workers", self.workers));
+        }
+        let Some(window) = &self.window else {
+            return Ok(());
+        };
+        check_time("elapsed_secs", window.elapsed_secs)?;
+        check_rates("target_rps", &[window.target_rps])?;
+        check_rates("current_rps", &[window.current_rps])?;
+        for signal in window.signals.values() {
+            check_time("last_at", signal.last_at)?;
+        }
+        check_saturation(&window.saturation)
+    }
+}
+
+impl NodeResult {
+    /// Whether the leader can calculate with this, and it is not less than what
+    /// the agent has `reported` before.
+    pub fn check(&self, reported: Option<&WindowReport>) -> Result<(), String> {
+        check_time("duration_secs", self.duration_secs)?;
+        check_saturation(&self.saturation)?;
+        match reported {
+            Some(report) if self.counts.since(report.measured).is_none() => Err(format!(
+                "it is less than what was reported during the test, for example {} instead of \
+                 {} requests",
+                self.counts.requests, report.measured.requests
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Answer to `report`.

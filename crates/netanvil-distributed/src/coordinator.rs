@@ -22,6 +22,7 @@ use netanvil_proto::cluster::{
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::counts::merge_header_counts;
+use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeState,
     PacketCounterDeltas, Placement, RateConfig, RateController, Result, SaturationAssessment,
@@ -204,8 +205,10 @@ impl Node {
         !self.lost && self.phase == Some(TestPhase::Running)
     }
 
+    /// `why` can be in the agent's own words.
     fn fail(&mut self, why: String) {
         if self.error.is_none() {
+            let why = printable(&why).into_owned();
             tracing::error!(node = %self.id, "{why}");
             self.error = Some(why);
         }
@@ -1004,6 +1007,16 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let mut again = false;
             for (i, answer) in answers {
                 let node = &mut self.nodes[i];
+                let answer = answer.and_then(|outcome| {
+                    let checked = outcome
+                        .result
+                        .as_ref()
+                        .map(|r| r.check(node.report.as_ref()));
+                    match checked.unwrap_or(Ok(())) {
+                        Ok(()) => Ok(outcome),
+                        Err(e) => Err(NodeError::NoAnswer(format!("unusable result: {e}"))),
+                    }
+                });
                 match answer {
                     Ok(outcome) => {
                         node.last_seen = SystemTime::now();
@@ -1194,6 +1207,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     fn take_reports(&mut self, answers: Answers<TestReport>) {
         for (i, answer) in answers {
             let node = &mut self.nodes[i];
+            // An agent that only sends nonsense is as good as lost.
+            let answer = answer.and_then(|report| match report.check() {
+                Ok(()) => Ok(report),
+                Err(e) => Err(NodeError::NoAnswer(format!("unusable report: {e}"))),
+            });
             match answer {
                 Ok(report) if report.test != self.test => {
                     tracing::warn!(node = %node.id, "ignoring a report about {}", report.test);

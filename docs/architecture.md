@@ -674,6 +674,12 @@ that names both nodes' releases. The leader reads the version before anything el
 in the answer. A new field of `TestConfig` needs a new version too, because agents
 refuse fields that they do not know. All nodes should run the same release.
 
+**Trust.** What an agent says ends up on the terminal and in the calculations of the
+leader. Control characters in its words are escaped (`netanvil_types::text`) before
+they get into errors, logs and reports. A report with an impossible time or rate
+counts as none, so such an agent is given up like one that is silent, and a result
+that is less than the last report counts as missing.
+
 **Order.** `start` and `rate` carry increasing sequence numbers, and an agent
 refuses one that is not newer than the last. Reports number the agent's
 measurement windows, so the leader can tell a repeated or outdated report from a

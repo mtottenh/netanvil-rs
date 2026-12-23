@@ -70,6 +70,10 @@ struct Fake {
     generator_errors: f64,
     /// Requests that are missing in its event log.
     unlogged: u64,
+    /// What it says when it fails.
+    last_words: &'static str,
+    /// Changes what it reports, and the counts of its result.
+    lies: Option<fn(&mut WindowReport)>,
     /// Time until a request completes, for the reports during the test.
     latency: f64,
 
@@ -117,6 +121,8 @@ fn agent(id: &str) -> Fake {
         restarts_at: None,
         generator_errors: 0.0,
         unlogged: 0,
+        last_words: "out of memory",
+        lies: None,
         latency: 0.0,
         config: None,
         prepared: None,
@@ -272,6 +278,9 @@ impl Fake {
         );
         if target_rps > self.capacity_at(Instant::now()) {
             window.saturation.assessment = SaturationAssessment::ClientSaturated;
+        }
+        if let Some(lie) = self.lies {
+            lie(&mut window);
         }
         (seq > 0).then_some(window)
     }
@@ -456,7 +465,7 @@ impl NodeClient for Cluster {
                     Some((from, earlier)) if a.elapsed() >= from => earlier,
                     _ => phase,
                 },
-                error: (failed || objects).then(|| "out of memory".into()),
+                error: (failed || objects).then(|| a.last_words.into()),
                 invalid: objects,
                 workers: a.workers,
                 window: a.window(),
@@ -499,7 +508,12 @@ impl NodeClient for Cluster {
                 });
             };
             let sending = a.end().unwrap() - started;
-            let counts = a.counts(sending.as_secs_f64());
+            let mut counts = a.counts(sending.as_secs_f64());
+            if let Some(lie) = a.lies {
+                let mut report = WindowReport::default();
+                lie(&mut report);
+                counts.requests -= report.measured.requests;
+            }
             let mut result = NodeResult {
                 duration_secs: sending.as_secs_f64(),
                 counts,
@@ -515,7 +529,7 @@ impl NodeClient for Cluster {
             let histogram = &mut result.histograms.response_time;
             histogram.record_n(10_000_000, counts.requests).unwrap();
             Ok(TestOutcome {
-                error: a.fails_at.map(|_| "out of memory".into()),
+                error: a.fails_at.map(|_| a.last_words.into()),
                 result: Some(result),
             })
         })
@@ -874,6 +888,73 @@ async fn the_result_of_a_lost_agent_that_is_back_at_the_end_is_fetched() {
     assert_eq!(lost.result.duration_secs, 13.5);
     assert_eq!(lost.result.counts.requests, 675);
     assert_eq!(cluster.get("b").stops, 1);
+}
+
+/// It would control the terminal of whoever reads them, or forge log lines.
+#[tokio::test(start_paused = true)]
+async fn the_words_of_an_agent_are_only_text() {
+    let rude = Fake {
+        fails_at: Some(2.0),
+        last_words: "gone\x1b[2J\nPASSED",
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), rude]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let result = seen.result();
+    for error in [&result.error, &result.nodes[1].error] {
+        let error = error.as_ref().unwrap();
+        assert!(error.contains("gone\\u{1b}[2J\\nPASSED"), "{error:?}");
+    }
+    let refusing = Fake {
+        refuses: Some("go\naway"),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[refusing]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("go\\naway"), "{error:?}");
+}
+
+/// Its last usable report counts, and the others do its part.
+#[tokio::test(start_paused = true)]
+async fn an_agent_whose_numbers_are_impossible_is_given_up() {
+    let lies: [fn(&mut WindowReport); 5] = [
+        |w| w.elapsed_secs = -1.0,
+        |w| w.elapsed_secs = f64::INFINITY,
+        |w| w.target_rps = -5.0,
+        |w| w.current_rps = f64::NAN,
+        |w| w.saturation.rate_achievement = -0.1,
+    ];
+    for lie in lies {
+        let liar = Fake {
+            lies: Some(lie),
+            ..agent("b")
+        };
+        let cluster = Cluster::of(&[agent("a"), liar]);
+        let seen = run(&cluster, coordinator(&cluster, config(60))).await;
+        let error = seen.result().error.as_ref().unwrap();
+        assert!(error.contains("unusable report"), "{error}");
+        assert_eq!(seen.result().nodes[1].status, NodeStatus::Lost);
+        assert_eq!(cluster.get("a").rates.last().unwrap().1, 100.0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_is_not_less_than_what_was_reported() {
+    let forgets = Fake {
+        lies: Some(|w| w.measured.requests += 200),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), forgets]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(
+        error.contains("result is missing") && error.contains("less than"),
+        "{error}"
+    );
+    let known = seen.result().nodes[1].result.counts.requests;
+    assert!(known > 500, "{known}");
 }
 
 #[tokio::test(start_paused = true)]

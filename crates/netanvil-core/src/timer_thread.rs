@@ -257,6 +257,7 @@ pub fn timer_loop_with_permit(
         workers: workers.into_iter().map(Some).collect(),
         heap: BinaryHeap::new(),
         rate_per_worker: None,
+        settled_until: None,
         stats,
         permit,
     };
@@ -301,6 +302,9 @@ struct Timer {
     heap: BinaryHeap<Reverse<(Instant, usize)>>,
     /// As of the last rate update.
     rate_per_worker: Option<f64>,
+    /// The schedule cannot change before this time any more: the last request
+    /// that was sent was due then, or an earlier change took effect.
+    settled_until: Option<Instant>,
     stats: TimerStats,
     permit: Option<SendPermit>,
 }
@@ -411,16 +415,26 @@ impl Timer {
         None
     }
 
-    /// Change the rate as of `at`. What was due before follows from the old one.
+    /// Change the rate as of `at`. What was due before follows from the old one,
+    /// and so does what was sent before the timer heard of the change. To make up
+    /// for that would mean silence for many of the new intervals after a large
+    /// cut. All workers continue from the same time, so they still take turns.
     fn update_rate(&mut self, rps: f64, at: Instant, deadline: Instant) {
         let per_worker = rps / self.schedulers.len() as f64;
         tracing::debug!(total_rps = rps, per_worker, "rate update received");
-        if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
-            self.flush_overdue(at, deadline);
-            self.rate_per_worker = Some(per_worker);
+        if !is_valid_rate(per_worker) {
+            tracing::warn!(rps, "ignoring invalid request rate");
+            return;
         }
+        if self.rate_per_worker == Some(per_worker) {
+            return;
+        }
+        self.flush_overdue(at.min(Instant::now()), deadline);
+        self.rate_per_worker = Some(per_worker);
+        let from = self.settled_until.map_or(at, |settled| settled.max(at));
+        self.settled_until = Some(from);
         for s in &mut self.schedulers {
-            s.update_rate(per_worker, at);
+            s.update_rate(per_worker, from);
         }
         // Pending events have moved.
         self.rebuild_heap();
@@ -445,9 +459,9 @@ impl Timer {
                 self.broadcast(|| WorkerControl::UpdateMetadata(headers.clone()));
                 None
             }
-            TimerCommand::Stop => {
+            TimerCommand::Stop { at } => {
                 let now = Instant::now();
-                self.flush_overdue(now, now + STOP_FLUSH_TIMEOUT);
+                self.flush_overdue(at.min(now), now + STOP_FLUSH_TIMEOUT);
                 Some(End::Stopped)
             }
             TimerCommand::Abort => Some(End::Aborted),
@@ -504,6 +518,7 @@ impl Timer {
         else {
             return;
         };
+        self.settled_until = self.settled_until.max(Some(intended_time));
 
         let counting = self.permit.as_ref().filter(|p| p.counts(intended_time));
         if let Some(permit) = counting.filter(|permit| !permit.take()) {

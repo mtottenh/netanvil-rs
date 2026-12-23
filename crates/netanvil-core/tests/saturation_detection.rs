@@ -55,7 +55,7 @@ fn timer_backpressure_increments_dropped_counter() {
 
     // Don't drain the channel — let it fill up
     std::thread::sleep(Duration::from_millis(300));
-    let _ = cmd_tx.send(netanvil_core::TimerCommand::Stop);
+    let _ = cmd_tx.send(netanvil_core::TimerCommand::Stop { at: Instant::now() });
     let _ = thread.join();
 
     let dispatched = stats_read.dispatched.load(Ordering::Relaxed);

@@ -271,7 +271,10 @@ impl Coordinator {
             "test completed, waiting for outstanding requests"
         );
 
-        let _ = self.timer_handle.command_tx.send(TimerCommand::Stop);
+        let _ = self
+            .timer_handle
+            .command_tx
+            .send(TimerCommand::Stop { at: stopped_at });
         if let Some(callback) = self.on_drain.take() {
             callback();
         }
@@ -469,7 +472,7 @@ impl Coordinator {
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
                 self.stopped = true;
-                TimerCommand::Stop
+                TimerCommand::Stop { at: Instant::now() }
             }
         };
         let _ = self.timer_handle.command_tx.send(forward);

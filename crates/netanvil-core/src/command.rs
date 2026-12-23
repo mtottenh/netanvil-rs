@@ -40,15 +40,22 @@ pub enum TimerCommand {
     UpdateRate {
         rps: f64,
         /// When it was decided. However late the timer gets to it, the schedule
-        /// changes at this time, so that no request goes missing.
+        /// changes at this time, so that no request goes missing. Only what was
+        /// sent already stays as it is: if a request was due later, the rate
+        /// changes from there on.
         at: std::time::Instant,
     },
     /// Forward target URL updates to I/O workers.
     UpdateTargets(Targets),
     /// Forward header updates to I/O workers.
     UpdateMetadata(Vec<(String, String)>),
-    /// Dispatch what is due, then exit. Workers finish what is in flight.
-    Stop,
+    /// Dispatch what was due before `at`, then exit. Workers finish what is in
+    /// flight.
+    Stop {
+        /// When it was decided. A timer that is late does not send what would
+        /// have been due since.
+        at: std::time::Instant,
+    },
     /// Stop dispatching and exit. Workers exit without waiting for anything.
     Abort,
 }

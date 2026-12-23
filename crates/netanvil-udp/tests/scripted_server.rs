@@ -981,3 +981,57 @@ async fn loss_that_duplicates_may_hide_is_within_the_range() {
         }
     }
 }
+
+/// A request that has to wait 120 ms for the only socket. The remaining 180 ms
+/// are enough for most replies, but one has taken 200 ms before.
+#[compio::test]
+async fn a_request_that_had_less_time_than_others_needed_is_not_lost() {
+    for refused in [false, true] {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0; 100];
+            for index in 0..=22 {
+                let (n, peer) = socket.recv_from(&mut buf).unwrap();
+                std::thread::sleep(Duration::from_millis(match index {
+                    0 => 200,
+                    21 => 120,
+                    22 => 1000, // no reply
+                    _ => 0,
+                }));
+                if refused && index == 21 {
+                    // From now on, the port accepts nothing from the client.
+                    socket.connect("127.0.0.1:9").unwrap();
+                }
+                if index < 22 {
+                    socket.send_to(&buf[..n], peer).unwrap();
+                }
+            }
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_millis(300),
+            max_sockets: 1,
+            ..Default::default()
+        });
+        let spec = spec(target, b"ping");
+        for _ in 0..21 {
+            run_ok(&executor, &spec).await;
+        }
+        let first = run(&executor, &spec);
+        let (first, second) = futures::future::join(first, run(&executor, &spec)).await;
+        assert!(first.error.is_none(), "{first:?}");
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        assert_eq!(packets.sent, 23, "{second:?}");
+        if refused {
+            // However long it had waited, there would be no reply.
+            assert_eq!((packets.lost, packets.given_up), (1, 0), "{second:?}");
+        } else {
+            assert_eq!((packets.lost, packets.given_up), (0, 1), "{second:?}");
+            assert!(matches!(
+                second.error,
+                Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
+            ));
+        }
+    }
+}

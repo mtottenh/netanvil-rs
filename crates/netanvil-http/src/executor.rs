@@ -29,10 +29,15 @@ use crate::tasks::Tasks;
 /// Parsed URLs to remember. Tests usually cycle through a few.
 const MAX_PARSED_URLS: usize = 1024;
 
-/// How often to send a request again that an HTTP/2 server declined. Requests
-/// that wait for one of a server's few streams can meet the end of several
-/// connections in a row.
+/// How often to send a request again because its HTTP/2 connection ended before
+/// the server processed it. Requests that wait for one of a server's few
+/// streams can meet the end of several connections in a row.
 const MAX_DECLINED: u32 = 32;
+
+/// How long to wait before each time a request is sent again that an HTTP/2
+/// server refused. A server that refuses streams is usually overloaded, and
+/// this adds to the configured load, so there are only two more attempts.
+const REFUSED_BACKOFF: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(100)];
 
 /// HTTP executor on hyper's connections over compio sockets.
 ///
@@ -222,6 +227,7 @@ impl HttpExecutor {
         let origin = &target.origin;
         let is_last_use = asks_to_close(request.headers());
         let mut declined = 0;
+        let mut backoff = REFUSED_BACKOFF.iter();
         loop {
             let checkout = if self.config.abandon_connections {
                 origin.acquire_new(progress).await
@@ -257,7 +263,16 @@ impl HttpExecutor {
                     declined += 1;
                     build_request(spec)?
                 }
-                Retry::Declined => return Err(error::declined_repeatedly(declined + 1, &error)),
+                Retry::Declined => return Err(error::declined_repeatedly(&error)),
+                Retry::Refused => {
+                    let Some(delay) = backoff.next() else {
+                        return Err(error::declined_repeatedly(&error));
+                    };
+                    // Other requests may use the connection meanwhile.
+                    drop(conn);
+                    compio::time::sleep(*delay).await;
+                    build_request(spec)?
+                }
                 Retry::Unsent(_) | Retry::No => return Err(error),
             };
         }

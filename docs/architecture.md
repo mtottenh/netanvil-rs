@@ -478,7 +478,7 @@ layer:
    share a connection, so beyond the server's stream limit they queue in the
    client. The wait counts as latency, but nothing says that it happened. When
    the server ends the connection or refuses streams, requests that it did not
-   process are sent again.
+   process are sent again (see `netanvil-protocols(7)`).
 
 2. **io_uring completion latency.** Under extreme load, io_uring completion
    processing in I/O workers may delay `recv_async()`, increasing the gap

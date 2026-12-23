@@ -110,8 +110,10 @@ pub(crate) enum Retry {
     No,
     /// It never left; here it is.
     Unsent(Box<HttpRequest>),
-    /// The server said that it did not and will not process it.
+    /// The connection ended, and the server said that it did not process it.
     Declined,
+    /// The server refused this request, but not the connection.
+    Refused,
 }
 
 impl Conn {
@@ -141,6 +143,9 @@ impl Conn {
         };
         let sender = if is_h2 {
             let (sender, connection) = http2::Builder::new(executor.clone())
+                // Until the server says how many it takes, which it does first
+                // of all. More would be refused if it takes fewer.
+                .initial_max_send_streams(1)
                 .handshake(stream)
                 .await
                 .map_err(|e| error::exchange(&e))?;
@@ -221,7 +226,8 @@ impl Conn {
         let retry = match request {
             Some(request) => Retry::Unsent(Box::new(request)),
             // hyper cancels requests whose stream was never opened.
-            None if is_h2 && (declined.is_some() || e.is_canceled()) => Retry::Declined,
+            None if declined == Some(Declined::Stream) => Retry::Refused,
+            None if declined.is_some() || (is_h2 && e.is_canceled()) => Retry::Declined,
             None => Retry::No,
         };
         // A connection that ended before it saw the request knows better why
@@ -790,6 +796,27 @@ mod tests {
         turn(50).await;
         assert_eq!(pool.origin.idle.borrow().len(), 1);
         assert!(pool.origin.take_idle().is_none(), "the server closed it");
+    }
+
+    /// A request can outlive the interest in its connection.
+    #[compio::test]
+    async fn nothing_is_kept_once_the_pool_is_closed() {
+        let server = server();
+        let pool = Pool::new(server.port, 0);
+        let (conn, _) = pool.acquire().await;
+        let (other, _) = pool.acquire().await;
+        pool.origin.close();
+        pool.put_back(conn).await;
+        pool.origin.abandon(other);
+        assert!(pool.origin.idle.borrow().is_empty());
+        assert!(pool.origin.abandoned.borrow().is_empty());
+        for _ in 0..200 {
+            if pool.origin.open.get() == 0 {
+                return;
+            }
+            turn(10).await;
+        }
+        panic!("{} connections are still open", pool.origin.open.get());
     }
 
     #[compio::test]

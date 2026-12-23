@@ -26,7 +26,7 @@ Mode](#distributed-mode) below.
 
 ## Building
 
-Requires Rust 1.75+ and Linux kernel 5.6+ (for io_uring).
+Requires Rust 1.89+ and Linux kernel 5.6+ (for io_uring).
 
 ```
 cargo build --release

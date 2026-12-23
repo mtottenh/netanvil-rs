@@ -47,6 +47,7 @@ pub fn worker_config(
         metrics_tx,
         recycle_rx: flume::unbounded().1,
         core_id,
+        num_workers: core_id + 1,
         metrics_interval,
         drain_timeout: Duration::from_secs(5),
     }

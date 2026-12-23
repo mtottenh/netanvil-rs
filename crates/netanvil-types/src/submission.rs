@@ -189,7 +189,7 @@ fn created_path(
 /// Certificates and keys have to be part of the test.
 fn check_pem(field: &str, source: &Option<String>) -> Result<()> {
     match source {
-        Some(source) if !source.contains("-----BEGIN ") => refuse(format!(
+        Some(source) if !TlsClientConfig::is_inline_pem(source) => refuse(format!(
             "{field} has to be PEM text, as submitted tests cannot name files"
         )),
         _ => Ok(()),
@@ -283,15 +283,7 @@ mod tests {
         ];
         for set in set {
             let with = |source: &str| {
-                let mut tls = TlsClientConfig {
-                    client_cert: None,
-                    client_key: None,
-                    ca_cert: None,
-                    verify_server: true,
-                    sni_override: None,
-                    cipher_list: None,
-                    disable_session_resumption: false,
-                };
+                let mut tls = TlsClientConfig::default();
                 set(&mut tls, source.into());
                 TestConfig {
                     tls_client: Some(tls),

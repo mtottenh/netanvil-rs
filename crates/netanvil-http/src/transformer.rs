@@ -66,6 +66,9 @@ pub struct ConnectionPolicyTransformer {
 }
 
 impl ConnectionPolicyTransformer {
+    /// # Panics
+    /// If the policy's `connection_lifetime` has invalid parameters;
+    /// `TestConfig::validate` rejects those.
     pub fn new(
         inner: Box<dyn RequestTransformer<Spec = HttpRequestSpec>>,
         policy: ConnectionPolicy,
@@ -74,7 +77,10 @@ impl ConnectionPolicyTransformer {
             ConnectionPolicy::Mixed {
                 connection_lifetime: Some(dist),
                 ..
-            } => Some(LifecycleCounter::new(dist.clone())),
+            } => Some(
+                LifecycleCounter::new(dist.clone())
+                    .expect("distribution was validated with the config"),
+            ),
             _ => None,
         };
 
@@ -88,6 +94,10 @@ impl ConnectionPolicyTransformer {
 
     /// Create with a deterministic seed for reproducible behavior in tests.
     /// Production code should use `new()` which seeds from OS entropy.
+    ///
+    /// # Panics
+    /// If the policy's `connection_lifetime` has invalid parameters;
+    /// `TestConfig::validate` rejects those.
     pub fn with_seed(
         inner: Box<dyn RequestTransformer<Spec = HttpRequestSpec>>,
         policy: ConnectionPolicy,
@@ -97,7 +107,10 @@ impl ConnectionPolicyTransformer {
             ConnectionPolicy::Mixed {
                 connection_lifetime: Some(dist),
                 ..
-            } => Some(LifecycleCounter::with_seed(dist.clone(), seed)),
+            } => Some(
+                LifecycleCounter::with_seed(dist.clone(), seed)
+                    .expect("distribution was validated with the config"),
+            ),
             _ => None,
         };
 
@@ -161,16 +174,18 @@ pub type HttpTransformerFactory =
     Box<dyn Fn(usize) -> Box<dyn RequestTransformer<Spec = HttpRequestSpec>> + Send + Sync>;
 
 /// Factory for the transformer chain that applies `headers` and `policy`.
+///
+/// # Panics
+/// The returned factory panics if the policy's `connection_lifetime` has
+/// invalid parameters; `TestConfig::validate` rejects those.
 pub fn transformer_factory(
     headers: Vec<(String, String)>,
     policy: ConnectionPolicy,
 ) -> HttpTransformerFactory {
     Box::new(move |_core_id| {
-        let base: Box<dyn RequestTransformer<Spec = HttpRequestSpec>> = if headers.is_empty() {
-            Box::new(NoopTransformer)
-        } else {
-            Box::new(HeaderTransformer::new(headers.clone()))
-        };
+        // Also without headers, because they can be set while the test runs.
+        let base: Box<dyn RequestTransformer<Spec = HttpRequestSpec>> =
+            Box::new(HeaderTransformer::new(headers.clone()));
         match &policy {
             ConnectionPolicy::KeepAlive => base,
             policy => Box::new(ConnectionPolicyTransformer::new(base, policy.clone())),

@@ -53,8 +53,12 @@ impl SimpleUdpGenerator {
     ///
     /// When set, each datagram's payload (excluding the 8-byte sequence header)
     /// is sized according to the distribution.
+    ///
+    /// # Panics
+    /// If the parameters of the distribution are invalid.
     pub fn with_payload_size_dist(mut self, dist: ValueDistribution<usize>) -> Self {
-        self.payload_size_sampler = Some(Sampler::new(&dist));
+        self.payload_size_sampler =
+            Some(Sampler::new(&dist).expect("invalid payload size distribution"));
         self
     }
 }

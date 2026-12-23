@@ -91,7 +91,11 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 
 Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 
-	*HTTP*: *--method*, *-H*/*--header*, *--http-version*, *--error-threshold*
+	*HTTP*: *--method*, *-H*/*--header*, *--http-version*, *--error-threshold*,
+	*--connect-timeout*, *--dns-mode*, *--target-ca*, *--target-cert*,
+	*--target-key*, *--target-sni*, *--target-insecure*
+
+	*HTTP and TCP*: *--max-connections*
 
 	*TCP/UDP*: *--payload*, *--payload-hex*, *--payload-file*, *--framing*,
 	*--delimiter*, *--no-response*, *--mode*, *--request-size*,
@@ -115,7 +119,8 @@ the target and feed a JSON field into the controller as a constraint input.
 # AUTHENTICATION OPTIONS
 
 Agents on other machines require a token or certificates, see
-*netanvil-cli-agent*(1).
+*netanvil-cli-agent*(1). For https:// targets, see the *--target-* options in
+*netanvil-protocols*(7).
 
 *--agent-token-file* _PATH_
 	File with the token that the agents require. Without this option, the
@@ -125,6 +130,12 @@ Agents on other machines require a token or certificates, see
 mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
 if only some of them are given. The certificate of an agent has to be valid for
 the address in *--workers*.
+
+*--allow-unencrypted-target-key*
+	Send the private key given with *--target-key* to the agents even though
+	mTLS is not enabled. Anyone who can read the traffic then has the key.
+	Without this option, the command fails before it contacts any agent, also
+	if the agents run on this machine. A token does not encrypt anything.
 
 *--tls-ca* _PATH_
 	CA certificate PEM used to verify agent certificates.
@@ -151,9 +162,9 @@ the address in *--workers*.
 	environment variable _NETANVIL_METRICS_TOKEN_ is used if it is set.
 
 *--health-sample-rate* _FRACTION_
-	Fraction (0.0-1.0) of TCP reads on each agent to sample for
-	SO_INCOMING_CPU observation. Requires kernel >= 6.7 on agents.
-	Default: _0.0_.
+	Fraction (0.0-1.0) of HTTP socket reads after which to look at the
+	connection: which CPU received the data (SO_INCOMING_CPU) and the state
+	of TCP (TCP_INFO: round-trip time, retransmits). Default: _0.0_.
 
 *--control-trace* _FILE_
 	Record per-tick controller decisions to a JSONL file. See

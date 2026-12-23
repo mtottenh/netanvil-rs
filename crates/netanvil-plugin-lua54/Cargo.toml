@@ -2,6 +2,7 @@
 name = "netanvil-plugin-lua54"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Lua 5.4 plugin runtime for netanvil-rs"

@@ -148,6 +148,14 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
             one_request_per_connection(),
         ),
         (
+            &["--connection-policy", "no-reuse"],
+            with_policy(ConnectionPolicy::NoReuse),
+            Observed {
+                reuses_connections: false,
+                ..plain()
+            },
+        ),
+        (
             &["--http-version", "2c"],
             TestConfig {
                 http_version: HttpVersion::Http2c,
@@ -291,4 +299,50 @@ fn drain_and_in_flight_limits_reach_the_agents() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("invalid --drain-timeout"), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn a_private_key_is_only_sent_unencrypted_on_request() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let pem = |name: &str| {
+        let path = dir.path().join(name);
+        let text = format!("-----BEGIN {name}-----\nc2VjcmV0\n-----END {name}-----\n");
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (cert, key) = (pem("CERTIFICATE"), pem("PRIVATE KEY"));
+    let run = |worker: &str, more: &[&str]| {
+        let mut args = vec!["leader", "--workers", worker, "--duration", "1s"];
+        args.extend(["--url", "https://127.0.0.1:9/"]);
+        args.extend(["--target-cert", &cert, "--target-key", &key]);
+        args.extend(more);
+        let output = cli(&args);
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    agent.set_nonblocking(true).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    // A token does not encrypt anything.
+    let token = dir.path().join("token");
+    std::fs::write(&token, "example-for-agents").unwrap();
+    let token = ["--agent-token-file", token.to_str().unwrap()];
+    for more in [&[][..], &token] {
+        let stderr = run(&addr, more);
+        for expected in ["unencrypted", "--tls-key", "--allow-unencrypted-target-key"] {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(agent.accept().is_err(), "the agent was contacted");
+    }
+    // Not all that encryption needs.
+    let stderr = run(&addr, &["--tls-ca", &cert]);
+    assert!(stderr.contains("--tls-key"), "{stderr}");
+    assert!(agent.accept().is_err(), "the agent was contacted");
+
+    // The agent gets it and finds that it is no real key.
+    let stderr = run(&start_agent(), &["--allow-unencrypted-target-key"]);
+    assert!(stderr.contains("TLS settings for the target"), "{stderr}");
+    assert!(!stderr.contains("c2VjcmV0"), "{stderr}");
 }

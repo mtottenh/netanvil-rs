@@ -9,6 +9,7 @@ use netanvil_types::{ConnectionConfig, InFlightCap, SchedulerConfig, TestConfig}
 
 use crate::access::{AgentCredentials, MetricsAccess};
 use crate::parsing::*;
+use crate::target_args::TargetArgs;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -64,6 +65,8 @@ pub fn run(
     output: String,
     health_sample_rate: f64,
     control_trace: Option<String>,
+    target: TargetArgs,
+    allow_unencrypted_target_key: bool,
 ) -> Result<()> {
     let output_format =
         crate::output::OutputFormat::parse(&output).map_err(|e| anyhow::anyhow!(e))?;
@@ -135,7 +138,7 @@ pub fn run(
         },
     )?;
 
-    let config = TestConfig {
+    let mut config = TestConfig {
         targets: url,
         method,
         duration,
@@ -162,9 +165,19 @@ pub fn run(
         control_trace,
         ..Default::default()
     };
+    target.apply(&mut config)?;
 
     let (tls, token) = agents.load(&workers)?;
     let is_open = tls.is_none() && token.is_none();
+    if !allow_unencrypted_target_key {
+        netanvil_distributed::check_secrets(&config, tls.is_some()).map_err(|e| {
+            anyhow::anyhow!(
+                "{e}, where anyone on the network can read it. Encrypt the connections to the \
+                 agents with --tls-ca, --tls-cert and --tls-key, or accept the risk with \
+                 --allow-unencrypted-target-key"
+            )
+        })?;
+    }
 
     let summary = format!(
         "{} {:.0} RPS, {:.0}s, {} target(s)",

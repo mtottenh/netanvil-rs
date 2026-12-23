@@ -13,6 +13,7 @@ use netanvil_types::{
 use crate::access::{warn_unencrypted, ApiToken};
 use crate::output;
 use crate::parsing::*;
+use crate::target_args::TargetArgs;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -74,6 +75,7 @@ pub fn run(
     control_trace: Option<String>,
     latency_us: Option<u32>,
     error_rate: Option<u32>,
+    target: TargetArgs,
 ) -> Result<()> {
     let duration = parse_duration(&duration).context("invalid --duration")?;
     let timeout = parse_duration(&timeout).context("invalid --timeout")?;
@@ -154,7 +156,7 @@ pub fn run(
         .map(|path| load_plugin(path, &plugin_type))
         .transpose()?;
 
-    let config = TestConfig {
+    let mut config = TestConfig {
         targets: url,
         method,
         duration,
@@ -184,6 +186,7 @@ pub fn run(
         control_trace,
         ..Default::default()
     };
+    target.apply(&mut config)?;
 
     let rate_desc = match &config.rate {
         RateConfig::Static { rps } => format!("{rps} RPS (static)"),

@@ -288,11 +288,12 @@ impl PluginSpec for TcpRequestSpec {
     type Defaults = TcpDefaults;
 
     fn defaults(config: TcpProtocolConfig, targets: Vec<SocketAddr>) -> TcpDefaults {
+        let valid = "distribution was validated with the config";
         TcpDefaults {
             targets: TargetPicker::new(Self::PROTOCOL, targets),
             request_size: (config.request_size != ValueDistribution::Fixed(0))
-                .then(|| Sampler::new(&config.request_size)),
-            response_size: Sampler::new(&config.response_size),
+                .then(|| Sampler::new(&config.request_size).expect(valid)),
+            response_size: Sampler::new(&config.response_size).expect(valid),
             config,
             rng: SmallRng::from_entropy(),
         }

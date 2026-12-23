@@ -213,6 +213,12 @@ impl TestConfig {
         if self.method.parse::<http::Method>().is_err() {
             return fail(format!("invalid HTTP method '{}'", self.method));
         }
+        let signals = self.response_signal_headers.iter().map(|s| &s.header);
+        for name in self.tracked_response_headers.iter().chain(signals) {
+            if name.parse::<http::HeaderName>().is_err() {
+                return fail(format!("invalid response header name '{name}'"));
+            }
+        }
         for (name, value) in &self.headers {
             if name.parse::<http::HeaderName>().is_err() {
                 return fail(format!("invalid header name '{name}'"));
@@ -224,6 +230,18 @@ impl TestConfig {
         if self.bandwidth_limit_bps == Some(0) {
             return fail("bandwidth_limit_bps must be greater than zero");
         }
+        let limit = self.connections.max_connections_per_core.unwrap_or(0);
+        if limit > 0
+            && matches!(
+                self.connections.connection_policy,
+                ConnectionPolicy::NoReuse
+            )
+        {
+            return fail(
+                "a connection limit does not work with the no-reuse policy: connections stay \
+                 open, so no request could be sent once the limit is reached",
+            );
+        }
         if let Some(tls) = &self.tls_client {
             if tls.client_cert.is_some() != tls.client_key.is_some() {
                 return fail("tls_client: client_cert and client_key must be given together");
@@ -233,6 +251,13 @@ impl TestConfig {
     }
 
     fn validate_protocol(&self, options: &ProtocolConfig) -> Result<()> {
+        // Ignoring these would test something else than was asked for.
+        if self.tls_client.is_some() {
+            return fail("tls_client is only supported for HTTP");
+        }
+        if self.connections.dns_mode.is_some() {
+            return fail("connections.dns_mode is only supported for HTTP");
+        }
         // A plugin replaces the generated request, so the options describing
         // that request are only required without one.
         let has_plugin = self.plugin.is_some();
@@ -329,6 +354,57 @@ mod tests {
             err.contains(expected),
             "{err:?} should mention {expected:?}"
         );
+    }
+
+    #[test]
+    fn http_only_options_are_rejected_elsewhere() {
+        let udp = |edit: fn(&mut TestConfig)| {
+            with(|c| {
+                c.targets = vec!["udp://127.0.0.1:9".into()];
+                c.protocol = Some(ProtocolConfig::Udp(Default::default()));
+                edit(c);
+            })
+        };
+        udp(|_| {}).unwrap();
+        rejects(
+            udp(|c| c.tls_client = Some(Default::default())),
+            "tls_client",
+        );
+        let v4 = |c: &mut TestConfig| c.connections.dns_mode = Some(DnsMode::V4);
+        rejects(udp(v4), "dns_mode");
+        with(v4).unwrap();
+    }
+
+    #[test]
+    fn a_connection_limit_needs_a_policy_that_frees_connections() {
+        let check = |policy: ConnectionPolicy, limit| {
+            with(|c| {
+                c.connections.connection_policy = policy;
+                c.connections.max_connections_per_core = limit;
+            })
+        };
+        check(ConnectionPolicy::NoReuse, None).unwrap();
+        check(ConnectionPolicy::NoReuse, Some(0)).unwrap();
+        rejects(check(ConnectionPolicy::NoReuse, Some(5)), "no-reuse");
+        check(ConnectionPolicy::AlwaysNew, Some(5)).unwrap();
+    }
+
+    #[test]
+    fn response_header_names_are_checked() {
+        let track = |name: &str| with(|c| c.tracked_response_headers = vec![name.into()]);
+        track("X-Cache").unwrap();
+        rejects(track("X Cache"), "'X Cache'");
+        let signal = |header: &str| {
+            with(|c| {
+                c.response_signal_headers = vec![ResponseSignalConfig {
+                    header: header.into(),
+                    signal_name: None,
+                    aggregation: Default::default(),
+                }]
+            })
+        };
+        signal("X-Load").unwrap();
+        rejects(signal(""), "response header name");
     }
 
     #[test]
@@ -508,6 +584,24 @@ mod tests {
         );
         rejects(tcp(|t| t.error_rate = Some(10_001)), "error_rate");
         rejects(tcp(|t| t.framing = TcpFraming::FixedSize(0)), "fixed size");
+    }
+
+    #[test]
+    fn unsampleable_distributions_are_rejected_with_the_config() {
+        let bad = ValueDistribution::Normal {
+            mean: f64::NAN,
+            stddev: 1.0,
+        };
+        rejects(tcp(|t| t.response_size = bad), "response_size");
+        rejects(
+            with(|c| {
+                c.connections.connection_policy = ConnectionPolicy::Mixed {
+                    persistent_ratio: 0.5,
+                    connection_lifetime: Some(ValueDistribution::Exponential { mean: 0.0 }),
+                }
+            }),
+            "connection_lifetime",
+        );
     }
 
     #[test]

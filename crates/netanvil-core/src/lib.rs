@@ -1,10 +1,8 @@
 //! Load test engine: worker, coordinator, schedulers, rate controllers.
 
-pub mod capture;
 pub mod command;
 pub mod controller;
 pub mod coordinator;
-pub mod dropping;
 pub mod engine;
 pub mod handle;
 pub mod in_flight;

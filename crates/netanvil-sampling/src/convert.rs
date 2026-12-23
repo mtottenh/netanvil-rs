@@ -8,7 +8,7 @@ use rand::Rng;
 /// the `Uniform` variant).
 ///
 /// Built-in implementations are provided for `u16`, `u32`, and `usize`.
-pub trait SampleOutput: Clone {
+pub trait SampleOutput: Clone + PartialOrd + std::fmt::Display {
     /// Convert a continuous sample to this type.
     ///
     /// The value is rounded and clamped to `>= 1` and within the type's

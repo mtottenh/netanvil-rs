@@ -504,7 +504,7 @@ fn unusable_configurations_are_rejected_before_the_start() {
             ),
             ..http()
         },
-        "/nonexistent/cert.pem",
+        "client certificate: neither PEM",
     );
     rejects(
         TestConfig {

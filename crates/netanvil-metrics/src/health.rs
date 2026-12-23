@@ -11,7 +11,7 @@ use netanvil_types::TcpHealthSnapshot;
 
 /// Shared CPU affinity observation counters.
 ///
-/// Produced by connection health sampling (`ObservedTcpStream` writes),
+/// Produced by connection health sampling (the HTTP executor writes),
 /// consumed by the metrics collector (`snapshot()` reads and resets).
 /// Both live on the same core — `Cell` is sufficient.
 pub struct CpuAffinityCounters {

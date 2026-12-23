@@ -89,7 +89,7 @@ pub struct TestConfig {
     /// How long to wait for in-flight requests after the last one was sent.
     /// Requests that are still unfinished then are reported as abandoned.
     /// Default: see [`TestConfig::effective_drain_timeout`]. Ignored when
-    /// `graceful_shutdown` is false. Limited to 24 hours.
+    /// `graceful_shutdown` is false.
     #[serde(default)]
     pub drain_timeout: Option<Duration>,
     /// Optional plugin configuration for custom request generation.
@@ -583,15 +583,14 @@ impl TestConfig {
     pub fn effective_drain_timeout(&self) -> Duration {
         const MARGIN: Duration = Duration::from_millis(250);
         const MAX_DEFAULT: Duration = Duration::from_secs(10);
-        // Keeps deadline arithmetic from overflowing.
-        const MAX: Duration = Duration::from_secs(24 * 3600);
         if !self.graceful_shutdown {
             return Duration::ZERO;
         }
         let default = self.request_timeout().saturating_add(MARGIN);
         self.drain_timeout
             .unwrap_or(default.min(MAX_DEFAULT))
-            .min(MAX)
+            // Keeps deadline arithmetic from overflowing if nobody has validated it.
+            .min(crate::validation::MAX_DURATION)
     }
 }
 
@@ -1994,7 +1993,7 @@ mod tests {
         config.drain_timeout = Some(Duration::from_secs(45));
         assert_eq!(config.effective_drain_timeout(), Duration::from_secs(45));
         config.drain_timeout = Some(Duration::MAX);
-        assert!(config.effective_drain_timeout() <= Duration::from_secs(24 * 3600));
+        assert!(config.effective_drain_timeout() <= crate::validation::MAX_DURATION);
         config.graceful_shutdown = false;
         assert_eq!(config.effective_drain_timeout(), Duration::ZERO);
     }

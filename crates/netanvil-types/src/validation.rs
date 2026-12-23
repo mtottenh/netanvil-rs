@@ -133,6 +133,9 @@ impl TestConfig {
                 self.num_cores
             ));
         }
+        if let Some(d) = self.drain_timeout {
+            check_not_too_long("drain_timeout", d)?;
+        }
         if let Some(d) = self.warmup_duration {
             check_not_too_long("warmup_duration", d)?;
             if !d.is_zero() && d >= self.duration {
@@ -764,8 +767,10 @@ mod tests {
         rejects(with(|c| c.duration = Duration::ZERO), "duration");
         let day = Duration::from_secs(24 * 3600);
         with(|c| c.duration = 365 * day).unwrap();
+        with(|c| c.drain_timeout = Some(365 * day)).unwrap();
         for too_long in [366 * day, Duration::MAX] {
             rejects(with(|c| c.duration = too_long), "duration");
+            rejects(with(|c| c.drain_timeout = Some(too_long)), "drain_timeout");
         }
         rejects(
             with(|c| c.connections.request_timeout = Some(Duration::ZERO)),

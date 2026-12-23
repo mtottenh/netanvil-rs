@@ -85,6 +85,8 @@ These were ignored and are errors now:
 - 0 for `--max-requests`, `--max-errors`, `--max-refused` and `--max-bytes`. The test
   ended before it had really begun, and passed in most cases. For no limit, leave the
   option out.
+- Durations of more than 365 days, as for `--duration` and `--timeout`. The limit was ten
+  years, and `--drain-timeout` was reduced to 24 hours without a word.
 - Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and

@@ -34,6 +34,8 @@ and control API have `--api-token-file`. To go on without either, start agents w
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **Requests that run into the connect timeout count as timeouts**, no longer as
+  failed connections, so `refusestop_threshold` does not include them.
 - **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as
   the query was not answered. Only NOERROR and NXDOMAIN are not. They used to count
   as successful.

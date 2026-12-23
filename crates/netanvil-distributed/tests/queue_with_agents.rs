@@ -299,7 +299,7 @@ fn queued_tests_run_one_after_another() {
         let info = wait_for(&leader, id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = leader.get_result(id).unwrap();
-        assert!(result.abandoned_requests > 20, "{result:?}");
+        assert!(result.abandoned_requests.unwrap() > 20, "{result:?}");
         assert!(result.nodes.iter().all(|n| n.status == "completed"));
     }
 }
@@ -379,7 +379,7 @@ fn a_test_that_generates_nothing_has_failed_and_can_be_stopped_early() {
         let error = info.error.unwrap();
         assert!(error.contains("no request was sent"), "{error}");
         let result = leader.get_result(&id).unwrap();
-        assert!(result.generator_errors > 50, "{result:?}");
+        assert!(result.generator_errors.unwrap() > 50, "{result:?}");
     }
 }
 
@@ -745,7 +745,7 @@ fn response_signals_and_throughput_reach_the_leader() {
     leader.cancel(&id);
     wait_for(&leader, &id);
     let result = leader.get_result(&id).unwrap();
-    assert!(result.throughput_recv_mbps > 0.0);
+    assert!(result.throughput_recv_mbps.unwrap() > 0.0);
     assert!(result.service_time_p99_ms > Some(0.0));
     assert!(result.latency_p99_ms >= result.latency_p50_ms);
 }

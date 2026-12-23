@@ -135,20 +135,24 @@ of its own:
 | `SaturationDetector` | Load since the last tick, stalls, unresponsive workers | |
 | `Threads` | Waiting for threads and noticing their failures | |
 
-`Limits` are checked every 100 ms, not once per tick, and workers report as often
-if there are any. Requests that are in flight then still complete, so the error
+In a test on one node, `Limits` are checked every 100 ms, not once per tick, and
+workers report as often if there are any. A leader checks them when its agents
+have reported, see [Distributed mode](#distributed-mode). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the
-result. When they are used up, the schedule goes on without sending. Requests
-that were not sent after all (dropped at the in-flight limit or not generated)
-are replaced. The test ends when the last one is complete, but its rates refer to
-the time until the last one was sent.
+result. When they are used up, the schedule goes on without sending. A worker
+that does not send a request after all (dropped at the in-flight limit or not
+generated) gives its permission back at once, so that another one replaces it.
+The test ends when the last request is complete. Its duration and rates refer to
+the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
 
 ### Threads and CPUs
 
 The CPUs the process may use (its affinity mask) are assigned in order: the
 first to the timer thread, then one per I/O worker, then one to the coordinator.
-CPUs in use by another test in the same process are left out.
+CPUs in use by another test in the same process are left out. Processes do not
+know of each other: to run two at the same time, for example two agents, give
+each its own CPUs with `taskset` or a container.
 Threads that do not get a CPU of their own are not pinned. The calling thread
 gets its original affinity back when the test ends.
 
@@ -183,7 +187,8 @@ reported duration and rates cover only the time after the warmup.
 Each tick, and once for the whole test, the load is assessed:
 
 - **Client**: requests are not dispatched at the target rate, are dropped before
-  a worker takes them, start late, or fail inside the client. Or there are too
+  a worker takes them, start late (more than just a few), or fail inside the
+  client. Or there are too
   few connections for all requests that wait for an answer, which can also be the
   fault of a server that does not answer. Or a worker does not report any more,
   because a plugin call does not return. `client_signals` tells which. Except for
@@ -250,8 +255,8 @@ which `ExecutionResult::outcome()` derives in one place:
 |---------|---------|---------|
 | `Success` | The target answered as it should | Recorded |
 | `Rejected` | The target answered with an error, e.g. a status at or above `error_status_threshold`, or SERVFAIL | None |
-| `NotConnected` | No usable connection to the target: refused, or a failed TLS handshake | None |
-| `TimedOut` | No complete answer within the request timeout | None |
+| `NotConnected` | No usable connection to the target: refused, unknown host, or a failed TLS handshake | None |
+| `TimedOut` | No connection within the connect timeout, or no complete answer within the request timeout | None |
 | `Broken` | The exchange failed: connection reset or protocol error | None |
 | `GaveUp` | No connection or socket to spare in the client, although the request waited | None |
 | `NotIssued` | The load generator could not issue the request: invalid, no ports or file descriptors | None |
@@ -274,8 +279,9 @@ faster. So:
   than 1% are like that, the p99 lies among them, and a p99 constraint is
   violated however fast the others are. Requests that were turned down
   (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
-  many are acceptable is up to error rate constraints. But when all are turned
-  down, no latency limit is met. `NotIssued` says nothing about the target.
+  many are acceptable is up to error rate constraints. But when more than half of
+  all requests fail, no latency limit is met: otherwise the few that are served
+  quickly would let the rate grow without end. `NotIssued` says nothing about the target.
   `Outcome::latency_evidence()` decides this for each outcome.
 
 The two histograms answer different questions:
@@ -404,6 +410,13 @@ batches to a writer thread, which is shared by all workers of the test. File I/O
 therefore never blocks a worker. The queue is bounded: if the disk cannot keep
 up, whole batches are dropped, and the result says how many rows are missing. At
 the end the worker waits until its file is complete.
+
+A batch is written as a whole. If that fails, for example because the disk is
+full, the file is cut off after the last complete batch, and nothing more is
+written to it. It then lacks the end marker of an Arrow stream, but can be read
+like any other. Only if cutting it off fails as well, or if the process is killed
+or the machine crashes during a write, the file can end in the middle of a batch.
+Readers then return all batches before that and report an error at the end.
 
 ## Control API
 
@@ -732,7 +745,14 @@ cluster. The leader enforces them whenever the agents have reported. For
 requests the agent may send in total. The leader never grants more than the
 limit altogether, and grants each agent only what it needs until the next
 requests, so that a slow agent does not keep much of it. What a lost agent has
-not used as of its last report is given to the others.
+not used as of its last report is given to the others. It may have sent more
+since then, at most what it was allowed to, so the limit is exact only as long
+as no agent is lost. A lost agent whose result can be fetched at the end counts
+with all its requests.
+
+The other limits are checked once per control interval, and at least every 3
+seconds. Until then the load goes on: at 1000 failures per second, a test with
+an `autostop_threshold` of 10 can end with several thousand.
 
 ### Sharing the load
 
@@ -829,8 +849,9 @@ are failures, whether they timed out, were given up, or were still waiting when
 the drain timeout expired. They are also slower than any percentile. This is the
 rule that the rate controller uses, `Outcome::latency_evidence`: a percentile that
 lies among them has no value, and a criterion without a value is not met.
-Requests that the target turned down only do this if nothing else happened, and
-those that the client did not issue never.
+Requests that the target turned down only matter if more than half of all requests
+failed, as no latency limit is met then, and those that the client did not issue
+never do.
 
 Requests that were due but never sent all count as failed, because the test did
 not show that the target can handle them. Whether they are also slow depends on

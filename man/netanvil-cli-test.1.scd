@@ -115,6 +115,9 @@ The following rate-mode flags are documented in full in
 	- requests not sent because the load generator was too slow, or because
 	  the plugin did not generate them
 
+	But if more than half of the requests failed, no criterion about latency
+	is met. Those of the last kind do not matter for that.
+
 	The verdict lists how many there were of each kind. The _Error rate_ of
 	the report above it, _error_rate_ in JSON, is only about requests with an
 	outcome.
@@ -196,7 +199,8 @@ protocol than that of the target, unless it is given with its default value.
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
 	_events\_core\_N.arrow_ for post-test statistical analysis. If the disk
 	cannot keep up, events are left out. The results then say how many, and
-	the command ends with status 1.
+	the command ends with status 1. If the disk is full, the file ends with
+	the last batch that fit.
 
 *--event-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of requests to include in the event log. Default:

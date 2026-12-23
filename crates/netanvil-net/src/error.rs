@@ -14,10 +14,17 @@ fn client_limit(e: &io::Error) -> Option<ClientError> {
     }
 }
 
+/// The kernel gave up waiting for the target. That is different from a refusal:
+/// the target is slow, or out of reach.
+fn is_timeout(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::TimedOut
+}
+
 /// Classify an error from creating, binding or connecting a socket.
 pub fn classify_connect(e: io::Error) -> ExecutionError {
     match client_limit(&e) {
         Some(limit) => limit.into(),
+        None if is_timeout(&e) => ExecutionError::TimedOut(format!("connect: {e}")),
         None => ExecutionError::Connect(e.to_string()),
     }
 }
@@ -27,6 +34,7 @@ pub fn classify_connect(e: io::Error) -> ExecutionError {
 pub fn classify_io(what: &str, e: io::Error) -> ExecutionError {
     match client_limit(&e) {
         Some(limit) => limit.into(),
+        None if is_timeout(&e) => ExecutionError::TimedOut(format!("{what}: {e}")),
         None => ExecutionError::Protocol(format!("{what}: {e}")),
     }
 }
@@ -55,6 +63,13 @@ mod tests {
             connect(libc::ECONNREFUSED),
             ExecutionError::Connect(_)
         ));
+    }
+
+    #[test]
+    fn a_target_that_does_not_react_did_not_refuse() {
+        let error = || io::Error::from_raw_os_error(libc::ETIMEDOUT);
+        assert!(classify_connect(error()).is_timeout());
+        assert!(classify_io("write", error()).is_timeout());
     }
 
     #[test]

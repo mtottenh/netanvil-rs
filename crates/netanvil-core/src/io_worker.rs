@@ -30,6 +30,7 @@ use netanvil_types::{
 use crate::command::{ScheduledRequest, WorkerControl};
 use crate::in_flight::InFlightLimit;
 use crate::request_tasks::RequestTasks;
+use crate::timer_thread::SendPermit;
 
 /// Limits on one batch of requests started without giving way to the runtime.
 /// The time keeps running requests responsive. The count matches how many tasks
@@ -68,6 +69,8 @@ pub struct IoWorkerConfig {
     /// How long to wait for outstanding requests after dispatch has stopped.
     /// Zero abandons them immediately.
     pub drain_timeout: Duration,
+    /// The permit that the timer thread follows, to return what is not sent.
+    pub permit: Option<SendPermit>,
 }
 
 /// Where a worker records its requests.
@@ -136,6 +139,7 @@ pub async fn io_worker_loop<G, T, E, M>(
         limit: in_flight_limit.clone(),
         responses,
         tasks: tasks.clone(),
+        send_permit: config.permit.clone(),
         request_seq: 0,
     };
     tracing::info!(core_id, "io worker starting");
@@ -276,6 +280,7 @@ struct Worker<G: RequestGenerator, T, E, M> {
         flume::Receiver<ExecutionResult>,
     )>,
     tasks: Rc<RequestTasks>,
+    send_permit: Option<SendPermit>,
     request_seq: u64,
 }
 
@@ -448,6 +453,7 @@ where
         };
         let Some(permit) = self.limit.try_acquire() else {
             phase.drops += 1;
+            self.not_sent(&request);
             return;
         };
         let metrics = phase.metrics.clone();
@@ -474,6 +480,7 @@ where
             Err(error) => {
                 // Nothing to send; dropping the permit frees the slot.
                 metrics.record_generator_error(&error);
+                self.not_sent(&request);
                 return;
             }
         };
@@ -509,6 +516,12 @@ where
             }
             drop(permit);
         });
+    }
+
+    fn not_sent(&self, request: &ScheduledRequest) {
+        if let Some(permit) = &self.send_permit {
+            permit.give_back(request.intended_time);
+        }
     }
 
     /// Hand completed responses to the generator.

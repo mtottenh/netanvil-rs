@@ -66,6 +66,9 @@ pub(crate) fn declined_repeatedly(last: &ExecutionError) -> ExecutionError {
 
 /// The TLS handshake failed.
 pub(crate) fn handshake(e: &io::Error) -> ExecutionError {
+    if e.kind() == io::ErrorKind::TimedOut {
+        return ExecutionError::TimedOut(format!("TLS handshake: {e}"));
+    }
     ExecutionError::Tls(match tls_cause(e) {
         Some(tls) => tls.to_string(),
         None => format!("connection failed during the handshake: {e}"),

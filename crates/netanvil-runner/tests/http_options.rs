@@ -211,7 +211,7 @@ fn connection_options_take_effect() {
     ));
     let error = sent[0].error.as_ref().unwrap();
     assert!(
-        matches!(error, ExecutionError::Tls(e) if e.contains("not finished after 200ms")),
+        matches!(error, ExecutionError::TimedOut(e) if e.contains("not finished after 200ms")),
         "{error:?}"
     );
 

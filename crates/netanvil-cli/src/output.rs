@@ -237,7 +237,7 @@ impl Printable for StoredTestResult {
             (result.broken, "exchange failed"),
             (result.client_errors, "client-side failure"),
         ] {
-            if count > 0 {
+            if let Some(count) = some(count) {
                 writeln!(out, "                    {count} {what}")?;
             }
         }
@@ -258,11 +258,11 @@ impl Printable for StoredTestResult {
                 "no answer when the drain timeout expired",
             ),
         ] {
-            if count > 0 {
+            if let Some(count) = some(count) {
                 writeln!(out, "  {what}{count} ({why})")?;
             }
         }
-        if let Some(loss) = result.packets.describe_loss() {
+        if let Some(loss) = result.packets.and_then(|p| p.describe_loss()) {
             writeln!(out, "  Packet loss:    {loss}")?;
         }
         writeln!(out, "  Avg RPS:        {:.1}", result.request_rate)?;
@@ -283,11 +283,14 @@ impl Printable for StoredTestResult {
             latency(result.service_time_p90_ms),
             latency(result.service_time_p99_ms)
         )?;
-        writeln!(
-            out,
-            "  Throughput:     {:.1} Mbps sent, {:.1} Mbps received",
-            result.throughput_send_mbps, result.throughput_recv_mbps
-        )?;
+        if let (Some(sent), Some(received)) =
+            (result.throughput_send_mbps, result.throughput_recv_mbps)
+        {
+            writeln!(
+                out,
+                "  Throughput:     {sent:.1} Mbps sent, {received:.1} Mbps received"
+            )?;
+        }
         writeln!(out, "  Saturation:     {}", saturation(result))?;
         for (header, counts) in &result.response_header_values {
             writeln!(out, "  Values of {header}:")?;
@@ -295,15 +298,11 @@ impl Printable for StoredTestResult {
                 writeln!(out, "    {count:>10} {value}")?;
             }
         }
-        if result.md5_mismatches > 0 {
-            writeln!(out, "  MD5 mismatches: {}", result.md5_mismatches)?;
+        if let Some(count) = some(result.md5_mismatches) {
+            writeln!(out, "  MD5 mismatches: {count}")?;
         }
-        if result.event_log_drops > 0 {
-            writeln!(
-                out,
-                "  Event logs:     {} requests are missing",
-                result.event_log_drops
-            )?;
+        if let Some(count) = some(result.event_log_drops) {
+            writeln!(out, "  Event logs:     {count} requests are missing")?;
         }
         writeln!(out, "  Nodes:          {}", result.nodes.len())?;
         for node in &result.nodes {
@@ -328,6 +327,11 @@ impl Printable for StoredTestResult {
     }
 }
 
+/// The count, if there is something to tell.
+fn some(count: Option<u64>) -> Option<u64> {
+    count.filter(|&count| count > 0)
+}
+
 fn latency(ms: Option<f64>) -> String {
     ms.map_or("n/a".into(), |ms| format!("{ms:.2}ms"))
 }
@@ -335,10 +339,11 @@ fn latency(ms: Option<f64>) -> String {
 fn saturation(result: &StoredTestResult) -> String {
     let client = || ClientSignal::describe_all(&result.client_signals);
     match result.saturation {
-        SaturationAssessment::Healthy => "none".into(),
-        SaturationAssessment::ClientSaturated => format!("client ({})", client()),
-        SaturationAssessment::ServerSaturated => "server".into(),
-        SaturationAssessment::BothSaturated => format!("client ({}) and server", client()),
+        None => "unknown".into(),
+        Some(SaturationAssessment::Healthy) => "none".into(),
+        Some(SaturationAssessment::ClientSaturated) => format!("client ({})", client()),
+        Some(SaturationAssessment::ServerSaturated) => "server".into(),
+        Some(SaturationAssessment::BothSaturated) => format!("client ({}) and server", client()),
     }
 }
 

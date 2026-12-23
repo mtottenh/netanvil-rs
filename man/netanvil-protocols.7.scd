@@ -84,7 +84,8 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--connect-timeout* _DURATION_
 	Limit on opening a connection: name resolution, TCP connect and TLS
-	handshake together. Default: _5s_.
+	handshake together. Default: _5s_. A request that runs into it counts as
+	timed out, not as refused.
 
 *--max-connections* _N_
 	Connections per core and target, for HTTP, TCP and Redis. A request that

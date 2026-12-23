@@ -187,6 +187,14 @@ impl SaturationDetector {
         self.workers.iter().map(|w| w.in_flight).sum()
     }
 
+    /// Requests that the timer thread has dropped so far, not counting those of
+    /// the warmup.
+    pub fn dropped(&self, timer: &TimerStats) -> u64 {
+        // As long as it is not known how many there were, it is not over.
+        let dropped = timer.dropped.load(Ordering::Relaxed);
+        self.warmup_dropped.map_or(0, |warmup| dropped - warmup)
+    }
+
     /// Completed requests per second during the last few ticks.
     pub fn request_rate(&self) -> f64 {
         self.recent.request_rate()
@@ -273,14 +281,16 @@ impl SaturationDetector {
 
     /// Assess the whole test after its end.
     pub fn finish(&mut self, total: &AggregateMetrics, timer: &TimerStats) -> SaturationInfo {
+        // The last request had time until the next one would have been due,
+        // even if the test ended before.
+        if let Some(until) = self.paused_since {
+            self.expected += self.due(self.last_tick.max(self.measure_from), until);
+        }
         let counts = total.counts();
-        let dropped = timer.dropped.load(Ordering::Relaxed);
-        // The warmup may have been all there was.
-        let warmup_dropped = self.warmup_dropped.unwrap_or(dropped);
         let load = Load {
             expected: self.expected,
             dispatched: counts.requests + counts.in_flight_drops + total.abandoned_requests(),
-            dropped: dropped - warmup_dropped,
+            dropped: self.dropped(timer),
             // `stalled` is not set: what was never answered has been abandoned.
             ..self.in_flight_load()
         };
@@ -487,7 +497,9 @@ fn client_signals(
     let tolerance = 3.0 * load.expected.sqrt() + 1.0;
     let too_few = attempted + tolerance < 0.9 * load.expected;
 
-    let late = info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10;
+    let requests = metrics.total_requests();
+    let late = is_late(requests, metrics.total_delay_count_over_1ms())
+        && (info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10);
     let counts = metrics.counts();
     let failed = ratio(counts.not_issued, counts.requests);
     let gave_up = ratio(counts.client_errors - counts.not_issued, counts.requests);
@@ -498,6 +510,13 @@ fn client_signals(
         (ClientSignal::Errors, failed > 0.05),
         (ClientSignal::TooFewConnections, gave_up > 0.05),
     ])
+}
+
+/// Whether enough requests started late to conclude anything. Among a few, one
+/// hiccup of the machine makes a tenth of them late.
+fn is_late(requests: u64, delayed: u64) -> bool {
+    const MIN_DELAYED: u64 = 10;
+    delayed >= MIN_DELAYED.min(requests.div_ceil(2)).max(3)
 }
 
 fn present<S, const N: usize>(signals: [(S, bool); N]) -> Vec<S> {
@@ -548,6 +567,12 @@ mod tests {
 
     /// Metrics of `n` requests, each started `delay` late.
     fn metrics(n: u64, delay: Duration, service: Duration, drops: u64) -> AggregateMetrics {
+        let mut aggregate = AggregateMetrics::new();
+        aggregate.merge(&snapshot(n, delay, service, drops));
+        aggregate
+    }
+
+    fn snapshot(n: u64, delay: Duration, service: Duration, drops: u64) -> MetricsSnapshot {
         let collector = HdrMetricsCollector::new(0, vec![], false);
         let intended_time = Instant::now();
         let started = intended_time + delay;
@@ -572,9 +597,7 @@ mod tests {
         }
         let mut snapshot = collector.snapshot();
         snapshot.counts.in_flight_drops = drops;
-        let mut aggregate = AggregateMetrics::new();
-        aggregate.merge(&snapshot);
-        aggregate
+        snapshot
     }
 
     const MS: Duration = Duration::from_millis(1);
@@ -638,6 +661,21 @@ mod tests {
             ..on_schedule(0)
         };
         assert_eq!(assess(&load, &metrics(0, MS, MS, 0)).assessment, Healthy);
+    }
+
+    #[test]
+    fn a_few_late_starts_are_an_accident() {
+        let signals = |on_time, late| {
+            let mut aggregate = metrics(on_time, MS / 10, MS, 0);
+            aggregate.merge(&snapshot(late, 50 * MS, MS, 0));
+            assess(&on_schedule(on_time + late), &aggregate).client_signals
+        };
+        for (on_time, late) in [(8, 2), (1, 2), (91, 9), (950, 50)] {
+            assert_eq!(signals(on_time, late), [], "{late} late");
+        }
+        for (on_time, late) in [(4, 6), (0, 3), (80, 20), (800, 200)] {
+            assert_eq!(signals(on_time, late), [ClientSignal::LateStarts]);
+        }
     }
 
     #[test]

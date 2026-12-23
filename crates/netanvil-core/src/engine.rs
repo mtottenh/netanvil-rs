@@ -264,8 +264,14 @@ where
         });
         let config = &pipeline.config;
 
+        // Checking one takes time, so there is only one if it is needed.
+        let permit = send_permit.or_else(|| config.max_requests.map(|_| SendPermit::unlimited()));
+        if let (Some(permit), Some(n)) = (&permit, config.max_requests) {
+            permit.allow_requests(n);
+        }
+
         let (events_tx, events_rx) = flume::unbounded();
-        let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx)?;
+        let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
         let setup = await_workers(
             io_workers.len(),
             &events_rx,
@@ -302,13 +308,8 @@ where
 
         let start_time = Instant::now() + START_LEAD;
         clock.start(start_time);
-        // Checking one takes time, so there is only one if it is needed.
-        let permit = send_permit.or_else(|| config.max_requests.map(|_| SendPermit::unlimited()));
         if let Some(permit) = &permit {
             permit.count_from(start_time + plan.warmup);
-            if let Some(n) = config.max_requests {
-                permit.allow_requests(n);
-            }
         }
         for worker in &io_workers {
             let _ = worker.control_tx.send(WorkerControl::Start {
@@ -566,6 +567,7 @@ fn spawn_workers<E, F>(
     pipeline: &Arc<Pipeline<E, F>>,
     plan: &Plan,
     events_tx: &flume::Sender<ThreadEvent>,
+    permit: Option<&SendPermit>,
 ) -> Result<(Vec<IoWorkerHandle>, Vec<WorkerLink>)>
 where
     E: RequestExecutor + 'static,
@@ -587,6 +589,7 @@ where
             num_workers: plan.num_workers(),
             metrics_interval: plan.metrics_interval,
             drain_timeout: plan.drain_timeout,
+            permit: permit.cloned(),
         };
         let pipeline = pipeline.clone();
         let cpus = plan.cpus.clone();

@@ -199,8 +199,9 @@ of options:
 |  _event_log_, _control_trace_, _health_sample_rate_
 :  *--event-log-dir*, *--control-trace*, *--health-sample-rate*
 
-_max_requests_ is the exact number of requests of all agents together. The other
-limits for the whole test are checked whenever the agents have reported, which is
+_max_requests_ is the exact number of requests of all agents together. Only if an
+agent is lost there can be more, because the others replace what it did not
+report. The other limits for the whole test are checked whenever the agents have reported, which is
 once per control interval and at least every 3 seconds. Until then the load goes
 on, so the result can exceed them.
 

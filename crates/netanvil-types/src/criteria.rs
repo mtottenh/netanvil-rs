@@ -206,6 +206,8 @@ enum Missing {
         /// Part of `count`.
         not_sent: u64,
     },
+    /// The latency of the few that succeeded is not that of the target.
+    MostFailed { count: u64, waited: u64 },
 }
 
 impl std::fmt::Display for Missing {
@@ -226,6 +228,10 @@ impl std::fmt::Display for Missing {
                 }
                 f.write_str(", which counts as slower than any limit")
             }
+            Self::MostFailed { count, waited } => write!(
+                f,
+                "{count} of {waited} requests failed, and no limit is met if that is more than half"
+            ),
         }
     }
 }
@@ -244,13 +250,13 @@ impl Measured<'_> {
     }
 
     /// Fails if so many requests got no answer that this percentile is one of
-    /// them.
+    /// them, or if most requests failed.
     ///
     /// The rule is that of the rate controllers, see
     /// [`Outcome::latency_evidence`](crate::Outcome::latency_evidence):
     /// unanswered requests are slower than those that were measured, those that
-    /// were turned down only matter if there are no others, and those that were
-    /// not issued do not count.
+    /// were turned down only matter if more than half of all failed, and those
+    /// that were not issued do not count.
     ///
     /// A request dropped at the in-flight limit is one more without an answer:
     /// it would have had to wait behind all those that fill the limit. That the
@@ -259,10 +265,7 @@ impl Measured<'_> {
         let counts = &self.counts;
         let without_outcome = self.abandoned_requests + counts.in_flight_drops;
         let waited = counts.requests.saturating_sub(counts.not_issued) + without_outcome;
-        let unanswered = match counts.requests > counts.errors {
-            true => counts.unanswered + without_outcome,
-            false => waited,
-        };
+        let unanswered = counts.unanswered + without_outcome;
         // Percentiles such as 99.9 are not exact.
         const ROUNDING: f64 = 1e-9;
         if unanswered as f64 > waited as f64 * ((100.0 - percentile) / 100.0 + ROUNDING) {
@@ -270,6 +273,13 @@ impl Measured<'_> {
                 count: unanswered,
                 waited,
                 not_sent: counts.in_flight_drops,
+            });
+        }
+        let failed = counts.errors.saturating_sub(counts.not_issued) + without_outcome;
+        if failed > waited / 2 {
+            return Err(Missing::MostFailed {
+                count: failed,
+                waited,
             });
         }
         Ok(())
@@ -575,6 +585,18 @@ mod tests {
         // An error page says nothing about the others, a request that was never
         // sent even less.
         assert!(judge(&["latency-p99 < 500"], requests(100, 50), 0).passed);
+        // Unless most are like that. Then the others do not matter.
+        for criterion in ["latency-p99 < 500", "service-time-p1 < 500"] {
+            for (counts, abandoned) in [(requests(100, 51), 0), (requests(99, 49), 1)] {
+                let failed = counts.errors + abandoned;
+                let verdict = judge(&[criterion], counts, abandoned);
+                assert_eq!(verdict.passed, failed <= 50, "{criterion} {failed}");
+                if failed > 50 {
+                    let reason = verdict.criteria[1].reason.as_ref().unwrap();
+                    assert!(reason.contains("51 of 100 requests failed"), "{reason}");
+                }
+            }
+        }
         let not_issued = Counts {
             not_issued: 50,
             unanswered: 1,
@@ -612,7 +634,7 @@ mod tests {
         let reason = verdict.criteria[1].reason.as_ref().unwrap();
         assert!(reason.contains("6 of 101 requests"), "{reason}");
         assert!(reason.contains("3 of them were not sent"), "{reason}");
-        // Turned down requests are no answers in time either if there is no other.
+        // Both kinds count if most requests failed.
         let counts = Counts {
             errors: 10,
             ..dropped(10, 1)

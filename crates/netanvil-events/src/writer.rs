@@ -4,7 +4,7 @@
 //! hand over whole batches through a bounded queue. If it is full, the batch is
 //! dropped, and the recorder keeps count of the events that are missing.
 
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,8 +23,6 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(3);
 
 enum Message {
     Batch(Arc<LogFile>, RecordBatch),
-    /// Leave nothing in memory.
-    Flush(Arc<LogFile>),
     /// Complete the file and confirm it.
     Finish(Arc<LogFile>, flume::Sender<()>),
 }
@@ -48,7 +46,6 @@ impl EventWriter {
                 for message in messages {
                     match message {
                         Message::Batch(file, batch) => file.write(&batch),
-                        Message::Flush(file) => file.flush(),
                         Message::Finish(file, done) => {
                             file.finish();
                             let _ = done.send(());
@@ -60,56 +57,97 @@ impl EventWriter {
     }
 }
 
-type Sink = BufWriter<Box<dyn Write + Send>>;
+/// Where a log goes.
+pub(crate) trait Disk: Write + Send {
+    /// Cut off everything behind the first `len` bytes.
+    fn truncate(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+impl Disk for std::fs::File {
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.set_len(len)
+    }
+}
+
+/// Collects a batch until it is complete, so that it is written as a whole or
+/// not at all.
+struct Sink {
+    disk: Box<dyn Disk>,
+    pending: Vec<u8>,
+    /// Bytes of all complete batches on the disk.
+    complete: u64,
+}
+
+impl Write for Sink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    /// Does nothing, because `StreamWriter` also calls it within a batch.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink {
+    /// Write what is pending. If that fails, the file ends where it did before.
+    fn commit(&mut self) -> std::io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let written = self.disk.write_all(&self.pending);
+        let result = written.and_then(|()| self.disk.flush());
+        if result.is_ok() {
+            self.complete += self.pending.len() as u64;
+        } else if let Err(error) = self.disk.truncate(self.complete) {
+            tracing::warn!("the event log ends in the middle of a batch: {error}");
+        }
+        self.pending.clear();
+        result
+    }
+}
 
 struct LogFile {
     /// `None` once it is complete or could not be written. Only the writer
     /// thread locks it.
     writer: Mutex<Option<StreamWriter<Sink>>>,
-    /// Written, but possibly still in the buffer.
-    unflushed: AtomicU64,
+    /// Events on the disk.
     written: AtomicU64,
     failed: AtomicU64,
 }
 
 impl LogFile {
     fn write(&self, batch: &RecordBatch) {
-        self.unflushed
-            .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
-        self.attempt(|writer| writer.write(batch));
-    }
-
-    fn flush(&self) {
-        if self.attempt(|writer| writer.flush()) {
-            let rows = self.unflushed.swap(0, Ordering::Relaxed);
-            self.written.fetch_add(rows, Ordering::Relaxed);
-        }
+        let counter = match self.attempt(|writer| writer.write(batch)) {
+            true => &self.written,
+            false => &self.failed,
+        };
+        counter.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
     }
 
     fn finish(&self) {
-        if self.attempt(|writer| writer.finish()) {
-            self.flush();
-        }
+        self.attempt(|writer| writer.finish());
         self.writer.lock().unwrap().take();
     }
 
-    /// After a failure the end of the file is undefined, so nothing is added to
-    /// it any more. Returns whether the action succeeded.
+    /// Nothing is added to a file after a failure. If its end could not be
+    /// repaired, nobody could read that. Returns whether the action succeeded.
     fn attempt(
         &self,
         action: impl FnOnce(&mut StreamWriter<Sink>) -> Result<(), ArrowError>,
     ) -> bool {
         let mut writer = self.writer.lock().unwrap();
-        let result = match &mut *writer {
-            Some(writer) => action(writer),
-            None => Err(ArrowError::IpcError("the file is closed".into())),
+        let Some(open) = &mut *writer else {
+            return false;
         };
+        // Creating the writer has left the schema, which is useful by itself.
+        let result = (open.get_mut().commit().map_err(ArrowError::from))
+            .and_then(|()| action(open))
+            .and_then(|()| Ok(open.get_mut().commit()?));
         let Err(error) = result else { return true };
-        let rows = self.unflushed.swap(0, Ordering::Relaxed);
-        self.failed.fetch_add(rows, Ordering::Relaxed);
-        if writer.take().is_some() {
-            tracing::error!("cannot write the event log, giving it up: {error}");
-        }
+        tracing::error!("cannot write the event log, giving it up: {error}");
+        *writer = None;
         false
     }
 }
@@ -129,16 +167,19 @@ pub(crate) struct FileHandle {
 
 impl FileHandle {
     pub fn new(
-        sink: Box<dyn Write + Send>,
+        disk: Box<dyn Disk>,
         schema: &Schema,
         writer: &EventWriter,
     ) -> Result<Self, ArrowError> {
-        let sink = BufWriter::with_capacity(64 * 1024, sink);
+        let sink = Sink {
+            disk,
+            pending: Vec::new(),
+            complete: 0,
+        };
         Ok(Self {
             queue: writer.queue.clone(),
             file: Arc::new(LogFile {
                 writer: Mutex::new(Some(StreamWriter::try_new(sink, schema)?)),
-                unflushed: AtomicU64::new(0),
                 written: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
             }),
@@ -161,11 +202,6 @@ impl FileHandle {
                 self.dropped += rows;
             }
         }
-    }
-
-    pub fn flush(&mut self) {
-        // The queue is only full if there is something to do that comes first.
-        let _ = self.queue.try_send(Message::Flush(self.file.clone()));
     }
 
     /// Wait until the file is complete.
@@ -206,19 +242,31 @@ mod tests {
     use netanvil_types::{EventRecorder, ExecutionResult};
     use std::time::Instant;
 
-    /// A disk that writes only as long as it holds the other end's permits.
-    struct Disk {
+    /// Writes at most this much at once.
+    const BLOCK: usize = 512;
+
+    /// A disk that needs a permit for each block, and fails when no more will
+    /// come.
+    struct TestDisk {
         permits: flume::Receiver<()>,
         content: Arc<Mutex<Vec<u8>>>,
     }
 
-    impl Write for Disk {
+    impl Disk for TestDisk {
+        fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+            self.content.lock().unwrap().truncate(len as usize);
+            Ok(())
+        }
+    }
+
+    impl Write for TestDisk {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
             if self.permits.recv().is_err() {
                 return Err(std::io::Error::new(std::io::ErrorKind::Other, "disk full"));
             }
-            self.content.lock().unwrap().extend(data);
-            Ok(data.len())
+            let block = &data[..data.len().min(BLOCK)];
+            self.content.lock().unwrap().extend(block);
+            Ok(block.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
@@ -252,14 +300,14 @@ mod tests {
     fn recorder() -> Fixture {
         let (permit_tx, permits) = flume::unbounded();
         let content = Arc::new(Mutex::new(Vec::new()));
-        let disk = Disk {
+        let disk = TestDisk {
             permits,
             content: content.clone(),
         };
         let schema = EventSchemaBuilder::new("http").batch_size(10).build();
         let writer = EventWriter::with_capacity(4).unwrap();
         let recorder =
-            ArrowEventRecorder::with_sink(0, &schema, Box::new(disk), TimeAnchor::now(), &writer)
+            ArrowEventRecorder::with_disk(0, &schema, Box::new(disk), TimeAnchor::now(), &writer)
                 .unwrap();
         (recorder, permit_tx, content)
     }
@@ -279,13 +327,35 @@ mod tests {
         assert_eq!(recorder.take_lost(), 0, "reported once");
 
         // What did not get lost is in the file.
-        (0..100).for_each(|_| permits.send(()).unwrap());
+        (0..1000).for_each(|_| permits.send(()).unwrap());
         recorder.finish();
         assert_eq!(recorder.take_lost(), 0);
+        assert_eq!(rows_in(&content), 1005 - lost);
+    }
+
+    /// Fails if the file ends in the middle of something.
+    fn rows_in(content: &Mutex<Vec<u8>>) -> u64 {
         let content = content.lock().unwrap();
         let batches = StreamReader::try_new(&content[..], None).unwrap();
-        let rows: usize = batches.map(|batch| batch.unwrap().num_rows()).sum();
-        assert_eq!(rows as u64, 1005 - lost);
+        batches.map(|batch| batch.unwrap().num_rows() as u64).sum()
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_completed_ends_with_a_whole_batch() {
+        let (mut most_rows, mut torn) = (0, 0);
+        for blocks in 5..40 {
+            let (recorder, permits, content) = recorder();
+            (0..blocks).for_each(|_| permits.send(()).unwrap());
+            drop(permits);
+            record(&recorder, 35);
+            recorder.finish();
+            let rows = rows_in(&content);
+            assert_eq!(rows, 35 - recorder.take_lost(), "{blocks} blocks");
+            most_rows = most_rows.max(rows);
+            torn += u32::from(content.lock().unwrap().len() < blocks * BLOCK);
+        }
+        assert_eq!(most_rows, 35);
+        assert!(torn > 0, "a batch was never cut off");
     }
 
     #[test]

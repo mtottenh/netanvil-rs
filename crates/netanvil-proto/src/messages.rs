@@ -1,6 +1,6 @@
 //! JSON bodies of the control and agent HTTP APIs.
 
-use netanvil_types::SaturationInfo;
+use netanvil_types::{Counts, PacketCounterDeltas, SaturationInfo};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -15,7 +15,7 @@ pub struct TestStatus {
     pub total_errors: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct MetricsView {
     pub current_rps: f64,
     pub target_rps: f64,
@@ -56,6 +56,10 @@ pub struct MetricsView {
     /// Sum of these latencies in nanoseconds.
     #[serde(default)]
     pub latency_sum_ns: f64,
+    /// Requests that the timer thread dropped because a worker was behind
+    /// (cumulative). `saturation` has those of the latest window.
+    #[serde(default)]
+    pub backpressure_drops: u64,
     /// Client/server saturation assessment.
     #[serde(default)]
     pub saturation: SaturationInfo,
@@ -92,6 +96,29 @@ pub struct MetricsView {
     /// them (cumulative). Not part of `total_requests` or `total_errors`.
     #[serde(default)]
     pub generator_errors: u64,
+}
+
+impl MetricsView {
+    pub fn set_counts(&mut self, counts: &Counts) {
+        self.total_requests = counts.requests;
+        self.total_errors = counts.errors;
+        self.error_rate = counts.error_rate();
+        self.bytes_sent = counts.bytes_sent;
+        self.bytes_received = counts.bytes_received;
+        self.timeout_count = counts.timeouts;
+        self.rejected = counts.rejected;
+        self.not_connected = counts.not_connected;
+        self.broken = counts.broken();
+        self.client_errors = counts.client_errors;
+        self.generator_errors = counts.generator_errors;
+    }
+
+    pub fn set_packets(&mut self, packets: &PacketCounterDeltas) {
+        self.packets_sent = packets.sent;
+        self.packets_received = packets.received;
+        self.packets_lost = packets.lost;
+        self.packets_given_up = packets.given_up;
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

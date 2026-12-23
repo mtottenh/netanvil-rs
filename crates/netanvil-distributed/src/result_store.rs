@@ -36,39 +36,40 @@ pub struct StoredTestEntry {
 }
 
 /// Serializable form of `DistributedTestResult`. Percentiles are those of all
-/// successful requests of all nodes together, `null` if there were none. Fields
-/// with a default are missing in results of older releases.
+/// successful requests of all nodes together, `null` if there were none. Results
+/// of older releases lack some fields. They are `null`, too: 0 would claim that
+/// something did not happen.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredTestResult {
     pub total_requests: u64,
     pub total_errors: u64,
-    /// This and the following four add up to `total_errors`.
+    /// This and the following four add up to `total_errors`, if they are known.
     #[serde(default)]
-    pub timeouts: u64,
+    pub timeouts: Option<u64>,
     /// Requests that the target answered with an error.
     #[serde(default)]
-    pub rejected: u64,
+    pub rejected: Option<u64>,
     /// Requests for which there was no connection to the target.
     #[serde(default)]
-    pub not_connected: u64,
+    pub not_connected: Option<u64>,
     /// Requests whose exchange with the target failed.
     #[serde(default)]
-    pub broken: u64,
+    pub broken: Option<u64>,
     /// Requests that the agents could not issue.
     #[serde(default)]
-    pub client_errors: u64,
+    pub client_errors: Option<u64>,
     /// Requests agents never sent because their generator failed.
     #[serde(default)]
-    pub generator_errors: u64,
+    pub generator_errors: Option<u64>,
     /// Requests not sent because too many were outstanding.
     #[serde(default)]
-    pub in_flight_drops: u64,
+    pub in_flight_drops: Option<u64>,
     /// Requests without an outcome when the drain timeout expired.
     #[serde(default)]
-    pub abandoned_requests: u64,
+    pub abandoned_requests: Option<u64>,
     /// What became of datagrams, in UDP and DNS tests.
     #[serde(default)]
-    pub packets: PacketCounterDeltas,
+    pub packets: Option<PacketCounterDeltas>,
     /// The fraction of datagrams without a reply. `None` for other protocols.
     #[serde(default)]
     pub packet_loss: Option<LossRange>,
@@ -86,25 +87,25 @@ pub struct StoredTestResult {
     #[serde(default)]
     pub service_time_p99_ms: Option<f64>,
     #[serde(default)]
-    pub bytes_sent: u64,
+    pub bytes_sent: Option<u64>,
     #[serde(default)]
-    pub bytes_received: u64,
+    pub bytes_received: Option<u64>,
     #[serde(default)]
-    pub throughput_send_mbps: f64,
+    pub throughput_send_mbps: Option<f64>,
     #[serde(default)]
-    pub throughput_recv_mbps: f64,
+    pub throughput_recv_mbps: Option<f64>,
     /// How often each value of the tracked response headers occurred.
     #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
     pub response_header_values: HeaderCounts,
     /// Responses whose body did not have the MD5 in their Content-MD5 header.
     #[serde(default)]
-    pub md5_mismatches: u64,
+    pub md5_mismatches: Option<u64>,
     /// Requests missing in the event logs of the agents.
     #[serde(default)]
-    pub event_log_drops: u64,
+    pub event_log_drops: Option<u64>,
     /// The worst of all nodes.
     #[serde(default)]
-    pub saturation: SaturationAssessment,
+    pub saturation: Option<SaturationAssessment>,
     /// Why the client counts as saturated, for all nodes together.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_signals: Vec<ClientSignal>,
@@ -125,13 +126,13 @@ pub struct StoredNodeResult {
     pub total_requests: u64,
     pub total_errors: u64,
     #[serde(default)]
-    pub timeouts: u64,
+    pub timeouts: Option<u64>,
     #[serde(default)]
-    pub generator_errors: u64,
+    pub generator_errors: Option<u64>,
     #[serde(default)]
-    pub in_flight_drops: u64,
+    pub in_flight_drops: Option<u64>,
     #[serde(default)]
-    pub abandoned_requests: u64,
+    pub abandoned_requests: Option<u64>,
     /// Average over the test.
     pub current_rps: f64,
     /// The last rate that the leader asked for.
@@ -141,7 +142,7 @@ pub struct StoredNodeResult {
     pub latency_p90_ms: Option<f64>,
     pub latency_p99_ms: Option<f64>,
     #[serde(default)]
-    pub saturation: SaturationAssessment,
+    pub saturation: Option<SaturationAssessment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_signals: Vec<ClientSignal>,
 }
@@ -163,15 +164,15 @@ impl StoredTestResult {
         Self {
             total_requests: r.counts.requests,
             total_errors: r.counts.errors,
-            timeouts: r.counts.timeouts,
-            rejected: r.counts.rejected,
-            not_connected: r.counts.not_connected,
-            broken: r.counts.broken(),
-            client_errors: r.counts.client_errors,
-            generator_errors: r.counts.generator_errors,
-            in_flight_drops: r.counts.in_flight_drops,
-            abandoned_requests: r.abandoned_requests,
-            packets: r.packets,
+            timeouts: Some(r.counts.timeouts),
+            rejected: Some(r.counts.rejected),
+            not_connected: Some(r.counts.not_connected),
+            broken: Some(r.counts.broken()),
+            client_errors: Some(r.counts.client_errors),
+            generator_errors: Some(r.counts.generator_errors),
+            in_flight_drops: Some(r.counts.in_flight_drops),
+            abandoned_requests: Some(r.abandoned_requests),
+            packets: Some(r.packets),
             packet_loss: r.packets.loss(),
             duration_secs: secs,
             request_rate: per_second(r.counts.requests, secs),
@@ -182,16 +183,14 @@ impl StoredTestResult {
             service_time_p50_ms: service(0.5),
             service_time_p90_ms: service(0.9),
             service_time_p99_ms: service(0.99),
-            bytes_sent: r.counts.bytes_sent,
-            bytes_received: r.counts.bytes_received,
-            throughput_send_mbps: mbps(r.counts.bytes_sent),
-            throughput_recv_mbps: mbps(r.counts.bytes_received),
+            bytes_sent: Some(r.counts.bytes_sent),
+            bytes_received: Some(r.counts.bytes_received),
+            throughput_send_mbps: Some(mbps(r.counts.bytes_sent)),
+            throughput_recv_mbps: Some(mbps(r.counts.bytes_received)),
             response_header_values: r.header_counts.clone(),
-            md5_mismatches: r.counts.md5_mismatches,
-            event_log_drops: r.counts.event_log_drops,
-            saturation: nodes
-                .iter()
-                .fold(SaturationAssessment::Healthy, |a, n| worst(a, n.saturation)),
+            md5_mismatches: Some(r.counts.md5_mismatches),
+            event_log_drops: Some(r.counts.event_log_drops),
+            saturation: nodes.iter().filter_map(|n| n.saturation).reduce(worst),
             client_signals,
             nodes,
             verdict: Some(judge(r, criteria)),
@@ -233,17 +232,17 @@ impl StoredNodeResult {
             error: node.error.clone(),
             total_requests: r.counts.requests,
             total_errors: r.counts.errors,
-            timeouts: r.counts.timeouts,
-            generator_errors: r.counts.generator_errors,
-            in_flight_drops: r.counts.in_flight_drops,
-            abandoned_requests: r.abandoned_requests,
+            timeouts: Some(r.counts.timeouts),
+            generator_errors: Some(r.counts.generator_errors),
+            in_flight_drops: Some(r.counts.in_flight_drops),
+            abandoned_requests: Some(r.abandoned_requests),
             current_rps: per_second(r.counts.requests, r.duration_secs),
             target_rps: node.target_rps,
             error_rate: r.counts.error_rate(),
             latency_p50_ms: response(0.5),
             latency_p90_ms: response(0.9),
             latency_p99_ms: response(0.99),
-            saturation: r.saturation.assessment,
+            saturation: Some(r.saturation.assessment),
             client_signals: r.saturation.client_signals.clone(),
         }
     }
@@ -614,8 +613,14 @@ mod tests {
         let stored = StoredTestResult::from_distributed(&distributed(), &criteria);
         // The same as in the fields.
         assert_eq!((stored.total_requests, stored.total_errors), (97, 7));
-        assert_eq!((stored.timeouts, stored.generator_errors), (4, 2));
-        assert_eq!((stored.in_flight_drops, stored.abandoned_requests), (11, 1));
+        assert_eq!(
+            (stored.timeouts, stored.generator_errors),
+            (Some(4), Some(2))
+        );
+        assert_eq!(
+            (stored.in_flight_drops, stored.abandoned_requests),
+            (Some(11), Some(1))
+        );
         let verdict = stored.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]
             .iter()
@@ -819,7 +824,19 @@ mod tests {
                "target_rps": 5.0, "error_rate": 0.0, "latency_p50_ms": 1.0,
                "latency_p90_ms": 1.0, "latency_p99_ms": 1.0}]}"#;
         let old: StoredTestResult = serde_json::from_str(old).unwrap();
-        assert_eq!((old.nodes.len(), old.timeouts), (1, 0));
+        assert_eq!(old.nodes.len(), 1);
+        // What they did not record is unknown, not 0 and not healthy.
+        let shown = serde_json::to_value(old).unwrap();
+        for name in [
+            "timeouts",
+            "not_connected",
+            "broken",
+            "bytes_sent",
+            "saturation",
+        ] {
+            assert!(shown[name].is_null(), "{name}: {}", shown[name]);
+        }
+        assert!(shown["nodes"][0]["in_flight_drops"].is_null());
     }
 
     #[test]

@@ -219,6 +219,7 @@ fn a_silent_stream_server_shows_up_in_the_result() {
         assert_eq!((result.total_requests, result.abandoned_requests), (0, 100));
         assert_eq!(result.packet_loss, None);
         assert_summary_says(&result, "Abandoned:            100");
+        assert_summary_says(&result, "Error rate:              n/a\n");
 
         let result = result_of(with_timeout(config));
         assert_eq!((result.total_requests, result.total_errors), (100, 100));

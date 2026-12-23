@@ -5,7 +5,6 @@
 //! following the same pattern as `HdrMetricsCollector`.
 
 use std::cell::{Cell, RefCell};
-use std::io::Write;
 use std::sync::Arc;
 
 use arrow_array::builder::{BooleanBuilder, StringBuilder, UInt16Builder, UInt64Builder};
@@ -18,7 +17,7 @@ use netanvil_types::{ClientError, EventRecorder, ExecutionError, ExecutionResult
 
 use crate::anchor::TimeAnchor;
 use crate::schema::{ConstantValue, EventSchema};
-use crate::writer::{EventWriter, FileHandle};
+use crate::writer::{Disk, EventWriter, FileHandle};
 
 /// Column builders for the common (always-present) fields.
 struct CommonBuilders {
@@ -100,17 +99,17 @@ impl ArrowEventRecorder {
         std::fs::create_dir_all(output_dir)?;
         let path = format!("{output_dir}/events_core_{core_id}.arrow");
         let file = std::fs::File::create(path)?;
-        Self::with_sink(core_id, schema, Box::new(file), anchor, writer)
+        Self::with_disk(core_id, schema, Box::new(file), anchor, writer)
     }
 
-    pub(crate) fn with_sink(
+    pub(crate) fn with_disk(
         core_id: usize,
         schema: &EventSchema,
-        sink: Box<dyn Write + Send>,
+        disk: Box<dyn Disk>,
         anchor: TimeAnchor,
         writer: &EventWriter,
     ) -> std::io::Result<Self> {
-        let file = FileHandle::new(sink, &schema.arrow_schema, writer)
+        let file = FileHandle::new(disk, &schema.arrow_schema, writer)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
         let bs = schema.batch_size;
@@ -439,7 +438,6 @@ impl EventRecorder for ArrowEventRecorder {
 
     fn flush(&self) {
         self.flush_batch();
-        self.file.borrow_mut().flush();
     }
 
     fn finish(&self) {

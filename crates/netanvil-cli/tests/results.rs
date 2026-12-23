@@ -416,20 +416,21 @@ fn a_target_that_stops_answering_does_not_pass() {
 #[test]
 fn a_target_that_fills_the_in_flight_limit_does_not_pass() {
     let _alone = alone();
-    // Those that wait are too few to fail the first two.
+    // Those that wait are too few to fail the first two. If more than half failed,
+    // no latency would be good enough.
     let criteria = [
-        "latency-p40 < 200",
-        "error-rate <= 60",
+        "latency-p60 < 200",
+        "error-rate <= 45",
         "latency-p10 < 1000",
     ];
     for (load, answers, limit) in [
         // The default limit is 4096 per core. Some of these wait for a connection.
         (
-            "--rps 1000 --duration 9s --connect-timeout 30s",
-            3_000,
+            "--rps 1000 --duration 10500ms --connect-timeout 30s",
+            5_500,
             4096,
         ),
-        ("--rps 400 --duration 2s --max-in-flight 5", 200, 5),
+        ("--rps 400 --duration 2s --max-in-flight 5", 424, 5),
     ] {
         let agent = start_agent(None);
         for command in ["test".into(), format!("leader --workers {agent}")] {

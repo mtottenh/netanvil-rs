@@ -182,6 +182,15 @@ little. The controller therefore combines recent windows until the requests show
 that the limit is, or is not, exceeded, and holds the rate until then. An outage
 is conclusive within a window or two.
 
+Only successful requests have a latency. For a latency constraint, requests that
+waited in vain (timeouts, broken connections, no connection to spare) count as
+slower than any limit: if they are more than 1%, the p99 limit is exceeded.
+Requests that the target turned down, with an error or by refusing the
+connection, are not counted as long as they are at most half of all requests. How
+many of them are acceptable is up to an error rate constraint, so add one if the
+target sheds load that way. If more than half of all requests fail, every latency
+limit is exceeded.
+
 ## Setpoint constraints
 
 A setpoint is a target that the metric is kept at. The controller works on the

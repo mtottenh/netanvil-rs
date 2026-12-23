@@ -446,6 +446,9 @@ impl Agent {
             let Some(result) = run_unless_abandoned(config, hooks, begin_run) else {
                 return;
             };
+            if let Ok(result) = &result {
+                shared_state.complete(result);
+            }
             agent.record_outcome(number, result, &error_tx);
             // Gone at once if the next test starts earlier.
             std::thread::sleep(METRICS_LINGER);

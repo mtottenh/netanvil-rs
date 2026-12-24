@@ -44,6 +44,9 @@ core. Tasks are `!Send`, so per-core state uses `Rc<RefCell<...>>` instead of
 A worker must not use compio's own pool of blocking threads (`spawn_blocking`,
 files, `ToSocketAddrsAsync`): its driver can miss that such a call has finished,
 and then sleeps until something else happens. A channel always wakes the worker.
+In a debug build the workers have no such threads, and compio panics when it wants
+one, so the tests find any use. A release build keeps them for old kernels, on
+which compio needs them for operations that io_uring does not have there.
 
 For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
 on compio sockets. It opens and pools the connections itself: that way each

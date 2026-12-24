@@ -579,7 +579,8 @@ all the time still can, if it is fast enough: with *n* places, *r* new connectio
 second and a client that needs the time *t* to prove who it is, that client gets
 through with a probability of about e^(-r·t/n). With 4096 places and 100 ms, that is
 98% at 1000 connections per second, 30% at 50,000. Connections that are already
-proven stay open. Whoever can send that much can also occupy the CPU or the network
+proven stay open. An unproven connection costs 6 KB and at most about 70 KB, so all
+of them together need up to 300 MB. Whoever can send that much can also occupy the CPU or the network
 of the machine, so a service that strangers can reach needs a firewall.
 
 ### What a submitted test may contain

@@ -211,6 +211,9 @@ pub fn start_tcp_echo_with_config(config: ServerConfig) -> TcpEchoHandle {
                 let pool = Rc::new(make_pool(&config, 65536, 256));
                 let metrics = Arc::new(WorkerMetrics::new());
                 tcp_accept_loop(listener, &shutdown_clone, &config, pool, metrics).await;
+                // The connections are closed by now. This is for the listener:
+                // the accept that was cancelled holds its socket until the
+                // runtime has polled again.
                 compio::time::sleep(SHUTDOWN_GRACE).await;
             });
         })

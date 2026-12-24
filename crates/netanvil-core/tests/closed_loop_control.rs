@@ -1115,6 +1115,78 @@ fn a_target_that_collapses_during_a_command_gets_a_cut() {
     }
 }
 
+/// A window of a queue with room for 300 requests. All others fail at once: they
+/// are not sent, as at an in-flight limit, or the target rejects them.
+fn step_with_little_room(
+    queue: &mut Queue,
+    rejects: bool,
+    rate: f64,
+    capacity: f64,
+    dt: f64,
+) -> MetricsSummary {
+    queue.timeout_s = 300.0 / capacity;
+    let mut summary = queue.step(rate, capacity, dt);
+    let excess = std::mem::take(&mut summary.unanswered_count);
+    summary.timeout_count = 0;
+    if !rejects {
+        summary.total_requests -= excess;
+        summary.total_errors = 0;
+        summary.in_flight_drops = excess;
+    }
+    let total = summary.total_requests.max(1) as f64;
+    summary.error_rate = Some(summary.total_errors as f64 / total);
+    summary
+}
+
+/// Requests that fail at once do not wait for long, but they are no sign either
+/// that the target keeps up.
+#[test]
+fn a_collapse_is_noticed_if_new_requests_are_dropped_or_rejected() {
+    for (rejects, metric, limit) in [
+        (false, "InFlightDropFraction", 0.01),
+        (true, "ErrorRate", 5.0),
+    ] {
+        for (name, command) in COMMANDS {
+            for (dt, part) in INTERVALS.iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+                let case = format!("{metric}, {name}, {part} of {dt} s");
+                let failures = threshold("failures", json!(metric), limit, json!({}));
+                let mut config = limited("threshold");
+                let constraints = config["Adaptive"]["constraints"].as_array_mut();
+                constraints.unwrap().push(failures);
+                let mut sim = Loop::new(config, dt, 100.0 * dt);
+                set_max(&mut sim, 380.0);
+                let mut queue = Queue::new(5.0);
+                let mut step = |rate, capacity, dt| {
+                    step_with_little_room(&mut queue, rejects, rate, capacity, dt)
+                };
+                sim.run(5.0 * dt, |_, rate, dt| step(rate, 500.0, dt));
+                // It collapses, and somebody lowers the rate because of that.
+                sim.clock.advance(Duration::from_secs_f64(part * dt));
+                let mut first = step(380.0, 10.0, part * dt);
+                let rate = command(&mut sim, 200.0);
+                let rest = (1.0 - part) * dt;
+                sim.clock.advance(Duration::from_secs_f64(rest));
+                let second = step(rate, 10.0, rest);
+                first.total_requests += second.total_requests;
+                first.total_errors += second.total_errors;
+                first.in_flight_drops += second.in_flight_drops;
+                first.latency_p99_ns = second.latency_p99_ns;
+                first.window_duration = Duration::from_secs_f64(dt);
+                let total = first.total_requests.max(1) as f64;
+                first.error_rate = Some(first.total_errors as f64 / total);
+                sim.controller.update(&first);
+                let windows = (1..=60).find(|_| {
+                    sim.rate() < 200.0 || {
+                        sim.run(dt, |_, rate, dt| step(rate, 10.0, dt));
+                        sim.rate() < 200.0
+                    }
+                });
+                assert!(windows.is_some_and(|n| n <= 2), "{case}: {windows:?}");
+            }
+        }
+    }
+}
+
 /// A controller works close to the limit, so the first window after a command is
 /// often a little beyond it, for no particular reason.
 #[test]
@@ -1217,7 +1289,12 @@ fn a_hold_from_the_start_lowers_nothing() {
 #[test]
 fn a_queue_from_before_a_command_may_get_slower_until_it_is_gone() {
     let mut failures = vec![];
-    for old in [1000.0, 2000.0, 3000.0, 5000.0] {
+    for (old, failing) in [1000.0, 2000.0, 3000.0, 5000.0]
+        .map(|r| [(r, 0.0), (r, 0.3)])
+        .as_flattened()
+        .iter()
+        .copied()
+    {
         for (dt, part) in [1.0, 3.0].iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
             let mut config = limited("threshold");
             config["Adaptive"]["initial_rps"] = json!(old);
@@ -1226,7 +1303,7 @@ fn a_queue_from_before_a_command_may_get_slower_until_it_is_gone() {
             let mut sent = vec![(0.0, 0.0)];
             let (mut now, mut arrived, mut served) = (0.0, 0.0_f64, 0.0_f64);
             let step = dt / 100.0;
-            let mut slowest = 0.0_f64;
+            let (mut slowest, mut reported) = (0.0_f64, 0.0);
             let mut rates = vec![];
             for i in 0..1000 {
                 if i == (part * 100.0) as usize {
@@ -1241,13 +1318,18 @@ fn a_queue_from_before_a_command_may_get_slower_until_it_is_gone() {
                 slowest = slowest.max((now - sent[last].0) * 1000.0 + 5.0);
                 if i % 100 == 99 {
                     let p99 = std::mem::take(&mut slowest);
-                    sim.controller
-                        .update(&with_p99(window(sim.rate(), dt), p99));
+                    let mut summary = with_p99(window(served - reported, 1.0), p99);
+                    summary.window_duration = Duration::from_secs_f64(dt);
+                    summary.total_errors = (summary.total_requests as f64 * failing) as u64;
+                    reported = served;
+                    sim.controller.update(&summary);
                     rates.push(sim.rate().round());
                 }
             }
             if rates.iter().any(|rate| *rate < 200.0) {
-                failures.push(format!("{old} rps, {part} of {dt} s: {rates:?}"));
+                failures.push(format!(
+                    "{old} rps, {failing} fail, {part} of {dt} s: {rates:?}"
+                ));
             }
         }
     }

@@ -11,7 +11,7 @@ const KEEPING_UP: f64 = 0.8;
 /// One window can be a pause of the target, which then catches up.
 const MIN_WINDOWS: u32 = 2;
 
-/// Windows in a row in which fewer requests were answered than were due.
+/// Windows in a row in which fewer requests succeeded than were due.
 ///
 /// Tells apart two reasons for a latency that rises after the rate was lowered.
 /// A target that works on a queue from before answers more requests than are
@@ -43,13 +43,13 @@ impl Shortfall {
         let oldest = now.checked_sub(summary.window_duration.saturating_add(self.latency));
         let rate = oldest.and_then(|oldest| history.lowest_since(oldest));
         let due = rate.unwrap_or(0.0) * summary.window_duration.as_secs_f64();
-        // Requests that were never sent did not get in line. Those that nobody
-        // answered did, and a target that answers none does not get on.
-        let answered = summary
-            .total_requests
-            .saturating_sub(summary.unanswered_count);
-        let not_sent = summary.generator_errors as f64 + summary.in_flight_drops as f64;
-        let done = answered as f64 + not_sent;
+        // Only success is progress. A target that is overloaded can be quick to
+        // reject requests, and at the in-flight limit they are not even sent. With
+        // an old queue that gets shorter, there is soon room for new ones. Without
+        // the generator, on the other hand, nothing was due.
+        let failed = summary.total_errors.max(summary.unanswered_count);
+        let answered = summary.total_requests.saturating_sub(failed);
+        let done = answered as f64 + summary.generator_errors as f64;
         if done >= KEEPING_UP * due {
             *self = Self::default();
             return;
@@ -124,24 +124,55 @@ mod tests {
     }
 
     #[test]
-    fn requests_that_were_not_sent_are_not_missing_but_unanswered_ones_are() {
-        for (unanswered, is_certain) in [(0, false), (100, true)] {
+    fn only_success_is_progress() {
+        let certain = |summary: MetricsSummary| {
             let (mut now, mut history) = (Instant::now() + 100 * SEC, RateHistory::default());
             let mut shortfall = Shortfall::default();
             for _ in 0..5 {
                 now += SEC;
                 history.record(now, 200.0);
-                let summary = MetricsSummary {
-                    total_requests: 100,
-                    in_flight_drops: 60,
-                    generator_errors: 40,
-                    unanswered_count: unanswered,
-                    window_duration: SEC,
-                    ..Default::default()
-                };
                 shortfall.observe(&summary, &history, Duration::ZERO, now);
             }
-            assert_eq!(shortfall.is_certain(), is_certain);
+            shortfall.is_certain()
+        };
+        let answered = |total_requests| MetricsSummary {
+            total_requests,
+            window_duration: SEC,
+            ..Default::default()
+        };
+        assert!(!certain(answered(200)));
+        for (is_certain, summary) in [
+            (
+                true,
+                MetricsSummary {
+                    total_errors: 100,
+                    ..answered(200)
+                },
+            ),
+            (
+                true,
+                MetricsSummary {
+                    unanswered_count: 100,
+                    ..answered(200)
+                },
+            ),
+            (
+                true,
+                MetricsSummary {
+                    in_flight_drops: 100,
+                    ..answered(100)
+                },
+            ),
+            // Those were never due.
+            (
+                false,
+                MetricsSummary {
+                    generator_errors: 100,
+                    ..answered(100)
+                },
+            ),
+        ] {
+            assert_eq!(certain(summary.clone()), is_certain, "{summary:?}");
         }
     }
 }

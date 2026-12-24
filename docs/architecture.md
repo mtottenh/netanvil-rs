@@ -89,7 +89,7 @@ graph TB
 ```
 
 The **coordinator** runs on the main thread as a synchronous loop with one tick
-per control interval (at least 1 second). Each tick it drains metrics snapshots from workers, feeds a
+per control interval (1 to 60 seconds). Each tick it drains metrics snapshots from workers, feeds a
 `MetricsSummary` to the rate controller, and sends the resulting target RPS to
 the timer thread. It also handles external commands (from the control API or
 distributed leader) and computes saturation assessments. The coordinator holds
@@ -842,6 +842,27 @@ second signal ends it without waiting, and the agents by their lease. The leader
 daemon does not wait: the agents are free again after the same time, or when the
 daemon is back and stops them before its next test.
 
+**Changes of the rate.** A rate controller with a schedule says when its output
+changes next (`RateController::next_change`). Both coordinators wake up at that time and
+only apply the rate; the window of the measurements goes on. On one node, the
+timer thread has the new rate within about a millisecond. In a cluster, agents do
+not know the schedule: each changes its rate when the request of the leader
+arrives. How late that is depends on:
+
+- the latency of the network, for every change. Agents differ by as much as their
+  latencies do.
+- agents that do not answer. The leader handles one round of requests at a time,
+  and waits at most a second for the answers. A change that is due during a round
+  waits for its end, and reports go first, so it can be late by two seconds for
+  all agents. If several are due by then, only the latest is made. The leader gives
+  up an agent that does not answer at all. One that always takes almost a second is
+  fine, so it delays the changes for all agents throughout the test.
+- lost requests. The rate is sent again after each report, so an agent that has
+  missed a change gets it with the next one, normally within 3 seconds.
+
+The start has the same uncertainty: the schedule begins when the leader tells the
+agents to start.
+
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
@@ -853,8 +874,10 @@ then, and the report carries the reason. A finished test does not occupy the age
 its result stays available until the next one is prepared.
 
 **Deadlines.** The leader talks to all agents at once and gives each exchange at
-most a third of the time between two reports. A slow agent costs the others that long per
-tick and no more. How long agents may load (30 seconds) and drain (the drain
+most a second while the test runs. It does not depend on the control interval, since the
+network does not either. An agent that does not answer costs the others two of
+them per tick and no more: with an interval below two seconds, ticks are then further apart
+until its lease ends. How long agents may load (30 seconds) and drain (the drain
 timeout, about 10 seconds by default) bounds the waits before and after the
 load. The leader starts the next queued test only when every agent that it
 started has finished or can no longer be reached.
@@ -943,6 +966,12 @@ so there is no index that could disagree with them.
 single agent by hand or from a script. Such a test has no lease. While an agent
 belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
 the leader would overwrite the change. `POST /stop` always works.
+
+A test that was stopped waits for its requests in flight until the drain timeout,
+which may be long, and so does one whose leader is gone. `POST /stop` during that time
+ends the test at once; the requests count as abandoned. The API of `netanvil-cli
+test` does the same when it is called for the second time. A leader only repeats a stop
+because it got no answer, so that never shortens the wait.
 
 ## Test options
 
@@ -1050,8 +1079,9 @@ netanvil-topology       Cores and their kinds, last-level caches, NUMA domains a
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
-                        connection pool is used by TCP and Redis; HTTP only
-                        uses its error classification.
+                        connection pool is used by TCP and Redis; HTTP uses
+                        its error classification and its rule for reusing
+                        connections.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.

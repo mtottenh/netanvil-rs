@@ -14,6 +14,10 @@ use super::clock::Clock;
 pub struct StepRateController {
     steps: Vec<(Duration, f64)>,
     current_rps: f64,
+    /// Index of the step that `current_rps` is from.
+    applied: usize,
+    /// Somebody has changed the rate since the coordinator last asked for it.
+    was_edited: bool,
     /// Moment and schedule position from which elapsed time is counted.
     reference: (Instant, Duration),
     clock: Arc<dyn Clock>,
@@ -34,6 +38,8 @@ impl StepRateController {
         };
         Ok(Self {
             current_rps: steps[0].1,
+            applied: 0,
+            was_edited: false,
             steps,
             reference: (start_time, Duration::ZERO),
             clock,
@@ -45,8 +51,14 @@ impl StepRateController {
     fn jump_to_step(&mut self, index: usize) -> Result<f64, String> {
         self.check_index(index)?;
         self.reference = (self.clock.now(), self.steps[index].0);
-        self.current_rps = self.steps[index].1;
+        self.apply(index);
+        self.was_edited = true;
         Ok(self.current_rps)
+    }
+
+    fn apply(&mut self, index: usize) {
+        self.applied = index;
+        self.current_rps = self.steps[index].1;
     }
 
     fn check_index(&self, index: usize) -> Result<(), String> {
@@ -81,7 +93,8 @@ fn step_index(params: &serde_json::Value) -> Result<Option<usize>, String> {
 
 impl RateController for StepRateController {
     fn update(&mut self, _summary: &MetricsSummary) -> RateDecision {
-        self.current_rps = self.steps[self.current_step_index()].1;
+        self.apply(self.current_step_index());
+        self.was_edited = false;
         RateDecision {
             target_rps: self.current_rps,
         }
@@ -89,6 +102,30 @@ impl RateController for StepRateController {
 
     fn current_rate(&self) -> f64 {
         self.current_rps
+    }
+
+    fn next_change(&self) -> Option<Instant> {
+        let (since, position) = self.reference;
+        if self.was_edited {
+            return Some(since);
+        }
+        let (offset, _) = self.steps.get(self.applied + 1)?;
+        since.checked_add(offset.saturating_sub(position))
+    }
+
+    fn take_change(&mut self) -> Option<f64> {
+        let index = self.current_step_index();
+        if index == self.applied && !self.was_edited {
+            return None;
+        }
+        self.apply(index);
+        self.was_edited = false;
+        Some(self.current_rps)
+    }
+
+    /// The schedule went on meanwhile.
+    fn resume_from(&mut self, _rps: f64) {
+        self.was_edited = true;
     }
 
     fn controller_info(&self) -> ControllerInfo {
@@ -135,7 +172,8 @@ impl RateController for StepRateController {
                 let index = step_index(params)?.unwrap_or_else(|| self.current_step_index());
                 self.check_index(index)?;
                 let previous = std::mem::replace(&mut self.steps[index].1, rps);
-                self.current_rps = self.steps[self.current_step_index()].1;
+                self.apply(self.current_step_index());
+                self.was_edited = true;
                 Ok(serde_json::json!({
                     "ok": true,
                     "step_index": index,

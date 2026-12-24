@@ -105,7 +105,10 @@ pub(crate) struct SaturationDetector {
     responsiveness: Responsiveness,
     /// Total rate that the timer thread follows.
     target: f64,
-    last_tick: Instant,
+    /// Since when, or since the last tick if that is later.
+    target_since: Instant,
+    /// Requests that were due between the last tick and `target_since`.
+    due_before: f64,
     /// Nothing is due any more from then on, `None` if that is too far away.
     end: Option<Instant>,
     /// Since when the timer thread may not send any more.
@@ -145,7 +148,8 @@ impl SaturationDetector {
             stall: StallDetector::default(),
             responsiveness: Responsiveness::default(),
             target: 0.0,
-            last_tick: start,
+            target_since: start,
+            due_before: 0.0,
             end: start.checked_add(test_duration),
             paused_since: None,
             measure_from: start,
@@ -208,6 +212,15 @@ impl SaturationDetector {
         self.target * until.saturating_duration_since(from).as_secs_f64()
     }
 
+    /// The timer thread gets a new target.
+    pub fn change_target(&mut self, now: Instant, target: f64) {
+        self.due_before += self.due(self.target_since, now);
+        self.expected += self.due(self.target_since.max(self.measure_from), now);
+        // Before the start, nothing is due.
+        self.target_since = self.target_since.max(now);
+        self.target = target;
+    }
+
     /// Assess the time since the last tick, with what was measured in it and in
     /// the whole test so far. Then the timer thread gets a new `target`.
     pub fn tick(
@@ -218,10 +231,8 @@ impl SaturationDetector {
         timer: &TimerStats,
         target: f64,
     ) -> SaturationInfo {
-        let expected = self.due(self.last_tick, now);
-        self.expected += self.due(self.last_tick.max(self.measure_from), now);
-        self.last_tick = now;
-        self.target = target;
+        self.change_target(now, target);
+        let expected = std::mem::take(&mut self.due_before);
         self.recent.push(now, tick.total_requests(), expected);
 
         let dispatched = timer.dispatched.load(Ordering::Relaxed);
@@ -284,7 +295,7 @@ impl SaturationDetector {
         // The last request had time until the next one would have been due,
         // even if the test ended before.
         if let Some(until) = self.paused_since {
-            self.expected += self.due(self.last_tick.max(self.measure_from), until);
+            self.expected += self.due(self.target_since.max(self.measure_from), until);
         }
         let counts = total.counts();
         let load = Load {

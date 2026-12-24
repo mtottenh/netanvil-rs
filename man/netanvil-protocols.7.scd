@@ -278,8 +278,8 @@ again and end in "too few connections". With more sockets than wait for a reply 
 any time (*--udp-max-sockets*), nothing queues up, and no request is refused.
 
 With fewer than 20 sockets, a test near the limit of the server may not get back
-to its rate after an outage of two seconds or more, and with about 4 not even
-after a shorter one. More sockets help.
+to its rate after an outage that is clearly longer than *--udp-loss-timeout*, and
+with six or fewer not even after a shorter one. More sockets help.
 
 After the load generator was held up for a second or more, _raw_ matching and DNS
 may not get back to the full rate, although the server answers. This happens if
@@ -291,9 +291,10 @@ than the number of lost datagrams in *Packet loss*, as most requests were not
 sent, *Total delay* has a maximum of about the length of the pause, and the
 assessment is "CLIENT SATURATED" with too few connections. Set *--max-in-flight* a
 little higher than *--udp-max-sockets*, so that only a few requests can wait, or
-use more *--cores* or a lower rate. For UDP, *--udp-matching sequenced* helps as
-well if the server supports it: it needs no socket per request, so nothing queues
-up for one.
+use more *--cores* or a lower rate. The limit has a price: of a short burst, it
+also drops requests that would have got a socket in time. For UDP, *--udp-matching
+sequenced* helps as well if the server supports it: it needs no socket per
+request, so nothing queues up for one.
 
 A datagram that was sent after such a wait and got no reply is counted as lost if
 it had as much time as others needed, and at least half of *--timeout*. If it had

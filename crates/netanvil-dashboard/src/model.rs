@@ -387,7 +387,9 @@ impl Model {
         let at = seconds(self.zero, arrived) - age;
         let node = line.node.map(|node| printable(&node).into_owned());
         let own = || (!self.about.on_agents).then(|| THIS_MACHINE.to_string());
-        let text = printable(&line.text).into_owned();
+        // One row for each line, also if a program has written several at once.
+        let parts: Vec<_> = line.text.lines().map(str::trim).collect();
+        let text = printable(&parts.join("  ")).into_owned();
         self.insert(Entry {
             number: 0,
             at,

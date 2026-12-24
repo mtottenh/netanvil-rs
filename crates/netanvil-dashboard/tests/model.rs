@@ -163,6 +163,17 @@ fn the_latest_snapshot_can_come_again_with_more_threads() {
     assert_eq!((app.model.history.len(), words(&app)), (length, before));
 }
 
+/// Some programs write a table, which would not fit into one row.
+#[test]
+fn several_lines_at_once_are_one() {
+    let now = Instant::now();
+    let mut model = Model::new(About::default(), now);
+    let text = "CPU layout:\n    timer 0\r\n  worker 1\n\rnot\ta sign\n";
+    model.write(line(0, Level::Info, text), now);
+    let text = "CPU layout:  timer 0  worker 1  not\\ta sign";
+    assert_eq!(model.log[0].text, text);
+}
+
 #[test]
 fn lines_that_come_late_are_put_where_they_belong() {
     let start = Instant::now() + Duration::from_secs(1_000);

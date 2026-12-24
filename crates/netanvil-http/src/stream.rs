@@ -439,6 +439,10 @@ impl futures_util::AsyncWrite for SocketIo {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "moved only when a connection opens, and a box would cost every read and write"
+)]
 enum Transport {
     Plain(SocketIo, CurrentBody),
     Tls(Box<TlsStream<SocketIo>>),

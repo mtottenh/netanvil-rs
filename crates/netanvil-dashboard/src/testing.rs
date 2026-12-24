@@ -333,7 +333,11 @@ impl Terminal {
     pub fn wait_for(&mut self, what: &str, is_it: impl Fn(&Screen) -> bool) {
         let begin = Instant::now();
         while self.read() || !is_it(&self.screen) {
-            if begin.elapsed() > LIMIT || self.has_ended() && !self.read() {
+            let has_ended = self.has_ended() && !self.read();
+            if has_ended && is_it(&self.screen) {
+                return;
+            }
+            if has_ended || begin.elapsed() > LIMIT {
                 let (text, normal) = (self.screen.text(), self.screen.normal());
                 panic!("no {what}.\nScreen:\n{text}\nNormal screen:\n{normal}");
             }

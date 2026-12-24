@@ -40,7 +40,7 @@ fn the_program() {
         look: Look::detect(),
         ctrl_c: match &plan[..] {
             "leave" => CtrlC::Leave,
-            _ => CtrlC::Count,
+            _ => CtrlC::Count(2),
         },
         ends: vec![libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT],
         on_panic: {
@@ -76,7 +76,7 @@ fn the_program() {
                 _ => {}
             },
             Event::Told(netanvil_dashboard::Command::StopNow) => break,
-            Event::Interrupted { again: true } if plan != "never end" => break,
+            Event::Interrupted(2) if plan != "never end" => break,
             _ => {}
         }
     }
@@ -119,8 +119,8 @@ impl Source for Program {
         self.test.tell(command);
     }
 
-    fn interrupted(&mut self, again: bool) {
-        self.test.interrupted(again);
+    fn interrupted(&mut self, times: u32) {
+        self.test.interrupted(times);
     }
 
     fn left(&mut self) {
@@ -223,10 +223,10 @@ fn it_shows_the_test_and_obeys_keys() {
     terminal.wait_for_text("event: Left");
     assert_in_order(&terminal, &["a line of the log", "event: Left"]);
     terminal.send("\x03");
-    terminal.wait_for_text("event: Interrupted { again: false }");
+    terminal.wait_for_text("event: Interrupted(1)");
     terminal.send("\x03");
     assert!(terminal.end().success());
-    let expected = ["again: false", "again: true", "the report"];
+    let expected = ["Interrupted(1)", "Interrupted(2)", "the report"];
     assert_in_order(&terminal, &expected);
 }
 
@@ -334,10 +334,10 @@ fn if_the_view_breaks_the_test_goes_on() {
     let expected = ["the view is lost", "a line of the log", "event: Left"];
     assert_in_order(&terminal, &expected);
     terminal.send("\x03");
-    terminal.wait_for_text("again: false");
+    terminal.wait_for_text("Interrupted(1)");
     terminal.send("\x03");
     assert!(terminal.end().success());
-    assert_in_order(&terminal, &["again: true", "the report"]);
+    assert_in_order(&terminal, &["Interrupted(2)", "the report"]);
 }
 
 #[test]
@@ -381,10 +381,10 @@ fn ctrl_z_gives_the_terminal_to_the_shell_and_fg_brings_the_view_back() {
         let still = still.split('s').next().unwrap_or_default();
         assert!(still.parse::<f64>().is_ok_and(|s| s >= 1.0), "{text}");
         terminal.signal(libc::SIGINT);
-        terminal.wait_for_text("again: false");
+        terminal.wait_for_text("Interrupted(1)");
         terminal.signal(libc::SIGINT);
         terminal.end();
-        assert_in_order(&terminal, &["again: true", "the report", "ended with 0"]);
+        assert_in_order(&terminal, &["Interrupted(2)", "the report", "ended with 0"]);
     }
 }
 
@@ -422,7 +422,7 @@ fn nobody_waits_for_a_terminal_that_takes_nothing() {
     stall(&mut terminal);
     // It still obeys, and ends, although nobody reads what it writes.
     terminal.send("\x03");
-    wait_for_text_in(&file, "again: false");
+    wait_for_text_in(&file, "Interrupted(1)");
     std::thread::sleep(Duration::from_millis(400));
     terminal.send("\x03");
     assert!(terminal.end().success());

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use netanvil_api::observe::{keep_off, Interval, Threads};
 use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_dashboard::model::THIS_MACHINE;
-use netanvil_dashboard::{App, Command, Source};
+use netanvil_dashboard::{App, Command, CtrlC, Source};
 use netanvil_proto::live::{
     About, Control, Figures, Measured, Node, Phase, Role, Signals, Snapshot, State, Thread,
 };
@@ -109,7 +109,9 @@ pub fn show(
         snapshots: Snapshots::new(config.warmup_duration),
     };
     let about = About::new(config, None, false);
-    let Some(view) = View::show(about, &ENDS, is_open.clone(), source) else {
+    // The third interrupt ends this program, whatever the test does.
+    let ctrl_c = CtrlC::Count(2);
+    let Some(view) = View::show(about, ctrl_c, &ENDS, is_open.clone(), source) else {
         return (None, hooks);
     };
     if let Some(commands) = receiver {
@@ -270,17 +272,8 @@ impl Source for Local {
         self.ask_controller();
     }
 
-    fn interrupted(&mut self, again: bool) {
-        if again {
-            tracing::warn!("interrupted again: stopping the test at once, with a result");
-            self.tell(Command::StopNow);
-        } else {
-            tracing::warn!(
-                "interrupted: stopping the test and waiting for its last requests; to stop at \
-                 once, interrupt this again"
-            );
-            self.tell(Command::Stop);
-        }
+    fn interrupted(&mut self, times: u32) {
+        self.tell(super::stop(times));
     }
 
     fn left(&mut self) {

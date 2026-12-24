@@ -11,9 +11,8 @@ use super::{MadeUp, TESTS};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Told(Command),
-    Interrupted {
-        again: bool,
-    },
+    /// How often, up to now.
+    Interrupted(u32),
     Left,
     StoodStill(Duration),
     /// The made-up test has ended by itself.
@@ -62,9 +61,9 @@ impl Source for Live {
         self.say(Event::Told(command));
     }
 
-    fn interrupted(&mut self, again: bool) {
+    fn interrupted(&mut self, times: u32) {
         self.test.apply(Command::Stop);
-        self.say(Event::Interrupted { again });
+        self.say(Event::Interrupted(times));
     }
 
     fn left(&mut self) {

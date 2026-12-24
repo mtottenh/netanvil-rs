@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use netanvil_dashboard::{is_gone, App, CtrlC, Dashboard, Look, Setup, Source, PATIENCE};
+use netanvil_dashboard::{is_gone, App, Command, CtrlC, Dashboard, Look, Setup, Source, PATIENCE};
 use netanvil_proto::live::About;
 use netanvil_proto::log::{missing, Level, Line, Log};
 
@@ -30,11 +30,17 @@ type IsOpen = Arc<AtomicBool>;
 impl View {
     /// Show it. If that is not possible, the log says why, and the test runs all the
     /// same. `ends` are the signals that end this program as they do without the view.
-    fn show(about: About, ends: &[i32], is_open: IsOpen, source: impl Source) -> Option<Self> {
+    fn show(
+        about: About,
+        ctrl_c: CtrlC,
+        ends: &[i32],
+        is_open: IsOpen,
+        source: impl Source,
+    ) -> Option<Self> {
         let setup = Setup {
             about,
             look: Look::detect(),
-            ctrl_c: CtrlC::Count,
+            ctrl_c,
             ends: ends.into(),
             on_panic: Box::new(|text| tracing::error!("{text}")),
         };
@@ -110,6 +116,23 @@ impl Output {
     fn left(&mut self) {
         self.is_open.store(false, Relaxed);
         tracing::info!("the test goes on without the view; Ctrl-C stops it, with a result");
+    }
+}
+
+/// What the first interrupt does to the test, and what the second one does.
+fn stop(times: u32) -> Command {
+    match times {
+        1 => {
+            tracing::warn!(
+                "interrupted: stopping the test and waiting for its last requests; to stop at \
+                 once, interrupt this again"
+            );
+            Command::Stop
+        }
+        _ => {
+            tracing::warn!("interrupted again: stopping the test at once, with a result");
+            Command::StopNow
+        }
     }
 }
 

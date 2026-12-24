@@ -14,7 +14,7 @@ use crate::terminal::{self, poll};
 /// What the thread of the view is woken up for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
-    /// SIGINT, for the first or the second time.
+    /// SIGINT, unless there were too many of them.
     Interrupt,
     /// A signal whose default action ends the process.
     End(c_int),
@@ -28,8 +28,9 @@ pub enum Wake {
 
 /// Where handlers write to, or -1.
 static PIPE: AtomicI32 = AtomicI32::new(-1);
-/// How often SIGINT came.
+/// How often SIGINT came, and how often the thread of the view wants to know about it.
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+static WANTED_INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 /// How often one came that ends the process.
 static ENDS: AtomicU32 = AtomicU32::new(0);
 
@@ -108,11 +109,12 @@ extern "C" fn tell(signal: c_int) {
     undisturbed(|| wake(signal as u8));
 }
 
-/// The first two are for the test, the third ends the process, whatever happens.
+/// The first ones are for the test, the next one ends the process, whatever happens.
 extern "C" fn interrupt(signal: c_int) {
-    undisturbed(|| match INTERRUPTS.fetch_add(1, SeqCst) {
-        0 | 1 => wake(signal as u8),
-        _ => end_now(signal),
+    let wanted = WANTED_INTERRUPTS.load(SeqCst);
+    undisturbed(|| match INTERRUPTS.fetch_add(1, SeqCst) < wanted {
+        true => wake(signal as u8),
+        false => end_now(signal),
     });
 }
 
@@ -177,15 +179,16 @@ impl Handlers {
         this
     }
 
-    /// For the whole test. `ends` are signals that end the process, `interrupts` says
-    /// whether SIGINT is for the view.
-    pub fn of_test(ends: &[c_int], interrupts: bool) -> Self {
+    /// For the whole test. `ends` are signals that end the process, `interrupts` is how
+    /// many SIGINT are for the view, if it cares about them.
+    pub fn of_test(ends: &[c_int], interrupts: Option<u32>) -> Self {
         let mut this = Self::default();
         for signal in ends {
             this.add(*signal, end);
         }
         this.add(libc::SIGABRT, end_at_once);
-        if interrupts {
+        if let Some(wanted) = interrupts {
+            WANTED_INTERRUPTS.store(wanted, SeqCst);
             this.add(libc::SIGINT, interrupt);
         }
         this

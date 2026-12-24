@@ -66,14 +66,14 @@ fn show(which: &str) -> Result<(), String> {
     let setup = Setup {
         about: test.test.about(),
         look: Look::detect(),
-        ctrl_c: CtrlC::Count,
+        ctrl_c: CtrlC::Count(2),
         ends: Vec::new(),
         on_panic: Box::new(|_| {}),
     };
     let view = Dashboard::start(setup, test)?;
     for event in happens {
         let is_over = matches!(event, Event::Over | Event::Left);
-        if is_over || event == (Event::Interrupted { again: true }) {
+        if is_over || event == Event::Interrupted(2) {
             break;
         }
     }

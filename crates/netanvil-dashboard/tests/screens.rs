@@ -262,7 +262,7 @@ fn every_size_works() {
 #[test]
 fn a_tiny_terminal_has_questions_too() {
     let mut app = app("worker");
-    let mut line = |app: &mut App| {
+    let line = |app: &mut App| {
         let line = text(&draw(app, 39, 20));
         assert_eq!(line.trim_end().lines().count(), 1, "{line}");
         line.trim_end().to_string()

@@ -439,11 +439,7 @@ async fn post_stop(State(state): State<Agent>) -> impl IntoResponse {
     let mut node = state.lock();
     match &mut node.test {
         Some(test) if !test.is_finished() => {
-            if test.owner.is_some() {
-                test.abandon("stopped through the agent's own API");
-            } else {
-                test.stop();
-            }
+            test.stop_locally();
             Ok(Json(ApiResponse::success()))
         }
         _ => Err(conflict("no test running")),

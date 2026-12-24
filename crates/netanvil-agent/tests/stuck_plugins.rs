@@ -51,9 +51,12 @@ impl Agent {
     }
 
     fn start_test(&self, script: &str) -> (u16, String) {
-        let config = Self::config(script);
+        self.start_config(&Self::config(script))
+    }
+
+    fn start_config(&self, config: &TestConfig) -> (u16, String) {
         let request = self.client.post(format!("{}/test/start", self.url));
-        let reply = request.json(&config).send().unwrap();
+        let reply = request.json(config).send().unwrap();
         let status = reply.status().as_u16();
         let body: Value = reply.json().unwrap();
         (status, body["error"].as_str().unwrap_or("").into())
@@ -77,6 +80,11 @@ impl Agent {
         post.json(&request).send().unwrap().json().unwrap()
     }
 
+    fn stop(&self) {
+        let reply = self.client.post(format!("{}/stop", self.url)).send();
+        assert_eq!(reply.unwrap().status().as_u16(), 200);
+    }
+
     fn state(&self) -> String {
         self.get("/info")["state"].as_str().unwrap().to_lowercase()
     }
@@ -92,6 +100,12 @@ impl Agent {
 
 const GOOD: &str = "function generate() error('nothing to send') end";
 const STUCK_WHEN_LOADED: &str = "while true do end";
+const STUCK_SOON: &str = "local calls = 0
+    function generate()
+        calls = calls + 1
+        while calls == 3 do end
+        error('nothing to send')
+    end";
 const STUCK_LATER: &str = "local calls = 0
     function generate()
         calls = calls + 1
@@ -99,9 +113,54 @@ const STUCK_LATER: &str = "local calls = 0
         error('nothing to send')
     end";
 
+/// The second stop ends the wait for requests, but not that for a thread, which
+/// is limited. Until the thread is gone, it is in the way of other tests.
+fn stopping_twice_leaves_a_stuck_thread_behind() {
+    let agent = Agent::start();
+    let config = TestConfig {
+        duration: Duration::from_secs(3600),
+        drain_timeout: Some(Duration::from_secs(3600)),
+        ..Agent::config(STUCK_SOON)
+    };
+    netanvil_plugin::watchdog::set_interrupting(false);
+    assert_eq!(agent.start_config(&config), (200, String::new()));
+    std::thread::sleep(Duration::from_secs(2));
+    agent.stop();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(agent.state(), "running");
+    assert_eq!(agent.start_test(GOOD).0, 409);
+
+    let stopped = Instant::now();
+    agent.stop();
+    while agent.state() == "running" {
+        assert!(stopped.elapsed() < Duration::from_secs(20), "still waiting");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(stopped.elapsed() > Duration::from_secs(5), "gave up early");
+    let result = agent.get("/test/result");
+    assert_eq!(result["stuck_threads"], 1, "{result}");
+    let incomplete = result["error"].as_str().unwrap();
+    assert!(incomplete.contains("was stopped"), "{result}");
+    assert!(
+        incomplete.contains("1 threads did not stop"),
+        "{incomplete}"
+    );
+    let (status, error) = agent.start_test(GOOD);
+    assert_eq!(status, 409, "{error}");
+    assert!(error.contains("1 threads of earlier tests"), "{error}");
+    assert_eq!(agent.get("/status")["state"], "stuck");
+
+    // Now the thread ends.
+    netanvil_plugin::watchdog::set_interrupting(true);
+    agent.wait_for_state("idle");
+    assert_eq!(agent.start_test(GOOD), (200, String::new()));
+    agent.wait_for_state("idle");
+}
+
 #[test]
 fn an_agent_with_stuck_threads_says_so_and_takes_no_tests() {
-    netanvil_plugin::watchdog::stop_interrupting();
+    stopping_twice_leaves_a_stuck_thread_behind();
+    netanvil_plugin::watchdog::set_interrupting(false);
 
     // One that never finishes loading is tolerated until its time limit.
     let agent = Agent::start();

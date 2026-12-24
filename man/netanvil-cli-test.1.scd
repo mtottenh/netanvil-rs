@@ -169,7 +169,7 @@ The following rate-mode flags are documented in full in
 
 *--max-requests* _N_, *--max-errors* _N_, *--max-refused* _N_, *--max-bytes* _N_
 	Stop the test before the end of *--duration* after this many requests,
-	errors, failed attempts to connect, or received bytes. The number of
+	errors, failed attempts to connect, or received bytes, at least 1. The number of
 	requests is exact. The others are checked while requests are in flight, so
 	there can be more. This does not make the test fail; use *--require* for
 	that.

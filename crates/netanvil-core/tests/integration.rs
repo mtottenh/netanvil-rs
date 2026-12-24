@@ -185,7 +185,7 @@ fn full_pipeline_generates_load_at_target_rate() {
         "expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
 
     // Server-side count should approximately match client-side count
     let server_count = server.request_count();
@@ -292,7 +292,8 @@ fn error_endpoint_tracks_errors() {
     // With default error_status_threshold=400, HTTP 500s count as errors
     assert_eq!(
         result.total_requests, result.total_errors,
-        "all requests to /error should be counted as errors"
+        "all requests to /error should be counted as errors: {:?}",
+        result.counts
     );
     assert!(
         result.error_rate > Some(0.9),
@@ -411,7 +412,7 @@ fn poisson_scheduler_generates_load_at_target_rate() {
         "poisson: expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
 }
 
 #[test]
@@ -526,7 +527,8 @@ fn error_threshold_zero_ignores_http_errors() {
     // With threshold=0, HTTP 500 responses are NOT counted as errors
     assert_eq!(
         result.total_errors, 0,
-        "with threshold=0, HTTP errors should not be counted"
+        "with threshold=0, HTTP errors should not be counted: {:?}",
+        result.counts
     );
 }
 
@@ -558,8 +560,8 @@ fn error_threshold_500_only_counts_server_errors() {
     // 404 < 500, so no errors with this threshold
     assert_eq!(
         result.total_errors, 0,
-        "404 should not be an error with threshold=500, but got {} errors",
-        result.total_errors
+        "404 should not be an error with threshold=500, but got {:?}",
+        result.counts
     );
 }
 
@@ -590,6 +592,7 @@ fn error_threshold_default_counts_4xx_and_5xx() {
     assert!(result.total_requests > 50);
     assert_eq!(
         result.total_requests, result.total_errors,
-        "all 404 requests should be errors with default threshold=400"
+        "all 404 requests should be errors with default threshold=400: {:?}",
+        result.counts
     );
 }

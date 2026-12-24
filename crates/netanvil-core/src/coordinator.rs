@@ -223,20 +223,13 @@ impl Coordinator {
         let result = self.run_to_completion();
         if let Err(error) = &result {
             tracing::error!(%error, "test failed, stopping all threads");
-            self.abort_threads();
+            abort(&self.timer_handle, &self.io_workers);
             self.threads.await_abort();
         }
         let workers = self.io_workers.iter_mut().map(|w| &mut w.thread);
         self.threads
             .join(workers.chain([&mut self.timer_handle.thread]));
         result
-    }
-
-    fn abort_threads(&self) {
-        let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
-        for worker in &self.io_workers {
-            let _ = worker.control_tx.send(WorkerControl::Abort);
-        }
     }
 
     /// The rate that applies from the start, including the commands so far.
@@ -298,12 +291,23 @@ impl Coordinator {
         if let Some(callback) = self.on_drain.take() {
             callback();
         }
-        self.threads.await_end(self.drain_timeout)?;
+        let (timer, workers) = (&self.timer_handle, &self.io_workers);
+        let commands = self.external_command_rx.as_ref();
+        self.threads
+            .await_end(self.drain_timeout, commands, |command| {
+                // It is too late for all others.
+                let stop_now = matches!(command, WorkerCommand::StopNow);
+                if stop_now {
+                    tracing::info!("not waiting for outstanding requests any longer");
+                    abort(timer, workers);
+                }
+                stop_now
+            })?;
         let stuck = self.threads.running();
         if stuck > 0 {
             tracing::error!(count = stuck, "threads did not stop in time");
             // For when they get to it.
-            self.abort_threads();
+            abort(&self.timer_handle, &self.io_workers);
         }
         self.collect();
         let stats = &self.timer_handle.stats;
@@ -364,8 +368,10 @@ impl Coordinator {
         (!missing.is_empty()).then(|| missing.join("; "))
     }
 
-    /// Wait for the next tick, or fail as soon as a thread does. Returns early
-    /// with true if a limit is reached.
+    /// Wait for the next tick, or fail as soon as a thread does. Meanwhile,
+    /// commands and the schedule of the rate controller take effect. Returns
+    /// early with true if a limit is reached, and with false if a command has
+    /// stopped the test.
     fn wait_until(&mut self, deadline: Instant) -> Result<bool> {
         loop {
             let mut wake_at = deadline;
@@ -375,12 +381,27 @@ impl Coordinator {
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
             }
-            self.threads.sleep_until(wake_at)?;
-            if !self.warmup_ended && self.measure_from <= wake_at {
+            if let Some(change) = self.control.next_change() {
+                wake_at = wake_at.min(change);
+            }
+            let commands = self.external_command_rx.as_ref();
+            match self.threads.sleep_until(wake_at, commands)? {
+                Some(Ok(command)) => {
+                    self.handle_external_command(command);
+                    if self.stopped {
+                        return Ok(false);
+                    }
+                }
+                Some(Err(_)) => self.external_command_rx = None,
+                None => {}
+            }
+            self.change_rate();
+            let now = Instant::now();
+            if !self.warmup_ended && self.measure_from <= now {
                 self.warmup_ended = true;
                 self.saturation.end_warmup(&self.timer_handle.stats);
             }
-            if wake_at >= deadline {
+            if now >= deadline {
                 return Ok(false);
             }
             self.collect();
@@ -519,13 +540,39 @@ impl Coordinator {
                 }
                 TimerCommand::Stop
             }
+            WorkerCommand::StopNow => {
+                self.stopped = true;
+                self.drain_timeout = Duration::ZERO;
+                abort(&self.timer_handle, &self.io_workers);
+                return;
+            }
         };
         let _ = self.timer_handle.command_tx.send(forward);
+    }
+
+    /// Apply a change of the rate that does not depend on measurements.
+    fn change_rate(&mut self) {
+        let previous = self.control.rate();
+        let rps = self.control.update(None);
+        if rps != previous {
+            tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
+            let now = Instant::now();
+            self.saturation.change_target(now, rps);
+            self.set_rate(rps, now);
+        }
     }
 
     /// The timer thread distributes the total rate to the workers.
     fn set_rate(&self, rps: f64, at: Instant) {
         let command = TimerCommand::UpdateRate { rps, at };
         let _ = self.timer_handle.command_tx.send(command);
+    }
+}
+
+/// Make all threads end without waiting for anything.
+fn abort(timer: &TimerThreadHandle, workers: &[IoWorkerHandle]) {
+    let _ = timer.command_tx.send(TimerCommand::Abort);
+    for worker in workers {
+        let _ = worker.control_tx.send(WorkerControl::Abort);
     }
 }

@@ -20,6 +20,10 @@ pub enum NetAnvilError {
     #[error("engine failure: {0}")]
     Engine(String),
 
+    /// A stop command came so early that there is no result.
+    #[error("stopped before the test started")]
+    StoppedEarly,
+
     #[error("{0}")]
     Other(String),
 }

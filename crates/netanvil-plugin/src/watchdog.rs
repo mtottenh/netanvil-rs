@@ -182,11 +182,11 @@ fn register(shared: &Arc<Shared>) {
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// Interrupt nothing any more in this process, to test what happens when a
-/// plugin cannot be stopped.
+/// Whether plugins are interrupted in this process. Without that, tests can see
+/// what happens when one cannot be stopped.
 #[doc(hidden)]
-pub fn stop_interrupting() {
-    PAUSED.store(true, Relaxed);
+pub fn set_interrupting(on: bool) {
+    PAUSED.store(!on, Relaxed);
 }
 
 /// What the watchdog knows about a watch.

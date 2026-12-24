@@ -400,6 +400,57 @@ fn a_test_ends_when_its_leader_is_gone() {
     assert_eq!(server.requests().len(), sent);
 }
 
+/// However long the test would wait for its requests.
+#[test]
+fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
+    let _alone = alone();
+    let agent = start_agent();
+    // Accepts connections, but never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hour = Some(Duration::from_secs(3600));
+    let mut test = TestConfig {
+        targets: vec![format!("http://{}/", silent.local_addr().unwrap())],
+        duration: Duration::from_secs(60),
+        rate: RateConfig::Static { rps: 20.0 },
+        num_cores: 1,
+        drain_timeout: hour,
+        ..Default::default()
+    };
+    test.connections.request_timeout = hour;
+    let await_idle = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !agent.is_idle() {
+            assert!(Instant::now() < deadline, "still busy");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let stop = || assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 20.0), None);
+    std::thread::sleep(Duration::from_millis(500));
+    // The leader does not know whether the first one has arrived.
+    for _ in 0..3 {
+        assert_eq!(agent.about("stop", "t"), None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(agent.report("t").phase, TestPhase::Draining);
+    }
+    stop();
+    await_idle();
+    assert!(agent.result("t").result.unwrap().abandoned_requests > 0);
+
+    // One that was started by hand.
+    let (status, body) = agent.send("POST", "/test/start", &test);
+    assert_eq!(status, 200, "{body}");
+    std::thread::sleep(Duration::from_millis(500));
+    stop();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!agent.is_idle(), "does not wait for its requests");
+    stop();
+    await_idle();
+}
+
 #[test]
 fn a_leader_of_another_version_is_told() {
     let agent = start_agent();
@@ -562,6 +613,15 @@ fn stopping_a_test_before_it_is_ready_is_not_a_failure() {
     assert_eq!(agent.about("stop", "t"), None);
     let outcome = agent.result("t");
     assert!(outcome.error.is_none() && outcome.result.is_none());
+
+    // Now only the start is missing.
+    let ready = config(&server, 3);
+    assert_eq!(agent.prepare("t2", LONG, &ready), None);
+    agent.await_phase("t2", TestPhase::Ready);
+    assert_eq!(agent.about("stop", "t2"), None);
+    let outcome = agent.result("t2");
+    assert!(outcome.error.is_none() && outcome.result.is_none());
+    assert_eq!(server.requests().len(), 0);
 }
 
 #[test]

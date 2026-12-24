@@ -21,7 +21,7 @@ fn config(target: impl Into<String>) -> TestConfig {
         duration: Duration::from_secs(1),
         rate: RateConfig::Static { rps: 20.0 },
         num_cores: 1,
-        control_interval: Duration::from_millis(200),
+        control_interval: Duration::from_secs(1),
         ..Default::default()
     }
 }
@@ -276,6 +276,6 @@ fn health_sampling_reports_the_state_of_connections() {
     };
     let result = run(config, Hooks::default()).unwrap();
     assert!(result.total_requests > 0);
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert!(result.saturation.tcp_rtt_mean_ms > 0.0);
 }

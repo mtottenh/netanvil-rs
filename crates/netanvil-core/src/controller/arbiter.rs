@@ -334,17 +334,34 @@ impl Arbiter {
         });
     }
 
-    /// The first window that ends after a command shows how slow the requests
-    /// before it are, and how bad things were. What gets worse after that is not
-    /// their doing, and must not prolong the wait for them.
-    fn see_command(&mut self, momentary: &[f64]) {
+    /// Decide with the first window that ends after a command what may end the
+    /// wait for it.
+    ///
+    /// If a limit was violated already, the requests from before can get slower
+    /// for as long as the target works on their queue. So the wait follows the
+    /// latency, and it does not matter how bad it gets. If all was well, there is
+    /// no such queue: what gets bad now is news, and must neither prolong the
+    /// wait nor be ignored. In both cases, a wait that is over stays over.
+    fn see_command(&mut self, momentary: &[f64], now: Instant) {
         let delays: Vec<_> = (0..momentary.len()).map(|i| self.delay_for(i)).collect();
-        let Some(backoff) = self.backoff.as_mut().filter(|b| b.level.is_none()) else {
+        let Some(backoff) = self.backoff.as_mut().filter(|b| b.commanded) else {
             return;
         };
-        backoff.level = Some(momentary.iter().copied().fold(1.0, f64::max));
+        let is_first = backoff.level.is_none();
+        if is_first {
+            let worst = momentary.iter().copied().fold(0.0, f64::max);
+            backoff.level = Some(worst.max(1.0));
+            backoff.escalated = worst >= 1.0;
+        }
         for (slot, delay) in delays.into_iter().enumerate() {
-            backoff.waiting_until[slot] = Some(backoff.waiting_since[slot] + delay);
+            if backoff.waiting_until[slot].is_some() {
+                continue;
+            }
+            if is_first && !backoff.escalated {
+                backoff.waiting_until[slot] = Some(backoff.waiting_since[slot] + delay);
+            } else if !backoff.is_waiting(slot, delay, now) {
+                backoff.waiting_until[slot] = Some(now);
+            }
         }
     }
 
@@ -503,7 +520,7 @@ impl Arbiter {
         momentary.push(severities[stall_slot]);
 
         let level = self.backoff.as_ref().and_then(|b| b.level);
-        self.see_command(&momentary);
+        self.see_command(&momentary, now);
         if let (Some(backoff), Some(level)) = (&mut self.backoff, level) {
             for (worse, momentary) in backoff.worse.iter_mut().zip(&momentary) {
                 // Severities have no upper bound here: after a bad start it can

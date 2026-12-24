@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use crate::config::{
     ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginLimits,
-    PluginType, Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
-    UdpProtocolConfig,
+    ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
+use crate::kinds::{is_encrypted, Protocol};
 use crate::target::{check_target, without_credentials};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
@@ -177,24 +177,25 @@ impl TestConfig {
             if plugin.source.is_empty() {
                 return fail("plugin source is empty");
             }
-            if plugin.plugin_type != PluginType::Wasm
-                && std::str::from_utf8(&plugin.source).is_err()
-            {
+            let kind = plugin.plugin_type.facts();
+            if kind.is_text && std::str::from_utf8(&plugin.source).is_err() {
                 return fail("plugin source is not valid UTF-8 text");
             }
-            if plugin.plugin_type == PluginType::Hybrid && protocol != Protocol::Http {
+            if kind.only_http && protocol != Protocol::Http {
                 return fail(format!(
-                    "hybrid plugins only support HTTP, but the test protocol is {protocol}"
+                    "{} plugins only support HTTP, but the test protocol is {protocol}",
+                    kind.name
                 ));
             }
             check_plugin_limits(&plugin.limits)?;
-            if plugin.plugin_type == PluginType::Hybrid
+            if !kind.generates_requests
                 && plugin.limits.call_timeout_ms != PluginLimits::default().call_timeout_ms
             {
-                return fail(
-                    "plugin.limits.call_timeout_ms has no effect with a hybrid plugin, which is \
+                return fail(format!(
+                    "plugin.limits.call_timeout_ms has no effect with a {} plugin, which is \
                      only called when it is loaded",
-                );
+                    kind.name
+                ));
             }
         }
 
@@ -277,12 +278,14 @@ impl TestConfig {
             return fail("at least one target is required");
         }
         for target in &self.targets {
-            let implied = Protocol::from_target(target);
-            if protocol == Protocol::Http && implied != Protocol::Http {
-                return fail(format!(
-                    "target '{}' needs a '{implied}' protocol section, but none is configured",
-                    without_credentials(target)
-                ));
+            if protocol == Protocol::Http {
+                let implied = Protocol::from_target(target)?;
+                if implied != protocol {
+                    return fail(format!(
+                        "target '{}' needs a '{implied}' protocol section, but none is configured",
+                        without_credentials(target)
+                    ));
+                }
             }
             check_target(target, protocol)?;
         }
@@ -348,10 +351,7 @@ impl TestConfig {
         }
         if let Some(tls) = &self.tls_client {
             // A plugin returns full URLs, which may well be https.
-            let is_https = |target: &String| {
-                url::Url::parse(target).is_ok_and(|target| target.scheme() == "https")
-            };
-            if self.plugin.is_none() && !self.targets.iter().any(is_https) {
+            if self.plugin.is_none() && !self.targets.iter().any(|t| is_encrypted(t)) {
                 return fail("tls_client has no effect without an https:// target or a plugin");
             }
             if tls.client_cert.is_some() != tls.client_key.is_some() {
@@ -397,12 +397,20 @@ impl TestConfig {
             return only_http(name);
         }
         let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
-        let connectionless = matches!(options.kind(), Protocol::Udp | Protocol::Dns);
-        if connectionless && !keeps_alive {
-            return fail("connections.connection_policy is not supported for UDP and DNS");
-        }
-        if connectionless && connections.max_connections_per_core.is_some() {
-            return fail("connections.max_connections_per_core is not supported for UDP and DNS");
+        let protocol = options.kind();
+        if !protocol.facts().has_connections {
+            let unused = [
+                ("connection_policy", !keeps_alive),
+                (
+                    "max_connections_per_core",
+                    connections.max_connections_per_core.is_some(),
+                ),
+            ];
+            if let Some((name, _)) = unused.iter().find(|(_, is_set)| *is_set) {
+                return fail(format!(
+                    "connections.{name} is not supported for {protocol}, which has no connections"
+                ));
+            }
         }
         // A plugin replaces the generated request, so the options describing
         // that request are only required without one.
@@ -651,6 +659,7 @@ mod tests {
     use crate::config::*;
     use crate::distribution::ValueDistribution;
     use crate::dns_spec::DnsQueryType;
+    use crate::PluginType;
 
     fn with(edit: impl FnOnce(&mut TestConfig)) -> Result<()> {
         let mut config = TestConfig::default();

@@ -11,6 +11,7 @@ use netanvil_core::{
 };
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
 use netanvil_plugin::PluginSpec;
+use netanvil_types::kinds::is_encrypted;
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
@@ -326,10 +327,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
     });
     // A plugin may request https:// URLs that are not among the targets. If
     // the system has no trusted roots, only those requests fail.
-    let uses_tls = config.targets.iter().any(|t| {
-        t.get(..8)
-            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-    });
+    let uses_tls = config.targets.iter().any(|t| is_encrypted(t));
     if uses_tls || config.tls_client.is_some() {
         executors
             .require_tls()

@@ -12,6 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::parser::ValueSource;
 use clap::ArgMatches;
 
+use netanvil_types::kinds::is_encrypted;
 use netanvil_types::parse::parse_duration;
 use netanvil_types::{
     Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginLimits,
@@ -29,11 +30,30 @@ use crate::target_args::TargetArgs;
 
 const REDIS_PASSWORD: &str = "NETANVIL_REDIS_PASSWORD";
 
+fn help_for_url() -> String {
+    let schemes = Protocol::all_schemes();
+    format!("Target URLs: {schemes}. Requests go to each in turn. Repeatable")
+}
+
+fn help_for_plugin() -> String {
+    let extensions = PluginType::ALL.iter().filter_map(|t| t.facts().extension);
+    let extensions: Vec<_> = extensions.map(|e| format!(".{e}")).collect();
+    format!("Path to a plugin ({})", extensions.join(", "))
+}
+
+fn help_for_plugin_type() -> String {
+    let types = PluginType::ALL.iter().map(|t| t.facts());
+    let types: Vec<_> = types
+        .map(|t| format!("\"{}\" ({})", t.name, t.summary))
+        .collect();
+    let types = types.join(", ");
+    format!("Plugin type: {types}, or \"auto\" for that of the file extension")
+}
+
 #[derive(clap::Args)]
 pub struct TestArgs {
-    /// Target URLs: http://, https://, tcp://, udp://, dns:// or redis://.
-    /// Requests go to each in turn. Repeatable
     #[arg(long, required_unless_present = "plugin", num_args = 1..)]
+    #[arg(help = help_for_url())]
     url: Vec<String>,
 
     /// Test duration (e.g. "10s", "1m", "500ms")
@@ -83,15 +103,11 @@ pub struct TestArgs {
 #[derive(clap::Args)]
 #[command(next_help_heading = "Plugin that generates the requests")]
 struct PluginArgs {
-    /// Path to a plugin script (.lua, .rhai, .js) or WASM module (.wasm)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help = help_for_plugin())]
     plugin: Option<String>,
 
-    /// Plugin type: "hybrid" (Lua configuration, native generator),
-    /// "lua" (Lua per request), "wasm" (WASM per request),
-    /// "rhai" (Rhai per request), or "js" (V8 JavaScript, requires --features v8).
-    /// Auto-detected from file extension if omitted.
     #[arg(long, value_name = "TYPE", default_value = "auto")]
+    #[arg(help = help_for_plugin_type())]
     plugin_type: String,
 
     /// Time that loading the plugin and its init function may take, at most 60s
@@ -343,6 +359,8 @@ struct RecordArgs {
 #[derive(Clone, Copy)]
 enum For {
     Protocols(&'static [Protocol]),
+    /// Protocols that have connections.
+    Connections,
     Mode(RateMode),
     /// Not with a plugin, which generates what the option describes.
     Native(&'static [Protocol]),
@@ -449,7 +467,7 @@ const RULES: &[(For, &[&str])] = &[
     ),
     (For::Native(HTTP), &["method"]),
     (
-        For::Protocols(&[Protocol::Http, Protocol::Tcp, Protocol::Redis]),
+        For::Connections,
         &[
             "max_connections",
             "connection_policy",
@@ -557,19 +575,16 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
     let mode = args.rate.rate_mode;
     let plugin_type = args.plugin.kind()?;
     let has_plugin = plugin_type.is_some();
-    let is_https = |url: &String| {
-        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
-    };
     let flag = |id: &str| format!("--{}", id.replace('_', "-"));
-    let names = |protocols: &[Protocol]| {
-        let names: Vec<_> = protocols.iter().map(Protocol::to_string).collect();
-        names.join(" and ")
+    let only_for = |protocols: &[Protocol]| {
+        let names = Protocol::names(protocols);
+        format!("is only for {names}, but the target is {protocol}")
     };
     for (rule, ids) in RULES {
         let problem = match rule {
-            For::Protocols(p) | For::Native(p) if !p.contains(&protocol) => {
-                format!("is only for {}, but the target is {protocol}", names(p))
+            For::Protocols(p) | For::Native(p) if !p.contains(&protocol) => only_for(p),
+            For::Connections if !protocol.facts().has_connections => {
+                only_for(&Protocol::with_connections())
             }
             For::Native(_) if has_plugin => {
                 "has no effect with a plugin, which generates the requests".into()
@@ -577,7 +592,7 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
             For::Mode(needed) if *needed != mode => {
                 format!("has no effect without --rate-mode {}", needed.name())
             }
-            For::Https if !has_plugin && !args.url.iter().any(is_https) => {
+            For::Https if !has_plugin && !args.url.iter().any(|url| is_encrypted(url)) => {
                 "is only for https:// targets".into()
             }
             For::TcpModes(modes)
@@ -600,9 +615,10 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
             bail!("{} {problem}", flag(id));
         }
     }
-    if plugin_type == Some(PluginType::Hybrid) && is_given("plugin_call_timeout") {
-        bail!(
-            "--plugin-call-timeout has no effect with a hybrid plugin, which is only called when \
+    if let Some(kind) = plugin_type.filter(|kind| !kind.facts().generates_requests) {
+        ensure!(
+            !is_given("plugin_call_timeout"),
+            "--plugin-call-timeout has no effect with a {kind} plugin, which is only called when \
              it is loaded"
         );
     }
@@ -665,18 +681,20 @@ impl TestArgs {
     }
 
     fn build(self, given: &ArgMatches, redis_password: Option<OsString>) -> Result<TestSpec> {
-        let protocol = self
-            .url
-            .first()
-            .map_or(Protocol::Http, |t| Protocol::from_target(t));
+        let protocol = match self.url.first() {
+            Some(target) => Protocol::from_target(target)?,
+            // Then the plugin returns URLs.
+            None => Protocol::Http,
+        };
         check_effects(&self, given, protocol)?;
         let plugin = self.plugin.load()?;
         let has_plugin = plugin.is_some();
         // Others may leave out the payload, and then get this one.
-        if matches!(&plugin, Some(p) if p.plugin_type == PluginType::Wasm) {
+        let kind = plugin.as_ref().map(|plugin| plugin.plugin_type);
+        if let Some(kind) = kind.filter(|kind| kind.facts().always_sets_payload) {
             ensure!(
                 !self.payload.is_given(),
-                "a payload has no effect with a WASM plugin, which always generates one"
+                "a payload has no effect with a {kind} plugin, which always generates one"
             );
         }
 
@@ -1550,6 +1568,12 @@ mod tests {
             ("dns", "dns://a:1"),
             ("redis", "redis://a:1"),
         ];
+        for protocol in Protocol::ALL {
+            for scheme in protocol.facts().schemes {
+                let is_covered = targets.iter().any(|(name, _)| *name == scheme.name);
+                assert!(is_covered, "no target with {}://", scheme.name);
+            }
+        }
         for (option, needs, protocols) in EFFECTS {
             for (protocol, target) in targets {
                 let has_effect = |p| p == protocol || (p, protocol) == ("http", "https");
@@ -1633,6 +1657,19 @@ mod tests {
     }
 
     #[test]
+    fn a_target_needs_a_known_scheme() {
+        for target in ["a:1", "ftp://a", "tpc://a:1"] {
+            let error = error(&format!("--url {target} --mode echo"));
+            assert!(error.contains(&format!("'{target}'")), "{error}");
+            assert!(error.contains("https://, tcp://"), "{error}");
+        }
+        assert_eq!(
+            config("--url TCP://a:1 --payload x").protocol_kind(),
+            Protocol::Tcp
+        );
+    }
+
+    #[test]
     fn what_a_plugin_generates_cannot_be_given() {
         let files = Files::new();
         let refused = [
@@ -1670,7 +1707,7 @@ mod tests {
         for target in ["tcp://a:1", "udp://a:1"] {
             let args = with(target, "--payload x").replace("plugin.lua", "plugin.wasm");
             let error = error(&args);
-            assert!(error.contains("no effect with a WASM plugin"), "{error}");
+            assert!(error.contains("no effect with a wasm plugin"), "{error}");
         }
     }
 

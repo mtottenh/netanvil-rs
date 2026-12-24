@@ -10,6 +10,7 @@ pub mod criteria;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
+pub mod kinds;
 pub mod load;
 pub mod metrics;
 pub mod node;
@@ -33,11 +34,11 @@ pub use config::{
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
     DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
     HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
-    MissingSignalBehavior, PluginConfig, PluginLimits, PluginType, Protocol, ProtocolConfig,
-    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
-    SchedulerConfig, SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig,
-    TargetMetric, TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource,
-    TlsClientConfig, TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
+    MissingSignalBehavior, PluginConfig, PluginLimits, ProtocolConfig, RateChangeLimitsConfig,
+    RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
+    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
+    TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
@@ -45,6 +46,7 @@ pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
+pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
     ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,

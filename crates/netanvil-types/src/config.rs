@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::criteria::Criterion;
 use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
+use crate::kinds::{PluginType, Protocol};
 use crate::parse::ParseError;
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
@@ -424,60 +425,6 @@ impl Default for RedisProtocolConfig {
     }
 }
 
-/// The protocol a test speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Protocol {
-    Http,
-    Tcp,
-    Udp,
-    Dns,
-    Redis,
-}
-
-impl Protocol {
-    /// Lowercase name, which is also the URL scheme for socket protocols.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-            Self::Dns => "dns",
-            Self::Redis => "redis",
-        }
-    }
-
-    /// The request timeout if the user does not choose one.
-    ///
-    /// Datagrams get lost, and nothing but the timeout tells: a request whose
-    /// reply will never come is outstanding until then. So UDP and DNS have a
-    /// shorter one. Five seconds is also what DNS resolvers wait.
-    pub fn default_request_timeout(self) -> Duration {
-        Duration::from_secs(match self {
-            Self::Udp | Self::Dns => 5,
-            Self::Http | Self::Tcp | Self::Redis => 30,
-        })
-    }
-
-    /// The protocol implied by a target's scheme. Anything without one of the
-    /// socket schemes is treated as HTTP and left for validation to judge.
-    pub fn from_target(target: &str) -> Self {
-        [Self::Tcp, Self::Udp, Self::Dns, Self::Redis]
-            .into_iter()
-            .find(|p| {
-                target
-                    .strip_prefix(p.name())
-                    .is_some_and(|rest| rest.starts_with("://"))
-            })
-            .unwrap_or(Self::Http)
-    }
-}
-
-impl std::fmt::Display for Protocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 /// Plugin configuration embedded in TestConfig.
 ///
 /// Carries the plugin type and source code/binary so it can be serialized
@@ -550,22 +497,6 @@ impl PluginLimits {
     }
 }
 
-/// Available plugin runtime types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PluginType {
-    /// Lua script that runs once and describes the requests; native Rust
-    /// generates them. HTTP only.
-    Hybrid,
-    /// Lua per-request generator.
-    Lua,
-    /// WASM module per-request generator.
-    Wasm,
-    /// Rhai per-request generator.
-    Rhai,
-    /// V8 JavaScript per-request generator. Requires the `v8` feature flag.
-    Js,
-}
-
 /// HTTP version to use for load traffic connections.
 ///
 /// Controls ALPN negotiation and hyper client configuration. This is a
@@ -632,7 +563,7 @@ impl TestConfig {
     /// Limit on a whole request: what was configured, or else the default of the
     /// protocol.
     pub fn request_timeout(&self) -> Duration {
-        let default = || self.protocol_kind().default_request_timeout();
+        let default = || self.protocol_kind().facts().default_request_timeout;
         self.connections.request_timeout.unwrap_or_else(default)
     }
 

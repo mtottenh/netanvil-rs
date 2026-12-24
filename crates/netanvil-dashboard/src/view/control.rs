@@ -51,7 +51,10 @@ impl Page<'_> {
         let look = self.look;
         let what = match now.held? {
             0.0 => "The test is paused by hand.".into(),
-            rate => format!("Somebody holds the rate at {}/s.", fmt::count(rate)),
+            rate => format!(
+                "Somebody holds the rate at {}/s.",
+                fmt::chosen_rate(rate, 16)
+            ),
         };
         let mut line = vec![Span::raw(" "), Span::styled(what, look.bold())];
         if self.app.may_change {
@@ -71,7 +74,7 @@ impl Page<'_> {
     fn fixed(&self, area: Rect, buf: &mut Buffer, control: &Control, now: &Snapshot) {
         let look = self.look;
         heading(look, row(area, 0), buf, "Control", Vec::new(), "fixed rate");
-        let wants = fmt::count(control.wants);
+        let wants = fmt::chosen_rate(control.wants, 16);
         let text = format!(" The rate is fixed at {wants}/s. Nothing changes it but you.");
         let mut lines: Vec<_> = self.held(now).into_iter().collect();
         lines.push(Line::from(text));
@@ -111,7 +114,7 @@ impl Page<'_> {
             Line::from(vec![
                 Span::styled(mark, look.key()),
                 Span::styled(format!("{:>8}  ", fmt::clock(*at)), look.dim()),
-                Span::styled(format!("{:>12}/s  ", fmt::count_in(*rate, 12)), style),
+                Span::styled(format!("{:>12}/s  ", fmt::chosen_rate(*rate, 12)), style),
                 Span::styled(LYING.repeat(cells), look.good()),
             ])
         });
@@ -121,7 +124,7 @@ impl Page<'_> {
 
     fn adaptive(&self, area: Rect, buf: &mut Buffer, control: &Control, now: &Snapshot) {
         let look = self.look;
-        let rate = |rate: Option<f64>| fmt::known(rate, |rate| fmt::count_in(rate, 11));
+        let rate = |rate: Option<f64>| fmt::known(rate, |rate| fmt::chosen_rate(rate, 11));
         let bounds = format!(
             "adaptive, {} to {}/s",
             rate(control.least),

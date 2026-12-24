@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_proto::live::{About, Figures, Kind, Phase, Role, Secs, Snapshot};
 use netanvil_proto::log::Level;
-use netanvil_types::ControllerType;
+use netanvil_types::{check_rps, ControllerType};
 
 use crate::findings::{self, Problem, Topic, Word};
 use crate::fmt;
@@ -756,18 +756,12 @@ impl App {
         }
     }
 
+    /// The view says what the text means, or that it is no rate. Nothing that is typed
+    /// closes the question, because the rest would be taken as other keys.
     fn type_rate(&mut self, mut typed: String, key: Key) -> Option<Vec<Command>> {
         match key {
-            Key::Char(c) if c.is_ascii_digit() || c == '.' => {
-                if typed.len() < 12 {
-                    typed.push(c);
-                }
-            }
-            // For reading, as in 12,000.
-            Key::Char(',' | '_') => {}
-            Key::Char('k') if typed.parse::<u32>().is_ok_and(|n| n < 1_000_000) => {
-                typed.push_str("000");
-            }
+            Key::Esc => return None,
+            Key::Char(c) if typed.len() < MAX_RATE && !c.is_control() => typed.push(c),
             Key::Backspace => {
                 typed.pop();
             }
@@ -777,8 +771,7 @@ impl App {
                     return Some(vec![Command::Hold(rate)]);
                 }
             }
-            // Escape, or somebody types something else.
-            _ => return None,
+            _ => {}
         }
         self.question = Some(Question::Hold(typed));
         None
@@ -786,14 +779,36 @@ impl App {
 }
 
 const MAX_FILTER: usize = 200;
+/// Of a rate that is typed.
+const MAX_RATE: usize = 16;
 /// Nobody answers a question faster than this. Whoever types `systemctl` in the
 /// wrong window has not read it.
 const TO_READ: Duration = Duration::from_millis(300);
 
-/// The rate that was typed, if it is one.
+/// The rate that was typed, if a test can have it: `1500`, `1,500`, `1.5k` or `2M`,
+/// with `/s` or without.
 pub fn rate_of(typed: &str) -> Option<f64> {
-    let rate = typed.parse::<f64>().ok()?;
-    (rate.is_finite() && rate >= 0.0).then_some(rate)
+    let typed = typed.to_ascii_lowercase().replace(['_', ' '], "");
+    let number = ["/s", "rps"]
+        .iter()
+        .find_map(|unit| typed.strip_suffix(unit));
+    let number = number.unwrap_or(&typed);
+    let (number, times) = match (number.strip_suffix('k'), number.strip_suffix('m')) {
+        (Some(thousands), _) => (thousands, 1e3),
+        (_, Some(millions)) => (millions, 1e6),
+        _ => (number, 1.0),
+    };
+    // 1,5 is 1.5 to some people, and 15 to nobody.
+    let is_group = |group: &str| {
+        let (digits, rest) = group.split_at_checked(3).unwrap_or(("", ""));
+        digits.bytes().all(|b| b.is_ascii_digit())
+            && !digits.is_empty()
+            && (rest.is_empty() || rest.starts_with('.'))
+    };
+    let is_number = number.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && number.split(',').skip(1).all(is_group);
+    let rate = number.replace(',', "").parse::<f64>().ok()? * times;
+    (is_number && check_rps("rate", rate).is_ok()).then_some(rate)
 }
 
 /// Where the thread or agent is that a line is about.
@@ -919,4 +934,40 @@ pub fn matches(text: &str, filter: &str) -> bool {
         Some(word) => !text.contains(word),
         None => text.contains(word),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_can_be_typed_in_many_ways() {
+        let typed = [
+            ("500", 500.0),
+            ("0", 0.0),
+            (".5", 0.5),
+            ("0.000001", 1e-6),
+            ("12,000", 12_000.0),
+            ("1,234,567.5", 1_234_567.5),
+            ("12_000", 12_000.0),
+            ("12 000", 12_000.0),
+            (" 500 ", 500.0),
+            ("1.5k", 1_500.0),
+            ("2M", 2e6),
+            ("1e3", 1_000.0),
+            ("500/s", 500.0),
+            ("1.5k rps", 1_500.0),
+        ];
+        for (text, rate) in typed {
+            assert_eq!(rate_of(text), Some(rate), "{text:?}");
+        }
+        for text in [
+            "", " ", "k", "/s", "-5", "+5", "1,5", "1,50", "12,0000", "1,,000", "1.2.3", "5x",
+            "nan", "inf", "infinity", "1e400", "1e10", "2000M", "1e-9", "0x10", "١٢",
+            // Not in the middle of a character.
+            "1,00é", "1,é", "é",
+        ] {
+            assert_eq!(rate_of(text), None, "{text:?}");
+        }
+    }
 }

@@ -20,7 +20,7 @@ type Compared = (&'static str, fn(&Figures) -> Option<f64>, Style2, bool);
 type Style2 = fn(f64) -> String;
 
 const COMPARED: [Compared; 8] = [
-    ("requests/s", |f| f.sent, fmt::count, false),
+    ("requests/s", |f| f.sent, |n| fmt::rate(n, 16), false),
     ("started more than 1 ms late", |f| f.late, fmt::part, true),
     ("p99 from when it was due, ms", |f| f.response.p99, ms, true),
     ("p99 from its start, ms", |f| f.service.p99, ms, true),

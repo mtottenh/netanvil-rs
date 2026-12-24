@@ -198,7 +198,7 @@ impl Page<'_> {
         vec![
             Line::from(Span::styled(node.name.clone(), look.bold())),
             Line::from(word),
-            number(look, f.sent, |n| fmt::count_in(n, 9), false),
+            number(look, f.sent, |n| fmt::rate(n, 9), false),
             number(look, f.achieved(), fmt::part, is_low(f, interval)),
             number(
                 look,
@@ -245,7 +245,7 @@ impl Page<'_> {
                 fmt::part,
                 taken.is_some_and(|part| part > TOO_MANY),
             ),
-            number(look, f.sent, |n| fmt::count_in(n, 9), false),
+            number(look, f.sent, |n| fmt::rate(n, 9), false),
             number(
                 look,
                 f.late,

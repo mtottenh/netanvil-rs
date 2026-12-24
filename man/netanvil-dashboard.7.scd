@@ -123,7 +123,7 @@ trouble, it is one of their agent, and if most agents have it, one of the test.
 	Pause: send nothing. Again: go on as before. Asks first.
 
 *h*
-	Hold at a rate, which you type in.
+	Hold at a rate, which you type in: _1500_, _1,500_ and _1.5k_ are the same.
 
 *r*
 	Release: the rate is again what the test asks for. Asks first.

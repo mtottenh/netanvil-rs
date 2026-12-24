@@ -91,14 +91,17 @@ pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mu
     let mut lines: Vec<_> = wrap(&text, width).into_iter().map(Line::from).collect();
     lines.push(Line::default());
     lines.push(match question {
-        Question::Hold(typed) => Line::from(vec![
-            Span::styled(format!("{typed}▏"), look.bold()),
-            Span::raw("/s     "),
-            Span::styled("Enter", look.key()),
-            Span::raw(" holds it   "),
-            Span::styled("Esc", look.key()),
-            Span::raw(" no"),
-        ]),
+        Question::Hold(typed) => {
+            let mut line = vec![
+                Span::styled(format!("{typed}▏"), look.bold()),
+                Span::raw(meaning_of(typed)),
+            ];
+            if typed.is_empty() || rate_of(typed).is_some() {
+                line.extend([Span::styled("Enter", look.key()), Span::raw(" holds it   ")]);
+            }
+            line.extend([Span::styled("Esc", look.key()), Span::raw(" no")]);
+            Line::from(line)
+        }
         _ => Line::from(vec![
             Span::styled("y", look.key()),
             Span::raw(" yes     any other key: no"),
@@ -107,12 +110,30 @@ pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mu
     popup(look, area, buf, title, lines);
 }
 
+/// What follows the text of a rate that somebody types.
+fn meaning_of(typed: &str) -> String {
+    let Some(rate) = rate_of(typed) else {
+        return match typed.is_empty() {
+            true => "/s     ".into(),
+            false => "  is not a rate like 1500 or 1.5k   ".into(),
+        };
+    };
+    let rate = fmt::chosen_rate(rate, 16);
+    match typed.replace(',', "") == rate.replace(',', "") {
+        true => "/s     ".into(),
+        false => format!(" = {rate}/s     "),
+    }
+}
+
 /// The same for a terminal that only has room for one short line.
 pub fn short_question(question: &Question) -> String {
     match question {
         Question::Pause => "Pause? y/n".into(),
         Question::GoOn => "Go on? y/n".into(),
-        Question::Hold(typed) => format!("Hold at {typed}_/s"),
+        Question::Hold(typed) => match typed.is_empty() || rate_of(typed).is_some() {
+            true => format!("Hold at {typed}_/s"),
+            false => format!("No rate: {typed}_"),
+        },
         Question::Release => "Release? y/n".into(),
         Question::Stop => "Stop? y/n".into(),
         Question::StopNow => "Stop at once? y/n".into(),

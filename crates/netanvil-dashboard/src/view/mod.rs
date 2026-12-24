@@ -328,7 +328,7 @@ impl Page<'_> {
             (Phase::Finished, _) => ("OVER".into(), look.badge(look.bold())),
             (_, Some(0.0)) => ("PAUSED".into(), look.badge(warn)),
             (_, Some(rate)) => {
-                let text = format!("HELD at {}/s", fmt::count_in(rate, 11));
+                let text = format!("HELD at {}/s", fmt::chosen_rate(rate, 11));
                 (text, look.badge(warn))
             }
             (Phase::Warmup, _) if warmup.is_none_or(|warmup| time < warmup) => {

@@ -12,7 +12,7 @@ use super::chart::Chart;
 use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
-use crate::findings::{is_low, seconds, word_of_thread, Problem, Side, Word};
+use crate::findings::{catches_up, is_low, seconds, word_of_thread, Problem, Side, Word};
 use crate::fmt;
 use crate::model::{median, Place};
 
@@ -251,18 +251,20 @@ impl Page<'_> {
         if now.held == Some(0.0) && asked <= 0.0 {
             return (Word::Ok, "paused by hand: nothing is sent".into());
         }
-        let width = |n| fmt::count_in(n, 11);
+        let width = |n| fmt::rate(n, 11);
         let mut text = format!("{} of {} requests/s", width(sent), width(asked));
         if is_part {
             text += ", its share";
         }
-        let word = match is_low(f, now.interval) {
-            true => Word::Low,
-            false => Word::Ok,
-        };
-        if word == Word::Low {
+        let word = if is_low(f, now.interval) {
             text += &format!(", {}", fmt::known(f.achieved(), fmt::part));
-        }
+            Word::Low
+        } else if catches_up(f, now.interval) {
+            text += ", to make up for lost time";
+            Word::Late
+        } else {
+            Word::Ok
+        };
         let control = now.control.as_ref().filter(|_| app.is_top());
         if now.held.is_some() {
             text += ". Held by hand";
@@ -312,7 +314,7 @@ impl Page<'_> {
             false => "none fail".into(),
         };
         if f.sent.is_some_and(|sent| done < 0.95 * sent) {
-            text += &format!(", it answers {}/s", fmt::count_in(done, 11));
+            text += &format!(", it answers {}/s", fmt::rate(done, 11));
         }
         (Word::Ok, text)
     }

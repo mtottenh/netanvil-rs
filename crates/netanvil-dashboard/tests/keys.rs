@@ -288,10 +288,17 @@ fn nothing_changes_without_an_answer() {
     }
     assert_eq!(press(&mut app, "p y"), [hold(0.0)]);
     assert_eq!(press(&mut app, "h 5 0 0 enter"), [hold(500.0)]);
-    assert_eq!(press(&mut app, "h 1 2 , 5 k enter"), [hold(125_000.0)]);
+    assert_eq!(press(&mut app, "h 1 2 . 5 k enter"), [hold(12_500.0)]);
     assert_eq!(press(&mut app, "h enter"), []);
     assert_eq!(app.question, Some(Question::Hold(String::new())));
-    assert_eq!(press(&mut app, ". enter x"), []);
+    // The rest of what somebody types is not taken as keys: p would be a pause.
+    assert_eq!(press(&mut app, "5 x p y enter"), []);
+    assert_eq!(app.question, Some(Question::Hold("5xpy".into())));
+    assert_eq!(
+        press(&mut app, "backspace backspace backspace enter"),
+        [hold(5.0)]
+    );
+    assert_eq!(press(&mut app, "h 5 esc"), []);
     assert_eq!(app.question, None);
     let stop = |command| [Action::Tell(vec![command])];
     assert_eq!(press(&mut app, "s y"), stop(Command::Stop));

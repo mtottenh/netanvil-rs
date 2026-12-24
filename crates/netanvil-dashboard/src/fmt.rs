@@ -24,6 +24,33 @@ pub fn count_in(n: f64, width: u16) -> String {
     }
 }
 
+/// Requests per second. Of a few of them, parts count too.
+pub fn rate(n: f64, width: u16) -> String {
+    match n {
+        n if n <= 0.0 => "0".into(),
+        n if n < 0.005 => "<0.01".into(),
+        n if n < 1.0 => without_zeros(format!("{n:.2}")),
+        n if n < 10.0 => without_zeros(format!("{n:.1}")),
+        n => count_in(n, width),
+    }
+}
+
+/// A rate that somebody has chosen, as exactly as that.
+pub fn chosen_rate(n: f64, width: u16) -> String {
+    let n = (n.max(0.0) * 1e6).round() / 1e6;
+    let part = without_zeros(format!("{:.6}", n.fract()));
+    let text = count(n.trunc()) + part.trim_start_matches('0');
+    match text.len() <= usize::from(width) {
+        true => text,
+        false => rate(n, width),
+    }
+}
+
+/// `1.5` for `1.50`, and `2` for `2.0`.
+fn without_zeros(text: String) -> String {
+    text.trim_end_matches('0').trim_end_matches('.').into()
+}
+
 /// Events per second: a few still matter.
 pub fn per_sec(n: f64) -> String {
     match n {
@@ -43,6 +70,7 @@ pub fn short(n: f64) -> String {
             let text = format!("{:.1}", n / size);
             format!("{}{unit}", text.trim_end_matches(".0"))
         }
+        None if n > 0.0 && n < 1.0 => rate(n, 6),
         None if n > 0.0 && n < 10.0 => format!("{n:.1}"),
         None => format!("{:.0}", n.max(0.0)),
     }
@@ -99,6 +127,7 @@ mod tests {
             .map(short)
             .into();
         assert_eq!(short, ["0", "3.2", "950", "1k", "100k", "2M", "1P", "9.9P"]);
+        assert_eq!([0.4, 0.034].map(super::short), ["0.4", "0.03"]);
         assert_eq!(
             [0.0, 0.01, 7.26, 1e4].map(per_sec),
             ["0", "<0.1", "7.3", "10,000"]
@@ -108,6 +137,20 @@ mod tests {
             .into();
         assert_eq!(ms, ["0", "<0.01", "0.12", "7.3", "1,234", "1G"]);
         assert_eq!(super::ms(None), "–");
+    }
+
+    #[test]
+    fn few_requests_are_not_none() {
+        let rates = [0.0, 1e-4, 0.034, 0.4, 0.996, 1.0, 4.97, 12.5, 2e9].map(|n| rate(n, 9));
+        let expected = ["0", "<0.01", "0.03", "0.4", "1", "1", "5", "12", "2G"];
+        assert_eq!(rates, expected);
+        // From the lowest one to the highest one that a test can have.
+        let chosen = [0.0, 1e-6, 0.4, 1.0, 12.5, 999.9999999, 1234.5, 1e9];
+        let expected = [
+            "0", "0.000001", "0.4", "1", "12.5", "1,000", "1,234.5", "1G",
+        ];
+        assert_eq!(chosen.map(|n| chosen_rate(n, 11)), expected);
+        assert_eq!(chosen_rate(1234.5678, 6), "1,235");
     }
 
     #[test]

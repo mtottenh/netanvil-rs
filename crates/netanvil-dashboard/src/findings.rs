@@ -368,6 +368,16 @@ pub fn is_low(figures: &Figures, interval: Secs) -> bool {
     sent + 3.0 * due.sqrt() + 1.0 < TOO_LOW * due
 }
 
+/// Whether far more was sent than asked for, beyond what chance explains. After a
+/// time without the client, it sends all that was due meanwhile.
+pub fn catches_up(figures: &Figures, interval: Secs) -> bool {
+    let (Some(asked), Some(sent)) = (figures.asked, figures.sent) else {
+        return false;
+    };
+    let (due, sent) = (asked * interval, sent * interval);
+    sent > 1.1 * due + 3.0 * due.sqrt() + 1.0
+}
+
 fn is_behind(figures: &Figures) -> bool {
     let (Some(sent), Some(done)) = (figures.sent, figures.done) else {
         return false;

@@ -272,6 +272,7 @@ fn a_tiny_terminal_has_questions_too() {
         ("s", "Stop? y/n"),
         ("S", "Stop at once? y/n"),
         ("h 1 2", "Hold at 12_/s"),
+        ("h 1 x", "No rate: 1x_"),
     ] {
         keys(&mut app, key);
         assert_eq!(line(&mut app), question);
@@ -312,6 +313,63 @@ fn with(which: &str, change: impl Fn(&mut Snapshot)) -> App {
     app.model.push(now, arrived);
     app.clock = arrived;
     app
+}
+
+/// Nobody has to guess what was understood.
+#[test]
+fn the_question_for_a_rate_says_what_it_takes() {
+    let mut app = app("fine");
+    let mut says = |typed: &str| {
+        keys(&mut app, typed);
+        let screen = text(&draw(&mut app, 80, 24));
+        keys(&mut app, "esc");
+        let line = screen.split('│').find(|part| part.contains("Esc no"));
+        line.expect("the last line").trim().to_string()
+    };
+    assert_eq!(says("h"), "▏/s     Enter holds it   Esc no");
+    assert_eq!(says("h 1 , 5 0 0"), "1,500▏/s     Enter holds it   Esc no");
+    let meant = "1.5k▏ = 1,500/s     Enter holds it   Esc no";
+    assert_eq!(says("h 1 . 5 k"), meant);
+    let refused = "1,5▏  is not a rate like 1500 or 1.5k   Esc no";
+    assert_eq!(says("h 1 , 5"), refused);
+}
+
+/// One request in a few seconds is a test as well.
+#[test]
+fn a_low_rate_is_not_none() {
+    let mut app = with("fine", |now| {
+        let few = |figures: &mut Figures| {
+            figures.asked = Some(0.4);
+            (figures.sent, figures.done) = (Some(1.0 / 3.0), Some(1.0 / 3.0));
+        };
+        few(&mut now.figures);
+        now.nodes.iter_mut().for_each(|node| few(&mut node.figures));
+    });
+    let screen = text(&draw(&mut app, 100, 30));
+    assert!(screen.contains("0.33 of 0.4 requests/s"), "{screen}");
+    app.model.set_control(None, Some(0.5));
+    let screen = text(&draw(&mut app, 100, 30));
+    assert!(screen.contains("HELD at 0.5/s"), "{screen}");
+}
+
+/// After a time without this client, it sends all at once that was due meanwhile. That
+/// is not the load that somebody asked for.
+#[test]
+fn more_than_was_asked_for_is_not_ok() {
+    let load = |asked, sent| {
+        let mut app = with("fine", |now| {
+            (now.figures.asked, now.figures.sent) = (Some(asked), Some(sent));
+        });
+        let screen = text(&draw(&mut app, 100, 30));
+        let line = screen.lines().find(|line| line.starts_with(" Load"));
+        line.expect("the load").trim_end().to_string()
+    };
+    let late = " Load     LATE   804 of 200 requests/s, to make up for lost time";
+    assert_eq!(load(200.0, 804.0), late);
+    // That can be chance, or a few milliseconds.
+    assert_eq!(load(5.0, 9.0), " Load     ok     9 of 5 requests/s");
+    let few = " Load     ok     20,400 of 20,000 requests/s";
+    assert_eq!(load(20_000.0, 20_400.0), few);
 }
 
 #[test]

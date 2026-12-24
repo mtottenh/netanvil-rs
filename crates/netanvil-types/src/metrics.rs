@@ -102,9 +102,16 @@ impl MetricsSnapshot {
     /// Empty all histograms, keeping their buffers, so that the snapshot can be
     /// handed back through `MetricsCollector::recycle`.
     pub fn clear_histograms(&mut self) {
-        self.latency_histogram.reset();
-        self.service_time_histogram.reset();
-        self.response_size_histogram.reset();
+        for histogram in [
+            &mut self.latency_histogram,
+            &mut self.service_time_histogram,
+            &mut self.response_size_histogram,
+        ] {
+            // That writes to all counters.
+            if !histogram.is_empty() {
+                histogram.reset();
+            }
+        }
     }
 }
 

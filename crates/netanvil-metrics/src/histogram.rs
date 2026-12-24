@@ -46,8 +46,8 @@ impl LatencyHistograms {
 
     /// Remove all samples.
     pub fn reset(&mut self) {
-        self.response_time.reset();
-        self.service_time.reset();
+        reset(&mut self.response_time);
+        reset(&mut self.service_time);
     }
 
     /// The samples added since `earlier`, a previous state of the same totals.
@@ -71,9 +71,21 @@ pub fn new_size_histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, MAX_RESPONSE_SIZE, 3).expect("valid histogram params")
 }
 
+/// Remove all samples. That writes to all counters, unless there is nothing to
+/// remove.
+pub(crate) fn reset(histogram: &mut Histogram<u64>) {
+    if !histogram.is_empty() {
+        histogram.reset();
+    }
+}
+
 /// Add all samples of `source` to `target`, clamping values that `target`
 /// cannot track. Returns how many samples were clamped.
 pub(crate) fn merge_saturating(target: &mut Histogram<u64>, source: &Histogram<u64>) -> u64 {
+    if spans_few_octaves(source) && fits(target, source) {
+        add_used_range(target, source);
+        return 0;
+    }
     if target.add(source).is_ok() {
         return 0;
     }
@@ -90,9 +102,109 @@ pub(crate) fn merge_saturating(target: &mut Histogram<u64>, source: &Histogram<u
     clamped
 }
 
+/// Whether [`add_used_range`] is faster than [`Histogram::add`], which goes
+/// through all counters, but needs less time for each. Both were equal at about
+/// 10 of the 32 octaves of a latency histogram.
+fn spans_few_octaves(histogram: &Histogram<u64>) -> bool {
+    const FEW: u32 = 8;
+    let octave = |value: u64| value.max(1).ilog2();
+    histogram.is_empty() || octave(histogram.max()) - octave(histogram.min()) < FEW
+}
+
+/// Whether both group values in the same way, and `target` can track all of
+/// those in `source`.
+fn fits(target: &Histogram<u64>, source: &Histogram<u64>) -> bool {
+    target.low() == source.low()
+        && target.sigfig() == source.sigfig()
+        && source.max() <= target.high()
+}
+
+/// [`Histogram::add`] for a source that [`fits`], but reads only the counters
+/// between its smallest and its largest value.
+fn add_used_range(target: &mut Histogram<u64>, source: &Histogram<u64>) {
+    if source.is_empty() {
+        return;
+    }
+    let (mut value, max) = (source.min(), source.max());
+    while value <= max {
+        // The distance of the counters only changes at powers of two.
+        let step = source.equivalent_range(value);
+        let octave_end = (value + 1).next_power_of_two();
+        while value < octave_end && value <= max {
+            let count = source.count_at(value);
+            if count > 0 {
+                target.record_n(value, count).expect("source fits");
+            }
+            value += step;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wherever the values are, and whatever the target has already.
+    #[test]
+    fn adding_only_the_used_range_adds_everything() {
+        let mut state = 1_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut known = new_latency_histogram();
+        let (mut few, mut many) = (0, 0);
+        for round in 0..600 {
+            let mut source = new_latency_histogram();
+            // From one value to all octaves, from 0 to the highest one.
+            let lowest = (1_u64 << (random() % 42)) - random() % 2;
+            let octaves = random() % 42;
+            for _ in 0..random() % 50 {
+                let factor = 1 + (random() >> (63 - random() % (octaves + 1)));
+                source.saturating_record_n(lowest.saturating_mul(factor), 1 + random() % 1000);
+            }
+            if round % 50 == 0 {
+                source.saturating_record(u64::MAX);
+                assert!(source.max() >= source.high());
+            }
+            if round % 3 == 0 {
+                known.reset();
+            }
+            let mut expected = known.clone();
+            expected.add(&source).unwrap();
+            let mut target = known.clone();
+            if fits(&target, &source) {
+                add_used_range(&mut target, &source);
+                assert_eq!(target, expected);
+                assert_eq!(
+                    (target.min(), target.max()),
+                    (expected.min(), expected.max())
+                );
+            }
+            match spans_few_octaves(&source) {
+                true => few += 1,
+                false => many += 1,
+            }
+            assert_eq!(merge_saturating(&mut known, &source), 0);
+            assert_eq!(known, expected);
+        }
+        assert!(few > 50 && many > 50, "{few} {many}");
+    }
+
+    #[test]
+    fn histograms_that_group_values_differently_are_not_mixed_up() {
+        for (low, sigfig) in [(1, 2), (1000, 3)] {
+            let mut source =
+                Histogram::<u64>::new_with_bounds(low, MAX_LATENCY_NS, sigfig).unwrap();
+            source.record_n(1_000_000, 7).unwrap();
+            let mut target = new_latency_histogram();
+            assert_eq!(merge_saturating(&mut target, &source), 0);
+            assert_eq!(target.len(), 7);
+            assert!(target.min().abs_diff(1_000_000) < 20_000);
+        }
+    }
 
     #[test]
     fn what_was_added_since_an_earlier_state() {

@@ -2,13 +2,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
 use netanvil_core::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
-use netanvil_core::{TimerCommand, WorkerCommand, WorkerControl};
+use netanvil_core::{Limits, TimerCommand, WorkerCommand, WorkerControl};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
@@ -35,6 +34,7 @@ impl RateController for JumpingRate {
 struct Fake {
     coordinator: Coordinator,
     metrics_tx: flume::Sender<MetricsSnapshot>,
+    counts_tx: flume::Sender<Counts>,
     recycle_rx: flume::Receiver<MetricsSnapshot>,
     control_rx: flume::Receiver<WorkerControl>,
     command_rx: flume::Receiver<TimerCommand>,
@@ -45,15 +45,17 @@ struct Fake {
 
 fn fake(duration: Duration) -> Fake {
     let (metrics_tx, metrics_rx) = flume::unbounded();
+    let (counts_tx, counts_rx) = flume::unbounded();
     let (recycle_tx, recycle_rx) = flume::unbounded();
     let (control_tx, control_rx) = flume::unbounded();
     let (command_tx, command_rx) = flume::unbounded();
     let (events_tx, events_rx) = flume::unbounded();
-    let timer_stats = TimerStats::new();
+    let timer_stats = TimerStats::new(1);
     let mut coordinator = Coordinator::new(
         Box::new(JumpingRate(100.0)),
         vec![IoWorkerHandle {
             metrics_rx,
+            counts_rx,
             recycle_tx,
             control_tx,
             thread: None,
@@ -75,6 +77,7 @@ fn fake(duration: Duration) -> Fake {
     Fake {
         coordinator,
         metrics_tx,
+        counts_tx,
         recycle_rx,
         control_rx,
         command_rx,
@@ -195,6 +198,66 @@ fn warmup_reaches_the_controller_but_not_the_results() {
     assert_eq!(result.request_rate, 100.0);
 }
 
+/// Snapshots are merged in the ticks, which can be far apart.
+#[test]
+fn limits_do_not_have_to_wait_for_a_snapshot() {
+    let mut fake = fake(Duration::from_secs(3600));
+    fake.coordinator.set_limits(Limits {
+        requests: Some(10),
+        ..Default::default()
+    });
+    let counted = |requests| Counts {
+        requests,
+        ..Default::default()
+    };
+    // Each includes the one before.
+    fake.counts_tx.send(counted(4)).unwrap();
+    fake.counts_tx.send(counted(9)).unwrap();
+    let counts_tx = fake.counts_tx.clone();
+    let metrics_tx = fake.metrics_tx.clone();
+    let start = Instant::now();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(450));
+        counts_tx.send(counted(10)).unwrap();
+        metrics_tx.send(snapshot(10)).unwrap();
+    });
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    worker.join().unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(450));
+    assert_eq!(result.total_requests, 10);
+}
+
+/// Whatever arrives in or after which tick.
+#[test]
+fn every_snapshot_is_in_the_total_once() {
+    let mut fake = fake(Duration::from_millis(100));
+    for sizes in [[1, 2], [4, 8], [16, 32]] {
+        for size in sizes {
+            fake.metrics_tx.send(snapshot(size)).unwrap();
+            let mut warmup = snapshot(100);
+            warmup.warmup = true;
+            fake.metrics_tx.send(warmup).unwrap();
+        }
+        fake.coordinator.tick();
+    }
+    let windows: Vec<_> = fake.progress.borrow_mut().drain(..).collect();
+    let in_windows: Vec<_> = windows.iter().map(|w| w.window.total_requests).collect();
+    assert_eq!(in_windows, [203, 212, 248]);
+    let totals: Vec<_> = windows.iter().map(|w| w.counts.requests).collect();
+    assert_eq!(totals, [3, 15, 63]);
+    // After the last tick.
+    let metrics_tx = fake.metrics_tx.clone();
+    fake.coordinator
+        .on_drain(move || metrics_tx.send(snapshot(64)).unwrap());
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!(result.total_requests, 127);
+    assert_eq!(result.histograms.response_time.len(), 127);
+}
+
 #[test]
 fn consumed_histograms_go_back_to_the_worker_empty() {
     let mut fake = fake(Duration::from_secs(1));
@@ -232,7 +295,7 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     last.abandoned_requests = 2;
     fake.metrics_tx.send(last).unwrap();
     // The other thread has not reported what became of 30 of them.
-    fake.timer_stats.dispatched.store(45, Relaxed);
+    fake.timer_stats.count_dispatched(0, 45, Instant::now());
     fake.thread_exits(None); // only one of two
     let start = Instant::now();
     let result = fake.coordinator.run().unwrap();
@@ -259,7 +322,7 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
 fn requests_that_no_worker_has_seen_are_abandoned() {
     let mut fake = fake(Duration::from_millis(10));
     fake.metrics_tx.send(snapshot(5)).unwrap();
-    fake.timer_stats.dispatched.store(14, Relaxed);
+    fake.timer_stats.count_dispatched(0, 14, Instant::now());
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
@@ -305,7 +368,7 @@ fn invalid_external_rates_are_ignored() {
 fn a_ramp_is_judged_by_the_target_in_force() {
     // One tick, at the end. 100 rps were in force, the controller now wants 1000.
     let mut fake = fake(Duration::from_millis(200));
-    fake.timer_stats.dispatched.store(20, Relaxed);
+    fake.timer_stats.count_dispatched(0, 20, Instant::now());
     fake.metrics_tx.send(snapshot(20)).unwrap();
     fake.thread_exits(None);
     fake.thread_exits(None);
@@ -345,17 +408,17 @@ fn drops_during_the_warmup_are_not_in_the_result() {
     fake.coordinator.warmup_duration(warmup);
     let measured = start + warmup + Duration::from_millis(50);
     // Before the coordinator could notice the end of the warmup.
-    fake.timer_stats.count_drops(3, measured);
+    fake.timer_stats.count_drops(0, 3, measured);
     let stats = fake.timer_stats.clone();
     let later = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(450));
-        stats.count_drops(7, start);
+        stats.count_drops(0, 7, start);
     });
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
     later.join().unwrap();
-    assert_eq!(fake.timer_stats.dropped.load(Relaxed), 10);
+    assert_eq!(fake.timer_stats.total().dropped, 10);
     assert_eq!(result.saturation.backpressure_drops, 3);
 }
 
@@ -390,7 +453,7 @@ fn the_time_of_a_test_includes_requests_that_were_sent_late() {
 fn drops_right_after_the_start_are_in_the_result() {
     let mut fake = fake(Duration::from_millis(100));
     fake.coordinator.warmup_duration(Duration::ZERO);
-    fake.timer_stats.count_drops(3, Instant::now());
+    fake.timer_stats.count_drops(0, 3, Instant::now());
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
@@ -401,7 +464,7 @@ fn drops_right_after_the_start_are_in_the_result() {
 fn a_test_stopped_during_the_warmup_has_no_drops() {
     let mut fake = fake(Duration::from_secs(3600));
     fake.coordinator.warmup_duration(Duration::from_secs(1800));
-    fake.timer_stats.count_drops(7, Instant::now());
+    fake.timer_stats.count_drops(0, 7, Instant::now());
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
     tx.send(WorkerCommand::Stop).unwrap();

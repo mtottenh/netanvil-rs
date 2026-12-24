@@ -47,7 +47,7 @@ fn spawn_timer(schedulers: Vec<Box<dyn RequestScheduler>>, channel_capacity: usi
         control_rxs.push(control_rx);
     }
     let (cmd_tx, cmd_rx) = flume::unbounded();
-    let stats = TimerStats::new();
+    let stats = TimerStats::new(links.len());
     let thread_stats = stats.clone();
     let thread = std::thread::Builder::new()
         .name("test-timer".into())
@@ -559,12 +559,7 @@ fn updates_do_not_block_on_a_worker_with_a_full_channel() {
         .map(|_| Box::new(ConstantRateScheduler::new(1000.0, Instant::now(), None)) as Box<_>)
         .collect();
     let timer = spawn_timer(schedulers, 1);
-    while timer
-        .stats
-        .dropped
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == 0
-    {
+    while timer.stats.total().dropped == 0 {
         std::thread::yield_now();
     }
 
@@ -631,7 +626,7 @@ fn run_with_permit(
     for command in commands {
         cmd_tx.send(command).unwrap();
     }
-    let stats = TimerStats::new();
+    let stats = TimerStats::new(1);
     let link = WorkerLink {
         fire_tx,
         control_tx,
@@ -645,7 +640,7 @@ fn run_with_permit(
         permit,
         Breaks::none(),
     );
-    let dropped = stats.dropped.load(std::sync::atomic::Ordering::Relaxed);
+    let dropped = stats.total().dropped;
     (fire_rx.drain().count(), dropped)
 }
 
@@ -677,7 +672,7 @@ fn requests_for_a_worker_that_has_ended_are_dropped() {
     cmd_tx.send(rate_now(50.0)).unwrap();
     cmd_tx.send(TimerCommand::Abort).unwrap();
     let scheduler = ConstantRateScheduler::new(100.0, start, Some(second));
-    let stats = TimerStats::new();
+    let stats = TimerStats::new(1);
     timer_thread::timer_loop(
         vec![Box::new(scheduler)],
         vec![WorkerLink {
@@ -687,10 +682,55 @@ fn requests_for_a_worker_that_has_ended_are_dropped() {
         cmd_rx,
         stats.clone(),
     );
-    assert_eq!(
-        stats.dropped.load(std::sync::atomic::Ordering::Relaxed),
-        100
-    );
+    assert_eq!(stats.total().dropped, 100);
+}
+
+/// When requests are skipped all at once as well as when they are dropped one by
+/// one, and with a limit for their number that is not reached.
+#[test]
+fn drops_are_counted_for_the_worker_that_they_were_meant_for() {
+    let second = Duration::from_secs(1);
+    let start = Instant::now() - second;
+    for (command, dispatched) in [(stop_now(), [10, 0, 10]), (TimerCommand::Abort, [0; 3])] {
+        let mut schedulers: Vec<Box<dyn RequestScheduler>> = Vec::new();
+        let mut links = Vec::new();
+        let mut fire_rxs = Vec::new();
+        for rps in [30.0, 20.0, 10.0] {
+            schedulers.push(Box::new(ConstantRateScheduler::new(
+                rps,
+                start,
+                Some(second),
+            )));
+            let (fire_tx, fire_rx) = flume::bounded(10);
+            links.push(WorkerLink {
+                fire_tx,
+                control_tx: flume::unbounded().0,
+            });
+            fire_rxs.push(fire_rx);
+        }
+        // This worker has ended.
+        fire_rxs.remove(1);
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        cmd_tx.send(command).unwrap();
+        let stats = TimerStats::new(3);
+        let permit = SendPermit::unlimited();
+        permit.allow_requests(1000);
+        timer_thread::timer_loop_with_permit(
+            schedulers,
+            links,
+            cmd_rx,
+            stats.clone(),
+            Some(permit),
+            Breaks::none(),
+        );
+        let counts: Vec<_> = stats.per_worker().collect();
+        assert_eq!(
+            counts.iter().map(|c| c.due()).collect::<Vec<_>>(),
+            [30, 20, 10]
+        );
+        let sent: Vec<_> = counts.iter().map(|c| c.dispatched).collect();
+        assert_eq!(sent, dispatched);
+    }
 }
 
 #[test]
@@ -756,7 +796,8 @@ fn told_too_late(rps: f64, workers: usize) -> Vec<Vec<f64>> {
         cmd_tx.send(TimerCommand::UpdateRate { rps, at }).unwrap();
     }
     drop(cmd_tx);
-    timer_thread::timer_loop(schedulers, links, cmd_rx, TimerStats::new());
+    let stats = TimerStats::new(links.len());
+    timer_thread::timer_loop(schedulers, links, cmd_rx, stats);
     let due = |r: ScheduledRequest| (r.intended_time - start).as_secs_f64();
     requests
         .iter()
@@ -802,7 +843,7 @@ fn the_old_rate_ends_with_what_was_handed_out() {
         vec![Box::new(scheduler)],
         vec![link],
         cmd_rx,
-        TimerStats::new(),
+        TimerStats::new(1),
     );
     commands.join().unwrap();
     let sent: Vec<ScheduledRequest> = fire_rx.drain().collect();
@@ -892,8 +933,6 @@ fn requests_are_handed_out_shortly_before_they_are_due() {
 #[test]
 fn a_full_channel_has_time_until_the_request_is_due() {
     let us = Duration::from_micros;
-    let count =
-        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
     let mut was_in_time = false;
     for _ in 0..500 {
         let start = Instant::now() + Duration::from_millis(10);
@@ -903,13 +942,13 @@ fn a_full_channel_has_time_until_the_request_is_due() {
         let last = ConstantRateScheduler::new(1.0, start + us(30), Some(us(1)));
         let timer = spawn_timer(vec![Box::new(many), Box::new(last)], 1);
         timer.fire_rxs[1].recv().unwrap();
-        let dropped = count(&timer.stats.dropped);
+        let dropped = timer.stats.total().dropped;
         // Before the first one that does not fit is due.
         was_in_time = Instant::now() <= start;
         timer.thread.join().unwrap();
         assert_eq!(timer.fire_rxs[0].len(), 1);
-        assert_eq!(count(&timer.stats.dispatched), 2);
-        assert_eq!(count(&timer.stats.dropped), 19);
+        assert_eq!(timer.stats.total().dispatched, 2);
+        assert_eq!(timer.stats.total().dropped, 19);
         if was_in_time {
             assert_eq!(dropped, 0, "given up too early");
             break;
@@ -955,21 +994,23 @@ fn a_rate_change_keeps_the_count_exact_while_a_worker_is_stuck() {
     expected += previous.1 * (start + length - previous.0).as_secs_f64();
     timer.thread.join().unwrap();
     drop(timer.cmd_tx);
-    let count =
-        |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
-    let (sent, dropped) = (count(&timer.stats.dispatched), count(&timer.stats.dropped));
+    let per_worker: Vec<_> = timer.stats.per_worker().collect();
     let served = taker.join().unwrap();
     assert!(served.windows(2).all(|w| w[0] < w[1]));
     // Each change takes effect up to a millisecond later, and as many go up as
     // down.
-    let total = (sent + dropped) as f64;
+    let total = timer.stats.total().due() as f64;
     assert!(
         (total - expected).abs() < 0.03 * expected,
         "{total} of {expected}"
     );
     // Both workers have the same rate all the time.
-    let (stuck, served) = (total - served.len() as f64, served.len() as f64);
-    assert!((stuck - served).abs() <= 1.0, "{stuck} and {served}");
+    let [stuck, other] = per_worker[..] else {
+        panic!("{per_worker:?}")
+    };
+    assert_eq!(stuck.dispatched, 1000);
+    assert_eq!(other.dispatched, served.len() as u64);
+    assert!(stuck.due().abs_diff(other.due()) <= 1, "{per_worker:?}");
 }
 
 #[test]
@@ -1156,7 +1197,7 @@ fn dropped_requests_of_the_warmup_are_told_apart() {
         };
         let (cmd_tx, cmd_rx) = flume::unbounded();
         cmd_tx.send(stop_now()).unwrap();
-        let stats = TimerStats::new();
+        let stats = TimerStats::new(1);
         // 40 are due before.
         stats.measure_from(start + Duration::from_millis(395));
         let sent = u64::from(permit.is_none());
@@ -1168,9 +1209,8 @@ fn dropped_requests_of_the_warmup_are_told_apart() {
             permit,
             Breaks::none(),
         );
-        let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(count(&stats.dropped), 100 - sent);
-        assert_eq!(count(&stats.dropped_measured), 60);
+        assert_eq!(stats.total().dropped, 100 - sent);
+        assert_eq!(stats.total_measured().dropped, 60);
     }
 }
 
@@ -1246,7 +1286,7 @@ fn breaks_limit_the_time_awake_at_every_rate() {
             libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
         }
         let breaks = Breaks::with_awake_share(share);
-        let stats = TimerStats::new();
+        let stats = TimerStats::new(workers);
         let cpu = cpu_time();
         timer_thread::timer_loop_with_permit(schedulers, links, cmd_rx, stats, None, breaks);
         let awake = (cpu_time() - cpu).as_secs_f64() / start.elapsed().as_secs_f64();

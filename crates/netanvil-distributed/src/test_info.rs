@@ -85,11 +85,13 @@ pub struct TestInfo {
     /// Who has cancelled it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<Who>,
-    /// What was changed while it was running. Of the signals with the same name
-    /// from the same client only the first. Not in the list of all tests.
+    /// The first things that were changed while it was running. Of all signals, only
+    /// some are there, and of those with the same name from the same client only the
+    /// first one. Not in the list of all tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
-    /// How many more changes there were. The audit log has them all.
+    /// How many more changes there were. A signal that is among them does not count
+    /// again. The audit log has them all.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub changes_left_out: u64,
     /// Which plugin generates its requests.
@@ -130,10 +132,18 @@ pub(crate) fn plugin_sha256(spec: &TestSpec) -> Option<String> {
 /// So much of what a client has sent shows what it was.
 const LONGEST_CHANGE: usize = 200;
 
+/// How a change begins that is a signal.
+const SIGNAL: &str = "signal ";
+
 impl TestInfo {
     /// How many changes are kept with a test. It may run for days, with a program that
-    /// changes it every second. The documentation gives this, and is tested with it.
+    /// changes it every second. The documentation gives this and the next one, and is
+    /// tested with them.
     pub const KEPT_CHANGES: usize = 100;
+
+    /// How many of them can be signals. A program can send any number of different ones,
+    /// and what people do has to be seen nevertheless.
+    pub const KEPT_SIGNALS: usize = 20;
 
     /// A new test, which waits for its turn.
     pub(crate) fn queued(id: TestId, config_summary: String) -> Self {
@@ -175,12 +185,17 @@ impl TestInfo {
         }
     }
 
-    /// Same, for something that a program does every few seconds.
-    pub(crate) fn keeps_changing(&mut self, by: &Who, what: &str) {
+    /// Same, for a signal, which a program sends every few seconds.
+    pub(crate) fn got_signal(&mut self, by: &Who, name: &str) {
+        let what = format!("{SIGNAL}{name}");
         let same = |c: &Change| c.by == *by && what.chars().take(LONGEST_CHANGE).eq(c.what.chars());
-        let is_known = self.changes.iter().any(same);
-        if !is_known && self.changes.len() < Self::KEPT_CHANGES {
-            self.changed(by, what);
+        if self.changes.iter().any(same) {
+            return;
+        }
+        let signals = self.changes.iter().filter(|c| c.what.starts_with(SIGNAL));
+        match signals.count() < Self::KEPT_SIGNALS {
+            true => self.changed(by, &what),
+            false => self.changes_left_out += 1,
         }
     }
 }

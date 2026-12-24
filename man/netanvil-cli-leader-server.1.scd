@@ -154,7 +154,7 @@ that were not possible, are not in the file. They are in the log with
 
 The file grows with each change. It can be moved away at any time: the daemon then
 begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a
-test, and shows the first 100 changes.
+test, and shows the first 100 changes, at most 20 of them signals.
 
 # METRICS OPTIONS
 

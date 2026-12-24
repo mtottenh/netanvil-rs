@@ -351,10 +351,12 @@ impl TestQueue {
         by: &Caller,
     ) -> Result<(), NotSent> {
         by.require(Permission::PushSignal)?;
-        let what = format!("signal {name}");
+        let command = LeaderCommand::Signal {
+            name: name.clone(),
+            value,
+        };
         let mut inner = self.lock();
-        let test = inner.send(id, LeaderCommand::Signal { name, value })?;
-        test.keeps_changing(by.who(), &what);
+        inner.send(id, command)?.got_signal(by.who(), &name);
         Ok(())
     }
 

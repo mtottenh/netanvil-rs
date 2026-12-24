@@ -297,23 +297,39 @@ async fn a_test_remembers_only_so_many_changes() {
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);
         until(&queue, &id, |s| s == TestStatus::Running).await;
-        for rps in 1..=130 {
+        let program = caller(Kind::Signal, "s");
+        let push = |name: &str| queue.send_signal(&id, name.into(), 1.0, &program);
+        let changes = || {
+            let info = queue.get_info(&id).unwrap();
+            let last = info.changes.last().unwrap();
+            let last = format!("{}: {}", last.by.name, last.what);
+            (info.changes.len(), info.changes_left_out, last)
+        };
+        for rps in 1..=5 {
             queue.send_hold(&id, rps.into(), &ann).unwrap();
         }
-        let long = "x".repeat(100_000);
-        queue
-            .send_signal(&id, long, 1.0, &caller(Kind::Signal, "s"))
-            .unwrap();
-        let info = queue.get_info(&id).unwrap();
-        assert_eq!((info.changes.len(), info.changes_left_out), (100, 30));
-        assert_eq!(info.changes[99].what, "hold at 100 requests/s");
+        // Of a program with that many, only some are kept, so that people are seen.
+        for i in 0..120 {
+            push(&format!("load{i}")).unwrap();
+        }
+        assert_eq!(changes(), (25, 100, "s: signal load19".into()));
+        push("load0").unwrap();
+        let olga = caller(Kind::Operator, "olga");
+        queue.send_hold(&id, 1.0, &olga).unwrap();
+        assert_eq!(changes(), (26, 100, "olga: hold at 1 requests/s".into()));
+        for rps in 6..=130 {
+            queue.send_hold(&id, rps.into(), &ann).unwrap();
+        }
+        assert_eq!(changes(), (100, 151, "ann: hold at 79 requests/s".into()));
+        for name in ["load0", "unknown"] {
+            push(name).unwrap();
+        }
+        assert_eq!(changes().1, 152);
         let another = queue.enqueue(spec(), &ann).unwrap();
         queue.cancel(&id, &ann).unwrap();
         until(&queue, &another, |s| s == TestStatus::Running).await;
         let long = "x".repeat(100_000);
-        queue
-            .send_signal(&another, long, 1.0, &caller(Kind::Signal, "s"))
-            .unwrap();
+        queue.send_signal(&another, long, 1.0, &program).unwrap();
         let what = queue.get_info(&another).unwrap().changes.remove(0).what;
         assert_eq!(what.len(), 200);
     };

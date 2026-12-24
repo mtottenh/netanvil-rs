@@ -1719,7 +1719,8 @@ fn limits_of_records() -> Vec<Place> {
         seconds => format!("{seconds} seconds"),
     };
     let at_most_one = format!("at most one line per {pause}");
-    let changes = format!("first {} changes", TestInfo::KEPT_CHANGES);
+    let (changes, signals) = (TestInfo::KEPT_CHANGES, TestInfo::KEPT_SIGNALS);
+    let changes = format!("first {changes} changes, at most {signals} of them signals");
     vec![
         (
             architecture,

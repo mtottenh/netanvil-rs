@@ -912,11 +912,12 @@ the request is not read, and what such a certificate says proves nothing. All th
 refused for the same reason share one line per minute. Other connections that fail are
 only in the log, at the level `debug`.
 
-A test also keeps who has cancelled it, and its first 100 changes, for as long as it is
-stored. A leader daemon keeps `--max-results` finished tests. The next one to go is the
-oldest one of whoever has the most, so many tests of one person or program do not push
-out the results of those who have fewer. All this is a record and not proof: it says
-whose key was used, and whoever can write to the files of the daemon can change it.
+A test also keeps who has cancelled it, and its first 100 changes, at most 20 of them
+signals, for as long as it is stored. A leader daemon keeps `--max-results` finished
+tests. The next one to go is the oldest one of whoever has the most, so many tests of
+one person or program do not push out the results of those who have fewer. All this is a
+record and not proof: it says whose key was used, and whoever can write to the files of
+the daemon can change it.
 
 **Both directions.** A leader only sends a test to an address if the certificate there
 is valid for this address and has the mark of an agent, so nobody can pose as an agent

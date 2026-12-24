@@ -19,8 +19,8 @@ use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::target::Targets;
 use netanvil_types::{
     EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec, MetricsCollector,
-    MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestTransformer,
-    TimingBreakdown,
+    MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestGenerator,
+    RequestTransformer, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -338,12 +338,15 @@ fn io_worker_exits_on_channel_disconnect() {
     );
 }
 
+/// The URL and the names of the headers.
+type SentSpec = (String, Vec<String>);
+
 /// Execute 20 requests, send `update`, execute 20 more. Returns the specs of
 /// both groups.
-fn specs_around_update(update: WorkerControl) -> (Vec<HttpRequestSpec>, Vec<HttpRequestSpec>) {
+fn specs_around_update(update: WorkerControl) -> (Vec<SentSpec>, Vec<SentSpec>) {
     let (fire_tx, fire_rx) = flume::unbounded();
     let (control_tx, control_rx) = flume::unbounded();
-    let (spec_tx, spec_rx) = flume::unbounded::<HttpRequestSpec>();
+    let (spec_tx, spec_rx) = flume::unbounded::<SentSpec>();
 
     let driver = std::thread::spawn(move || {
         let batch = || -> Vec<_> {
@@ -363,7 +366,9 @@ fn specs_around_update(update: WorkerControl) -> (Vec<HttpRequestSpec>, Vec<Http
         fire_rx,
         None,
         move |spec, _| {
-            spec_tx.send(spec).unwrap();
+            let names = spec.all_headers().map(|(name, _)| name.to_string());
+            let names = names.collect();
+            spec_tx.send((spec.url, names)).unwrap();
             std::future::ready(())
         },
     );
@@ -380,8 +385,13 @@ fn io_worker_handles_target_update() {
         ]
         .into(),
     ));
-    assert!(before.iter().all(|s| s.url.contains("original.test")));
-    let count = |suffix: &str| after.iter().filter(|s| s.url.ends_with(suffix)).count();
+    assert!(before.iter().all(|(url, _)| url.contains("original.test")));
+    let count = |suffix: &str| {
+        after
+            .iter()
+            .filter(|(url, _)| url.ends_with(suffix))
+            .count()
+    };
     assert_eq!(
         (count("new-target.test/a"), count("new-target.test/b")),
         (10, 10),
@@ -396,14 +406,11 @@ fn io_worker_handles_header_update() {
         ("X-New-Header".into(), "new-value".into()),
         ("Authorization".into(), "Bearer token123".into()),
     ]));
-    let names = |spec: &HttpRequestSpec| -> Vec<String> {
-        spec.headers.iter().map(|(name, _)| name.clone()).collect()
-    };
-    assert!(before.iter().all(|s| names(s) == ["X-Original"]));
+    assert!(before.iter().all(|(_, names)| names == &["x-original"]));
     // The original header is replaced, not appended to.
     assert!(after
         .iter()
-        .all(|s| names(s) == ["X-New-Header", "Authorization"]));
+        .all(|(_, names)| names == &["x-new-header", "authorization"]));
 }
 
 #[test]
@@ -801,6 +808,101 @@ fn the_first_window_does_not_include_the_setup_time() {
     let start = driver.join().unwrap();
     assert_eq!(outcomes(&snapshots).0, 1);
     assert!(snapshots[0].window_start >= start);
+}
+
+/// A generator that needs a while keeps the queue full.
+struct SlowGenerator(SimpleGenerator);
+
+impl RequestGenerator for SlowGenerator {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, ctx: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        std::thread::sleep(Duration::from_millis(100));
+        self.0.generate(ctx)
+    }
+}
+
+#[test]
+fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
+    let (fire_tx, fire_rx) = flume::bounded(1000);
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let start = Instant::now();
+    let measure_from = start + Duration::from_millis(100);
+    let fire = move |due| {
+        let request = ScheduledRequest {
+            intended_time: due,
+            sent_time: due,
+        };
+        fire_tx.send(request).unwrap();
+    };
+    let warmup = control_tx.send(WorkerControl::Start {
+        at: start,
+        measure_from,
+    });
+    warmup.unwrap();
+    (0..300).for_each(|_| fire(start));
+    (0..200).for_each(|_| fire(measure_from));
+    let stopping = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        control_tx.send(WorkerControl::AbandonLate).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        // The timer thread was not done yet.
+        (0..7).for_each(|_| fire(measure_from));
+        control_tx.send(WorkerControl::Stop).unwrap();
+    });
+
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(100));
+    config.control_rx = control_rx;
+    config.drain_timeout = Duration::from_secs(60);
+    let collector = || Rc::new(HdrMetricsCollector::new(0, vec![], false));
+    let metrics = WorkerMetrics {
+        measured: collector(),
+        warmup: Some(collector()),
+    };
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SlowGenerator(SimpleGenerator::get(vec!["http://mock.test/".into()])),
+        Rc::new(NoopTransformer),
+        Rc::new(MockExecutor::new()),
+        metrics,
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    stopping.join().unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+
+    let (mut finished, mut abandoned) = ([0, 0], [0, 0]);
+    for report in metrics_rx.drain() {
+        let phase = usize::from(!report.warmup);
+        finished[phase] += report.counts.requests;
+        abandoned[phase] += report.abandoned_requests;
+    }
+    assert!(finished[0] >= 1, "{finished:?}");
+    assert_eq!(finished[1], 0);
+    assert_eq!([finished[0] + abandoned[0], abandoned[1]], [300, 207]);
+}
+
+/// What was handed out early counts, also if the test is stopped then. Not all of
+/// these have to be on time on a busy machine.
+#[test]
+fn a_stop_does_not_abandon_requests_that_are_on_time() {
+    let due_in_ms: Vec<u64> = (1..=20).map(|i| i * 10).collect();
+    let (fire_rx, _) = queued_early(&due_in_ms);
+    let (control_tx, control_rx) = flume::unbounded();
+    control_tx.send(WorkerControl::AbandonLate).unwrap();
+    control_tx.send(WorkerControl::Stop).unwrap();
+    let snapshots = run_worker(
+        |config| config.control_rx = control_rx,
+        fire_rx,
+        None,
+        |_, _| std::future::ready(()),
+    );
+    let (completed, _, _, abandoned) = outcomes(&snapshots);
+    assert!(completed > 0);
+    assert_eq!(completed + abandoned, 20);
 }
 
 /// The whole test has passed by the time the worker gets its first turn.

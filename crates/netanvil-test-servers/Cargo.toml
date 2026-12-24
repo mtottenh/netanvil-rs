@@ -16,6 +16,7 @@ tracing-subscriber = { workspace = true }
 netanvil-topology = { workspace = true }
 socket2 = { workspace = true }
 rand = { workspace = true }
+slab = { workspace = true }
 libc = { workspace = true }
 serde_json = { workspace = true }
 

@@ -14,6 +14,7 @@ pub mod load;
 pub mod metrics;
 pub mod node;
 pub mod parse;
+pub mod placement;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
@@ -21,6 +22,7 @@ pub mod spec;
 pub mod submission;
 pub mod target;
 pub mod tcp_spec;
+pub mod text;
 pub mod traits;
 pub mod udp_spec;
 mod validate;
@@ -31,7 +33,7 @@ pub use config::{
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
     DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
     HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
-    MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
+    MissingSignalBehavior, PluginConfig, PluginLimits, PluginType, Protocol, ProtocolConfig,
     RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
     SchedulerConfig, SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig,
     TargetMetric, TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource,
@@ -50,14 +52,15 @@ pub use metrics::{
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
+pub use placement::Placement;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
     ClientError, Delays, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence,
     Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
-pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use signal::{read_answer, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
 pub use spec::{RateSpecConfig, SpecError, TestSpec};
-pub use submission::SubmissionPolicy;
+pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
     EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,
@@ -65,7 +68,9 @@ pub use traits::{
     RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
-pub use validation::{check_metrics_url, check_not_too_long, check_rps, MAX_RPS, MIN_RPS};
+pub use validation::{
+    check_headers, check_metrics_url, check_not_too_long, check_rps, MAX_HEADERS, MAX_RPS, MIN_RPS,
+};
 
 #[cfg(test)]
 mod tests {
@@ -97,7 +102,8 @@ mod tests {
             method: http::Method::POST,
             url: "http://example.com".to_string(),
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
-            body: Some(b"{}".to_vec()),
+            body: Some(b"{}"[..].into()),
+            ..Default::default()
         };
         let clone = spec.clone();
         assert_eq!(clone.url, "http://example.com");

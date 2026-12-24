@@ -19,6 +19,7 @@ impl TestResult {
         );
         // Good values of another test than the one that was asked for prove nothing.
         verdict.passed &= self.incomplete.is_none();
+        verdict.notes.extend(self.rate_warnings.iter().cloned());
         verdict
     }
 }

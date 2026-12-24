@@ -92,6 +92,11 @@ pub enum WorkerControl {
     UpdateTargets(Targets),
     /// Replace the header list.
     UpdateMetadata(Vec<(String, String)>),
+    /// Somebody wants the test to end now: from here on, abandon requests that
+    /// would start late by more than the time by which they are handed out early.
+    /// A worker that is on time still sends what it has been given, and one that
+    /// is behind does not work off its queue. [`Self::Stop`] follows.
+    AbandonLate,
     /// No more requests will be dispatched: finish the outstanding ones
     /// within the drain timeout, then exit.
     Stop,

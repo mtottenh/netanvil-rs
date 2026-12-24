@@ -15,6 +15,7 @@ use netanvil_topology::{
 use netanvil_types::{NetAnvilError, Result};
 
 use crate::isolation;
+use crate::leftover::THREAD_EXIT_TIMEOUT;
 
 /// The layout for all tests of this process, if the user chose one.
 static CHOSEN: Mutex<Option<CoreLayout>> = Mutex::new(None);
@@ -61,10 +62,6 @@ pub fn default_worker_count() -> usize {
 
 /// CPUs of all tests that are running in this process.
 static CLAIMS: Claims = Claims::new();
-
-/// How long to wait for threads of a test that has ended. They notice it within
-/// milliseconds, except while they are being set up, for example with a plugin.
-const WAIT_FOR_THREADS: Duration = Duration::from_secs(5);
 
 struct Claims {
     claimed: Mutex<Claimed>,
@@ -116,7 +113,7 @@ impl CpuClaim {
             Some(layout) => {
                 let layout = layout.for_workers(num_workers)?;
                 layout.check_allowed(&pool.usable)?;
-                Self::exactly(pool, layout, &CLAIMS, WAIT_FOR_THREADS)
+                Self::exactly(pool, layout, &CLAIMS, THREAD_EXIT_TIMEOUT)
             }
         }
     }

@@ -183,6 +183,7 @@ impl AggregateMetrics {
             received: snapshot.packets_received,
             lost: snapshot.packets_lost,
             given_up: snapshot.packets_given_up,
+            surplus: snapshot.packets_surplus,
         };
 
         self.abandoned_requests += snapshot.abandoned_requests;
@@ -290,6 +291,11 @@ impl AggregateMetrics {
     /// Dispatched requests that had no outcome when their worker exited.
     pub fn abandoned_requests(&self) -> u64 {
         self.abandoned_requests
+    }
+
+    /// Requests that have no outcome, although no worker says so.
+    pub fn add_abandoned(&mut self, requests: u64) {
+        self.abandoned_requests += requests;
     }
 
     pub fn source_count(&self) -> usize {
@@ -450,6 +456,7 @@ mod tests {
             packets_received: 0,
             packets_lost: 0,
             packets_given_up: 0,
+            packets_surplus: 0,
             in_flight_count: 0,
             in_flight_capacity: 0,
             abandoned_requests: 0,

@@ -30,15 +30,13 @@ function init(target_list)
     counter = 0
 end
 
--- Simple PRNG (xorshift32) for deterministic randomness without OS calls.
+-- Simple PRNG (xorshift32), so that a run can be repeated exactly.
 local rng_state = 42
 local function xorshift()
     local x = rng_state
-    x = x ~ (x << 13)
-    x = x ~ (x >> 17)
-    x = x ~ (x << 5)
-    -- Keep in 32-bit range
-    x = x & 0xFFFFFFFF
+    x = bit.bxor(x, bit.lshift(x, 13))
+    x = bit.bxor(x, bit.rshift(x, 17))
+    x = bit.bxor(x, bit.lshift(x, 5))
     if x == 0 then x = 1 end
     rng_state = x
     return x

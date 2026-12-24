@@ -61,7 +61,7 @@ struct Limit {
     value: f64,
 }
 
-/// `metric=value`
+/// `metric=value`, for signals with an optional `,rises` or `,falls`
 #[derive(Debug, Clone)]
 struct Setpoint {
     metric: MetricRef,
@@ -123,8 +123,29 @@ fn limit(s: &str) -> Result<Limit, String> {
 fn setpoint(s: &str) -> Result<Setpoint, String> {
     let example = "expected METRIC=NUMBER, for example latency-p99=200";
     let (name, value) = s.split_once('=').ok_or(example)?;
+    let (value, direction) = match value.split_once(',') {
+        Some((value, direction)) => (value, Some(direction.trim())),
+        None => (value, None),
+    };
+    let metric = metric(
+        name,
+        match direction {
+            None | Some("rises") => SignalDirection::HigherIsWorse,
+            Some("falls") => SignalDirection::LowerIsWorse,
+            Some(_) => {
+                return Err(
+                    "after the number, only ',falls' or ',rises' is possible: what the \
+                            signal does when the rate rises"
+                        .into(),
+                )
+            }
+        },
+    )?;
+    if direction.is_some() && matches!(metric, MetricRef::Internal(_)) {
+        return Err("only external signals need to say whether they rise or fall".into());
+    }
     Ok(Setpoint {
-        metric: metric(name, SignalDirection::default())?,
+        metric,
         value: number(value)?,
     })
 }
@@ -190,7 +211,8 @@ pub struct RateArgs {
     latency_setpoint: Option<f64>,
 
     /// Keep a metric at a value, for example "latency-p90=50" or
-    /// "external:load=80"
+    /// "external:load=80". For a signal that falls when the rate rises, such as
+    /// idle time, append ",falls": "external:idle=20,falls"
     #[arg(long, value_parser = setpoint, group = "any_setpoint")]
     setpoint: Option<Setpoint>,
 
@@ -477,6 +499,31 @@ mod tests {
         assert!(matches!(steps, RateConfig::Step { steps } if steps.len() == 2));
         assert!(build("--rate-mode step").is_err());
         assert!(build("--rps nan").is_err());
+    }
+
+    #[test]
+    fn a_signal_can_fall_when_the_rate_rises() {
+        let metric = |setpoint: &str| {
+            let all = constraints(&format!("--setpoint {setpoint}"));
+            let is_setpoint = |c: &&serde_json::Value| c["type"] == "Setpoint";
+            let found = all.iter().find(is_setpoint).unwrap();
+            assert_eq!(found["target"], 20.0);
+            found["metric"].clone()
+        };
+        for (setpoint, direction) in [
+            ("external:a=20", "HigherIsWorse"),
+            ("external:a=20,rises", "HigherIsWorse"),
+            ("external:a=20,falls", "LowerIsWorse"),
+            ("external:a_=_20_,_falls", "LowerIsWorse"),
+        ] {
+            let metric = metric(setpoint);
+            assert_eq!(metric["direction"], direction, "{setpoint}");
+            assert_eq!(metric["name"].as_str().unwrap().trim(), "a");
+        }
+        for wrong in ["external:a=20,sinks", "external:a=20,", "p99=20,falls"] {
+            let args = format!("--rate-mode adaptive --setpoint {wrong}");
+            assert!(build(&args).is_err(), "{wrong}");
+        }
     }
 
     #[test]

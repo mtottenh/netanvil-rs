@@ -260,7 +260,7 @@ fn header_transformer_appends_headers() {
         method: http::Method::GET,
         url: "http://example.com".into(),
         headers: vec![("Accept".into(), "text/html".into())],
-        body: None,
+        ..Default::default()
     };
 
     // Noop should not change anything
@@ -274,9 +274,11 @@ fn header_transformer_appends_headers() {
         ("Authorization".into(), "Bearer token".into()),
     ]);
     let result = transformer.transform(spec, &ctx);
-    assert_eq!(result.headers.len(), 3);
-    assert_eq!(result.headers[1].0, "X-Custom");
-    assert_eq!(result.headers[2].0, "Authorization");
+    assert_eq!(result.headers, [("Accept".into(), "text/html".into())]);
+    let added = result.shared_headers.unwrap();
+    assert_eq!(added.len(), 2);
+    assert_eq!(added["x-custom"], "value");
+    assert_eq!(added["authorization"], "Bearer token");
 }
 
 // ---------------------------------------------------------------------------
@@ -315,11 +317,16 @@ impl Adaptive {
         Self { controller, clock }
     }
 
-    /// Feed the same window for `secs` seconds and return the final rate.
+    /// Feed the same window for `secs` seconds and return the final rate. The
+    /// target answers whatever it is asked.
     fn feed(&mut self, secs: u32, summary: &MetricsSummary) -> f64 {
         for _ in 0..secs {
             self.clock.advance(INTERVAL);
-            self.controller.update(summary);
+            let mut summary = summary.clone();
+            let requests = self.controller.current_rate() * INTERVAL.as_secs_f64();
+            summary.total_requests = requests as u64;
+            summary.total_errors = (requests * summary.error_rate.unwrap_or(0.0)) as u64;
+            self.controller.update(&summary);
         }
         self.controller.current_rate()
     }
@@ -327,8 +334,6 @@ impl Adaptive {
 
 fn measured(p99_ms: f64, error_rate: f64) -> MetricsSummary {
     MetricsSummary {
-        total_requests: 100,
-        total_errors: (100.0 * error_rate) as u64,
         error_rate: Some(error_rate),
         latency_p99_ns: Some((p99_ms * 1e6) as u64),
         window_duration: INTERVAL,
@@ -390,6 +395,11 @@ fn setpoint_and_threshold_and_external_constraints_work_together() {
               "threshold": 1000.0 },
         ],
     }));
+    let measured = |p99_ms, error_rate| {
+        let mut m = measured(p99_ms, error_rate);
+        m.external_signals = vec![("queue_depth".into(), 10.0)];
+        m
+    };
     let start = ctrl.feed(10, &measured(5.0, 0.0));
     assert!(start > 1000.0, "all constraints are content: {start}");
 

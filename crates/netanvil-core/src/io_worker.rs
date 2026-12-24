@@ -33,9 +33,9 @@ use netanvil_types::{
 
 use crate::command::{ScheduledRequest, WorkerControl};
 use crate::handle::ThreadEvent;
-use crate::in_flight::InFlightLimit;
+use crate::in_flight::{InFlightLimit, OwnedPermit};
 use crate::poller::Poller;
-use crate::request_tasks::RequestTasks;
+use crate::request_tasks::{Panic, RequestTasks};
 use crate::spin::Spin;
 use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 
@@ -52,10 +52,10 @@ const RESPONSE_CHANNEL_CAPACITY: usize = 1024;
 /// How long cancelled requests get to release what they hold.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Turns of the event loop, 2ms apart, for ending what the executor has left:
-/// connections and background tasks. The runtime does not tell when they are
-/// gone, and leaks all its file descriptors if an operation is still pending
-/// when it is dropped. One or two turns are enough unless the machine is busy.
+/// Turns of the event loop, 2ms apart, for the kernel to confirm that the
+/// operations of dropped tasks have ended. An operation that is still pending
+/// when the runtime is dropped leaks its file descriptor. One turn is enough for
+/// those that merely wait; others may be carried out by a thread of the kernel.
 const CLOSE_TURNS: u32 = 10;
 const CLOSE_TURN: Duration = Duration::from_millis(2);
 
@@ -109,9 +109,10 @@ impl<M> WorkerMetrics<M> {
 /// entirely managed by the timer thread.
 ///
 /// When dispatch stops, already dispatched requests are completed within the
-/// drain timeout. Whatever is unfinished then is reported as abandoned in the
-/// final snapshot: every dispatched request ends up as completed, as an
-/// in-flight drop, or as abandoned.
+/// drain timeout, except for those that have been queued for too long after
+/// [`WorkerControl::AbandonLate`]. Whatever is unfinished then is
+/// reported as abandoned in the final snapshot: every dispatched request ends
+/// up as completed, as an in-flight drop, or as abandoned.
 ///
 /// A panic in the executor is recorded as an error of that request. A panic in
 /// the generator, transformer, metrics collector or event recorder unwinds out
@@ -169,12 +170,26 @@ pub async fn io_worker_loop<G, T, E, M>(
     if cancelled.await.is_err() {
         tracing::warn!(core_id, "cancelled requests did not end in time");
     }
-    for _ in 0..CLOSE_TURNS {
-        compio::time::sleep(CLOSE_TURN).await;
-    }
+    end_background_tasks().await;
 
     if let Err(payload) = outcome {
         resume_unwind(payload);
+    }
+}
+
+/// Wait until the tasks that the executor has cancelled or told to end are gone,
+/// along with their operations: those that read in the background, or close a
+/// connection.
+async fn end_background_tasks() {
+    for _ in 0..CLOSE_TURNS {
+        // The runtime runs a few tasks per turn, in the order in which they were
+        // woken, and drops cancelled ones when it is their turn. So once this one
+        // has run, all of them are gone, be it thousands. That takes as long as it
+        // takes: giving up would leave their sockets open, and nothing in the
+        // queue can keep this one waiting forever.
+        let _ = compio::runtime::spawn(async {}).await;
+        // Tasks that were cancelled by the end of those are next.
+        compio::time::sleep(CLOSE_TURN).await;
     }
 }
 
@@ -249,11 +264,11 @@ impl<'a> Inbox<'a> {
     /// a request is waiting for its time, others do not matter.
     ///
     /// Returns whether the time was the reason.
-    async fn wait(
+    async fn wait<R: 'static>(
         &mut self,
         until: Instant,
         limit: Option<&InFlightLimit>,
-        tasks: &RequestTasks,
+        tasks: &RequestTasks<R>,
     ) -> bool {
         let mut request = pin!(self.request_rx.recv_async());
         let mut control = pin!(self.control_rx.recv_async());
@@ -306,6 +321,52 @@ impl<M> Phase<M> {
     }
 }
 
+/// A request on its way through its task.
+struct Request<S, E, M> {
+    spec: S,
+    context: RequestContext,
+    executor: Rc<E>,
+    metrics: Rc<M>,
+    /// The count of its phase.
+    outstanding: Rc<Cell<u64>>,
+    event_recorder: Rc<dyn EventRecorder>,
+    response_tx: Option<flume::Sender<ExecutionResult>>,
+    /// Its place in the in-flight limit.
+    permit: OwnedPermit,
+}
+
+impl<S, E, M> Request<S, E, M>
+where
+    E: RequestExecutor<Spec = S>,
+    M: MetricsCollector,
+{
+    /// Not an `async fn`, because that would store the request twice.
+    #[allow(clippy::manual_async_fn)]
+    fn run(mut self) -> impl Future<Output = Result<(), Panic>> {
+        async move {
+            // First of all, so that the wait for the first poll is measured.
+            self.context.dispatch_time = Instant::now();
+
+            let execution = async { self.executor.execute(&self.spec, &self.context).await };
+            let result = match catch_panic(pin!(execution)).await {
+                Ok(result) => result,
+                Err(payload) => panicked_result(&self.context, &*payload),
+            };
+            // Unwind safety: a failure here ends the worker.
+            catch_unwind(AssertUnwindSafe(|| {
+                self.metrics.record(&result);
+                self.event_recorder.record(&result);
+            }))?;
+            self.outstanding.set(self.outstanding.get() - 1);
+            if let Some(tx) = &self.response_tx {
+                let _ = tx.try_send(result); // drop on backpressure
+            }
+            drop(self.permit);
+            Ok(())
+        }
+    }
+}
+
 struct Worker<G: RequestGenerator, T, E, M> {
     core_id: usize,
     num_workers: usize,
@@ -325,7 +386,7 @@ struct Worker<G: RequestGenerator, T, E, M> {
         flume::Sender<ExecutionResult>,
         flume::Receiver<ExecutionResult>,
     )>,
-    tasks: Rc<RequestTasks>,
+    tasks: Rc<RequestTasks<Request<G::Spec, E, M>>>,
     send_permit: Option<SendPermit>,
     request_seq: u64,
     spin: Spin,
@@ -344,6 +405,9 @@ where
         let mut next_report = Instant::now() + config.metrics_interval;
         // Set once dispatch has stopped.
         let mut drain_deadline: Option<Instant> = None;
+        let mut abandon_late = false;
+        // Requests that were never started: of the warmup, and measured.
+        let mut unstarted = [0, 0];
         let mut aborted = false;
         // Not passed on to the executor yet.
         let mut new_targets: Option<Targets> = None;
@@ -372,6 +436,7 @@ where
                     WorkerControl::UpdateMetadata(headers) => {
                         self.transformer.update_metadata(headers)
                     }
+                    WorkerControl::AbandonLate => abandon_late = true,
                     WorkerControl::Stop => {
                         // The timer thread sends this after its last request, so
                         // what is left to do is already in the channel.
@@ -382,6 +447,13 @@ where
                         drain_deadline = Some(Instant::now());
                         aborted = true;
                     }
+                }
+            }
+
+            if abandon_late {
+                let late = Instant::now() - HANDOUT_LEAD;
+                while inbox.next_due().is_some_and(|due| due < late) {
+                    self.abandon_next(&mut inbox, &mut unstarted);
                 }
             }
 
@@ -463,10 +535,11 @@ where
         // Nothing else has to run on this thread any more, so it may wait.
         self.event_recorder.finish();
 
-        let mut abandoned = [self.outstanding(true), self.outstanding(false)];
-        while let Some(request) = inbox.try_request() {
-            abandoned[usize::from(!self.is_warmup(&request))] += 1;
-        }
+        while self.abandon_next(&mut inbox, &mut unstarted) {}
+        let abandoned = [
+            self.outstanding(true) + unstarted[0],
+            self.outstanding(false) + unstarted[1],
+        ];
         if abandoned != [0, 0] {
             tracing::warn!(
                 core_id = self.core_id,
@@ -490,6 +563,15 @@ where
         self.report(&config.metrics_tx, abandoned);
     }
 
+    /// Count the next request without starting it, if there is one.
+    fn abandon_next(&self, inbox: &mut Inbox, unstarted: &mut [u64; 2]) -> bool {
+        let next = inbox.try_request();
+        if let Some(request) = &next {
+            unstarted[usize::from(!self.is_warmup(request))] += 1;
+        }
+        next.is_some()
+    }
+
     /// Whether the request belongs to the warmup. That depends on when it was
     /// due, not on when it completes, so slow requests are neither left out of
     /// the results nor moved into them.
@@ -510,6 +592,7 @@ where
         };
         let Some(permit) = self.limit.try_acquire() else {
             phase.drops += 1;
+            self.executor.in_flight_limit_reached();
             self.not_sent(&request);
             return;
         };
@@ -517,7 +600,7 @@ where
         let outstanding = phase.outstanding.clone();
 
         let dequeued = Instant::now();
-        let mut context = RequestContext {
+        let context = RequestContext {
             // Interleaved rather than a range per core: any number of requests
             // stays unique, and IDs stay small enough for scripts that hold
             // them in a double.
@@ -545,35 +628,17 @@ where
         outstanding.set(outstanding.get() + 1);
         let spec = self.transformer.transform(spec, &context);
 
-        let executor = self.executor.clone();
-        let event_recorder = self.event_recorder.clone();
-        let response_tx = self.responses.as_ref().map(|(tx, _)| tx.clone());
-
-        self.tasks.spawn(|key| async move {
-            // First of all, so that the wait for the first poll is measured.
-            context.dispatch_time = Instant::now();
-            let task = key.started();
-
-            let execution = async { executor.execute(&spec, &context).await };
-            let result = match catch_panic(pin!(execution)).await {
-                Ok(result) => result,
-                Err(payload) => panicked_result(&context, &*payload),
-            };
-            // Unwind safety: a failure here ends the worker.
-            let recorded = catch_unwind(AssertUnwindSafe(|| {
-                metrics.record(&result);
-                event_recorder.record(&result);
-            }));
-            if let Err(payload) = recorded {
-                task.fail(payload);
-                return;
-            }
-            outstanding.set(outstanding.get() - 1);
-            if let Some(tx) = response_tx {
-                let _ = tx.try_send(result); // drop on backpressure
-            }
-            drop(permit);
-        });
+        let request = Request {
+            spec,
+            context,
+            executor: self.executor.clone(),
+            metrics,
+            outstanding,
+            event_recorder: self.event_recorder.clone(),
+            response_tx: self.responses.as_ref().map(|(tx, _)| tx.clone()),
+            permit,
+        };
+        self.tasks.start(request, Request::run);
     }
 
     fn not_sent(&self, request: &ScheduledRequest) {
@@ -658,7 +723,7 @@ fn drain_until(timeout: Duration) -> Instant {
 ///
 /// Takes a reference, because an `async fn` stores its arguments twice, and
 /// this one would double the size of every request task.
-async fn catch_panic<F: Future>(mut future: Pin<&mut F>) -> Result<F::Output, Box<dyn Any + Send>> {
+async fn catch_panic<F: Future>(mut future: Pin<&mut F>) -> Result<F::Output, Panic> {
     poll_fn(|cx| {
         // Unwind safety: the future is not polled again after a panic. State it
         // shares with other requests is behind `RefCell`s, whose guards are
@@ -704,4 +769,42 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("panic without message")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Takes as long to drop as a socket does on a busy machine.
+    struct Slow(#[allow(dead_code)] Rc<()>);
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(50) {}
+        }
+    }
+
+    /// A task that waits forever, and owns `held` until it is dropped.
+    fn waiting(held: impl Sized + 'static) -> compio::runtime::JoinHandle<()> {
+        compio::runtime::spawn(async move {
+            let _held = held;
+            std::future::pending().await
+        })
+    }
+
+    #[compio::test]
+    async fn waits_for_every_cancelled_task_to_be_dropped() {
+        let alive = Rc::new(());
+        let slow = || Slow(alive.clone());
+        let tasks: Vec<_> = (0..2000).map(|_| waiting(slow())).collect();
+        // One that ends another when it ends.
+        let nested = waiting(waiting(slow()));
+        compio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(Rc::strong_count(&alive), 2002);
+
+        drop((tasks, nested));
+        end_background_tasks().await;
+        assert_eq!(Rc::strong_count(&alive), 1);
+    }
 }

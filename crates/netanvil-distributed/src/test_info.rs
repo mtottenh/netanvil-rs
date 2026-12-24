@@ -136,6 +136,10 @@ pub struct TestInfo {
     /// before they sent anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invalid: bool,
+    /// Why the final state of the test, with its result, could not be stored.
+    /// They are only known until the leader ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_stored: Option<String>,
 }
 
 /// ISO 8601 timestamp from SystemTime (no chrono dependency).

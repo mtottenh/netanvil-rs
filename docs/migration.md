@@ -121,8 +121,8 @@ These were ignored and are errors now:
 - `--persistent-ratio` and `--conn-lifetime` without `--connection-policy mixed`,
   `--delimiter` without `--framing delimiter`, and options that describe requests
   together with a plugin that generates them.
-- `--plugin-type` without `--plugin`, and `--event-sample-rate` without
-  `--event-log-dir`.
+- `--plugin-type` other than `auto` without `--plugin`, and `--event-sample-rate`
+  without `--event-log-dir`.
 - A `--control-interval` below one second. `test` and agents used one second instead,
   only `leader` used the value.
 - 0 for `--max-requests`, `--max-errors`, `--max-refused` and `--max-bytes`. The test
@@ -139,7 +139,10 @@ These were ignored and are errors now:
   without `--metrics-port`.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
-- A limit or setpoint for an `external:` signal that nothing provides.
+- A limit or setpoint for an `external:` signal that nothing provides. If the
+  signal stops during the test, the rate no longer rises, and the result has a note.
+  It used to rise as if there were no such limit. `"on_missing": "Ignore"` in
+  `--rate-config` brings that back.
 - More than one of `--payload`, `--payload-hex` and `--payload-file`.
 
 These were ignored and have an effect now:
@@ -154,6 +157,31 @@ payload and size are errors, as such a test would transfer nothing.
 HTTP methods in lower case, such as `--method get`, are errors. They were sent as
 they are, and `get` is not `GET` for a server.
 
+### Plugins
+
+- **Plugins have limits**: 10 seconds to load, 1 second for each call and 128 MiB of
+  memory for each core. A plugin that needs more takes `--plugin-load-timeout`,
+  `--plugin-call-timeout` and `--plugin-memory`, or `plugin.limits` in JSON.
+  Agents have limits for what a test may ask for, see `--max-plugin-memory` and the
+  two options after it in netanvil-cli-agent(1).
+- **Plugins cannot reach the machine any more.** Lua has no `io`, `require`,
+  `load`, `debug`, `ffi` and `jit`, and of `os` only the functions for time. WASM
+  modules cannot open files or sockets, and only import from WASI. Rhai has no
+  `import` and `eval`. Put data such as a pool of users into the script. The
+  complete list is in [Limits and Access](plugins.md#limits-and-access).
+- **Agents refuse JavaScript plugins** unless they are started with
+  `--allow-js-plugins`.
+- **A request that a plugin cannot generate is not sent.** It used to be replaced by
+  another one, or took default values for fields of the wrong type. Now it is a
+  generator error, which counts as failed for `--require`.
+- `weight` in hybrid plugins has an effect. All patterns were used equally often.
+- A plugin that does not stop costs the test its success, but no longer its result:
+  see `stuck_threads`.
+- A leader can take a plugin without `--url`, and there are Rhai plugins
+  (`--plugin-type rhai`, files ending in `.rhai`).
+- Building with Lua 5.4 instead of LuaJIT takes `--no-default-features --features
+  lua54`.
+
 ### Configurations and submitted tests
 
 - The errors above also apply to JSON: `TestConfig` and `TestSpec` with options that
@@ -167,8 +195,8 @@ they are, and `get` is not `GET` for a server.
     command line. The size of the messages in `echo` is that of the payload, so
     leave the sizes at 0. In `rr` and `crr`, `payload_hex` needs a `request_size`:
     without one, nothing of the payload would be sent.
-  - UDP: `max_sockets`, and a `loss_timeout` other than 1 second, with `sequenced`
-    matching or without `expect_response`.
+  - UDP: `max_sockets` with `sequenced` matching, and without `expect_response` also a
+    `loss_timeout` other than 1 second.
 - A `control_interval` below one second is refused as well, and so is 0 for
   `max_requests`, `autostop_threshold`, `refusestop_threshold` and `target_bytes`.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
@@ -177,9 +205,35 @@ they are, and `get` is not `GET` for a server.
   releases have stored.
 - Queued tests that contain a password or a private key fail if the leader daemon
   is restarted, as those are no longer stored.
+- Headers that would fail every request are refused, at the start of a test and by
+  `PUT /headers`, which answers 400:
+  - an invalid name or value, and any header for a protocol other than HTTP;
+  - a `Host` that is no valid authority, such as `a b`;
+  - more than 1,000 headers;
+  - a `Content-Length` that is not a number, is given twice, or differs from the
+    length of the configured body (0 without one). The right one is sent where one is
+    needed, so the header can be left out. With a plugin, which generates the bodies,
+    any number is accepted.
 - Leader and agents have to be of the same release.
-- In Rust, `TestSpec` and the types for its rate are in `netanvil_types::spec`,
-  and `generator_factory` of `netanvil-http` takes the body as another argument.
-  How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
+
+### Programs that use the Rust crates
+
+**Configured headers are no longer in `HttpRequestSpec::headers`.** This compiles
+without a change and then ignores them: `HeaderTransformer` puts the headers of the
+configuration and of `PUT /headers` into the new field `shared_headers`. An executor
+or transformer of your own that only reads `headers` does not see them.
+`HttpRequestSpec::all_headers()` yields those of both fields. Names in
+`shared_headers` are in lower case.
+
+These no longer compile:
+
+- `HttpRequestSpec::body` is an `Option<Bytes>` instead of an `Option<Vec<u8>>`. Add
+  `.into()` to the vector. `SimpleGenerator::with_body` takes the same, and so does
+  `generator_factory`, which has the body as a third argument.
+- A `HttpRequestSpec { .. }` without `shared_headers` needs `..Default::default()`.
+- `HttpRequestSpec` is not `Send` any more. Send what you need of it to another
+  thread, not the whole.
+- `TestSpec` and the types for its rate are in `netanvil_types::spec`.
+- How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.

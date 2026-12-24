@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use netanvil_runner::{run, Hooks};
-use netanvil_types::{RateConfig, TestConfig};
+use netanvil_types::{Placement, RateConfig, TestConfig};
 
 fn open_files() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
@@ -21,7 +21,7 @@ fn each_worker_needs_at_most_four_files() {
         let counting = std::thread::spawn(move || {
             ready.recv().unwrap();
             let open = open_files();
-            gate.send(()).unwrap();
+            gate.send(Placement::alone(workers)).unwrap();
             open
         });
         let config = TestConfig {

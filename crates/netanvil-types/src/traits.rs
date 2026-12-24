@@ -173,6 +173,12 @@ pub trait RequestExecutor {
     /// before the limit is reached.
     fn set_in_flight_limit(&self, _limit: Option<usize>) {}
 
+    /// A request was dropped because of that limit. As long as none of the
+    /// running ones completes, this is all the executor hears, so one that can
+    /// end requests early to make room should do so now. Called for every
+    /// dropped request.
+    fn in_flight_limit_reached(&self) {}
+
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
     fn packet_counter_source(&self) -> Option<Self::PacketSource> {
@@ -341,6 +347,10 @@ pub trait RateController {
         None
     }
 
+    /// The coordinator holds the rate from now on. There are no updates until it
+    /// calls `resume_from`.
+    fn pause(&mut self) {}
+
     /// Called when the coordinator stops holding the rate and hands control
     /// back. `rps` is the rate the workers were actually running at.
     /// Feedback controllers must continue from it instead of from the rate they
@@ -371,6 +381,12 @@ pub trait RateController {
     /// complete that record, and to say if some of it is lost.
     fn finish(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// What the user has to know to make sense of the rates of this test, for
+    /// example that a signal was missing. Default: nothing.
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Return the name of the binding constraint from the last tick.

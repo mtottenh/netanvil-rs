@@ -27,13 +27,32 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	protocol executor -- see *netanvil-protocols*(7).
 
 *--plugin* _PATH_
-	Path to a plugin script (_.lua_, _.js_) or WASM module (_.wasm_). The
-	plugin generates the requests.
+	Path to a plugin script (_.lua_, _.rhai_, _.js_) or WASM module (_.wasm_). The
+	plugin generates the requests. It is given the *--url* targets, which
+	also select the protocol. Without *--url*, the plugin has to return
+	complete HTTP URLs of its own.
+
+	To write a first plugin, in Lua or in WASM, see _docs/plugins.md_ in the
+	source of the program.
 
 *--plugin-type* _TYPE_
-	_hybrid_ (Lua config -> native hot path), _lua_ (LuaJIT per-request),
-	_wasm_ (WASM per-request), _js_ (V8 JavaScript; requires *v8* feature),
+	_hybrid_ (Lua config -> native hot path), _lua_ (Lua per-request,
+	compiled by LuaJIT), _rhai_ (Rhai per-request), _wasm_ (WASM per-request), _js_ (V8 JavaScript; requires *v8* feature),
 	or _auto_ (detect from extension). Default: _auto_.
+
+*--plugin-load-timeout* _DURATION_
+	Time that loading the plugin, including its *init* function, may take, at
+	most _60s_. If it takes longer, the test does not start. Default: _10s_.
+
+*--plugin-call-timeout* _DURATION_
+	Time that a single call of a plugin function may take, at most _10s_. If
+	generating a request takes longer, the request is not sent and counts as
+	a generator error. Default: _1s_. Not for _hybrid_ plugins, which are only
+	called when they are loaded.
+
+*--plugin-memory* _MIB_
+	Memory for each instance of the plugin, of which there is one per core:
+	_16_ to _2048_. Default: _128_.
 
 # TEST DURATION AND RATE
 

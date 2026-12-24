@@ -284,8 +284,19 @@ impl SaturationDetector {
         self.target = target;
     }
 
-    /// Assess the whole test after its end.
-    pub fn finish(&mut self, total: &AggregateMetrics, timer: &TimerStats) -> SaturationInfo {
+    /// Assess the whole test after its end. `stuck` tells whether there are
+    /// workers that did not stop.
+    pub fn finish(
+        &mut self,
+        total: &AggregateMetrics,
+        timer: &TimerStats,
+        stuck: bool,
+    ) -> SaturationInfo {
+        if stuck {
+            // Since the last tick, if it was not noticed before.
+            self.responsiveness.failing = true;
+            self.responsiveness.failed = true;
+        }
         // The last request had time until the next one would have been due,
         // even if the test ended before.
         if let Some(until) = self.paused_since {
@@ -294,7 +305,10 @@ impl SaturationDetector {
         let counts = total.counts();
         let load = Load {
             expected: self.expected,
-            dispatched: counts.requests + counts.in_flight_drops + total.abandoned_requests(),
+            dispatched: counts.requests
+                + counts.generator_errors
+                + counts.in_flight_drops
+                + total.abandoned_requests(),
             dropped: self.dropped(timer),
             // `stalled` is not set: what was never answered has been abandoned.
             ..self.in_flight_load()
@@ -491,6 +505,12 @@ fn concluded(info: SaturationInfo) -> SaturationInfo {
     }
 }
 
+/// Requests that were abandoned while they waited for a busy worker. The others
+/// are those that are still in flight.
+fn never_started(load: &Load, metrics: &AggregateMetrics) -> u64 {
+    metrics.abandoned_requests().saturating_sub(load.in_flight)
+}
+
 /// The client is behind if it does not start requests on schedule. Requests
 /// that were started but have not completed are not its fault, so completions
 /// play no part in this.
@@ -507,12 +527,17 @@ fn client_signals(
     let requests = metrics.total_requests();
     let late = is_late(requests, metrics.total_delay_count_over_1ms())
         && (info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10);
+    let too_busy =
+        info.backpressure_ratio > 0.01 || never_started(load, metrics) as f64 > 0.05 * attempted;
     let counts = metrics.counts();
-    let failed = ratio(counts.not_issued, counts.requests);
+    let failed = ratio(
+        counts.not_issued + counts.generator_errors,
+        counts.requests + counts.generator_errors,
+    );
     let gave_up = ratio(counts.client_errors - counts.not_issued, counts.requests);
     present([
         (ClientSignal::TooFewRequests, too_few),
-        (ClientSignal::Backpressure, info.backpressure_ratio > 0.01),
+        (ClientSignal::Backpressure, too_busy),
         (ClientSignal::LateStarts, late),
         (ClientSignal::Errors, failed > 0.05),
         (ClientSignal::TooFewConnections, gave_up > 0.05),
@@ -538,7 +563,7 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
     let service_p99_ns = metrics.service_time_histogram().value_at_quantile(0.99);
     // Requests are only withheld because earlier ones are still unanswered.
     let withheld = metrics.counts().in_flight_drops;
-    let abandoned = metrics.abandoned_requests();
+    let unanswered = metrics.abandoned_requests() - never_started(load, metrics);
     let limit_reached =
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
 
@@ -551,7 +576,7 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
         (ServerSignal::NoResponses, load.stalled),
         (
             ServerSignal::Unfinished,
-            ratio(abandoned, requests + abandoned) > 0.05,
+            ratio(unanswered, requests + unanswered) > 0.05,
         ),
     ])
 }
@@ -641,7 +666,11 @@ mod tests {
         snapshot.abandoned_requests = 5;
         let mut aggregate = AggregateMetrics::new();
         aggregate.merge(&snapshot);
-        let info = assess(&on_schedule(5), &aggregate);
+        let load = Load {
+            in_flight: 5,
+            ..on_schedule(5)
+        };
+        let info = assess(&load, &aggregate);
         assert_eq!(info.assessment, ServerSaturated);
     }
 
@@ -695,22 +724,32 @@ mod tests {
 
     #[test]
     fn more_than_a_few_unfinished_requests_are_not_healthy() {
-        let signals = |completed, abandoned| {
+        let signals = |completed, in_flight, abandoned| {
             let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
             snapshot.abandoned_requests = abandoned;
             let mut aggregate = metrics(completed, MS / 10, MS, 0);
             aggregate.merge(&snapshot);
-            assess(&on_schedule(completed + abandoned), &aggregate).server_signals
+            let load = Load {
+                in_flight,
+                ..on_schedule(completed + abandoned)
+            };
+            let info = assess(&load, &aggregate);
+            (info.client_signals, info.server_signals)
         };
-        assert_eq!(signals(401, 399), [ServerSignal::Unfinished]);
-        assert_eq!(signals(980, 20), []);
+        let server = (vec![], vec![ServerSignal::Unfinished]);
+        assert_eq!(signals(401, 399, 399), server);
+        assert_eq!(signals(980, 20, 20), (vec![], vec![]));
+        // Most were waiting for a worker, not for the server.
+        let client = (vec![ClientSignal::Backpressure], vec![]);
+        assert_eq!(signals(401, 1, 399), client);
     }
 
     #[test]
     fn requests_that_fail_inside_the_client_do_not_blame_the_server() {
-        let signals = |errors, client_errors, not_issued| {
+        let signals = |errors, client_errors, not_issued, not_generated| {
             let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
             snapshot.counts.requests = 100;
+            snapshot.counts.generator_errors = not_generated;
             snapshot.counts.errors = errors;
             snapshot.counts.client_errors = client_errors;
             snapshot.counts.not_issued = not_issued;
@@ -719,12 +758,14 @@ mod tests {
             let info = assess(&on_schedule(100), &aggregate);
             (info.client_signals, info.server_signals)
         };
-        assert_eq!(signals(10, 10, 10), (vec![ClientSignal::Errors], vec![]));
+        let errors = (vec![ClientSignal::Errors], vec![]);
+        assert_eq!(signals(10, 10, 10, 0), errors);
+        assert_eq!(signals(0, 0, 0, 10), errors);
         assert_eq!(
-            signals(10, 10, 0),
+            signals(10, 10, 0, 0),
             (vec![ClientSignal::TooFewConnections], vec![])
         );
-        assert_eq!(signals(10, 0, 0), (vec![], vec![ServerSignal::Errors]));
+        assert_eq!(signals(10, 0, 0, 0), (vec![], vec![ServerSignal::Errors]));
     }
 
     /// Ticks of a second with one worker that is silent after 3 seconds, and
@@ -755,7 +796,7 @@ mod tests {
             total.merge(&seen_as_snapshot(&seen));
             infos.push(detector.tick(now, &seen, &total, &timer, 0.0));
         }
-        let end = detector.finish(&total, &timer);
+        let end = detector.finish(&total, &timer, false);
         (infos, end)
     }
 

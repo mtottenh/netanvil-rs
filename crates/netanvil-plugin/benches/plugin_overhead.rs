@@ -8,7 +8,6 @@
 //! - Hybrid (plugin config → native execution)
 //!
 //! Run: `cargo bench -p netanvil-plugin`
-//! For Lua 5.4 benchmarks: `cargo bench -p netanvil-plugin-lua54`
 
 use std::time::Instant;
 
@@ -86,7 +85,8 @@ impl RequestGenerator for NativeGenerator {
                 ("Content-Type".into(), "application/json".into()),
                 ("X-Request-ID".into(), format!("{}", ctx.request_id)),
             ],
-            body: Some(body.into_bytes()),
+            body: Some(body.into_bytes().into()),
+            ..Default::default()
         })
     }
 }

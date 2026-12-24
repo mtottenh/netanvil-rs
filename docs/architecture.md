@@ -490,8 +490,8 @@ took. As long as every request is answered, none of this has an effect.
 
 Which requests are still sent after a wait, how that is learned from the replies
 (`reply_times.rs`), and who is to blame for a timeout after it (`wait.rs`) is the
-same for TCP and Redis. `ConnectionWait` holds these decisions for one request,
-and does not depend on the pool of `netanvil-net`.
+same for TCP, Redis and HTTP. `ConnectionWait` holds these decisions for one
+request, and does not depend on the pool of `netanvil-net`, which HTTP does not use.
 
 Lost requests can hold all sockets for the whole loss timeout, and others queue up
 behind them. Sent in one burst, those can overload a target that easily handles

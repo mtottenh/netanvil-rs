@@ -96,9 +96,10 @@ Multiple *--url* arguments select round-robin across targets.
 *--max-connections* _N_
 	Connections per core and target, for HTTP, TCP and Redis. A request that
 	finds all of them busy waits for one, and the wait is part of its
-	latency. If most of the request timeout is spent waiting, the request fails with a
-	client-side error rather than as a timeout of the target. _0_ =
-	unlimited. Default: unlimited for HTTP, _100_ for TCP and Redis.
+	latency. If it gets one too late for a reply, it is not sent and fails with a
+	client-side error; _TCP OPTIONS_ says what is too late. The streams of
+	an HTTP/2 connection are limited by the server instead, so waiting for one
+	counts as time that the server took. _0_ = unlimited. Default: unlimited for HTTP, _100_ for TCP and Redis.
 
 *--dns-mode* _MODE_
 	Which addresses of the target to connect to: _v4_ or _v6_ only, or
@@ -177,7 +178,7 @@ connection now and then, when others got no reply.
 A request that was sent after a wait and timed out counts as a timeout of the
 target if it had at least half of *--timeout* and as much as other requests
 needed, or if the target answers nothing at all or has answered later requests.
-Otherwise it counts as a client-side error. All of this also applies to Redis.
+Otherwise it counts as a client-side error. All of this also applies to Redis and HTTP.
 
 Running out of local
 ports or file descriptors is reported as a client-side error as well.

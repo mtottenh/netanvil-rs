@@ -396,7 +396,11 @@ impl RateArgs {
                 smoother: None,
                 target: value,
                 gains: match self.gains {
-                    Some(Gains { kp, ki, kd }) => GainsConfig::Manual { kp, ki, kd },
+                    Some(Gains { kp, ki, kd }) => GainsConfig::Manual {
+                        kp,
+                        ki_per_s: ki,
+                        kd_s: kd,
+                    },
                     None => GainsConfig::Auto {
                         autotune_duration: self
                             .autotune_duration
@@ -607,7 +611,10 @@ mod tests {
         assert_eq!(tuned["autotune_duration"], "60s");
         let given = gains("--setpoint p90=5 --gains 0.3,0.02,0");
         assert_eq!(given["kp"], 0.3);
-        assert_eq!((&given["ki"], &given["kd"]), (&0.02.into(), &0.0.into()));
+        assert_eq!(
+            (&given["ki_per_s"], &given["kd_s"]),
+            (&0.02.into(), &0.0.into())
+        );
         for bad in [
             "--gains 1,2,3",
             "--autotune-duration 60s",

@@ -95,7 +95,7 @@ impl Dice {
             c
         } else {
             let gains = if self.chance(0.4) {
-                json!({ "kp": self.positive(), "ki": self.positive(), "kd": self.positive() })
+                json!({ "kp": self.positive(), "ki_per_s": self.positive(), "kd_s": self.positive() })
             } else {
                 self.some(vec![
                     ("autotune_duration", self.duration()),
@@ -168,8 +168,8 @@ impl Dice {
                 "set_gains",
                 json!({
                     "kp": self.positive(),
-                    "ki": self.pick(&[self.positive(), self.value()]),
-                    "kd": self.pick(&[0.0, self.positive(), self.value()]),
+                    "ki_per_s": self.pick(&[self.positive(), self.value()]),
+                    "kd_s": self.pick(&[0.0, self.positive(), self.value()]),
                 }),
             ),
         };

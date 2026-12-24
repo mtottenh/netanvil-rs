@@ -271,7 +271,7 @@ fn proportional(sim: &mut Loop, secs: f64) -> String {
 }
 
 fn load_setpoint(ki: f64) -> Value {
-    let gains = json!({ "kp": 0.05, "ki": ki });
+    let gains = json!({ "kp": 0.05, "ki_per_s": ki });
     by_default(setpoint(json!({ "name": "load" }), 80.0, gains))
 }
 
@@ -394,7 +394,7 @@ fn a_signal_that_is_lost_is_not_known_to_be_too_high_at_the_end() {
 /// As recommended in netanvil-rate-control(7).
 #[test]
 fn the_recommended_gains_are_steady_on_queues() {
-    let gains = json!({ "kp": 0.05, "ki": 0.005 });
+    let gains = json!({ "kp": 0.05, "ki_per_s": 0.005 });
     for (name, make, target, ideal) in [
         ("pool", RequestQueue::pool as Make, 100.0, 1000.0),
         ("single", RequestQueue::single, 200.0, 1001.0),
@@ -521,7 +521,7 @@ fn with_signal(sim: &mut Loop, secs: f64, every: usize, lost: f64) -> Run {
 #[test]
 fn a_lost_signal_does_not_let_the_rate_grow() {
     let load = || json!({ "name": "load" });
-    let manual = json!({ "kp": 0.05, "ki": 0.02 });
+    let manual = json!({ "kp": 0.05, "ki_per_s": 0.02 });
     for constraint in [
         threshold("limit", load(), 50.0, json!({})),
         setpoint(load(), 50.0, manual),
@@ -547,7 +547,7 @@ fn a_lost_signal_does_not_let_the_rate_grow() {
 fn a_signal_that_was_too_high_when_it_was_lost_lowers_the_rate_once() {
     let load = || json!({ "name": "load" });
     let idle = || json!({ "name": "idle", "direction": "LowerIsWorse" });
-    let manual = json!({ "kp": 0.05, "ki": 0.02 });
+    let manual = json!({ "kp": 0.05, "ki_per_s": 0.02 });
     for constraint in [
         threshold("limit", load(), 50.0, json!({})),
         setpoint(load(), 50.0, manual),
@@ -621,7 +621,7 @@ fn the_rate_goes_down_from_the_one_that_was_too_high_when_the_signal_is_lost() {
 #[test]
 fn a_signal_every_18_seconds_is_enough() {
     let load = || json!({ "name": "load" });
-    let manual = json!({ "kp": 0.05, "ki": 0.01 });
+    let manual = json!({ "kp": 0.05, "ki_per_s": 0.01 });
     for constraint in [
         threshold("limit", load(), 50.0, json!({})),
         setpoint(load(), 50.0, manual),

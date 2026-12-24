@@ -437,12 +437,12 @@ fn the_coordinator_gets_the_parameters_of_an_action() {
         response_tx.send(Ok(serde_json::json!("done"))).unwrap();
         (action, params)
     });
-    let body = r#"{"kp": 1.5, "action": "set_gains", "ki": [2]}"#;
+    let body = r#"{"kp": 1.5, "action": "set_gains", "ki_per_s": [2]}"#;
     let (status, answer) = request(&addr, "PUT", "/controller", body);
     assert_eq!((status, answer), (200, serde_json::json!("done")));
     let (action, params) = coordinator.join().unwrap();
     assert_eq!(action, "set_gains");
-    assert_eq!(params, serde_json::json!({"kp": 1.5, "ki": [2]}));
+    assert_eq!(params, serde_json::json!({"kp": 1.5, "ki_per_s": [2]}));
     let (status, answer) = request(&addr, "PUT", "/controller", r#"{"kp": 1.5}"#);
     assert_eq!(status, 400);
     assert!(answer["error"].as_str().unwrap().contains("`action`"));

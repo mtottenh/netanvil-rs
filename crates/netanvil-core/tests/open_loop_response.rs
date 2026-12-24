@@ -137,9 +137,9 @@ fn setpoint_moves_the_rate_in_the_right_direction() {
         (100.0, &[200.0, 50.0, 150.0, 70.0]),
     ];
     let other = json!({ "type": "Setpoint", "id": "errors", "metric": "ErrorRate", "target": 5.0,
-                        "gains": { "kp": 0.3, "ki": 0.02 } });
+                        "gains": { "kp": 0.3, "ki_per_s": 0.02 } });
     for (target, levels) in cases {
-        let p99 = pid(target, json!({ "kp": 0.3, "ki": 0.03, "kd": 0.1 }));
+        let p99 = pid(target, json!({ "kp": 0.3, "ki_per_s": 0.03, "kd_s": 0.1 }));
         for constraints in [json!([p99]), json!([p99, other])] {
             let phases: Vec<_> = levels.iter().map(|&ms| (ms, 40)).collect();
             let rates = replay(&setpoints(constraints), &trace(&phases));
@@ -161,7 +161,7 @@ fn setpoint_moves_the_rate_in_the_right_direction() {
 
 #[test]
 fn small_noise_does_not_cause_large_oscillation() {
-    let gains = json!({ "kp": 0.3, "ki": 0.03, "kd": 0.1 });
+    let gains = json!({ "kp": 0.3, "ki_per_s": 0.03, "kd_s": 0.1 });
     let rates = replay(
         &setpoints(json!([pid(100.0, gains)])),
         &around(100.0, 5.0, 200),

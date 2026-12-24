@@ -262,6 +262,9 @@ Gains therefore depend neither on the unit of the metric nor on the rate:
   0.05% every second. It must not be zero.
 - _kd_ is in seconds. 0 is a good choice for most metrics, which are noisy.
 
+In JSON, for *--rate-config* or a submitted test, their names have the units:
+_"gains": {"kp": 0.05, "ki_per_s": 0.005, "kd_s": 0}_.
+
 Without better knowledge, use _kp_ = 0.05 and _ki_ = 0.005. They are steady for
 the latency of an overloaded queue, which is hard to control: at its capacity, a
 few percent more load can multiply the latency. That was simulated with one server

@@ -1565,10 +1565,10 @@ pub struct SetpointConstraintConfig {
 /// worse), so gains depend neither on the metric's unit nor on the rate:
 ///
 /// ```text
-/// change of ln(rate) = kp * (change of e) + ki * e * dt + kd * (change of de/dt)
+/// change of ln(rate) = kp * (change of e) + ki_per_s * e * dt + kd_s * (change of de/dt)
 /// ```
 ///
-/// In JSON, `{"kp": .., "ki": .., "kd": ..}` selects `Manual` (`kd` may be
+/// In JSON, `{"kp": .., "ki_per_s": .., "kd_s": ..}` selects `Manual` (`kd_s` may be
 /// omitted) and `{"autotune_duration": .., "smoothing": ..}` or `{}` selects
 /// `Auto`. Any other field, or a mix of the two, is an error.
 ///
@@ -1599,10 +1599,10 @@ pub enum GainsConfig {
         kp: f64,
         /// Per second: with 0.005, a metric 10% below target raises the rate by
         /// 0.05% every second. Must be positive, or the target is never reached.
-        ki: f64,
+        ki_per_s: f64,
         /// Seconds: change in ln(rate) per unit of relative error per second.
         /// 0 is a good default; the metrics are noisy.
-        kd: f64,
+        kd_s: f64,
     },
 }
 
@@ -1617,8 +1617,8 @@ impl GainsConfig {
 #[serde(deny_unknown_fields)]
 struct RawGains {
     kp: Option<f64>,
-    ki: Option<f64>,
-    kd: Option<f64>,
+    ki_per_s: Option<f64>,
+    kd_s: Option<f64>,
     #[serde(default, with = "parse::optional_duration")]
     autotune_duration: Option<Duration>,
     smoothing: Option<f64>,
@@ -1628,16 +1628,16 @@ impl TryFrom<RawGains> for GainsConfig {
     type Error = String;
 
     fn try_from(raw: RawGains) -> Result<Self, String> {
-        let manual = raw.kp.is_some() || raw.ki.is_some() || raw.kd.is_some();
+        let manual = raw.kp.is_some() || raw.ki_per_s.is_some() || raw.kd_s.is_some();
         let auto = raw.autotune_duration.is_some() || raw.smoothing.is_some();
         match (manual, auto) {
-            (true, true) => Err("gains: use either kp/ki/kd or \
+            (true, true) => Err("gains: use either kp/ki_per_s/kd_s or \
                                  autotune_duration/smoothing, not both"
                 .into()),
             (true, false) => Ok(GainsConfig::Manual {
                 kp: raw.kp.ok_or("gains: missing field `kp`")?,
-                ki: raw.ki.ok_or("gains: missing field `ki`")?,
-                kd: raw.kd.unwrap_or(0.0),
+                ki_per_s: raw.ki_per_s.ok_or("gains: missing field `ki_per_s`")?,
+                kd_s: raw.kd_s.unwrap_or(0.0),
             }),
             (false, _) => Ok(GainsConfig::Auto {
                 autotune_duration: raw

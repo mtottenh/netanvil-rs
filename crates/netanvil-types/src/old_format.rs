@@ -103,6 +103,13 @@ const NO_LIMIT_CHOSEN: u64 = 100;
 /// What stands for a value that is not repeated.
 const PLACEHOLDER: &str = "[fill in]";
 
+/// Why manual gains of the old form are refused in requests.
+pub const OLD_GAINS: &str = "the gains `ki` and `kd` are now `ki_per_s` and `kd_s`, and all \
+    gains have other units than in release 0.1.36, so its values must be converted or left out \
+    (see the migration guide)";
+
+const OLD_TRACKING_GAIN: &str = "`tracking_gain` does not exist any more, leave it out";
+
 /// Read a test in one of the old forms. An error can repeat values of the test.
 pub fn read_test(old: &Value) -> Result<TestConfig> {
     let old = old.as_object().ok_or_else(|| invalid("not an object"))?;
@@ -171,8 +178,15 @@ pub fn read_rate(old: &Value) -> Result<RateConfig> {
 
 /// If this is a test in an old form, an explanation with the same test in the
 /// current one. It does not repeat what may be secret, or long.
+///
+/// Also if only the gains are old, which must not be taken for new ones.
 pub fn explain_test(old: &Value) -> Option<String> {
-    let mut new = to_json(&read_test(old).ok()?);
+    let mut old = old.clone();
+    let notes = old.get_mut("rate").map(leave_out_gains).unwrap_or_default();
+    let Ok(test) = read_test(&old) else {
+        return only_notes(notes);
+    };
+    let mut new = to_json(&test);
     let withheld = withhold(&mut new);
     let fill_in = match withheld.is_empty() {
         true => String::new(),
@@ -183,16 +197,62 @@ pub fn explain_test(old: &Value) -> Option<String> {
     };
     Some(format!(
         "this is the format of release 0.1.36 and older{fill_in}. The same test in the current \
-         format: {new}"
+         format{}: {new}",
+        in_brackets(notes)
     ))
 }
 
 /// [`explain_test`] for a configuration of the rate.
 pub fn explain_rate(old: &Value) -> Option<String> {
-    let new = to_json(&read_rate(old).ok()?);
+    let mut old = old.clone();
+    let notes = leave_out_gains(&mut old);
+    let Ok(rate) = read_rate(&old) else {
+        return only_notes(notes);
+    };
+    let new = to_json(&rate);
     Some(format!(
-        "this is the format of release 0.1.36 and older. The same rate in the current format: {new}"
+        "this is the format of release 0.1.36 and older. The same rate in the current \
+         format{}: {new}",
+        in_brackets(notes)
     ))
+}
+
+/// Release 0.1.36 took `kp`, `ki` and `kd` in JSON without a word, and tuned its own
+/// gains. So the same test is one without them. Returns what has to be said about it.
+fn leave_out_gains(rate: &mut Value) -> Vec<&'static str> {
+    let fields = match rate.get("type") {
+        Some(_) => Some(rate),
+        None => rate.get_mut("Adaptive"),
+    };
+    let (mut gains, mut tracking) = (false, false);
+    for constraint in fields.into_iter().flat_map(|f| list(f, "constraints")) {
+        if let Some(constraint) = constraint.as_object_mut() {
+            if constraint.get("gains").is_some_and(are_old) {
+                constraint.remove("gains");
+                gains = true;
+            }
+            tracking |= constraint.remove("tracking_gain").is_some();
+        }
+    }
+    let notes = [(gains, OLD_GAINS), (tracking, OLD_TRACKING_GAIN)];
+    let notes = notes.into_iter().filter(|(is_there, _)| *is_there);
+    notes.map(|(_, note)| note).collect()
+}
+
+fn are_old(gains: &Value) -> bool {
+    ["ki", "kd"].iter().any(|name| gains.get(name).is_some())
+}
+
+/// For JSON that is not in the old form otherwise.
+fn only_notes(notes: Vec<&str>) -> Option<String> {
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+fn in_brackets(notes: Vec<&str>) -> String {
+    match only_notes(notes) {
+        Some(notes) => format!(", without what cannot be taken over ({notes})"),
+        None => String::new(),
+    }
 }
 
 fn translate_rate(old: &Value) -> Result<Value> {
@@ -236,10 +296,22 @@ fn translate_rate(old: &Value) -> Result<Value> {
     }
     for constraint in list(&mut fields, "constraints") {
         translate_duration(constraint.pointer_mut("/gains/autotune_duration"))?;
-        // It was written with every setpoint. The controller does not need it any
-        // more.
-        if let Some(constraint) = constraint.as_object_mut() {
-            constraint.remove("tracking_gain");
+        let Some(constraint) = constraint.as_object_mut() else {
+            continue;
+        };
+        // 0.1.36 wrote it with every setpoint, and ignored gains that were given.
+        // Development versions wrote gains in the units of today.
+        let by_0_1_36 = constraint.remove("tracking_gain").is_some();
+        if constraint.get("gains").is_some_and(are_old) {
+            if by_0_1_36 {
+                constraint.remove("gains");
+            } else if let Some(Value::Object(gains)) = constraint.get_mut("gains") {
+                for (old, new) in [("ki", "ki_per_s"), ("kd", "kd_s")] {
+                    if let Some(value) = gains.remove(old) {
+                        gains.insert(new.into(), value);
+                    }
+                }
+            }
         }
     }
     let object = fields

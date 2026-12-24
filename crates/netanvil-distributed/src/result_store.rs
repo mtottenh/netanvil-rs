@@ -1020,6 +1020,37 @@ mod tests {
         assert!(!error.contains("c2VjcmV0"), "{error}");
     }
 
+    /// Those of development versions had the units of today, but not the names.
+    #[test]
+    fn manual_gains_of_a_stored_test_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t-1.json");
+        let mut stored = serde_json::to_value(entry(1, TestStatus::Queued)).unwrap();
+        stored.as_object_mut().unwrap().remove("config");
+        let rate = |gains: serde_json::Value| {
+            serde_json::json!({
+                "type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 9.0},
+                "constraints": [{"type": "Setpoint", "id": "s", "metric": "LatencyP99",
+                    "target": 50.0, "gains": gains}],
+            })
+        };
+        let old = serde_json::json!({"kp": 0.1, "ki": 0.2, "kd": 0.3});
+        stored["spec"] = serde_json::json!({
+            "targets": ["http://a"], "duration": "5s", "rate": rate(old.clone()),
+        });
+        fs::write(&path, stored.to_string()).unwrap();
+        let config = serde_json::to_value(read_entry(&path).unwrap().config).unwrap();
+        let new = serde_json::json!({"kp": 0.1, "ki_per_s": 0.2, "kd_s": 0.3});
+        assert_eq!(config["rate"]["constraints"][0]["gains"], new);
+
+        // In the format of today, nobody has written them.
+        stored["config"] = stored["spec"].take();
+        stored.as_object_mut().unwrap().remove("spec");
+        fs::write(&path, stored.to_string()).unwrap();
+        let error = read_entry(&path).unwrap_err().to_string();
+        assert!(error.contains("unknown field `ki`"), "{error}");
+    }
+
     #[test]
     fn the_verdict_is_the_worst_of_all_nodes() {
         use SaturationAssessment::*;

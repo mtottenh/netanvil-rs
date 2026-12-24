@@ -123,8 +123,8 @@ fn pid_controller_adapts_rate_based_on_external_server_load() {
                 target: 70.0,
                 gains: GainsConfig::Manual {
                     kp: 0.3,
-                    ki: 0.1,
-                    kd: 0.1,
+                    ki_per_s: 0.1,
+                    kd_s: 0.1,
                 },
             })],
             increase: None,
@@ -243,8 +243,8 @@ fn pid_without_external_signal_generates_requests() {
                 target: 100.0,
                 gains: GainsConfig::Manual {
                     kp: 0.1,
-                    ki: 0.05,
-                    kd: 0.05,
+                    ki_per_s: 0.05,
+                    kd_s: 0.05,
                 },
             })],
             increase: None,

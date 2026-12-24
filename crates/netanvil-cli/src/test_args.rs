@@ -1925,6 +1925,16 @@ mod tests {
         let rate = serde_json::to_value(read(new).unwrap().0.rate).unwrap();
         assert_eq!(rate["bounds"]["max_rps"], 77.0);
         assert_eq!(rate["warmup"]["duration"], "4s");
+        // Taken as gains of today, they would make another controller.
+        let old = r#"{"type": "Adaptive", "bounds": {"min_rps": 1, "max_rps": 77}, "constraints": [
+            {"type": "Setpoint", "id": "s", "metric": "LatencyP99", "target": 50,
+             "gains": {"kp": 0.1, "ki": 0.02, "kd": 0}}]}"#;
+        let error = format!("{:#}", read(old).err().unwrap());
+        assert!(error.contains("other units"), "{error}");
+        let new = old
+            .replace("\"ki\"", "\"ki_per_s\"")
+            .replace("\"kd\"", "\"kd_s\"");
+        assert!(read(&new).is_ok());
         let error = format!("{:#}", read(r#"{"Adaptive": 5}"#).err().unwrap());
         assert!(error.contains("missing field `type`"), "{error}");
     }

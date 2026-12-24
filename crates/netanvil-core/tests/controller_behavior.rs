@@ -390,7 +390,7 @@ fn setpoint_and_threshold_and_external_constraints_work_together() {
         "initial_rps": 1000.0,
         "constraints": [
             { "type": "Setpoint", "id": "pid", "metric": "LatencyP99", "target": 10.0,
-              "gains": { "kp": 0.3, "ki": 0.05 } },
+              "gains": { "kp": 0.3, "ki_per_s": 0.05 } },
             { "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0 },
             { "type": "Threshold", "id": "queue", "metric": { "name": "queue_depth" },
               "threshold": 1000.0 },
@@ -436,7 +436,7 @@ fn switching_to_another_constraint_is_smooth() {
         "constraints": [
             { "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 1.0 },
             { "type": "Setpoint", "id": "pid", "metric": "LatencyP99", "target": 50.0,
-              "gains": { "kp": 0.3, "ki": 0.05, "kd": 0.5 } },
+              "gains": { "kp": 0.3, "ki_per_s": 0.05, "kd_s": 0.5 } },
         ],
     }));
     ctrl.feed(15, &measured(30.0, 0.10));
@@ -458,7 +458,7 @@ fn rate_change_is_limited() {
         "initial_rps": 1000.0,
         "constraints": [
             { "type": "Setpoint", "id": "pid", "metric": "LatencyP99", "target": 1.0,
-              "gains": { "kp": 100.0, "ki": 100.0 }, "smoother": { "type": "None" } },
+              "gains": { "kp": 100.0, "ki_per_s": 100.0 }, "smoother": { "type": "None" } },
         ],
         "rate_change_limits": { "max_increase_pct": 0.2, "max_decrease_pct": 0.3 },
     }));
@@ -468,7 +468,10 @@ fn rate_change_is_limited() {
 
 #[test]
 fn only_automatic_gains_need_tuning() {
-    for (gains, tuning) in [(json!({}), 1.0), (json!({ "kp": 0.3, "ki": 0.05 }), 0.0)] {
+    for (gains, tuning) in [
+        (json!({}), 1.0),
+        (json!({ "kp": 0.3, "ki_per_s": 0.05 }), 0.0),
+    ] {
         let mut ctrl = Adaptive::new(json!({
             "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
             "initial_rps": 1000.0,

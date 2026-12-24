@@ -129,7 +129,7 @@ these three, and so are the means, but not the maxima.
 | Before | Now |
 |---|---|
 | `--rate-mode pid` with `--pid-metric M --pid-target V` | `--rate-mode adaptive --setpoint M=V`. The old form has been an error for a while |
-| `--pid-kp`, `--pid-ki`, `--pid-kd` | `--gains KP,KI,KD`. The units have changed, see netanvil-rate-control(7), so the old values must not be used again |
+| `--pid-kp`, `--pid-ki`, `--pid-kd` | `--gains KP,KI,KD`. The units have changed, so the old values must not be used again, see [Gains of a setpoint](#gains-of-a-setpoint) |
 | `--rate-mode ramp` | `--rate-mode adaptive`, which takes the same `--ramp-*` options |
 | `--pid-min-rps`, `--pid-max-rps`, `--pid-autotune-duration` | `--min-rps`, `--max-rps`, `--autotune-duration`. The old names still work |
 | `--pid-constraint` | `--limit`. The old name still works, and now has an effect |
@@ -252,6 +252,8 @@ thing. Now a field has the name of its option everywhere, and durations are text
 | `connection_policy` | `connections.connection_policy` | `connections.connection_policy` |
 | `"external_metrics_url": "http://a/load", "external_metrics_field": "cpu"` | the same | `"external_metrics": {"url": "http://a/load", "field": "cpu"}` |
 | `"duration": "30s"` | `"duration": {"secs": 30, "nanos": 0}` | `"duration": "30s"`, and so for all durations |
+| `"gains": {"kp": 1, "ki": 1, "kd": 0}` | the same | `"gains": {"kp": 1, "ki_per_s": 1, "kd_s": 0}`, with values in [other units](#gains-of-a-setpoint) |
+| `"tracking_gain": 0.5` | the same | Leave it out. There is no such setting any more |
 | `"rate": {"type": "Static", "rps": 5}` | `"rate": {"Static": {"rps": 5}}` | `"rate": {"type": "Static", "rps": 5}`, also in a file for `--rate-config` |
 
 - The old format is refused. The error shows the same test in the new one, without what
@@ -296,6 +298,32 @@ Apart from the names:
     needed, so the header can be left out. With a plugin, which generates the bodies,
     any number is accepted.
 - Leader and agents have to be of the same release.
+
+#### Gains of a setpoint
+
+The gains now belong to the *relative* error, `(target - value) / target`, and to
+seconds instead of control intervals. In JSON, their names say so: `kp`, `ki_per_s` and
+`kd_s`. JSON with `ki` or `kd` is refused, in a submitted test, in a file for
+`--rate-config` and for the action `set_gains` of a running test, and the error says why.
+
+- Gains in the JSON of a test or a file had no effect in 0.1.36: it tuned its own,
+  without a message. For the same behaviour, leave out `gains`.
+- `--pid-kp`, `--pid-ki` and `--pid-kd` of `test`, and `set_gains`, did have an effect.
+  The best replacement is to leave them out as well, or to start with `kp` = 0.05 and
+  `ki_per_s` = 0.005. There is no exact conversion, as the controller itself is another
+  one. For an old `ki` of 0, this comes close:
+
+  | Now | From the old values |
+  |---|---|
+  | `ki_per_s` | old `kp` * target / control interval in seconds |
+  | `kp` | old `kd` * target |
+  | `kd_s` | 0 |
+
+  The old `ki` has no counterpart. For example, `--pid-kp 0.001` with a target of 50 ms
+  and an interval of 3 s is about `ki_per_s` = 0.017.
+- Stored tests keep their controller. Those of 0.1.36 contain the automatic tuning
+  that was really used.
+- `GET /controller` shows the gains under the new names, too.
 
 ### Control APIs
 

@@ -252,6 +252,28 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
 }
 
 #[test]
+fn a_test_with_gains_in_the_old_units_is_refused() {
+    let (addr, state) = start_server();
+    let test = |gains: serde_json::Value| {
+        serde_json::json!({
+            "targets": ["http://localhost:9999"], "duration": "10s", "cores": 1,
+            "rate": {"type": "Adaptive", "bounds": {"min_rps": 1, "max_rps": 9},
+                "constraints": [{"type": "Setpoint", "id": "s", "metric": "LatencyP99",
+                    "target": 50, "gains": gains}]},
+        })
+    };
+    let old = test(serde_json::json!({"kp": 0.1, "ki": 0.02, "kd": 0}));
+    let (status, answer) = post(&addr, "/tests", &old.to_string());
+    let error = answer["error"].as_str().unwrap();
+    assert_eq!(status, 400);
+    assert!(error.contains("other units"), "{error}");
+    assert!(state.queue.list().is_empty());
+    let new = test(serde_json::json!({"kp": 0.1, "ki_per_s": 0.02, "kd_s": 0}));
+    let (status, answer) = post(&addr, "/tests", &new.to_string());
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[test]
 fn create_test_with_invalid_duration_returns_400() {
     let (addr, _) = start_server();
     let (status, body) = post(

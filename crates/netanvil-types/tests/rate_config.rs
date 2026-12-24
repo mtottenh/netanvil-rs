@@ -47,11 +47,11 @@ const NO_MORE: fn() -> Value = || json!({});
 fn manual_gains_stay_manual() {
     let manual = GainsConfig::Manual {
         kp: 0.3,
-        ki: 0.02,
-        kd: 0.1,
+        ki_per_s: 0.02,
+        kd_s: 0.1,
     };
     assert_eq!(
-        gains(json!({ "kp": 0.3, "ki": 0.02, "kd": 0.1 })).unwrap(),
+        gains(json!({ "kp": 0.3, "ki_per_s": 0.02, "kd_s": 0.1 })).unwrap(),
         manual
     );
     assert_eq!(
@@ -59,8 +59,8 @@ fn manual_gains_stay_manual() {
         manual
     );
     assert!(matches!(
-        gains(json!({ "kp": 0.3, "ki": 0.02 })).unwrap(),
-        GainsConfig::Manual { kd, .. } if kd == 0.0
+        gains(json!({ "kp": 0.3, "ki_per_s": 0.02 })).unwrap(),
+        GainsConfig::Manual { kd_s, .. } if kd_s == 0.0
     ));
 }
 
@@ -78,10 +78,10 @@ fn automatic_gains_have_defaults_and_round_trip() {
 #[test]
 fn unclear_gains_are_an_error() {
     for (config, message) in [
-        (json!({ "kp": 0.3 }), "`ki`"),
-        (json!({ "ki": 0.3 }), "`kp`"),
+        (json!({ "kp": 0.3 }), "`ki_per_s`"),
+        (json!({ "ki_per_s": 0.3 }), "`kp`"),
         (
-            json!({ "kp": 0.3, "ki": 0.1, "smoothing": 0.3 }),
+            json!({ "kp": 0.3, "ki_per_s": 0.1, "smoothing": 0.3 }),
             "not both",
         ),
         (json!({ "Kp": 0.3 }), "unknown field `Kp`"),
@@ -151,7 +151,7 @@ fn whole_configuration_round_trips() {
     let config = adaptive(
         json!([
             threshold(json!({ "threshold": 5.0, "persistence": 2 })),
-            setpoint(json!({ "gains": { "kp": 0.3, "ki": 0.02, "kd": 0.0 } })),
+            setpoint(json!({ "gains": { "kp": 0.3, "ki_per_s": 0.02, "kd_s": 0.0 } })),
             {
                 "type": "Threshold", "id": "base", "metric": { "name": "free", "direction": "LowerIsWorse" },
                 "threshold": 3.0,
@@ -249,10 +249,10 @@ fn invalid_values_are_reported_by_name() {
         ),
         (
             adaptive(
-                json!([setpoint(json!({ "gains": { "kp": 1.0, "ki": 0.0 } }))]),
+                json!([setpoint(json!({ "gains": { "kp": 1.0, "ki_per_s": 0.0 } }))]),
                 NO_MORE(),
             ),
-            "gains.ki",
+            "gains.ki_per_s",
         ),
         (
             adaptive(
@@ -411,10 +411,13 @@ fn every_setting_has_its_own_check() {
             s(json!({ "gains": { "smoothing": 1e-17 } })),
             "gains.smoothing",
         ),
-        (s(json!({ "gains": { "kp": -1.0, "ki": 0.1 } })), "gains.kp"),
         (
-            s(json!({ "gains": { "kp": 1.0, "ki": 0.1, "kd": -1.0 } })),
-            "gains.kd",
+            s(json!({ "gains": { "kp": -1.0, "ki_per_s": 0.1 } })),
+            "gains.kp",
+        ),
+        (
+            s(json!({ "gains": { "kp": 1.0, "ki_per_s": 0.1, "kd_s": -1.0 } })),
+            "gains.kd_s",
         ),
         (t(json!({ "self_caused_cap": 0.0 })), "self_caused_cap"),
         (t(json!({ "backoff": { "gentle": 1.0 } })), "backoff.gentle"),

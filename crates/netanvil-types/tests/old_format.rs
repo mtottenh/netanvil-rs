@@ -241,6 +241,76 @@ fn what_development_versions_have_stored_can_be_read() {
     assert_eq!(adaptive["tls_client"]["client_key"], "[not stored]");
 }
 
+/// An `Adaptive` rate with one setpoint, in both old forms.
+fn with_gains(gains: Value, more: Value) -> [Value; 2] {
+    let mut setpoint = json!({"type": "Setpoint", "id": "s", "metric": "LatencyP99",
+        "target": 50.0, "gains": gains});
+    let more = more.as_object().unwrap().clone();
+    setpoint.as_object_mut().unwrap().extend(more);
+    let fields = json!({"bounds": {"min_rps": 1.0, "max_rps": 9.0}, "constraints": [setpoint]});
+    let mut tagged = fields.clone();
+    tagged["type"] = "Adaptive".into();
+    [tagged, json!({"Adaptive": fields})]
+}
+
+fn gains_of(rate: &RateConfig) -> Value {
+    to_json(rate)["constraints"][0]["gains"].clone()
+}
+
+#[test]
+fn gains_that_were_stored_have_the_same_effect() {
+    let gains = json!({"kp": 0.1, "ki": 0.2, "kd": 0.3});
+    // As of development versions, which had the units of today.
+    for old in with_gains(gains.clone(), json!({})) {
+        let same = json!({"kp": 0.1, "ki_per_s": 0.2, "kd_s": 0.3});
+        assert_eq!(gains_of(&read_rate(&old).unwrap()), same);
+    }
+    // 0.1.36 has ignored them.
+    for old in with_gains(gains, json!({"tracking_gain": 0.5})) {
+        let auto = to_json(&GainsConfig::default());
+        assert_eq!(gains_of(&read_rate(&old).unwrap()), auto);
+    }
+}
+
+#[test]
+fn old_gains_in_a_request_are_never_taken_for_new_ones() {
+    let (stored, _) = written_by_0_1_36();
+    let new_test = to_json(&read("http", &stored["http"]["spec"]));
+    for (gains, more, noted) in [
+        (
+            json!({"kp": 0.1, "ki": 0.2, "kd": 0.3}),
+            json!({}),
+            "`ki_per_s`",
+        ),
+        (json!({"kp": 0.1, "ki": 0.2}), json!({}), "other units"),
+        (json!({"kp": 0.1, "kd": 0.2}), json!({}), "other units"),
+        (json!({}), json!({"tracking_gain": 0.5}), "`tracking_gain`"),
+    ] {
+        for old in with_gains(gains, more) {
+            let mut test = stored["http"]["spec"].clone();
+            test["rate"] = old.clone();
+            for (explanation, rate) in [
+                (explain_rate(&old).unwrap(), ""),
+                (explain_test(&test).unwrap(), "/rate"),
+            ] {
+                let (reason, new) = explanation.split_once(": {").unwrap();
+                assert!(reason.contains(noted), "{explanation}");
+                let new: Value = serde_json::from_str(&format!("{{{new}")).unwrap();
+                let rate = new.pointer(rate).unwrap();
+                let rate: RateConfig = serde_json::from_value(rate.clone()).unwrap();
+                assert_eq!(gains_of(&rate), to_json(&GainsConfig::default()));
+            }
+            // Everything else has its new name already.
+            let mut test = new_test.clone();
+            test["rate"] = old;
+            assert!(serde_json::from_value::<TestConfig>(test.clone()).is_err());
+            let explanation = explain_test(&test).unwrap();
+            assert!(explanation.contains(noted), "{explanation}");
+            assert!(!explanation.contains("0.1.36 and older"), "{explanation}");
+        }
+    }
+}
+
 /// They were only ever written by code between two releases.
 #[test]
 fn limits_of_plugins_in_milliseconds_can_be_read() {
@@ -493,13 +563,25 @@ fn fill_in(shown: &mut Value, original: &Value) {
     }
 }
 
+/// Manual gains cannot be taken over from a request.
+fn automatic_gains(rate: &mut Value) {
+    if let Some(constraints) = rate.get_mut("constraints").and_then(Value::as_array_mut) {
+        for constraint in constraints {
+            if constraint["gains"].get("kp").is_some() {
+                constraint["gains"] = to_json(&GainsConfig::default());
+            }
+        }
+    }
+}
+
 #[test]
 fn an_explanation_shows_the_same_test() {
     for (name, old) in all() {
         let explanation = explain_test(&old).unwrap_or_else(|| panic!("{name}"));
         let (_, shown) = explanation.split_once("current format: ").unwrap();
         let mut shown: Value = serde_json::from_str(shown).unwrap();
-        let original = to_json(&read(&name, &old));
+        let mut original = to_json(&read(&name, &old));
+        automatic_gains(&mut original["rate"]);
         fill_in(&mut shown, &original);
         let shown: TestConfig = serde_json::from_value(shown).unwrap();
         assert_eq!(to_json(&shown), original, "{name}");
@@ -509,6 +591,8 @@ fn an_explanation_shows_the_same_test() {
         let explanation = explain_rate(old).unwrap_or_else(|| panic!("{name}"));
         let (_, shown) = explanation.split_once("current format: ").unwrap();
         let shown: RateConfig = serde_json::from_str(shown).unwrap();
-        assert_eq!(to_json(&shown), to_json(&read_rate(old).unwrap()), "{name}");
+        let mut original = to_json(&read_rate(old).unwrap());
+        automatic_gains(&mut original);
+        assert_eq!(to_json(&shown), original, "{name}");
     }
 }

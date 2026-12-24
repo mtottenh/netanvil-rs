@@ -111,16 +111,31 @@ impl Threads {
     ) -> Result<()> {
         let mut deadline = Instant::now() + drain_timeout + self.exit_grace;
         self.give_up_at = Some(deadline);
+        // Say so if threads do not abort soon. Nobody else tells the user why the
+        // test goes on.
+        let mut notice_at = None;
         while self.running > 0 {
-            match self.wait(deadline, commands) {
+            let until = notice_at.map_or(deadline, |at: Instant| at.min(deadline));
+            match self.wait(until, commands) {
                 Wake::Exited(exit) => exit_result(&exit)?,
                 Wake::Command(Ok(command)) => {
                     if is_abort(command) {
                         deadline = deadline.min(Instant::now() + self.exit_grace);
                         self.give_up_at = Some(deadline);
+                        notice_at = Some(Instant::now() + Duration::from_secs(1));
                     }
                 }
                 Wake::Command(Err(_)) => commands = None,
+                Wake::Timeout if until < deadline => {
+                    notice_at = None;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    tracing::warn!(
+                        count = self.running,
+                        "threads have not stopped yet, probably because of a plugin; \
+                         waiting for up to {} seconds more",
+                        left.as_secs_f64().ceil()
+                    );
+                }
                 Wake::Timeout => break,
             }
         }

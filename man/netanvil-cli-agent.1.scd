@@ -22,7 +22,8 @@ time and refuses commands of anybody but the leader that started it, except for
 *POST /stop*. If it hears nothing from that leader for 10.5 seconds, or for
 5 with a control interval of 1 second, it ends the test. As after *POST /stop*,
 it still waits for requests in flight until the drain timeout of the test, and is not free
-before that. *POST /stop* during that time ends the test at once.
+before that. *POST /stop* during that time ends the test at once, unless a call of its
+plugin does not return: then it waits for the time limits of the plugin.
 
 Whoever controls an agent can run code and generate load on its machine. An
 agent without credentials therefore only accepts connections from its own

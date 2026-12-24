@@ -150,7 +150,14 @@ Three mistakes that are easy to make:
 
 To run it on [agents](#distributed-mode), use `leader` with the same options. The
 script only has to exist where the leader runs, but the URL has to be reachable
-from the agents. To try it on one machine, start an agent in another terminal:
+from the agents. To try it on one machine, make certificates for it, unless you have
+done that before. In a cluster, [the machines need others](../README.md):
+
+```sh
+netanvil-cli certs init
+```
+
+Start an agent in another terminal:
 
 ```sh
 netanvil-cli agent --listen 127.0.0.1:9090

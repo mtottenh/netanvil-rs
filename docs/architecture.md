@@ -736,7 +736,8 @@ Readers then return all batches before that and report an error at the end.
 
 ## Control API
 
-There are two axum-based HTTP servers:
+There are three HTTP servers (axum) with an API. They and the ports below are run by
+`netanvil-serve`, and all clients but those of the health port need a certificate:
 
 **Standalone control server** (`netanvil-api`) — started with `--api-port`
 during a local test. Exposes live metrics, mid-test rate changes, target/header updates, and signal
@@ -755,9 +756,22 @@ abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
 
+**Leader daemon** (`netanvil-distributed`) — started with `netanvil-cli leader-server`.
+Queues tests, runs them on agents and stores the results. Its API is about many
+tests, so its paths have the ID of one (`/tests/{id}/hold`), and there are no
+endpoints for targets and headers.
+
+Besides, there can be ports with less on them:
+
+- *metrics* (`--metrics-port` of `agent`, `leader` and `leader-server`): only
+  `GET /metrics/prometheus` and the like, so that whoever scrapes them needs no
+  access to the API. `leader` has no other port.
+- *health* (`--health-listen` of `agent` and `leader-server`): only `GET /health`, over
+  plain HTTP and for everybody, for load balancers and Kubernetes.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
-server only says which test they are about (`trait Controls`), so they behave the
-same in both:
+server of a single test only says which one they are about (`trait Controls`), so they
+behave the same at a local test and at an agent:
 
 | Endpoint | Effect |
 |----------|--------|

@@ -232,8 +232,10 @@ impl AgentAccess {
         );
         if tls.is_some() && self.trusted_san.is_empty() {
             tracing::warn!(
-                "every certificate of the CA can control this agent, maybe also those of \
-                 other agents: name the leader with --trusted-san"
+                "every client with a certificate of the CA can control this agent. If \
+                 'netanvil-cli certs init' has made the CA, these are only leaders. With one from \
+                 elsewhere, also if it was taken over with --ca, name the leader with \
+                 --trusted-san or make a new CA"
             );
         }
         Ok(Access {

@@ -10,11 +10,13 @@
 //! - [`Routes`] says which role each route needs. That is the highest one unless
 //!   it is stated otherwise.
 //! - [`Service`] accepts connections and applies the limits.
+//! - A [`Mark`] in a certificate says who its owner is.
 
 mod access;
 mod guard;
 mod identity;
 mod limits;
+mod mark;
 mod server;
 #[cfg(test)]
 mod tests;
@@ -22,5 +24,6 @@ mod token;
 
 pub use access::{is_loopback, listen_for_metrics, Access, Role};
 pub use guard::MAX_BODY_BYTES;
+pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use server::{Route, Routes, Service};
 pub use token::Token;

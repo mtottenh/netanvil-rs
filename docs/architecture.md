@@ -41,6 +41,12 @@ for development, but production performance requires Linux).
 compio is thread-per-core: each I/O worker runs its own event loop on a pinned
 core. Tasks are `!Send`, so per-core state uses `Rc<RefCell<...>>` instead of
 `Arc<Mutex<...>>`. Cross-core communication goes through `flume` channels.
+A worker must not use compio's own pool of blocking threads (`spawn_blocking`,
+files, `ToSocketAddrsAsync`): its driver can miss that such a call has finished,
+and then sleeps until something else happens. A channel always wakes the worker.
+In a debug build the workers have no such threads, and compio panics when it wants
+one, so the tests find any use. A release build keeps them for old kernels, on
+which compio needs them for operations that io_uring does not have there.
 
 For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
 on compio sockets. It opens and pools the connections itself: that way each
@@ -49,7 +55,9 @@ took and which of them failed, and connection limits and policies are exact. TLS
 is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
 nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
 certificates and trusted roots are loaded once, when the test is prepared.
-Requests that need the same host name at the same time share one lookup. HTTP/1.1 connections carry one request at a time and are reused most
+Requests that need the same host name at the same time share one lookup, which
+runs on a thread of the executor's own and reports back through a `flume`
+channel. HTTP/1.1 connections carry one request at a time and are reused most
 recently used first. All HTTP/2 requests of a core to one target share one
 connection.
 
@@ -741,13 +749,46 @@ not trust each other.
 and the leader that of the agent, including its name. Without `--trusted-san`
 every certificate of the CA gives control, so an agent that was taken over could
 control the others, unless its certificate is for servers only (extended key
-usage), like those of `scripts/gen-certs.sh`. The agent warns about that. The API
-of the leader is new in this respect and requires `--api-trusted-san`.
+usage), like those of `netanvil-cli certs` and `scripts/gen-certs.sh`. The agent
+warns about that. The API of the leader is new in this respect and requires
+`--api-trusted-san`.
 
 A trusted name is compared with the host names (without regard to case) and IP
 addresses among the subject alternative names of the certificate. There are no
 wildcards. Names of other kinds, like e-mail addresses and URIs, do not count,
 because a CA may check them less strictly.
+
+**Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
+one machine. Every other machine makes its own key and sends a request, so that no
+key has to be copied. Only the public key and the addresses come from the request,
+and whoever signs it is shown both. What the certificate is good for, and for how
+long, follows from its kind, `agent` or `leader`, which has to be given then. This
+life can be shortened but not extended, because a certificate cannot be taken back.
+The CA of a try-out can only vouch for servers on its own machine: its certificate
+has name constraints, and as they are critical, a client that does not know them has
+to refuse it. New files are for their owner only and never replace others. The key
+of a CA is refused if others can read it. Each certificate also has a mark with its
+kind and name, such as `netanvil:leader:NAME`. The services do not look at it: what
+counts for them is described above.
+
+`init --ca` goes on with a CA from elsewhere. What that has signed before stays
+valid, and nothing here knows about it: agents without `--trusted-san` obey
+everybody who has a certificate of this CA that is not for servers only. The command
+says so, and recommends a new CA unless the old one has only signed for leaders and
+for agents, and the certificates of the agents say that they are for servers.
+`openssl x509 -noout -ext extendedKeyUsage -in agent.crt` shows it. `init --ca`
+refuses a CA that `init` has made, because its list of revoked certificates and the
+copies of all signed ones would be missing in the new directory.
+
+**Login.** With the crate `netanvil-login`, people and programs prove who they are
+and get a certificate for a short time. No service uses it yet. A `Method` only
+finds out who somebody is, such as the owner of an SSH key, and its types have no
+words for what they may do. The `Issuer` does the rest in the same way for all
+methods: it looks for the proof in the list of users and takes name, role and end
+date from there. If a login cannot be recorded, there is no certificate. A method can
+need several messages, but every login ends after 15 minutes. The CA for these
+certificates is not that of the cluster, and agents do not trust it. So its key can be
+on a machine that many people reach.
 
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what
@@ -1224,6 +1265,10 @@ netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, authenticate and limit clients.
+netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
+                        requests, lifetimes, files.
+netanvil-login          Login at a leader: list of users, proofs of identity behind
+                        a trait, certificates for a short time. Not used yet.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits).
@@ -1245,6 +1290,8 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `types`, `topology`, `serve` | nothing |
 | `sampling`, `metrics`, `events` | `types` |
 | `proto` | `types`, `metrics` |
+| `certs` | `serve` |
+| `login` | `certs`, `serve` |
 | `net` | `types`, `sampling` |
 | `core` | `types`, `metrics`, `topology` |
 | `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
@@ -1256,7 +1303,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `api` | `types`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `proto`, `serve`, `api`, `runner`, `agent`, `distributed` |
+| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used
@@ -1266,12 +1313,14 @@ by a single crate: a second one that wants it has to add a row.
 |---|---|
 | `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
-| `flume` | `core`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
-| `rustls` | `http`, `serve`, `proto`, `cli` |
+| `rustls` | `http`, `serve`, `certs`, `proto`, `cli` |
+| `x509-parser` | `serve`, `certs` |
+| `ring`, `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 
@@ -1309,6 +1358,8 @@ layer:
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`
 - New transport between leader and agents → `impl NodeClient`
+- Another proof of identity at login → `impl Method` for the leader and
+  `impl Prover` for the client. It says who somebody is, never what they may do
 
 ## Design decisions
 

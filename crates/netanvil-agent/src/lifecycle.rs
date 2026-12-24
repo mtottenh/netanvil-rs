@@ -72,6 +72,8 @@ pub(crate) struct Test {
     abandoned_because: Option<String>,
     /// The engine was told to stop.
     stopping: bool,
+    /// Somebody at this node has asked for that, before the end or after.
+    asked_to_stop: bool,
     /// Limits of this machine that matter for the test.
     pub warnings: Vec<String>,
     /// Present once finished.
@@ -231,16 +233,22 @@ impl Test {
     }
 
     /// End the test for somebody at this node, who may do so whoever has started
-    /// it. If it is ending already, it does not wait for the requests in flight
-    /// any longer. A leader may just repeat a command whose answer was lost, so
-    /// it does not get that from [`stop`](Self::stop).
+    /// it. The second time, it does not wait for the requests in flight any
+    /// longer. A leader may just repeat a command whose answer was lost, so it
+    /// does not get that from [`stop`](Self::stop).
+    ///
+    /// The first time has no effect on a test that is ending already: whoever
+    /// asked could not know that, and does not want to spoil its result.
     pub fn stop_locally(&mut self) {
-        let ends_already = self.is_ending();
+        let is_second = std::mem::replace(&mut self.asked_to_stop, true);
+        if self.is_ending() && !is_second {
+            return;
+        }
         match self.owner {
             Some(_) => self.abandon("stopped through the agent's own API"),
             None => self.stop(),
         }
-        if ends_already {
+        if is_second {
             let _ = self.commands.send(WorkerCommand::StopNow);
         }
     }
@@ -498,6 +506,7 @@ impl Agent {
                 progress: progress.clone(),
                 abandoned_because: None,
                 stopping: false,
+                asked_to_stop: false,
                 warnings: Vec::new(),
                 outcome: None,
             });

@@ -523,6 +523,62 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
     assert_eq!(delete(&addr, &path).0, 409);
 }
 
+/// As for a test on one node. The load ends by itself, or because the test is
+/// cancelled, and then the agent waits for the last requests.
+#[test]
+fn a_test_that_is_ending_takes_no_more_commands() {
+    let addr = start_leader_and_agent();
+    let server = recording::http_after(Duration::from_secs(3));
+    for (duration, is_cancelled) in [("1s", false), ("300s", true)] {
+        let spec = format!(
+            r#"{{"targets": ["http://{}/"], "duration": "{duration}", "num_cores": 1,
+                "rate": {{"type": "Static", "rps": 20}}}}"#,
+            server.addr
+        );
+        let before = server.requests().len();
+        let (_, created) = post(&addr, "/tests", &spec);
+        let id = created["test"]["id"].as_str().unwrap().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        while server.requests().len() == before {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hold = format!("/tests/{id}/hold");
+        let put_hold = || http_request(&addr, "PUT", &hold, Some(r#"{"rps": 20}"#));
+        if is_cancelled {
+            assert_eq!(put_hold().0, 200);
+            assert_eq!(delete(&addr, &format!("/tests/{id}")).0, 200);
+        } else {
+            while put_hold().0 == 200 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for (method, path, body) in [
+            ("PUT", "rate", r#"{"rps": 5}"#),
+            ("PUT", "hold", r#"{"rps": 5}"#),
+            ("DELETE", "hold", ""),
+            ("PUT", "signal", r#"{"name": "load", "value": 1}"#),
+            ("GET", "controller", ""),
+            ("PUT", "controller", r#"{"action": "a"}"#),
+        ] {
+            let body = Some(body).filter(|body| !body.is_empty());
+            let path = format!("/tests/{id}/{path}");
+            let (status, reply) = http_request(&addr, method, &path, body);
+            assert_eq!(status, 409, "{method} {path}: {reply}");
+            assert!(reply.contains("ending"), "{method} {path}: {reply}");
+        }
+        let (_, test) = get(&addr, &format!("/tests/{id}"));
+        assert_eq!(test["status"], "running", "it has to wait for its requests");
+        let expected = if is_cancelled {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        wait_for_status(&addr, &id, expected);
+    }
+}
+
 /// As a list of numbers, this plugin would need more than 8 MB.
 #[test]
 fn a_test_with_a_large_plugin_is_accepted() {

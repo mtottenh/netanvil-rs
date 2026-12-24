@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 
 use netanvil_core::WorkerCommand;
+use netanvil_proto::TestStatus;
 use netanvil_serve::{Access, Permission, Port, Refused, Route, Routes, Service};
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
@@ -31,21 +32,42 @@ impl Controls for ControlState {
         self.0.shown.clone()
     }
 
+    fn status(&self) -> TestStatus {
+        let mut status = self.0.shown.get_status();
+        if status.state.is_empty() {
+            // The server exists only while the test runs, or is about to. There
+            // are no numbers until the first control interval is over.
+            status.state = "running".into();
+        }
+        status
+    }
+
     fn stop(&self) -> Result<(), Refused> {
-        self.0.send(match self.0.shown.set_ending() {
-            false => WorkerCommand::Stop,
-            true => WorkerCommand::StopNow,
+        // The first one has no effect if the test has just come to its end.
+        self.0.send(match self.0.shown.ask_to_stop() {
+            true => WorkerCommand::Stop,
+            false => WorkerCommand::StopNow,
         })
     }
+}
+
+/// What the test has to be given for the control API to work. Whoever runs the
+/// test takes this apart and hands over every part.
+#[must_use = "without all of this, requests are accepted that have no effect"]
+pub struct TestSide {
+    /// What clients want from the coordinator.
+    pub commands: flume::Receiver<WorkerCommand>,
+    /// To be called when the test sends no more requests.
+    pub on_drain: Box<dyn FnOnce() + Send>,
+    /// The signals that clients have pushed and that are still current.
+    pub pushed_signals: Box<dyn FnMut() -> Vec<(String, f64)> + Send>,
 }
 
 /// HTTP control server for a running load test.
 ///
 /// Runs on a background `std::thread` using a single-threaded tokio runtime
-/// with axum. Communicates with the coordinator via:
-/// - `flume::Sender<WorkerCommand>` for injecting commands
-/// - `SharedState` (Arc<Mutex>) for reading live metrics. Whoever runs the test
-///   has to say when it sends no more requests, see [`SharedState::set_ending`].
+/// with axum. Communicates with the coordinator through [`TestSide`], and through
+/// `SharedState` for reading live metrics.
 pub struct ControlServer {
     service: Service,
     shared_state: SharedState,
@@ -61,13 +83,21 @@ impl ControlServer {
         bind_addr: &str,
         access: Access,
         shared_state: SharedState,
-        command_tx: flume::Sender<WorkerCommand>,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
-            service: Service::bind(Port::Api, bind_addr, access)?,
+    ) -> std::io::Result<(Self, TestSide)> {
+        let service = Service::bind(Port::Api, bind_addr, access)?;
+        let (command_tx, commands) = flume::unbounded();
+        let (ending, signals) = (shared_state.clone(), shared_state.clone());
+        let test = TestSide {
+            commands,
+            on_drain: Box::new(move || ending.set_ending()),
+            pushed_signals: Box::new(move || signals.pushed_signals()),
+        };
+        let server = Self {
+            service,
             shared_state,
             command_tx,
-        })
+        };
+        Ok((server, test))
     }
 
     /// The address that the server listens on.

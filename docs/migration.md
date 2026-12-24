@@ -204,14 +204,20 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | A change of a test that waits for its last requests: `PUT /hold`, `PUT /rate`, `DELETE /hold`, `PUT /targets`, `PUT /headers`, `PUT /signal` | 200, without effect | 409 |
 | `GET` and `PUT /controller` during that time | 500 after a moment | 409 |
 | `GET /status` during that time | `running` | `draining` |
-| The first `POST /stop` during that time, with `test --api-port` | No effect, the second one ended the test | Ends the test at once |
+| `GET /status` before the first control interval is over | An empty state | `running`, or `starting` while an agent prepares the test |
+| The first `POST /stop` to an agent during that time | Ended the test at once, without waiting | No effect, only a second one ends the test at once. That is also so with `test --api-port` |
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
+| The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
 
-A script that waits for the end of a test with `GET /status` should wait until the
-state is neither `running` nor `draining`. An agent shows `completed` for only 5
-seconds. Messages about missing fields of a body have other words.
+A script that waits for the end of a test with `GET /status` should go on waiting
+while the state is `starting`, `running` or `draining`, and not wait for `completed`:
+an agent shows that for only 5 seconds, and not after a test that has failed. `GET
+/test/result` of an agent answers 404 until the test is over, and has the result as
+soon as the state is no longer `draining`. With `test --api-port`, there is no answer
+any more when the test is over. Messages about missing fields of a body have other
+words.
 
 ### Programs that use the Rust crates
 
@@ -234,6 +240,8 @@ These no longer compile:
 - How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.
+- `ControlServer::new` makes the channel for commands itself, and also returns a
+  `TestSide`: what the test has to be given. The test has to call its `on_drain`.
 - `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
   is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
   `netanvil_api::control`.

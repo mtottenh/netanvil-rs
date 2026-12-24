@@ -874,40 +874,54 @@ fn a_test_that_does_not_start_leaves_no_files() {
     assert!(error.to_string().contains("nobody waits"), "{error}");
     assert_eq!(left(), (0, false));
 
-    // A trace that was there before is not this test's to remove.
+    // A trace that was there before is not this test's to remove or to change.
     std::fs::write(dir.path().join("trace"), "old").unwrap();
     let (gate, closed) = flume::bounded(1);
     drop(gate);
     run(test, Hooks::new().start_gate(closed)).unwrap_err();
     assert_eq!(left(), (0, true));
+    assert_eq!(std::fs::read(dir.path().join("trace")).unwrap(), b"old");
     assert!(server.requests().is_empty());
 }
 
-/// Also one that has sent nothing.
+/// Also one that has sent nothing. A control trace from before is emptied then.
 #[test]
 fn a_test_that_is_stopped_after_its_start_keeps_its_log() {
     let _alone = alone();
     let server = recording::http();
-    let dir = tempfile::tempdir().unwrap();
-    let test = TestConfig {
-        duration: Duration::from_secs(60),
-        event_log: Some(EventLogOutput {
-            output_dir: dir.path().to_str().unwrap().into(),
-            sample_rate: 1.0,
-        }),
-        ..config(&[url(&server, "http")], None)
-    };
-    let permit = SendPermit::unlimited();
-    permit.allow_requests(0);
-    // Stopped by its first tick, which shows that it has started.
-    let (commands, received) = flume::unbounded();
-    let hooks = Hooks::new()
-        .send_permit(permit)
-        .commands(received)
-        .on_window(move |_, _| drop(commands.send(WorkerCommand::StopNow)));
-    run(test, hooks).unwrap();
-    assert!(dir.path().join("events_core_0.arrow").is_file());
-    assert!(server.requests().is_empty());
+    for old_trace in [None, Some("left over\n".repeat(1000))] {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("trace");
+        if let Some(old) = &old_trace {
+            std::fs::write(&trace, old).unwrap();
+        }
+        let test = TestConfig {
+            duration: Duration::from_secs(60),
+            rate: serde_json::from_str(
+                r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+            )
+            .unwrap(),
+            control_trace: Some(trace.to_str().unwrap().into()),
+            event_log: Some(EventLogOutput {
+                output_dir: dir.path().to_str().unwrap().into(),
+                sample_rate: 1.0,
+            }),
+            ..config(&[url(&server, "http")], None)
+        };
+        let permit = SendPermit::unlimited();
+        permit.allow_requests(0);
+        // Stopped by its first tick, which shows that it has started.
+        let (commands, received) = flume::unbounded();
+        let hooks = Hooks::new()
+            .send_permit(permit)
+            .commands(received)
+            .on_window(move |_, _| drop(commands.send(WorkerCommand::StopNow)));
+        run(test, hooks).unwrap();
+        assert!(dir.path().join("events_core_0.arrow").is_file());
+        let written = std::fs::read_to_string(&trace).unwrap();
+        assert!(!written.contains("left over"), "{written}");
+        assert!(server.requests().is_empty());
+    }
 }
 
 /// Without the warmup, the log has the requests of the result.

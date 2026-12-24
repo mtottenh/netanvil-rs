@@ -459,7 +459,8 @@ fn a_test_that_was_never_started_leaves_no_files() {
     };
     let left = || std::fs::read_dir(dir.path()).unwrap().count();
 
-    let lease = Duration::from_millis(1500);
+    // Long enough to look at the files before it runs out.
+    let lease = Duration::from_secs(5);
     assert_eq!(agent.prepare("lapsed", lease, &test), None);
     agent.await_phase("lapsed", TestPhase::Ready);
     assert_eq!(left(), 2);

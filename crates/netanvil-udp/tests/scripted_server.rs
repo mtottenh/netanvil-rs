@@ -43,6 +43,10 @@ impl Server {
     }
 }
 
+/// Clients send from 127.0.0.1. So a server at this address never gets a late reply
+/// to a client that is gone, although it may have got the port of that client.
+const ANY_PORT: &str = "127.0.0.2:0";
+
 /// Call `handler` with each datagram and its index.
 fn serve_on(
     bind: &str,
@@ -68,7 +72,7 @@ fn serve_on(
 }
 
 fn serve(handler: impl FnMut(&UdpSocket, SocketAddr, &[u8], usize) + Send + 'static) -> Server {
-    serve_on("127.0.0.1:0", handler)
+    serve_on(ANY_PORT, handler)
 }
 
 fn echo_server() -> Server {
@@ -91,7 +95,7 @@ struct DeadPort {
 }
 
 fn dead_port() -> DeadPort {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = UdpSocket::bind(ANY_PORT).unwrap();
     socket.connect("127.0.0.1:9").unwrap();
     DeadPort {
         addr: socket.local_addr().unwrap(),
@@ -1212,7 +1216,9 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
     });
     let executor = UdpExecutor::with_config(UdpConfig {
         request_timeout: Duration::from_secs(60),
-        loss_timeout: Duration::from_millis(300),
+        // Requests that test whether the server is back are sent at least a
+        // sixteenth of this apart.
+        loss_timeout: Duration::from_secs(1),
         max_sockets: SOCKETS,
         ..Default::default()
     });
@@ -1243,7 +1249,7 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
     });
     assert_eq!(answered + not_sent.count(), 100);
     // Some are sent one by one to find out whether the server is back, usually one
-    // to three. If this machine is slow to answer them, it can be a few more.
+    // or two. If this machine is slow to answer them, it can be a few more.
     assert!((1..SOCKETS).contains(&answered), "{answered} sent");
     // Later ones are sent as usual.
     for _ in 0..50 {

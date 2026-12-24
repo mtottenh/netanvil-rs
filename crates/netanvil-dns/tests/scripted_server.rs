@@ -15,6 +15,10 @@ use netanvil_types::{
     RequestExecutor,
 };
 
+/// Clients send from 127.0.0.1. So a server at this address never gets a late reply
+/// to a client that is gone, although it may have got the port of that client.
+const ANY_PORT: &str = "127.0.0.2:0";
+
 /// Answer each query with what `respond` makes of it.
 fn serve_on(bind: &str, respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) -> SocketAddr {
     serve_socket(UdpSocket::bind(bind).unwrap(), respond)
@@ -36,7 +40,7 @@ fn serve_socket(
 }
 
 fn serve(respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) -> SocketAddr {
-    serve_on("127.0.0.1:0", respond)
+    serve_on(ANY_PORT, respond)
 }
 
 /// Turn a query into an empty response with this RCODE.
@@ -137,7 +141,7 @@ async fn response_to_another_query_is_not_accepted() {
 
 #[compio::test]
 async fn stray_datagrams_do_not_fail_the_query() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = UdpSocket::bind(ANY_PORT).unwrap();
     let addr = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0; 4096];
@@ -161,7 +165,7 @@ async fn stray_datagrams_do_not_fail_the_query() {
 fn same_port<T>(bind_tcp: impl Fn(SocketAddr) -> io::Result<T>) -> (UdpSocket, T) {
     // Any connection on this machine may use that port. Then try another one.
     for _ in 0..1000 {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind(ANY_PORT).unwrap();
         match bind_tcp(udp.local_addr().unwrap()) {
             Ok(tcp) => return (udp, tcp),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
@@ -249,7 +253,7 @@ async fn failed_tcp_retry_is_an_error() {
 async fn closed_port_is_reported_at_once() {
     // Connected elsewhere, the socket keeps the port reserved but does not
     // accept datagrams from us.
-    let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let reserved = UdpSocket::bind(ANY_PORT).unwrap();
     reserved.connect("127.0.0.1:9").unwrap();
     let addr = reserved.local_addr().unwrap();
     let r = run(DnsConfig::default(), &spec(addr)).await;
@@ -286,7 +290,7 @@ async fn ipv6_server() {
 #[compio::test]
 async fn unanswered_query_makes_room_for_others() {
     for (max_sockets, max_in_flight) in [(2, None), (0, Some(2))] {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind(ANY_PORT).unwrap();
         let server = socket.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut buf = [0; 512];
@@ -339,7 +343,7 @@ async fn unanswered_query_makes_room_for_others() {
 
 /// Answers all but the first `mute` queries, each `delay` after it arrived.
 fn slow_server(delay: Duration, mute: usize) -> (SocketAddr, Arc<AtomicUsize>) {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = UdpSocket::bind(ANY_PORT).unwrap();
     let addr = socket.local_addr().unwrap();
     let received = Arc::new(AtomicUsize::new(0));
     let count = received.clone();
@@ -370,7 +374,7 @@ fn delayed_server(
     accepted: usize,
     delay: impl Fn(usize) -> Option<u64> + Send + 'static,
 ) -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = UdpSocket::bind(ANY_PORT).unwrap();
     let addr = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0; 512];
@@ -566,7 +570,9 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
     });
     let executor = DnsExecutor::with_config(DnsConfig {
         request_timeout: Duration::from_secs(60),
-        loss_timeout: Duration::from_millis(300),
+        // Requests that test whether the server is back are sent at least a
+        // sixteenth of this apart.
+        loss_timeout: Duration::from_secs(1),
         max_sockets: SOCKETS,
         ..Default::default()
     });
@@ -594,7 +600,7 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
     let not_sent = results.iter().filter(|r| pool_exhausted(r)).count();
     assert_eq!(answered + not_sent, 100);
     // Some are sent one by one to find out whether the server is back, usually one
-    // to three. If this machine is slow to answer them, it can be a few more.
+    // or two. If this machine is slow to answer them, it can be a few more.
     assert!((1..SOCKETS).contains(&answered), "{answered} sent");
     let r = run_with(&executor, &spec).await;
     assert!(r.error.is_none(), "{r:?}");

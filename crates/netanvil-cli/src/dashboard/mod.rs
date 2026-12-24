@@ -1,4 +1,4 @@
-//! `--dashboard`: connects the view of a test with whatever runs the test.
+//! `--dashboard` and `watch`: connect the view of a test with whatever runs the test.
 //!
 //! The view itself is in `netanvil-dashboard`. It has a thread of its own, which takes
 //! what is new and passes on what somebody wants. A test never waits for it.
@@ -29,15 +29,15 @@ pub struct View {
 type IsOpen = Arc<AtomicBool>;
 
 impl View {
-    /// Show it. If that is not possible, the log says why, and the test runs all the
-    /// same. `ends` are the signals that end this program as they do without the view.
+    /// Show it. The error says why that is not possible. `ends` are the signals that end
+    /// this program as they do without the view.
     fn show(
         about: About,
         ctrl_c: CtrlC,
         ends: &[i32],
         is_open: IsOpen,
         source: impl Source,
-    ) -> Option<Self> {
+    ) -> Result<Self, String> {
         let setup = Setup {
             about,
             look: Look::detect(),
@@ -45,13 +45,7 @@ impl View {
             ends: ends.into(),
             on_panic: Box::new(|text| tracing::error!("{text}")),
         };
-        match Dashboard::start(setup, source) {
-            Ok(dashboard) => Some(Self { dashboard, is_open }),
-            Err(why) => {
-                tracing::warn!("no dashboard, only the usual output: {why}");
-                None
-            }
-        }
+        Dashboard::start(setup, source).map(|dashboard| Self { dashboard, is_open })
     }
 
     pub fn is_open(&self) -> bool {
@@ -64,9 +58,16 @@ impl View {
     }
 }
 
+/// The test runs all the same if there is no view.
+fn without_view(why: &str) {
+    tracing::warn!("no dashboard, only the usual output: {why}");
+}
+
 /// What this program says while the view is there.
 struct Output {
     log: Arc<Log>,
+    /// What each line begins with, if the test is not in this program.
+    sign: &'static str,
     /// Number of the latest line that the view has.
     last: u64,
     is_open: IsOpen,
@@ -80,6 +81,7 @@ impl Output {
             // The terminal has everything until now.
             last: log.last(),
             log,
+            sign: "",
             is_open: Arc::new(AtomicBool::new(true)),
             is_ending: false,
         }
@@ -105,7 +107,8 @@ impl Output {
             app.model
                 .write(note(format!("({missing} lines are missing here)")), now);
         }
-        for line in lines {
+        for mut line in lines {
+            line.text.insert_str(0, self.sign);
             app.model.write(line, now);
         }
         true

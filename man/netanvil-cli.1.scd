@@ -17,13 +17,13 @@ rate control (static, step, adaptive constraint arbitration), plugin
 runtimes (Lua, Rhai, WASM, JavaScript), and distributed execution across multiple
 agent nodes.
 
-Four operational modes are exposed as subcommands:
+These subcommands run tests:
 
 - *test* runs a single-node load test from the local machine.
 - *agent* runs the node as a remotely controllable worker for a distributed test.
 - *leader* drives a one-shot distributed test across a fleet of agents.
 - *leader-server* runs a persistent leader daemon with an HTTP API and result
-  queue, suitable for deployment as a systemd service.
+  queue, suitable for deployment as a systemd service. *watch* shows its tests.
 
 # COMMANDS
 
@@ -40,6 +40,10 @@ Four operational modes are exposed as subcommands:
 *leader-server*
 	Run a persistent HTTP-API-driven leader daemon.
 	See *netanvil-cli-leader-server*(1).
+
+*watch*
+	Show a test of a leader daemon on the whole terminal, from any machine.
+	See *netanvil-cli-watch*(1).
 
 *certs*
 	Make the certificates that agents, leaders, APIs and all their clients need.
@@ -224,8 +228,9 @@ Distributed test across three agents:
 # SEE ALSO
 
 *netanvil-cli-test*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1), *netanvil-dashboard*(7),
-*netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)
+*netanvil-cli-leader-server*(1), *netanvil-cli-watch*(1), *netanvil-cli-certs*(1),
+*netanvil-dashboard*(7), *netanvil-rate-control*(7), *netanvil-protocols*(7),
+*netanvil-test-server*(1)
 
 Project: https://github.com/mtottenh/netanvil-rs
 

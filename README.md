@@ -199,6 +199,13 @@ curl --cacert ca.crt --cert operator.crt --key operator.key \
   -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"type":"Static","rps":5000}}'
 ```
 
+To see the running test, or the next one, on the terminal of any machine with such a
+certificate, down to the threads and logs of each agent:
+
+```sh
+netanvil-cli watch --leader leader:8080
+```
+
 The server queues tests and runs them sequentially. While a test is running you
 can poll progress, push external signals, freeze/release the rate, or update
 controller parameters through the REST API. See `GET /tests/{id}/metrics` for
@@ -211,6 +218,7 @@ Key API endpoints:
 | `/tests` | POST | Enqueue a new test |
 | `/tests` | GET | List tests (filter by status) |
 | `/tests/{id}` | GET | Test info and live progress |
+| `/tests/{id}/live` | GET | What `netanvil-cli watch` shows: the test, its agents and their threads and logs |
 | `/tests/{id}` | DELETE | Cancel a running test |
 | `/tests/{id}/result` | GET | Final aggregated result |
 | `/tests/{id}/hold` | PUT | Freeze rate at a given RPS |

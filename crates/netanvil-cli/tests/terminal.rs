@@ -634,3 +634,197 @@ fn sigterm_lets_a_leader_write_its_result() {
     let error = &result.json()["error"];
     assert_eq!(error, "the test was stopped by a signal");
 }
+
+/// A leader with an API, and whoever uses that.
+struct Daemon {
+    running: Running,
+    addr: String,
+    operator: reqwest::blocking::Client,
+    _results: tempfile::TempDir,
+}
+
+impl Daemon {
+    fn start(agents: &str) -> Self {
+        let results = tempfile::tempdir().unwrap();
+        let dir = results.path().display();
+        let args = format!("--workers {agents} --results-dir {dir} --listen 127.0.0.1:0");
+        let running = Running::start(&mut cli(&format!("leader-server {args}")));
+        Self {
+            addr: running.addr("leader API"),
+            running,
+            operator: https(&machine().dir().files(Kind::Operator)),
+            _results: results,
+        }
+    }
+
+    /// 100 requests per second for that long. Returns the ID.
+    fn submit(&self, server: &Recording, duration: &str) -> String {
+        let test = json!({
+            "targets": [format!("http://{}/cart", server.addr)],
+            "duration": duration,
+            "num_cores": 1,
+            "control_interval": "1s",
+            "rate": {"type": "Static", "rps": 100.0},
+        });
+        let request = self.operator.post(format!("https://{}/tests", self.addr));
+        let answer: Value = request.json(&test).send().unwrap().json().unwrap();
+        answer["test"]["id"].as_str().unwrap().into()
+    }
+
+    fn get(&self, id: &str, what: &str) -> Value {
+        let url = format!("https://{}/tests/{id}{what}", self.addr);
+        self.operator.get(url).send().unwrap().json().unwrap()
+    }
+
+    fn watch(&self, more: &str) -> Command {
+        cli(&format!("watch --leader {} {more}", self.addr))
+    }
+}
+
+#[test]
+fn a_test_can_be_watched_from_elsewhere() {
+    let _alone = alone();
+    let server = recording::http();
+    let (_agents, places) = agents(&["lg-one", "lg-two"]);
+    let leader = Daemon::start(&places);
+    let id = leader.submit(&server, "10m");
+    let mut terminal = Terminal::run(&mut leader.watch(""), SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.send("2");
+    terminal.wait_for("both agents", |screen| {
+        let text = screen.text();
+        text.contains("lg-one") && text.contains("lg-two")
+    });
+    terminal.send("\x1b[B\r");
+    terminal.wait_for_text("› lg-two");
+    terminal.send("2");
+    terminal.wait_for_text("worker 0");
+    terminal.send("\x1b[B\r");
+    terminal.wait_for_text("Who else is on CPU");
+    // What the agent has said, and then the leader.
+    terminal.send("\x1b\x1b");
+    std::thread::sleep(Duration::from_millis(100));
+    terminal.send("l");
+    terminal.wait_for_text("test started initial_rps=");
+    terminal.send("\x1b\x1b");
+    std::thread::sleep(Duration::from_millis(100));
+    terminal.send("\x1b6");
+    terminal.wait_for_text("leader               found agent at");
+
+    answer(&mut terminal, "p", "Pause the test?");
+    terminal.wait_for_text("PAUSED");
+    assert_eq!(leader.get(&id, "/controller")["held_rps"], 0.0);
+    answer(&mut terminal, "p", "Go on?");
+    terminal.wait_for_text("RUNNING");
+    terminal.send(CTRL_C);
+    assert!(terminal.end().success());
+    assert!(terminal.is_restored());
+    let last_words = format!("{id}: the test goes on.");
+    assert_in_order(&terminal.screen.normal(), &[&last_words]);
+    assert_eq!(leader.get(&id, "")["status"], "running");
+
+    // Whoever leaves at once has said it nevertheless.
+    let mut terminal = Terminal::run(&mut leader.watch("--test ").arg(&id), SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    answer(&mut terminal, "s", "Stop the test?");
+    terminal.send("q");
+    assert!(terminal.end().success());
+    let last_words = format!("{id}: the test comes to its end.");
+    assert_in_order(&terminal.screen.normal(), &[&last_words]);
+    wait_until("the end", || leader.get(&id, "")["status"] == "cancelled");
+}
+
+#[test]
+fn whoever_watches_waits_for_the_next_test_and_stays_until_they_leave() {
+    let _alone = alone();
+    let server = recording::http();
+    let (_agents, places) = agents(&["lg-one"]);
+    let leader = Daemon::start(&places);
+    let mut terminal = Terminal::run(&mut leader.watch(""), SIZE, None, None);
+    terminal.wait_for_text(&format!("no test runs at {}, waiting", leader.addr));
+    let id = leader.submit(&server, "7s");
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.wait_for_text("the test is completed");
+    terminal.send("\x1b[D\x1b[D");
+    terminal.wait_for_text("LOOKING BACK");
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.send(" ");
+    terminal.wait_for_text(" OVER ");
+    terminal.send("q");
+    assert!(terminal.end().success());
+    let text = terminal.screen.normal();
+    let result = format!("https://{}/tests/{id}/result", leader.addr);
+    assert_in_order(&text, &[&id, "the test is completed", &result]);
+    assert_eq!(leader.get(&id, "/result")["status"], "completed");
+
+    // Nobody has to be there in time.
+    let mut terminal = Terminal::run(&mut leader.watch(""), (200, 30), None, None);
+    terminal.wait_for_text(&format!("how the last one was: --test {id}"));
+    terminal.signal(libc::SIGINT);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
+    let mut terminal = Terminal::run(&mut leader.watch("--test ").arg(&id), SIZE, None, None);
+    terminal.wait_for_text("the test is completed");
+    terminal.signal(libc::SIGTERM);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
+    assert!(terminal.is_restored());
+}
+
+#[test]
+fn a_leader_that_is_gone_does_not_end_the_view() {
+    let _alone = alone();
+    let server = recording::http();
+    let (_agents, places) = agents(&["lg-one"]);
+    let mut leader = Daemon::start(&places);
+    let id = leader.submit(&server, "10m");
+    let mut terminal = Terminal::run(&mut leader.watch(""), SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    leader.running.process.kill().unwrap();
+    terminal.wait_for_text("No answer from the leader: Connection refused");
+    answer(&mut terminal, "s", "Stop the test?");
+    terminal.wait_for_text("No effect: Connection refused");
+    terminal.send("q");
+    assert!(terminal.end().success());
+    let last_words = format!("{id}: the leader does not answer");
+    assert_in_order(&terminal.screen.normal(), &["stop: No effect", &last_words]);
+}
+
+/// What `watch` says that cannot show anything, and how it ends.
+fn refusal(command: &mut Command) -> (Option<i32>, String) {
+    let mut terminal = Terminal::run(command, (300, 30), None, None);
+    let code = terminal.end().code();
+    (code, terminal.screen.normal())
+}
+
+#[test]
+fn whoever_cannot_watch_is_told_why() {
+    let _alone = alone();
+    let leader = Daemon::start("127.0.0.1:1");
+    let server = recording::http();
+    let id = leader.submit(&server, "10m");
+    wait_until("the end", || leader.get(&id, "")["status"] == "failed");
+    // There were no agents, but it says so.
+    let mut terminal = Terminal::run(&mut leader.watch("--test ").arg(&id), SIZE, None, None);
+    terminal.wait_for_text("the test failed: ");
+    terminal.send("q");
+    assert!(terminal.end().success());
+
+    let (code, said) = refusal(&mut leader.watch("--test nonsense"));
+    let expected = format!("the leader at {} knows no test nonsense", leader.addr);
+    assert!(said.contains(&expected), "{said}");
+    assert_eq!(code, Some(1));
+    let (code, said) = refusal(&mut cli("watch --leader 127.0.0.1:1"));
+    let expected = "no answer from the leader at 127.0.0.1:1";
+    assert_in_order(&said, &[expected, "Connection refused"]);
+    assert_eq!(code, Some(1));
+    let (code, said) = refusal(leader.watch("").env("TERM", "dumb"));
+    assert!(said.contains("cannot show a test here: "), "{said}");
+    assert_eq!(code, Some(1));
+
+    // Only the certificate says who somebody is.
+    let nobody = tempfile::tempdir().unwrap();
+    let mut command = leader.watch("--certs");
+    let (code, said) = refusal(command.arg(nobody.path()));
+    let expected = ["whoever watches a test needs certificates", "operator.crt"];
+    assert_in_order(&said, &expected);
+    assert_eq!(code, Some(2));
+}

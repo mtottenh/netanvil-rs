@@ -222,6 +222,20 @@ enum Commands {
         external_metrics_field: Option<String>,
     },
 
+    /// Show a test of a leader-server on the whole terminal, from any machine
+    Watch {
+        /// Address of the HTTP API of the leader-server (host:port)
+        #[arg(long, value_name = "HOST:PORT", value_parser = leader_address)]
+        leader: String,
+
+        /// ID of the test [default: the one that runs, or else the next one]
+        #[arg(long, value_name = "ID")]
+        test: Option<String>,
+
+        #[arg(long, value_name = "DIR", help = access::help_on_places())]
+        certs: Option<PathBuf>,
+    },
+
     /// Make the certificates that every service and its clients need
     Certs(commands::certs::Args),
 }
@@ -250,8 +264,25 @@ fn agent_address(text: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err(format!("there is a comma too many: each agent {EXPECTED}"));
     }
-    let wrong = || format!("each agent {EXPECTED}");
-    let (host, port) = text.rsplit_once(':').ok_or_else(wrong)?;
+    match is_address(text) {
+        true => Ok(text.into()),
+        false => Err(format!("each agent {EXPECTED}")),
+    }
+}
+
+/// `--leader`, which is not a URL.
+fn leader_address(text: &str) -> Result<String, String> {
+    match is_address(text) {
+        true => Ok(text.into()),
+        false => Err("it has to be HOST:PORT, as in leader:8080 or [2001:db8::1]:8080".into()),
+    }
+}
+
+/// Whether that is a host and a port.
+fn is_address(text: &str) -> bool {
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return false;
+    };
     let is_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
     let is_host = match host.strip_prefix('[') {
         Some(ip) => ip
@@ -261,10 +292,7 @@ fn agent_address(text: &str) -> Result<String, String> {
     };
     let is_port =
         port.chars().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0);
-    match is_host && is_port {
-        true => Ok(text.into()),
-        false => Err(wrong()),
-    }
+    is_host && is_port
 }
 
 fn node_id(text: &str) -> Result<String, String> {
@@ -331,9 +359,10 @@ fn main() -> ExitCode {
 }
 
 /// Options whose value can have a password or a key in it.
-const SECRET_OPTIONS: [&str; 8] = [
+const SECRET_OPTIONS: [&str; 9] = [
     "--header",
     "--workers",
+    "--leader",
     "--url",
     "--external-metrics-url",
     "--payload",
@@ -376,7 +405,8 @@ impl Commands {
             Self::LeaderServer { .. } => Some(5 * dashboard::LINES),
             // For their leader, whenever somebody asks it.
             Self::Agent { .. } => Some(dashboard::LINES),
-            _ => None,
+            Self::Watch { .. } => Some(dashboard::LINES),
+            Self::Certs(_) => None,
         };
         lines.map(|lines| Keep { lines, is_agent })
     }
@@ -493,6 +523,15 @@ fn run(
                 log,
             )?;
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Watch {
+            leader,
+            test,
+            certs,
+        } => {
+            let log = log.expect("it is kept for this command");
+            commands::watch::run(&leader, test, certs, log)
         }
 
         Commands::Certs(args) => commands::certs::run(args),
@@ -636,6 +675,17 @@ mod tests {
         }
         assert!(parse("test T --api-port 1 --certs x").is_ok());
         assert!(parse("test T --certs x").is_err(), "it has no effect");
+    }
+
+    #[test]
+    fn the_address_of_a_leader_is_a_host_and_a_port() {
+        for address in ["https://leader:8080", "leader", "me:c2VjcmV0@leader:8080"] {
+            let mut error = parse(&format!("watch --leader {address}")).unwrap_err();
+            hide_secret(&mut error);
+            let said = error.to_string();
+            assert!(said.contains("as in leader:8080"), "{said}");
+            assert!(!said.contains("c2VjcmV0"), "{said}");
+        }
     }
 
     /// Whoever upgrades finds out what to do.

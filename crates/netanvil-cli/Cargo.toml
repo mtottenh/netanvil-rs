@@ -79,6 +79,7 @@ assets = [
     ["../../man/generated/netanvil-cli-leader.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-leader-server.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-test.1", "usr/share/man/man1/", "644"],
+    ["../../man/generated/netanvil-cli-watch.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-protocols.7", "usr/share/man/man7/", "644"],
     ["../../man/generated/netanvil-rate-control.7", "usr/share/man/man7/", "644"],
     ["../../man/generated/netanvil-dashboard.7", "usr/share/man/man7/", "644"],

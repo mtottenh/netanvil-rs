@@ -130,6 +130,23 @@ impl Certificates {
         credentials.context(UNUSABLE)
     }
 
+    /// For somebody who uses the API of a leader. Returns as what they do that, too.
+    pub fn client_of_a_leader(&self) -> Result<(Kind, Credentials)> {
+        // The one that may do most comes first.
+        let kinds = [Kind::Operator, Kind::Submitter, Kind::Viewer];
+        let mut kind = kinds[0];
+        if let Some(dir) = self.places.existing()? {
+            for other in kinds.into_iter().rev() {
+                if files::exists(&dir.certificate(other))? {
+                    kind = other;
+                }
+            }
+        }
+        let files = self.files("whoever watches a test", kind, None)?;
+        let credentials = files.client(kind, Kind::Server, SystemTime::now());
+        Ok((kind, credentials.context(UNUSABLE)?))
+    }
+
     fn files(&self, what: &str, kind: Kind, given: Option<Files>) -> Result<Files> {
         if let Some(files) = given {
             return Ok(files);
@@ -311,6 +328,31 @@ mod tests {
     fn advice(certificates: &Certificates, kind: Kind) -> String {
         let error = certificates.files("this", kind, None).unwrap_err();
         error.to_string()
+    }
+
+    /// Of several certificates, the one that allows most.
+    #[test]
+    fn somebody_who_watches_can_have_one_of_several_certificates() {
+        let machine = netanvil_certs::testing::Machine::new();
+        let (from, tmp) = (machine.dir().path(), tempfile::tempdir().unwrap());
+        let certificates = Certificates::new(Some(tmp.path().into())).unwrap();
+        let used = || certificates.client_of_a_leader().map(|(kind, _)| kind);
+        let error = used().unwrap_err().to_string();
+        assert!(error.contains("whoever watches a test needs"), "{error}");
+        assert!(error.contains(" --as operator\n"), "{error}");
+        let copy = |name: &str| {
+            let (from, to) = (from.join(name), tmp.path().join(name));
+            std::fs::copy(&from, &to).unwrap_or_else(|e| panic!("{from:?}: {e}"));
+        };
+        copy("ca.crt");
+        for kind in [Kind::Viewer, Kind::Submitter, Kind::Operator] {
+            copy(&format!("{kind}.crt"));
+            // Half of it does not let anybody in, and nobody else takes its place.
+            let error = format!("{:#}", used().unwrap_err());
+            assert!(error.contains(&format!("{kind}.key")), "{error}");
+            copy(&format!("{kind}.key"));
+            assert_eq!(used().unwrap(), kind);
+        }
     }
 
     #[test]

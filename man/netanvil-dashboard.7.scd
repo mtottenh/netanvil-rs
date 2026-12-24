@@ -7,10 +7,11 @@ netanvil-dashboard - the view of a running load test in the terminal
 # DESCRIPTION
 
 With *--dashboard*, *netanvil-cli test* and *netanvil-cli leader* show a test on the
-whole terminal while it runs. The first screen answers whether the load is the one that
-was asked for, whether the target copes, and whether this side does. Below that is what
-is wrong, worst first. *Enter* opens the agent or thread that has the trouble and says
-why it has it and what helps, *l* shows its log, and *Esc* goes back.
+whole terminal while it runs, and *netanvil-cli watch* shows one of a
+*netanvil-cli-leader-server*(1) in the same way. The first screen answers whether the
+load is the one that was asked for, whether the target copes, and whether this side does.
+Below that is what is wrong, worst first. *Enter* opens the agent or thread that has the
+trouble and says why it has it and what helps, *l* shows its log, and *Esc* goes back.
 
 The view only looks at the test. With *test*, its thread has the lowest priority and
 stays away from the CPUs of the threads that measure, if there is any other. The test
@@ -18,7 +19,7 @@ never waits for it or for the terminal, not even after Ctrl-S. After the view, t
 output is on the terminal: warnings and errors, the last 1000 other lines of the log, and
 the result.
 
-There are new figures once per *--control-interval*, and with *leader* at least every 3
+There are new figures once per *--control-interval*, and with agents at least every 3
 seconds. How old they are is at the top right.
 
 # PLACES AND SCREENS
@@ -142,7 +143,8 @@ short, or that only some of the threads had, can be missing there.
 	Stop at once. Gives up the requests in flight and writes the result. Asks first.
 
 *q*
-	Leave the view. The test goes on with the usual output.
+	Leave the view. The test goes on with the usual output. That of a leader-server
+	goes on without anybody here.
 
 *?*
 	Help.
@@ -164,7 +166,7 @@ short, or that only some of the threads had, can be missing there.
 	test, and it has failed.
 
 What changes the test does so for all of it, also on the screen of an agent. With
-*leader*, a rate that is held applies to the agents within 3 seconds.
+agents, a rate that is held applies to them within 3 seconds.
 
 # CTRL-C
 
@@ -174,7 +176,8 @@ program without a result. That holds in the view and after *q*. In the view, who
 holds the key down has pressed it once. A result of a test that was stopped is incomplete
 and says so, and the exit status is 1.
 
-Without *--dashboard*, *test* ends at the first Ctrl-C and writes nothing.
+Without *--dashboard*, *test* ends at the first Ctrl-C and writes nothing. *watch* only
+shows a test: there, Ctrl-C leaves the view as *q* does, and the test goes on.
 
 SIGTERM is not a key: it does what it does without the view, and leaves the terminal
 in order. *test* ends at once, without a result. *leader* closes the view, stops the test
@@ -182,11 +185,13 @@ and writes the result.
 
 # WHAT AGENTS TELL
 
-While somebody looks at the view of a *leader*, its agents tell it more than usual: what
-each of their threads does with its time, the CPUs it may use, and which programs have
-used the same CPUs, with their names but never with their arguments. Their log comes as
-well, with what plugins print. An agent keeps the last 1000 lines of it in memory, so
-what it said before somebody looked is there too.
+While somebody looks at a test of a *leader* or *leader-server*, its agents tell it more
+than usual: what each of their threads does with its time, the CPUs it may use, and which
+programs have used the same CPUs, with their names but never with their arguments. Their
+log comes as well, with what plugins print. An agent keeps the last 1000 lines of it in
+memory, so what it said before somebody looked is there too.
+
+Whoever may look at the tests of a leader-server can see all of this for every agent.
 
 An agent of an earlier release does not tell this. It has a row with its figures like the
 others, but no threads and no log, and nobody knows how much of its share it has sent.
@@ -220,7 +225,11 @@ The same on two machines:
 
 	netanvil-cli leader --dashboard --workers agent1:9090,agent2:9090 --url http://target:8080/ --rps 5000 --duration 1h --output json > result.json
 
+Look at the test that a leader-server runs, from another machine:
+
+	netanvil-cli watch --leader leader:8080
+
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-test*(1), *netanvil-cli-leader*(1),
-*netanvil-rate-control*(7)
+*netanvil-cli-watch*(1), *netanvil-rate-control*(7)

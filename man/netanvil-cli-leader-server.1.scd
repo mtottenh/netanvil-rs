@@ -18,6 +18,7 @@ to disk.
 
 This mode is intended for long-running deployments (systemd service, container
 workload) where an external scheduler or UI drives test execution.
+*netanvil-cli-watch*(1) shows the running test on any terminal.
 
 # REQUIRED OPTIONS
 
@@ -83,7 +84,8 @@ without them:
 A client of the API needs a certificate of the CA in _ca.crt_ as well. What it can do
 depends on what this says:
 
-- An _operator_ can do everything. That includes plugins and any load on all agents.
+- An _operator_ can do everything. That includes plugins and any load on all agents, and
+  reading what the daemon and its agents write to their logs.
 - With one for a _signal_, a program can use *PUT /tests/{id}/signal*, and nothing
   else.
 - With one for _metrics_, a program can read _/metrics/prometheus_ and _/health_, and
@@ -161,12 +163,19 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   not confirm it within 4 seconds count as lost. If the load has already ended by
   itself, or the test has failed, the first one has no effect, and the _action_
   in the answer is _waiting_. An error means that a cancelled test may run when
-  the daemon is started again.
+  the daemon is started again. Whoever does not know whether somebody else has sent the
+  first one says what they want: _?now=true_ ends the wait or does not begin it, and
+  _?now=false_ never ends it.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
   with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in
   _verdict_ whether the test has passed its _criteria_. A test that did not is
   _completed_ nevertheless.
+- *GET /tests/{id}/live* -- how the test and each of its agents are, for
+  *netanvil-cli-watch*(1). While somebody asks for this, the agents also tell what
+  their threads do and what is in their logs, see *netanvil-dashboard*(7). The daemon
+  has it from the beginning of its latest test until the next one begins, in memory.
+  Other programs should not rely on its form, which can change with every release.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
   _Unreachable_ as _state_.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
@@ -248,5 +257,6 @@ Submit a test via curl, with the certificate of an operator:
 
 # SEE ALSO
 
-*netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-cli-agent*(1),
-*netanvil-cli-certs*(1), *netanvil-rate-control*(7), *netanvil-protocols*(7)
+*netanvil-cli*(1), *netanvil-cli-watch*(1), *netanvil-cli-leader*(1),
+*netanvil-cli-agent*(1), *netanvil-cli-certs*(1), *netanvil-rate-control*(7),
+*netanvil-protocols*(7)

@@ -576,9 +576,9 @@ impl Fixtures {
         }
         // Without the option, the certificates are in the directory of the reader.
         let has = |option: &str| words.iter().any(|word| word == option);
-        let is_service = ["agent", "leader", "leader-server"].contains(&command)
+        let needs_some = ["agent", "leader", "leader-server", "watch"].contains(&command)
             || command == "test" && has("--api-port");
-        if is_service && !has("--certs") {
+        if needs_some && !has("--certs") {
             let certs = self.machine.dir().path().to_str().unwrap();
             words.extend(["--certs".into(), certs.into()]);
         }
@@ -745,6 +745,13 @@ fn check_cli(words: &[String]) -> Result<(), String> {
                 .leader_api(api_files, exposure)
                 .map_err(failed)?;
             certificates.leader(files).map_err(failed)?;
+        }
+        Commands::Watch {
+            leader,
+            certs,
+            test: _,
+        } => {
+            crate::commands::watch::check(&leader, certs).map_err(failed)?;
         }
         Commands::Certs(args) => args.check().map_err(failed)?,
     }
@@ -1185,6 +1192,9 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
     // It says who has to be reached by which address.
     ("man/netanvil-cli-certs.1.scd", "--workers", "leader"),
+    ("man/netanvil-cli-watch.1.scd", "--dashboard", "test"),
+    ("man/netanvil-cli-watch.1.scd", "--listen", "leader-server"),
+    ("man/netanvil-dashboard.7.scd", "--leader", "watch"),
 ];
 
 fn options(command: &clap::Command) -> BTreeSet<String> {
@@ -1287,7 +1297,7 @@ fn manual_pages_name_all_options_and_no_others() {
             test_and_leader,
         ),
     ];
-    let commands = ["test", "agent", "leader", "leader-server", "certs"];
+    let commands = ["test", "agent", "leader", "leader-server", "watch", "certs"];
     let names: Vec<_> = commands
         .iter()
         .map(|name| format!("man/netanvil-cli-{name}.1.scd"))

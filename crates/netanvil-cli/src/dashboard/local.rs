@@ -20,7 +20,7 @@ use netanvil_types::{
     ControllerView, Counts, HoldCommand, MetricsSummary, RateConfig, SaturationInfo, TestConfig,
 };
 
-use super::{note, IsOpen, Output, View};
+use super::{note, without_view, IsOpen, Output, View};
 
 /// Signals that end a test at once and without a result, with and without the view.
 const ENDS: [i32; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
@@ -111,8 +111,12 @@ pub fn show(
     let about = About::new(config, None, false);
     // The third interrupt ends this program, whatever the test does.
     let ctrl_c = CtrlC::Count(2);
-    let Some(view) = View::show(about, ctrl_c, &ENDS, is_open.clone(), source) else {
-        return (None, hooks);
+    let view = match View::show(about, ctrl_c, &ENDS, is_open.clone(), source) {
+        Ok(view) => view,
+        Err(why) => {
+            without_view(&why);
+            return (None, hooks);
+        }
     };
     if let Some(commands) = receiver {
         hooks = hooks.commands(commands).keep_in_flight_limit();

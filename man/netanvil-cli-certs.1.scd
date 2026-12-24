@@ -43,7 +43,8 @@ These are for clients. They have a name, but no address:
   *netanvil-cli-leader*(1) or *netanvil-cli-leader-server*(1).
 - *operator*: can read metrics, see all tests and everything in them, send signals
   that change the rate of a test, submit tests and plugins, change and stop all
-  tests. For a person or a program that uses the API of a leader or a test.
+  tests. For a person or a program that uses the API of a leader or a test, also with
+  *netanvil-cli-watch*(1).
 - *signal*: can send signals that change the rate of a test. For a program that
   measures something that netanvil cannot.
 - *metrics*: can read metrics. For Prometheus and other programs that collect them.

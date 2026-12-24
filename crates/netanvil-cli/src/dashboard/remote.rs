@@ -1,9 +1,9 @@
 //! The view of a test that runs on agents.
 //!
-//! Their leader is asked what is new, and told what somebody wants, by a task of its
-//! own: the thread of the view waits for neither.
+//! Their leader, which is this program or one elsewhere, is asked what is new and told
+//! what somebody wants, by a task of its own: the thread of the view waits for neither.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::pending;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -11,18 +11,49 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_dashboard::{App, Command, CtrlC, Source};
-use netanvil_distributed::{Answer, CancelResult, Question, TestId, TestQueue};
+use netanvil_distributed::{
+    Answer, CancelResult, LeaderClient, LeaderError, Question, TestId, TestInfo, TestQueue,
+    TestStatus,
+};
 use netanvil_proto::live::About;
 use netanvil_proto::log::Log;
 use tokio::sync::Notify;
 
-use super::{IsOpen, Output, View};
+use super::{without_view, IsOpen, Output, View};
 
-/// Knows how the test is, and takes commands for it. An error says why it does not.
+/// Knows how the test is, and takes commands for it.
 pub trait Leader {
+    /// The error says why it does not answer.
     async fn look(&self, question: &Question) -> Result<Answer, String>;
 
-    async fn tell(&self, command: Command) -> Result<(), String>;
+    async fn tell(&self, command: Command) -> Result<(), NotDone>;
+}
+
+/// Why a command had no effect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotDone {
+    pub why: String,
+    /// Otherwise, it can have had one.
+    pub is_sure: bool,
+}
+
+impl NotDone {
+    fn for_sure(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            is_sure: true,
+        }
+    }
+}
+
+impl std::fmt::Display for NotDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let begin = match self.is_sure {
+            true => "No effect",
+            false => "It is not known whether this had an effect",
+        };
+        write!(f, "{begin}: {}.", self.why)
+    }
 }
 
 /// The leader is this program.
@@ -43,7 +74,7 @@ impl Leader for Here {
         })
     }
 
-    async fn tell(&self, command: Command) -> Result<(), String> {
+    async fn tell(&self, command: Command) -> Result<(), NotDone> {
         let (queue, id) = (&self.queue, &self.id);
         let sent = match command {
             Command::Hold(rate) => queue.send_hold(id, rate),
@@ -51,29 +82,117 @@ impl Leader for Here {
             Command::Stop | Command::StopNow => {
                 return match queue.stop(id, command == Command::StopNow) {
                     CancelResult::AlreadyDone(_) | CancelResult::NotFound => {
-                        Err("the test is over".into())
+                        Err(NotDone::for_sure("the test is over"))
                     }
                     _ => Ok(()),
                 }
             }
         };
-        sent.map_err(|why| why.to_string())
+        sent.map_err(|why| NotDone::for_sure(why.to_string()))
     }
+}
+
+/// The leader is another program, and mostly on another machine.
+pub struct Elsewhere {
+    leader: LeaderClient,
+    /// What is known of the test.
+    info: RefCell<TestInfo>,
+    was_told_to_end: Cell<bool>,
+    /// There was no answer to the last question.
+    is_silent: Cell<bool>,
+}
+
+impl Elsewhere {
+    pub fn new(leader: LeaderClient, info: TestInfo) -> Self {
+        Self {
+            leader,
+            info: RefCell::new(info),
+            was_told_to_end: Cell::new(false),
+            is_silent: Cell::new(false),
+        }
+    }
+
+    /// What became of the test, for somebody who does not look any more.
+    pub fn last_words(&self) -> String {
+        let info = self.info.borrow();
+        let id = &info.id;
+        match how_it_ended(&info) {
+            Some(end) => format!(
+                "{id}: {end}. Its result, for those with a certificate:\n{}",
+                self.leader.url(id, "result")
+            ),
+            None if self.is_silent.get() => {
+                format!("{id}: the leader does not answer, so nobody knows how the test goes on.")
+            }
+            None if self.was_told_to_end.get() => format!("{id}: the test comes to its end."),
+            None => format!("{id}: the test goes on."),
+        }
+    }
+}
+
+impl Leader for Elsewhere {
+    async fn look(&self, question: &Question) -> Result<Answer, String> {
+        let id = self.info.borrow().id.clone();
+        let answer = self.leader.look(&id, question).await;
+        self.is_silent.set(answer.is_err());
+        let answer = answer.map_err(|e| e.to_string())?;
+        *self.info.borrow_mut() = answer.info.clone();
+        Ok(answer)
+    }
+
+    async fn tell(&self, command: Command) -> Result<(), NotDone> {
+        let (leader, id) = (&self.leader, self.info.borrow().id.clone());
+        let done = match command {
+            Command::Hold(rate) => leader.hold(&id, rate).await,
+            Command::Release => leader.release(&id).await,
+            Command::Stop => leader.stop(&id, false).await,
+            Command::StopNow => leader.stop(&id, true).await,
+        };
+        if done.is_ok() && matches!(command, Command::Stop | Command::StopNow) {
+            self.was_told_to_end.set(true);
+        }
+        done.map_err(|e| NotDone {
+            is_sure: !matches!(e, LeaderError::NoAnswer(_)),
+            why: e.to_string(),
+        })
+    }
+}
+
+fn in_words(command: Command) -> String {
+    match command {
+        Command::Hold(0.0) => "pause".into(),
+        Command::Hold(rate) => format!("hold at {rate} requests per second"),
+        Command::Release => "release".into(),
+        Command::Stop => "stop".into(),
+        Command::StopNow => "stop at once".into(),
+    }
+}
+
+/// In a sentence, if the test is over.
+pub fn how_it_ended(info: &TestInfo) -> Option<String> {
+    Some(match (info.status, &info.error) {
+        (TestStatus::Completed, _) => "the test is completed".into(),
+        (TestStatus::Cancelled, _) => "the test was stopped before its end".into(),
+        (TestStatus::Failed, Some(error)) => format!("the test failed: {error}"),
+        (TestStatus::Failed, None) => "the test failed".into(),
+        (TestStatus::Queued | TestStatus::Starting | TestStatus::Running, _) => return None,
+    })
 }
 
 /// What the view is told.
 enum Message {
     /// What is new, and when that came.
     News(Box<Answer>, Instant),
-    /// A command had no effect, and why.
-    NotDone(String),
+    /// There is no answer, and why.
+    Silence(String),
+    NotDone(NotDone),
 }
 
 /// What somebody in front of the view wants.
 enum Wish {
     LookAt(Sight),
     Tell(Command),
-    /// End without a result.
+    /// End this program, without a result.
     GiveUp,
 }
 
@@ -84,26 +203,64 @@ struct Sight {
     closely: bool,
 }
 
-/// Show the view, if that is possible. The third interrupt makes [`Teller::serve`]
-/// return, and one more ends this program. `log` is what this program says.
+/// Show the view of a test whose leader is this program, if that is possible. The third
+/// interrupt makes [`Teller::serve`] return, and one more ends this program. `log` is
+/// what this program says.
 pub fn show(about: About, ends: &[i32], log: Arc<Log>) -> Option<(View, Teller)> {
-    let (sender, news) = sync_channel(64);
+    let (source, teller) = connect(64, log, false);
+    let shown = View::show(about, CtrlC::Count(3), ends, teller.is_open.clone(), source);
+    let view = shown.map_err(|why| without_view(&why)).ok()?;
+    Some((view, teller))
+}
+
+/// Show the view of a test that goes on without this program, which `first` is the first
+/// answer about. The error says why that is not possible. Whoever leaves the view makes
+/// [`Teller::serve`] return, once the leader knows all that they wanted from it.
+pub fn show_from_elsewhere(mut first: Answer, log: Arc<Log>) -> Result<(View, Teller), String> {
+    let (_, about) = first.news.about.take().unwrap_or_default();
+    let (source, mut teller) = connect(64, log, true);
+    let is_open = teller.is_open.clone();
+    let view = View::show(about, CtrlC::Leave, &ENDS, is_open, source)?;
+    teller.pass(first);
+    Ok((view, teller))
+}
+
+/// Signals that end a program which only watches.
+const ENDS: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// What to ask a leader elsewhere at first. Its log is not that of this program.
+pub fn first_question() -> Question {
+    Question {
+        lines_after: Some(0),
+        ..Default::default()
+    }
+}
+
+/// Both sides, with room for that many messages.
+fn connect(room: usize, log: Arc<Log>, is_elsewhere: bool) -> (Remote, Teller) {
+    let (sender, news) = sync_channel(room);
     let (wishes, receiver) = flume::unbounded();
-    let output = Output::new(log);
-    let is_open = output.is_open.clone();
-    let source = Remote {
-        news,
-        wishes,
-        output,
-        sight: Sight::default(),
+    let output = Output {
+        sign: if is_elsewhere { "here: " } else { "" },
+        ..Output::new(log)
     };
-    let view = View::show(about, CtrlC::Count(3), ends, is_open.clone(), source)?;
     let teller = Teller {
         news: sender,
         wishes: receiver,
-        is_open,
+        is_open: output.is_open.clone(),
+        question: match is_elsewhere {
+            true => first_question(),
+            false => Question::default(),
+        },
     };
-    Some((view, teller))
+    let remote = Remote {
+        news,
+        wishes,
+        output,
+        is_elsewhere,
+        sight: Sight::default(),
+    };
+    (remote, teller)
 }
 
 /// The side of the leader.
@@ -111,43 +268,56 @@ pub struct Teller {
     news: SyncSender<Message>,
     wishes: flume::Receiver<Wish>,
     is_open: IsOpen,
+    /// What to ask next.
+    question: Question,
+}
+
+/// When to ask for more.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Now,
+    Later,
+    /// The test is over, and everything about it is there. Only what somebody looks at
+    /// can still make a difference.
+    IfWanted,
 }
 
 impl Teller {
     /// Ask the leader as often as that, and pass on what somebody wants. Returns when
     /// that is to end this program without a result.
-    pub async fn serve(self, leader: &impl Leader, every: Duration) {
+    pub async fn serve(mut self, leader: &impl Leader, every: Duration) {
         let (sight, at_once) = (RefCell::new(Sight::default()), Notify::new());
+        let (wishes, news) = (self.wishes.clone(), self.news.clone());
         let ask = async {
-            let mut question = Question::default();
             while self.is_open.load(Relaxed) {
-                look_at(&mut question, &sight.borrow());
-                let has_more = match leader.look(&question).await {
-                    Ok(answer) => self.pass(answer, &mut question),
+                look_at(&mut self.question, &sight.borrow());
+                let next = match leader.look(&self.question).await {
+                    Ok(answer) => self.pass(answer),
                     Err(why) => {
                         tracing::debug!("no news about the test: {why}");
-                        false
+                        let _ = self.news.try_send(Message::Silence(why));
+                        Next::Later
                     }
                 };
-                if has_more {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(every) => {}
-                    () = at_once.notified() => {}
+                match next {
+                    Next::Now => tokio::task::yield_now().await,
+                    Next::Later => tokio::select! {
+                        () = tokio::time::sleep(every) => {}
+                        () = at_once.notified() => {}
+                    },
+                    Next::IfWanted => at_once.notified().await,
                 }
             }
             pending().await
         };
         let obey = async {
-            while let Ok(wish) = self.wishes.recv_async().await {
+            while let Ok(wish) = wishes.recv_async().await {
                 match wish {
                     Wish::LookAt(what) => *sight.borrow_mut() = what,
                     Wish::Tell(command) => {
-                        if let Err(why) = leader.tell(command).await {
-                            tracing::warn!("this had no effect: {why}");
-                            let _ = self.news.try_send(Message::NotDone(why));
+                        if let Err(not_done) = leader.tell(command).await {
+                            tracing::warn!("{}: {not_done}", in_words(command));
+                            let _ = news.try_send(Message::NotDone(not_done));
                         }
                     }
                     Wish::GiveUp => return,
@@ -163,17 +333,22 @@ impl Teller {
         }
     }
 
-    /// Hand over an answer, without waiting. Returns whether there is more.
-    fn pass(&self, answer: Answer, question: &mut Question) -> bool {
-        let (mut next, has_more) = (question.clone(), answer.news.more);
-        next.advance(&answer.news);
+    /// Hand over an answer, without waiting.
+    fn pass(&mut self, answer: Answer) -> Next {
+        let mut question = self.question.clone();
+        question.advance(&answer.news);
+        let next = match answer.info.status.is_final() {
+            _ if answer.news.more => Next::Now,
+            true => Next::IfWanted,
+            false => Next::Later,
+        };
         let news = Message::News(Box::new(answer), Instant::now());
         // If there is no room, the same comes again.
-        let is_passed = self.news.try_send(news).is_ok();
-        if is_passed {
-            *question = next;
+        if self.news.try_send(news).is_err() {
+            return Next::Later;
         }
-        is_passed && has_more
+        self.question = question;
+        next
     }
 }
 
@@ -191,6 +366,8 @@ struct Remote {
     news: Receiver<Message>,
     wishes: flume::Sender<Wish>,
     output: Output,
+    /// The leader is another program.
+    is_elsewhere: bool,
     sight: Sight,
 }
 
@@ -208,7 +385,10 @@ impl Source for Remote {
             is_new = true;
             match message {
                 Message::News(answer, arrived) => take_in(app, *answer, arrived),
-                Message::NotDone(why) => app.notice = Some(format!("No effect: {why}.")),
+                Message::Silence(why) => {
+                    app.fall_silent(&format!("No answer from the leader: {why}. Trying again."));
+                }
+                Message::NotDone(not_done) => app.notice = Some(not_done.to_string()),
             }
         }
         let sight = Sight {
@@ -236,10 +416,19 @@ impl Source for Remote {
     }
 
     fn left(&mut self) {
-        self.output.left();
+        if self.is_elsewhere {
+            // There is nothing else to do here.
+            self.output.is_open.store(false, Relaxed);
+            self.wish(Wish::GiveUp);
+        } else {
+            self.output.left();
+        }
     }
 
     fn stood_still(&mut self, time: Duration) {
+        if self.is_elsewhere {
+            return;
+        }
         tracing::warn!(
             "this leader stood still for {:.1} s, because this program was stopped: agents that \
              do not hear from their leader for a few seconds stop a test",
@@ -259,6 +448,7 @@ impl Source for Remote {
 fn take_in(app: &mut App, answer: Answer, arrived: Instant) {
     let news = answer.news;
     app.may_change = answer.may_change;
+    app.silence = None;
     if let Some((_, about)) = news.about {
         app.model.describe(about);
     }
@@ -276,10 +466,15 @@ fn take_in(app: &mut App, answer: Answer, arrived: Instant) {
     for line in news.lines {
         app.model.write(line, arrived);
     }
+    if let Some(end) = how_it_ended(&answer.info).filter(|_| !news.more) {
+        app.end(&end, arrived);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use super::*;
     use netanvil_distributed::{News, TestInfo, TestStatus};
     use netanvil_proto::live::{Node, Phase, Snapshot};
@@ -289,11 +484,16 @@ mod tests {
     struct MadeUp {
         questions: RefCell<Vec<Question>>,
         told: RefCell<Vec<Command>>,
+        is_silent: Cell<bool>,
+        is_over: Cell<bool>,
     }
 
     impl Leader for MadeUp {
         async fn look(&self, question: &Question) -> Result<Answer, String> {
             self.questions.borrow_mut().push(question.clone());
+            if self.is_silent.get() {
+                return Err("it sleeps".into());
+            }
             let new = (1..=5).filter(|number| *number > question.after);
             let new: Vec<_> = new.collect();
             let snapshots = new.iter().take(2).map(|number| Snapshot {
@@ -308,7 +508,10 @@ mod tests {
                 release: String::new(),
                 info: TestInfo {
                     id: TestId("t".into()),
-                    status: TestStatus::Running,
+                    status: match self.is_over.get() {
+                        true => TestStatus::Completed,
+                        false => TestStatus::Running,
+                    },
                     created_at: String::new(),
                     started_at: None,
                     completed_at: None,
@@ -328,32 +531,21 @@ mod tests {
             })
         }
 
-        async fn tell(&self, command: Command) -> Result<(), String> {
+        async fn tell(&self, command: Command) -> Result<(), NotDone> {
             self.told.borrow_mut().push(command);
             match command {
-                Command::Release => Err("nobody holds it".into()),
+                Command::Release => Err(NotDone::for_sure("nobody holds it")),
+                _ if self.is_silent.get() => Err(NotDone {
+                    why: "it sleeps".into(),
+                    is_sure: false,
+                }),
                 _ => Ok(()),
             }
         }
     }
 
-    /// Both sides, with room for that many messages.
     fn connected(room: usize) -> (Remote, Teller) {
-        let (sender, news) = sync_channel(room);
-        let (wishes, receiver) = flume::unbounded();
-        let output = Output::new(Arc::new(Log::new(10)));
-        let teller = Teller {
-            news: sender,
-            wishes: receiver,
-            is_open: output.is_open.clone(),
-        };
-        let remote = Remote {
-            news,
-            wishes,
-            output,
-            sight: Sight::default(),
-        };
-        (remote, teller)
+        connect(room, Arc::new(Log::new(10)), false)
     }
 
     const EVERY: Duration = Duration::from_secs(10);
@@ -445,6 +637,108 @@ mod tests {
         assert_eq!(app.notice.as_deref(), Some("No effect: nobody holds it."));
         view.interrupted(3);
         assert!(tokio::time::timeout(moment, serve).await.is_ok());
+    }
+
+    /// Let the leader be asked for that long.
+    async fn for_a_while(serve: &mut (impl Future<Output = ()> + Unpin), time: Duration) {
+        assert!(tokio::time::timeout(time, serve).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_that_does_not_answer_is_asked_again() {
+        let (mut view, teller) = connected(64);
+        let (leader, mut app) = (MadeUp::default(), app(Instant::now()));
+        let serve = teller.serve(&leader, EVERY);
+        tokio::pin!(serve);
+        leader.is_silent.set(true);
+        for_a_while(&mut serve, 3 * EVERY - EVERY / 2).await;
+        assert_eq!(leader.questions.borrow().len(), 3);
+        assert!(view.update(&mut app));
+        let said = "No answer from the leader: it sleeps. Trying again.";
+        assert_eq!(app.silence.as_deref(), Some(said));
+        // Nobody knows what became of that.
+        view.tell(Command::Stop);
+        for_a_while(&mut serve, EVERY / 4).await;
+        view.update(&mut app);
+        let said = "It is not known whether this had an effect: it sleeps.";
+        assert_eq!(app.notice.as_deref(), Some(said));
+
+        leader.is_silent.set(false);
+        for_a_while(&mut serve, EVERY).await;
+        view.update(&mut app);
+        assert_eq!(app.silence, None);
+        assert_eq!(app.latest().unwrap().number, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_test_that_is_over_stays_as_it_is() {
+        let (mut view, teller) = connected(64);
+        let (leader, mut app) = (MadeUp::default(), app(Instant::now()));
+        let serve = teller.serve(&leader, EVERY);
+        tokio::pin!(serve);
+        leader.is_over.set(true);
+        for_a_while(&mut serve, 5 * EVERY).await;
+        view.update(&mut app);
+        // Not before everything about it was there.
+        let history = app.model.history.iter();
+        let phases: Vec<_> = history.map(|moment| moment.now.phase).collect();
+        assert_eq!((phases.len(), phases[4]), (6, Phase::Running));
+        assert_eq!(phases[5], Phase::Finished);
+        assert_eq!(app.outcome.as_deref(), Some("the test is completed"));
+        assert_eq!(leader.questions.borrow().len(), 3);
+        // Somebody looks at another agent.
+        app.place = netanvil_dashboard::model::Place::Node("a".into());
+        view.update(&mut app);
+        for_a_while(&mut serve, 5 * EVERY).await;
+        assert_eq!(leader.questions.borrow().len(), 4);
+        view.update(&mut app);
+        assert_eq!(app.model.history.len(), 6);
+    }
+
+    #[test]
+    fn everybody_understands_how_a_test_has_ended() {
+        let info = |status, error: Option<&str>| TestInfo {
+            status,
+            error: error.map(String::from),
+            ..serde_json::from_value(serde_json::json!({
+                "id": "t", "status": "queued", "created_at": "", "config_summary": "",
+            }))
+            .unwrap()
+        };
+        for (status, error, expected) in [
+            (TestStatus::Queued, None, None),
+            (TestStatus::Starting, None, None),
+            (TestStatus::Running, None, None),
+            (TestStatus::Completed, None, Some("the test is completed")),
+            (
+                TestStatus::Cancelled,
+                None,
+                Some("the test was stopped before its end"),
+            ),
+            (TestStatus::Failed, None, Some("the test failed")),
+            (
+                TestStatus::Failed,
+                Some("no agents"),
+                Some("the test failed: no agents"),
+            ),
+        ] {
+            assert_eq!(how_it_ended(&info(status, error)).as_deref(), expected);
+        }
+    }
+
+    /// Whoever leaves the view of a test elsewhere is done with this program, but not
+    /// before the leader knows what they wanted.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_only_watches_can_go() {
+        let (mut view, teller) = connect(64, Arc::new(Log::new(10)), true);
+        assert_eq!(teller.question.lines_after, Some(0));
+        let leader = MadeUp::default();
+        view.tell(Command::Hold(5.0));
+        view.tell(Command::Stop);
+        view.left();
+        assert!(serve(teller, &leader, EVERY).await);
+        let told = [Command::Hold(5.0), Command::Stop];
+        assert_eq!(*leader.told.borrow(), told);
     }
 
     #[tokio::test(start_paused = true)]

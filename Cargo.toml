@@ -10,6 +10,7 @@ members = [
     "crates/netanvil-http",
     "crates/netanvil-net",
     "crates/netanvil-serve",
+    "crates/netanvil-certs",
     "crates/netanvil-api",
     "crates/netanvil-agent",
     "crates/netanvil-distributed",
@@ -45,6 +46,7 @@ default-members = [
     "crates/netanvil-events",
     "crates/netanvil-test-servers",
     "crates/netanvil-serve",
+    "crates/netanvil-certs",
     "crates/netanvil-api",
     "crates/netanvil-agent",
     "crates/netanvil-distributed",
@@ -118,6 +120,7 @@ clap = { version = "4.5", features = ["derive"] }
 netanvil-types = { path = "crates/netanvil-types" }
 netanvil-proto = { path = "crates/netanvil-proto" }
 netanvil-serve = { path = "crates/netanvil-serve" }
+netanvil-certs = { path = "crates/netanvil-certs" }
 netanvil-sampling = { path = "crates/netanvil-sampling" }
 netanvil-metrics = { path = "crates/netanvil-metrics" }
 netanvil-topology = { path = "crates/netanvil-topology" }

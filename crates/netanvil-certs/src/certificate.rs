@@ -1,0 +1,101 @@
+//! What is in a certificate.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use netanvil_serve::{Kind, Mark, Serial, Usage};
+use rustls::pki_types::CertificateDer;
+use time::OffsetDateTime;
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
+
+use crate::keys::one;
+use crate::{Address, Fingerprint};
+
+/// What a certificate says about its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Details {
+    pub mark: Mark,
+    /// Where a server is. Clients have none.
+    pub addresses: Vec<Address>,
+    pub serial: Serial,
+    pub from: SystemTime,
+    pub until: SystemTime,
+    /// Of the key of the owner.
+    pub key: Fingerprint,
+}
+
+impl Details {
+    pub(crate) fn from_pem(pem: &[u8]) -> Result<Self, String> {
+        Self::read(&one::<CertificateDer>(pem, "certificate")?)
+    }
+
+    pub(crate) fn read(der: &[u8]) -> Result<Self, String> {
+        let mark =
+            Mark::read(der)?.ok_or("the certificate has no mark, so it is not of netanvil")?;
+        let damaged = "the certificate is damaged";
+        let (_, certificate) = X509Certificate::from_der(der).map_err(|_| damaged)?;
+        let names = certificate.subject_alternative_name();
+        let names = names.map_err(|_| damaged)?;
+        let names = names.iter().flat_map(|names| &names.value.general_names);
+        let addresses = names.filter_map(|name| match name {
+            GeneralName::DNSName(name) => Some(Address::from_name(name)),
+            GeneralName::IPAddress(bytes) => Some(Address::from_ip(bytes)),
+            _ => None,
+        });
+        Ok(Self {
+            mark,
+            addresses: addresses.collect::<Result<_, _>>()?,
+            serial: Serial::read(der)?,
+            from: point_in_time(certificate.validity().not_before)?,
+            until: point_in_time(certificate.validity().not_after)?,
+            key: Fingerprint::of(certificate.public_key().raw),
+        })
+    }
+}
+
+pub(crate) fn point_in_time(time: ASN1Time) -> Result<SystemTime, String> {
+    let seconds = u64::try_from(time.timestamp()).ok();
+    seconds
+        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+        .ok_or_else(|| "a date in the certificate is before 1970".into())
+}
+
+/// A date for people: `2027-03-24 14:03 UTC`.
+pub fn utc(time: SystemTime) -> String {
+    let time = OffsetDateTime::from(time);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        time.year(),
+        u8::from(time.month()),
+        time.day(),
+        time.hour(),
+        time.minute()
+    )
+}
+
+/// A signed certificate that is not recorded yet. So nobody can have it.
+pub struct Draft {
+    pub(crate) pem: String,
+    pub(crate) details: Details,
+}
+
+impl Draft {
+    pub fn details(&self) -> &Details {
+        &self.details
+    }
+}
+
+/// Servers are at an address, clients are not.
+pub(crate) fn check_addresses(kind: Kind, addresses: &[Address]) -> Result<(), String> {
+    match (kind.usage(), addresses.is_empty()) {
+        (Usage::Server, true) => Err(format!(
+            "a certificate of kind {kind} needs the names or IP addresses by which clients reach \
+             that machine: netanvil-cli certs request ADDRESS... --as {kind}"
+        )),
+        (Usage::Client, false) => Err(format!(
+            "a certificate of kind {kind} has no address, but this would be for {}",
+            crate::list(addresses)
+        )),
+        _ => Ok(()),
+    }
+}

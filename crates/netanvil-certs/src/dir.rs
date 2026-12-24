@@ -1,0 +1,366 @@
+//! Where the certificates of a machine are.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use netanvil_serve::{Kind, Mark, Usage};
+
+use crate::certificate::{check_addresses, Details, Draft};
+use crate::files::{self, Rule};
+use crate::keys::PrivateKey;
+use crate::{Address, Ca, Error, Fingerprint, Request};
+
+/// Where the directory can be. The first one that exists is used, never several
+/// of them together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Places(Vec<PathBuf>);
+
+impl Places {
+    /// The variable that names the directory if no option does.
+    pub const VARIABLE: &str = "NETANVIL_CERTS";
+
+    /// The usual directory of a user, below the home directory.
+    pub const OF_THE_USER: &str = ".config/netanvil";
+
+    /// The usual directory for services.
+    pub const OF_THE_MACHINE: &str = "/etc/netanvil";
+
+    /// The directory of an option, or of the variable, or else the usual ones.
+    pub fn new(named: Option<PathBuf>) -> Result<Self, Error> {
+        Self::from(
+            named,
+            std::env::var_os(Self::VARIABLE),
+            std::env::var_os("HOME"),
+        )
+    }
+
+    fn from(
+        named: Option<PathBuf>,
+        variable: Option<OsString>,
+        home: Option<OsString>,
+    ) -> Result<Self, Error> {
+        if let Some(dir) = named.or_else(|| variable.map(PathBuf::from)) {
+            return match dir.as_os_str().is_empty() {
+                // It was meant to be something.
+                true => Err(Error::Refused(format!(
+                    "the directory for certificates (--certs or {}) has no name",
+                    Self::VARIABLE
+                ))),
+                false => Ok(Self(vec![dir])),
+            };
+        }
+        let home = home.filter(|home| !home.is_empty());
+        let user = home.map(|home| Path::new(&home).join(Self::OF_THE_USER));
+        let places = user.into_iter().chain([Self::OF_THE_MACHINE.into()]);
+        Ok(Self(places.collect()))
+    }
+
+    /// The directory with the certificates, or `None` if none of them exists.
+    fn existing(&self) -> Result<Option<Dir>, Error> {
+        for path in &self.0 {
+            // One that cannot be read, or a link that leads nowhere, is not the
+            // same as none.
+            if files::exists(path)? {
+                return Ok(Some(Dir(path.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The directory for new certificates, which may not exist yet.
+    pub fn for_new_files(&self) -> Result<Dir, Error> {
+        let existing = self.existing()?;
+        Ok(existing.unwrap_or_else(|| Dir(self.0[0].clone())))
+    }
+
+    /// The directory with a CA.
+    pub fn with_ca(&self) -> Result<Dir, Error> {
+        match self.existing()? {
+            Some(dir) if files::exists(&dir.of_ca())? => Ok(dir),
+            Some(dir) => Err(no_ca(dir.path().display())),
+            None => Err(no_ca(self)),
+        }
+    }
+}
+
+fn no_ca(place: impl std::fmt::Display) -> Error {
+    Error::Refused(format!(
+        "there is no CA in {place}. Use --certs if it is in another directory. To make one: \
+         netanvil-cli certs init"
+    ))
+}
+
+impl std::fmt::Display for Places {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let places: Vec<_> = self.0.iter().map(|p| p.display().to_string()).collect();
+        f.write_str(&places.join(" or "))
+    }
+}
+
+/// The directory with the certificates of a machine. If the CA is there as well,
+/// it is in the directory `ca` below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dir(PathBuf);
+
+impl Dir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The CAs that this machine trusts.
+    pub fn trusted(&self) -> PathBuf {
+        self.0.join("ca.crt")
+    }
+
+    /// The certificates that they have revoked.
+    pub fn revoked(&self) -> PathBuf {
+        self.0.join("crl.pem")
+    }
+
+    pub fn certificate(&self, kind: Kind) -> PathBuf {
+        self.0.join(format!("{kind}.crt"))
+    }
+
+    pub fn key(&self, kind: Kind) -> PathBuf {
+        self.0.join(format!("{kind}.key"))
+    }
+
+    pub fn request(&self, kind: Kind) -> PathBuf {
+        self.0.join(format!("{kind}.csr"))
+    }
+
+    /// The directory of the CA, which is on one machine only.
+    pub fn of_ca(&self) -> PathBuf {
+        self.0.join("ca")
+    }
+
+    /// Read the CA of this directory.
+    pub fn ca(&self) -> Result<Ca, Error> {
+        files::check_dir(&self.0)?;
+        Ca::read(&self.of_ca())
+    }
+
+    /// Put a CA into this directory, together with certificates of these kinds
+    /// for this machine. Either all of it is there afterwards, or nothing has
+    /// changed.
+    pub fn init(&self, ca: &Ca, kinds: &[Kind], now: SystemTime) -> Result<(), Error> {
+        ca.try_out(now)?;
+        let place = match files::exists(&self.0)? {
+            true => {
+                files::check_dir(&self.0)?;
+                for path in self.names(kinds) {
+                    if files::exists(&path)? {
+                        return Err(Error::Exists(path));
+                    }
+                }
+                self.path()
+            }
+            false => {
+                files::create_dir_all(files::above(&self.0))?;
+                files::above(&self.0)
+            }
+        };
+        let unfinished = files::unfinished_dir(place)?;
+        let new = Self(unfinished.path().into());
+        new.fill(ca, kinds, now)?;
+
+        // The directory with all that is in it, or one by one if it is there.
+        // Both fail if somebody else was faster.
+        match place == self.path() {
+            false => files::publish(new.path(), self.path()),
+            true => files::publish_all(&new.names(kinds), &self.names(kinds)),
+        }
+    }
+
+    /// What `init` creates. The CA comes first, so only one of two at the same
+    /// time gets further.
+    fn names(&self, kinds: &[Kind]) -> Vec<PathBuf> {
+        let own = kinds
+            .iter()
+            .flat_map(|kind| [self.key(*kind), self.certificate(*kind)]);
+        let mut names = vec![self.of_ca(), self.trusted(), self.revoked()];
+        names.extend(own);
+        names
+    }
+
+    fn fill(&self, ca: &Ca, kinds: &[Kind], now: SystemTime) -> Result<(), Error> {
+        let list = ca.empty_list(now)?;
+        ca.write(&self.of_ca(), &list)?;
+        files::create(&self.trusted(), ca.certificate_pem())?;
+        files::create(&self.revoked(), &list)?;
+        for kind in kinds {
+            let mark = Mark {
+                kind: *kind,
+                name: "localhost".parse()?,
+            };
+            let addresses = match kind.usage() {
+                Usage::Server => Address::this_machine(),
+                Usage::Client => Vec::new(),
+            };
+            let key = PrivateKey::new()?;
+            let certificate = ca.sign(mark, &addresses, &key.public()?, None, now)?;
+            files::create(&self.key(*kind), key.pem())?;
+            self.issue(certificate, &self.certificate(*kind))?;
+        }
+        Ok(())
+    }
+
+    /// Make a key, and a request for a certificate for it. The key stays here.
+    pub fn new_request(&self, kind: Kind, addresses: &[Address]) -> Result<Fingerprint, Error> {
+        check_addresses(kind, addresses)?;
+        let (key, request) = (self.key(kind), self.request(kind));
+        files::create_dir_all(&self.0)?;
+        files::check_dir(&self.0)?;
+        for path in [&self.certificate(kind), &key, &request] {
+            if files::exists(path)? {
+                return Err(Error::Exists(path.clone()));
+            }
+        }
+        let new = PrivateKey::new()?;
+        files::create(&key, new.pem())?;
+        files::create(&request, Request::create(&new, addresses)?).inspect_err(|_| {
+            files::remove(&key);
+        })?;
+        Ok(new.public()?.fingerprint())
+    }
+
+    /// Give a certificate of the CA in this directory to its owner. The CA keeps
+    /// a copy, which is written first: what is not recorded could not be
+    /// revoked.
+    pub fn issue(&self, certificate: Draft, to: &Path) -> Result<(), Error> {
+        if files::exists(to)? {
+            return Err(Error::Exists(to.into()));
+        }
+        let copies = self.issued_dir();
+        files::check_dir(&copies)?;
+        let copy = format!("{}.crt", certificate.details().serial);
+        files::create(&copies.join(copy), &certificate.pem)?;
+        files::create(to, &certificate.pem)
+    }
+
+    /// The certificates that the CA in this directory has signed, the oldest
+    /// first.
+    pub fn issued(&self) -> Result<Vec<Details>, Error> {
+        let dir = self.issued_dir();
+        for dir in [&self.0, &self.of_ca(), &dir] {
+            files::check_dir(dir)?;
+        }
+        let entries = std::fs::read_dir(&dir).map_err(Error::io(&dir))?;
+        let mut issued = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(Error::io(&dir))?.path();
+            // Others were not finished.
+            if path.extension().is_some_and(|extension| extension == "crt") {
+                let pem = files::read(&path, Rule::Trusted)?;
+                issued.push(Details::from_pem(&pem).map_err(Error::file(&path))?);
+            }
+        }
+        issued.sort_by_key(|details| (details.from, details.serial.to_string()));
+        Ok(issued)
+    }
+
+    fn issued_dir(&self) -> PathBuf {
+        self.of_ca().join("issued")
+    }
+}
+
+impl Ca {
+    /// Read the CA in a directory: `ca.crt` and `ca.key`.
+    pub fn read(dir: &Path) -> Result<Self, Error> {
+        files::check_dir(dir)?;
+        let [certificate, key, _] = Self::files(dir);
+        let secret = files::read(&key, Rule::Secret)?;
+        let public = files::read(&certificate, Rule::Trusted)?;
+        Self::from_pem(&public, &secret).map_err(Error::file(dir))
+    }
+
+    fn write(&self, dir: &Path, list: &str) -> Result<(), Error> {
+        let [certificate, key, revoked] = Self::files(dir);
+        files::create_dir(dir)?;
+        files::create_dir(&dir.join("issued"))?;
+        files::create(&key, self.key_pem())?;
+        files::create(&certificate, self.certificate_pem())?;
+        files::create(&revoked, list)
+    }
+
+    fn files(dir: &Path) -> [PathBuf; 3] {
+        ["ca.crt", "ca.key", "crl.pem"].map(|name| dir.join(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places(named: Option<&str>, variable: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
+        let os = |text: Option<&str>| text.map(OsString::from);
+        Places::from(named.map(PathBuf::from), os(variable), os(home))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn one_directory_is_named_or_there_are_two_usual_ones() {
+        let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let home = Some("/home/ann");
+        assert_eq!(places(Some("a"), Some("b"), home), paths(&["a"]));
+        assert_eq!(places(None, Some("b"), home), paths(&["b"]));
+        let usual = ["/home/ann/.config/netanvil", "/etc/netanvil"];
+        assert!(Path::new(usual[0]).ends_with(Places::OF_THE_USER));
+        assert_eq!(places(None, None, home), paths(&usual));
+        for nowhere in [None, Some("")] {
+            assert_eq!(places(None, None, nowhere), paths(&usual[1..]));
+        }
+        // Set to nothing is not the same as not set.
+        let empty = Some(OsString::new());
+        assert!(Places::from(None, empty, Some("/home/ann".into())).is_err());
+        assert!(Places::from(Some(PathBuf::new()), None, None).is_err());
+    }
+
+    #[test]
+    fn a_ca_is_not_looked_for_in_the_other_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        let places = Places(vec![first.clone(), second.clone()]);
+        let error = places.with_ca().unwrap_err().to_string();
+        for part in [&first, &second].map(|path| path.to_str().unwrap()) {
+            assert!(error.contains(part), "{error}");
+        }
+        assert!(error.contains("certs init"), "{error}");
+        std::fs::create_dir_all(second.join("ca")).unwrap();
+        assert_eq!(places.with_ca().unwrap(), Dir(second.clone()));
+        std::fs::create_dir(&first).unwrap();
+        let error = places.with_ca().unwrap_err().to_string();
+        assert!(!error.contains(second.to_str().unwrap()), "{error}");
+    }
+
+    #[test]
+    fn the_first_directory_that_exists_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        let places = Places(vec![first.clone(), second.clone()]);
+        assert_eq!(places.existing().unwrap(), None);
+        assert_eq!(places.for_new_files().unwrap(), Dir(first.clone()));
+        std::fs::create_dir(&second).unwrap();
+        assert_eq!(places.existing().unwrap(), Some(Dir(second.clone())));
+        assert_eq!(places.for_new_files().unwrap(), Dir(second));
+        std::fs::create_dir(&first).unwrap();
+        assert_eq!(places.existing().unwrap(), Some(Dir(first.clone())));
+
+        // The home of a user that has none.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let places = Places(vec![file.join(Places::OF_THE_USER), first.clone()]);
+        assert_eq!(places.existing().unwrap(), Some(Dir(first)));
+        // One that cannot be looked at is not passed over, nor one that is
+        // elsewhere at the moment.
+        let long = dir.path().join("x".repeat(300));
+        let error = Places(vec![long, file.clone()]).existing().unwrap_err();
+        assert!(matches!(error, Error::Io { .. }), "{error}");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+        let places = Places(vec![link.clone(), file]);
+        assert_eq!(places.existing().unwrap(), Some(Dir(link)));
+    }
+}

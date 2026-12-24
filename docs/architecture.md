@@ -1058,6 +1058,7 @@ netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, authenticate and limit clients.
+netanvil-certs          Certificates of a cluster: CA, requests, lifetimes, files.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).
@@ -1078,6 +1079,7 @@ types ── metrics ── core
 topology ── core, http, test-servers
            └─────── proto
 core, protocol crates, plugin crates, events ── runner
+serve ── certs
 core, proto, serve ── api
 runner, api, proto, serve ── agent
 core, metrics, proto, serve ── distributed

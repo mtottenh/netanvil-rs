@@ -475,17 +475,46 @@ fn what_the_controller_does_is_what_it_has_done() {
     assert_eq!(row.last(), Some(&"50%"));
 }
 
+/// A target that takes requests and does not answer them has not done them. The chart
+/// shows that at once.
+#[test]
+fn what_is_not_answered_is_not_done() {
+    let mut app = with("fine", |now| {
+        let silent = |figures: &mut Figures| {
+            figures.sent = figures.asked;
+            figures.done = Some(0.0);
+        };
+        silent(&mut now.figures);
+        now.nodes
+            .iter_mut()
+            .for_each(|node| silent(&mut node.figures));
+    });
+    let screen = text(&draw(&mut app, 80, 24));
+    let agent = screen.lines().find(|line| line.contains(" lg-01 "));
+    let agent: Vec<_> = agent.expect("an agent").split_whitespace().collect();
+    assert_eq!(agent[1..5], ["lg-01", "ok", "8,333", "0%"], "{screen}");
+    let target = " Target   ?      nothing was answered in the last interval\n";
+    assert!(screen.contains(target), "{screen}");
+    // Here, the chart is alone.
+    keys(&mut app, "5");
+    let screen = text(&draw(&mut app, 80, 24));
+    assert!(screen.contains("█ done ░ not done"), "{screen}");
+    let chart = screen.lines().filter(|line| line.contains('┤'));
+    let last: Vec<_> = chart.filter_map(|line| line.chars().nth(79)).collect();
+    assert!(last.contains(&'░') && !last.contains(&'█'), "{screen}");
+}
+
 #[test]
 fn very_large_numbers_do_not_break_the_columns() {
     let mut app = with("worker", |now| {
         let huge = |figures: &mut Figures| {
             figures.asked = Some(9.876e14);
             figures.sent = Some(1e300);
-            figures.done = Some(f64::INFINITY);
+            figures.done = Some(9.7e14);
             figures.response.p99 = Some(1.23e14);
             figures.in_flight = Some(u64::MAX);
             let failed = Failed {
-                per_sec: 9.9e14,
+                per_sec: 1.9e14,
                 total: u64::MAX,
             };
             figures.failed = Some(Kind::ALL.map(|kind| (kind, failed)).into_iter().collect());

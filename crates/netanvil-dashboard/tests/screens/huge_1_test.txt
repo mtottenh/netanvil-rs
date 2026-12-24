@@ -1,24 +1,24 @@
  checkout-soak  POST https://shop.exam…  HELD at 999T/s  4:13 of 10:00  0 s old
  ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 9!
  Load     ok     1P of 988T requests/s. Held by hand
- Target   ?      no figures yet
+ Target   FAILS  78% of the requests, mostly broken, seen by 12 of 12 agents
  Client   LATE   lg-07 › worker 3: waits 50% of the time for CPU 5: postgres (…
- Agents   11/12  ■■■■■■!■■■■■  1 late
-─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
- 1.2P ┤                               ▁   160T ┤
+ Agents   0/12   !!!!!!!!!!!!  12 fail
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+ 1.2P ┤                               ╌   160T ┤
       ┤                               █        ┤                               ░
  600T ┤                               █    80T ┤                               ░
       ┤                               █        ┤                               ░
       ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█        ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌░
-─ Problems 1 ─────────────────────────────────────────────────────────── since ─
-▶  LATE   lg-07 › worker 3  waits 50% of the time for CPU 5: postgres (pi… 2:51
-─ Agents 12 ────────── rate/s── sent── late─ p99, ms─ failed─ threads───────────
-  lg-07      LATE          1P   101%   9.8%     123T       – ▅▄▄!▄▄▅▄          ┃
-  lg-01      ok            1P   101%  0.02%     123T       – ▄▄▅▅▄▄▅▄          ┃
-  lg-02      ok            1P   101%  0.02%     123T       – ▅▅▄▄▄▄▅▄          ┃
-  lg-03      ok            1P   101%  0.02%     123T       – ▅▅▄▅▄▄▅▄          ┃
-  lg-04      ok            1P   101%  0.02%     123T       – ▅▅▄▄▅▅▄▄          │
-  lg-05      ok            1P   101%  0.02%     123T       – ▅▅▄▄▄▄▅▄          │
-  lg-06      ok            1P   101%  0.02%     123T       – ▅▄▄▅▄▄▅▄          │
+─ Problems 2 ─────────────────────────────────────────────────────────── since ─
+▶  FAILS  all               78% of the requests, mostly broken, seen by 1… 4:13
+   LATE   lg-07 › worker 3  waits 50% of the time for CPU 5: postgres (pi… 2:51
+─ Agents 12 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
+  lg-01      FAILS         1P    98%  0.02%     123T     78% ▄▄▅▅▄▄▅▄          ┃
+  lg-02      FAILS         1P    98%  0.02%     123T     78% ▅▅▄▄▄▄▅▄          ┃
+  lg-03      FAILS         1P    98%  0.02%     123T     78% ▅▅▄▅▄▄▅▄          ┃
+  lg-04      FAILS         1P    98%  0.02%     123T     78% ▅▅▄▄▅▅▄▄          │
+  lg-05      FAILS         1P    98%  0.02%     123T     78% ▅▅▄▄▄▄▅▄          │
+  lg-06      FAILS         1P    98%  0.02%     123T     78% ▅▄▄▅▄▄▅▄          │
  ↑↓ choose  Enter open  l log  r release  p pause  s stop  ? help  q leave

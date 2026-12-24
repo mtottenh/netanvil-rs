@@ -161,7 +161,7 @@ impl Chart {
             buf.set_stringn(area.x, area.y + y as u16, text, AXIS.into(), look.dim());
         }
         if is_empty {
-            let text = "no figures yet";
+            let text = "no figures";
             let room = area.width - AXIS;
             let x = area.x + AXIS + room.saturating_sub(text.len() as u16) / 2;
             let room = usize::from(area.right() - x);
@@ -274,7 +274,7 @@ mod tests {
                 "      ┤████  ▁",
             ]
         );
-        assert_eq!(drawn(vec![None; 14], 1), ["      ┤no figures yet"]);
+        assert_eq!(drawn(vec![None; 14], 1), ["      ┤  no figures  "]);
         // No room at all.
         assert_eq!(drawn(Vec::new(), 1), ["       "]);
     }

@@ -195,12 +195,17 @@ impl Page<'_> {
         let state = node.map(|node| node.state);
         let is_paused = app.now().is_some_and(|now| now.held == Some(0.0));
         let phase = app.now().map(|now| now.phase);
+        // Delays and latencies are those of requests that are done.
+        let is_quiet = app.figures().filter(|f| f.done == Some(0.0));
+        let sent = is_quiet.and_then(|f| f.sent);
         let text = match (state, phase) {
             (Some(State::Lost), _) => "not known while the agent does not answer",
             (Some(State::Failed), _) => "it does not take part any more",
             (_, Some(Phase::Draining | Phase::Finished)) => "nothing is sent any more",
             _ if is_paused => "not known while nothing is sent",
             (_, None) => "the test has not started yet",
+            _ if sent == Some(0.0) => "nothing was sent in the last interval",
+            _ if sent.is_some() => "nothing was answered in the last interval",
             _ => "no figures yet",
         };
         (Word::Unknown, text.into())
@@ -358,10 +363,10 @@ impl Page<'_> {
         let place = &self.app.place;
         let series = self.series(area.width, |moment| {
             let f = moment.figures(place)?;
-            Some((f.sent?, f.asked?))
+            Some((f.done?, f.asked?))
         });
         let chart = Chart::new(series, self.look.good());
-        self.chart(area, buf, "Rate/s", Some(("sent", "not sent")), chart);
+        self.chart(area, buf, "Rate/s", Some(("done", "not done")), chart);
     }
 
     fn latency_chart(&self, area: Rect, buf: &mut Buffer) {

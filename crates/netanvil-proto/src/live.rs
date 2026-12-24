@@ -678,6 +678,13 @@ impl Figures {
         let asked = self.asked.filter(|asked| *asked > 0.0)?;
         Some(self.sent? / asked)
     }
+
+    /// Part of the requests that were due that was done. It is low if this side does
+    /// not send them, and also if the target does not answer.
+    pub fn fulfilled(&self) -> Option<f64> {
+        let asked = self.asked.filter(|asked| *asked > 0.0)?;
+        Some(self.done? / asked)
+    }
 }
 
 impl Failures {
@@ -767,7 +774,7 @@ impl Snapshot {
         bound(&mut self.at, LONGEST);
         bound(&mut self.interval, LONGEST);
         bound(&mut self.lag, LONGEST);
-        self.held.iter_mut().for_each(|rate| bound(rate, MOST));
+        bound_if_known(&mut self.held, MOST);
         self.figures.make_harmless();
         self.nodes.iter_mut().for_each(Node::make_harmless);
         if let Some(control) = &mut self.control {
@@ -792,6 +799,11 @@ fn bound(value: &mut f64, most: f64) {
     };
 }
 
+/// What cannot be a value is not known.
+fn bound_if_known(value: &mut Option<f64>, most: f64) {
+    *value = value.and_then(known).map(|value| value.clamp(0.0, most));
+}
+
 fn clean(text: &mut String) {
     if let std::borrow::Cow::Owned(changed) = printable(text) {
         *text = changed;
@@ -804,7 +816,7 @@ fn clean(text: &mut String) {
 impl Node {
     pub fn make_harmless(&mut self) {
         clean(&mut self.name);
-        self.age.iter_mut().for_each(|age| bound(age, LONGEST));
+        bound_if_known(&mut self.age, LONGEST);
         // This one may be longer than a name: people have to read all of it.
         if let Some(error) = &mut self.error {
             *error = printable(error).into_owned();
@@ -819,7 +831,7 @@ impl Node {
 impl Thread {
     pub fn make_harmless(&mut self) {
         self.cpus.iter_mut().for_each(clean);
-        self.silent.iter_mut().for_each(|secs| bound(secs, LONGEST));
+        bound_if_known(&mut self.silent, LONGEST);
         self.figures.make_harmless();
         if let Some(time) = &mut self.time {
             bound(&mut time.works, 1.0);
@@ -848,10 +860,10 @@ impl Figures {
         let quantiles = [&mut self.response, &mut self.service];
         let quantiles = quantiles.into_iter();
         let latencies = quantiles.flat_map(|q| [&mut q.p50, &mut q.p90, &mut q.p99]);
-        for value in rates.into_iter().chain(latencies).flatten() {
-            bound(value, MOST);
+        for value in rates.into_iter().chain(latencies) {
+            bound_if_known(value, MOST);
         }
-        self.late.iter_mut().for_each(|part| bound(part, 1.0));
+        bound_if_known(&mut self.late, 1.0);
         if let Some(d) = &mut self.delays {
             for delay in [&mut d.timer, &mut d.worker, &mut d.tasks, &mut d.longest] {
                 bound(delay, MOST);
@@ -899,10 +911,8 @@ impl About {
     pub fn make_harmless(&mut self) {
         clean(&mut self.name);
         clean(&mut self.what);
-        self.planned
-            .iter_mut()
-            .for_each(|secs| bound(secs, LONGEST));
-        self.warmup.iter_mut().for_each(|secs| bound(secs, LONGEST));
+        bound_if_known(&mut self.planned, LONGEST);
+        bound_if_known(&mut self.warmup, LONGEST);
         let nodes = std::mem::take(&mut self.nodes).into_iter();
         let nodes = nodes.map(|(mut name, mut about)| {
             clean(&mut name);
@@ -919,10 +929,9 @@ impl About {
 impl Control {
     fn make_harmless(&mut self) {
         bound(&mut self.wants, MOST);
-        let times = self.no_increase_for.iter_mut();
-        times.for_each(|secs| bound(secs, LONGEST));
-        for value in [&mut self.least, &mut self.most].into_iter().flatten() {
-            bound(value, MOST);
+        bound_if_known(&mut self.no_increase_for, LONGEST);
+        for value in [&mut self.least, &mut self.most] {
+            bound_if_known(value, MOST);
         }
         self.held_back_by.iter_mut().for_each(clean);
         self.limits.truncate(100);
@@ -930,8 +939,8 @@ impl Control {
             clean(&mut limit.name);
             clean(&mut limit.metric);
             clean(&mut limit.unit);
-            for value in [&mut limit.now, &mut limit.allowed].into_iter().flatten() {
-                bound(value, MOST);
+            for value in [&mut limit.now, &mut limit.allowed] {
+                bound_if_known(value, MOST);
             }
         }
         self.steps.truncate(10_000);
@@ -1443,9 +1452,10 @@ mod tests {
         snapshot.make_harmless();
         let node = &snapshot.nodes[0];
         assert_eq!(node.figures.done, Some(1e15));
+        // What is no number is not known, which is not the same as 0.
         assert_eq!(
             (node.figures.late, node.figures.response.p90),
-            (Some(0.0), Some(0.0))
+            (Some(0.0), None)
         );
         let time = node.threads[0].time.unwrap();
         assert_eq!((time.works, time.waits), (1.0, 0.0));

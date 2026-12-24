@@ -5,7 +5,7 @@
  Target   FAILS  13% of the requests, mostly rejected, seen by 12 of 12 agents
  Client   ok     0.02% of the requests start more than 1 ms late
  Agents   0/12   !!!!!!!!!!!!  12 fail
-─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
  160k ┤                                    500 ┤              ▆
       ┤███████████████▄▄▄▄▄                    ┤              █
   80k ┤█████████████████████████▄▄▄▄▄▂▂    250 ┤              █▄▄▅▄▄
@@ -13,7 +13,7 @@
       ┤████████████████████████████████        ┤████████████████████████████████
 ─ Problems 1 ─────────────────────────────────────────────────────────── since ─
 ▶  FAILS  all  13% of the requests, mostly rejected, seen by 12 of 12 age… 3:06
-─ Agents 12 ────────── rate/s── sent── late─ p99, ms─ failed─ threads───────────
+─ Agents 12 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
   lg-01      FAILS      5,867   100%  0.02%      119     13% ▃▃▃▃▃▃▃▃          ┃
   lg-02      FAILS      5,866   100%  0.01%      109     13% ▄▃▃▃▃▃▃▃          ┃
   lg-03      FAILS      5,864  99.9%  0.01%      115     13% ▃▃▃▃▃▃▃▃          ┃

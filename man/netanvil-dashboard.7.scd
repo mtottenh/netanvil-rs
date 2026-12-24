@@ -64,11 +64,14 @@ says where you are.
 
 *SLOW*
 	Answers take more than 5 seconds at the 99th percentile, or do not come, or too
-	many requests are in flight.
+	many requests are in flight, or the target has answered less than 90% of the
+	requests in each of the last three intervals.
 
 *LATE*
-	More than 10% of the requests start more than 1 ms late, or a busy worker drops
-	more than 1% of them. This side is the reason, not the target.
+	More than 10% of the requests start more than 1 ms late, or they start more than
+	5 ms late on average, or a busy worker drops more than 1% of them. The timer thread
+	is late if it hands them out more than 1 ms late on average. This side is the
+	reason, not the target.
 
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.
@@ -77,9 +80,11 @@ What is lightly shaded should not be there: in a chart of the rate, requests tha
 asked for and not done, and in one of the latency, time that requests have waited in the
 client. A dash is something that is not known, which is not the same as 0.
 
-These limits are those of the result, see *RESULTS* in *netanvil-cli*(1), but the
-view applies them to each agent and thread as well. If most threads have the same
-trouble, it is one of their agent, and if most agents have it, one of the test.
+The view applies these limits to each interval, agent and thread. If most threads have
+the same trouble, it is one of their agent, and if most agents have it, one of the test.
+The result says whether the client or the server was saturated during the whole test. It
+has nearly the same limits, but for the rate it is 90%. So trouble that was
+short, or that only some of the threads had, can be missing there.
 
 # KEYS
 

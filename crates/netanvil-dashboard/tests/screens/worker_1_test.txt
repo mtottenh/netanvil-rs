@@ -5,7 +5,7 @@
  Target   ok     p99 is 40 ms from the start of a request, 0.01% fail
  Client   LATE   lg-07 › worker 3: waits 50% of the time for CPU 5: postgres (…
  Agents   11/12  ■■■■■■!■■■■■  1 late
-─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
  120k ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁     80 ┤                              ░
       ┤████████████████████████████████        ┤ ░░░░ ░░░ ░░  ░░ ░ ░  ░   ░░  ░
   60k ┤████████████████████████████████     40 ┤░░░░░░░░░░░░░░░░░░░░░░░░░╌░░░░░░
@@ -13,7 +13,7 @@
       ┤████████████████████████████████        ┤████████████████████████████████
 ─ Problems 1 ─────────────────────────────────────────────────────────── since ─
 ▶  LATE   lg-07 › worker 3  waits 50% of the time for CPU 5: postgres (pi… 2:51
-─ Agents 12 ────────── rate/s── sent── late─ p99, ms─ failed─ threads───────────
+─ Agents 12 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
   lg-07      LATE       8,106    97%   9.8%      273   0.01% ▅▄▄!▄▄▅▄          ┃
   lg-01      ok         8,326  99.9%  0.02%       40   0.01% ▄▄▅▅▄▄▅▄          ┃
   lg-02      ok         8,326  99.9%  0.02%       41   0.01% ▅▅▄▄▄▄▅▄          ┃

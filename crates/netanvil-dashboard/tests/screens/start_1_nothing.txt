@@ -5,10 +5,10 @@
  Target   ?      the test has not started yet
  Client   ?      the test has not started yet
 
-─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
       ┤                                        ┤
       ┤                                        ┤
-      ┤         no figures yet                 ┤         no figures yet
+      ┤           no figures                   ┤           no figures
       ┤                                        ┤
       ┤                                        ┤
 ─ Problems ─────────────────────────────────────────────────────────────────────

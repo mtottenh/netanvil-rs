@@ -10,7 +10,7 @@ use ratatui::widgets::Widget;
 use super::parts::*;
 use super::Page;
 use crate::app::{Item, Order, Screen};
-use crate::findings::{is_low, word_of_thread, Word};
+use crate::findings::{is_behind, is_low, word_of_thread, Word};
 use crate::fmt;
 use crate::model::{is_reduced, workers, Place};
 
@@ -26,7 +26,7 @@ fn agents(now: &Snapshot) -> Vec<Column> {
         left("", names.max().unwrap_or(0).clamp(9, 20) as u16, 0),
         left("", 7, 0),
         right("rate/s", 9, 1),
-        right("sent", 6, 3),
+        right("done", 6, 3),
         right("late", 6, 2),
         right("p99, ms", 8, 4),
         right("failed", 7, 6),
@@ -199,7 +199,12 @@ impl Page<'_> {
             Line::from(Span::styled(node.name.clone(), look.bold())),
             Line::from(word),
             number(look, f.sent, |n| fmt::rate(n, 9), false),
-            number(look, f.achieved(), fmt::part, is_low(f, interval)),
+            number(
+                look,
+                f.fulfilled(),
+                fmt::part,
+                is_low(f, interval) || is_behind(f),
+            ),
             number(
                 look,
                 f.late,

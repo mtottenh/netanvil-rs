@@ -5,15 +5,15 @@
  Target   ?      no figures yet
  Client   ?      no figures yet
  Agents   0/5    ·····
-─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
       ┤                                        ┤
       ┤                                        ┤
-      ┤         no figures yet                 ┤         no figures yet
+      ┤           no figures                   ┤           no figures
       ┤                                        ┤
       ┤                                        ┤
 ─ Problems ─────────────────────────────────────────────────────────────────────
    –
-─ Agents 5 ─────────── rate/s── sent── late─ p99, ms─ failed─ threads───────────
+─ Agents 5 ─────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
 ▶ lg-01      ready          –      –      –        –       – ········
   lg-02      loads          –      –      –        –       – ········
   lg-03      ready          –      –      –        –       – ········

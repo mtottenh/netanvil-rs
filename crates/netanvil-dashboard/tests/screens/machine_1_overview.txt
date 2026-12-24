@@ -5,7 +5,7 @@
  Target   ok     p99 is 39 ms from the start of a request, 0.03% fail
  Client   LATE   in 6 of 6 workers, requests wait for each other
  Threads  1/7    ■!!!!!!  6 late
-─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
   10k ┤▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄     80 ┤             ░
       ┤████████████████████████████████        ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
    5k ┤████████████████████████████████     40 ┤░░█░░░█░░██░░███░░░░█░█░░█░░░█░░

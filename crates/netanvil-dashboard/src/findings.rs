@@ -5,7 +5,10 @@
 //! it is about the test.
 //!
 //! The limits are those of the engine, which says in `signals` what it counts as
-//! saturation, so that the view and the result of a test agree.
+//! saturation, but they apply to each interval, agent and thread. So there can be
+//! trouble here that is too short or too small for the result. Two rules are only here:
+//! a rate is low below 99% and not only below 90%, and a target that has answered less
+//! than it got for several intervals is slow.
 
 use netanvil_proto::history::History;
 use netanvil_proto::live::{
@@ -378,7 +381,8 @@ pub fn catches_up(figures: &Figures, interval: Secs) -> bool {
     sent > 1.1 * due + 3.0 * due.sqrt() + 1.0
 }
 
-fn is_behind(figures: &Figures) -> bool {
+/// Whether the target answers less than it gets.
+pub fn is_behind(figures: &Figures) -> bool {
     let (Some(sent), Some(done)) = (figures.sent, figures.done) else {
         return false;
     };

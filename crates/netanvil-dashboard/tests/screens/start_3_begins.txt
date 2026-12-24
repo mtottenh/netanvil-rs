@@ -5,7 +5,7 @@
  Target   ok     p99 is 39 ms from the start of a request, 0.01% fail
  Client   ok     0.02% of the requests start more than 1 ms late
  Agents   5/5    ■■■■■
-─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
   50k ┤                                     40 ┤                               ▇
       ┤                               █        ┤                               █
   25k ┤                               █     20 ┤                               █
@@ -13,7 +13,7 @@
       ┤                               █        ┤                               █
 ─ Problems ─────────────────────────────────────────────────────────────────────
    none
-─ Agents 5 ─────────── rate/s── sent── late─ p99, ms─ failed─ threads───────────
+─ Agents 5 ─────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
 ▶ lg-01      ok         7,994  99.9%  0.02%       39   0.01% ▄▄▄▄▅▄▄▄
   lg-02      ok         7,995  99.9%  0.02%       38   0.01% ▄▅▄▄▄▄▄▄
   lg-03      ok         7,999   100%  0.02%       39   0.01% ▄▄▄▄▄▅▄▄

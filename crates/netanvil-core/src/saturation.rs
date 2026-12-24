@@ -276,7 +276,7 @@ impl SaturationDetector {
             rate_achievement: self.recent.achievement(),
             ..assess(&load, tick)
         };
-        (info.workers_behind, info.worst_workers) = workers_behind(&per_worker, &self.cpus);
+        name_workers(&mut info, &per_worker, &self.cpus);
         if unresponsive {
             info.client_signals.push(ClientSignal::UnresponsiveWorker);
         }
@@ -334,7 +334,7 @@ impl SaturationDetector {
             ..assess(&load, total)
         };
         let per_worker: Vec<_> = timer.per_worker_measured().collect();
-        (info.workers_behind, info.worst_workers) = workers_behind(&per_worker, &self.cpus);
+        name_workers(&mut info, &per_worker, &self.cpus);
         let responsiveness = &self.responsiveness;
         if responsiveness.failed {
             info.client_signals.push(ClientSignal::UnresponsiveWorker);
@@ -506,20 +506,24 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         client_signals: Vec::new(),
         // Up to the caller as well.
         workers_behind: 0,
+        only_some_workers_behind: false,
         worst_workers: Vec::new(),
     };
     info.client_signals = client_signals(load, &info, metrics);
     concluded(info)
 }
 
+/// Part of the requests that workers can drop without being too slow.
+const MAX_DROPPED: f64 = 0.01;
+
 /// Find the workers that are the problem rather than the load as a whole: they
-/// drop a much larger part of their requests than the median worker. Returns how many there
-/// are, and the worst of them.
+/// drop a much larger part of their requests than the median worker. Notes how
+/// many there are, the worst of them, and whether the others keep up.
 ///
 /// This does not wait until the drops matter for the whole test. With many
 /// workers, one that is stuck half of the time costs less than 1% of all
 /// requests.
-fn workers_behind(per_worker: &[HandoutCounts], cpus: &[Option<usize>]) -> (u64, Vec<WorkerDrops>) {
+fn name_workers(info: &mut SaturationInfo, per_worker: &[HandoutCounts], cpus: &[Option<usize>]) {
     /// Longer lists do not help to find out what is wrong.
     const MAX_LISTED: usize = 3;
     /// With fewer, one of several workers with random drops often has twice as many
@@ -527,7 +531,7 @@ fn workers_behind(per_worker: &[HandoutCounts], cpus: &[Option<usize>]) -> (u64,
     const MIN_DROPS: u64 = 30;
     // The totals say everything about a single worker.
     if per_worker.len() < 2 {
-        return (0, Vec::new());
+        return;
     }
     let part = |counts: &HandoutCounts| ratio(counts.dropped, counts.due());
     // Not all others together: one very bad worker would hide a second one. Of two
@@ -536,12 +540,18 @@ fn workers_behind(per_worker: &[HandoutCounts], cpus: &[Option<usize>]) -> (u64,
     parts.sort_by(f64::total_cmp);
     let median = parts[(parts.len() - 1) / 2];
     let is_behind = |own: &HandoutCounts| {
-        own.dropped >= MIN_DROPS && part(own) > 0.01 && part(own) > 2.0 * median
+        own.dropped >= MIN_DROPS && part(own) > MAX_DROPPED && part(own) > 2.0 * median
     };
-    let mut behind: Vec<_> = per_worker
+    let (mut behind, others): (Vec<_>, Vec<_>) = per_worker
         .iter()
         .enumerate()
-        .filter(|(_, counts)| is_behind(counts))
+        .partition(|(_, counts)| is_behind(counts));
+    behind.sort_by_key(|(_, counts)| std::cmp::Reverse(counts.dropped));
+    let others: HandoutCounts = others.into_iter().map(|(_, counts)| *counts).sum();
+    info.workers_behind = behind.len() as u64;
+    info.only_some_workers_behind = !behind.is_empty() && part(&others) <= MAX_DROPPED;
+    let worst = behind.into_iter().take(MAX_LISTED);
+    info.worst_workers = worst
         .map(|(worker, counts)| WorkerDrops {
             worker,
             cpu: cpus.get(worker).copied().flatten(),
@@ -549,10 +559,6 @@ fn workers_behind(per_worker: &[HandoutCounts], cpus: &[Option<usize>]) -> (u64,
             backpressure_drops: counts.dropped,
         })
         .collect();
-    behind.sort_by_key(|w| std::cmp::Reverse(w.backpressure_drops));
-    let count = behind.len() as u64;
-    behind.truncate(MAX_LISTED);
-    (count, behind)
 }
 
 /// Draw the conclusion from the signals.
@@ -592,8 +598,8 @@ fn client_signals(
     let requests = metrics.total_requests();
     let late = is_late(requests, metrics.total_delay_count_over_1ms())
         && (info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10);
-    let too_busy =
-        info.backpressure_ratio > 0.01 || never_started(load, metrics) as f64 > 0.05 * attempted;
+    let too_busy = info.backpressure_ratio > MAX_DROPPED
+        || never_started(load, metrics) as f64 > 0.05 * attempted;
     let counts = metrics.counts();
     let failed = ratio(
         counts.not_issued + counts.generator_errors,
@@ -883,8 +889,13 @@ mod tests {
     #[test]
     fn workers_are_only_named_if_they_differ_from_the_others() {
         let named = |per_worker: &[(u64, u64)]| {
-            let (count, worst) = workers_behind(&handed_out(per_worker), &[]);
-            (count, worst.iter().map(|w| w.worker).collect::<Vec<_>>())
+            let mut info = SaturationInfo::default();
+            name_workers(&mut info, &handed_out(per_worker), &[]);
+            let worst = info.worst_workers;
+            (
+                info.workers_behind,
+                worst.iter().map(|w| w.worker).collect::<Vec<_>>(),
+            )
         };
         let none = (0, vec![]);
         assert_eq!(named(&[]), none);
@@ -914,6 +925,24 @@ mod tests {
             many[worker] = (1000 - dropped, dropped);
         }
         assert_eq!(named(&many), (5, vec![5, 9, 3]));
+    }
+
+    /// If the others are behind as well, the load as a whole is too much.
+    #[test]
+    fn only_some_workers_are_behind_if_the_others_keep_up_together() {
+        let only_some = |per_worker: &[(u64, u64)]| {
+            let mut info = SaturationInfo::default();
+            name_workers(&mut info, &handed_out(per_worker), &[]);
+            (info.workers_behind, info.only_some_workers_behind)
+        };
+        assert_eq!(only_some(&[(8_049, 3_951), (1_284, 10_716)]), (1, false));
+        assert_eq!(only_some(&[(11_900, 100), (1_284, 10_716)]), (1, true));
+        assert_eq!(only_some(&[(11_800, 200), (1_284, 10_716)]), (1, false));
+        assert_eq!(only_some(&[(12_000, 0), (12_000, 0)]), (0, false));
+        assert_eq!(only_some(&[(1_000, 11_000)]), (0, false));
+        // One of the others drops a bit more than 1%, but all of them less.
+        let many = [(1000, 0), (1000, 0), (980, 20), (100, 900)];
+        assert_eq!(only_some(&many), (1, true));
     }
 
     /// Per tick from the drops since the last one, at the end without those of

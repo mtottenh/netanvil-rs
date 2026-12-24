@@ -431,8 +431,10 @@ Each tick, and once for the whole test, the load is assessed:
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
-with their CPUs. More CPUs do not help then: maybe something else runs on theirs,
-or their requests take more work. This does not depend on the assessment, because
+with their CPUs. If the other workers together drop at most 1%
+(`only_some_workers_behind`), more CPUs do not help: maybe something else runs on
+those of the few, or their requests take more work. If the others are behind as
+well, the advice is the usual one. This does not depend on the assessment, because
 one worker among many can lose most of its requests without mattering for the
 total. If all workers are equally late, none is named.
 

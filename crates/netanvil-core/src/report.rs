@@ -309,7 +309,7 @@ impl fmt::Display for ProgressLine<'_> {
 fn describe_assessment(s: &SaturationInfo) -> Option<String> {
     let client = format!(
         "CLIENT SATURATED — {}",
-        ClientSignal::describe_all(&s.client_signals, s.workers_behind > 0)
+        ClientSignal::describe_all(&s.client_signals, s.only_some_workers_behind)
     );
     let server = if s.only_in_flight_limit() {
         "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \

@@ -345,9 +345,12 @@ fn latency(ms: Option<f64>) -> String {
 }
 
 fn saturation(result: &StoredTestResult) -> String {
-    let too_busy = |n: &&StoredNodeResult| n.client_signals.contains(&ClientSignal::Backpressure);
-    let mut too_busy = result.nodes.iter().filter(too_busy);
-    let only_some_workers = too_busy.all(|node| node.workers_behind > Some(0));
+    let lacks_capacity = |n: &&StoredNodeResult| {
+        let mut signals = n.client_signals.iter();
+        signals.any(|signal| signal.is_lack_of_capacity())
+    };
+    let mut too_busy = result.nodes.iter().filter(lacks_capacity);
+    let only_some_workers = too_busy.all(|node| node.only_some_workers_behind);
     let client = || ClientSignal::describe_all(&result.client_signals, only_some_workers);
     match result.saturation {
         None => "unknown".into(),
@@ -368,6 +371,7 @@ mod tests {
             node_id: id.into(),
             client_signals: vec![ClientSignal::Backpressure],
             workers_behind: Some(workers_behind),
+            only_some_workers_behind: workers_behind == 1,
             worst_workers: (workers_behind > 0)
                 .then_some(WorkerDrops {
                     worker: 5,
@@ -393,7 +397,12 @@ mod tests {
         let line = "behind others: worker 5 (CPU 12) dropped 150 of its 200 requests (75.0%)";
         let after = one.split("    a: ").nth(1).unwrap();
         assert!(after.lines().nth(1).unwrap().trim() == line, "{one}");
-        // All workers of the other agent are too slow.
+        // The other workers of this one do not keep up either.
+        let all = report(vec![node("a", 3)]);
+        assert!(all.contains("add more cores or nodes"), "{all}");
+        // Nor do those of another agent.
+        let more = report(vec![node("a", 1), node("b", 0)]);
+        assert!(more.contains("add more cores or nodes"), "{more}");
         let both = report(vec![node("a", 3), node("b", 0)]);
         assert!(both.contains("(75.0%), and 2 more\n"), "{both}");
         assert!(both.contains("add more cores or nodes"), "{both}");

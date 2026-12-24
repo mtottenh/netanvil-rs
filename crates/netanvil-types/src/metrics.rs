@@ -304,6 +304,10 @@ pub struct SaturationInfo {
     /// at least 30. 0 if the drops are spread evenly: then no worker is special.
     #[serde(default)]
     pub workers_behind: u64,
+    /// Whether the other workers keep up: together they did not take at most 1% of
+    /// their requests. Then more CPUs do not help. False if no worker is behind.
+    #[serde(default)]
+    pub only_some_workers_behind: bool,
     /// Up to three of them, starting with the one that dropped the most.
     #[serde(default)]
     pub worst_workers: Vec<WorkerDrops>,
@@ -481,8 +485,9 @@ impl ClientSignal {
         }
     }
 
-    /// Say why the client is saturated, and what helps if that is known. More
-    /// CPUs do not help if only some workers are behind.
+    /// Say why the client is saturated, and what helps if that is known. More CPUs
+    /// do not help [if only some workers are
+    /// behind](SaturationInfo::only_some_workers_behind).
     pub fn describe_all(signals: &[Self], only_some_workers: bool) -> String {
         // Lateness and drops follow from the other reasons.
         let other: Vec<_> = signals

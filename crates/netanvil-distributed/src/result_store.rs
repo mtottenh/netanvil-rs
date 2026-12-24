@@ -149,6 +149,9 @@ pub struct StoredNodeResult {
     /// others.
     #[serde(default)]
     pub workers_behind: Option<u64>,
+    /// Whether its other workers keep up, so that more CPUs would not help it.
+    #[serde(default)]
+    pub only_some_workers_behind: bool,
     /// Up to three of them, starting with the one that dropped the most.
     #[serde(default)]
     pub worst_workers: Vec<WorkerDrops>,
@@ -257,6 +260,7 @@ impl StoredNodeResult {
             saturation: Some(r.saturation.assessment),
             client_signals: r.saturation.client_signals.clone(),
             workers_behind: Some(r.saturation.workers_behind),
+            only_some_workers_behind: r.saturation.only_some_workers_behind,
             worst_workers: r.saturation.worst_workers.clone(),
             warnings: node.warnings.clone(),
         }

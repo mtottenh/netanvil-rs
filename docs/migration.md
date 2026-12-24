@@ -152,6 +152,14 @@ they are, and `get` is not `GET` for a server.
 - **A request that a plugin cannot generate is not sent.** It used to be replaced by
   another one, or took default values for fields of the wrong type. Now it is a
   generator error, which counts as failed for `--require`.
+- **What a plugin gets wrong is an error, not ignored.** That is a field that does not
+  exist, such as `header` for `headers`, in a request, in `response_config()`, and in
+  the configuration of a hybrid plugin. A `url` has to begin with `http://` or
+  `https://`. The message names the field.
+- `headers` can also be a map, such as `{ ["X-User"] = "1" }`. Requests with such a
+  table were sent without these headers.
+- A request without a body has no `Content-Length: 0` any more, except for `POST`,
+  `PUT` and `PATCH`.
 - `weight` in hybrid plugins has an effect. All patterns were used equally often.
 - A plugin that does not stop costs the test its success, but no longer its result:
   see `stuck_threads`.

@@ -1189,7 +1189,8 @@ fn timer_thread_usage() -> Option<(Duration, bool)> {
     })
 }
 
-/// Otherwise the kernel stops it for 50 ms in every second. Runs without other
+/// Otherwise the kernel stops it for 50 ms in every second, if it has more to do
+/// than it can, as here. Runs without other
 /// tests in this process, which have timer threads of the same name.
 #[test]
 #[ignore = "needs CAP_SYS_NICE and a process of its own"]
@@ -1197,7 +1198,7 @@ fn a_real_time_timer_thread_takes_breaks() {
     let config = TestConfig {
         targets: vec!["http://localhost/".into()],
         duration: Duration::from_secs(3),
-        rate: RateConfig::Static { rps: 50_000.0 },
+        rate: RateConfig::Static { rps: 5_000_000.0 },
         num_cores: 1,
         ..Default::default()
     };

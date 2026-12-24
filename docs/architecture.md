@@ -124,7 +124,12 @@ share of 10% of the time (twice what the kernel wants; `Breaks` in `breaks.rs`).
 Sleep between the rounds counts as well, so there are none at usual rates. The share
 follows a lower `sched_rt_runtime_us` or control group limit. Below 50%, and
 without the right to real-time priority, the thread uses nice -20 and takes no
-breaks. Each timer thread keeps its own account.
+breaks. Each timer thread keeps its own account. A break delays no request as long as
+it is short compared to the millisecond by which requests are handed out early.
+
+Workers never have real-time priority. They give up one that the process was started
+with (`chrt`) and use nice -10 instead: a worker that is busy all the time would be
+stopped by the kernel as well, and it could not take breaks without delaying requests.
 
 **Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
 request by its own clock, never before it is due. To sleep until exactly then would

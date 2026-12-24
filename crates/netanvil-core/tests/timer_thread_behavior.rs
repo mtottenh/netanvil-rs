@@ -743,6 +743,47 @@ fn a_rate_change_starts_after_what_was_sent_already() {
     }
 }
 
+/// Only what has been handed out when the timer hears of a change has the old
+/// rate, which is at most what is due in the next millisecond.
+#[test]
+fn the_old_rate_ends_with_what_was_handed_out() {
+    let start = Instant::now();
+    let scheduler = ConstantRateScheduler::new(1000.0, start, None);
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (control_tx, _control_rx) = flume::unbounded();
+    let link = WorkerLink {
+        fire_tx,
+        control_tx,
+    };
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    let commands = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        cmd_tx.send(rate_now(4000.0)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        cmd_tx.send(stop_now()).unwrap();
+    });
+    timer_thread::timer_loop(
+        vec![Box::new(scheduler)],
+        vec![link],
+        cmd_rx,
+        TimerStats::new(),
+    );
+    commands.join().unwrap();
+    let sent: Vec<ScheduledRequest> = fire_rx.drain().collect();
+    let gap = |pair: &[ScheduledRequest]| pair[1].intended_time - pair[0].intended_time;
+    let is_old = |gap: Duration| gap > Duration::from_micros(700);
+    // The wait for the first one of the new rate has been shortened.
+    let gaps: Vec<_> = sent.windows(2).map(gap).collect();
+    let old = gaps.iter().take_while(|gap| is_old(**gap)).count();
+    assert!(old >= 40, "{old}");
+    assert!(gaps.len() > old + 20, "{} {old}", gaps.len());
+    assert!(gaps[old..].iter().all(|gap| !is_old(*gap)), "{gaps:?}");
+    // The first with the new rate was handed out after the change.
+    let first_new = sent[old + 1].sent_time;
+    let latest = first_new + Duration::from_millis(1);
+    assert!(sent[old].intended_time <= latest);
+}
+
 #[test]
 fn workers_still_take_turns_after_a_rate_change() {
     // Each of them once per second.

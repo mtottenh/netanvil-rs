@@ -674,6 +674,14 @@ of a CA is refused if others can read it. Each certificate also has a mark with 
 kind and name, such as `netanvil:leader:NAME`. The services do not look at it: what
 counts for them is described above.
 
+`init --ca` goes on with a CA from elsewhere. What that has signed before stays
+valid, and nothing here knows about it: agents without `--trusted-san` obey
+everybody who has a certificate of this CA that is not for servers only. The command
+says so, and recommends a new CA unless the old one has only signed for agents and
+leaders. It refuses a CA that `init` has made, because its list of revoked
+certificates and the copies of all signed ones would be missing in the new
+directory.
+
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what
 is gained on a private network. If it were refused, the way out would be the flag

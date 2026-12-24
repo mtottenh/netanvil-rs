@@ -124,11 +124,12 @@ if only some of them are given.
 	certificate is for one of these host names or IP addresses may use
 	the agent. The case of host names does not matter; there are no
 	wildcards, and names of other kinds in the certificate do not count.
-	Without this option, every certificate of the CA is good for that.
-	Requires TLS to be enabled. Example value:
+	Without this option, every certificate of the CA is good for that, unless
+	it is for servers only. Requires TLS to be enabled. Example value:
 	_leader.test.example.com,backup-leader.test.example.com_. Not for
-	certificates of *netanvil-cli-certs*(1): only those for leaders are good for
-	clients there, and they have no such names.
+	certificates of *netanvil-cli-certs*(1), which have no such names. If that
+	command has made the CA, all of them are for servers only, except those for
+	leaders.
 
 # METRICS OPTIONS
 

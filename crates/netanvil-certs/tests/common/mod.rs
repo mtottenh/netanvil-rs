@@ -72,6 +72,17 @@ impl Machine {
         (params.self_signed(&key).unwrap(), key)
     }
 
+    /// A new directory with nothing but the certificate and the key of the CA, as
+    /// somebody could have it who does not use this program.
+    pub fn bare_ca(&self) -> PathBuf {
+        let bare = self.tmp.path().join("bare");
+        std::fs::create_dir(&bare).unwrap();
+        for name in ["ca.crt", "ca.key"] {
+            std::fs::copy(self.dir.of_ca().join(name), bare.join(name)).unwrap();
+        }
+        bare
+    }
+
     /// Have a request signed. Returns where the certificate is.
     pub fn sign(
         &self,

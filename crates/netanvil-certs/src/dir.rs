@@ -98,6 +98,12 @@ impl std::fmt::Display for Places {
     }
 }
 
+/// The list of the certificates that a CA has revoked.
+const LIST: &str = "crl.pem";
+
+/// The directory with a copy of each certificate that a CA has signed.
+const ISSUED: &str = "issued";
+
 /// The directory with the certificates of a machine. If the CA is there as well,
 /// it is in the directory `ca` below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +121,7 @@ impl Dir {
 
     /// The certificates that they have revoked.
     pub fn revoked(&self) -> PathBuf {
-        self.0.join("crl.pem")
+        self.0.join(LIST)
     }
 
     pub fn certificate(&self, kind: Kind) -> PathBuf {
@@ -261,31 +267,48 @@ impl Dir {
     }
 
     fn issued_dir(&self) -> PathBuf {
-        self.of_ca().join("issued")
+        self.of_ca().join(ISSUED)
     }
 }
 
 impl Ca {
-    /// Read the CA in a directory: `ca.crt` and `ca.key`.
-    pub fn read(dir: &Path) -> Result<Self, Error> {
+    /// Read the CA in a directory that is not one of ours, to go on with it:
+    /// `ca.crt` and `ca.key`.
+    pub fn take_over(dir: &Path) -> Result<Self, Error> {
+        // Its new list would be empty, and nobody would notice what is missing.
+        for record in [LIST, ISSUED].map(|name| dir.join(name)) {
+            if files::exists(&record)? {
+                return Err(Error::file(&record)(
+                    "this shows what the CA has signed or revoked, and would be missing in the \
+                     new directory. If 'netanvil-cli certs init' has made the CA, copy the whole \
+                     directory that has ca/ in it instead, and name the copy with --certs. \
+                     Otherwise make a new CA: netanvil-cli certs init --cluster"
+                        .into(),
+                ));
+            }
+        }
+        Self::read(dir)
+    }
+
+    fn read(dir: &Path) -> Result<Self, Error> {
         files::check_dir(dir)?;
-        let [certificate, key, _] = Self::files(dir);
+        let [certificate, key] = Self::files(dir);
         let secret = files::read(&key, Rule::Secret)?;
         let public = files::read(&certificate, Rule::Trusted)?;
         Self::from_pem(&public, &secret).map_err(Error::file(dir))
     }
 
     fn write(&self, dir: &Path, list: &str) -> Result<(), Error> {
-        let [certificate, key, revoked] = Self::files(dir);
+        let [certificate, key] = Self::files(dir);
         files::create_dir(dir)?;
-        files::create_dir(&dir.join("issued"))?;
+        files::create_dir(&dir.join(ISSUED))?;
         files::create(&key, self.key_pem())?;
         files::create(&certificate, self.certificate_pem())?;
-        files::create(&revoked, list)
+        files::create(&dir.join(LIST), list)
     }
 
-    fn files(dir: &Path) -> [PathBuf; 3] {
-        ["ca.crt", "ca.key", "crl.pem"].map(|name| dir.join(name))
+    fn files(dir: &Path) -> [PathBuf; 2] {
+        ["ca.crt", "ca.key"].map(|name| dir.join(name))
     }
 }
 

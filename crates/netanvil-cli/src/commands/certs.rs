@@ -40,7 +40,8 @@ enum Action {
         cluster: bool,
 
         /// Take over the CA in this directory (ca.crt and ca.key) instead of
-        /// making one. Machines that trust it keep their files
+        /// making one. Machines that trust it keep their files. Clients for
+        /// which it has signed before can control the agents
         #[arg(long, value_name = "DIR", conflicts_with = "cluster")]
         ca: Option<PathBuf>,
     },
@@ -205,7 +206,7 @@ fn try_out(dir: &Dir, now: SystemTime) -> Result<String> {
 /// directory of one that exists.
 fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Result<String> {
     let ca = match old {
-        Some(old) => Ca::read(old)?,
+        Some(old) => Ca::take_over(old)?,
         None => Ca::new(Scope::Cluster, now)?,
     };
     fill(dir, &ca, &[], now)?;
@@ -216,11 +217,19 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
         dir.of_ca().display(),
         utc(ca.until()),
     );
-    if let Some(old) = old {
-        writeln!(said, "The key in {} is not needed any more.", old.display())?;
-    }
     if ca.is_for_this_machine() {
         said += "It is only good for servers on this machine.\n";
+    }
+    if let Some(old) = old {
+        writeln!(
+            said,
+            "The key in {} is not needed any more.\n\n\
+             What this CA has signed before stays valid. Agents without --trusted-san obey \
+             everybody who has a certificate of it for a client, or one that does not say what \
+             it is for. If these are not only your leaders, make a new CA instead:\n  \
+             netanvil-cli certs init --cluster --certs DIR",
+            old.display()
+        )?;
     }
     said += "\nOn each agent, with the names and addresses by which leaders reach it:\n  \
              netanvil-cli certs request ADDRESS...\n\

@@ -87,6 +87,18 @@ impl User {
         stderr
     }
 
+    /// A CA in the directory `foreign`, as somebody could have it who does not
+    /// use this program.
+    fn have_foreign_ca(&self) {
+        let other = Self::new();
+        other.succeed("init --cluster --certs cluster");
+        fs::create_dir(self.path("foreign")).unwrap();
+        for name in ["ca.crt", "ca.key"] {
+            let to = self.path("foreign").join(name);
+            fs::copy(other.path("cluster/ca").join(name), to).unwrap();
+        }
+    }
+
     /// All files and directories with their mode and content.
     fn contents(&self) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
         let mut all = BTreeMap::new();
@@ -305,6 +317,13 @@ fn a_cluster_with_certificates_of_the_script_goes_on() {
     assert!(made.status.success(), "{made:?}");
     let said = user.succeed("init --ca old --certs new");
     assert!(said.contains("old is not needed any more"), "{said}");
+    // Whatever that was. Of a CA that is new, nobody has a certificate yet.
+    let warning = "What this CA has signed before stays valid";
+    assert!(said.contains(warning), "{said}");
+    let instead = "netanvil-cli certs init --cluster --certs DIR";
+    assert_eq!(commands(&said)[0], instead);
+    let said = user.succeed("init --cluster --certs other");
+    assert!(!said.contains(warning), "{said}");
     user.succeed("request localhost --certs new");
     user.succeed("request --as leader --certs new");
     user.succeed("sign new/agent.csr --as agent --yes --certs new");
@@ -334,6 +353,7 @@ fn a_cluster_with_certificates_of_the_script_goes_on() {
 fn files_are_private_whatever_the_umask_is() {
     for umask in [0, 0o022, 0o777] {
         let user = User::new();
+        user.have_foreign_ca();
         let first = user.contents();
         let mut before = first.clone();
         for args in [
@@ -344,7 +364,7 @@ fn files_are_private_whatever_the_umask_is() {
             "request --as leader --certs leader",
             "sign c/agent/agent.csr --as agent --yes --certs cluster",
             "sign leader/leader.csr --as leader --name a --yes --certs cluster",
-            "init --ca cluster/ca --certs adopted",
+            "init --ca foreign --certs adopted",
         ] {
             let mut command = user.command(&format!("certs {args}"));
             // SAFETY: it only calls a function that is safe after a fork.
@@ -376,10 +396,11 @@ fn files_are_private_whatever_the_umask_is() {
 #[test]
 fn nothing_is_replaced() {
     let user = User::new();
+    user.have_foreign_ca();
     for args in [
         "init",
         "init --cluster --certs cluster",
-        "init --ca cluster/ca --certs adopted",
+        "init --ca foreign --certs adopted",
         "request agent.example --certs agent",
         "request --as leader --certs leader",
         "sign agent/agent.csr --as agent --yes --certs cluster",
@@ -392,7 +413,7 @@ fn nothing_is_replaced() {
     }
     // Not even by a CA of another kind.
     let before = user.contents();
-    for args in ["init --cluster", "init --ca cluster/ca"] {
+    for args in ["init --cluster", "init --ca foreign"] {
         let error = user.fail(args, 1);
         assert!(error.contains("--certs with another directory"), "{error}");
     }
@@ -549,6 +570,11 @@ fn a_mistake_changes_nothing() {
             "cannot be used with",
         ),
         ("init --ca nowhere --certs new", 1, "nowhere"),
+        (
+            "init --ca cluster/ca --certs new",
+            1,
+            "copy the whole directory",
+        ),
         ("request --certs new", 1, "certs request ADDRESS..."),
         ("request agent:9090 --certs new", 2, "without a port"),
         (

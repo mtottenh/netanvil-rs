@@ -287,6 +287,13 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
     if ca.public_key().raw != key.0.public_key_der() {
         return Err("the certificate and the key of the CA do not belong together".into());
     }
+    if ca.issuer().as_raw() != ca.subject().as_raw() {
+        return Err(
+            "another CA has signed this one. OpenSSL, and with it curl, only trusts the first CA \
+             of such a chain, so make a new one: netanvil-cli certs init --cluster"
+                .into(),
+        );
+    }
     // `rcgen` only keeps the last part of each type. What it signs would then
     // name somebody else.
     let mut types = HashSet::new();

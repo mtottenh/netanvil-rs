@@ -10,13 +10,16 @@ use std::process::Command;
 use common::*;
 use netanvil_certs::{Ca, Error, Scope};
 use netanvil_serve::Kind;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateRevocationListDer;
 
 const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
 
 /// Take over the CA in a directory.
 fn adopt(from: &Path) -> Result<Machine, Error> {
     let machine = Machine::empty();
-    machine.dir.init(&Ca::read(from)?, &[], now())?;
+    machine.dir.init(&Ca::take_over(from)?, &[], now())?;
     Ok(machine)
 }
 
@@ -131,11 +134,18 @@ fn a_ca_of_a_company_can_be_used() {
         let agent = machine
             .sign(&request(&["a.example"]), "netanvil:agent:a", None)
             .unwrap();
-        let ca = machine.trusted();
-        assert_eq!(client(&ca, &certificate(&leader), &[]), Ok(()));
+        let (ca, list) = (machine.trusted(), machine.dir.revoked());
+        let with_list = ["-crl_check", "-CRLfile", list.to_str().unwrap()];
+        let list = CertificateRevocationListDer::from_pem_file(&list).unwrap();
+        let leader_cert = certificate(&leader);
+        assert_eq!(client(&ca, &leader_cert, &[]), Ok(()));
+        assert_eq!(client_with_list(&ca, &leader_cert, &[], Some(list)), Ok(()));
         assert_eq!(server(&ca, &certificate(&agent), &[], "a.example"), Ok(()));
         for path in [&leader, &agent] {
-            assert_eq!(openssl_verify(&machine.dir.trusted(), path, &[]), Ok(()));
+            assert_eq!(
+                openssl_verify(&machine.dir.trusted(), path, &with_list),
+                Ok(())
+            );
         }
         // Not longer than the CA, which ends in 100 days.
         let until = machine.dir.ca().unwrap().until();
@@ -164,7 +174,7 @@ fn a_ca_of_a_company_can_be_used() {
 #[test]
 fn a_ca_from_a_public_place_is_not_taken_over() {
     let made = Machine::new(Scope::Cluster, &[]);
-    let ca = made.dir.of_ca();
+    let ca = made.bare_ca();
     adopt(&ca).unwrap();
     for (name, mode) in [("", 0o777), ("ca.key", 0o644), ("ca.crt", 0o666)] {
         let path = ca.join(name);
@@ -242,6 +252,75 @@ fn what_is_no_proper_ca_is_not_taken_over() {
     adopt(dir).unwrap();
 }
 
+/// Its list and the copies of what it has signed would be missing, and nobody
+/// would notice.
+#[test]
+fn a_ca_of_ours_is_only_moved_as_a_whole() {
+    let made = Machine::new(Scope::Cluster, &[]);
+    made.sign(&request(&[]), "netanvil:leader:a", None).unwrap();
+    let before = contents(made.dir.path());
+    // The second is not where the CA is, but somebody could mean it.
+    for dir in [made.dir.of_ca(), made.dir.path().into()] {
+        let error = error(&dir);
+        assert!(error.contains("copy the whole directory"), "{error}");
+    }
+    assert_eq!(contents(made.dir.path()), before);
+
+    // Either of them is enough.
+    let bare = made.bare_ca();
+    let [list, issued] = ["crl.pem", "issued"].map(|name| bare.join(name));
+    fs::copy(made.dir.revoked(), &list).unwrap();
+    assert!(error(&bare).contains(list.to_str().unwrap()));
+    fs::remove_file(list).unwrap();
+    fs::create_dir(&issued).unwrap();
+    assert!(error(&bare).contains(issued.to_str().unwrap()));
+    fs::remove_dir(issued).unwrap();
+    adopt(&bare).unwrap();
+
+    let copy = made.tmp.path().join("copy");
+    let copied = Command::new("cp")
+        .args([Path::new("-a"), made.dir.path(), &copy])
+        .status();
+    assert!(copied.unwrap().success());
+    assert_eq!(dir(&copy).issued().unwrap(), made.issued());
+    assert_eq!(
+        dir(&copy).ca().unwrap().until(),
+        made.dir.ca().unwrap().until()
+    );
+}
+
+/// `webpki` would take it for a CA like any other, but not `openssl`.
+#[test]
+fn a_ca_below_another_one_is_not_taken_over() {
+    let authority = |name: &str| {
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        (params, KeyPair::generate().unwrap())
+    };
+    let (root, root_key) = authority("the first");
+    let root = root.self_signed(&root_key).unwrap();
+    let (below, key) = authority("below it");
+    let below = below.signed_by(&key, &root, &root_key).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, content: String| fs::write(dir.path().join(name), content).unwrap();
+    write("ca.crt", below.pem());
+    write("ca.key", key.serialize_pem());
+    let mode = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(dir.path().join("ca.key"), mode).unwrap();
+    let error = error(dir.path());
+    assert!(error.contains("another CA has signed this one"), "{error}");
+
+    let own = KeyPair::generate().unwrap();
+    let leader = CertificateParams::default().signed_by(&own, &below, &key);
+    let leader = leader.unwrap();
+    assert_eq!(client(below.der(), leader.der(), &[]), Ok(()));
+    write("leader.crt", leader.pem());
+    let path = |name: &str| dir.path().join(name);
+    let refused = openssl_verify(&path("ca.crt"), &path("leader.crt"), &[]).unwrap_err();
+    assert!(refused.contains("issuer certificate"), "{refused}");
+}
+
 /// It would be of no use to find out when somebody connects.
 #[test]
 fn what_nobody_would_accept_is_not_signed() {
@@ -266,7 +345,7 @@ fn what_nobody_would_accept_is_not_signed() {
     sign("agent.example.com").unwrap();
 
     // It ends in 100 days.
-    let ca = Ca::read(made.path()).unwrap();
+    let ca = Ca::take_over(made.path()).unwrap();
     let machine = Machine::empty();
     let error = machine.dir.init(&ca, &[], now() + 101 * DAY).unwrap_err();
     assert!(error.to_string().contains("the CA is valid"), "{error}");
@@ -297,7 +376,7 @@ fn the_key_does_not_get_into_the_certificate() {
 #[test]
 fn a_ca_with_the_limits_of_ours_keeps_them() {
     let here = Machine::new(Scope::ThisMachine, &[Kind::Agent]);
-    let machine = adopt(&here.dir.of_ca()).unwrap();
+    let machine = adopt(&here.bare_ca()).unwrap();
     assert!(machine.dir.ca().unwrap().is_for_this_machine());
     let elsewhere = machine.sign(&request(&["a.example"]), "netanvil:agent:a", None);
     let error = elsewhere.unwrap_err().to_string();

@@ -81,7 +81,12 @@ changes nothing.
 	With *init*: take over the CA in this directory instead, which has to have
 	its certificate in _ca.crt_ and its key in _ca.key_, like one of
 	_scripts/gen-certs.sh_. Machines that trust it keep their files. The key has
-	to be in the form PKCS #8 without a passphrase.
+	to be in the form PKCS #8 without a passphrase, and the CA must not be
+	signed by another one.
+	What the CA has signed before stays valid. If that was not only for your
+	agents and leaders, a new CA is better, see *USE WITH AGENTS AND LEADERS*.
+	To move a CA that *init* has made, copy the whole directory instead. The list
+	of the CA and the copies of its certificates belong to it.
 
 *--as* _KIND_
 	What the certificate is for: _agent_ or _leader_. Default for *request*:
@@ -155,8 +160,14 @@ need the options *--tls-ca*, *--tls-cert* and *--tls-key*, with which *init* and
 
 Do not use *--trusted-san* for these agents. It compares host names, and a
 certificate for a leader has none, so the agent would refuse it. Without the
-option, an agent accepts every certificate that its CA has signed for a client,
-which are only those for leaders.
+option, an agent obeys everybody who has a certificate of its CA for a client, or
+one that does not say what it is for.
+
+If *init* has made the CA, these are only the leaders. One that was taken over
+with *--ca* can have signed others before, for whatever purpose. All of them can
+control the agents that trust this CA, and *list* does not show them. So make a new
+CA unless you know that it has only signed for your agents, as servers, and for your
+leaders.
 
 Kind and name are in the certificate as a URI, for example
 _netanvil:leader:leader1_. Agents and leaders do not look at it.
@@ -210,7 +221,7 @@ A certificate for a leader that is only needed today:
 
 	netanvil-cli certs sign ann.csr --as leader --name ann --for 12h
 
-Go on with the CA of _scripts/gen-certs.sh_:
+Go on with a CA of _scripts/gen-certs.sh_ that has signed nothing else:
 
 	netanvil-cli certs init --ca certs
 

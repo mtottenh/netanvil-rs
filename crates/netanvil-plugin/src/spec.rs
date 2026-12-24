@@ -886,7 +886,7 @@ mod tests {
         assert!(check(&b).is_ok(), "nothing is known yet");
         let own = encode(&(udp(b"x", None), Some("127.0.0.9:9")));
         b.postcard(&own).unwrap();
-        assert!(check(&b).unwrap_err().contains("a target of its own"));
+        assert!(check(&b).unwrap_err().contains("a target of their own"));
         b.postcard(&encode(&udp(b"x", None))).unwrap();
         assert!(check(&b).is_ok());
 

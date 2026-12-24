@@ -81,6 +81,7 @@ fn lcm(a: usize, b: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_types::Protocol;
     use std::collections::HashSet;
     use std::time::Instant;
 
@@ -126,7 +127,8 @@ mod tests {
         let mut generator =
             SimpleDnsGenerator::new(vec![server(1)], domains, DnsQueryType::A, true);
         assert!(generator.target_changes().check().is_ok());
-        generator.update_targets(vec![server(2)].into());
+        let new = vec!["127.0.0.1:2".into()];
+        generator.update_targets(Targets::resolve(new, Protocol::Dns).unwrap());
         assert_eq!(generator.generate(&context()).unwrap().server, server(2));
     }
 }

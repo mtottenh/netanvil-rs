@@ -17,6 +17,7 @@
 //! Access: JavaScript itself has no files, network or processes, and nothing
 //! of that kind is added.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Once};
@@ -43,7 +44,12 @@ pub(crate) struct Functions {
     pub generate: v8::Global<v8::Function>,
     pub on_response: v8::Global<v8::Function>,
     pub update_targets: v8::Global<v8::Function>,
+    /// The names of the fields of a request, filled as they are first read.
+    pub names: Names,
 }
+
+/// Making a name anew takes a large part of the time that reading a field takes.
+pub(crate) type Names = RefCell<Vec<(&'static str, v8::Global<v8::String>)>>;
 
 /// An isolate with a script. It is only entered while it is in use, so that
 /// a thread can have several of them.
@@ -258,6 +264,7 @@ fn run_prelude(scope: &mut Scope) -> Result<Functions> {
         generate: function(1),
         on_response: function(2),
         update_targets: function(3),
+        names: Names::default(),
     })
 }
 

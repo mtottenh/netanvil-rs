@@ -30,7 +30,7 @@ use netanvil_plugin::spec::{
 use netanvil_plugin::types::ResponseConfig;
 use netanvil_types::PluginLimits;
 
-use crate::engine::{call, string, Engine, Functions, Scope};
+use crate::engine::{call, string, Engine, Functions, Names, Scope};
 
 /// A RequestGenerator backed by V8 (rusty_v8).
 pub struct V8Generator<S: PluginSpec> {
@@ -157,12 +157,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
                 },
             ];
             let value = call(scope, &functions.generate, &args, "generate()")?;
-            specs.read(&mut V8Fields::new(
-                scope,
-                value,
-                specs.budget(),
-                "generate()",
-            )?)
+            let fields = V8Fields::new(scope, value, specs.budget(), "generate()")?;
+            specs.read(&mut V8Fields {
+                names: Some(&functions.names),
+                ..fields
+            })
         })?;
         Ok(self.specs.build(output)?)
     }
@@ -251,6 +250,8 @@ fn response_args<'s>(
 struct V8Fields<'a, 's, 'i> {
     scope: &'a mut Scope<'s, 'i>,
     object: v8::Local<'s, v8::Object>,
+    /// For an object that is read on every request.
+    names: Option<&'a Names>,
     budget: Budget,
     asked: Asked,
 }
@@ -268,14 +269,36 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
         Ok(Self {
             scope,
             object,
+            names: None,
             budget,
             asked: Asked::default(),
         })
     }
 
+    fn name(&mut self, key: &'static str) -> Result<v8::Local<'s, v8::String>> {
+        let cached = self.names.and_then(|names| {
+            let names = names.borrow();
+            let (_, name) = names.iter().find(|(cached, _)| *cached == key)?;
+            Some(v8::Local::new(self.scope, name))
+        });
+        if let Some(name) = cached {
+            return Ok(name);
+        }
+        // Internalized, as the names in the script are: V8 then finds the
+        // property without comparing text.
+        let kind = v8::NewStringType::Internalized;
+        let name = v8::String::new_from_one_byte(self.scope, key.as_bytes(), kind)
+            .ok_or_else(|| PluginError::V8("a string is too long".into()))?;
+        if let Some(names) = self.names {
+            let global = v8::Global::new(self.scope, name);
+            names.borrow_mut().push((key, global));
+        }
+        Ok(name)
+    }
+
     /// The field's value, with `undefined` and `null` meaning absent.
-    fn value(&mut self, key: &str) -> Result<Option<v8::Local<'s, v8::Value>>> {
-        let name = string(self.scope, key)?;
+    fn value(&mut self, key: &'static str) -> Result<Option<v8::Local<'s, v8::Value>>> {
+        let name = self.name(key)?;
         match self.object.get(self.scope, name.into()) {
             Some(value) => Ok((!value.is_null_or_undefined()).then_some(value)),
             None => Err(PluginError::InvalidResponse(format!(
@@ -286,14 +309,36 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
 
     /// Strings, and numbers in their usual string form.
     fn text(&mut self, value: v8::Local<'s, v8::Value>) -> Result<Option<String>> {
-        if !value.is_string() && !value.is_number() {
-            return Ok(None);
-        }
-        let Some(text) = value.to_string(self.scope) else {
+        let text = if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+            text
+        } else if let Some(text) = value.is_number().then(|| value.to_string(self.scope)) {
+            match text {
+                Some(text) => text,
+                None => return Ok(None),
+            }
+        } else {
             return Ok(None);
         };
+        // A short one is copied before it is measured, which saves a call.
+        let mut short = [std::mem::MaybeUninit::uninit(); 96];
+        if text.length() * 3 <= short.len() {
+            let text = text.to_rust_cow_lossy(self.scope, &mut short);
+            self.budget.take(text.len())?;
+            return Ok(Some(text.into_owned()));
+        }
         self.budget.take(text.utf8_length(self.scope))?;
         Ok(Some(text.to_rust_string_lossy(self.scope)))
+    }
+
+    /// Whether a value is an array with named properties, which reading its
+    /// elements would leave out.
+    fn has_named_properties(&mut self, value: v8::Local<'s, v8::Value>) -> Result<bool> {
+        let Ok(array) = v8::Local::<v8::Array>::try_from(value) else {
+            return Ok(false);
+        };
+        // The indices are not asked for, which would cost more than the rest.
+        let names = self.names(array.into(), v8::IndexFilter::SkipIndices)?;
+        Ok(names.length() != 0)
     }
 
     /// `None` if the value is not an array or `element` returns `None`.
@@ -305,10 +350,6 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
         let Ok(array) = v8::Local::<v8::Array>::try_from(value) else {
             return Ok(None);
         };
-        // Named properties would be left out.
-        if self.names(array.into())?.length() != array.length() {
-            return Ok(None);
-        }
         let mut elements = Vec::new();
         for i in 0..array.length() {
             self.budget.take(0)?;
@@ -324,15 +365,19 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
     }
 
     /// The names of an object's own enumerable properties, symbols included.
-    fn names(&mut self, object: v8::Local<'s, v8::Object>) -> Result<v8::Local<'s, v8::Array>> {
+    fn names(
+        &mut self,
+        object: v8::Local<'s, v8::Object>,
+        index_filter: v8::IndexFilter,
+    ) -> Result<v8::Local<'s, v8::Array>> {
         let args = v8::GetPropertyNamesArgs {
             mode: v8::KeyCollectionMode::OwnOnly,
             property_filter: v8::PropertyFilter::ONLY_ENUMERABLE,
-            index_filter: v8::IndexFilter::IncludeIndices,
-            key_conversion: v8::KeyConversionMode::ConvertToString,
+            index_filter,
+            key_conversion: v8::KeyConversionMode::KeepNumbers,
         };
         object
-            .get_own_property_names(self.scope, args)
+            .get_property_names(self.scope, args)
             .ok_or_else(|| PluginError::InvalidResponse("reading an object threw".into()))
     }
 
@@ -343,6 +388,10 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
         let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
             return Ok(None);
         };
+        // A proxy would seem to have neither a prototype nor properties.
+        if value.is_proxy() {
+            return Ok(None);
+        }
         let plain = v8::Object::new(self.scope).get_prototype(self.scope);
         let is_plain = object.get_prototype(self.scope).is_some_and(|prototype| {
             prototype.is_null() || plain.is_some_and(|plain| prototype.strict_equals(plain))
@@ -350,7 +399,7 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
         if !is_plain {
             return Ok(None);
         }
-        let names = self.names(object)?;
+        let names = self.names(object, v8::IndexFilter::IncludeIndices)?;
         let mut pairs = Vec::new();
         for i in 0..names.length() {
             self.budget.take(0)?;
@@ -382,7 +431,10 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
             return Ok(None);
         };
         match read(self, value)? {
-            Some(value) => Ok(Some(value)),
+            Some(value) => {
+                self.asked.found += 1;
+                Ok(Some(value))
+            }
             None => Err(wrong_type(key, expected)),
         }
     }
@@ -405,6 +457,9 @@ impl OutputFields for V8Fields<'_, '_, '_> {
 
     fn strings(&mut self, key: &'static str) -> Result<Option<Vec<String>>> {
         self.field(key, "an array of strings", |fields, value| {
+            if fields.has_named_properties(value)? {
+                return Ok(None);
+            }
             fields.list(value, Self::text)
         })
     }
@@ -414,6 +469,10 @@ impl OutputFields for V8Fields<'_, '_, '_> {
         self.field(key, expected, |fields, value| {
             if !value.is_array() {
                 return fields.map(value);
+            }
+            // Such as `headers["X-User"] = "1"` on an array.
+            if fields.has_named_properties(value)? {
+                return Ok(None);
             }
             fields.list(value, |fields, pair| {
                 let pair = fields.list(pair, Self::text)?;
@@ -425,7 +484,11 @@ impl OutputFields for V8Fields<'_, '_, '_> {
     }
 
     fn finish(&mut self) -> Result<()> {
-        let names = self.names(self.object)?;
+        let names = self.names(self.object, v8::IndexFilter::IncludeIndices)?;
+        // As many as were read: the names are only needed if not.
+        if names.length() as usize == self.asked.found {
+            return Ok(());
+        }
         for i in 0..names.length() {
             self.budget.take(0)?;
             let name = names.get_index(self.scope, i);

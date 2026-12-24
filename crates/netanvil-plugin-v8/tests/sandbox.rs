@@ -516,6 +516,8 @@ fn headers_of(headers: &str) -> Result<Vec<(String, String)>, String> {
 #[test]
 fn headers_can_be_an_object() {
     let owned = |name: &str, value: &str| (name.to_string(), value.to_string());
+    // A number as a name is a name like any other.
+    assert_eq!(headers_of("{ 7: 'x' }").unwrap(), [owned("7", "x")]);
     // Sorted by name, as for the other languages.
     assert_eq!(
         headers_of("{ 'X-B': 'two', 'X-A': 1 }").unwrap(),
@@ -529,7 +531,9 @@ fn headers_can_be_an_object() {
         "{ a: ['1'] }",
         "{ a: true }",
         "new Map([['a', '1']])",
+        "new Proxy({ a: '1' }, {})",
         "Object.assign([['a', '1']], { b: '2' })",
+        "Object.assign([], { b: '2' })",
         "[['a', '1'], { b: '2' }]",
         "'a: 1'",
     ] {

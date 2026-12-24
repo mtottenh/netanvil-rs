@@ -253,8 +253,18 @@ fn describe(cause: Cause, thread: &Thread) -> (String, String) {
                 true => "hands out requests late".into(),
                 false => "starts requests late".into(),
             },
-            "Neither its own work nor other programs explain it, so the reason is not known."
-                .into(),
+            match thread.time.is_some() && thread.others.is_some() {
+                true => {
+                    "Neither its own work nor other programs explain it, so the reason is not \
+                     known."
+                }
+                // Such as in the first interval, which began before anybody looked.
+                false => {
+                    "What it and its CPU did meanwhile was not measured, so the reason is not \
+                     known."
+                }
+            }
+            .into(),
         ),
     }
 }

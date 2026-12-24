@@ -373,6 +373,31 @@ fn more_than_was_asked_for_is_not_ok() {
     assert_eq!(load(20_000.0, 20_400.0), few);
 }
 
+/// The first interval of a test began before anybody looked at its threads.
+#[test]
+fn what_was_not_measured_is_not_called_a_mystery() {
+    let advice = |is_measured: bool| {
+        let mut app = with("worker", |now| {
+            let threads = now.nodes.iter_mut().flat_map(|node| &mut node.threads);
+            for thread in threads.filter(|thread| thread.cause.is_some()) {
+                thread.cause = Some(Cause::Unclear);
+                if !is_measured {
+                    (thread.time, thread.others) = (None, None);
+                }
+            }
+        });
+        keys(&mut app, "enter");
+        let screen = text(&draw(&mut app, 200, 40));
+        let line = screen
+            .lines()
+            .find(|line| line.contains("reason is not known"));
+        line.expect("the reason").to_string()
+    };
+    assert!(advice(true).contains("Neither its own work nor other"));
+    let unknown = advice(false);
+    assert!(unknown.contains("was not measured"), "{unknown}");
+}
+
 /// The controller waits before it acts, so the view says what it has done, and does not
 /// promise what it only may do.
 #[test]

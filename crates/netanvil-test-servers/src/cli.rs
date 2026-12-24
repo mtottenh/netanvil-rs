@@ -110,8 +110,8 @@ pub struct TcpArgs {
     #[arg(long, default_value = "10000")]
     pub max_connections: usize,
 
-    /// Fraction of TCP reads to piggyback with getsockopt(TCP_INFO) (0.0–1.0).
-    /// 0.0 = disabled. Requires kernel >= 6.7.
+    /// Fraction of TCP reads after which to sample getsockopt(TCP_INFO)
+    /// (0.0–1.0). 0.0 = disabled.
     #[arg(long, default_value = "0.0")]
     pub tcp_health_sample_rate: f64,
 
@@ -189,7 +189,7 @@ pub struct MultiArgs {
     #[arg(long, default_value = "10000")]
     pub max_connections: usize,
 
-    /// Fraction of TCP reads to piggyback with getsockopt(TCP_INFO) (0.0–1.0).
+    /// Fraction of TCP reads after which to sample getsockopt(TCP_INFO) (0.0–1.0).
     #[arg(long, default_value = "0.0")]
     pub tcp_health_sample_rate: f64,
 

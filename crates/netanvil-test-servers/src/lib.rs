@@ -56,11 +56,9 @@ pub struct ServerConfig {
     pub report_mode: ReportMode,
     /// Metrics reporting interval in seconds. Default: 1.0.
     pub report_interval_secs: f64,
-    /// Fraction of TCP reads to piggyback with getsockopt(TCP_INFO) via
-    /// io_uring linked SQEs.  Records RTT, retransmits, and lost segments
-    /// into server metrics.  0.0 = disabled (default), 1.0 = every read,
-    /// 0.01 = ~1% of reads.  Requires kernel >= 6.7 for IORING_OP_URING_CMD;
-    /// automatically disabled with a warning on older kernels.
+    /// Fraction of TCP reads after which getsockopt(TCP_INFO) is sampled.
+    /// Records RTT, retransmits, and lost segments into server metrics.
+    /// 0.0 = disabled (default), 1.0 = every read, 0.01 = ~1% of reads.
     pub tcp_health_sample_rate: f64,
     /// UDP send rate limit in bytes/sec per client. 0 = unlimited.
     /// Only effective in connected UDP mode (udp_idle_timeout_secs > 0).
@@ -239,10 +237,10 @@ impl TestServerBuilder {
         self
     }
 
-    /// Set the TCP_INFO sample rate (0.0–1.0).  When > 0, a fraction of TCP
-    /// reads piggyback getsockopt(TCP_INFO) via io_uring linked SQEs, recording
-    /// RTT, retransmits, and lost segments.  Requires kernel >= 6.7;
-    /// automatically disabled with a warning on older kernels.
+    /// Set the TCP_INFO sample rate (0.0–1.0).  When > 0, that fraction of TCP
+    /// reads is followed by getsockopt(TCP_INFO), recording RTT, retransmits,
+    /// and lost segments.  If the system refuses it, sampling stops with a
+    /// warning.
     pub fn tcp_health_sample_rate(mut self, rate: f64) -> Self {
         self.config.tcp_health_sample_rate = rate;
         self

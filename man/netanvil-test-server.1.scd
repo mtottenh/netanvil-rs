@@ -69,11 +69,11 @@ The binary supports three invocation patterns:
 	Default: _10000_.
 
 *--tcp-health-sample-rate* _RATE_
-	Fraction of TCP reads (0.0-1.0) to piggyback with
-	getsockopt(TCP_INFO) via io_uring linked SQEs. Records RTT, retransmits,
-	and lost segments into server metrics. Requires kernel >= 6.7 for
-	IORING_OP_URING_CMD; automatically disabled with a warning on older
-	kernels. Default: _0.0_ (disabled).
+	Fraction of TCP reads (0.0-1.0) after which to sample
+	getsockopt(TCP_INFO). Records RTT, retransmits, and lost segments into
+	server metrics. Retransmits are counted up to the latest sample of each
+	connection. If the system refuses TCP_INFO, the server warns once and
+	goes on without samples. Default: _0.0_ (disabled).
 
 # UDP OPTIONS
 

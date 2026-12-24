@@ -498,7 +498,11 @@ fn coordinated_omission_detected_with_intermittent_delays() {
     );
     assert_eq!(response.len(), result.total_requests, "response samples");
     assert_eq!(service.len(), result.total_requests, "service samples");
-    assert_eq!(server.request_count(), result.total_requests, "missing results");
+    assert_eq!(
+        server.request_count(),
+        result.total_requests,
+        "missing results"
+    );
 
     // The server's delays show in the high percentiles: every delayed answer
     // took at least that long.

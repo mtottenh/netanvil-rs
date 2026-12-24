@@ -92,8 +92,12 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
 
 type Answer<T> = Result<Json<T>, Refused>;
 
-fn not_running() -> Refused {
-    Refused::conflict("test not running")
+/// Why the queue has not passed something on to this test.
+fn not_running(state: &LeaderApiState, id: &TestId) -> Refused {
+    match state.queue.get_info(id) {
+        Some(_) => Refused::conflict("test not running"),
+        None => no_such_test(),
+    }
 }
 
 fn no_such_test() -> Refused {
@@ -239,7 +243,7 @@ async fn put_rate(
     tracing::warn!(test_id = %id, rps, "PUT /rate is deprecated, use PUT /hold instead");
     match state.queue.send_hold(&id, rps) {
         true => Ok(Json(ApiResponse::success())),
-        false => Err(not_running()),
+        false => Err(not_running(&state, &id)),
     }
 }
 
@@ -249,9 +253,10 @@ async fn put_hold(
     JsonBody(request): JsonBody<UpdateRateRequest>,
 ) -> Answer<HoldResponse> {
     let rps = request.checked().map_err(Refused::invalid)?;
-    match state.queue.send_hold(&TestId(id), rps) {
+    let id = TestId(id);
+    match state.queue.send_hold(&id, rps) {
         true => Ok(Json(HoldResponse::held_at(rps))),
-        false => Err(not_running()),
+        false => Err(not_running(&state, &id)),
     }
 }
 
@@ -259,9 +264,10 @@ async fn delete_hold(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
 ) -> Answer<ReleaseResponse> {
-    match state.queue.send_release(&TestId(id)) {
+    let id = TestId(id);
+    match state.queue.send_release(&id) {
         true => Ok(Json(ReleaseResponse::resumed())),
-        false => Err(not_running()),
+        false => Err(not_running(&state, &id)),
     }
 }
 
@@ -269,8 +275,9 @@ async fn get_controller(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
 ) -> Answer<ControllerView> {
-    let answer = state.queue.get_controller_info(&TestId(id)).await;
-    let view = answer.ok_or_else(not_running)?;
+    let id = TestId(id);
+    let answer = state.queue.get_controller_info(&id).await;
+    let view = answer.ok_or_else(|| not_running(&state, &id))?;
     view.map(Json).map_err(Refused::conflict)
 }
 
@@ -283,7 +290,7 @@ async fn put_controller(
     let update = state
         .queue
         .send_controller_update(&id, request.action, params);
-    let answer = update.await.ok_or_else(not_running)?;
+    let answer = update.await.ok_or_else(|| not_running(&state, &id))?;
     answer.map(Json).map_err(Refused::invalid)
 }
 
@@ -292,9 +299,10 @@ async fn put_signal(
     Path(id): Path<String>,
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
 ) -> Answer<ApiResponse> {
-    match state.queue.send_signal(&TestId(id), name, value) {
+    let id = TestId(id);
+    match state.queue.send_signal(&id, name, value) {
         true => Ok(Json(ApiResponse::success())),
-        false => Err(not_running()),
+        false => Err(not_running(&state, &id)),
     }
 }
 

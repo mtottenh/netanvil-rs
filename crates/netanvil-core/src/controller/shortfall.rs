@@ -40,17 +40,16 @@ impl Shortfall {
             self.latency = latency;
         }
         // Behind a long latency, the answers still show an earlier rate.
-        let oldest = now.checked_sub(summary.window_duration + self.latency);
+        let oldest = now.checked_sub(summary.window_duration.saturating_add(self.latency));
         let rate = oldest.and_then(|oldest| history.lowest_since(oldest));
         let due = rate.unwrap_or(0.0) * summary.window_duration.as_secs_f64();
         // Requests that were never sent did not get in line. Those that nobody
         // answered did, and a target that answers none does not get on.
-        let done = summary
+        let answered = summary
             .total_requests
-            .saturating_sub(summary.unanswered_count)
-            + summary.generator_errors
-            + summary.in_flight_drops;
-        let done = done as f64;
+            .saturating_sub(summary.unanswered_count);
+        let not_sent = summary.generator_errors as f64 + summary.in_flight_drops as f64;
+        let done = answered as f64 + not_sent;
         if done >= KEEPING_UP * due {
             *self = Self::default();
             return;

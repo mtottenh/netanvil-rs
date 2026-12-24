@@ -118,7 +118,10 @@ These were ignored and are errors now:
   without `--metrics-port`.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
-- A limit or setpoint for an `external:` signal that nothing provides.
+- A limit or setpoint for an `external:` signal that nothing provides. If the
+  signal stops during the test, the rate no longer rises, and the result has a note.
+  It used to rise as if there were no such limit. `"on_missing": "Ignore"` in
+  `--rate-config` brings that back.
 - More than one of `--payload`, `--payload-hex` and `--payload-file`.
 
 These were ignored and have an effect now:

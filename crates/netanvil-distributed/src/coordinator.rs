@@ -147,6 +147,8 @@ pub struct DistributedTestResult {
     /// Why this is not the result of the test that was asked for: names each
     /// agent that did not run it to the end.
     pub error: Option<String>,
+    /// What went wrong with the control of the rate.
+    pub rate_warnings: Vec<String>,
 }
 
 /// What became of a test on one agent.
@@ -1157,6 +1159,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             nodes,
             cancelled: self.cancelled,
             error: self.what_is_missing(&counts),
+            rate_warnings: self.control.warnings(),
         }
     }
 

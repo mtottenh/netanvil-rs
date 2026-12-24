@@ -1167,9 +1167,9 @@ pub enum SignalDirection {
 pub enum MissingSignalBehavior {
     /// Leave the decision to the other constraints. If none of them has data
     /// either, the rate is held: it never rises without evidence.
-    #[default]
     Ignore,
     /// Suppress rate increases but don't back off.
+    #[default]
     Hold,
     /// Treat as worst-case violation (repeated hard backoff).
     Backoff,
@@ -1257,7 +1257,9 @@ pub struct ExternalMetricRef {
     #[serde(default)]
     pub direction: SignalDirection,
     /// How long the signal may be absent before `on_missing` applies, in ticks
-    /// of [`POLICY_TICK`] (default 3, i.e. 9 s). The rate is held meanwhile.
+    /// of [`POLICY_TICK`] (default 3, i.e. 9 s). The rate is held meanwhile. For
+    /// a signal whose values are usually further apart than a tick, this many
+    /// times that distance.
     #[serde(default = "default_stale_ticks")]
     pub stale_after_ticks: u32,
     #[serde(default)]
@@ -1429,6 +1431,10 @@ pub struct SetpointConstraintConfig {
 /// In JSON, `{"kp": .., "ki": .., "kd": ..}` selects `Manual` (`kd` may be
 /// omitted) and `{"autotune_duration": .., "smoothing": ..}` or `{}` selects
 /// `Auto`. Any other field, or a mix of the two, is an error.
+///
+/// `kp` = 0.05 and `ki` = 0.005 are steady for the latency of a queue near its
+/// capacity, at the price of about `ln(factor) / ki` seconds to raise the rate by
+/// a factor. Several times higher gains make the rate of a queue oscillate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, try_from = "RawGains")]
 pub enum GainsConfig {
@@ -1447,10 +1453,11 @@ pub enum GainsConfig {
     },
     Manual {
         /// Dimensionless: change in ln(rate) per unit of relative error. With
-        /// 0.3, a metric that moves 10% of the target away changes the rate 3%.
+        /// 0.05, a metric that moves 10% of the target away changes the rate by
+        /// 0.5%.
         kp: f64,
-        /// Per second: with 0.02, a metric 10% below target raises the rate by
-        /// 0.2% every second. Must be positive, or the target is never reached.
+        /// Per second: with 0.005, a metric 10% below target raises the rate by
+        /// 0.05% every second. Must be positive, or the target is never reached.
         ki: f64,
         /// Seconds: change in ln(rate) per unit of relative error per second.
         /// 0 is a good default; the metrics are noisy.

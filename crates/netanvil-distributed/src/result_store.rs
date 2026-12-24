@@ -218,6 +218,7 @@ fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
     );
     // Good values of another test than the one that was asked for prove nothing.
     verdict.passed &= r.error.is_none() && !r.cancelled;
+    verdict.notes.extend(r.rate_warnings.iter().cloned());
     verdict
 }
 
@@ -620,7 +621,21 @@ mod tests {
             nodes: [2, 3].map(node_with_drops).into(),
             cancelled: false,
             error: None,
+            rate_warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn warnings_about_the_rate_are_notes_of_the_verdict() {
+        let mut result = distributed();
+        let notes = |r: &DistributedTestResult| {
+            let stored = StoredTestResult::from_distributed(r, &[]);
+            stored.verdict.unwrap().notes
+        };
+        let mut expected = notes(&result);
+        result.rate_warnings = vec!["the signal is gone".into()];
+        expected.extend(result.rate_warnings.clone());
+        assert_eq!(notes(&result), expected);
     }
 
     /// Every criterion is about the value that it names.

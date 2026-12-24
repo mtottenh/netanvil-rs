@@ -18,21 +18,10 @@ enum Filter {
     Median { window: VecDeque<f64>, size: usize },
 }
 
-/// Filters a signal that is sampled once per control interval.
-#[derive(Debug, Clone)]
-pub struct Smoother {
-    filter: Filter,
-    interval: f64,
-    value: Option<f64>,
-}
-
-impl Smoother {
-    /// `config` is defined per policy tick; it is rescaled so that the filter
-    /// spans the same time at any `interval`.
-    pub fn new(config: &SmootherConfig, interval: Duration) -> Self {
-        let interval = interval.as_secs_f64();
+impl Filter {
+    fn new(config: &SmootherConfig, interval: f64) -> Self {
         let ticks = policy_ticks(interval);
-        let filter = match config {
+        match config {
             SmootherConfig::None => Filter::None,
             SmootherConfig::Ema { alpha } => Filter::Ema {
                 alpha: 1.0 - (1.0 - alpha).powf(ticks),
@@ -44,11 +33,45 @@ impl Smoother {
                     size: span.max(*size),
                 }
             }
-        };
+        }
+    }
+}
+
+/// Filters a signal that is sampled at about regular intervals.
+#[derive(Debug, Clone)]
+pub struct Smoother {
+    config: SmootherConfig,
+    filter: Filter,
+    interval: f64,
+    value: Option<f64>,
+}
+
+impl Smoother {
+    /// `config` is defined per policy tick; it is rescaled so that the filter
+    /// spans the same time at any `interval`.
+    pub fn new(config: &SmootherConfig, interval: Duration) -> Self {
+        let interval = interval.as_secs_f64();
         Self {
-            filter,
+            config: config.clone(),
+            filter: Filter::new(config, interval),
             interval,
             value: None,
+        }
+    }
+
+    /// The values are this far apart from now on. Without that, the values of a
+    /// signal that comes rarely would be smoothed over minutes.
+    pub fn set_interval(&mut self, interval: Duration) {
+        let interval = interval.as_secs_f64();
+        if interval == self.interval {
+            return;
+        }
+        let before = std::mem::replace(&mut self.filter, Filter::new(&self.config, interval));
+        self.interval = interval;
+        if let (Filter::Median { window: old, .. }, Filter::Median { window, size }) =
+            (before, &mut self.filter)
+        {
+            window.extend(old.iter().skip(old.len().saturating_sub(*size)));
         }
     }
 
@@ -175,6 +198,25 @@ mod tests {
         assert_eq!(median_of(3, Duration::from_secs(1)).dead_time(), 3.0);
         // Never fewer samples than asked for, or outliers would pass.
         assert_eq!(median_of(3, Duration::from_secs(6)).dead_time(), 6.0);
+    }
+
+    #[test]
+    fn values_that_come_rarely_are_not_smoothed_for_longer() {
+        let second = Duration::from_secs(1);
+        let mut s = ema(0.3, second);
+        s.smooth(0.0);
+        let time_constant = s.time_constant();
+        s.set_interval(TICK * 6);
+        assert!((s.time_constant() - time_constant).abs() < 1e-9);
+        assert!(s.smooth(100.0) > 80.0);
+
+        let mut s = median_of(3, second);
+        for value in [9.0, 9.0, 9.0, 9.0, 1.0, 2.0, 3.0] {
+            s.smooth(value);
+        }
+        s.set_interval(TICK * 6);
+        assert_eq!(s.dead_time(), 18.0);
+        assert_eq!(s.smooth(4.0), 3.0, "of 2, 3 and 4");
     }
 
     #[test]

@@ -1,0 +1,19 @@
+[package]
+name = "netanvil-certs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Certificates of a netanvil-rs cluster: who signs them, what they say and where they are"
+
+[dependencies]
+netanvil-serve = { workspace = true }
+libc = { workspace = true }
+pem = "3"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+ring = "0.17"
+rustls = { version = "0.23", features = ["ring"] }
+tempfile = "3"
+thiserror = { workspace = true }
+time = { version = "0.3", features = ["std"] }
+x509-parser = { version = "0.16", features = ["verify"] }

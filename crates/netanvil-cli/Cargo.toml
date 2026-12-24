@@ -16,6 +16,7 @@ netanvil-core = { workspace = true }
 netanvil-api = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
+netanvil-certs = { workspace = true }
 netanvil-distributed = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-agent = { workspace = true }
@@ -70,6 +71,7 @@ assets = [
     ["target/release/netanvil-cli", "usr/bin/", "755"],
     ["../../man/generated/netanvil-cli.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-agent.1", "usr/share/man/man1/", "644"],
+    ["../../man/generated/netanvil-cli-certs.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-leader.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-leader-server.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-test.1", "usr/share/man/man1/", "644"],

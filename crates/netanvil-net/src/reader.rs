@@ -84,7 +84,9 @@ impl StreamReader {
             if left == 0 {
                 return Ok(());
             }
-            self.fill(stream, left).await?;
+            // With room for the end of a line, which often follows and would
+            // otherwise take a read of its own.
+            self.fill(stream, left + 2).await?;
         }
     }
 
@@ -164,8 +166,8 @@ fn too_long(max: usize) -> io::Error {
 }
 
 /// Position of the first occurrence of a non-empty `needle`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    memchr::memmem::find(haystack, needle)
 }
 
 #[cfg(test)]

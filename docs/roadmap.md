@@ -1,0 +1,45 @@
+# Roadmap
+
+What is done, what is being worked on, and what is open. It is not a promise of dates.
+How the finished parts work is in [architecture.md](architecture.md), and what has to be
+changed when upgrading in [migration.md](migration.md). The status of the older designs is
+in the [archive](archive/README.md).
+
+## Done
+
+- [x] Worker loop that finishes, limits and counts requests under overload
+- [x] Rate control with thresholds and setpoints, checked against models of a server
+- [x] Topology of the machine as a library: kinds of cores, caches, NUMA domains, sockets
+- [x] Timer thread that hands requests out early, and workers that poll before they are due
+- [x] Checks of the machine before a test: open files, ports, CPU quota
+- [x] Leader and agents: leases, exact shares of limits, a queue that survives a restart
+- [x] Pass or fail criteria with exit codes
+- [x] Plugins in LuaJIT, Lua 5.4, Rhai and WASM with limits of time and memory, with tested examples
+- [x] Certificates for every service and client, with permissions for each kind of client
+
+## Being worked on
+
+- [ ] Certificates
+  - [ ] A record of who did what, and clients that may only change their own tests
+  - [ ] Warnings before a certificate ends, and taking one back
+  - [ ] Login at a leader with an SSH key, for a certificate that lasts hours
+- [ ] One place for every rule and list
+  - [x] Crates and their dependencies, protocols, plugin languages, control handlers, limits and defaults
+  - [ ] One form of a test for the command line, the leader and agents, with HTTP options in a section of their own
+  - [ ] API documentation from the routes
+- [ ] One format of results for `test` and `leader`, in JSON and Prometheus
+- [ ] Bodies of requests that are shared, not copied: done for TCP, UDP and Redis, open for HTTP
+- [ ] Many workers: cheaper merging of histograms, and dropped requests shown for each worker
+
+## Open
+
+Nobody works on these. Those with a question need a decision first.
+
+- [ ] Measurements on a machine with many cores, chiplets and sockets. So far, larger
+  machines are only simulated.
+- [ ] One timer thread per last-level cache, if the measurements show that one is not enough
+- [ ] Load tests of Rust functions. The design and prototypes are on the branch
+  `claude/balter-api-design`. Open: tokio as an optional dependency, and whether it is published.
+- [ ] Login with the accounts of a company (single sign-on). The login is built for further methods.
+- [ ] From the older designs: simulated clients with sessions, profiling in the kernel,
+  recurring and dependent tests, client libraries, a dashboard in the terminal

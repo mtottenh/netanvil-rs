@@ -102,8 +102,8 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--dns-mode* _MODE_
 	Which addresses of the target to connect to: _v4_ or _v6_ only, or
-	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved
-	(all, in the order of the resolver).
+	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved.
+	That is all of them, in the order of the resolver.
 
 *--target-ca* _PATH_
 	PEM file with the CA certificates to trust for https:// targets, instead
@@ -324,6 +324,10 @@ datagrams get lost within *--timeout*, and some to spare. A shorter
 *--udp-loss-timeout* also lets more requests be sent, but makes the range of the
 packet loss much wider.
 
+At a very high loss, with too few sockets, the same can happen without slow replies:
+the requests selected at random keep their sockets for up to the whole *--timeout*,
+and much less is sent. More sockets or a shorter *--timeout* help.
+
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit
 of at most 4096 per core, at more than about 4000 lost datagrams per second and
@@ -367,8 +371,8 @@ from the test.
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the
 	core's share of half the open files limit or of nine tenths of the local
-	ports, at most _4096_ (see *ulimit -n* and
-	_net.ipv4.ip\_local\_port\_range_). Whichever is less counts.
+	ports, at most _4096_. Whichever is less counts. See *ulimit -n* and
+	_net.ipv4.ip\_local\_port\_range_.
 
 *--udp-loss-timeout* _DURATION_
 	How long a request can count on getting its reply when there is no room

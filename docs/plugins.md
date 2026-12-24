@@ -484,8 +484,9 @@ started with `--allow-js-plugins`.
 ## Multi-Protocol Plugins
 
 Plugins are not limited to HTTP. All but hybrid plugins can generate requests for
-any supported protocol. The protocol is determined by the `--url` scheme, and the plugin's `generate()` function must
-return a table (or struct) matching that protocol.
+any supported protocol. The protocol is determined by the `--url` scheme, and the
+plugin's `generate()` function must return a table (or struct) matching that
+protocol.
 
 ### Protocol Detection
 

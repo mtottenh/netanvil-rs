@@ -997,8 +997,7 @@ mod tests {
         ] {
             let error = parse(field, value).unwrap_err();
             let expected = match field {
-                // The error of an untagged enum does not say more.
-                "body" => "did not match",
+                "body" => "expected a string, or an object with only `base64`",
                 _ => "unknown field",
             };
             assert!(error.contains(expected), "{field}: {error}");
@@ -1041,6 +1040,11 @@ mod tests {
             serde_json::json!({"external_metrics_url": "http://me:c2VjcmV0@a/"}),
             serde_json::json!({"targets": ["redis://a:1", "redis://:c2VjcmV0@b:1"]}),
             serde_json::json!({"targets": ["http://c2VjcmV0@b/"]}),
+            serde_json::json!({"external_metrics_url": "http:/me:c2VjcmV0@a/"}),
+            serde_json::json!({"external_metrics_url": "http:me:c2VjcmV0@a/"}),
+            serde_json::json!({"external_metrics_url": "//me:c2VjcmV0@a/"}),
+            serde_json::json!({"targets": ["http://me:x/c2VjcmV0@b/"]}),
+            serde_json::json!({"targets": ["redis://:x/c2VjcmV0@b:1"]}),
         ] {
             let mut with_secret = spec(extra.clone());
             assert!(!with_secret.lacks_secrets());

@@ -31,12 +31,18 @@ use clap::{CommandFactory, FromArgMatches};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_certs::testing::Machine;
 use netanvil_certs::{Lifetime, Request};
-use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
+use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
+use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
+use netanvil_core::engine::SETUP_TIMEOUT;
+use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::TestInfo;
+use netanvil_proto::cluster::{lease_for, MAX_HEARTBEAT};
+use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
-    InFlightCap, PluginLimits, PluginType, Protocol, RateConfig, SubmissionPolicy, TestConfig,
-    TestSpec, CONTROL_INTERVALS, MAX_DURATION,
+    InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
+    SubmissionPolicy, TestConfig, TestSpec, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK,
+    SIGNAL_LIFETIME,
 };
 
 use super::{Cli, Commands};
@@ -1431,8 +1437,8 @@ fn manual_pages_give_the_defaults_of_the_program() {
                 let default = stated_default(text);
                 let is_right = default.is_some_and(|stated| {
                     let is_it = |d: &String| {
-                        let rest = stated.strip_prefix(d.replace(['_', '*'], "").as_str());
-                        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+                        // Nothing would check what a page adds in the same sentence.
+                        stated == d.replace(['_', '*'], "")
                     };
                     defaults.iter().any(is_it)
                 });
@@ -1464,6 +1470,15 @@ fn entry(page: &str, option: &str) -> String {
     let lines = page.lines().skip_while(|line| !line.starts_with(&start));
     let lines = lines.skip(1).take_while(|line| line.starts_with('\t'));
     lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The first paragraph of a document that has this in one of its lines.
+fn paragraph_with(file: &str, part: &str) -> String {
+    let text = read(file);
+    let paragraph = text.split("\n\n").find(|p| p.contains(part));
+    paragraph
+        .unwrap_or_else(|| panic!("{file}: no paragraph has {part:?}"))
+        .into()
 }
 
 /// The paragraph of a document that begins with this.
@@ -1798,11 +1813,38 @@ fn limits_in_the_documentation_are_those_of_the_program() {
     let (in_flight, most_in_flight) = InFlightCap::AUTO.into_inner();
     let timeout = |p: Protocol| p.facts().default_request_timeout.as_secs();
     let (lossy, other) = (timeout(Protocol::Udp), timeout(Protocol::Http));
+    let default_interval = TestConfig::default().control_interval;
+    let lease = lease_for(default_interval).as_secs_f64();
+    let shortest_lease = lease_for(*CONTROL_INTERVALS.start()).as_secs_f64();
+    let default_interval = default_interval.as_secs();
+    let (setup, agent_setup) = (SETUP_TIMEOUT.as_secs(), AGENT_START_TIMEOUT.as_secs());
+    let signal = SIGNAL_LIFETIME.as_secs();
+    let heartbeat = MAX_HEARTBEAT.as_secs();
+    // Until the leader gives up on an agent.
+    let to_stop = lease_for(*CONTROL_INTERVALS.end()) + FINISH_MARGIN;
+    let to_stop = to_stop.as_secs_f64().ceil();
+    let tick = POLICY_TICK.as_secs();
+    let growth = RateChangeLimitsConfig::default().max_increase_pct * 100.0;
+    let confirm = STOP_NOW_TIMEOUT.as_secs();
     let days = MAX_DURATION.as_secs() / (24 * 60 * 60);
 
     let plugins = "docs/plugins.md";
     let architecture = "docs/architecture.md";
     let rate = "man/netanvil-rate-control.7.scd";
+    let leader = "man/netanvil-cli-leader.1.scd";
+    let daemon = "man/netanvil-cli-leader-server.1.scd";
+    let agent = "man/netanvil-cli-agent.1.scd";
+    let migration = "docs/migration.md";
+    // The second table with these options.
+    let on_agents = |option: &str| {
+        let text = section(plugins, "### Distributed Mode");
+        let found = text
+            .lines()
+            .find(|l| l.starts_with('|') && l.contains(option));
+        found
+            .unwrap_or_else(|| panic!("no row with {option}"))
+            .to_string()
+    };
     let mut places = vec![
         (
             plugins,
@@ -1862,6 +1904,150 @@ fn limits_in_the_documentation_are_those_of_the_program() {
             vec![
                 format!("to {MIN_INTERVALS} control intervals"),
                 format!("to {}s", MIN_LIMIT.as_secs()),
+                format!("to {MIN_DELAYS} feedback delays"),
+                format!("up to {MAX_EXTENSION} times as long"),
+            ],
+        ),
+        (
+            rate,
+            paragraph(rate, "- If requests are outstanding"),
+            vec![format!("held for {}s", STALL_PATIENCE.as_secs())],
+        ),
+        (
+            rate,
+            paragraph(rate, "Signals can also be pushed"),
+            vec![format!("at most {signal} seconds")],
+        ),
+        (
+            rate,
+            paragraph_with(rate, "warning in the log and in the notes"),
+            vec![format!("{} seconds after", WRONG_WAY_PATIENCE.as_secs())],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "External signals can feed"),
+            vec![format!("current for {signal} seconds")],
+        ),
+        (
+            architecture,
+            paragraph_with(architecture, "The schedule starts only when all"),
+            vec![format!("not ready after {setup} seconds")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "**Deadlines.**"),
+            vec![format!("may load ({agent_setup} seconds)")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "The leader asks for a report"),
+            vec![format!("at least {shortest_lease} seconds")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "This is also how long an agent"),
+            vec![format!("gone: {lease} seconds")],
+        ),
+        (
+            agent,
+            paragraph(agent, "A single agent binary"),
+            vec![format!(
+                "for {lease} seconds, or for {shortest_lease} with a control interval of 1 second"
+            )],
+        ),
+        (
+            leader,
+            paragraph(leader, "An agent that fails during"),
+            vec![
+                format!("answer for {lease} seconds"),
+                format!("default of {default_interval} seconds"),
+                format!("between {shortest_lease} and {lease} seconds"),
+                format!("almost {} second,", ANSWER_TIMEOUT.as_secs()),
+            ],
+        ),
+        (
+            leader,
+            paragraph(leader, "Agents stop by themselves"),
+            vec![format!("({lease} seconds by default)")],
+        ),
+        (
+            daemon,
+            paragraph_with(daemon, "*DELETE /tests/{id}* -- cancel"),
+            vec![format!("within {confirm} seconds")],
+        ),
+        (
+            migration,
+            row(migration, "A second `DELETE /tests/{id}`"),
+            vec![format!("within {confirm} seconds")],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "systemd kills a service"),
+            vec![format!("at least {to_stop} seconds longer")],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "_max_requests_ is the exact number"),
+            vec![format!("at least every {heartbeat} seconds")],
+        ),
+        (
+            rate,
+            entry(&read(rate), "--additive-increase"),
+            vec![
+                format!("Growth per {tick} seconds"),
+                format!("of {growth}% per {tick} seconds"),
+            ],
+        ),
+        (
+            migration,
+            paragraph_with(migration, "**Plugins have limits**"),
+            vec![format!(
+                "{} seconds to load, {} second for each call and {} MiB",
+                default.load_timeout().as_secs(),
+                default.call_timeout().as_secs(),
+                default.memory_mb
+            )],
+        ),
+        (
+            migration,
+            paragraph_with(migration, "The time limit for UDP and DNS"),
+            vec![format!("is {lossy} seconds unless")],
+        ),
+        (
+            plugins,
+            on_agents("`--plugin-load-timeout`"),
+            vec![
+                format!("Up to {load} s |"),
+                format!("Up to {agent_load} s, or"),
+            ],
+        ),
+        (
+            plugins,
+            on_agents("`--plugin-call-timeout`"),
+            vec![
+                format!("Up to {call} s |"),
+                format!("Up to {agent_call} s, or"),
+            ],
+        ),
+        (
+            plugins,
+            on_agents("`--plugin-memory`"),
+            vec![format!("Up to {most_memory} MiB |")],
+        ),
+        (
+            plugins,
+            on_agents("Time to load the plugin"),
+            vec![
+                format!("| {setup} s for the second"),
+                format!("| {agent_setup} s for both"),
+            ],
+        ),
+        (
+            plugins,
+            paragraph(plugins, "All but hybrid plugins are loaded twice"),
+            vec![
+                format!("cores have {setup} seconds"),
+                format!("Agents have {agent_setup} seconds"),
             ],
         ),
         (
@@ -1870,9 +2056,12 @@ fn limits_in_the_documentation_are_those_of_the_program() {
             vec![format!("limited to {days} days")],
         ),
         (
-            "man/netanvil-cli-leader.1.scd",
-            paragraph("man/netanvil-cli-leader.1.scd", "Agents refuse tests"),
-            vec![format!("_{agent_load}s_, _{agent_call}s_")],
+            leader,
+            paragraph(leader, "Agents refuse tests"),
+            vec![
+                format!("_{agent_load}s_, _{agent_call}s_"),
+                format!("has {agent_setup} seconds"),
+            ],
         ),
     ];
     places.extend(limits_of_services());

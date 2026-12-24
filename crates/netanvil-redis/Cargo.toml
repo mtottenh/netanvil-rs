@@ -8,6 +8,7 @@ license.workspace = true
 description = "Redis RESP protocol executor for netanvil-rs load testing"
 
 [dependencies]
+bytes = "1"
 netanvil-types = { workspace = true }
 netanvil-net = { workspace = true }
 compio = { workspace = true }

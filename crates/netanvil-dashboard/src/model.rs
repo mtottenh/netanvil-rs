@@ -11,6 +11,7 @@ use netanvil_proto::history::History;
 use netanvil_proto::live::{About, Figures, Node, Phase, Role, Secs, Snapshot, Thread};
 use netanvil_proto::log::{Level, Line};
 use netanvil_types::text::printable;
+use netanvil_types::{ControllerView, RateConfig};
 
 use crate::findings::{self, Problem, Word};
 use crate::fmt;
@@ -257,6 +258,15 @@ impl Model {
             std::cmp::Reverse(worst.unwrap_or(Word::Ok))
         });
         self.forget_threads();
+    }
+
+    /// Take in what the controller says about itself, which can be later than the
+    /// latest snapshot. `rate` is the configuration of the test.
+    pub fn set_control(&mut self, view: &ControllerView, rate: &RateConfig) {
+        if let Some(moment) = self.history.iter_mut().next_back() {
+            moment.now.set_control(view, rate);
+            moment.now.make_harmless();
+        }
     }
 
     /// Returns the time in the log.

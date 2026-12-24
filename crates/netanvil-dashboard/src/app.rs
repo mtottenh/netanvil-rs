@@ -299,8 +299,7 @@ impl App {
         Some(problem)
     }
 
-    /// When the chosen problem began, or the chosen line was written.
-    /// When what is chosen began.
+    /// When what is chosen began, or was written.
     pub fn beginning(&self) -> Option<Secs> {
         let since = |place: &Place| self.trouble_of(place).map(|problem| problem.since);
         match self.current() {

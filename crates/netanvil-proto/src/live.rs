@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use netanvil_metrics::WorkerWindow;
 use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef};
+use netanvil_types::target::without_secrets;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ClientSignal, ControllerType, ControllerView, Counts, MetricsSummary, RateConfig,
-    SaturationInfo, ServerSignal,
+    ClientSignal, ControllerType, ControllerView, Counts, MetricsSummary, Protocol, RateConfig,
+    SaturationInfo, ServerSignal, TestConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -304,7 +305,7 @@ pub struct Others {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct User {
-    /// Such as `postgres (process 812)`, or `worker 2 of this test`.
+    /// Such as `postgres (pid 812)`, or `worker 2 of this test`.
     pub name: String,
     pub part: f64,
 }
@@ -757,6 +758,36 @@ impl Figures {
 }
 
 impl About {
+    /// `name` is how the test is called. If it has no name, it is called like its
+    /// target.
+    pub fn new(config: &TestConfig, name: Option<String>, on_agents: bool) -> Self {
+        let target = |target: &String| without_secrets(target).unwrap_or("a target".into());
+        let targets = match &config.targets[..] {
+            [] => "no target".into(),
+            [only] => target(only),
+            [first, others @ ..] => format!("{} and {} more", target(first), others.len()),
+        };
+        let protocol = config.protocol_kind();
+        let requests = match (&config.plugin, protocol) {
+            (Some(plugin), Protocol::Http) => format!("{} plugin", plugin.plugin_type),
+            (Some(plugin), _) => format!("{protocol}, {} plugin", plugin.plugin_type),
+            (None, Protocol::Http) => config.method.clone(),
+            (None, _) => protocol.to_string(),
+        };
+        let (name, what) = match name {
+            Some(name) => (name, format!("{requests} {targets}")),
+            None => (targets, requests),
+        };
+        Self {
+            name,
+            what,
+            planned: Some(config.duration.as_secs_f64()),
+            warmup: config.warmup_duration.map(|warmup| warmup.as_secs_f64()),
+            on_agents,
+            nodes: BTreeMap::new(),
+        }
+    }
+
     /// As for [`Snapshot::make_harmless`].
     pub fn make_harmless(&mut self) {
         clean(&mut self.name);
@@ -995,6 +1026,29 @@ mod tests {
             (silent.late, silent.sent, silent.done),
             (None, None, Some(0.0))
         );
+    }
+
+    #[test]
+    fn a_test_is_described_without_its_secrets() {
+        fn about(targets: &[&str], name: Option<&str>) -> [String; 2] {
+            let config = TestConfig {
+                targets: targets.iter().map(|target| target.to_string()).collect(),
+                warmup_duration: Some(seconds(5)),
+                ..Default::default()
+            };
+            let about = About::new(&config, name.map(String::from), false);
+            assert_eq!(about.warmup, Some(5.0));
+            [about.name, about.what]
+        }
+        let [name, what] = about(&["https://shop.example/cart?key=hunter2"], None);
+        assert_eq!((&*name, &*what), ("https://shop.example/...", "GET"));
+        let two = ["https://shop.example", "https://b.example"];
+        let [name, what] = about(&two, Some("soak"));
+        assert_eq!(name, "soak");
+        assert_eq!(what, "GET https://shop.example and 1 more");
+        for odd in ["https://me:hunter2@shop.example/", "http:/me:hunter2@a", ""] {
+            assert_eq!(about(&[odd], None)[0], "a target");
+        }
     }
 
     #[test]

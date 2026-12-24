@@ -1,4 +1,4 @@
- checkout-soak                                  RUNNING  3:20 of 10:00  1 s old
+ checkout-soak  POST https://shop.example/che…  RUNNING  3:20 of 10:00  1 s old
  ━━━━━━━━━━━━━━━━━━━━━━━━━━━┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log
  Load     ok     99,918 of 100,000 requests/s

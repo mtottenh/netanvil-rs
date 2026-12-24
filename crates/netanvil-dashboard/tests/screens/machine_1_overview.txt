@@ -1,4 +1,4 @@
- http://shop.example/cart                        RUNNING  2:11 of 5:00  1 s old
+ http://shop.example/cart  GET, plugin sign.lua  RUNNING  2:11 of 5:00  1 s old
  ━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Threads   3 Latency   4 Failures   5 Control   6 Log 2!
  Load     ok     8,991 of 9,000 requests/s

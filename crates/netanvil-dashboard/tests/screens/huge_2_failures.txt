@@ -1,4 +1,4 @@
- checkout-soak                           HELD at 999T/s  4:13 of 10:00  0 s old
+ checkout-soak  POST https://shop.exam…  HELD at 999T/s  4:13 of 10:00  0 s old
  ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
 ─ What failed ──── per second─ of all─── in total─ seen by──────────────────────

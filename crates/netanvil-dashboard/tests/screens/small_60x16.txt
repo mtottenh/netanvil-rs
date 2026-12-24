@@ -1,4 +1,4 @@
- checkout-soak                       RUNNING  3:48 of 10:00
+ checkout-soak  POST https://shop.…  RUNNING  3:48 of 10:00
  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview  2Age 3Lat 4Fai 5Con 6Log63!
  Load     ok     176,948 of 180,000 requests/s

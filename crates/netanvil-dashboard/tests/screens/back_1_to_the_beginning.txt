@@ -1,4 +1,4 @@
- checkout-soak                                   LOOKING BACK at 2:51, 1:21 ago
+ checkout-soak  POST https://shop.example/chec…  LOOKING BACK at 2:51, 1:21 ago
  ━━━━━━━━━━━━━━━━━━━━━━▼▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
  Load     ok     99,726 of 100,000 requests/s

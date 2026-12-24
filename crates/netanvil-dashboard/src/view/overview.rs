@@ -118,6 +118,10 @@ impl Page<'_> {
             }
             Place::Thread(..) => return,
         };
+        if words.is_empty() {
+            let line = format!(" {what:<8} ?");
+            return Span::styled(line, look.bold()).render(area, buf);
+        }
         let count = |word: Word| words.iter().filter(|w| **w == word).count();
         let ok = count(Word::Ok);
         let style = match ok == words.len() {

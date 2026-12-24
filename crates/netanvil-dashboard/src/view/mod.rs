@@ -264,6 +264,10 @@ impl Page<'_> {
                 false => Span::raw(part),
             });
         }
+        if app.is_top() {
+            let what = format!("  {}", app.model.about.what);
+            path.push(Span::styled(what, look.dim()));
+        }
         let right = self.state(area.width >= 70);
         let width = (right.width() as u16).min(area.width);
         let left = Rect {

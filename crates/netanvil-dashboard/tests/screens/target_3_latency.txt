@@ -1,4 +1,4 @@
- find-the-limit                                 RUNNING  3:23 of 10:00  1 s old
+ find-the-limit  GET https://shop.example/car…  RUNNING  3:23 of 10:00  1 s old
  ━━━━━━━━━━━━━━━━━━━━━━━━▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 13!
 ─ p50, ms  █ target ░ late ────────────  ─ p99, ms  █ target ░ late ────────────

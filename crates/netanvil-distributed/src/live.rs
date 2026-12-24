@@ -1,0 +1,1054 @@
+//! What a leader tells those who watch its test.
+//!
+//! [`Live`] keeps what happened from the beginning of a test to its end, so that
+//! somebody who begins to watch because something went wrong can see how that began.
+//! The coordinator adds what it learns with each heartbeat, and whoever watches asks for
+//! what is new. Agents only say more than they do anyway while somebody does.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use netanvil_metrics::{summarize, LatencyHistograms};
+use netanvil_proto::cluster::{
+    heartbeats_per_interval, Details, DetailsRequest, Load, WindowReport,
+};
+use netanvil_proto::history::History;
+use netanvil_proto::live::{
+    latencies, rounded, About, AboutNode, Control, Figures, Measured, Node, Phase, Quantiles, Role,
+    Signals, Snapshot, State, Thread,
+};
+use netanvil_proto::log::{Line, Log};
+use netanvil_types::{ControllerView, Counts, MetricsSummary, NodeId, RateConfig, TestConfig};
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+use crate::test_info::{TestId, TestInfo};
+
+/// What somebody who watches a test has already, and what they want.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Question {
+    /// The number of the latest snapshot, 0 for none.
+    pub after: u64,
+    /// The number of the description.
+    pub about: u64,
+    /// The number of the latest line of the log. Missing if nobody wants to read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines_after: Option<u64>,
+    /// The agent of which all threads are wanted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Somebody looks at one of these threads, and wants to know who uses its CPUs.
+    pub closely: bool,
+}
+
+/// What a leader answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Answer {
+    /// Of the leader, for a program that does not understand the rest.
+    pub release: String,
+    /// Which test this is, and how it has ended if it has.
+    pub info: TestInfo,
+    /// Whether whoever asks may change this test.
+    pub may_change: bool,
+    pub news: News,
+}
+
+/// What is new about a test.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct News {
+    /// The description and its number, if that has changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<(u64, About)>,
+    /// Oldest first. Only the agent that was asked for has all of its threads, the
+    /// others have those in trouble.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<Snapshot>,
+    /// How old the latest one is, whether it is among these or not.
+    #[serde(default)]
+    pub age_ms: u64,
+    /// What the controller does now. That can be later than the latest snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Control>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<f64>,
+    /// Of the leader and, while somebody watches, of the agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<Line>,
+    /// Not everything has fit into this answer, so ask again at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+}
+
+/// Snapshots of a test that are kept. With 24 agents, they take 3 to 4 MB.
+const MOMENTS: usize = 300;
+/// The latest ones have all threads, for somebody who misses a few.
+const WITH_THREADS: usize = 4;
+/// Whoever has not asked for that long does not watch any more.
+const INTEREST: Duration = Duration::from_secs(10);
+/// Agents that get ready or come to an end are asked much more often than that.
+const DETAILS_INTERVAL: Duration = Duration::from_millis(700);
+/// About how many bytes of snapshots and of lines go into one answer, so that the
+/// leader does nothing else for a few milliseconds at most.
+const SNAPSHOT_BYTES: usize = 384 * 1024;
+const LINE_BYTES: usize = 128 * 1024;
+/// More threads than any agent has, unless somebody wants to fill the memory.
+const MOST_THREADS: usize = 2_048;
+
+/// Everything about the running test, or the last one, for whoever watches.
+///
+/// Whoever holds one of its clones is on the thread of the leader, so nobody waits.
+#[derive(Clone)]
+pub struct Live(Arc<Mutex<Inner>>);
+
+struct Inner {
+    /// Of this process.
+    log: Arc<Log>,
+    test: Option<Test>,
+}
+
+struct Test {
+    id: TestId,
+    /// Increases when it changes.
+    about: (u64, About),
+    rate: RateConfig,
+    warmup: Duration,
+    /// `Warmup` is part of `Running`.
+    phase: Phase,
+    /// When it began to send.
+    began: Option<Instant>,
+    history: History<Snapshot>,
+    /// When the latest snapshot was taken.
+    taken: Instant,
+    control: Option<Control>,
+    held: Option<f64>,
+    /// Response and service time of the whole test, from the latest reports.
+    latencies: [Quantiles; 2],
+    /// The last line of the log before this test.
+    before: u64,
+    /// When somebody asked the last time.
+    asked: Option<Instant>,
+    agents: HashMap<String, Agent>,
+}
+
+/// What is needed of an agent for its next figures.
+#[derive(Default)]
+struct Agent {
+    report: Option<Arc<WindowReport>>,
+    figures: Figures,
+    signals: Signals,
+    threads: Vec<Thread>,
+    /// The latest line of its log that is in that of the leader.
+    line: Option<u64>,
+    /// When it was asked for details the last time.
+    asked: Option<Instant>,
+    /// When somebody looked at one of its threads the last time.
+    closely: Option<Instant>,
+}
+
+/// An agent as the coordinator knows it.
+pub(crate) struct Seen<'a> {
+    pub id: &'a NodeId,
+    pub address: &'a str,
+    pub state: State,
+    pub error: Option<&'a str>,
+    /// What it said about its machine.
+    pub notes: &'a [String],
+    /// Since its latest answer.
+    pub age: Duration,
+    pub report: Option<&'a Arc<WindowReport>>,
+}
+
+/// What an agent did between two of its reports.
+struct Window {
+    length: Duration,
+    figures: Figures,
+    histograms: LatencyHistograms,
+}
+
+fn is_recent(time: Option<Instant>, limit: Duration) -> bool {
+    time.is_some_and(|time| time.elapsed() < limit)
+}
+
+impl Live {
+    /// `log` is what this process says. What agents say is added to it.
+    pub fn new(log: Arc<Log>) -> Self {
+        Self(Arc::new(Mutex::new(Inner { log, test: None })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn with_test<T>(&self, change: impl FnOnce(&mut Test, &Log) -> T) -> Option<T> {
+        let inner = &mut *self.lock();
+        inner.test.as_mut().map(|test| change(test, &inner.log))
+    }
+
+    /// A test is about to run. What is known about the last one is forgotten.
+    pub(crate) fn begin(&self, id: &TestId, config: &TestConfig) {
+        let mut inner = self.lock();
+        let mut about = About::new(config, Some(id.0.clone()), true);
+        let heartbeats = heartbeats_per_interval(config.control_interval);
+        about.interval = about.interval.map(|secs| secs / f64::from(heartbeats));
+        inner.test = Some(Test {
+            id: id.clone(),
+            about: (1, about),
+            rate: config.rate.clone(),
+            warmup: config.warmup_duration.unwrap_or_default(),
+            phase: Phase::Preparing,
+            began: None,
+            history: History::new(MOMENTS),
+            taken: Instant::now(),
+            control: None,
+            held: None,
+            latencies: Default::default(),
+            before: inner.log.last(),
+            asked: None,
+            agents: HashMap::new(),
+        });
+    }
+
+    /// The agents are told to send.
+    pub(crate) fn load_begins(&self, at: Instant) {
+        self.with_test(|test, _| (test.phase, test.began) = (Phase::Running, Some(at)));
+    }
+
+    /// They only wait for their last requests.
+    pub(crate) fn load_ends(&self) {
+        self.with_test(|test, _| {
+            // Otherwise it has never begun.
+            if test.began.is_some() {
+                test.phase = Phase::Draining;
+            }
+        });
+    }
+
+    /// What to ask an agent for, together with its next report.
+    pub(crate) fn wants(&self, id: &NodeId) -> Option<DetailsRequest> {
+        self.with_test(|test, _| {
+            let is_watched = is_recent(test.asked, INTEREST);
+            let agent = test.agents.entry(id.0.clone()).or_default();
+            if !is_watched || is_recent(agent.asked, DETAILS_INTERVAL) {
+                return None;
+            }
+            agent.asked = Some(Instant::now());
+            Some(DetailsRequest {
+                lines_after: agent.line,
+                closely: is_recent(agent.closely, INTEREST),
+            })
+        })?
+    }
+
+    /// What an agent has answered to that.
+    pub(crate) fn take(&self, id: &NodeId, mut details: Details) {
+        self.with_test(|test, log| {
+            let agent = test.agents.entry(id.0.clone()).or_default();
+            if let Some(first) = details.lines.first() {
+                // Of the first ones, nobody knows whether there were others before.
+                let after = agent.line.unwrap_or(first.number.saturating_sub(1));
+                agent.line = Some(log.write_from(&id.0, after, details.lines));
+            }
+            if !details.threads.is_empty() {
+                details.threads.truncate(MOST_THREADS);
+                details.threads.iter_mut().for_each(Thread::make_harmless);
+                agent.threads = details.threads;
+            }
+        });
+    }
+
+    /// What the controller of the rate does now.
+    pub(crate) fn set_control(&self, view: &ControllerView) {
+        self.with_test(|test, _| {
+            let (control, held) = Control::of(view, &test.rate);
+            (test.control, test.held) = (Some(control), held);
+        });
+    }
+
+    /// How the agents are. With a heartbeat, there are new figures.
+    pub(crate) fn tell(&self, agents: &[Seen<'_>], is_heartbeat: bool) {
+        self.with_test(|test, _| test.tell(agents, is_heartbeat));
+    }
+
+    /// What is new about this test. Nothing if it is not the latest one.
+    pub(crate) fn look(&self, id: &TestId, question: &Question) -> News {
+        let inner = &mut *self.lock();
+        match &mut inner.test {
+            Some(test) if test.id == *id => test.look(&inner.log, question),
+            _ => News::default(),
+        }
+    }
+}
+
+impl Test {
+    fn describe(&mut self, agents: &[Seen<'_>]) {
+        let (number, about) = &mut self.about;
+        for agent in agents {
+            let known = about.nodes.get(&agent.id.0);
+            if known.is_none_or(|known| known.notes != agent.notes) {
+                let node = AboutNode {
+                    address: agent.address.to_string(),
+                    notes: agent.notes.to_vec(),
+                };
+                about.nodes.insert(agent.id.0.clone(), node);
+                *number += 1;
+            }
+        }
+    }
+
+    fn tell(&mut self, agents: &[Seen<'_>], is_heartbeat: bool) {
+        self.describe(agents);
+        let phase_of = |phase| match phase {
+            Phase::Warmup => Phase::Running,
+            phase => phase,
+        };
+        let last = self.history.back();
+        let last_phase = last.map(|last| phase_of(last.phase));
+        if !is_heartbeat && last_phase == Some(self.phase) {
+            let states = |last: &Snapshot| {
+                let known = last
+                    .nodes
+                    .iter()
+                    .map(|n| (&*n.name, n.state, n.error.as_deref()));
+                known.eq(agents.iter().map(|a| (&*a.id.0, a.state, a.error)))
+            };
+            // While they send, that comes with the next figures.
+            if self.phase == Phase::Running || last.is_some_and(states) {
+                return;
+            }
+        }
+        let at = self.began.map_or(Duration::ZERO, |began| began.elapsed());
+        let mut snapshot = Snapshot {
+            number: last.map_or(1, |last| last.number + 1),
+            at: at.as_secs_f64(),
+            phase: match self.phase {
+                Phase::Running if at < self.warmup => Phase::Warmup,
+                phase => phase,
+            },
+            held: self.held,
+            control: self.control.clone(),
+            nodes: agents.iter().map(|agent| self.node(agent)).collect(),
+            ..Default::default()
+        };
+        if is_heartbeat {
+            self.measure(&mut snapshot, agents);
+        }
+        // Such a moment has nothing that is not in the next one.
+        let is_replaced = match last_phase {
+            Some(Phase::Draining) => self.phase == Phase::Draining,
+            last => last == Some(Phase::Preparing),
+        };
+        if is_replaced {
+            self.history.pop();
+        }
+        self.history.push(snapshot, trouble);
+        self.taken = Instant::now();
+        if let Some(earlier) = self.history.iter_mut().rev().nth(WITH_THREADS) {
+            for node in &mut earlier.nodes {
+                node.threads.retain(|thread| thread.cause.is_some());
+                node.threads.shrink_to_fit();
+            }
+        }
+    }
+
+    /// An agent without its figures.
+    fn node(&self, seen: &Seen<'_>) -> Node {
+        let known = self.agents.get(&seen.id.0);
+        let is_sending = seen.state == State::Running;
+        let threads = known.map_or(&[][..], |agent| &agent.threads).iter();
+        let threads = threads.map(|thread| match is_sending {
+            true => thread.clone(),
+            // What it did last is no news.
+            false => Thread {
+                role: thread.role,
+                cpus: thread.cpus.clone(),
+                time: None,
+                others: None,
+                silent: None,
+                figures: Figures::default(),
+                cause: None,
+            },
+        });
+        let threads: Vec<_> = threads.collect();
+        let workers = threads.iter().filter(|thread| thread.role != Role::Timer);
+        let busy = workers.map(|worker| Some((worker.time?.works * 100.0) as u8));
+        let is_known = matches!(seen.state, State::Running | State::Draining | State::Lost);
+        Node {
+            name: seen.id.0.clone(),
+            state: seen.state,
+            age: is_known.then(|| rounded(seen.age.as_secs_f64())),
+            error: seen.error.map(String::from),
+            busy: busy.collect(),
+            threads,
+            ..Default::default()
+        }
+    }
+
+    /// Add what the latest reports say.
+    fn measure(&mut self, snapshot: &mut Snapshot, agents: &[Seen<'_>]) {
+        let mut all: Option<LatencyHistograms> = None;
+        let mut length = Duration::ZERO;
+        // The end of the latest second that somebody has told about.
+        let mut end: f64 = 0.0;
+        for (seen, node) in agents.iter().zip(&mut snapshot.nodes) {
+            let agent = self.agents.entry(seen.id.0.clone()).or_default();
+            if let Some(window) = seen.report.and_then(|report| agent.advance(report)) {
+                length = length.max(window.length);
+                match &mut all {
+                    Some(all) => all.merge(&window.histograms),
+                    None => all = Some(window.histograms),
+                }
+            }
+            end = seen
+                .report
+                .map_or(end, |report| end.max(report.elapsed_secs));
+            if seen.state == State::Running {
+                node.figures = agent.figures.clone();
+                node.signals = agent.signals.clone();
+            } else {
+                node.figures = agent.figures.only_totals();
+            }
+            let signals = &mut snapshot.signals;
+            for signal in &node.signals.target {
+                if !signals.target.contains(signal) {
+                    signals.target.push(*signal);
+                }
+            }
+            for signal in &node.signals.client {
+                if !signals.client.contains(signal) {
+                    signals.client.push(*signal);
+                }
+            }
+        }
+        if let Some(all) = all {
+            self.latencies = latencies(&summarize(&Counts::default(), &all, length));
+        }
+        let before = self.history.back().map_or(0.0, |last| last.interval);
+        snapshot.interval = match length.is_zero() {
+            true => before,
+            false => length.as_secs_f64(),
+        };
+        snapshot.lag = rounded((snapshot.at - end).max(0.0));
+        let parts: Vec<_> = snapshot.nodes.iter().map(|node| &node.figures).collect();
+        let [response, service] = self.latencies;
+        snapshot.figures = Figures::sum(&parts, response, service);
+    }
+
+    fn look(&mut self, log: &Log, question: &Question) -> News {
+        let now = Instant::now();
+        self.asked = Some(now);
+        if let Some(name) = question.agent.as_ref().filter(|_| question.closely) {
+            if let Some(agent) = self.agents.get_mut(name) {
+                agent.closely = Some(now);
+            }
+        }
+        let first = self.history.partition_point(|s| s.number <= question.after);
+        let new = self.history.range(first..);
+        let (count, mut room) = (new.len(), SNAPSHOT_BYTES);
+        let snapshots = new.take_while(|snapshot| {
+            let threads = |node: &Node| node.threads.len();
+            let parts: usize = snapshot.nodes.iter().map(|node| 1 + threads(node)).sum();
+            let fits = room > 0;
+            // About that many each, as JSON.
+            room = room.saturating_sub(500 * (1 + parts));
+            fits
+        });
+        let snapshots = snapshots.map(|snapshot| {
+            let mut snapshot = snapshot.clone();
+            for node in &mut snapshot.nodes {
+                if question.agent.as_ref() != Some(&node.name) {
+                    node.threads.retain(|thread| thread.cause.is_some());
+                }
+            }
+            snapshot
+        });
+        let snapshots: Vec<_> = snapshots.collect();
+        let lines = question.lines_after;
+        let lines = lines.map(|after| log.after(after.max(self.before), LINE_BYTES));
+        let lines = lines.unwrap_or_default();
+        let is_last = lines.last().is_none_or(|line| line.number >= log.last());
+        let (number, about) = &self.about;
+        News {
+            about: (*number != question.about).then(|| (*number, about.clone())),
+            more: snapshots.len() < count || !is_last,
+            snapshots,
+            age_ms: self.taken.elapsed().as_millis() as u64,
+            control: self.control.clone(),
+            held: self.held,
+            lines,
+        }
+    }
+}
+
+/// Of several moments of which only one can be kept, it is that with the most trouble.
+fn trouble(snapshot: &Snapshot) -> usize {
+    let is_in_trouble = |node: &&Node| {
+        matches!(node.state, State::Lost | State::Failed)
+            || !node.signals.is_empty()
+            || node.threads.iter().any(|thread| thread.cause.is_some())
+    };
+    snapshot.nodes.iter().filter(is_in_trouble).count()
+}
+
+impl Agent {
+    /// Take in its latest report. Returns what is new in it, if something is.
+    fn advance(&mut self, report: &Arc<WindowReport>) -> Option<Window> {
+        let window = match &self.report {
+            Some(last) if report.seq <= last.seq => return None,
+            Some(last) => between(last, report),
+            None => between(&WindowReport::default(), report),
+        };
+        self.report = Some(report.clone());
+        self.signals = Signals::from(&report.saturation);
+        // Its totals never decrease, unless it is broken.
+        let figures = window.as_ref().map(|window| window.figures.clone());
+        self.figures = figures.unwrap_or_default();
+        window
+    }
+}
+
+fn between(last: &WindowReport, now: &WindowReport) -> Option<Window> {
+    let counts = now.totals.since(last.totals)?;
+    let histograms = now.histograms.since(&last.histograms)?;
+    let nothing = Load::default();
+    let before = last.load.as_ref().unwrap_or(&nothing);
+    let load = now.load.as_ref();
+    let secs = match load {
+        Some(load) => load.secs - before.secs,
+        None => now.elapsed_secs - last.elapsed_secs,
+    };
+    let length = Duration::try_from_secs_f64(secs).ok()?;
+    let mut saturation = now.saturation.clone();
+    match load {
+        Some(load) => {
+            let new = |now: u64, before: u64| now.saturating_sub(before);
+            let mean = |now, before| new(now, before) / counts.requests.max(1);
+            let delayed = new(load.delayed, before.delayed) as f64;
+            let windows = usize::try_from(now.seq - last.seq).unwrap_or(usize::MAX);
+            let longest = load.longest_delays_ns.iter().take(windows).max();
+            saturation.backpressure_drops = new(load.dropped, before.dropped);
+            saturation.delayed_request_ratio = delayed / counts.requests.max(1) as f64;
+            saturation.timer_delay_mean_ns = mean(load.timer_delay_ns, before.timer_delay_ns);
+            saturation.worker_delay_mean_ns = mean(load.worker_delay_ns, before.worker_delay_ns);
+            saturation.task_delay_mean_ns = mean(load.task_delay_ns, before.task_delay_ns);
+            saturation.scheduling_delay_max_ns = longest.copied().unwrap_or(0);
+        }
+        // An agent of an earlier release only says how the last second of it was.
+        None => {
+            let drops = saturation.backpressure_drops as f64 * secs;
+            saturation.backpressure_drops = drops as u64;
+        }
+    }
+    let window = MetricsSummary {
+        in_flight: Some(now.in_flight),
+        ..summarize(&counts, &histograms, length)
+    };
+    let figures = Figures::new(&Measured {
+        length,
+        due: load.map(|load| load.due - before.due),
+        counts,
+        totals: now.measured,
+        dropped_total: load.map_or(0, |load| load.dropped_measured),
+        in_flight_before: Some(last.in_flight),
+        window: &window,
+        saturation: &saturation,
+    });
+    Some(Window {
+        length,
+        figures,
+        histograms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netanvil_proto::live::{Cause, Kind, Time};
+    use netanvil_proto::log::Level;
+    use netanvil_types::{ClientSignal, SaturationInfo};
+
+    fn id() -> TestId {
+        TestId("t-1".into())
+    }
+
+    fn live() -> Live {
+        let live = Live::new(Arc::new(Log::new(100)));
+        begin(&live, "t-1");
+        live
+    }
+
+    fn begin(live: &Live, id: &str) {
+        let config = TestConfig {
+            control_interval: Duration::from_secs(1),
+            duration: Duration::from_secs(60),
+            warmup_duration: Some(Duration::from_secs(2)),
+            ..Default::default()
+        };
+        live.begin(&TestId(id.into()), &config);
+    }
+
+    /// What an agent says at the end of a second in which it sent `n` requests, of which
+    /// ten were late. All of them took `ms`.
+    fn after(last: Option<&WindowReport>, n: u64, ms: u64) -> Arc<WindowReport> {
+        let mut report = last.cloned().unwrap_or_default();
+        report.seq += 1;
+        report.elapsed_secs += 1.0;
+        report.totals.requests += n;
+        report.totals.rejected += 2;
+        report.measured = report.totals;
+        for histogram in [
+            &mut report.histograms.response_time,
+            &mut report.histograms.service_time,
+        ] {
+            histogram.record_n(ms * 1_000_000, n).unwrap();
+        }
+        report.in_flight = 5;
+        let load = report.load.get_or_insert_default();
+        load.secs += 1.0;
+        load.due += n as f64 + 20.0;
+        load.dropped += 20;
+        load.dropped_measured += 20;
+        load.delayed += 10;
+        load.worker_delay_ns += n * 3_000_000;
+        load.longest_delays_ns.insert(0, 1_000_000 * report.seq);
+        Arc::new(report)
+    }
+
+    struct Agents(Vec<(NodeId, State, Option<String>, Option<Arc<WindowReport>>)>);
+
+    impl Agents {
+        fn new(state: State) -> Self {
+            let agent = |name: &str| (NodeId(name.into()), state, None, None);
+            Self(vec![agent("one"), agent("two")])
+        }
+
+        fn enter(&mut self, state: State) {
+            self.0.iter_mut().for_each(|agent| agent.1 = state);
+        }
+
+        fn report(&mut self, agent: usize, requests: u64, ms: u64) {
+            let last = &mut self.0[agent].3;
+            *last = Some(after(last.as_deref(), requests, ms));
+        }
+
+        fn seen(&self) -> Vec<Seen<'_>> {
+            let mut seen = Vec::new();
+            for (id, state, error, report) in &self.0 {
+                seen.push(Seen {
+                    id,
+                    address: "host:9090",
+                    state: *state,
+                    error: error.as_deref(),
+                    notes: &[],
+                    age: Duration::ZERO,
+                    report: report.as_ref(),
+                });
+            }
+            seen
+        }
+
+        fn tell(&self, live: &Live) {
+            live.tell(&self.seen(), false);
+        }
+
+        fn heartbeat(&self, live: &Live) {
+            live.tell(&self.seen(), true);
+        }
+    }
+
+    fn new(live: &Live, after: u64) -> Vec<Snapshot> {
+        let question = Question {
+            after,
+            ..Default::default()
+        };
+        live.look(&id(), &question).snapshots
+    }
+
+    fn worker(n: u16) -> Thread {
+        Thread {
+            role: Role::Worker(n),
+            cpus: Some(n.to_string()),
+            time: Some(Time {
+                works: 0.4,
+                waits: 0.0,
+            }),
+            others: None,
+            silent: None,
+            figures: Figures::default(),
+            cause: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_comes_late_sees_the_whole_test() {
+        let live = live();
+        let news = live.look(&id(), &Question::default());
+        let (number, about) = news.about.unwrap();
+        assert_eq!((about.planned, about.on_agents), (Some(60.0), true));
+        assert_eq!(news.snapshots, []);
+
+        // While nothing is sent, only the latest state matters.
+        let mut agents = Agents::new(State::Preparing);
+        agents.tell(&live);
+        agents.tell(&live);
+        agents.0[0].1 = State::Running;
+        agents.tell(&live);
+        let snapshots = new(&live, 0);
+        let states = |snapshot: &Snapshot| {
+            let states = snapshot.nodes.iter().map(|node| node.state);
+            (snapshot.number, snapshot.phase, states.collect::<Vec<_>>())
+        };
+        let half_ready = vec![State::Running, State::Preparing];
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(states(&snapshots[0]), (2, Phase::Preparing, half_ready));
+        assert!(new(&live, 2).is_empty());
+        let question = Question {
+            after: 2,
+            about: number,
+            ..Default::default()
+        };
+        let news = live.look(&id(), &question);
+        assert_ne!(news.about.unwrap().1.nodes["one"], AboutNode::default());
+
+        // Somebody sees at once that it begins.
+        agents.enter(State::Running);
+        live.load_begins(Instant::now());
+        agents.tell(&live);
+        agents.tell(&live);
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.report(0, 100, 10);
+            agents.report(1, 300, 20);
+            agents.heartbeat(&live);
+        }
+        live.load_ends();
+        for state in [State::Draining, State::Finished] {
+            agents.enter(state);
+            agents.tell(&live);
+            agents.tell(&live);
+        }
+        let snapshots = new(&live, 0);
+        let phases: Vec<_> = snapshots.iter().map(|s| (s.at, s.phase)).collect();
+        let expected = [
+            (0.0, Phase::Warmup),
+            (1.0, Phase::Warmup),
+            (2.0, Phase::Running),
+            (3.0, Phase::Running),
+            (3.0, Phase::Draining),
+        ];
+        assert_eq!(phases, expected);
+        assert_eq!(snapshots[4].nodes[0].state, State::Finished);
+        // Nothing twice.
+        let numbers: Vec<_> = snapshots.iter().map(|s| s.number).collect();
+        assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+        assert_eq!(new(&live, numbers[3]), snapshots[4..]);
+
+        // The next test begins with nothing.
+        begin(&live, "t-2");
+        assert_eq!(live.look(&id(), &Question::default()), News::default());
+        let news = live.look(&TestId("t-2".into()), &Question::default());
+        assert!(news.about.is_some() && news.snapshots.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn figures_are_those_since_the_last_report() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        agents.heartbeat(&live);
+        let nothing = &new(&live, 0)[0];
+        assert_eq!(nothing.figures, Figures::default());
+
+        agents.report(0, 1_000, 900);
+        agents.report(1, 1_000, 900);
+        agents.heartbeat(&live);
+        // One misses a report, so its next one is about twice the time.
+        agents.report(0, 100, 10);
+        agents.report(1, 200, 20);
+        agents.report(1, 400, 20);
+        tokio::time::advance(Duration::from_millis(3_500)).await;
+        agents.heartbeat(&live);
+        let now = new(&live, 0).pop().unwrap();
+        let [one, two] = &now.nodes[..] else {
+            panic!("{now:?}");
+        };
+        let rates = |f: &Figures| [f.asked, f.sent, f.done].map(|rate| rate.unwrap());
+        assert_eq!(rates(&one.figures), [120.0, 100.0, 100.0]);
+        assert_eq!(rates(&two.figures), [320.0, 300.0, 300.0]);
+        assert_eq!(rates(&now.figures), [440.0, 400.0, 400.0]);
+        assert_eq!((now.interval, now.lag), (2.0, 0.5));
+        // Of all requests in this time, and not of those before.
+        let p50 = |f: &Figures| f.response.p50.unwrap().round();
+        assert_eq!([p50(&one.figures), p50(&two.figures)], [10.0, 20.0]);
+        assert_eq!(p50(&now.figures), 20.0);
+        assert_eq!(one.figures.late, Some(0.1));
+        assert_eq!(one.figures.delays.unwrap().worker, 3.0);
+        // The longest was in the window that was missed, or in the last.
+        assert_eq!(two.figures.delays.unwrap().longest, 3.0);
+        let failed = |f: &Figures, kind| {
+            let failed = f.failed(kind).unwrap();
+            (failed.per_sec, failed.total)
+        };
+        assert_eq!(failed(&one.figures, Kind::Dropped), (20.0, 40));
+        assert_eq!(failed(&two.figures, Kind::Dropped), (20.0, 60));
+        assert_eq!(failed(&now.figures, Kind::Rejected), (4.0, 10));
+        assert_eq!(now.figures.in_flight, Some(10));
+
+        // Without anything new, these are the latest figures.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        agents.heartbeat(&live);
+        let same = new(&live, 0).pop().unwrap();
+        assert_eq!((same.figures, same.lag), (now.figures, 3.5));
+
+        // What is lost sends nothing, but what it did is part of the whole.
+        agents.0[1].1 = State::Lost;
+        agents.0[1].2 = Some("no answer for 5s".into());
+        agents.report(0, 100, 10);
+        agents.heartbeat(&live);
+        let last = new(&live, 0).pop().unwrap();
+        assert_eq!(rates(&last.figures), [120.0, 100.0, 100.0]);
+        assert_eq!(failed(&last.figures, Kind::Dropped), (20.0, 120));
+        assert_eq!(last.nodes[1].error.as_deref(), Some("no answer for 5s"));
+        assert_eq!(last.nodes[1].figures.done, None);
+        assert_eq!(p50(&last.figures), 10.0);
+    }
+
+    /// Such an agent does not say what was due, nor when requests waited.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_of_an_earlier_release_has_figures_too() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let old = |report: &mut Option<Arc<WindowReport>>| {
+            let report = Arc::make_mut(report.as_mut().unwrap());
+            report.load = None;
+            report.saturation = SaturationInfo {
+                client_signals: vec![ClientSignal::LateStarts],
+                backpressure_drops: 7,
+                ..Default::default()
+            };
+        };
+        for _ in 0..2 {
+            agents.report(0, 100, 10);
+            agents.report(1, 100, 10);
+            old(&mut agents.0[0].3);
+            agents.heartbeat(&live);
+        }
+        let now = new(&live, 0).pop().unwrap();
+        let figures = &now.nodes[0].figures;
+        assert_eq!((figures.asked, figures.sent), (None, Some(100.0)));
+        assert_eq!(figures.failed(Kind::Dropped).unwrap().per_sec, 7.0);
+        // Nobody knows it of the whole test then.
+        assert_eq!((now.figures.asked, now.figures.sent), (None, Some(200.0)));
+        assert_eq!(now.signals.client, [ClientSignal::LateStarts]);
+        assert_eq!(now.nodes[1].signals, Signals::default());
+    }
+
+    /// An agent that sends nonsense must not bring down its leader.
+    #[tokio::test(start_paused = true)]
+    async fn odd_reports_do_no_harm() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        agents.report(0, 100, 10);
+        agents.report(1, 100, 10);
+        agents.heartbeat(&live);
+        for change in [
+            |report: &mut WindowReport| report.totals.requests = 0,
+            |report: &mut WindowReport| report.histograms = Default::default(),
+            |report: &mut WindowReport| report.in_flight = u64::MAX,
+            |report: &mut WindowReport| report.totals.requests = u64::MAX,
+            |report: &mut WindowReport| report.load = Some(Load::default()),
+            |report: &mut WindowReport| {
+                let load = report.load.as_mut().unwrap();
+                (load.secs, load.due) = (f64::NAN, -1e300);
+                (load.dropped, load.delayed) = (u64::MAX, 0);
+                load.worker_delay_ns = u64::MAX;
+                load.longest_delays_ns.clear();
+            },
+            |report: &mut WindowReport| report.seq = u64::MAX,
+        ] {
+            agents.report(0, 100, 10);
+            agents.report(1, 100, 10);
+            agents.heartbeat(&live);
+            let odd = Arc::make_mut(agents.0[0].3.as_mut().unwrap());
+            odd.seq += 1;
+            change(odd);
+            agents.heartbeat(&live);
+            let now = new(&live, 0).pop().unwrap();
+            assert_eq!(now.nodes[1].figures.done, Some(100.0));
+            assert_eq!(
+                now.number,
+                live.look(&id(), &Question::default()).snapshots.len() as u64
+            );
+            // It is as if this was another agent.
+            agents.0[0].3 = None;
+            live.with_test(|test, _| test.agents.clear());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agents_only_tell_more_while_somebody_watches() {
+        let live = live();
+        let [one, two] = ["one", "two"].map(|name| NodeId(name.into()));
+        assert_eq!(live.wants(&one), None);
+        let line = |number, text: &str| Line {
+            number,
+            age_ms: 0,
+            level: Level::Warn,
+            node: None,
+            thread: None,
+            text: text.into(),
+        };
+        live.lock().log.write(Level::Info, None, "before".into());
+        begin(&live, "t-1");
+        live.lock().log.write(Level::Info, None, "after".into());
+
+        let question = Question {
+            agent: Some("one".into()),
+            lines_after: Some(0),
+            closely: true,
+            ..Default::default()
+        };
+        // It is not there before the leader has asked it.
+        live.look(&id(), &question);
+        assert_eq!(live.wants(&one), Some(DetailsRequest::default()));
+        live.look(&id(), &question);
+        // Agents that get ready are asked ten times a second.
+        assert_eq!(live.wants(&one), None);
+        assert_eq!(live.wants(&two), Some(DetailsRequest::default()));
+        let details = |lines, threads| Details { lines, threads };
+        live.take(&one, details(vec![line(8, "8"), line(9, "9")], vec![]));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let expected = DetailsRequest {
+            lines_after: Some(9),
+            closely: true,
+        };
+        assert_eq!(live.wants(&one), Some(expected));
+        assert_eq!(live.wants(&two), Some(DetailsRequest::default()));
+        live.take(&one, details(vec![line(12, "12")], vec![]));
+
+        // Nothing from before this test, and it says what is missing.
+        let lines = live.look(&id(), &question).lines;
+        let texts: Vec<_> = lines
+            .iter()
+            .map(|l| (l.node.as_deref(), &*l.text))
+            .collect();
+        let one_says = |text| (Some("one"), text);
+        assert_eq!(
+            texts,
+            [
+                (None, "after"),
+                one_says("8"),
+                one_says("9"),
+                one_says("(2 lines are missing here)"),
+                one_says("12")
+            ]
+        );
+        let question = Question {
+            lines_after: Some(lines[2].number),
+            ..question
+        };
+        assert_eq!(live.look(&id(), &question).lines, lines[3..]);
+        // Whoever has a log of its own does not ask for it.
+        let news = live.look(&id(), &Question::default());
+        assert!(news.lines.is_empty() && !news.more);
+
+        tokio::time::advance(INTEREST).await;
+        assert_eq!(live.wants(&one), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_agent_that_is_shown_has_all_its_threads() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let in_trouble = Thread {
+            cause: Some(Cause::NoTimeLeft),
+            ..worker(1)
+        };
+        for name in ["one", "two"] {
+            let details = Details {
+                threads: vec![worker(0), in_trouble.clone()],
+                lines: vec![],
+            };
+            live.take(&NodeId(name.into()), details);
+        }
+        // No news is no reason to forget them.
+        live.take(&NodeId("one".into()), Details::default());
+        for _ in 0..10 {
+            agents.heartbeat(&live);
+        }
+        let question = Question {
+            agent: Some("one".into()),
+            ..Default::default()
+        };
+        let snapshots = live.look(&id(), &question).snapshots;
+        let threads = |snapshot: &Snapshot| {
+            let threads = snapshot.nodes.iter().map(|node| node.threads.len());
+            threads.collect::<Vec<_>>()
+        };
+        let all: Vec<_> = snapshots.iter().map(threads).collect();
+        assert_eq!(all[..6], vec![vec![1, 1]; 6]);
+        assert_eq!(all[6..], vec![vec![2, 1]; 4]);
+        // How busy they were is known of all.
+        assert_eq!(snapshots[0].nodes[1].busy, [Some(40), Some(40)]);
+
+        // Who does nothing is not in trouble.
+        agents.enter(State::Draining);
+        live.load_ends();
+        agents.tell(&live);
+        let last = live.look(&id(), &question).snapshots.pop().unwrap();
+        assert_eq!(threads(&last), [2, 0]);
+        assert_eq!(last.nodes[0].threads[1].cause, None);
+        assert_eq!(last.nodes[0].busy, [None, None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_test_comes_in_several_answers() {
+        let live = live();
+        live.load_begins(Instant::now());
+        let mut agents = Agents::new(State::Running);
+        let more = (2..50).map(|n| (NodeId(format!("agent-{n}")), State::Running, None, None));
+        agents.0.extend(more);
+        let count = 200;
+        for _ in 0..count {
+            for agent in 0..agents.0.len() {
+                // Without histograms, which would only take time.
+                let mut report = agents.0[agent].3.as_deref().cloned().unwrap_or_default();
+                report.seq += 1;
+                report.elapsed_secs += 1.0;
+                report.totals.requests += 1_000;
+                agents.0[agent].3 = Some(Arc::new(report));
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.heartbeat(&live);
+        }
+        for n in 0..90 {
+            let text = format!("{n} {}", "x".repeat(5_000));
+            live.lock().log.write(Level::Info, None, text);
+        }
+        let mut question = Question {
+            lines_after: Some(0),
+            ..Default::default()
+        };
+        let (mut snapshots, mut lines, mut answers) = (0, 0, 0);
+        loop {
+            let news = live.look(&id(), &question);
+            let size = serde_json::to_vec(&news).unwrap().len();
+            assert!(size < 600_000, "{size} bytes");
+            answers += 1;
+            question.after = news.snapshots.last().map_or(question.after, |s| s.number);
+            let last = news.lines.last().map(|line| line.number);
+            question.lines_after = last.or(question.lines_after);
+            snapshots += news.snapshots.len();
+            lines += news.lines.len();
+            if !news.more {
+                break;
+            }
+        }
+        assert_eq!((snapshots, lines), (count, 90));
+        assert!(answers > 3, "{answers} answers");
+    }
+}

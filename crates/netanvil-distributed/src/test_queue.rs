@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
+use netanvil_proto::log::Log;
 use netanvil_serve::Credentials;
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
@@ -20,6 +21,7 @@ use crate::coordinator::{
     LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
+use crate::live::{Live, News, Question};
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
@@ -32,6 +34,8 @@ pub struct TestQueue {
     /// Tells the scheduler that there is something to do.
     changed: Arc<tokio::sync::Notify>,
     policy: Arc<SubmissionPolicy>,
+    /// For those who watch a test.
+    live: Option<Live>,
 }
 
 struct QueueInner {
@@ -176,9 +180,17 @@ impl TestQueue {
             })),
             changed: Arc::default(),
             policy: Arc::new(policy),
+            live: None,
         };
         queue.changed.notify_one();
         queue
+    }
+
+    /// Let somebody [`look`](Self::look) at the running test. `log` is what this process
+    /// says.
+    pub fn for_watchers(mut self, log: Arc<Log>) -> Self {
+        self.live = Some(Live::new(log));
+        self
     }
 
     /// Enqueue a test from a `TestSpec` (API path). Fails without queueing
@@ -288,6 +300,13 @@ impl TestQueue {
         progress
     }
 
+    /// What is new about a test for somebody who watches it, and how it is. `None` if
+    /// there is no such test.
+    pub fn look(&self, id: &TestId, question: &Question) -> Option<(TestInfo, News)> {
+        let news = self.live.as_ref().map(|live| live.look(id, question));
+        Some((self.get_info(id)?, news.unwrap_or_default()))
+    }
+
     fn send(&self, id: &TestId, command: LeaderCommand) -> Result<(), NotSent> {
         let inner = self.inner.lock().unwrap();
         let test = inner.running(id).ok_or(NotSent::NotRunning)?;
@@ -351,6 +370,16 @@ impl TestQueue {
     /// cancelled by the first call, as the client could not know that. The second
     /// call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId) -> CancelResult {
+        self.end(id, None)
+    }
+
+    /// The same for somebody who knows whether the test still sends requests: `now`
+    /// says whether to wait for those in flight. Calling it again changes nothing.
+    pub fn stop(&self, id: &TestId, now: bool) -> CancelResult {
+        self.end(id, Some(now))
+    }
+
+    fn end(&self, id: &TestId, now: Option<bool>) -> CancelResult {
         let inner = &mut *self.inner.lock().unwrap();
         let position = inner.pending.iter().position(|e| e.info.id == *id);
         if let Some(entry) = position.and_then(|p| inner.pending.remove(p)) {
@@ -362,17 +391,18 @@ impl TestQueue {
         let running = inner.running.as_mut();
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
-            if is_second && !inner.store.unwanted().contains(&id.0) {
+            let now = now.unwrap_or(is_second);
+            if now && !inner.store.unwanted().contains(&id.0) {
                 let mut ids = inner.store.unwanted().to_vec();
                 ids.push(id.0.clone());
                 inner.store.set_unwanted(ids);
             }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
-            let _ = running.commands.send(match is_second {
+            let _ = running.commands.send(match now {
                 true => LeaderCommand::CancelNow,
                 false => LeaderCommand::Cancel,
             });
-            return match was_ending && !is_second {
+            return match was_ending && !now {
                 true => CancelResult::OnlyWaiting,
                 false => CancelResult::Stopping,
             };
@@ -448,6 +478,10 @@ impl TestQueue {
             }
             Err(e) => return self.fail_first(&id, e),
         };
+        if let Some(live) = &self.live {
+            live.begin(&id, &own);
+            coordinator.set_live(live.clone());
+        }
         let metrics = own.external_metrics.or(config.external_metrics.clone());
         if let Some(source) = metrics {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());

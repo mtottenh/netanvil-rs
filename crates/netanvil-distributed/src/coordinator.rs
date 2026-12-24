@@ -22,6 +22,7 @@ use netanvil_proto::cluster::{
     RefusalCode, ReportRequest, StartRequest, StopRequest, TestPhase, TestRef, TestReport,
     TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
+use netanvil_proto::live::State;
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::text::printable;
@@ -35,6 +36,7 @@ use tokio::time::Instant;
 
 use crate::allocation::{allocate, divide, Capacity};
 use crate::client::{NodeClient, NodeError};
+use crate::live::{Live, Seen};
 use crate::node_window::NodeWindows;
 
 /// Length of the agents' measurement windows.
@@ -206,7 +208,7 @@ struct Node {
     /// `TestReport::at_ms` of that report.
     reported_at_ms: u64,
     last_seen: SystemTime,
-    report: Option<WindowReport>,
+    report: Option<Arc<WindowReport>>,
     result: Option<NodeResult>,
     stop_confirmed: bool,
     stop_now_confirmed: bool,
@@ -308,6 +310,8 @@ pub struct DistributedCoordinator<C> {
     is_decided: bool,
     on_progress: Option<ProgressCallback>,
     on_load_ended: Option<Box<dyn FnOnce()>>,
+    /// For those who watch the test, if anybody can.
+    live: Option<Live>,
 }
 
 impl<C: NodeClient + 'static> DistributedCoordinator<C> {
@@ -345,6 +349,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             is_decided: false,
             on_progress: None,
             on_load_ended: None,
+            live: None,
             config,
         }
     }
@@ -371,6 +376,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// to cancel the test has no effect.
     pub fn on_load_ended(&mut self, f: impl FnOnce() + 'static) {
         self.on_load_ended = Some(Box::new(f));
+    }
+
+    /// Tell everything to whoever watches the test, which has begun there.
+    pub(crate) fn set_live(&mut self, live: Live) {
+        self.live = Some(live);
     }
 
     /// If agents are still busy with one of these earlier tests of this leader, do
@@ -597,6 +607,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let all: Vec<_> = (0..self.nodes.len()).collect();
         self.share_out(&all);
         self.allow_requests(&all);
+        if let Some(live) = &self.live {
+            live.load_begins(started);
+        }
+        self.tell_control();
         Ok(started)
     }
 
@@ -902,7 +916,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let running: Vec<&Node> = self.nodes.iter().filter(|n| n.is_running()).collect();
         let reports = running
             .iter()
-            .filter_map(|n| Some((&n.id, n.report.as_ref()?)));
+            .filter_map(|n| Some((&n.id, n.report.as_deref()?)));
         let summary = control.then(|| self.windows.advance(reports)).flatten();
 
         let previous = self.control.rate();
@@ -953,6 +967,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 tracing::warn!(node = %self.nodes[i].id, "rate not changed: {e}");
             }
         }
+        self.tell_control();
     }
 
     /// Learn what saturated agents are capable of.
@@ -1039,6 +1054,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.is_decided = !self.cancelled;
         if let Some(callback) = self.on_load_ended.take() {
             callback();
+        }
+        if let Some(live) = &self.live {
+            live.load_ends();
         }
         let now = Instant::now();
         let mut stop_at = match end {
@@ -1159,7 +1177,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     let checked = outcome
                         .result
                         .as_ref()
-                        .map(|r| r.check(node.report.as_ref()));
+                        .map(|r| r.check(node.report.as_deref()));
                     match checked.unwrap_or(Ok(())) {
                         Ok(()) => Ok(outcome),
                         Err(e) => Err(NodeError::NoAnswer(format!("unusable result: {e}"))),
@@ -1354,16 +1372,13 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         whom: &[usize],
     ) -> LocalBoxFuture<'static, Answers<TestReport>> {
         self.requests(limit, whom, |client, node| {
-            let (addr, test) = (node.addr.clone(), self.test.clone());
-            let heard_ms = node.reported_at_ms;
-            Box::pin(async move {
-                let request = ReportRequest {
-                    test,
-                    heard_ms,
-                    details: None,
-                };
-                client.report(&addr, &request).await
-            })
+            let addr = node.addr.clone();
+            let request = ReportRequest {
+                test: self.test.clone(),
+                heard_ms: node.reported_at_ms,
+                details: self.live.as_ref().and_then(|live| live.wants(&node.id)),
+            };
+            Box::pin(async move { client.report(&addr, &request).await })
         })
     }
 
@@ -1396,8 +1411,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     node.reported_at_ms = node.reported_at_ms.max(report.at_ms);
                     node.phase = node.phase.max(Some(report.phase));
                     node.workers = report.workers;
-                    if report.window.is_some() {
-                        node.report = report.window;
+                    if let Some(window) = report.window {
+                        node.report = Some(Arc::new(window));
+                    }
+                    if let (Some(live), Some(details)) = (&self.live, report.details) {
+                        live.take(&node.id, details);
                     }
                     for warning in report.warnings {
                         let warning = printable(&warning).into_owned();
@@ -1450,9 +1468,40 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 last_seen: Some(node.last_seen),
             })
             .collect();
+        self.tell(false);
+    }
+
+    /// Tell those who watch how the agents are, with a heartbeat also what they did.
+    fn tell(&self, is_heartbeat: bool) {
+        let Some(live) = &self.live else { return };
+        let agents = self.nodes.iter().map(|node| Seen {
+            id: &node.id,
+            address: &node.addr,
+            state: match node.phase {
+                _ if node.lost => State::Lost,
+                _ if node.error.is_some() => State::Failed,
+                None | Some(TestPhase::Preparing) => State::Preparing,
+                // It has nothing to do before the others are ready, too.
+                Some(TestPhase::Ready | TestPhase::Running) => State::Running,
+                Some(TestPhase::Draining) => State::Draining,
+                Some(TestPhase::Finished) => State::Finished,
+            },
+            error: node.error.as_deref(),
+            notes: &node.warnings,
+            age: node.reported.elapsed(),
+            report: node.report.as_ref(),
+        });
+        live.tell(&agents.collect::<Vec<_>>(), is_heartbeat);
+    }
+
+    fn tell_control(&self) {
+        if let (Some(live), Some(view)) = (&self.live, self.control.view()) {
+            live.set_control(&view);
+        }
     }
 
     fn report_progress(&mut self, elapsed: Duration) {
+        self.tell(self.generating);
         let Some(on_progress) = &mut self.on_progress else {
             return;
         };
@@ -1516,7 +1565,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 self.cancelled = true;
                 self.stop_now = true;
             }
-            LeaderCommand::Hold(command) => self.control.hold(command),
+            LeaderCommand::Hold(command) => {
+                self.control.hold(command);
+                self.tell_control();
+            }
             LeaderCommand::Signal { name, value } => {
                 self.pushed_signals
                     .push(name, value, std::time::Instant::now());
@@ -1527,6 +1579,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 reply,
             } => {
                 let _ = reply.send(self.control.reconfigure(&action, &params));
+                self.tell_control();
             }
             LeaderCommand::DescribeController { reply } => {
                 let view = self.control.view();

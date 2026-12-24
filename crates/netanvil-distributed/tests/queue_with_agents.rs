@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_distributed::{
-    CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
-    TestQueue, TestSpec, TestStatus,
+    CancelResult, LeaderMetricsState, NotSent, Question, QueueConfig, ResultStore, TestId,
+    TestInfo, TestQueue, TestSpec, TestStatus,
 };
+use netanvil_proto::live::{self, Phase, State};
+use netanvil_proto::log::{Level, Log};
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
@@ -26,8 +28,14 @@ fn alone() -> MutexGuard<'static, ()> {
 
 /// Start an agent that says it has `cores` cores and return its address.
 fn start_agent(cores: usize) -> String {
+    start_agent_with(None, cores, None)
+}
+
+fn start_agent_with(id: Option<&str>, cores: usize, log: Option<Arc<Log>>) -> String {
     let access = testing::access(Kind::Agent);
-    let server = AgentServer::new("127.0.0.1:0", cores, None, access).unwrap();
+    let id = id.map(String::from);
+    let mut server = AgentServer::new("127.0.0.1:0", cores, id, access).unwrap();
+    log.into_iter().for_each(|log| server.set_log(log));
     let addr = server.local_addr().unwrap().to_string();
     std::thread::spawn(move || server.run());
     addr
@@ -998,4 +1006,160 @@ fn a_cancelled_test_takes_no_changes_from_then_on() {
             done = tokio::time::timeout(Duration::from_secs(20), client) => done.unwrap(),
         }
     });
+}
+
+/// From the first agent that gets ready to the last request, and the same that the
+/// result says.
+#[test]
+fn whoever_watches_a_test_sees_what_its_agents_do() {
+    let _alone = alone();
+    let server = recording::http();
+    let logs = [(); 2].map(|()| Arc::new(Log::new(100)));
+    let [one, two] = &logs;
+    let agents = [
+        start_agent_with(Some("one"), 1, Some(one.clone())),
+        start_agent_with(Some("two"), 1, Some(two.clone())),
+    ];
+    one.write(Level::Info, None, "long ago".into());
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Log::new(1_000));
+    let leader = open_queue(dir.path()).for_watchers(log.clone());
+    run_scheduler(&leader, &[&agents[0], &agents[1]]);
+    let test = TestConfig {
+        duration: Duration::from_secs(7),
+        warmup_duration: Some(Duration::from_secs(1)),
+        ..config(&server, RateConfig::Static { rps: 300.0 })
+    };
+    let id = leader.enqueue_config(test, "test".into()).unwrap();
+
+    let mut question = Question {
+        agent: Some("two".into()),
+        lines_after: Some(0),
+        ..Default::default()
+    };
+    let (mut about, mut snapshots, mut lines) = (None, Vec::new(), Vec::new());
+    let mut was_held = false;
+    let info = loop {
+        let (info, news) = leader.look(&id, &question).unwrap();
+        if let Some((number, new)) = news.about {
+            (question.about, about) = (number, Some(new));
+        }
+        question.after = news.snapshots.last().map_or(question.after, |s| s.number);
+        question.lines_after = news
+            .lines
+            .last()
+            .map_or(question.lines_after, |l| Some(l.number));
+        snapshots.extend(news.snapshots);
+        lines.extend(news.lines);
+        let last: Option<&live::Snapshot> = snapshots.last();
+        if last.is_some_and(|last| last.at > 2.5) && !was_held {
+            two.write(Level::Warn, None, "something is odd".into());
+            leader.send_hold(&id, 100.0).unwrap();
+            was_held = true;
+        }
+        if info.status.is_final() {
+            break info;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let result = leader.get_result(&id).unwrap();
+
+    let about = about.unwrap();
+    assert_eq!(about.nodes.keys().collect::<Vec<_>>(), ["one", "two"]);
+    assert_eq!(about.nodes["two"].address, agents[1]);
+    let mut phases: Vec<_> = snapshots.iter().map(|now| now.phase).collect();
+    phases.dedup();
+    let expected = [
+        Phase::Preparing,
+        Phase::Warmup,
+        Phase::Running,
+        Phase::Draining,
+    ];
+    assert_eq!(phases, expected);
+    let measured: Vec<_> = snapshots
+        .iter()
+        .filter(|now| now.figures.done.is_some())
+        .collect();
+    // Each time, there are those until the second before.
+    assert!(measured.len() >= 5, "{}", measured.len());
+    for now in &measured {
+        let sum = |of: fn(&live::Figures) -> Option<f64>| {
+            now.nodes
+                .iter()
+                .map(|node| of(&node.figures).unwrap())
+                .sum::<f64>()
+        };
+        for of in [|f: &live::Figures| f.asked, |f: &live::Figures| f.done] {
+            let (whole, parts) = (of(&now.figures).unwrap(), sum(of));
+            assert!((whole - parts).abs() < 1.0, "{whole} of {parts}");
+        }
+        assert!(now.figures.response.p99 >= now.figures.service.p50);
+        assert!(now.lag < 2.5, "{} s", now.lag);
+        assert_eq!(now.nodes[1].state, State::Running);
+        // Only one of them is shown.
+        assert_eq!(
+            now.nodes[0]
+                .threads
+                .iter()
+                .filter(|t| t.cause.is_none())
+                .count(),
+            0
+        );
+    }
+    let asked: Vec<_> = measured
+        .iter()
+        .map(|now| now.figures.asked.unwrap())
+        .collect();
+    assert!((asked[0] - 300.0).abs() < 3.0, "{asked:?}");
+    // It was told to do so after three seconds, and did after the next.
+    let last = measured.last().unwrap();
+    assert!(asked.last().unwrap() < &290.0, "{asked:?}");
+    assert_eq!(last.held, Some(100.0));
+    assert!(last.nodes[1].threads.len() >= 2, "{:?}", last.nodes[1]);
+    let done: f64 = measured
+        .iter()
+        .map(|now| now.figures.done.unwrap() * now.interval)
+        .sum();
+    // The first second is not part of the result.
+    let all = result.total_requests as f64 + 300.0;
+    assert!(done <= all * 1.05 && done > 0.6 * all, "{done} of {all}");
+
+    let said = |node: Option<&str>, text: &str| {
+        let mut lines = lines.iter();
+        lines.any(|line| line.node.as_deref() == node && line.text.contains(text))
+    };
+    assert!(said(Some("two"), "something is odd"), "{lines:?}");
+    assert!(!said(Some("one"), "long ago"), "{lines:?}");
+}
+
+/// Whoever presses a key twice, or whose answer got lost, must not lose requests.
+#[test]
+fn a_test_can_be_told_to_stop_as_often_as_one_likes() {
+    let _alone = alone();
+    let server = recording::http_after(Duration::from_secs(60));
+    let leader = start_leader(&[&start_agent(1)]);
+    let test = TestConfig {
+        duration: Duration::from_secs(30),
+        ..config(&server, RateConfig::Static { rps: 20.0 })
+    };
+    let id = leader.enqueue_config(test, "test".into()).unwrap();
+    while server.requests().is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(leader.stop(&id, false), CancelResult::Stopping);
+    for _ in 0..10 {
+        // It has understood the first time.
+        assert_eq!(leader.stop(&id, false), CancelResult::OnlyWaiting);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(leader.get_info(&id).unwrap().status, TestStatus::Running);
+    }
+    let begin = Instant::now();
+    assert_eq!(leader.stop(&id, true), CancelResult::Stopping);
+    let info = wait_for(&leader, &id);
+    assert_eq!(info.status, TestStatus::Cancelled, "{:?}", info.error);
+    // Without waiting for any request.
+    assert!(begin.elapsed() < Duration::from_secs(15));
+    let done = CancelResult::AlreadyDone(TestStatus::Cancelled);
+    assert_eq!(leader.stop(&id, true), done);
 }

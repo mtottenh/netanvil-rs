@@ -951,7 +951,7 @@ the service only sees its certificate, and all its users can do the same.
 
 | What | Limit |
 |------|-------|
-| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client that can change something takes the place of one that can only read, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
+| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, whoever controls everything there, which is a leader at an agent and an operator at a leader or test, takes the place of somebody who does not. Any other client gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |

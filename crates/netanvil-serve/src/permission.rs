@@ -40,6 +40,15 @@ impl Permission {
             Self::PushSignal | Self::SubmitTest | Self::ControlAnyTest | Self::DriveAgent => false,
         }
     }
+
+    /// Whether it is for everything that happens at a service. Whoever has it must
+    /// always be able to stop a test.
+    pub(crate) const fn controls_everything(self) -> bool {
+        match self {
+            Self::ControlAnyTest | Self::DriveAgent => true,
+            Self::ReadMetrics | Self::ReadTests | Self::PushSignal | Self::SubmitTest => false,
+        }
+    }
 }
 
 impl Kind {

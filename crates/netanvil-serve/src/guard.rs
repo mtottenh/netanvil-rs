@@ -42,7 +42,7 @@ impl Peer {
     /// Whether there is room for this connection. Somebody who may do nothing here
     /// takes no place from others.
     pub fn has_room(&self, limits: &Limits) -> bool {
-        self.caller.is_nobody() || self.place.prove(self.caller.can_change(), limits)
+        self.caller.is_nobody() || self.place.prove(self.caller.comes_first(), limits)
     }
 }
 

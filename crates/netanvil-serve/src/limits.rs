@@ -76,8 +76,8 @@ struct Places {
 struct Open {
     number: u64,
     client: IpAddr,
-    /// Whether the client has proven that it may do more than look.
-    can_change: bool,
+    /// Whether the client has proven to be one for whom others make room.
+    comes_first: bool,
     close: Arc<Notify>,
 }
 
@@ -112,7 +112,7 @@ impl Connections {
         places.unproven.push(Open {
             number,
             client,
-            can_change: false,
+            comes_first: false,
             close: close.clone(),
         });
         let connections = self.clone();
@@ -163,9 +163,8 @@ pub(crate) struct Place {
 
 impl Place {
     /// The client has proven who it is, and that is somebody. Returns `false` if
-    /// there are too many of its kind already. A connection of a client that can
-    /// only look makes room for one that can do more.
-    pub fn prove(&self, can_change: bool, limits: &Limits) -> bool {
+    /// there is no place for it. If it `comes_first`, one that does not makes room.
+    pub fn prove(&self, comes_first: bool, limits: &Limits) -> bool {
         let mut places = self.connections.0.lock().unwrap();
         let Places {
             unproven,
@@ -186,15 +185,15 @@ impl Place {
         let has_too_many = !is_loopback(client) && count(proven, client) >= limit;
         if has_too_many || proven.len() >= limits.connections {
             let may_go = |o: &Open| {
-                let is_better = can_change && !o.can_change;
-                is_better && (!has_too_many || o.client == client)
+                let makes_room = comes_first && !o.comes_first;
+                makes_room && (!has_too_many || o.client == client)
             };
             if !close_one(proven, random.hash_one(self.number), may_go) {
                 return false;
             }
         }
         let mut open = unproven.swap_remove(i);
-        open.can_change = can_change;
+        open.comes_first = comes_first;
         proven.push(open);
         true
     }
@@ -236,7 +235,7 @@ impl Drop for Slot {
 mod tests {
     use super::*;
 
-    // Whether they can change something.
+    // Whether they come first.
     const OPERATOR: bool = true;
     const METRICS: bool = false;
 
@@ -324,12 +323,12 @@ mod tests {
     }
 
     #[test]
-    fn whoever_can_only_look_makes_room_for_others() {
+    fn others_make_room_for_whoever_comes_first() {
         let limits = small();
         let connections = Connections::default();
-        let admit = |can_change| {
+        let admit = |comes_first| {
             let slot = connections.admit("127.0.0.1".parse().unwrap(), &limits);
-            let accepted = slot.place.prove(can_change, &limits);
+            let accepted = slot.place.prove(comes_first, &limits);
             (slot, accepted)
         };
         let metrics: Vec<_> = (0..5).map(|_| admit(METRICS)).collect();

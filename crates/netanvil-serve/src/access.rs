@@ -150,6 +150,11 @@ impl Caller {
     pub fn can_change(&self) -> bool {
         self.permissions.iter().any(|p| !p.only_reads())
     }
+
+    /// Whether others have to make room for it.
+    pub fn comes_first(&self) -> bool {
+        self.permissions.iter().any(|p| p.controls_everything())
+    }
 }
 
 /// Listen on an address, given as `port` or `address:port`. A port alone means all
@@ -250,7 +255,7 @@ mod tests {
                 let caller = rules.caller(Some(certificate.as_ref()));
                 let reads = caller.may(Permission::ReadMetrics);
                 assert_eq!(caller.is_nobody(), !reads, "{port:?} {kind}");
-                assert!(!caller.can_change());
+                assert!(!caller.can_change() && !caller.comes_first());
                 let expected = match kind {
                     Kind::Metrics => true,
                     Kind::Operator => port != Port::Agent,

@@ -764,6 +764,52 @@ fn whoever_finds_no_place_is_told_so() {
     }
 }
 
+/// Programs may leave connections open. Somebody still has to be able to stop a test.
+#[test]
+fn there_is_always_a_place_for_whoever_controls_everything() {
+    let status = |stream: &mut Connection, kind| {
+        let line = match kind {
+            METRICS => "GET /metrics",
+            SIGNAL => "PUT /signal",
+            OPERATOR => "GET /see",
+            LEADER => "POST /drive",
+            _ => panic!("what does a {kind} do?"),
+        };
+        let answer = ask(stream, &format!("{line} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        answer
+            .expect("an answer")
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .to_owned()
+    };
+    for (port, first) in [
+        (Port::Agent, LEADER),
+        (Port::Test, OPERATOR),
+        (Port::LeaderServer, OPERATOR),
+    ] {
+        let kinds = Kind::ALL
+            .iter()
+            .filter(|kind| !port.permissions(**kind).is_empty());
+        let kinds: Vec<_> = kinds.map(|kind| kind.as_str()).collect();
+        assert!(kinds.contains(&first));
+        for (&there, &next) in kinds.iter().flat_map(|a| kinds.iter().map(move |b| (a, b))) {
+            let addr = small_service(port);
+            // They have all places.
+            let mut others = [there; 2].map(|kind| connect(addr, Some(kind)));
+            for stream in &mut others {
+                assert_eq!(status(stream, there), "200");
+            }
+            let expected = match next == first && there != first {
+                true => "200",
+                false => "503",
+            };
+            let found = status(&mut connect(addr, Some(next)), next);
+            assert_eq!(found, expected, "{port:?}: {next} after {there}");
+        }
+    }
+}
+
 /// The same certificate may be worth a lot elsewhere.
 #[test]
 fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
@@ -778,7 +824,7 @@ fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
     };
     answers(2);
     // There is no other place, and an operator would get one of these if it counted
-    // here: it can do more than look.
+    // here: elsewhere, others make room for it.
     for kind in [OPERATOR, SIGNAL, "submitter", "viewer", NOBODY] {
         let answer = ask(&mut connect(addr, Some(kind)), see).unwrap();
         assert!(answer.contains(" 403 "), "{kind}: {answer}");

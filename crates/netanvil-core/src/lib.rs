@@ -13,6 +13,7 @@ pub mod isolation;
 pub mod limits;
 #[cfg(target_os = "linux")]
 mod open_files;
+pub mod placement;
 pub mod progress;
 pub mod report;
 mod request_tasks;
@@ -54,7 +55,7 @@ pub use controller::clock::{self, Clock, SystemClock, TestClock};
 pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
 pub use controller::{Arbiter, StaticRateController, StepRateController};
 pub use coordinator::{Coordinator, ProgressUpdate};
-pub use engine::{GenericTestBuilder, TestOptions};
+pub use engine::{GenericTestBuilder, LayoutCallback, TestOptions};
 pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
 pub use limits::Limits;

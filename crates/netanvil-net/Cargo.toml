@@ -16,4 +16,5 @@ rand = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+netanvil-topology = { workspace = true }
 socket2 = { workspace = true }

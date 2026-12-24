@@ -152,14 +152,24 @@ fn a_udp_server_that_drops_one_percent_shows_one_percent_loss() {
     let result = result_of(one_percent(with_timeout(config(&[addr], udp()))));
     assert_eq!(dropped.load(SeqCst), 10);
     assert_eq!(packets(&result), (1000, 990, 10));
-    assert_eq!((result.total_requests, result.total_errors), (1000, 10));
+    assert_eq!(
+        (result.total_requests, result.total_errors),
+        (1000, 10),
+        "{:?}",
+        result.counts
+    );
     assert_summary_says(&result, "1.00% (10 of 1000 datagrams got no reply)");
 
     // Still waited for at the end of the test.
     let (addr, _) = udp_dropping_every(100);
     let result = result_of(one_percent(config(&[addr], udp())));
     assert_eq!(packets(&result), (1000, 990, 10));
-    assert_eq!((result.total_requests, result.total_errors), (990, 0));
+    assert_eq!(
+        (result.total_requests, result.total_errors),
+        (990, 0),
+        "{:?}",
+        result.counts
+    );
     assert_eq!(result.abandoned_requests, 10);
     assert_summary_says(&result, "1.00% (10 of 1000 datagrams got no reply)");
 }
@@ -187,7 +197,12 @@ fn replies_that_arrive_during_the_drain_are_not_lost() {
         test.join().unwrap()
     });
     assert_eq!(packets(&result), (100, 100, 0));
-    assert_eq!((result.total_requests, result.total_errors), (100, 0));
+    assert_eq!(
+        (result.total_requests, result.total_errors),
+        (100, 0),
+        "{:?}",
+        result.counts
+    );
 }
 
 #[test]
@@ -203,7 +218,12 @@ fn a_silent_datagram_server_shows_total_loss() {
 
         let result = result_of(with_timeout(config));
         assert_eq!(packets(&result), (100, 0, 100));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.abandoned_requests, 0);
         assert_summary_says(&result, "100.00% (100 of 100 datagrams got no reply)");
     }
@@ -222,7 +242,12 @@ fn a_silent_stream_server_shows_up_in_the_result() {
         assert_summary_says(&result, "Error rate:              n/a\n");
 
         let result = result_of(with_timeout(config));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.latency_max, None);
     }
 }
@@ -249,7 +274,12 @@ fn timeouts_with_an_explanation_have_no_latency() {
     let (not_a_response, _) = udp_dropping_every(u64::MAX);
     for (addr, protocol) in [(incomplete, tcp()), (not_a_response, dns())] {
         let result = result_of(with_timeout(config(&[addr], protocol)));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.latency_max, None);
     }
 }
@@ -290,7 +320,7 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
     let result = result_with(config, Hooks::new().commands(rx));
     let end = Instant::now();
     updates.join().unwrap();
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert!(!kept.requests().is_empty());
     let closed_at = closed_at.lock().unwrap().expect("never closed");
     assert!(end - closed_at > Duration::from_secs(1));
@@ -365,7 +395,12 @@ fn refused_connections_have_no_latency() {
     let (_reserved, addr) = closed_port();
     for protocol in [tcp(), redis()] {
         let result = result_of(config(&[addr], protocol));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.latency_max, None);
     }
 }
@@ -379,7 +414,12 @@ fn every_target_gets_its_own_requests() {
             rate: RateConfig::Static { rps: 180.0 },
             ..config(&addrs, protocol)
         });
-        assert_eq!((result.total_requests, result.total_errors), (90, 0));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (90, 0),
+            "{:?}",
+            result.counts
+        );
         for server in &servers {
             assert_eq!(server.requests().len(), 30);
             assert!(server.connections() >= 1);
@@ -424,6 +464,11 @@ fn ipv6_targets_are_reached() {
         (tcp_addr, redis()),
     ] {
         let result = result_of(config(&[addr], protocol));
-        assert_eq!((result.total_requests, result.total_errors), (100, 0));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 0),
+            "{:?}",
+            result.counts
+        );
     }
 }

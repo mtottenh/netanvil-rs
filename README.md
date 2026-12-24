@@ -59,7 +59,8 @@ netanvil-cli test --url https://example.com --rps 500 --duration 2m \
 ```
 
 The exit code is 0 if the test met all criteria, 3 if it did not, 1 if it could
-not be completed, and 2 if the arguments are wrong. `leader` works the same.
+not be completed, and 2 if the arguments are wrong or the machine is too small.
+`leader` works the same.
 [docs/migration.md](docs/migration.md) lists what has changed for scripts.
 
 ## Distributed Mode
@@ -86,7 +87,8 @@ netanvil-cli agent --listen 9090 --agent-token-file netanvil.token
 
 Agents expose an HTTP control API and wait for instructions from the leader.
 Use `--node-id` to assign a human-readable name (defaults to `hostname:port`),
-and `--cores N` to limit the number of I/O worker cores (0 = auto-detect).
+`--cores N` to limit the number of I/O worker cores (0 = auto-detect), and
+`--cpu-layout` to choose the CPUs yourself.
 
 ### Running a one-shot test from the leader
 
@@ -195,7 +197,7 @@ example, three agents with 4, 8, and 4 cores receiving a total target of
 1000 RPS would get 250, 500, and 250 RPS respectively.
 
 An agent that cannot keep up gets less, and the others more. If an agent stops
-answering for about three control intervals, the remaining agents absorb its
+answering for about 10 seconds, the remaining agents absorb its
 share of the load, and the test is reported as failed together with its result.
 
 ## Documentation

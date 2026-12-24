@@ -21,6 +21,11 @@ use crate::timer_thread::{SendPermit, TimerThreadHandle};
 /// report as often.
 pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// A test takes longer than planned if its last request was sent late by more
+/// than this part of it. Every request is a bit late, and counting that would
+/// make each rate slightly lower than the one asked for.
+const NEGLIGIBLE_PART: u32 = 1000;
+
 /// Orchestrates a load test by distributing rate targets to workers
 /// and collecting metrics.
 ///
@@ -199,10 +204,7 @@ impl Coordinator {
         let result = self.run_to_completion();
         if let Err(error) = &result {
             tracing::error!(%error, "test failed, stopping all threads");
-            let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
-            for worker in &self.io_workers {
-                let _ = worker.control_tx.send(WorkerControl::Abort);
-            }
+            abort(&self.timer_handle, &self.io_workers);
             self.threads.await_abort();
         }
         let workers = self.io_workers.iter_mut().map(|w| &mut w.thread);
@@ -211,11 +213,15 @@ impl Coordinator {
         result
     }
 
+    /// The rate that applies from the start, including the commands so far.
+    pub(crate) fn initial_rate(&mut self) -> f64 {
+        self.control.update(None)
+    }
+
     fn run_to_completion(&mut self) -> Result<TestResult> {
-        // A command that arrived before the start may have changed it.
-        let initial_rps = self.control.update(None);
+        let initial_rps = self.initial_rate();
         self.saturation.start(initial_rps);
-        self.set_rate(initial_rps);
+        self.set_rate(initial_rps, self.start_time);
 
         tracing::info!(
             initial_rps,
@@ -253,14 +259,9 @@ impl Coordinator {
         }
 
         // Rates refer to the time during which measured requests were sent.
-        let warmup = self.measure_from - self.start_time;
-        let sending_until = self.used_up_since().unwrap_or_else(Instant::now);
-        let sending_time = sending_until
-            .saturating_duration_since(self.start_time)
-            .min(self.test_duration);
-        let measured_time = sending_time.saturating_sub(warmup);
+        let stopped_at = Instant::now();
         tracing::info!(
-            elapsed_secs = format!("{:.1}", sending_time.as_secs_f64()),
+            elapsed_secs = format!("{:.1}", self.sending_time(stopped_at).as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
             total_errors = self.total_aggregate.total_errors(),
             final_rps = format!("{:.1}", self.control.rate()),
@@ -271,10 +272,24 @@ impl Coordinator {
         if let Some(callback) = self.on_drain.take() {
             callback();
         }
-        self.threads.await_end(self.drain_timeout)?;
+        let (timer, workers) = (&self.timer_handle, &self.io_workers);
+        let commands = self.external_command_rx.as_ref();
+        self.threads
+            .await_end(self.drain_timeout, commands, |command| {
+                // It is too late for all others.
+                let stop_now = matches!(command, WorkerCommand::StopNow);
+                if stop_now {
+                    tracing::info!("not waiting for outstanding requests any longer");
+                    abort(timer, workers);
+                }
+                stop_now
+            })?;
         self.collect();
         let stats = &self.timer_handle.stats;
         let saturation = self.saturation.finish(&self.total_aggregate, stats);
+        // Only now have the workers reported all starts.
+        let warmup = self.measure_from - self.start_time;
+        let measured_time = self.sending_time(stopped_at).saturating_sub(warmup);
         let incomplete = self.what_is_missing();
         let total = &self.total_aggregate;
         let result = TestResult::new(total, measured_time, saturation, incomplete);
@@ -285,6 +300,19 @@ impl Coordinator {
             )));
         }
         Ok(result)
+    }
+
+    /// How long requests were sent, including the warmup: until `stopped_at`, or
+    /// until one more would have been due if no more were allowed. A worker that
+    /// was behind has sent the rest after that.
+    fn sending_time(&self, stopped_at: Instant) -> Duration {
+        let since_start = |time: Instant| time.saturating_duration_since(self.start_time);
+        let end = self.used_up_since().unwrap_or(stopped_at);
+        let planned = since_start(end).min(self.test_duration);
+        match self.total_aggregate.last_start().map(since_start) {
+            Some(last) if last > planned + planned / NEGLIGIBLE_PART => last,
+            _ => planned,
+        }
     }
 
     fn what_is_missing(&mut self) -> Option<String> {
@@ -300,8 +328,10 @@ impl Coordinator {
         (!missing.is_empty()).then(|| missing.join("; "))
     }
 
-    /// Wait for the next tick, or fail as soon as a thread does. Returns early
-    /// with true if a limit is reached.
+    /// Wait for the next tick, or fail as soon as a thread does. Meanwhile,
+    /// commands and the schedule of the rate controller take effect. Returns
+    /// early with true if a limit is reached, and with false if a command has
+    /// stopped the test.
     fn wait_until(&mut self, deadline: Instant) -> Result<bool> {
         loop {
             let mut wake_at = deadline;
@@ -311,12 +341,27 @@ impl Coordinator {
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
             }
-            self.threads.sleep_until(wake_at)?;
-            if !self.warmup_ended && self.measure_from <= wake_at {
+            if let Some(change) = self.control.next_change() {
+                wake_at = wake_at.min(change);
+            }
+            let commands = self.external_command_rx.as_ref();
+            match self.threads.sleep_until(wake_at, commands)? {
+                Some(Ok(command)) => {
+                    self.handle_external_command(command);
+                    if self.stopped {
+                        return Ok(false);
+                    }
+                }
+                Some(Err(_)) => self.external_command_rx = None,
+                None => {}
+            }
+            self.change_rate();
+            let now = Instant::now();
+            if !self.warmup_ended && self.measure_from <= now {
                 self.warmup_ended = true;
                 self.saturation.end_warmup(&self.timer_handle.stats);
             }
-            if wake_at >= deadline {
+            if now >= deadline {
                 return Ok(false);
             }
             self.collect();
@@ -365,14 +410,15 @@ impl Coordinator {
         // What was due follows from the target of the past interval, not from
         // the new decision.
         let target_rps = self.control.update(Some(&summary));
+        let now = Instant::now();
         let saturation = self.saturation.tick(
-            Instant::now(),
+            now,
             &self.tick_aggregate,
             &self.total_aggregate,
             &self.timer_handle.stats,
             target_rps,
         );
-        self.set_rate(target_rps);
+        self.set_rate(target_rps, now);
 
         let current_rps = self.saturation.request_rate();
         tracing::info!(
@@ -450,13 +496,38 @@ impl Coordinator {
                 self.stopped = true;
                 TimerCommand::Stop
             }
+            WorkerCommand::StopNow => {
+                self.stopped = true;
+                abort(&self.timer_handle, &self.io_workers);
+                return;
+            }
         };
         let _ = self.timer_handle.command_tx.send(forward);
     }
 
+    /// Apply a change of the rate that does not depend on measurements.
+    fn change_rate(&mut self) {
+        let previous = self.control.rate();
+        let rps = self.control.update(None);
+        if rps != previous {
+            tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
+            let now = Instant::now();
+            self.saturation.change_target(now, rps);
+            self.set_rate(rps, now);
+        }
+    }
+
     /// The timer thread distributes the total rate to the workers.
-    fn set_rate(&self, total_rps: f64) {
-        let command = TimerCommand::UpdateRate(total_rps);
+    fn set_rate(&self, rps: f64, at: Instant) {
+        let command = TimerCommand::UpdateRate { rps, at };
         let _ = self.timer_handle.command_tx.send(command);
+    }
+}
+
+/// Make all threads end without waiting for anything.
+fn abort(timer: &TimerThreadHandle, workers: &[IoWorkerHandle]) {
+    let _ = timer.command_tx.send(TimerCommand::Abort);
+    for worker in workers {
+        let _ = worker.control_tx.send(WorkerControl::Abort);
     }
 }

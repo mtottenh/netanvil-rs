@@ -16,7 +16,7 @@ use netanvil_distributed::{
 use netanvil_proto::cluster::*;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeInfo,
-    NodeState, PacketCounterDeltas, RateController, RateDecision, ResponseSignalConfig,
+    NodeState, PacketCounterDeltas, RateConfig, RateController, RateDecision, ResponseSignalConfig,
     SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
@@ -70,6 +70,8 @@ struct Fake {
     unlogged: u64,
     /// Time until a request completes, for the reports during the test.
     latency: f64,
+    /// What it says about its machine at a time of the test.
+    warns: fn(f64) -> Vec<String>,
 
     config: Option<PrepareRequest>,
     prepared: Option<Instant>,
@@ -114,6 +116,7 @@ fn agent(id: &str) -> Fake {
         generator_errors: 0.0,
         unlogged: 0,
         latency: 0.0,
+        warns: |_| Vec::new(),
         config: None,
         prepared: None,
         started: None,
@@ -444,6 +447,7 @@ impl NodeClient for Cluster {
                 },
                 error: (failed || objects).then(|| "out of memory".into()),
                 invalid: objects,
+                warnings: (a.warns)(a.elapsed()),
                 workers: a.workers,
                 window: a.window(),
             })
@@ -521,14 +525,19 @@ type Coordinator = DistributedCoordinator<Cluster>;
 
 /// A coordinator that wants 100 requests per second.
 fn coordinator(cluster: &Cluster, config: TestConfig) -> Coordinator {
+    let mut leader = scheduled(cluster, config);
+    leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
+    leader
+}
+
+/// A coordinator with the rate that the configuration says.
+fn scheduled(cluster: &Cluster, config: TestConfig) -> Coordinator {
     let addrs = cluster.0.borrow().keys().cloned().collect();
     let test = TestRef {
         test_id: "t".into(),
         leader_id: "l".into(),
     };
-    let mut leader = DistributedCoordinator::new(cluster.clone(), addrs, config, test);
-    leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
-    leader
+    DistributedCoordinator::new(cluster.clone(), addrs, config, test)
 }
 
 /// What happened during a run.
@@ -596,6 +605,97 @@ async fn the_clock_starts_when_every_agent_is_ready() {
         assert!(node.addr.starts_with(&node.id.0), "{}", node.addr);
     }
     assert_eq!(seen.highest_rate(), 100.0);
+}
+
+/// Agents get a new rate when it is due, not when the leader asks how they are
+/// doing. One that does not answer delays that for the others by a second.
+#[tokio::test(start_paused = true)]
+async fn steps_take_effect_at_their_time() {
+    let steps = [(0.0, 50.0), (0.5, 500.0), (2.0, 100.0), (4.2, 200.0)];
+    let rate = netanvil_types::RateConfig::Step {
+        steps: steps.map(|(at, rps)| (secs(at), rps)).into(),
+    };
+    let silent = Fake {
+        silent: 2.5..100.0,
+        ..agent("b")
+    };
+    for (second, delay) in [(agent("b"), 0.0), (silent, 0.8)] {
+        let cluster = Cluster::of(&[agent("a"), second]);
+        let config = TestConfig {
+            rate: rate.clone(),
+            ..config(6)
+        };
+        run(&cluster, scheduled(&cluster, config)).await;
+        let a = cluster.get("a");
+        let mut changes: Vec<(f64, f64)> = Vec::new();
+        for (at, rps) in &a.rates {
+            if changes.last().map_or(true, |(_, last)| last != rps) {
+                let at = at.duration_since(a.started.unwrap());
+                changes.push((at.as_secs_f64(), *rps));
+            }
+        }
+        assert_eq!(changes.len(), 4, "{changes:?}");
+        for ((at, rps), (due, total)) in changes.iter().zip(steps) {
+            assert_eq!(*rps, total / 2.0, "{changes:?}");
+            let late = if due > 4.0 { delay } else { 0.0 };
+            assert!((at - due - late).abs() < 0.01, "{changes:?}");
+        }
+    }
+}
+
+/// The leader looks after its agents however often the rate changes.
+#[tokio::test(start_paused = true)]
+async fn agents_are_watched_while_the_rate_changes_all_the_time() {
+    let steps = |every: f64, interval, duration| TestConfig {
+        rate: netanvil_types::RateConfig::Step {
+            steps: (0..(duration as f64 / every) as u32)
+                .map(|i| (secs(every) * i, 100.0 + f64::from(i % 2)))
+                .collect(),
+        },
+        control_interval: Duration::from_secs(interval),
+        ..config(duration)
+    };
+
+    // The next change is due before the leader gives up on the last.
+    let silent = Fake {
+        silent: 2.0..1000.0,
+        ..agent("b")
+    };
+    for (every, interval) in [(1.0, 1), (0.05, 1), (1.0, 3), (0.05, 3)] {
+        let cluster = Cluster::of(&[agent("a"), silent.clone()]);
+        let config = steps(every, interval, 30);
+        let seen = run(&cluster, scheduled(&cluster, config)).await;
+        let status: Vec<_> = seen.result().nodes.iter().map(|n| n.status).collect();
+        let case = format!("steps of {every}s, interval of {interval}s");
+        assert_eq!(status, [NodeStatus::Completed, NodeStatus::Lost], "{case}");
+        // The other one has taken over, after 16 seconds at the latest.
+        assert!(seen.rates[180] >= 100.0, "{case}: {}", seen.rates[180]);
+    }
+
+    // The same with an agent that only takes longer to answer than a step.
+    let distant = Fake {
+        delay: 0.06,
+        refused: 10.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), distant.clone()]);
+    let config = steps(0.05, 1, 30);
+    let seen = run(&cluster, scheduled(&cluster, config.clone())).await;
+    assert_eq!(seen.result().error, None);
+    let requests = seen.result().counts.requests;
+    assert!((2995..=3035).contains(&requests), "{requests}");
+
+    // Limits are checked as well: 50 errors are reached after 5 seconds.
+    let config = TestConfig {
+        autostop_threshold: Some(50),
+        ..config
+    };
+    let cluster = Cluster::of(&[agent("a"), distant]);
+    let before = Instant::now();
+    let seen = run(&cluster, scheduled(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+    let took = before.elapsed().as_secs_f64();
+    assert!((5.0..8.0).contains(&took), "{took}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -912,6 +1012,22 @@ async fn a_limited_number_of_requests_is_exact_and_does_not_slow_the_load_down()
     // At 100 rps.
     let secs = before.elapsed().as_secs_f64();
     assert!((50.0..75.0).contains(&secs), "{secs}");
+}
+
+/// The time until the next request only matters if there may not be one.
+#[tokio::test(start_paused = true)]
+async fn a_test_that_does_not_use_up_its_requests_is_as_long_as_planned() {
+    let failing = Fake {
+        fails_at: Some(4.0),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), failing]);
+    let config = TestConfig {
+        max_requests: Some(1_000_000),
+        ..config(10)
+    };
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().duration, secs(10.0));
 }
 
 /// Requests in flight are not in the counts yet, but have been sent.
@@ -1337,6 +1453,43 @@ async fn the_total_rate_holds_when_only_answers_are_lost_or_late() {
     assert_eq!(seen.highest_rate(), 100.0);
 }
 
+/// How long an answer may take does not depend on the control interval.
+#[tokio::test(start_paused = true)]
+async fn agents_on_a_slow_link_take_part_with_a_short_control_interval() {
+    let short = |secs| TestConfig {
+        control_interval: Duration::from_secs(1),
+        ..config(secs)
+    };
+    // While one of them does not answer, there is less time for the others. The
+    // slower the link, the sooner its lease ends.
+    for (delay, mute) in [(0.4, 10.0..13.0), (0.9, 0.0..0.0)] {
+        let distant = |id| Fake { delay, ..agent(id) };
+        let hiccup = Fake {
+            mute,
+            ..distant("c")
+        };
+        let cluster = Cluster::of(&[distant("a"), distant("b"), hiccup]);
+        let seen = run(&cluster, coordinator(&cluster, short(30))).await;
+        let result = seen.result();
+        assert_eq!(result.error, None, "{delay}");
+        assert_eq!(result.counts.requests, 3000, "{delay}");
+    }
+
+    // One that is gone is still replaced soon: after its lease of 5 seconds, the
+    // two rounds that had begun and the one that finds out.
+    let gone = Fake {
+        silent: 10.0..1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), gone]);
+    run(&cluster, coordinator(&cluster, short(30))).await;
+    let a = cluster.get("a");
+    let since = |at: Instant| (at - a.started.unwrap()).as_secs_f64();
+    let (took_over, _) = a.rates.iter().find(|(_, rps)| *rps == 100.0).unwrap();
+    let took_over = since(*took_over);
+    assert!((15.0..18.5).contains(&took_over), "{took_over}");
+}
+
 /// Nobody is without supervision for minutes because the controller is slow.
 #[tokio::test(start_paused = true)]
 async fn agents_are_watched_more_often_than_the_rate_is_controlled() {
@@ -1499,6 +1652,68 @@ async fn reports_about_another_test_or_an_earlier_phase_are_not_believed() {
     let seen = run(&cluster, leader).await;
     assert_eq!(seen.highest_rate(), 100.0);
     assert_eq!(cluster.get("a").rates.last().unwrap().1, 50.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_learn_what_they_will_probably_have_to_do() {
+    let mut big = agent("b");
+    big.workers = 3;
+    let cluster = Cluster::of(&[agent("a"), big]);
+    let mut config = config(100);
+    config.rate = RateConfig::Static { rps: 40.0 };
+    let planned = |cluster: &Cluster, id: &str| {
+        let request = cluster.get(id).config.unwrap();
+        // The leader tells the rate when the test starts.
+        assert_eq!(request.config.planned_load().peak_rps, 0.0);
+        let load = request.planned_load;
+        (load.peak_rps, load.busiest_minute, load.requests)
+    };
+    run(&cluster, coordinator(&cluster, config.clone())).await;
+    assert_eq!(planned(&cluster, "a"), (10.0, 600.0, 1_000.0));
+    assert_eq!(planned(&cluster, "b"), (30.0, 1_800.0, 3_000.0));
+
+    // The limit on requests is not in the configuration of agents either.
+    let cluster = Cluster::of(&[agent("a"), agent("b")]);
+    config.max_requests = Some(500);
+    run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(planned(&cluster, "a"), (20.0, 250.0, 250.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn warnings_of_agents_are_part_of_the_result() {
+    let mut warns = agent("a");
+    warns.warns = |time| {
+        let mut warnings = vec!["few ports".to_string()];
+        if time > 10.0 {
+            warnings.push("no CPU time left".into());
+        }
+        warnings
+    };
+    let cluster = Cluster::of(&[warns, agent("b")]);
+    let seen = run(&cluster, coordinator(&cluster, config(20))).await;
+    assert_eq!(seen.result().error, None);
+    let stored = StoredTestResult::from_distributed(seen.result(), &[]);
+    let warnings = ["few ports", "no CPU time left"];
+    assert_eq!(stored.nodes[0].warnings, warnings);
+    let json = serde_json::to_value(&stored).unwrap();
+    assert_eq!(json["nodes"][0]["warnings"], serde_json::json!(warnings));
+    assert_eq!(json["nodes"][1].get("warnings"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_cannot_fill_the_leader_with_warnings() {
+    let mut warns = agent("a");
+    // A new one with every report, and one that is too long for itself.
+    warns.warns = |time| vec!["y".repeat(100_000), format!("{time} {}", "x".repeat(1_000))];
+    let cluster = Cluster::of(&[warns]);
+    let seen = run(&cluster, coordinator(&cluster, config(100))).await;
+    let warnings = &seen.result().nodes[0].warnings;
+    assert!(
+        warnings.len() > 10 && warnings.len() <= 16,
+        "{}",
+        warnings.len()
+    );
+    assert!(warnings.iter().all(|w| w.ends_with('x')));
 }
 
 #[tokio::test(start_paused = true)]

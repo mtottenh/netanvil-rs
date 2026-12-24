@@ -425,6 +425,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             total_delay_sum_ns: self.total_delay_sum_ns.get(),
             total_delay_max_ns: self.total_delay_max_ns.get(),
             total_delay_count_over_1ms: self.total_delay_count_over_1ms.get(),
+            last_start: None,
             header_counts: self.header_counts.take(),
             response_size_histogram: window.size,
             response_signals: self.response_signals.take(),
@@ -440,7 +441,8 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             packets_received: pkt_deltas.received,
             packets_lost: pkt_deltas.lost,
             packets_given_up: pkt_deltas.given_up,
-            // Stamped by the I/O worker before sending, like some of the counts.
+            // Stamped by the I/O worker before sending, like `last_start` and
+            // some of the counts.
             in_flight_count: 0,
             in_flight_capacity: 0,
             abandoned_requests: 0,

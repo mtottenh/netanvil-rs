@@ -81,10 +81,17 @@ the measurements it has:
 	Why the test could not be started, or why the result is not complete.
 	Missing if there is no such problem.
 
+*warnings*
+	Limits of the machine that may have influenced the test, see *LIMITS OF THE
+	MACHINE*. With *leader*, each of the _nodes_ has those of its machine.
+	Missing if there are none.
+
 *leader* stops its agents and writes the result when it is interrupted for the
 first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only an
-_error_. A signal while it writes the result ends it without another word. *test*
-ends at once and writes nothing.
+_error_. A signal while it writes the result ends it without another word. One
+that arrives when the test is ending anyway, within about its last 40 milliseconds,
+can be too late to stop it: the result is then complete, and the exit status is that
+of a test that was not interrupted. *test* ends at once and writes nothing.
 
 # EXIT STATUS
 
@@ -99,13 +106,86 @@ ends at once and writes nothing.
 	event log or control trace has gaps.
 
 *2*
-	The arguments or the configuration are wrong. Nothing was sent to the
-	target. This includes tests that the agents refuse, for example because
-	of an error in a plugin, unless an agent has another problem as well.
+	The arguments or the configuration are wrong, or the machine cannot run
+	the test, see *LIMITS OF THE MACHINE*. Nothing was sent to the target.
+	This includes tests that the agents refuse, for example because of an
+	error in a plugin, unless an agent has another problem as well.
 
 *3*
 	The test was completed, but did not meet a criterion of *--require*, or not
 	a single request succeeded.
+
+# LIMITS OF THE MACHINE
+
+Before a test, each machine that generates load compares it with some limits of
+its kernel. If no request could be sent at all, because there are not enough open
+files for the workers and a connection, or no local ports, the test is refused.
+Everything else is a warning, because it depends on the target or on an estimate.
+After the test, there can be warnings about what the kernel counted meanwhile.
+
+Warnings are in the log and in the result, with the name of the agent in a
+distributed test. What the kernel does not tell, for example in a container, is not
+mentioned. *netanvil-cli* never changes any of these settings.
+
+*Local ports*
+	Every TCP connection to the same address and port needs a local port of
+	its own. By default there are 28232 (_net.ipv4.ip_local_port_range_). The
+	side that closes a connection first cannot use its port again for 60
+	seconds. If that is this machine, a test with a new connection for each
+	request cannot do more than 470 per second to one address and port for
+	longer than a minute. For loopback targets, the kernel only waits for a
+	second.
+
+	Reuse connections (*--connection-policy* _keepalive_), use more target
+	addresses, ports or agents, or widen the range
+	(*sysctl -w net.ipv4.ip_local_port_range="1024 65535"*). If services on
+	this machine listen on ports in the new range, reserve those with
+	_net.ipv4.ip_local_reserved_ports_. Or let the kernel reuse ports after a
+	second (*sysctl -w net.ipv4.tcp_tw_reuse=1*).
+
+*Open files*
+	Every connection is an open file, and each worker needs two more. The
+	soft limit is raised to the hard limit at startup. Raise that one with
+	_LimitNOFILE=_ for a systemd service, the ulimit _nofile_ of a
+	container, or in _/etc/security/limits.conf_.
+
+*CPU quota*
+	A container with a CPU limit is stopped for the rest of each period, of
+	usually 100 ms, in which it has used up its share. The timer thread alone
+	uses a full CPU at high rates; there is a warning if that is the whole
+	quota. Do not limit the CPU of a load generator; reserve whole CPUs for it
+	instead.
+
+*Network card*
+	This is only about high rates, and targets that are reached through a
+	hardware device.
+
+	The device can interrupt the CPU of the timer thread. Move its interrupts
+	to other CPUs (_/proc/irq/N/smp_affinity_list_), or the test (*taskset*).
+
+	It can have fewer receive queues than there are workers. Use more of them
+	(*ethtool -L*), or let the kernel spread the work
+	(_/sys/class/net/DEV/queues/rx-\*/rps_cpus_).
+
+	Responses can arrive on another CPU than that of the worker that waits
+	for them. This is only measured with *--health-sample-rate*. Use aRFS
+	(*ethtool -K DEV ntuple on*) or RFS (_net.core.rps_sock_flow_entries_).
+
+	Workers can be in another NUMA domain than the network card, so that all
+	packets have to cross between them. A server with several sockets has
+	several domains. Linux calls them nodes, and the one of the card is in
+	_/sys/class/net/DEV/device/numa_node_. If it has enough cores for all
+	workers and two more, start the test there with
+	*numactl -N N -m N*, where _N_ is its number, or use its CPUs in
+	*--cpu-layout*.
+
+One more thing can matter, but is not checked:
+
+*Idle CPUs*
+	A CPU that sleeps deeply between two requests takes up to some hundred
+	microseconds to wake up, which is part of low latencies. To compare, use
+	*cpupower idle-set -D 10* before a test, and *cpupower idle-set -E*
+	after it.
 
 # CONCEPTS
 

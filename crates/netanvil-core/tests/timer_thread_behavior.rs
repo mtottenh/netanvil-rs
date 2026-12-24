@@ -20,6 +20,11 @@ struct TestTimer {
     thread: std::thread::JoinHandle<()>,
 }
 
+fn rate_now(rps: f64) -> TimerCommand {
+    let at = Instant::now();
+    TimerCommand::UpdateRate { rps, at }
+}
+
 /// Run the timer loop in a background thread, with one worker per scheduler.
 fn spawn_timer(schedulers: Vec<Box<dyn RequestScheduler>>, channel_capacity: usize) -> TestTimer {
     let mut links = Vec::new();
@@ -146,7 +151,7 @@ fn timer_rate_update_propagates_to_schedulers() {
     // Send rate update after 500ms
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
-        let _ = cmd_tx.send(TimerCommand::UpdateRate(400.0));
+        let _ = cmd_tx.send(rate_now(400.0));
     });
 
     thread.join().unwrap();
@@ -513,7 +518,7 @@ fn timer_reacts_to_commands_between_distant_requests() {
     assert!(matches!(message, Ok(WorkerControl::UpdateTargets(_))));
 
     // The pending request must not wait for the old schedule either.
-    timer.cmd_tx.send(TimerCommand::UpdateRate(1000.0)).unwrap();
+    timer.cmd_tx.send(rate_now(1000.0)).unwrap();
     assert!(timer.fire_rxs[0].recv_timeout(timeout).is_ok());
 
     timer.cmd_tx.send(TimerCommand::Stop).unwrap();
@@ -533,7 +538,7 @@ fn paused_timer_dispatches_nothing_until_resumed() {
     let paused = timer.fire_rxs[0].recv_timeout(Duration::from_millis(100));
     assert!(paused.is_err());
 
-    timer.cmd_tx.send(TimerCommand::UpdateRate(100.0)).unwrap();
+    timer.cmd_tx.send(rate_now(100.0)).unwrap();
     let resumed = timer.fire_rxs[0].recv_timeout(Duration::from_secs(5));
     assert!(resumed.is_ok());
 
@@ -648,9 +653,54 @@ fn requests_overdue_at_the_stop_are_dispatched_or_counted() {
 
 #[test]
 fn pausing_does_not_forget_overdue_requests() {
-    let commands = vec![TimerCommand::UpdateRate(0.0), TimerCommand::Stop];
+    let commands = vec![rate_now(0.0), TimerCommand::Stop];
     let outcome = run_overdue(100.0, Duration::from_secs(1), commands, 1000);
     assert_eq!(outcome, (100, 0));
+}
+
+/// As if the thread had not run until the test was over: it finds what the
+/// coordinator has decided, but the schedule must be the same.
+#[test]
+fn a_late_timer_follows_the_rate_changes_at_their_times() {
+    let ms = Duration::from_millis;
+    let start = Instant::now() - ms(1000);
+    let rate = |rps, after| TimerCommand::UpdateRate {
+        rps,
+        at: start + ms(after),
+    };
+    let commands = vec![
+        rate(100.0, 0),
+        rate(1000.0, 500),
+        rate(0.0, 600),
+        rate(100.0, 800),
+        TimerCommand::Stop,
+    ];
+    let total = 50 + 100 + 20;
+    for capacity in [1000, 30] {
+        let paused = ConstantRateScheduler::new(0.0, start, Some(ms(1000)));
+        let (sent, dropped) = run_scheduler(paused, commands.clone(), capacity);
+        assert_eq!(sent as u64 + dropped, total);
+        // Unless the machine is very busy, all of it fits.
+        assert!(sent <= capacity);
+    }
+}
+
+/// The timer checks for commands between two requests, so it may already have
+/// sent some that were due after the change.
+#[test]
+fn a_rate_change_counts_what_was_sent_after_it() {
+    let ms = Duration::from_millis;
+    let start = Instant::now() - ms(1000);
+    let mut scheduler = ConstantRateScheduler::new(100.0, start, Some(ms(1000)));
+    // Until 0.6 s.
+    let sent_before = (0..60).filter_map(|_| scheduler.next_request_time());
+    assert_eq!(sent_before.count(), 60);
+    let change = TimerCommand::UpdateRate {
+        rps: 200.0,
+        at: start + ms(500),
+    };
+    let (sent, dropped) = run_scheduler(scheduler, vec![change, TimerCommand::Stop], 1000);
+    assert_eq!(60 + sent as u64 + dropped, 50 + 100);
 }
 
 #[test]
@@ -667,7 +717,7 @@ fn stopping_does_not_dispatch_what_is_not_due() {
 #[test]
 fn an_impossible_backlog_is_counted_without_dispatching_it() {
     let start = Instant::now();
-    let commands = vec![TimerCommand::UpdateRate(1e9), TimerCommand::Stop];
+    let commands = vec![rate_now(1e9), TimerCommand::Stop];
     let (dispatched, dropped) = run_overdue(1e9, Duration::from_secs(100), commands, 10);
     assert_eq!(dispatched, 10);
     let error = (dropped as f64 - 1e11).abs() / 1e11;
@@ -677,12 +727,11 @@ fn an_impossible_backlog_is_counted_without_dispatching_it() {
 
 #[test]
 fn a_rate_change_neither_forgets_nor_multiplies_overdue_requests() {
-    let commands = vec![
-        TimerCommand::UpdateRate(1.0),
-        TimerCommand::UpdateRate(100_000.0),
-        TimerCommand::Stop,
-    ];
-    let (dispatched, dropped) = run_overdue(1000.0, Duration::from_secs(1), commands, 1000);
+    let second = Duration::from_secs(1);
+    // Its end is before the changes.
+    let overdue = ConstantRateScheduler::new(1000.0, Instant::now() - second, Some(second));
+    let commands = vec![rate_now(1.0), rate_now(100_000.0), TimerCommand::Stop];
+    let (dispatched, dropped) = run_scheduler(overdue, commands, 1000);
     // Drops only if the machine is very busy.
     assert_eq!(dispatched as u64 + dropped, 1000);
 }
@@ -690,9 +739,7 @@ fn a_rate_change_neither_forgets_nor_multiplies_overdue_requests() {
 #[test]
 fn rate_changes_do_not_keep_an_overloaded_timer_from_other_commands() {
     let start = Instant::now();
-    let mut commands: Vec<_> = (1..=50)
-        .map(|i| TimerCommand::UpdateRate(1e9 - i as f64))
-        .collect();
+    let mut commands: Vec<_> = (1..=50).map(|i| rate_now(1e9 - i as f64)).collect();
     commands.push(TimerCommand::Abort);
     let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
     run_scheduler(scheduler, commands, 10);
@@ -711,9 +758,7 @@ fn requests_after_the_end_of_the_schedule_are_not_counted_as_dropped() {
 #[test]
 fn queued_rate_changes_do_not_delay_the_stop() {
     let start = Instant::now();
-    let mut commands: Vec<_> = (1..=200)
-        .map(|i| TimerCommand::UpdateRate(1e9 - i as f64))
-        .collect();
+    let mut commands: Vec<_> = (1..=200).map(|i| rate_now(1e9 - i as f64)).collect();
     commands.push(TimerCommand::Abort);
     let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
     run_scheduler(scheduler, commands, 10);
@@ -815,11 +860,7 @@ fn a_full_channel_does_not_use_up_the_permit() {
 fn overdue_requests_are_not_sent_without_permission() {
     let second = Duration::from_secs(1);
     let overdue = || ConstantRateScheduler::new(100.0, Instant::now() - second, Some(second));
-    for commands in [
-        vec![],
-        vec![TimerCommand::UpdateRate(5.0)],
-        vec![TimerCommand::Stop],
-    ] {
+    for commands in [vec![], vec![rate_now(5.0)], vec![TimerCommand::Stop]] {
         let expired = SendPermit::until(Instant::now());
         let (sent, dropped) = run_with_permit(overdue(), commands.clone(), 1000, Some(expired));
         assert_eq!((sent, dropped), (0, 100));

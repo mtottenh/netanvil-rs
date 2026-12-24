@@ -18,6 +18,7 @@ use http_body_util::BodyExt;
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutor, HttpExecutorFactory};
 use netanvil_http::{HeaderTransformer, ObserveConfig};
 use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
+use netanvil_topology::{affinity, pin_current_thread, Thread};
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ClientError, ConnectionPolicy, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion, Protocol,
@@ -911,21 +912,9 @@ fn sampling_observes_every_socket_without_disturbing_it() {
 #[test]
 fn sampling_compares_with_the_cpu_of_the_worker() {
     // The highest CPU we may use. Only a machine with one has to be CPU 0.
-    // SAFETY: plain data, for which zeros are valid.
-    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of_val(&allowed);
-    // SAFETY: the kernel writes at most `size` bytes.
-    assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut allowed) }, 0);
-    let is_allowed = |cpu: &usize| unsafe { libc::CPU_ISSET(*cpu, &allowed) };
-    let cpu = (0..libc::CPU_SETSIZE as usize).rfind(is_allowed).unwrap();
-    let pin = move || {
-        // SAFETY: as above; the call only reads the set.
-        unsafe {
-            let mut one: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(cpu, &mut one);
-            assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
-        }
-    };
+    let usable = affinity(Thread::Current).unwrap();
+    let cpu = usable.iter().last().unwrap();
+    let pin = move || pin_current_thread(cpu).unwrap();
     // Data on loopback arrives on the CPU it was sent from.
     let server = raw_server(move |_, mut stream| {
         pin();

@@ -6,7 +6,7 @@ use std::time::Duration;
 use arrow_array::{Array, BooleanArray};
 use arrow_ipc::reader::StreamReader;
 use netanvil_core::{TestResult, WorkerCommand};
-use netanvil_runner::{prepare, run, Hooks};
+use netanvil_runner::{prepare, prepare_on, run, Hooks, Machine};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
@@ -58,7 +58,7 @@ fn lua(table: &str) -> Option<PluginConfig> {
 fn run_clean(config: TestConfig) -> TestResult {
     let result = run(config, Hooks::default()).unwrap();
     assert!(result.total_requests > 0, "no requests completed");
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     result
 }
 
@@ -438,7 +438,7 @@ fn generator_failures_do_not_disturb_the_other_requests() {
         let (sent, failed) = (result.total_requests, result.generator_errors);
         assert!(failed > 0, "{scheme}");
         assert_eq!(failed, (sent + failed) / 2, "{scheme}");
-        assert_eq!(result.total_errors, 0, "{scheme}");
+        assert_eq!(result.total_errors, 0, "{scheme}: {:?}", result.counts);
         assert_eq!(server.requests().len() as u64, sent, "{scheme}");
         assert!(server.distinct().len() <= 1, "{scheme}");
     });
@@ -466,7 +466,7 @@ fn generator_errors_count_towards_the_error_limit() {
     )
     .unwrap();
     assert!(result.duration < Duration::from_secs(30), "{result:?}");
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
 }
 
 #[test]
@@ -619,7 +619,7 @@ fn event_log_uses_the_configured_error_threshold() {
             ..config(&[url(&server, "http")], None)
         };
         let result = run(test, Hooks::default()).unwrap();
-        assert_eq!(result.total_errors > 0, is_error);
+        assert_eq!(result.total_errors > 0, is_error, "{:?}", result.counts);
 
         let file = std::fs::File::open(dir.path().join("events_core_0.arrow")).unwrap();
         let mut rows = 0;
@@ -819,4 +819,96 @@ fn requests_in_flight_are_known_while_nothing_completes() {
     let (in_flight, latency) = seen_rx.drain().last().unwrap();
     assert!(in_flight.unwrap() > 20, "{in_flight:?}");
     assert_eq!(latency, None);
+}
+
+/// What the kernel says before a test and what it says afterwards.
+#[test]
+fn a_result_tells_which_limits_of_the_machine_mattered() {
+    let _alone = alone();
+    let kernel = tempfile::tempdir().unwrap();
+    let write = |file: &str, content: &str| {
+        let path = kernel.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write("proc/sys/net/ipv4/ip_local_port_range", "40000 40009\n");
+    write("proc/self/cgroup", "0::/\n");
+    write("sys/fs/cgroup/cpu.max", "100000 100000\n");
+    write("sys/fs/cgroup/cpu.stat", "nr_periods 7\nnr_throttled 0\n");
+
+    let server = recording::http();
+    let mut config = config(&[format!("http://{}/", server.addr)], None);
+    config.duration = Duration::from_secs(60);
+    config.connections.max_connections_per_core = Some(20);
+    let load = config.planned_load();
+    let test = prepare_on(&Machine::at(kernel.path(), None), config, load).unwrap();
+    let before = test.warnings().to_vec();
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(before[0].contains("only has 10 local ports"), "{before:?}");
+
+    let (command_tx, command_rx) = flume::unbounded();
+    let (ready_tx, ready_rx) = flume::bounded(1);
+    let hooks = Hooks::new().commands(command_rx).ready(ready_tx);
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ready_rx.recv().unwrap();
+            write("sys/fs/cgroup/cpu.stat", "nr_periods 17\nnr_throttled 5\n");
+            command_tx.send(WorkerCommand::Stop).unwrap();
+        });
+        test.run(hooks).unwrap()
+    });
+    let [first, second] = &result.warnings[..] else {
+        panic!("{:?}", result.warnings)
+    };
+    assert_eq!(*first, before[0]);
+    assert!(second.contains("in 5 of 10 periods"), "{second}");
+}
+
+#[test]
+fn sockets_by_default_leave_some_local_ports() {
+    let _alone = alone();
+    let kernel = tempfile::tempdir().unwrap();
+    let range = kernel.path().join("proc/sys/net/ipv4/ip_local_port_range");
+    std::fs::create_dir_all(range.parent().unwrap()).unwrap();
+    std::fs::write(range, "40000 40009\n").unwrap();
+
+    let udp = ProtocolConfig::Udp(UdpProtocolConfig {
+        payload: b"x".to_vec(),
+        ..Default::default()
+    });
+    let dns = ProtocolConfig::Dns(DnsProtocolConfig {
+        domains: vec!["a.example".into()],
+        ..Default::default()
+    });
+    for (scheme, protocol) in [("udp", udp), ("dns", dns)] {
+        // Never answers, so that each request needs a socket of its own.
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let target = format!("{scheme}://{}", server.local_addr().unwrap());
+        let clients = std::thread::spawn(move || {
+            let mut clients = std::collections::HashSet::new();
+            let mut first = None;
+            while let Ok((_, client)) = server.recv_from(&mut [0; 512]) {
+                // After a second, the datagrams count as lost, and their sockets
+                // are replaced.
+                let first = *first.get_or_insert_with(std::time::Instant::now);
+                if first.elapsed() > Duration::from_millis(800) {
+                    break;
+                }
+                clients.insert(client);
+            }
+            clients.len()
+        });
+        let mut config = config(&[target], Some(protocol));
+        config.duration = Duration::from_millis(400);
+        config.rate = RateConfig::Static { rps: 100.0 };
+        config.drain_timeout = Some(Duration::from_millis(100));
+        let load = config.planned_load();
+        let test = prepare_on(&Machine::at(kernel.path(), None), config, load).unwrap();
+        test.run(Hooks::default()).unwrap();
+        let clients = clients.join().unwrap();
+        assert!((2..=9).contains(&clients), "{scheme}: {clients}");
+    }
 }

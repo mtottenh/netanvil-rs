@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
 use netanvil_types::{
-    HeaderCounts, NodeInfo, PacketCounterDeltas, SaturationInfo, SignalValues, TestConfig,
+    HeaderCounts, NodeInfo, PacketCounterDeltas, PlannedLoad, SaturationInfo, SignalValues,
+    TestConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -143,6 +144,9 @@ pub struct PrepareRequest {
     pub test: TestRef,
     pub lease_ms: u64,
     pub config: TestConfig,
+    /// What this agent is probably going to have to do, for it to compare with
+    /// its machine. The configuration has no rate.
+    pub planned_load: PlannedLoad,
 }
 
 /// `start` and `rate`: generate load at this rate from now on.
@@ -235,11 +239,15 @@ pub struct TestReport {
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Whether that is a mistake in the configuration, such as a plugin that
-    /// does not compile. Nothing was sent then. Like [`RefusalCode::Invalid`],
-    /// but it takes longer to find out.
+    /// Whether the configuration is wrong, as with a plugin that does not
+    /// compile, or needs more than the agent's machine allows. Nothing was sent
+    /// then. Like [`RefusalCode::Invalid`], but it takes longer to find out.
     #[serde(default)]
     pub invalid: bool,
+    /// Limits of the agent's machine that matter for the test: all that are known
+    /// by now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// I/O workers that run the test.
     pub workers: usize,
     /// Missing until the first measurement window has ended.
@@ -300,7 +308,8 @@ pub struct TestOutcome {
 /// Exact totals of a test on one agent, without the warmup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeResult {
-    /// How long requests were being sent.
+    /// How long requests were being sent. If the agent had used up all that it
+    /// was allowed to send, until the next one would have been due.
     pub duration_secs: f64,
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.

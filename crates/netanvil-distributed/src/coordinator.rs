@@ -4,6 +4,7 @@
 //! the agents measured, asks the rate controller for a rate and splits that
 //! between the agents. `docs/architecture.md` describes the protocol.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -12,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::{join, join_all, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
+use netanvil_core::clock::Clock;
 use netanvil_core::control_loop::{override_signals, ControlLoop};
 use netanvil_core::Limits;
 use netanvil_metrics::LatencyHistograms;
@@ -36,6 +38,10 @@ use crate::node_window::NodeWindows;
 
 /// Length of the agents' measurement windows.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the leader waits for answers while the test runs. Long enough for
+/// agents on a slow link, whatever the control interval. The load of an agent
+/// that does not answer is redistributed later by this much at most, per round.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Limit for requests before and after an agent has a lease.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long agents may take to finish an earlier test of this leader.
@@ -50,6 +56,9 @@ const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 const FINISH_MARGIN: Duration = Duration::from_secs(5);
 /// How fast the limit of an agent that was saturated is raised, per window.
 const LIMIT_GROWTH: f64 = 1.1;
+/// Bytes of an agent's warnings that are kept. It has a few sentences at most,
+/// unless somebody has taken it over and wants to fill the leader's memory and log.
+const MAX_WARNINGS: usize = 16 * 1024;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
@@ -146,6 +155,8 @@ pub struct NodeOutcome {
     pub addr: String,
     pub status: NodeStatus,
     pub error: Option<String>,
+    /// Limits of its machine that may have influenced the test.
+    pub warnings: Vec<String>,
     pub target_rps: f64,
     /// From the agent's last report if it could not deliver its result.
     pub result: NodeResult,
@@ -176,6 +187,8 @@ struct Node {
     error: Option<String>,
     /// The error is one of the configuration.
     invalid: bool,
+    /// What it said about its machine. Logged already.
+    warnings: Vec<String>,
     /// When the latest report arrived. No earlier than the moment from which
     /// the agent's lease can run.
     reported: Instant,
@@ -276,7 +289,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let trace = config.control_trace.clone();
         let timing = control_timing(&config);
         let new_controller = move |start| {
-            let clock = netanvil_core::clock::system_clock();
+            let clock = Arc::new(RuntimeClock);
             netanvil_core::build_rate_controller(&rate, &timing, start, clock, trace.as_deref())
         };
         Self {
@@ -445,6 +458,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 lost: false,
                 error: None,
                 invalid: false,
+                warnings: Vec::new(),
                 reported: Instant::now(),
                 reported_at_ms: 0,
                 last_seen: SystemTime::now(),
@@ -578,19 +592,43 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         !self.incomplete_start
     }
 
-    async fn prepare(&mut self) -> Result<()> {
-        let request = Rc::new(PrepareRequest {
-            protocol_version: PROTOCOL_VERSION,
-            release: RELEASE.into(),
-            test: self.test.clone(),
-            lease_ms: self.lease.as_millis() as u64,
-            config: self.config_for_agents(),
+    /// The test for each agent. Those with the same number of workers share one,
+    /// because the configuration can contain a large plugin.
+    fn prepare_requests(&self) -> Vec<Rc<PrepareRequest>> {
+        let workers = self.nodes.iter().map(|node| match self.config.num_cores {
+            0 => node.cores.max(1),
+            configured => configured,
         });
+        let workers: Vec<usize> = workers.collect();
+        let all: usize = workers.iter().sum();
+        // The rate is shared out by workers, until some of them cannot keep up.
+        let load = self.config.planned_load();
+        let mut requests = HashMap::new();
+        let request = |&workers: &usize| {
+            let request = requests.entry(workers).or_insert_with(|| {
+                Rc::new(PrepareRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    release: RELEASE.into(),
+                    test: self.test.clone(),
+                    lease_ms: self.lease.as_millis() as u64,
+                    config: self.config_for_agents(),
+                    planned_load: load.share(workers as f64 / all as f64),
+                })
+            });
+            request.clone()
+        };
+        workers.iter().map(request).collect()
+    }
+
+    async fn prepare(&mut self) -> Result<()> {
+        let requests = self.prepare_requests();
         // The configuration can contain a large plugin.
         let limit = LEADER_START_TIMEOUT / 2;
-        let mut answers: FuturesUnordered<_> = (0..self.nodes.len())
-            .map(|i| {
-                let (client, request) = (self.client.clone(), request.clone());
+        let mut answers: FuturesUnordered<_> = requests
+            .into_iter()
+            .enumerate()
+            .map(|(i, request)| {
+                let client = self.client.clone();
                 let addr = self.nodes[i].addr.clone();
                 async move { (i, within(limit, client.prepare(&addr, &request)).await) }
             })
@@ -731,13 +769,17 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 tracing::info!("test cancelled");
                 return End::Stop;
             }
+            let change = self.control.next_change().map(Instant::from_std);
             tokio::select! {
                 biased;
                 Ok(command) = commands.recv_async() => self.obey(command),
                 _ = tokio::time::sleep_until(end) => return End::TimeUp,
+                // Before the changes of the rate. If those are close together, the next
+                // is due before all agents have answered to the last, and nobody would
+                // look after the agents. A tick makes the changes that are due as well.
                 _ = ticker.tick() => {
                     count += 1;
-                    self.tick(length, count % heartbeats == 0).await;
+                    self.tick(count % heartbeats == 0).await;
                     self.report_progress(started.elapsed());
                     if !self.nodes.iter().any(Node::is_running) {
                         tracing::warn!("no agent is generating load any more");
@@ -747,20 +789,23 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         return End::Stop;
                     }
                 }
+                _ = tokio::time::sleep_until(change.unwrap_or(end)), if change.is_some() => {
+                    let previous = self.control.rate();
+                    self.control.update(None);
+                    self.send_rates(previous).await;
+                }
             }
         }
     }
 
     /// See how the agents are doing and what each has to do until the next
-    /// tick, in `length`. The total rate only changes if `control` says so.
-    async fn tick(&mut self, length: Duration, control: bool) {
-        // There are two rounds of requests, so this always fits.
-        let limit = length / 3;
+    /// tick. The total rate only changes if `control` says so.
+    async fn tick(&mut self, control: bool) {
         let source = self.signal_source.as_mut().filter(|_| control);
         let polled = source.map(|source| source());
         let polled = async move {
             match polled {
-                Some(signals) => tokio::time::timeout(limit, signals)
+                Some(signals) => tokio::time::timeout(ANSWER_TIMEOUT, signals)
                     .await
                     .unwrap_or_else(|_| {
                         tracing::warn!("the source of external signals is too slow");
@@ -770,7 +815,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
         };
         let running = self.which(Node::is_running);
-        let reports = self.report_requests(limit, &running);
+        let reports = self.report_requests(ANSWER_TIMEOUT, &running);
         let (answers, polled) = self.while_obeying(join(reports, polled)).await;
         self.take_reports(answers);
 
@@ -799,6 +844,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         } else {
             self.control.update(None);
         }
+        self.send_rates(previous).await;
+    }
+
+    /// Tell every agent its share of the rate, which was `previous` until now.
+    async fn send_rates(&mut self, previous: f64) {
         let rps = self.control.rate();
         if (rps - previous).abs() > 0.01 {
             tracing::info!(
@@ -815,7 +865,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.share_out(&running);
         self.allow_requests(&running);
         let seq = self.next_seq();
-        let requests = self.requests(limit, &running, |client, node| {
+        let requests = self.requests(ANSWER_TIMEOUT, &running, |client, node| {
             let (addr, request) = (node.addr.clone(), self.rate_request(node, seq));
             Box::pin(async move { client.set_rate(&addr, &request).await })
         });
@@ -883,9 +933,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 false => node.counts().requests,
             });
         let available = limit.saturating_sub(given.sum());
-        // What is known about an agent is up to one report and one heartbeat
-        // old, and it takes as long until the next request arrives.
-        let ahead = 2 * (REPORT_INTERVAL + self.heartbeat()) + REPORT_INTERVAL;
+        // What is known about an agent is up to one report and one tick old, and
+        // it takes as long until the next request arrives. A tick has two rounds
+        // of requests, which can take longer than a short interval.
+        let tick = self.heartbeat().max(2 * ANSWER_TIMEOUT);
+        let ahead = 2 * (REPORT_INTERVAL + tick) + REPORT_INTERVAL;
         let mut wanted = Vec::with_capacity(among.len());
         for &i in among {
             let node = &self.nodes[i];
@@ -1008,6 +1060,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     (None, false) => NodeStatus::Completed,
                 },
                 error: node.error.clone(),
+                warnings: node.warnings.clone(),
                 target_rps: node.rps,
                 result: match (&node.result, &node.report) {
                     (Some(result), _) => result.clone(),
@@ -1026,11 +1079,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             histograms.merge(&node.result.histograms);
             merge_header_counts(&mut header_counts, &node.result.header_counts);
         }
-        let sending = nodes.iter().map(|n| n.result.duration_secs);
-        let longest = sending.fold(0.0, f64::max);
+        let used_up = |limit| counts.requests >= limit;
+        let sending = match self.limits.requests.is_some_and(used_up) {
+            true => time_to_send_all(&nodes),
+            false => nodes.iter().map(sending_secs).fold(0.0, f64::max),
+        };
         DistributedTestResult {
-            duration: match Duration::try_from_secs_f64(longest) {
-                Ok(longest) if !longest.is_zero() => longest,
+            duration: match Duration::try_from_secs_f64(sending) {
+                Ok(sending) if !sending.is_zero() => sending,
                 _ => elapsed,
             },
             counts,
@@ -1179,6 +1235,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     if report.window.is_some() {
                         node.report = report.window;
                     }
+                    for warning in report.warnings {
+                        let known: usize = node.warnings.iter().map(String::len).sum();
+                        let fits = known + warning.len() <= MAX_WARNINGS;
+                        if fits && !node.warnings.contains(&warning) {
+                            // They are long, and this is what one has to know first.
+                            tracing::warn!("{} ({}): {warning}", node.id, node.addr);
+                            node.warnings.push(warning);
+                        }
+                    }
                     if let Some(e) = report.error {
                         node.invalid |= report.invalid && node.error.is_none();
                         node.fail(e);
@@ -1301,6 +1366,29 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 }
 
+fn sending_secs(node: &NodeOutcome) -> f64 {
+    node.result.duration_secs
+}
+
+/// How long it took to send a limited number of requests, in seconds.
+///
+/// The time of a node lasts until its own next request would have been due. At
+/// its part of the rate, that is later than the next one of all nodes. On
+/// average, their times are as long as this number of requests takes at the
+/// whole rate. But a node can be behind the others, and it sent its last request
+/// one interval before the end of its time.
+fn time_to_send_all(nodes: &[NodeOutcome]) -> f64 {
+    let rate: f64 = nodes.iter().map(|n| n.target_rps).sum();
+    let weighted = nodes.iter().map(|n| sending_secs(n) * n.target_rps);
+    let average = weighted.sum::<f64>() / rate;
+    let last_sent = nodes.iter().map(|n| match n.target_rps > 0.0 {
+        true => sending_secs(n) - n.target_rps.recip(),
+        false => sending_secs(n),
+    });
+    // Without a rate, the average is not a number and does not count.
+    last_sent.fold(average, f64::max)
+}
+
 /// What is known about a node that did not deliver its result.
 fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
     let histograms = match &report.warmup {
@@ -1329,6 +1417,15 @@ async fn within<T>(
     tokio::time::timeout(limit, answer)
         .await
         .unwrap_or_else(|_| Err(NodeError::NoAnswer(format!("no answer within {limit:?}"))))
+}
+
+/// The time that the runtime goes by.
+struct RuntimeClock;
+
+impl Clock for RuntimeClock {
+    fn now(&self) -> std::time::Instant {
+        Instant::now().into_std()
+    }
 }
 
 /// What the leader's rate controller has to expect.
@@ -1374,6 +1471,42 @@ mod tests {
         report.warmup = None;
         let result = last_known_result(&report, Duration::ZERO);
         assert_eq!(result.histograms.response_time.len(), 100);
+    }
+
+    #[test]
+    fn a_few_requests_take_as_long_as_on_one_node() {
+        let time = |nodes: &[(f64, f64)]| {
+            let nodes = nodes
+                .iter()
+                .map(|&(duration_secs, target_rps)| NodeOutcome {
+                    id: NodeId("a".into()),
+                    addr: "a:1".into(),
+                    status: NodeStatus::Completed,
+                    error: None,
+                    warnings: Vec::new(),
+                    target_rps,
+                    result: NodeResult {
+                        duration_secs,
+                        ..Default::default()
+                    },
+                });
+            time_to_send_all(&nodes.collect::<Vec<_>>())
+        };
+        let near = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() < 1e-6, "{actual}, not {expected}");
+        };
+        near(time(&[(0.75, 4.0)]), 0.75);
+        // Two requests at 0.5 rps, and five at 1 rps. All agents begin at once.
+        let sixth = 1.0 / 6.0;
+        near(time(&[(6.0, sixth), (6.0, sixth), (0.0, sixth)]), 4.0);
+        let third = 1.0 / 3.0;
+        near(time(&[(6.0, third), (6.0, third), (3.0, third)]), 5.0);
+        // 60 and 20 requests at different rates.
+        near(time(&[(2.0, 30.0), (2.0, 10.0)]), 2.0);
+        // One was behind, and one was lost before it had sent anything.
+        near(time(&[(9.0, 10.0), (3.0, 10.0), (0.0, 10.0)]), 8.9);
+        // Paused after the last request.
+        near(time(&[(5.0, 0.0), (4.0, 0.0)]), 5.0);
     }
 
     #[test]

@@ -279,6 +279,11 @@ pub fn lock(path: &Path) -> Result<File, Error> {
         .truncate(false)
         .mode(FOR_ITS_OWNER)
         .open(&path)
+        // The umask can have taken something from that.
+        .and_then(|lock| {
+            lock.set_permissions(Permissions::from_mode(FOR_ITS_OWNER))?;
+            Ok(lock)
+        })
         .map_err(Error::io(&path))?;
     lock.lock().map_err(Error::io(&path))?;
     Ok(lock)
@@ -390,6 +395,13 @@ pub fn quoted(path: &Path) -> String {
         true => path,
         false => format!("'{}'", path.replace('\'', r"'\''")),
     }
+}
+
+/// Where the last content of a file is kept.
+pub(crate) fn old(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    name.into()
 }
 
 /// The directory in which something is.

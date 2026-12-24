@@ -569,7 +569,16 @@ fn what_cannot_work_is_said_at_the_start() {
     ] {
         let error = files.server(Kind::Agent, now()).err().unwrap().to_string();
         assert!(error.contains(file) && error.contains(reason), "{error}");
+        // No command puts files with these names in their places.
+        assert!(!error.contains("interrupted"), "{error}");
     }
+    // But these.
+    let key = std::fs::read(&good.key).unwrap();
+    std::fs::copy(other.dir.key(Kind::Agent), &good.key).unwrap();
+    let error = good.server(Kind::Agent, now()).err().unwrap().to_string();
+    let remedy = "If 'netanvil-cli certs install' or 'certs renew' was interrupted, do that again";
+    assert!(error.contains(remedy), "{error}");
+    std::fs::write(&good.key, key).unwrap();
 
     // Services would not let a client in that does not say who it is.
     for (marks, usages, reason) in [

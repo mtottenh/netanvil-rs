@@ -401,8 +401,21 @@ fn or_go_on(error: Error, dir: &Dir, now: SystemTime, directory: &str) -> anyhow
     )
 }
 
-/// Services read their certificates when they start.
-const START_AGAIN: &str = "What runs with an old certificate has to be started again.\n";
+/// What is left to do when certificates of these kinds were replaced.
+fn start_again(dir: &Dir, kinds: &[Kind]) -> String {
+    let old = kinds.iter().map(|kind| dir.old_key(*kind));
+    let old = old.filter(|key| files::exists(key).unwrap_or(false));
+    let old: Vec<_> = old.map(|key| quoted(&key)).collect();
+    // Services read them when they start.
+    let mut said = String::from("What runs with an old certificate has to be started again.");
+    if !old.is_empty() {
+        said += &format!(
+            " After that, delete the old keys, as each is good until its certificate ends:\n  rm {}",
+            old.join(" ")
+        );
+    }
+    said + "\n"
+}
 
 /// The next certificates of this machine.
 fn renew(
@@ -413,12 +426,13 @@ fn renew(
     directory: &str,
 ) -> Result<String> {
     // What the CA of this machine has signed, and what is left to do for others.
-    let (mut signed, mut requests) = (String::new(), Vec::new());
+    let (mut signed, mut summaries, mut requests) = (Vec::new(), String::new(), Vec::new());
     let mut one = |kind| -> Result<()> {
         if let Some(ca) = dir.ca_of(kind)? {
             let details = dir.renew_here(&ca, kind, lifetime, now);
             let details = details.map_err(|e| or_go_on(e, dir, now, directory))?;
-            signed += &summary(&details, when_the_ca_ends(&details, &ca));
+            signed.push(kind);
+            summaries += &summary(&details, when_the_ca_ends(&details, &ca));
             return Ok(());
         }
         ensure!(
@@ -433,7 +447,8 @@ fn renew(
     let mut kinds = KINDS.into_iter().filter(|kind| kinds.contains(kind));
     let result = kinds.try_for_each(&mut one);
     if !signed.is_empty() {
-        requests.insert(0, signed + START_AGAIN);
+        summaries += &start_again(dir, &signed);
+        requests.insert(0, summaries);
     }
     let said = requests.join("\n");
     if let Err(error) = result {
@@ -549,7 +564,7 @@ fn install(
     delivery.install()?;
     let next = match is_first {
         true => format!("{}\n", how_to_use(dir, kind, directory)),
-        false => START_AGAIN.into(),
+        false => start_again(dir, &[kind]),
     };
     Ok(format!(
         "The certificate is {}. {next}",

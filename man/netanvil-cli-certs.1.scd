@@ -100,7 +100,8 @@ another service can pose as this service at its address, but cannot use any othe
 	Ask for the next certificate before the present one ends. This is the same as
 	*request* with the addresses of the present certificate. If the CA is on this
 	machine, as in a try-out, it signs at once, and the result is put in its place.
-	See *RENEWAL*.
+	A request that waits already is used. If this is interrupted, do it again. See
+	*RENEWAL*.
 
 *list*
 	Show the certificates of this machine, and the fingerprints of the CAs that it
@@ -194,7 +195,9 @@ After a try-out with *init* alone, the CA is on the same machine. Then this is a
 	netanvil-cli certs renew agent server leader operator
 
 Services read their certificates when they start, so restart them. That includes
-*netanvil-cli-leader-server*(1) if it is about the certificate for its agents.
+*netanvil-cli-leader-server*(1) if it is about the certificate for its agents. After
+that, delete the old key, such as _leader.key.old_: nobody needs it any more, but it is
+good until its certificate ends.
 
 If an agent or a server gets another address, use *request* with all of its addresses
 instead of *renew*. The rest is the same.
@@ -227,9 +230,9 @@ _agent.csr_, _server.csr_, _leader.csr_, _operator.csr_, _signal.csr_, _metrics.
 	Requests made with *request*. They are not secret, and not needed any more
 	when the certificate is there.
 
-_agent.new.key_, _agent.new.csr_ and so on
-	The key for the next certificate and the request for it, until *install* puts
-	both in their places.
+_agent.new.key_, _agent.new.csr_, _agent.new.crt_ and so on
+	The key for the next certificate, the request for it, and the certificate if
+	that was signed on this machine, until *install* puts them in their places.
 
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its
@@ -241,10 +244,11 @@ _crl.pem_
 	The list of the CA, see *LIFETIMES*.
 
 _ca.crt.old_, _agent.crt.old_, _agent.key.old_ and so on
-	What *install* or *renew* has replaced last. Nothing uses it any more.
+	What *install* or *renew* has replaced last. Nothing uses it any more. Delete
+	the keys, see *RENEWAL*.
 
 _certs.lock_
-	Is empty. While one command replaces something, others wait.
+	Is empty. While one command adds or replaces something, others wait.
 
 _.netanvil-new-\*_
 	What is not finished yet. It can be left over if a command was killed: here,
@@ -254,10 +258,12 @@ _.netanvil-new-\*_
 New files belong to the user who runs the command, so do this as the user of the
 service or the client. A service does not start if others can read its key, or change
 its certificate, that of the CA, or the directory. If one of the files is a symbolic
-link, that also applies to the directory where it leads. A key that belongs to root may
-be readable for a group, so that it can be shared with the user of a service, and then
-the next one is for the same group. All can read the certificates that *install*
-writes, as they are not secret.
+link, that also applies to the directory where it leads. The directories above these are
+not checked: whoever can write into one of them can replace what is below it, and it is
+up to the administrator of the machine who that is. A key that belongs to root may be
+readable for a group, so that it can be shared with the user of a service, and then the
+next one is for the same group. All can read the certificates that *install* writes, as
+they are not secret.
 
 # USE WITH OTHER PROGRAMS
 

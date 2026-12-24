@@ -20,6 +20,19 @@
 # Whoever uses the leader needs a certificate as well, for example for an operator.
 # There is no public image: build one with netanvil-cli in it. It needs io_uring, which
 # the seccomp profile RuntimeDefault may forbid.
+#
+# The certificate that the leader shows its agents ends after 90 days, and those of the
+# agents and of the API after 365 days. Get the next one before that, and replace the
+# secret. It is read when a program starts, so do this between two tests:
+#
+#   netanvil-cli certs renew leader --certs leader
+#   netanvil-cli certs sign leader/leader.new.csr --as leader --name leader --certs cluster
+#   netanvil-cli certs install leader/leader.new.crt cluster/ca.crt --certs leader
+#   kubectl create secret generic netanvil-leader --from-file cluster/ca.crt \
+#     --from-file leader/leader.crt --from-file leader/leader.key \
+#     --from-file leader/server.crt --from-file leader/server.key \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl rollout restart deployment/leader
 
 apiVersion: v1
 kind: Service

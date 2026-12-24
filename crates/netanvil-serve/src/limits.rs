@@ -337,6 +337,26 @@ mod tests {
         assert!(!admit(OPERATOR).1);
     }
 
+    /// Others are not to blame for its limit.
+    #[test]
+    fn an_address_with_too_many_only_makes_room_for_itself() {
+        let limits = small();
+        // Which one goes is random.
+        for _ in 0..50 {
+            let connections = Connections::default();
+            let admit = |ip: &str, comes_first| {
+                let slot = connections.admit(ip.parse().unwrap(), &limits);
+                assert!(slot.place.prove(comes_first, &limits), "{ip}");
+                slot
+            };
+            let own = [(); 2].map(|()| admit("192.0.2.1", METRICS));
+            let other = admit("192.0.2.2", METRICS);
+            let operator = admit("192.0.2.1", OPERATOR);
+            assert!(is_open(&operator) && is_open(&other));
+            assert_eq!(own.iter().filter(|slot| is_open(slot)).count(), 1);
+        }
+    }
+
     /// Each request asks for the place that the handshake has got already.
     #[test]
     fn a_connection_takes_one_place() {

@@ -418,6 +418,9 @@ datagrams are ignored; if nothing else arrives until the timeout, the error says
 why they were not accepted.
 Response codes other than NOERROR and NXDOMAIN, such as SERVFAIL and REFUSED,
 count as errors. Truncated responses are requested again over TCP.
+Each takes a connection and a local port of its own, which cannot be used again
+for a minute. If they run out, the requests fail as errors of the client; use
+more target addresses or a lower rate.
 
 # REDIS OPTIONS
 

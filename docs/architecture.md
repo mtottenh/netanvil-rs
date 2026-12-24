@@ -682,6 +682,15 @@ leaders. It refuses a CA that `init` has made, because its list of revoked
 certificates and the copies of all signed ones would be missing in the new
 directory.
 
+**Login.** With the crate `netanvil-login`, people and programs prove who they are
+and get a certificate for a short time. No service uses it yet. A `Method` only
+finds out who somebody is, such as the owner of an SSH key, and its types have no
+words for what they may do. The `Issuer` does the rest in the same way for all
+methods: it looks for the proof in the list of users and takes name, role and end
+date from there. If a login cannot be recorded, there is no certificate. The CA for
+these certificates is not that of the cluster, and agents do not trust it. So its
+key can be on a machine that many people reach.
+
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what
 is gained on a private network. If it were refused, the way out would be the flag
@@ -1082,6 +1091,8 @@ netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, authenticate and limit clients.
 netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
                         requests, lifetimes, files.
+netanvil-login          Login at a leader: list of users, proofs of identity behind
+                        a trait, certificates for a short time. Not used yet.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).
@@ -1103,6 +1114,7 @@ topology ── core, http, test-servers
            └─────── proto
 core, protocol crates, plugin crates, events ── runner
 serve ── certs
+certs, serve ── login
 core, proto, serve ── api
 runner, api, proto, serve ── agent
 core, metrics, proto, serve ── distributed
@@ -1132,6 +1144,8 @@ layer:
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`
 - New transport between leader and agents → `impl NodeClient`
+- Another proof of identity at login → `impl Method` for the leader and
+  `impl Prover` for the client. It says who somebody is, never what they may do
 
 ## Design decisions
 

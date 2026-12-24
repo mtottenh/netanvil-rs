@@ -14,6 +14,8 @@ const SPAN: Duration = Duration::from_secs(600);
 pub struct RateHistory {
     /// End of the interval and rate applied during it.
     windows: VecDeque<(Instant, f64)>,
+    /// What the metrics show was not caused by rates before this time.
+    start: Option<Instant>,
 }
 
 impl RateHistory {
@@ -26,21 +28,26 @@ impl RateHistory {
 
     /// The rate applied right after `delay` before `now`, or the oldest known.
     pub fn rate_before(&self, now: Instant, delay: Duration) -> Option<f64> {
-        self.windows
+        let mut windows = self
+            .windows
             .iter()
+            .skip_while(|(end, _)| self.start.is_some_and(|start| *end <= start));
+        let latest = windows.clone().last();
+        windows
             .find(|(end, _)| now.saturating_duration_since(*end) < delay)
-            .or(self.windows.back())
+            .or(latest)
             .map(|(_, rate)| *rate)
     }
 
-    /// When a rate above `limit` was last applied.
+    /// When a rate above `limit` was last applied, also before the start.
     pub fn last_above(&self, limit: f64) -> Option<Instant> {
         let last = self.windows.iter().rfind(|(_, rate)| *rate > limit);
         last.map(|(end, _)| *end)
     }
 
-    pub fn clear(&mut self) {
-        self.windows.clear();
+    /// The metrics are only going to show what happens after `now`.
+    pub fn start_over(&mut self, now: Instant) {
+        self.start = Some(now);
     }
 }
 
@@ -69,5 +76,13 @@ mod tests {
         assert_eq!(history.last_above(5.0), None);
         assert_eq!(history.last_above(4.5), Some(start + secs(15)));
         assert_eq!(history.last_above(1.5), Some(start + secs(18)));
+
+        history.start_over(start + secs(18));
+        assert_eq!(history.rate_before(start + secs(18), secs(100)), None);
+        assert_eq!(history.last_above(4.5), Some(start + secs(15)));
+        history.record(start + secs(21), 7.0);
+        let now = start + secs(21);
+        assert_eq!(history.rate_before(now, secs(100)), Some(7.0));
+        assert_eq!(history.rate_before(now, secs(0)), Some(7.0));
     }
 }

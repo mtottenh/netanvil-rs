@@ -1050,6 +1050,50 @@ fn an_overload_that_goes_on_after_a_command_is_cut_as_soon_as_after_a_cut() {
     }
 }
 
+/// The wait for the old requests must not cover up what happens to the new ones,
+/// however slow those get.
+#[test]
+fn a_target_that_collapses_after_a_command_gets_a_cut() {
+    for kind in ["threshold", "setpoint"] {
+        for (name, command) in COMMANDS {
+            for (dt, part) in INTERVALS.iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+                for healthy in [0, 1, 2, 4, 8] {
+                    let case = format!("{kind}, {name}, {part} of {dt} s, {healthy} windows");
+                    let mut sim = Loop::new(limited(kind), dt, 100.0 * dt);
+                    set_max(&mut sim, 400.0);
+                    let mut queue = Queue::new(5.0);
+                    sim.run_with_command(part, &mut queue, 500.0, |sim| command(sim, 200.0));
+                    let healthy = f64::from(healthy) * dt;
+                    sim.run(healthy, |_, rate, dt| queue.step(rate, 500.0, dt));
+                    let rate = sim.rate();
+                    assert!(rate >= 200.0, "{case}: {rate:.0} before the collapse");
+                    // As after a cut. A setpoint relies on several short windows.
+                    let windows = match (kind, dt) {
+                        ("setpoint", 1.0) => 4.0,
+                        _ => 2.0,
+                    };
+                    let run = sim.run(windows * dt, |_, rate, dt| queue.step(rate, 10.0, dt));
+                    assert!(sim.rate() < rate, "{case}: {run:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_second_short_hold_does_not_hide_the_rate_before_the_first() {
+    for (dt, part) in INTERVALS.iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+        let mut sim = Loop::new(limited("threshold"), dt, 100.0 * dt);
+        let mut queue = Queue::new(5.0);
+        sim.run_with_command(part, &mut queue, 500.0, |sim| {
+            hold_and_release(sim, 200.0);
+            hold_and_release(sim, 195.0)
+        });
+        let run = sim.run(8.0 * dt, |_, rate, dt| queue.step(rate, 500.0, dt));
+        assert!(lowest(&run) >= 195.0, "{part} of {dt} s: {run:?}");
+    }
+}
+
 #[test]
 fn commands_that_hardly_change_the_rate_do_not_put_off_a_cut() {
     for kind in ["threshold", "setpoint"] {

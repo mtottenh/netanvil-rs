@@ -322,10 +322,18 @@ const SECRET_OPTIONS: [&str; 8] = [
 
 /// clap repeats a value that is wrong, and errors end up in logs.
 fn hide_secret(error: &mut clap::Error) {
-    use clap::error::{ContextKind, ContextValue};
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
     let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
         return;
     };
+    // The rest of a value without quotes, as in `--header Authorization: Bearer x`.
+    if error.kind() == ErrorKind::UnknownArgument && !option.starts_with('-') {
+        error.insert(ContextKind::InvalidArg, ContextValue::String("...".into()));
+        let tip = "a value that contains a space needs quotes around it";
+        let tips = ContextValue::StyledStrs(vec![tip.into()]);
+        error.insert(ContextKind::Suggested, tips);
+        return;
+    }
     // For example `--header <HEADER>`.
     let name = option.split([' ', '=']).next().unwrap_or_default();
     if SECRET_OPTIONS.contains(&name) && error.get(ContextKind::InvalidValue).is_some() {

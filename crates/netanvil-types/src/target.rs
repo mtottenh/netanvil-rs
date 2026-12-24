@@ -145,8 +145,11 @@ pub(crate) fn public_part(url: &str) -> Option<(&str, bool)> {
         _ => (&rest[..end], "0"),
     };
     let is_name = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
-    let is_address =
-        host.parse::<std::net::Ipv6Addr>().is_ok() || host.starts_with('[') && host.ends_with(']');
+    let in_brackets = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    let is_address = in_brackets
+        .unwrap_or(host)
+        .parse::<std::net::Ipv6Addr>()
+        .is_ok();
     let is_host = !host.is_empty() && host.chars().all(is_name) || is_address;
     let is_port = port.parse::<u16>().is_ok();
     (is_host && is_port).then(|| (&url[..start + end], matches!(&rest[end..], "" | "/")))

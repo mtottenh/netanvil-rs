@@ -1460,10 +1460,21 @@ fn a_wrong_value_is_only_repeated_if_it_cannot_be_secret() {
             format!("leader-server --workers me:{secret}@a:1"),
             "'...' for '--workers",
         ),
+        // Without the quotes that these need.
+        (format!("{test} --header X: {secret}"), "needs quotes"),
+        (
+            format!("leader --url http://a/ --workers a:1, me:{secret}@b:1"),
+            "needs quotes",
+        ),
+        (format!("{test} --urk {secret}"), "'--urk'"),
         (format!("{test} --payload-hex {secret}"), "invalid hex"),
         (
             format!("test --url htps://a/?key={secret}"),
             "invalid target: ",
+        ),
+        (
+            format!("test --url http://[{secret}]/"),
+            "invalid http target",
         ),
         (
             format!("test --url http://a:x/?key={secret}"),

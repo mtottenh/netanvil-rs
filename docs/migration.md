@@ -157,6 +157,10 @@ payload and size are errors, as such a test would transfer nothing.
 HTTP methods in lower case, such as `--method get`, are errors. They were sent as
 they are, and `get` is not `GET` for a server.
 
+Over HTTP/1.1, a request without a body has no `Content-Length: 0` any more, except
+for `POST`, `PUT` and `PATCH`. Over HTTP/2, `OPTIONS`, `TRACE` and methods of your
+own still carry it.
+
 ### Plugins
 
 - **Plugins have limits**: 10 seconds to load, 1 second for each call and 128 MiB of
@@ -174,6 +178,20 @@ they are, and `get` is not `GET` for a server.
 - **A request that a plugin cannot generate is not sent.** It used to be replaced by
   another one, or took default values for fields of the wrong type. Now it is a
   generator error, which counts as failed for `--require`.
+- **What a plugin gets wrong is an error, not ignored.** That is a field that does not
+  exist, such as `header` for `headers`, in a request, in `response_config()`, and in
+  the configuration of a hybrid plugin. A `url`, and every URL pattern of a hybrid
+  plugin, has to begin with `http://` or `https://`. The message names the field,
+  and in `headers` also the header or the entry.
+- **A list with a gap is an error in Lua**, such as `{ a, nil, b }`, which an
+  expression like `cond and x or nil` in the middle of a list gives. It used to end
+  at the gap. This applies to lists of headers, of `args` of Redis and of URL
+  patterns. Add entries with `table.insert` instead.
+- A Rhai plugin that defines `generate`, `init`, `update_targets`, `on_response` or
+  `response_config` only with another number of parameters no longer loads. Such a
+  function was never called.
+- `headers` can also be a map, such as `{ ["X-User"] = "1" }`. Requests with such a
+  table were sent without these headers.
 - `weight` in hybrid plugins has an effect. All patterns were used equally often.
 - A plugin that does not stop costs the test its success, but no longer its result:
   see `stuck_threads`.
@@ -216,6 +234,31 @@ they are, and `get` is not `GET` for a server.
     any number is accepted.
 - Leader and agents have to be of the same release.
 
+### Control APIs
+
+The API of an agent, of `test --api-port` and of the leader daemon now agree in what
+they accept and refuse, see [Control API](architecture.md#control-api).
+
+| Request | Before | Now |
+|---|---|---|
+| A change of a test that waits for its last requests: `PUT /hold`, `PUT /rate`, `DELETE /hold`, `PUT /targets`, `PUT /headers`, `PUT /signal` | 200, without effect | 409 |
+| `GET` and `PUT /controller` during that time | 500 after a moment | 409 |
+| `GET /status` during that time | `running` | `draining` |
+| `GET /status` before the first control interval is over | An empty state | `running`, or `starting` while an agent prepares the test |
+| The first `POST /stop` to an agent during that time | Ended the test at once, without waiting | No effect, only a second one ends the test at once. That is also so with `test --api-port` |
+| `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
+| `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
+| The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
+| A method that a path does not have | 405 without a body | 405 with the reason as JSON |
+
+A script that waits for the end of a test with `GET /status` should go on waiting
+while the state is `starting`, `running` or `draining`, and not wait for `completed`:
+an agent shows that for only 5 seconds, and not after a test that has failed. `GET
+/test/result` of an agent answers 404 until the test is over, and has the result as
+soon as the state is no longer `draining`. With `test --api-port`, there is no answer
+any more when the test is over. Messages about missing fields of a body have other
+words.
+
 ### Programs that use the Rust crates
 
 **Configured headers are no longer in `HttpRequestSpec::headers`.** This compiles
@@ -237,3 +280,8 @@ These no longer compile:
 - How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.
+- `ControlServer::new` makes the channel for commands itself, and also returns a
+  `TestSide`: what the test has to be given. The test has to call its `on_drain`.
+- `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
+  is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
+  `netanvil_api::control`.

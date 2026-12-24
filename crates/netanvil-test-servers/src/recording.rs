@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A running server and the requests it has seen, in order of arrival.
 #[derive(Clone)]
@@ -113,22 +113,27 @@ pub fn tcp_echo() -> Recording {
 /// Answers every request with an empty 200 and records
 /// `METHOD /path HTTP/1.1` followed by a space and the body, if any.
 pub fn http() -> Recording {
-    http_server(false, "")
+    http_server(false, "", Duration::ZERO)
+}
+
+/// Like [`http`], but every answer takes this long.
+pub fn http_after(delay: Duration) -> Recording {
+    http_server(false, "", delay)
 }
 
 /// Like [`http`], but records the headers too, except for `host`, as sorted
 /// `name: value` lines in lower case after the request line.
 pub fn http_with_headers() -> Recording {
-    http_server(true, "")
+    http_server(true, "", Duration::ZERO)
 }
 
 /// Like [`http_with_headers`], and every answer carries the header line
 /// `header`, for example `x-session-token: abc`.
 pub fn http_issuing(header: &str) -> Recording {
-    http_server(true, &format!("{header}\r\n"))
+    http_server(true, &format!("{header}\r\n"), Duration::ZERO)
 }
 
-fn http_server(keep_headers: bool, answer_headers: &str) -> Recording {
+fn http_server(keep_headers: bool, answer_headers: &str, delay: Duration) -> Recording {
     let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n{answer_headers}\r\n");
     serve_tcp(loopback(), move |recording, stream| {
         let mut writer = stream.try_clone()?;
@@ -164,6 +169,7 @@ fn http_server(keep_headers: bool, answer_headers: &str) -> Recording {
                 line.extend(body);
             }
             recording.record(line);
+            std::thread::sleep(delay);
             writer.write_all(answer.as_bytes())?;
         }
     })

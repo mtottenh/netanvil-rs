@@ -41,6 +41,10 @@ for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
 `generate()` function must return a table matching the detected protocol (see
 [Multi-Protocol Plugins](#multi-protocol-plugins) below).
 
+CI runs the Lua and Rhai scripts of this document, and builds its WASM example
+from the files it shows. It does not run the JavaScript blocks, or those that are
+only fragments.
+
 ---
 
 ## Write Your First Plugin
@@ -85,13 +89,13 @@ function generate(ctx)
     local user = ctx.request_id % 1000
     local item = ctx.request_id % 50
 
-    local headers = { { "X-User", "user-" .. user } }
+    local headers = { ["X-User"] = "user-" .. user }
     if token then
-        table.insert(headers, { "Authorization", "Bearer " .. token })
+        headers["Authorization"] = "Bearer " .. token
     end
 
     if ctx.request_id % 10 == 9 then
-        table.insert(headers, { "Content-Type", "application/json" })
+        headers["Content-Type"] = "application/json"
         return {
             method = "POST",
             url = base .. "/orders",
@@ -129,18 +133,20 @@ netanvil-cli test --url http://your-server:8080 --plugin shop.lua --rps 500 --du
 
 Three mistakes that are easy to make:
 
-1. **Headers as a map.** `headers = { ["X-User"] = "1" }` sends *no* headers, and
-   nothing says so. It has to be a list of pairs: `{ { "X-User", "1" } }`.
-   (Headers that `on_response` receives are a map, by name in lower case.)
-2. **`require`, `io`, `os.getenv`.** Scripts reach
-   [nothing outside of themselves](#limits-and-access). The test does not start:
-   `attempt to call global 'require' (a nil value)`. Build JSON with
-   `string.format`, and put data into the script.
-3. **The wrong shape.** `body` has to be a string, not a table
-   (`'body' must be a string`), and `url` has to be there (`missing 'url'`) and
-   be complete: `base .. "/items"`, not `"/items"`, which fails only when the
-   request is sent, as a client-side failure. What `generate` cannot produce is
-   [counted and logged](#errors), not sent.
+1. **`require`, `io`, `os.getenv`.** Scripts reach
+   [nothing outside of themselves](#limits-and-access):
+   `attempt to call global 'require' (a nil value)`, or for `os.getenv`, since
+   `os` has a few functions, `attempt to call field 'getenv' (a nil value)`.
+   At the top of a script this stops the test from starting; in `generate` it
+   fails every request. Build JSON with `string.format`, and put data into the
+   script.
+2. **The wrong shape.** `body` has to be a string, not a table
+   (`'body' must be a string`), and a misspelled field, such as `header`, is an
+   error too (`unknown field 'header'`).
+3. **A URL without its server.** `url` has to be there (`missing 'url'`) and be
+   complete: `base .. "/items"`, not `"/items"`
+   (`'url' has to begin with http:// or https://`). What `generate` cannot
+   produce is [counted and logged](#errors), not sent.
 
 To run it on [agents](#distributed-mode), use `leader` with the same options. The
 script only has to exist where the leader runs, but the URL has to be reachable
@@ -505,10 +511,22 @@ that returns DNS tables will not work if `--url` is `http://...`.
 return {
     method = "GET",                     -- HTTP method (default: "GET")
     url = "http://example.com/path",    -- full URL (required)
-    headers = {{"Key", "Value"}},       -- list of {key, value} pairs (optional)
+    headers = { ["Key"] = "Value" },    -- names and values (optional)
     body = nil,                         -- string or nil (optional)
 }
 ```
+
+`headers` can be written in two ways, in all the languages:
+
+- A map from names to values: `{ ["X-User"] = "1" }` in Lua, `#{ "X-User": "1" }`
+  in Rhai, `{ "X-User": "1" }` in JavaScript. The headers are sent sorted by name.
+- A list of pairs, `{ { "X-User", "1" } }`, or `[["X-User", "1"]]` in Rhai and
+  JavaScript, which keeps their order and can name a header twice.
+
+Numbers are converted to strings in Lua and JavaScript; Rhai needs strings, so
+write `"" + n`. A table that mixes both forms, or has a value that is not a
+string or number, is an error that names the field, as is a field that the
+protocol of the run does not have.
 
 **DNS:**
 ```lua fragment

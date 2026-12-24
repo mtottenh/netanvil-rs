@@ -40,6 +40,12 @@ for development, but production performance requires Linux).
 compio is thread-per-core: each I/O worker runs its own event loop on a pinned
 core. Tasks are `!Send`, so per-core state uses `Rc<RefCell<...>>` instead of
 `Arc<Mutex<...>>`. Cross-core communication goes through `flume` channels.
+A worker must not use compio's own pool of blocking threads (`spawn_blocking`,
+files, `ToSocketAddrsAsync`): its driver can miss that such a call has finished,
+and then sleeps until something else happens. A channel always wakes the worker.
+In a debug build the workers have no such threads, and compio panics when it wants
+one, so the tests find any use. A release build keeps them for old kernels, on
+which compio needs them for operations that io_uring does not have there.
 
 For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
 on compio sockets. It opens and pools the connections itself: that way each
@@ -48,7 +54,9 @@ took and which of them failed, and connection limits and policies are exact. TLS
 is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
 nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
 certificates and trusted roots are loaded once, when the test is prepared.
-Requests that need the same host name at the same time share one lookup. HTTP/1.1 connections carry one request at a time and are reused most
+Requests that need the same host name at the same time share one lookup, which
+runs on a thread of the executor's own and reports back through a `flume`
+channel. HTTP/1.1 connections carry one request at a time and are reused most
 recently used first. All HTTP/2 requests of a core to one target share one
 connection.
 
@@ -720,8 +728,8 @@ during a local test. Exposes live metrics, mid-test rate changes, target/header 
 injection.
 
 **Agent server** (`netanvil-agent`) — started with `netanvil-cli agent`. A long-lived process
-that accepts tests from a distributed leader or a manual operator. Same
-endpoints, plus `POST /test/start` and `POST /stop` for operators and
+that accepts tests from a distributed leader or a manual operator. The same
+endpoints, plus `GET /info`, `POST /test/start` and `GET /test/result` for operators and
 `POST /cluster/...` for leaders (see [Distributed testing](#distributed-testing)).
 `POST /test/start` answers once the test is running: 400 with the reason if the
 configuration cannot run on this node or its plugin asks for more than the
@@ -732,10 +740,35 @@ abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
 
-Key endpoints: `GET /metrics`, `GET /metrics/prometheus`, `PUT /rate`,
-`PUT /targets`, `PUT /headers`, `PUT /signal`, `GET /info`, `GET /status`.
-Rates sent to `PUT /rate` and `PUT /hold` must be 0, which pauses the load, or
-within the limits that apply to a test configuration.
+The endpoints for a running test are written once, in `netanvil_api::control`. Each
+server only says which test they are about (`trait Controls`), so they behave the
+same in both:
+
+| Endpoint | Effect |
+|----------|--------|
+| `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running` from the start, `draining` while it waits for its last requests, then `completed`. An agent that prepares a test shows `starting`, and one without a test an empty state |
+| `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
+| `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
+| `PUT /targets`, `PUT /headers` | Replace all of them |
+| `PUT /signal` | Give the controller an external signal |
+| `POST /stop` | End the test |
+
+- 400: the body is wrong. Rates, targets and headers have to be ones that the test
+  could have started with.
+- 409: there is no test, or it sends no more requests. That includes the time in which
+  it waits for its last ones: a change would have no effect. An agent also refuses to
+  change the test of a leader; it can still be looked at and stopped.
+- `POST /stop` lets the test wait for its requests in flight. A second one ends it at
+  once. It takes two even if the test has come to its end by itself: a client does not
+  know whether its first one arrives just before the end or just after, and in both
+  cases the test has to have the same result.
+
+The endpoints of a leader daemon are about one of many tests and have an ID in their
+path, so they have handlers of their own: 404 if there is no such test, 409 if it is
+not running or generates no more load. The bodies are the same, and so is the form of a refusal in all services:
+`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
+with 413, if possible after the client has sent it, because many clients only look at
+the answer then.
 Who may use them, and from where, is described under [Security](#security).
 
 The API and test engine communicate through `Arc<Mutex<SharedState>>`. The
@@ -807,13 +840,46 @@ not trust each other.
 and the leader that of the agent, including its name. Without `--trusted-san`
 every certificate of the CA gives control, so an agent that was taken over could
 control the others, unless its certificate is for servers only (extended key
-usage), like those of `scripts/gen-certs.sh`. The agent warns about that. The API
-of the leader is new in this respect and requires `--api-trusted-san`.
+usage), like those of `netanvil-cli certs` and `scripts/gen-certs.sh`. The agent
+warns about that. The API of the leader is new in this respect and requires
+`--api-trusted-san`.
 
 A trusted name is compared with the host names (without regard to case) and IP
 addresses among the subject alternative names of the certificate. There are no
 wildcards. Names of other kinds, like e-mail addresses and URIs, do not count,
 because a CA may check them less strictly.
+
+**Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
+one machine. Every other machine makes its own key and sends a request, so that no
+key has to be copied. Only the public key and the addresses come from the request,
+and whoever signs it is shown both. What the certificate is good for, and for how
+long, follows from its kind, `agent` or `leader`, which has to be given then. This
+life can be shortened but not extended, because a certificate cannot be taken back.
+The CA of a try-out can only vouch for servers on its own machine: its certificate
+has name constraints, and as they are critical, a client that does not know them has
+to refuse it. New files are for their owner only and never replace others. The key
+of a CA is refused if others can read it. Each certificate also has a mark with its
+kind and name, such as `netanvil:leader:NAME`. The services do not look at it: what
+counts for them is described above.
+
+`init --ca` goes on with a CA from elsewhere. What that has signed before stays
+valid, and nothing here knows about it: agents without `--trusted-san` obey
+everybody who has a certificate of this CA that is not for servers only. The command
+says so, and recommends a new CA unless the old one has only signed for leaders and
+for agents, and the certificates of the agents say that they are for servers.
+`openssl x509 -noout -ext extendedKeyUsage -in agent.crt` shows it. `init --ca`
+refuses a CA that `init` has made, because its list of revoked certificates and the
+copies of all signed ones would be missing in the new directory.
+
+**Login.** With the crate `netanvil-login`, people and programs prove who they are
+and get a certificate for a short time. No service uses it yet. A `Method` only
+finds out who somebody is, such as the owner of an SSH key, and its types have no
+words for what they may do. The `Issuer` does the rest in the same way for all
+methods: it looks for the proof in the list of users and takes name, role and end
+date from there. If a login cannot be recorded, there is no certificate. A method can
+need several messages, but every login ends after 15 minutes. The CA for these
+certificates is not that of the cluster, and agents do not trust it. So its key can be
+on a machine that many people reach.
 
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what
@@ -1167,12 +1233,12 @@ rate, and its result would not tell that an agent had other targets or headers.
 `POST /stop` always works.
 
 A test that was stopped waits for its requests in flight until the drain timeout,
-which may be long, and so does one whose leader is gone. `POST /stop` during that time
-ends the test at once; the requests count as abandoned. A thread in a plugin call that
+which may be long, and so does one whose leader is gone. The second `POST /stop` ends
+the test at once; the requests count as abandoned. A thread in a plugin call that
 does not return gets another 5 seconds and the time limits of the plugin; then the test
 ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
-test` does the same when it is called for the second time. A leader only repeats a stop
-because it got no answer, so that never shortens the wait.
+test` does the same. A leader only repeats a stop because it got no answer, so that
+never shortens the wait.
 
 ## Test options
 
@@ -1290,6 +1356,10 @@ netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, authenticate and limit clients.
+netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
+                        requests, lifetimes, files.
+netanvil-login          Login at a leader: list of users, proofs of identity behind
+                        a trait, certificates for a short time. Not used yet.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits).
@@ -1311,6 +1381,8 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `types`, `topology`, `serve` | nothing |
 | `sampling`, `metrics`, `events` | `types` |
 | `proto` | `types`, `metrics` |
+| `certs` | `serve` |
+| `login` | `certs`, `serve` |
 | `net` | `types`, `sampling` |
 | `core` | `types`, `metrics`, `topology` |
 | `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
@@ -1322,7 +1394,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `api` | `types`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `proto`, `serve`, `api`, `runner`, `agent`, `distributed` |
+| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used
@@ -1332,12 +1404,14 @@ by a single crate: a second one that wants it has to add a row.
 |---|---|
 | `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
-| `flume` | `core`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
-| `rustls` | `http`, `serve`, `proto`, `cli` |
+| `rustls` | `http`, `serve`, `certs`, `proto`, `cli` |
+| `x509-parser` | `serve`, `certs` |
+| `ring`, `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 
@@ -1375,6 +1449,8 @@ layer:
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`
 - New transport between leader and agents → `impl NodeClient`
+- Another proof of identity at login → `impl Method` for the leader and
+  `impl Prover` for the client. It says who somebody is, never what they may do
 
 ## Design decisions
 

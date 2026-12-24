@@ -159,7 +159,7 @@ fn print_json(document: serde_json::Value) -> anyhow::Result<()> {
 }
 
 /// Unlike `print!`, this does not panic if nobody reads it.
-fn print(text: &str) -> anyhow::Result<()> {
+pub fn print(text: &str) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
     let written = stdout.write_all(text.as_bytes());
     written

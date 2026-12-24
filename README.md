@@ -182,6 +182,16 @@ be reached by several names, give all of them in one run. With `--new-ca` the
 script replaces everything, after which every machine needs new files; the old
 ones are kept in a subdirectory.
 
+`netanvil-cli certs` makes certificates, too, without the source and `openssl`.
+There, the key of an agent or a leader never leaves its machine. This makes
+everything for a try-out on one machine, and shows how to use it:
+
+```sh
+netanvil-cli certs init
+```
+
+See netanvil-cli-certs(1) for a cluster, and for going on with the CA of the script.
+
 Without TLS, everything in a test is readable on the way to the agents. That
 includes `Authorization` headers and Redis passwords for the target.
 

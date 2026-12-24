@@ -221,6 +221,39 @@ fn requests_are_written_as_specified() {
     });
 }
 
+/// As curl and browsers do. Some servers refuse a POST that does not say how
+/// long it is, and a GET has no use for it.
+#[test]
+fn an_empty_body_is_announced_only_where_one_belongs() {
+    let (seen_tx, seen) = channel();
+    let server = raw_server(move |_, mut stream| {
+        while let Some(head) = read_request(&stream) {
+            seen_tx.send(head.to_ascii_lowercase()).unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    block_on(async {
+        let executor = HttpExecutor::new();
+        for (method, announced) in [
+            (Method::GET, false),
+            (Method::HEAD, false),
+            (Method::DELETE, false),
+            (Method::OPTIONS, false),
+            (Method::POST, true),
+            (Method::PUT, true),
+            (Method::PATCH, true),
+        ] {
+            let spec = HttpRequestSpec {
+                method: method.clone(),
+                ..get(server.url())
+            };
+            assert_ok(&send(&executor, spec).await);
+            let head = seen.recv().unwrap();
+            assert_eq!(head.contains("content-length: 0\r\n"), announced, "{head}");
+        }
+    });
+}
+
 /// The same whether they are valid, and parsed only once, or not.
 #[test]
 fn configured_headers_follow_those_of_the_request() {
@@ -740,6 +773,37 @@ fn timing_covers_every_phase_of_a_new_connection_and_none_of_a_reused_one() {
             t.dns_lookup + t.tcp_connect + t.tls_handshake,
             Duration::ZERO
         );
+    });
+}
+
+/// compio's driver can miss that one of its threads has finished, and then sleeps
+/// although a request could go on. So nothing a request does may need them. Here
+/// there are none, and compio panics when it wants one.
+#[test]
+fn nothing_needs_the_threads_of_compio() {
+    let certs = Certs::new();
+    let plain = hello_server(None);
+    let tls = hello_server(Some(certs.server(&["http/1.1"])));
+    let mut options = compio::driver::ProactorBuilder::new();
+    options.thread_pool_limit(0);
+    let runtime = compio::runtime::RuntimeBuilder::new()
+        .with_proactor(options)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for policy in [ConnectionPolicy::KeepAlive, ConnectionPolicy::AlwaysNew] {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                connection_policy: policy,
+                tls: certs.client(),
+                ..Default::default()
+            });
+            for (scheme, server) in [("http", &plain), ("https", &tls)] {
+                let url = format!("{scheme}://localhost:{}/", server.addr.port());
+                for _ in 0..3 {
+                    assert_ok(&send(&executor, get(&url)).await);
+                }
+            }
+        }
     });
 }
 

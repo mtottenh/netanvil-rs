@@ -1050,6 +1050,114 @@ fn an_overload_that_goes_on_after_a_command_is_cut_as_soon_as_after_a_cut() {
     }
 }
 
+/// The wait for the old requests must not cover up what happens to the new ones,
+/// however slow those get.
+#[test]
+fn a_target_that_collapses_after_a_command_gets_a_cut() {
+    for kind in ["threshold", "setpoint"] {
+        for (name, command) in COMMANDS {
+            for (dt, part) in INTERVALS.iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+                for healthy in [0, 1, 2, 4, 8] {
+                    let case = format!("{kind}, {name}, {part} of {dt} s, {healthy} windows");
+                    let mut sim = Loop::new(limited(kind), dt, 100.0 * dt);
+                    set_max(&mut sim, 400.0);
+                    let mut queue = Queue::new(5.0);
+                    sim.run_with_command(part, &mut queue, 500.0, |sim| command(sim, 200.0));
+                    let healthy = f64::from(healthy) * dt;
+                    sim.run(healthy, |_, rate, dt| queue.step(rate, 500.0, dt));
+                    let rate = sim.rate();
+                    assert!(rate >= 200.0, "{case}: {rate:.0} before the collapse");
+                    // As after a cut. A setpoint relies on several short windows.
+                    let windows = match (kind, dt) {
+                        ("setpoint", 1.0) => 4.0,
+                        _ => 2.0,
+                    };
+                    let run = sim.run(windows * dt, |_, rate, dt| queue.step(rate, 10.0, dt));
+                    assert!(sim.rate() < rate, "{case}: {run:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The last requests from before the command are the slowest: they had the longest
+/// queue in front of them. Here they take less than 60 s, the longest that the
+/// controller waits for.
+#[test]
+fn a_queue_from_before_a_command_may_get_slower_until_it_is_gone() {
+    let mut failures = vec![];
+    for old in [1000.0, 2000.0, 3000.0, 5000.0] {
+        for (dt, part) in [1.0, 3.0].iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+            let mut config = limited("threshold");
+            config["Adaptive"]["initial_rps"] = json!(old);
+            let mut sim = Loop::new(config, dt, 100.0 * dt);
+            // When how many requests had been sent. 500 per second are served.
+            let mut sent = vec![(0.0, 0.0)];
+            let (mut now, mut arrived, mut served) = (0.0, 0.0_f64, 0.0_f64);
+            let step = dt / 100.0;
+            let mut slowest = 0.0_f64;
+            let mut rates = vec![];
+            for i in 0..1000 {
+                if i == (part * 100.0) as usize {
+                    set_max(&mut sim, 200.0);
+                }
+                now += step;
+                sim.clock.advance(Duration::from_secs_f64(step));
+                arrived += sim.rate() * step;
+                sent.push((now, arrived));
+                served = (served + 500.0 * step).min(arrived);
+                let last = sent.partition_point(|(_, n)| *n < served - 1e-9);
+                slowest = slowest.max((now - sent[last].0) * 1000.0 + 5.0);
+                if i % 100 == 99 {
+                    let p99 = std::mem::take(&mut slowest);
+                    sim.controller
+                        .update(&with_p99(window(sim.rate(), dt), p99));
+                    rates.push(sim.rate().round());
+                }
+            }
+            if rates.iter().any(|rate| *rate < 200.0) {
+                failures.push(format!("{old} rps, {part} of {dt} s: {rates:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Once the requests from before the command are done, what happens is news, even
+/// if the target was overloaded at the time of the command.
+#[test]
+fn a_wait_that_is_over_does_not_begin_again_when_the_target_collapses() {
+    for (name, command) in COMMANDS {
+        for (dt, part) in INTERVALS.iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+            for healthy in [4.0, 8.0] {
+                let case = format!("{name}, {part} of {dt} s, {healthy} windows");
+                let mut sim = Loop::new(limited("threshold"), dt, 100.0 * dt);
+                let mut queue = Queue::new(5.0);
+                sim.run_with_command(part, &mut queue, 500.0, |sim| command(sim, 200.0));
+                sim.run(healthy * dt, |_, rate, dt| queue.step(rate, 500.0, dt));
+                let rate = sim.rate();
+                assert!(rate >= 200.0, "{case}: {rate:.0} before the collapse");
+                let run = sim.run(2.0 * dt, |_, rate, dt| queue.step(rate, 10.0, dt));
+                assert!(sim.rate() < rate, "{case}: {run:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_second_short_hold_does_not_hide_the_rate_before_the_first() {
+    for (dt, part) in INTERVALS.iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+        let mut sim = Loop::new(limited("threshold"), dt, 100.0 * dt);
+        let mut queue = Queue::new(5.0);
+        sim.run_with_command(part, &mut queue, 500.0, |sim| {
+            hold_and_release(sim, 200.0);
+            hold_and_release(sim, 195.0)
+        });
+        let run = sim.run(8.0 * dt, |_, rate, dt| queue.step(rate, 500.0, dt));
+        assert!(lowest(&run) >= 195.0, "{part} of {dt} s: {run:?}");
+    }
+}
+
 #[test]
 fn commands_that_hardly_change_the_rate_do_not_put_off_a_cut() {
     for kind in ["threshold", "setpoint"] {

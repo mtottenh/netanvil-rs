@@ -473,6 +473,9 @@ impl MadeUp {
             },
         );
         let is_stuck = threads.iter().any(|t| t.cause == Some(Cause::Silent));
+        let of_workers = threads.iter().filter(|thread| thread.role != Role::Timer);
+        let busy = of_workers.map(|worker| Some((worker.time?.works * 100.0) as u8));
+        let busy = busy.collect();
         let mut signals = signals(&figures);
         if is_stuck {
             signals.client.push(ClientSignal::UnresponsiveWorker);
@@ -494,7 +497,7 @@ impl MadeUp {
             figures,
             signals,
             threads,
-            busy: Vec::new(),
+            busy,
         }
     }
 

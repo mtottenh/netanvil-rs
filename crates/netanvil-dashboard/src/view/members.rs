@@ -12,7 +12,7 @@ use super::Page;
 use crate::app::{Item, Order, Screen};
 use crate::findings::{is_low, word_of_thread, Word};
 use crate::fmt;
-use crate::model::{workers, Place};
+use crate::model::{is_reduced, workers, Place};
 
 /// Late requests and failures from which on a number stands out.
 const TOO_LATE: f64 = 0.1;
@@ -97,7 +97,7 @@ impl Page<'_> {
                 Span::raw(" shows all."),
             ]));
         }
-        let node = node.filter(|node| !node.busy.is_empty())?;
+        let node = node.filter(|node| is_reduced(node))?;
         let text = match (app.back, node.state) {
             (Some(_), _) => " Of the older intervals, only threads in trouble are kept.",
             (_, State::Lost | State::Failed) => " Only threads in trouble are known.",

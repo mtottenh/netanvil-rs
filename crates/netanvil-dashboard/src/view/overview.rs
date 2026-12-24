@@ -1,6 +1,6 @@
 //! Is it going well, and if not, where is the trouble? For a test and for an agent.
 
-use netanvil_proto::live::{Kind, Node, Phase, Snapshot, State};
+use netanvil_proto::live::{Kind, Node, Phase, Role, Snapshot, State};
 use netanvil_proto::log::Level;
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
@@ -14,7 +14,7 @@ use super::Page;
 use crate::app::{App, Item};
 use crate::findings::{is_low, seconds, word_of_thread, Problem, Side, Word};
 use crate::fmt;
-use crate::model::{median, workers, Place};
+use crate::model::{median, Place};
 
 /// The name of a place, as seen from here.
 fn path(app: &App, place: &Place) -> String {
@@ -28,22 +28,24 @@ fn path(app: &App, place: &Place) -> String {
 /// How each worker of a node is, also of those that are not there because they have
 /// no trouble.
 fn words_of_threads(node: &Node) -> Vec<Word> {
-    if node.busy.is_empty() {
-        return node.threads.iter().map(word_of_thread).collect();
-    }
     let known = |busy: &Option<u8>| match busy {
         Some(_) => Word::Ok,
         None => Word::Unknown,
     };
     let mut words: Vec<_> = node.busy.iter().map(known).collect();
-    for thread in workers(node) {
-        if let netanvil_proto::live::Role::Worker(number) = thread.role {
-            if let Some(word) = words.get_mut(usize::from(number)) {
-                *word = word_of_thread(thread);
-            }
+    let mut others = Vec::new();
+    for thread in &node.threads {
+        let known = match thread.role {
+            Role::Worker(number) => words.get_mut(usize::from(number)),
+            Role::Timer => None,
+        };
+        match known {
+            Some(word) => *word = word_of_thread(thread),
+            None => others.push(word_of_thread(thread)),
         }
     }
-    words
+    others.extend(words);
+    others
 }
 
 impl Page<'_> {

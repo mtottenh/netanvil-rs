@@ -13,7 +13,7 @@ use super::parts::*;
 use super::Page;
 use crate::findings::{capital, cpus_of, word_of_thread, Word};
 use crate::fmt;
-use crate::model::{median, workers};
+use crate::model::{is_reduced, median, workers};
 
 /// How to get a figure, how to write it, and whether more of it is bad.
 type Compared = (&'static str, fn(&Figures) -> Option<f64>, Style2, bool);
@@ -263,7 +263,7 @@ impl Page<'_> {
         let look = self.look;
         let others: Vec<_> = workers(node).filter(|t| t.role != thread.role).collect();
         let is_worker = thread.role != Role::Timer;
-        let compares = is_worker && !others.is_empty() && node.busy.is_empty();
+        let compares = is_worker && !others.is_empty() && !is_reduced(node);
         let title = match compares {
             true => format!("Compared with the other {} workers", others.len()),
             false => "Its requests".into(),

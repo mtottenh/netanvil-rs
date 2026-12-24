@@ -128,6 +128,11 @@ pub fn workers(node: &Node) -> impl Iterator<Item = &Thread> {
     threads.filter(|thread| matches!(thread.role, Role::Worker(_)))
 }
 
+/// Whether some of its threads are not there, because they were in no trouble.
+pub fn is_reduced(node: &Node) -> bool {
+    workers(node).count() < node.busy.len()
+}
+
 /// A line of the log.
 #[derive(Debug, Clone)]
 pub struct Entry {

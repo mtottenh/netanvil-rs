@@ -322,6 +322,10 @@ datagrams get lost within *--timeout*, and some to spare. A shorter
 *--udp-loss-timeout* also lets more requests be sent, but makes the range of the
 packet loss much wider.
 
+At a very high loss, with too few sockets, the same can happen without slow replies:
+the requests selected at random keep their sockets for up to the whole *--timeout*,
+and much less is sent. More sockets or a shorter *--timeout* help.
+
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit
 of at most 4096 per core, at more than about 4000 lost datagrams per second and

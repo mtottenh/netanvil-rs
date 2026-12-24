@@ -859,27 +859,21 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
 
 fn check_body(api: Api, path: &str, body: &str) -> Result<(), String> {
     use netanvil_proto::messages::{
-        PushSignalRequest, UpdateMetadataRequest, UpdateTargetsRequest,
+        PushSignalRequest, UpdateControllerRequest, UpdateMetadataRequest, UpdateRateRequest,
+        UpdateTargetsRequest,
     };
     let last = path.rsplit('/').next().unwrap_or_default();
     match (api, last) {
         (Api::Leader, "tests") => check_json("TestSpec", body),
         (Api::Agent, "start") => check_json("TestConfig", body),
         (_, "rate" | "hold") => {
-            let value = parse::<serde_json::Value>(body)?;
-            let rps = value["rps"].as_f64().ok_or("missing 'rps' field")?;
-            netanvil_types::check_rps("rps", rps).map_err(|e| e.to_string())
+            let request = parse::<UpdateRateRequest>(body)?;
+            request.checked().map(drop).map_err(|e| e.to_string())
         }
         (_, "signal") => parse::<PushSignalRequest>(body).map(drop),
         (_, "targets") => parse::<UpdateTargetsRequest>(body).map(drop),
         (_, "headers") => parse::<UpdateMetadataRequest>(body).map(drop),
-        (_, "controller") => {
-            let value = parse::<serde_json::Value>(body)?;
-            value["action"]
-                .as_str()
-                .map(drop)
-                .ok_or("missing 'action' field".into())
-        }
+        (_, "controller") => parse::<UpdateControllerRequest>(body).map(drop),
         _ => Err(format!("the test does not know the body of {path}")),
     }
 }

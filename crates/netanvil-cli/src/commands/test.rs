@@ -98,8 +98,12 @@ fn serve(port: u16, token: ApiToken, state: SharedState, hooks: Hooks) -> Result
              (--api-token-file), others can, too"
         );
     }
+    let ending = state.clone();
     Ok(hooks
         .commands(command_rx)
+        .on_drain(move || {
+            ending.set_ending();
+        })
         .pushed_signals(move || state.pushed_signals()))
 }
 

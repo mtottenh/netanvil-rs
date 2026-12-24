@@ -11,8 +11,8 @@ use axum::http::uri::Authority;
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 
+use crate::answer::Refused;
 use crate::identity::San;
 use crate::limits::{Limits, Place};
 use crate::{Access, Role};
@@ -74,17 +74,17 @@ impl Guard {
     }
 
     /// Refuse what a page from another web site can make a browser send.
-    fn check_browser(&self, request: &Request) -> Result<(), Refusal> {
+    fn check_browser(&self, request: &Request) -> Result<(), Refused> {
         let headers = request.headers();
         let host = host(request).ok_or_else(|| {
-            refusal(
+            Refused::new(
                 StatusCode::BAD_REQUEST,
                 "exactly one valid Host is required",
             )
         })?;
         if !self.access.is_protected() && !self.only_metrics && !self.knows(&host) {
             let host = host.host();
-            return Err(refusal(
+            return Err(Refused::new(
                 StatusCode::FORBIDDEN,
                 format!("unknown host name {host:?}: use the IP address, or --allowed-host {host}"),
             ));
@@ -92,7 +92,7 @@ impl Guard {
         if self.is_open_only_here() {
             // Everybody who can reach the proxy would seem to be on this machine.
             if let Some(name) = headers.keys().find(|name| is_from_proxy(name)) {
-                return Err(refusal(
+                return Err(Refused::new(
                     StatusCode::FORBIDDEN,
                     format!(
                         "the header {name} says that this request came through a proxy, but \
@@ -107,14 +107,14 @@ impl Guard {
             let origin = origin.and_then(|(_, o)| o.parse::<Authority>().ok());
             let own = origin.is_some_and(|o| o == host || self.is_allowed(o.host()));
             if !own {
-                return Err(refusal(
+                return Err(Refused::new(
                     StatusCode::FORBIDDEN,
                     "requests from other web sites are refused",
                 ));
             }
         }
         if has_body(request) && !is_json(headers) {
-            return Err(refusal(
+            return Err(Refused::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "the body has to be JSON, with \"Content-Type: application/json\"",
             ));
@@ -134,15 +134,9 @@ impl Guard {
     }
 }
 
-type Refusal = (StatusCode, String);
-
-fn refusal(status: StatusCode, message: impl Into<String>) -> Refusal {
-    (status, message.into())
-}
-
-fn refuse((status, message): Refusal) -> Response {
-    let body = Json(serde_json::json!({ "ok": false, "error": message }));
-    let mut response = (status, body).into_response();
+fn refuse(refused: Refused) -> Response {
+    let status = refused.status;
+    let mut response = refused.into_response();
     // The rest of the request has not been read.
     let headers = response.headers_mut();
     headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -221,7 +215,7 @@ pub(crate) async fn identify(
     if role > Role::Nobody && !is_stranger {
         let place = peer.place.as_ref();
         if place.is_some_and(|place| !place.prove(role, &guard.limits)) {
-            return refuse(refusal(
+            return refuse(Refused::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too many connections: close some that are not used, or try again later",
             ));
@@ -260,34 +254,34 @@ pub(crate) async fn require(
     }
 }
 
-fn not_read_only() -> Refusal {
+fn not_read_only() -> Refused {
     let message = "metrics can only be read, with GET or HEAD";
-    refusal(StatusCode::METHOD_NOT_ALLOWED, message)
+    Refused::new(StatusCode::METHOD_NOT_ALLOWED, message)
 }
 
 /// Why a client has no higher role.
-fn missing(guard: &Guard, role: Role, request: &Request) -> Refusal {
+fn missing(guard: &Guard, role: Role, request: &Request) -> Refused {
     let access = &guard.access;
     let has_token = bearer(request.headers())
         .is_some_and(|given| access.token.as_ref().is_some_and(|t| t.matches(given)));
     tracing::debug!(path = request.uri().path(), "request without permission");
     if role == Role::Metrics {
-        return refusal(StatusCode::FORBIDDEN, "this token is only for metrics");
+        return Refused::new(StatusCode::FORBIDDEN, "this token is only for metrics");
     }
     if access.token.is_some() && !has_token {
-        return refusal(StatusCode::UNAUTHORIZED, "a valid token is required");
+        return Refused::new(StatusCode::UNAUTHORIZED, "a valid token is required");
     }
-    refusal(
+    Refused::new(
         StatusCode::FORBIDDEN,
         "the names in the client certificate are not trusted",
     )
 }
 
 /// Receive the whole body, so that handlers never wait for a client.
-async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refusal> {
+async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refused> {
     let too_large = || {
         let message = format!("the body is larger than {MAX_BODY_BYTES} bytes");
-        refusal(StatusCode::PAYLOAD_TOO_LARGE, message)
+        Refused::new(StatusCode::PAYLOAD_TOO_LARGE, message)
     };
     let (parts, body) = request.into_parts();
     let length = parts.headers.get(header::CONTENT_LENGTH);
@@ -299,12 +293,12 @@ async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refusal
         Ok(Ok(bytes)) => Ok(Request::from_parts(parts, Body::from(bytes))),
         Ok(Err(e)) => Err(match e.source() {
             Some(cause) if cause.to_string().contains("length limit") => too_large(),
-            _ => refusal(
+            _ => Refused::new(
                 StatusCode::BAD_REQUEST,
                 format!("the body is incomplete: {e}"),
             ),
         }),
-        Err(_) => Err(refusal(
+        Err(_) => Err(Refused::new(
             StatusCode::REQUEST_TIMEOUT,
             "the body took too long",
         )),

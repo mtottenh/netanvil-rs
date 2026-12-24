@@ -6,15 +6,18 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
+use serde_json::{json, Value};
 
-use netanvil_serve::{Role, Route, Routes, Service};
-use netanvil_types::check_rps;
+use netanvil_proto::{
+    HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
+};
+use netanvil_serve::{ApiResponse, JsonBody, Refused, Role, Route, Routes, Service};
+use netanvil_types::ControllerView;
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
@@ -85,27 +88,16 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
             put_controller,
         )
         .add(Control, Method::GET, "/agents", list_agents)
-        .fallback(handle_not_found)
 }
 
-async fn handle_not_found() -> impl IntoResponse {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"ok": false, "error": "not found"})),
-    )
+type Answer<T> = Result<Json<T>, Refused>;
+
+fn not_running() -> Refused {
+    Refused::conflict("test not running")
 }
 
-/// Extract JSON body, returning error JSON on parse failure.
-fn json_or_error<T: serde::de::DeserializeOwned>(
-    result: Result<Json<T>, JsonRejection>,
-) -> Result<T, (StatusCode, Json<serde_json::Value>)> {
-    match result {
-        Ok(Json(v)) => Ok(v),
-        Err(rejection) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": format!("invalid JSON: {rejection}")})),
-        )),
-    }
+fn no_such_test() -> Refused {
+    Refused::not_found("test not found")
 }
 
 // --- Query params -----------------------------------------------------------
@@ -118,8 +110,8 @@ struct ListTestsQuery {
 
 // --- Handlers ---------------------------------------------------------------
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true}))
+async fn health() -> Json<Value> {
+    Json(json!({"ok": true}))
 }
 
 async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl IntoResponse {
@@ -128,40 +120,20 @@ async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl In
 
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
-    body: Result<Json<TestSpec>, JsonRejection>,
-) -> impl IntoResponse {
-    let spec = match json_or_error(body) {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-
-    let id = match state.queue.enqueue(spec) {
-        Ok(id) => id,
-        Err(e) => {
-            let (status, error) = match e {
-                EnqueueError::Invalid(e) => (StatusCode::BAD_REQUEST, format!("invalid spec: {e}")),
-                EnqueueError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-            };
-            return (
-                status,
-                Json(serde_json::json!({"ok": false, "error": error})),
-            )
-                .into_response();
-        }
-    };
+    JsonBody(spec): JsonBody<TestSpec>,
+) -> Answer<Value> {
+    let id = state.queue.enqueue(spec).map_err(|e| match e {
+        EnqueueError::Invalid(e) => Refused::invalid(format!("invalid spec: {e}")),
+        EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    })?;
     let info = state.queue.get_info(&id);
-
-    Json(serde_json::json!({
-        "ok": true,
-        "test": info,
-    }))
-    .into_response()
+    Ok(Json(json!({ "ok": true, "test": info })))
 }
 
 async fn list_tests(
     State(state): State<Arc<LeaderApiState>>,
     Query(params): Query<ListTestsQuery>,
-) -> Json<serde_json::Value> {
+) -> Json<Value> {
     let mut tests = state.queue.list();
 
     if let Some(ref status_filter) = params.status {
@@ -171,25 +143,15 @@ async fn list_tests(
         tests.truncate(n);
     }
 
-    Json(serde_json::json!({"tests": tests}))
+    Json(json!({"tests": tests}))
 }
 
 async fn get_test(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Answer<Value> {
     let id = TestId(id);
-    let info = match state.queue.get_info(&id) {
-        Some(i) => i,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"ok": false, "error": "test not found"})),
-            )
-                .into_response()
-        }
-    };
-
+    let info = state.queue.get_info(&id).ok_or_else(no_such_test)?;
     let progress = state.queue.get_progress(&id);
 
     let mut resp = serde_json::to_value(&info).unwrap_or_default();
@@ -201,23 +163,21 @@ async fn get_test(
         resp["config"] = serde_json::to_value(&entry.spec).unwrap_or_default();
     }
 
-    Json(resp).into_response()
+    Ok(Json(resp))
 }
 
 async fn get_result(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Answer<Value> {
     let id = TestId(id);
     let Some((info, result)) = state.queue.get_finished(&id) else {
-        let error = match state.queue.get_info(&id) {
-            Some(_) => "test not yet complete",
-            None => "test not found",
-        };
-        let body = serde_json::json!({"ok": false, "error": error});
-        return (StatusCode::NOT_FOUND, Json(body)).into_response();
+        return Err(match state.queue.get_info(&id) {
+            Some(_) => Refused::not_found("test not yet complete"),
+            None => no_such_test(),
+        });
     };
-    Json(serde_json::json!({
+    Ok(Json(json!({
         "id": info.id,
         "status": info.status,
         "started_at": info.started_at,
@@ -225,16 +185,15 @@ async fn get_result(
         "result": result,
         "error": info.error,
         "not_stored": info.not_stored,
-    }))
-    .into_response()
+    })))
 }
 
 /// Latencies are those of the latest window, `null` if nothing completed in it.
-fn live_metrics(p: &DistributedProgressUpdate) -> serde_json::Value {
+fn live_metrics(p: &DistributedProgressUpdate) -> Value {
     let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
     let mbps = |bytes: Option<f64>| bytes.map(|bytes| bytes * 8.0 / 1e6);
     let w = &p.window;
-    serde_json::json!({
+    json!({
         "elapsed_secs": p.elapsed.as_secs_f64(),
         "remaining_secs": p.remaining.as_secs_f64(),
         "target_rps": p.target_rps,
@@ -261,237 +220,107 @@ fn live_metrics(p: &DistributedProgressUpdate) -> serde_json::Value {
 async fn get_metrics(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    let id = TestId(id);
-    match state.queue.get_progress(&id) {
-        Some(p) => Json(live_metrics(&p)).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"ok": false, "error": "no live metrics (test not running or wrong id)"})),
-        )
-            .into_response(),
+) -> Answer<Value> {
+    match state.queue.get_progress(&TestId(id)) {
+        Some(p) => Ok(Json(live_metrics(&p))),
+        None => Err(Refused::not_found(
+            "no live metrics (test not running or wrong id)",
+        )),
     }
-}
-
-/// The `rps` of a rate or hold request.
-fn requested_rps(
-    body: Result<Json<serde_json::Value>, JsonRejection>,
-) -> Result<f64, (StatusCode, Json<serde_json::Value>)> {
-    let body = json_or_error(body)?;
-    let rps = match body.get("rps").and_then(|v| v.as_f64()) {
-        Some(rps) => check_rps("rps", rps)
-            .map(|()| rps)
-            .map_err(|e| e.to_string()),
-        None => Err("missing 'rps' field".into()),
-    };
-    rps.map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": error})),
-        )
-    })
 }
 
 async fn put_rate(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
-) -> impl IntoResponse {
-    let rps = match requested_rps(body) {
-        Ok(rps) => rps,
-        Err(e) => return e.into_response(),
-    };
-
+    JsonBody(request): JsonBody<UpdateRateRequest>,
+) -> Answer<ApiResponse> {
+    let rps = request.checked().map_err(Refused::invalid)?;
     let id = TestId(id);
     tracing::warn!(test_id = %id, rps, "PUT /rate is deprecated, use PUT /hold instead");
-    if state.queue.send_hold(&id, rps) {
-        Json(serde_json::json!({"ok": true})).into_response()
-    } else {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": "test not running"})),
-        )
-            .into_response()
+    match state.queue.send_hold(&id, rps) {
+        true => Ok(Json(ApiResponse::success())),
+        false => Err(not_running()),
     }
 }
 
 async fn put_hold(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
-) -> impl IntoResponse {
-    let rps = match requested_rps(body) {
-        Ok(rps) => rps,
-        Err(e) => return e.into_response(),
-    };
-
-    let id = TestId(id);
-    if state.queue.send_hold(&id, rps) {
-        Json(serde_json::json!({
-            "ok": true,
-            "held_rps": rps,
-            "controller_paused": true,
-        }))
-        .into_response()
-    } else {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": "test not running"})),
-        )
-            .into_response()
+    JsonBody(request): JsonBody<UpdateRateRequest>,
+) -> Answer<HoldResponse> {
+    let rps = request.checked().map_err(Refused::invalid)?;
+    match state.queue.send_hold(&TestId(id), rps) {
+        true => Ok(Json(HoldResponse::held_at(rps))),
+        false => Err(not_running()),
     }
 }
 
 async fn delete_hold(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    let id = TestId(id);
-    if state.queue.send_release(&id) {
-        Json(serde_json::json!({"ok": true, "resumed": true})).into_response()
-    } else {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": "test not running"})),
-        )
-            .into_response()
+) -> Answer<ReleaseResponse> {
+    match state.queue.send_release(&TestId(id)) {
+        true => Ok(Json(ReleaseResponse::resumed())),
+        false => Err(not_running()),
     }
 }
 
 async fn get_controller(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    let id = TestId(id);
-    match state.queue.get_controller_info(&id).await {
-        Some(Ok(view)) => Json(view).into_response(),
-        Some(Err(e)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": e})),
-        )
-            .into_response(),
-        None => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": "test not running"})),
-        )
-            .into_response(),
-    }
+) -> Answer<ControllerView> {
+    let answer = state.queue.get_controller_info(&TestId(id)).await;
+    let view = answer.ok_or_else(not_running)?;
+    view.map(Json).map_err(Refused::conflict)
 }
 
 async fn put_controller(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
-) -> impl IntoResponse {
-    let body = match json_or_error(body) {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    let action = match body.get("action").and_then(|v| v.as_str()) {
-        Some(a) => a.to_string(),
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok": false, "error": "missing 'action' field"})),
-            )
-                .into_response()
-        }
-    };
-
-    let id = TestId(id);
-    match state.queue.send_controller_update(&id, action, body).await {
-        Some(Ok(response)) => Json(response).into_response(),
-        Some(Err(e)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": e})),
-        )
-            .into_response(),
-        None => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": "test not running"})),
-        )
-            .into_response(),
-    }
+    JsonBody(request): JsonBody<UpdateControllerRequest>,
+) -> Answer<Value> {
+    let (id, params) = (TestId(id), Value::Object(request.params));
+    let update = state
+        .queue
+        .send_controller_update(&id, request.action, params);
+    let answer = update.await.ok_or_else(not_running)?;
+    answer.map(Json).map_err(Refused::invalid)
 }
 
 async fn put_signal(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
-) -> impl IntoResponse {
-    let body = match json_or_error(body) {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    let name = match body.get("name").and_then(|v| v.as_str()) {
-        Some(n) => n.to_string(),
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok": false, "error": "missing 'name' field"})),
-            )
-                .into_response()
-        }
-    };
-    let value = match body.get("value").and_then(|v| v.as_f64()) {
-        Some(v) => v,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"ok": false, "error": "missing 'value' field"})),
-            )
-                .into_response()
-        }
-    };
-
-    let id = TestId(id);
-    if state.queue.send_signal(&id, name, value) {
-        Json(serde_json::json!({"ok": true})).into_response()
-    } else {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": "test not running"})),
-        )
-            .into_response()
+    JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
+) -> Answer<ApiResponse> {
+    match state.queue.send_signal(&TestId(id), name, value) {
+        true => Ok(Json(ApiResponse::success())),
+        false => Err(not_running()),
     }
 }
 
-async fn cancel_test(
-    State(state): State<Arc<LeaderApiState>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let id = TestId(id);
-    match state.queue.cancel(&id) {
-        CancelResult::Cancelled => {
-            Json(serde_json::json!({"ok": true, "action": "cancelled"})).into_response()
-        }
+async fn cancel_test(State(state): State<Arc<LeaderApiState>>, Path(id): Path<String>) -> Response {
+    let action = |action| Json(json!({ "ok": true, "action": action })).into_response();
+    match state.queue.cancel(&TestId(id)) {
+        CancelResult::Cancelled => action("cancelled"),
         CancelResult::NotForGood(why) => {
             let error = format!("cancelled, but that could not be stored: {why}");
-            let body = serde_json::json!({"ok": false, "action": "cancelled", "error": error});
+            let body = json!({ "ok": false, "action": "cancelled", "error": error });
             (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
         }
-        CancelResult::Stopping => {
-            Json(serde_json::json!({"ok": true, "action": "stopping"})).into_response()
+        CancelResult::Stopping => action("stopping"),
+        CancelResult::AlreadyDone(status) => {
+            Refused::conflict(format!("test already {status}")).into_response()
         }
-        CancelResult::AlreadyDone(status) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": format!("test already {status}")})),
-        )
-            .into_response(),
-        CancelResult::NotFound => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"ok": false, "error": "test not found"})),
-        )
-            .into_response(),
+        CancelResult::NotFound => no_such_test().into_response(),
     }
 }
 
-async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<serde_json::Value> {
+async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
     let agents = state.agents.lock().unwrap().clone();
-    let enriched: Vec<serde_json::Value> = agents
+    let enriched: Vec<Value> = agents
         .iter()
         .map(|a| {
-            serde_json::json!({
+            json!({
                 "id": a.id.0,
                 "addr": a.addr,
                 "cores": a.cores,
@@ -503,5 +332,5 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<serde_jso
             })
         })
         .collect();
-    Json(serde_json::json!({"agents": enriched}))
+    Json(json!({"agents": enriched}))
 }

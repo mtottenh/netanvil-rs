@@ -19,6 +19,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tower::ServiceExt;
 
+use crate::answer::{not_found, ApiResponse};
 use crate::guard::{identify, require, sandbox, Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
 use crate::{identity, listen_for_metrics, Access, Role, Token};
@@ -34,7 +35,7 @@ pub struct Routes<S = ()> {
     /// they cannot use the service.
     pages: Router<S>,
     metrics: Router<S>,
-    /// For everything else, including the fallback.
+    /// For everything else, including paths that do not exist.
     control: Router<S>,
     list: Vec<Route>,
 }
@@ -53,7 +54,7 @@ impl<S: Clone + Send + Sync + 'static> Default for Routes<S> {
             public: Router::new(),
             pages: Router::new(),
             metrics: Router::new(),
-            control: Router::new(),
+            control: Router::new().fallback(not_found),
             list: Vec::new(),
         }
     }
@@ -90,12 +91,6 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             path,
             role: Role::Nobody,
         });
-        self
-    }
-
-    /// The answer to everything else, for clients with the control role.
-    pub fn fallback<T: 'static>(mut self, handler: impl Handler<T, S>) -> Self {
-        self.control = self.control.fallback(handler);
         self
     }
 
@@ -272,7 +267,7 @@ async fn ask_for_tls(mut stream: tokio::net::TcpStream) -> Ended {
     const PATIENCE: Duration = Duration::from_secs(5);
     let error = "this service only accepts TLS connections: use https and a client certificate \
                  (a leader needs --tls-ca, --tls-cert and --tls-key)";
-    let body = serde_json::json!({"ok": false, "error": error}).to_string();
+    let body = serde_json::to_string(&ApiResponse::error(error))?;
     let answer = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",

@@ -192,6 +192,11 @@ impl Test {
         }
     }
 
+    /// Whether it sends no more requests, or was told to stop.
+    pub fn is_ending(&self) -> bool {
+        self.stopping || self.phase >= TestPhase::Draining
+    }
+
     /// Whether this node is ending the test on its own account.
     pub fn is_abandoned(&self) -> bool {
         self.abandoned_because.is_some()
@@ -230,7 +235,7 @@ impl Test {
     /// any longer. A leader may just repeat a command whose answer was lost, so
     /// it does not get that from [`stop`](Self::stop).
     pub fn stop_locally(&mut self) {
-        let ends_already = self.stopping || self.phase == TestPhase::Draining;
+        let ends_already = self.is_ending();
         match self.owner {
             Some(_) => self.abandon("stopped through the agent's own API"),
             None => self.stop(),

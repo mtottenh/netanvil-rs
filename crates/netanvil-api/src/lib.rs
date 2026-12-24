@@ -1,12 +1,12 @@
 //! HTTP control API for netanvil-rs load testing.
 //!
-//! Provides axum-based HTTP servers for mid-test control (rate changes,
-//! target updates, stop) and live metrics queries.
-//!
-//! The agent (`netanvil-agent`) serves the same endpoints around the
-//! lifecycle of remotely started tests and reuses this crate's state.
+//! [`control`] has what a running test answers to: changes of the rate, targets
+//! and headers, signals, stop, and live metrics. A test on the command line
+//! serves it with [`ControlServer`], an agent (`netanvil-agent`) for whatever
+//! test it runs, next to routes of its own.
 
-pub mod handlers;
+pub mod control;
+mod prometheus;
 pub mod server;
 pub mod state;
 

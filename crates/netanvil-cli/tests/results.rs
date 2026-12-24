@@ -559,6 +559,58 @@ fn a_test_that_is_stopped_does_not_pass() {
     assert_eq!(result["verdict"]["passed"], false);
 }
 
+/// As at an agent, see `leader_commands.rs` there.
+#[test]
+fn a_test_that_waits_for_its_last_requests_ends_at_the_first_stop() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    // Accepts connections, but never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let args = format!(
+        "test --url http://{}/ --rps 50 --duration 1s --cores 1 --api-port 0 --output json \
+         --timeout 1h --drain-timeout 1h",
+        silent.local_addr().unwrap()
+    );
+    let mut child = cli(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = log.find_map(|line| {
+        let line = line.unwrap();
+        let (_, addr) = line.split_once("control API listening addr=")?;
+        Some(addr.trim().to_owned())
+    });
+    let addr = addr.expect("the address of the API");
+    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
+    let client = reqwest::blocking::Client::builder().no_proxy().build();
+    let client = client.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let hold = || {
+        let request = client.put(format!("http://{addr}/hold"));
+        let request = request.header("content-type", "application/json");
+        request.body(r#"{"rps": 50}"#).send().unwrap().status()
+    };
+    while hold() != 409 {
+        assert!(std::time::Instant::now() < deadline, "still sending");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(child.try_wait().unwrap().is_none(), "it did not wait");
+    let answer = client.post(format!("http://{addr}/stop")).send();
+    assert!(answer.unwrap().status().is_success());
+    let stopped = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if stopped.elapsed() > std::time::Duration::from_secs(20) {
+            child.kill().unwrap();
+            panic!("still waiting: {}", rest.join().unwrap().join("\n"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let ended = Ended::new(child.wait_with_output().unwrap());
+    assert!(ended.json()["abandoned_requests"].as_u64().unwrap() > 0);
+}
+
 /// Ends a leader with `signal` once its test runs. Returns how it ended and the
 /// address of its agent.
 fn interrupt_leader(target: SocketAddr, signals: usize, signal: libc::c_int) -> (Ended, String) {

@@ -241,17 +241,150 @@ fn put_rate_changes_target_rps() {
 
 #[test]
 fn a_second_stop_is_for_those_who_do_not_want_to_wait() {
-    let (commands, received) = flume::unbounded();
-    let access = Default::default();
-    let server = ControlServer::new("127.0.0.1:0", access, SharedState::new(), commands).unwrap();
-    let api_addr = server.local_addr().unwrap().to_string();
-    let _server_handle = server.spawn();
-    let mut stop = || {
+    let (api_addr, _, received) = server_alone();
+    let stop = || {
         let _ = http_post(&api_addr, "/stop");
         received.recv_timeout(Duration::from_secs(5)).unwrap()
     };
     assert!(matches!(stop(), WorkerCommand::Stop));
     assert!(matches!(stop(), WorkerCommand::StopNow));
+}
+
+/// Every request that needs a running test.
+const FOR_RUNNING_TESTS: &[(&str, &str, &str)] = &[
+    ("PUT", "/rate", r#"{"rps": 5}"#),
+    ("PUT", "/hold", r#"{"rps": 5}"#),
+    ("DELETE", "/hold", ""),
+    ("GET", "/controller", ""),
+    ("PUT", "/controller", r#"{"action": "advance"}"#),
+    ("PUT", "/targets", r#"{"targets": ["http://localhost/"]}"#),
+    ("PUT", "/headers", r#"{"headers": []}"#),
+    ("PUT", "/signal", r#"{"name": "load", "value": 5}"#),
+];
+
+fn request(addr: &str, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let json = match body {
+        "" => "",
+        _ => "Content-Type: application/json\r\n",
+    };
+    let length = body.len();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{json}Content-Length: {length}\r\n\
+         Connection: close\r\n\r\n{body}"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (status, body) = parse_http_response(&response);
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+/// A server whose test is played by whoever holds the receiver.
+fn server_alone() -> (String, SharedState, flume::Receiver<WorkerCommand>) {
+    let (commands, received) = flume::unbounded();
+    let (access, state) = (Default::default(), SharedState::new());
+    let server = ControlServer::new("127.0.0.1:0", access, state.clone(), commands).unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    let _server_handle = server.spawn();
+    (addr, state, received)
+}
+
+/// Such a command would have no effect.
+#[test]
+fn a_test_that_is_ending_takes_no_more_commands() {
+    let (addr, state, commands) = server_alone();
+    state.set_ending();
+    for (method, path, body) in FOR_RUNNING_TESTS {
+        let (status, answer) = request(&addr, method, path, body);
+        assert_eq!(status, 409, "{method} {path}: {answer}");
+        assert_eq!(answer["ok"], false);
+        assert!(answer["error"].as_str().unwrap().contains("ending"));
+    }
+    assert!(commands.is_empty());
+    assert!(state.pushed_signals().is_empty());
+    assert_eq!(request(&addr, "GET", "/status", "").0, 200);
+
+    // It is waiting already, so whoever stops it does not want to wait.
+    assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
+    let command = commands.try_recv();
+    assert!(matches!(command, Ok(WorkerCommand::StopNow)), "{command:?}");
+}
+
+#[test]
+fn a_test_that_was_stopped_takes_no_more_commands() {
+    let (addr, _, _commands) = server_alone();
+    assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
+    for (method, path, body) in FOR_RUNNING_TESTS {
+        let (status, answer) = request(&addr, method, path, body);
+        assert_eq!(status, 409, "{method} {path}: {answer}");
+    }
+}
+
+#[test]
+fn a_test_that_is_gone_takes_no_more_commands() {
+    let (addr, _, commands) = server_alone();
+    drop(commands);
+    for (method, path, body) in FOR_RUNNING_TESTS {
+        let (status, answer) = request(&addr, method, path, body);
+        assert_eq!(status, 409, "{method} {path}: {answer}");
+    }
+    assert_eq!(request(&addr, "POST", "/stop", "").0, 409);
+}
+
+/// The coordinator drops a question that it does not get to any more.
+#[test]
+fn a_question_without_an_answer_says_why() {
+    let (addr, state, commands) = server_alone();
+    let ends = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_ending = ends.clone();
+    std::thread::spawn(move || {
+        for command in commands {
+            if is_ending.load(std::sync::atomic::Ordering::SeqCst) {
+                state.set_ending();
+            }
+            drop(command);
+        }
+    });
+    let ask = || request(&addr, "GET", "/controller", "");
+    let (status, answer) = ask();
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"], "the test has not started yet");
+    ends.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, answer) = request(&addr, "PUT", "/controller", r#"{"action": "a"}"#);
+    assert_eq!(status, 409, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("ending"));
+}
+
+#[test]
+fn the_coordinator_gets_the_parameters_of_an_action() {
+    let (addr, _, commands) = server_alone();
+    let coordinator = std::thread::spawn(move || {
+        let command = commands.recv_timeout(Duration::from_secs(20)).unwrap();
+        let WorkerCommand::ControllerUpdate {
+            action,
+            params,
+            response_tx,
+        } = command
+        else {
+            panic!("{command:?}")
+        };
+        response_tx.send(Ok(serde_json::json!("done"))).unwrap();
+        (action, params)
+    });
+    let body = r#"{"kp": 1.5, "action": "set_gains", "ki": [2]}"#;
+    let (status, answer) = request(&addr, "PUT", "/controller", body);
+    assert_eq!((status, answer), (200, serde_json::json!("done")));
+    let (action, params) = coordinator.join().unwrap();
+    assert_eq!(action, "set_gains");
+    assert_eq!(params, serde_json::json!({"kp": 1.5, "ki": [2]}));
+    let (status, answer) = request(&addr, "PUT", "/controller", r#"{"kp": 1.5}"#);
+    assert_eq!(status, 400);
+    assert!(answer["error"].as_str().unwrap().contains("`action`"));
 }
 
 #[test]

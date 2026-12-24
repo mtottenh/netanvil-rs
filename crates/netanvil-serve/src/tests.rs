@@ -46,7 +46,6 @@ fn routes() -> Routes {
         .add(Role::Control, Method::GET, "/see", ok)
         // The same path for others.
         .add(Role::Control, Method::PUT, "/metrics", ok)
-        .fallback(|| async { "fallback" })
 }
 
 fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr {
@@ -101,16 +100,17 @@ fn everything_needs_the_role_that_is_not_said_to_need_less() {
     let addr = service(protected());
     let wrong = "Authorization: Bearer example-for-nothing\r\n";
     let basic = "Authorization: Basic example-for-control\r\n";
-    for (request, nobody, metrics) in [
-        ("GET /health", 200, 200),
-        ("GET /docs", 200, 200),
-        ("GET /metrics", 401, 200),
-        ("HEAD /metrics", 401, 200),
-        ("GET /see", 401, 403),
-        ("POST /do", 401, 403),
-        ("GET /unknown", 401, 403),
-        ("GET /metrics/", 401, 403),
-        ("GET //metrics", 401, 403),
+    for (request, nobody, metrics, control) in [
+        ("GET /health", 200, 200, 200),
+        ("GET /docs", 200, 200, 200),
+        ("GET /metrics", 401, 200, 200),
+        ("HEAD /metrics", 401, 200, 200),
+        ("GET /see", 401, 403, 200),
+        ("POST /do", 401, 403, 200),
+        // Only who may see everything gets to know that there is nothing.
+        ("GET /unknown", 401, 403, 404),
+        ("GET /metrics/", 401, 403, 404),
+        ("GET //metrics", 401, 403, 404),
     ] {
         for header in ["", wrong, basic] {
             assert_eq!(
@@ -120,7 +120,7 @@ fn everything_needs_the_role_that_is_not_said_to_need_less() {
             );
         }
         assert_eq!(status(addr, request, METRICS, ""), metrics, "{request}");
-        assert_eq!(status(addr, request, CONTROL, ""), 200, "{request}");
+        assert_eq!(status(addr, request, CONTROL, ""), control, "{request}");
     }
 }
 

@@ -2697,6 +2697,7 @@ dependencies = [
  "libc",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "subtle",
  "tempfile",
@@ -2704,6 +2705,7 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "tracing",
+ "utoipa",
  "x509-parser",
 ]
 

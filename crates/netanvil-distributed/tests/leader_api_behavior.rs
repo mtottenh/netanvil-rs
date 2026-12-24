@@ -399,6 +399,28 @@ fn put_rate_on_non_running_test_returns_409() {
 }
 
 #[test]
+fn a_change_with_a_field_missing_is_refused_like_everything_else() {
+    let (addr, _) = start_server();
+    for (path, field) in [
+        ("rate", "rps"),
+        ("hold", "rps"),
+        ("controller", "action"),
+        ("signal", "name"),
+    ] {
+        let path = format!("/tests/x/{path}");
+        let (status, answer) = http_request(&addr, "PUT", &path, Some("{}"));
+        assert_eq!(status, 400, "{path}: {answer}");
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["ok"], false);
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!("missing field `{field}`")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn put_signal_on_non_running_test_returns_409() {
     let (addr, _) = start_server();
     let (_, create_resp) = post(&addr, "/tests", &valid_spec_json());

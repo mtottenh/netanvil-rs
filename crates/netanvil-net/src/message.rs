@@ -130,6 +130,8 @@ impl IoVectoredBuf for Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compio::buf::IoBuf;
+    use std::io;
 
     fn parts(message: &Message) -> Vec<&[u8]> {
         message.iter_slice().collect()
@@ -150,6 +152,55 @@ mod tests {
         assert_eq!(parts(&message)[1].as_ptr(), large.as_ptr());
         assert_eq!(message.len(), 14 + 2 * SHARE_FROM);
         assert_eq!(message.copied, b"first smallend");
+    }
+
+    /// Takes a few bytes at a time, as a socket with a full buffer does.
+    struct Reluctant(Vec<u8>);
+
+    impl AsyncWrite for Reluctant {
+        async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let n = buf.as_init().len().min(1000);
+            self.0.extend_from_slice(&buf.as_init()[..n]);
+            BufResult(Ok(n), buf)
+        }
+
+        async fn write_vectored<T: IoVectoredBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let before = self.0.len();
+            // More than the first part has, but not everything.
+            let some = buf.iter_slice().flatten().take(1000);
+            self.0.extend(some);
+            BufResult(Ok(self.0.len() - before), buf)
+        }
+
+        async fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[compio::test]
+    async fn short_writes_are_continued() {
+        let large: Bytes = (0..SHARE_FROM).map(|i| (i % 251) as u8).collect();
+        let small = Bytes::copy_from_slice(&large[..5000]);
+        for payloads in [vec![&small], vec![&large], vec![&large, &small, &large]] {
+            let mut message = Message::new(Vec::new());
+            let mut expected = Vec::new();
+            for payload in payloads {
+                message.copy(b"head");
+                message.push(payload);
+                message.copy(b"tail");
+                expected.extend_from_slice(&[b"head", &payload[..], b"tail"].concat());
+            }
+            let copied = message.copied.clone();
+            let mut stream = Reluctant(Vec::new());
+            let BufResult(result, buf) = message.write_to(&mut stream).await;
+            result.unwrap();
+            assert!(stream.0 == expected);
+            assert_eq!(buf, copied);
+        }
     }
 
     #[test]

@@ -258,6 +258,43 @@ fn with(which: &str, change: impl Fn(&mut Snapshot)) -> App {
 fn very_large_numbers_do_not_break_the_columns() {
     let mut app = with("worker", |now| {
         let huge = |figures: &mut Figures| {
+/// The keys work there as well, so whoever presses one has to see what it asks.
+#[test]
+fn a_tiny_terminal_has_questions_too() {
+    let mut app = app("worker");
+    let mut line = |app: &mut App| {
+        let line = text(&draw(app, 39, 20));
+        assert_eq!(line.trim_end().lines().count(), 1, "{line}");
+        line.trim_end().to_string()
+    };
+    for (key, question) in [
+        ("p", "Pause? y/n"),
+        ("s", "Stop? y/n"),
+        ("S", "Stop at once? y/n"),
+        ("h 1 2", "Hold at 12_/s"),
+    ] {
+        keys(&mut app, key);
+        assert_eq!(line(&mut app), question);
+        app.clock += Duration::from_secs(1);
+        keys(&mut app, "esc");
+    }
+    keys(&mut app, "r");
+    assert!(line(&mut app).starts_with("Nobody holds the rate"));
+    app.notice = None;
+    app.model.set_control(None, Some(0.0));
+    assert!(line(&mut app).starts_with("PAUSED LATE 99.7k/s"));
+    let number = app.latest().unwrap().number;
+    let snapshot = |more, phase| Snapshot {
+        number: number + more,
+        phase,
+        ..Default::default()
+    };
+    app.model.push(snapshot(1, Phase::Draining), app.clock);
+    assert_eq!(line(&mut app), "STOPPING");
+    let mut nothing = App::new(About::default(), app.clock);
+    assert_eq!(line(&mut nothing), "STARTING");
+}
+
             figures.asked = Some(9.876e14);
             figures.sent = Some(1e300);
             figures.done = Some(f64::INFINITY);

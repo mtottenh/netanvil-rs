@@ -167,8 +167,9 @@ in order.
 # THE TERMINAL
 
 The view needs 80 columns and 24 lines to show everything. With less it leaves out the
-charts first, and then the least important columns. It works without colours if
-*NO_COLOR* is set, and with simpler signs if the locale does not have UTF-8.
+charts first, and then the least important columns. Below 40 columns or 8 lines, one
+line is left. It works without colours if *NO_COLOR* is set, and with simpler signs if
+the locale does not have UTF-8.
 
 It uses the terminal of the process, and neither stdin nor stdout nor stderr. So both of
 the last two can go to files:

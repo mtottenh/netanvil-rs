@@ -107,6 +107,18 @@ pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mu
     popup(look, area, buf, title, lines);
 }
 
+/// The same for a terminal that only has room for one short line.
+pub fn short_question(question: &Question) -> String {
+    match question {
+        Question::Pause => "Pause? y/n".into(),
+        Question::GoOn => "Go on? y/n".into(),
+        Question::Hold(typed) => format!("Hold at {typed}_/s"),
+        Question::Release => "Release? y/n".into(),
+        Question::Stop => "Stop? y/n".into(),
+        Question::StopNow => "Stop at once? y/n".into(),
+    }
+}
+
 pub fn help(app: &App, look: Look, area: Rect, buf: &mut Buffer) {
     const WIDTH: usize = 13;
     let key = |key: &str, what: &str| {

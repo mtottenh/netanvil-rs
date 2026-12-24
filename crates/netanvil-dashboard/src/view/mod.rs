@@ -14,7 +14,7 @@ mod thread;
 
 use std::cell::Cell;
 
-use netanvil_proto::live::Phase;
+use netanvil_proto::live::{Phase, Secs, Snapshot};
 use netanvil_proto::log::Level;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -293,26 +293,12 @@ impl Page<'_> {
             };
             return Line::from(Span::styled(text, look.badge(look.key())));
         }
-        let warn = look.warn();
         let about = &app.model.about;
         let goes_on = now.phase != Phase::Finished && now.phase != Phase::Preparing;
         // It goes on between two snapshots.
         let time = app.model.time(app.clock).filter(|_| goes_on);
         let time = time.unwrap_or(now.at).max(0.0);
-        let (text, style) = match (now.phase, now.held) {
-            (Phase::Preparing, _) => ("STARTING".into(), warn),
-            (Phase::Draining, _) => ("STOPPING".into(), look.badge(warn)),
-            (Phase::Finished, _) => ("OVER".into(), look.badge(look.bold())),
-            (_, Some(0.0)) => ("PAUSED".into(), look.badge(warn)),
-            (_, Some(rate)) => {
-                let text = format!("HELD at {}/s", fmt::count_in(rate, 11));
-                (text, look.badge(warn))
-            }
-            (Phase::Warmup, _) if about.warmup.is_none_or(|warmup| time < warmup) => {
-                ("WARM-UP".into(), warn)
-            }
-            (Phase::Warmup | Phase::Running, _) => ("RUNNING".into(), look.good()),
-        };
+        let (text, style) = self.state_in_words(now, time);
         let mut line = vec![Span::styled(format!(" {text} "), style)];
         let time = fmt::clock(time);
         line.push(Span::raw(match about.planned {
@@ -327,10 +313,29 @@ impl Page<'_> {
             };
             // Three intervals without news are no accident.
             let is_old = age > 3.0 * now.interval + 1.0 && now.phase != Phase::Draining;
-            let style = if is_old { warn } else { look.dim() };
+            let style = if is_old { look.warn() } else { look.dim() };
             line.push(Span::styled(text, style));
         }
         Line::from(line)
+    }
+
+    fn state_in_words(&self, now: &Snapshot, time: Secs) -> (String, Style) {
+        let look = self.look;
+        let (warn, warmup) = (look.warn(), self.app.model.about.warmup);
+        match (now.phase, now.held) {
+            (Phase::Preparing, _) => ("STARTING".into(), warn),
+            (Phase::Draining, _) => ("STOPPING".into(), look.badge(warn)),
+            (Phase::Finished, _) => ("OVER".into(), look.badge(look.bold())),
+            (_, Some(0.0)) => ("PAUSED".into(), look.badge(warn)),
+            (_, Some(rate)) => {
+                let text = format!("HELD at {}/s", fmt::count_in(rate, 11));
+                (text, look.badge(warn))
+            }
+            (Phase::Warmup, _) if warmup.is_none_or(|warmup| time < warmup) => {
+                ("WARM-UP".into(), warn)
+            }
+            (Phase::Warmup | Phase::Running, _) => ("RUNNING".into(), look.good()),
+        }
     }
 
     /// The test from its start to its end: where all was well, and where not.
@@ -531,12 +536,34 @@ impl Page<'_> {
 
     fn one_line(&self, area: Rect, buf: &mut Buffer) {
         let app = self.app;
-        let f = app.now().map(|now| &now.figures);
-        let sent = fmt::known(f.and_then(|f| f.sent), fmt::short);
-        let p99 = fmt::ms(f.and_then(|f| f.response.p99));
-        let worst = app.moment().map_or(Word::Unknown, |m| m.word(&Place::Test));
-        let text = format!("{} {sent}/s p99 {p99} ms", worst.text());
+        let text = match (&app.question, &app.notice) {
+            (Some(question), _) => popup::short_question(question),
+            (None, Some(notice)) => notice.clone(),
+            (None, None) => self.in_short(),
+        };
         clip(Line::from(text), area.width).render(row(area, 0), buf);
+    }
+
+    fn in_short(&self) -> String {
+        let app = self.app;
+        let Some(now) = app.now() else {
+            return "STARTING".into();
+        };
+        let f = &now.figures;
+        let sent = fmt::known(f.sent, fmt::short);
+        let figures = format!("{sent}/s p99 {} ms", fmt::ms(f.response.p99));
+        if app.back.is_some() {
+            return format!("BACK at {} {figures}", fmt::clock(now.at));
+        }
+        let word = app.moment().map_or(Word::Unknown, |m| m.word(&Place::Test));
+        let state = self.state_in_words(now, now.at).0;
+        match now.phase {
+            Phase::Warmup | Phase::Running if now.held.is_none() => {
+                format!("{} {figures}", word.text())
+            }
+            Phase::Warmup | Phase::Running => format!("{state} {} {figures}", word.text()),
+            _ => state,
+        }
     }
 }
 

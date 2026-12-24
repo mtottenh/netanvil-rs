@@ -11,10 +11,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clients::https;
-use netanvil_certs::Files;
+use netanvil_certs::{Ca, Files, Places, Scope};
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 
@@ -275,6 +275,40 @@ fn commands_of_blocks(markdown: &str) -> Vec<String> {
     commands.map(String::from).collect()
 }
 
+/// For somebody who has never used this program.
+#[test]
+fn the_first_steps_lead_to_a_leader_with_two_agents() {
+    let steps = in_the_readme("Trying it on one machine");
+    let docs = include_str!("../../../docs/README.md");
+    assert_eq!(commands_of_blocks(docs), steps);
+    let [init, first, second, leader] = &steps[..] else {
+        panic!("{steps:?}");
+    };
+    let user = User::new();
+    let (code, _, stderr) = finish(&mut user.shell(init));
+    assert_eq!(code, 0, "{stderr}");
+    let agents = [(first, "9091"), (second, "9092")].map(|(line, port)| {
+        let line = with(line, &[(&format!("127.0.0.1:{port}"), "127.0.0.1:0")]);
+        (Service::start(user.shell(&line)), port)
+    });
+    let target = recording::http();
+    let mut line = with(
+        leader,
+        &[
+            ("http://localhost:8080", &format!("http://{}/", target.addr)),
+            ("--duration 10s", "--duration 1s"),
+        ],
+    );
+    for (agent, port) in &agents {
+        let used = format!("localhost:{}", agent.port);
+        line = with(&line, &[(&format!("localhost:{port}"), &used)]);
+    }
+    let (code, stdout, stderr) = finish(&mut user.shell(&line));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Nodes:          2\n"), "{stdout}");
+    assert!(!target.requests().is_empty());
+}
+
 /// From several machines without anything to a test on them.
 #[test]
 fn a_cluster_comes_about_as_the_readme_says() {
@@ -514,6 +548,80 @@ fn a_cluster_with_older_certificates_goes_on() {
         }
         assert_eq!(target.requests().len(), before);
     }
+}
+
+/// It has only these few words for each mistake.
+#[test]
+fn the_manual_explains_what_curl_says() {
+    let manual = include_str!("../../../man/netanvil-cli-certs.1.scd");
+    let (_, section) = manual.split_once("\n# WHEN A CONNECTION FAILS\n").unwrap();
+    let section = section.split("\n# ").next().unwrap();
+    let words = section
+        .lines()
+        .filter_map(|line| line.strip_prefix('_')?.strip_suffix('_'));
+    let mut explained: Vec<_> = words.collect();
+
+    let user = User::new();
+    let now = SystemTime::now();
+    let earlier = now - Duration::from_secs(100 * 24 * 60 * 60);
+    let [ca, another] = [(); 2].map(|_| Ca::new(Scope::ThisMachine, earlier).unwrap());
+    for (name, ca, time) in [
+        ("own", &ca, now),
+        // The certificate of a leader is valid for 90 days.
+        ("ended", &ca, earlier),
+        ("other", &another, now),
+    ] {
+        let places = Places::new(Some(user.path(name))).unwrap();
+        let kinds = [Kind::Agent, Kind::Server, Kind::Leader];
+        let dir = places.for_new_files().unwrap();
+        dir.init(ca, &kinds, time).unwrap();
+    }
+    let agent = agent(&user, "--certs own");
+    let ask = |ca: &str, client: Option<&str>, host: &str| {
+        let mut command = Command::new("curl");
+        command.args(["--silent", "--show-error", "--noproxy", "*"]);
+        command.args(["--max-time", "60", "--cacert", &format!("{ca}/ca.crt")]);
+        if let Some(client) = client {
+            command.args(["--cert", &format!("{client}.crt")]);
+            command.args(["--key", &format!("{client}.key")]);
+        }
+        let here = format!("agent.example:{}:127.0.0.1", agent.port);
+        command.args(["--resolve", &here]);
+        command.arg(format!("https://{host}:{}/info", agent.port));
+        finish(&mut user.prepare(command))
+    };
+    let (code, _, stderr) = ask("own", Some("own/leader"), "localhost");
+    assert_eq!(code, 0, "{stderr}");
+    let elsewhere = "no alternative certificate subject name matches";
+    for (ca, client, host, said) in [
+        ("own", None, "localhost", "certificate required"),
+        ("own", Some("other/leader"), "localhost", "unknown ca"),
+        (
+            "own",
+            Some("ended/leader"),
+            "localhost",
+            "certificate expired",
+        ),
+        (
+            "own",
+            Some("own/server"),
+            "localhost",
+            "unsupported certificate",
+        ),
+        (
+            "other",
+            Some("own/leader"),
+            "localhost",
+            "unable to get local issuer certificate",
+        ),
+        ("own", Some("own/leader"), "agent.example", elsewhere),
+    ] {
+        let (code, _, stderr) = ask(ca, client, host);
+        assert!(code != 0 && stderr.contains(said), "{said}: {stderr}");
+        let known = explained.iter().position(|words| *words == said);
+        explained.remove(known.unwrap_or_else(|| panic!("{said} is not explained")));
+    }
+    assert!(explained.is_empty(), "{explained:?}");
 }
 
 /// Whoever goes on with one for a single machine is told that it stays one.

@@ -41,6 +41,8 @@ it is in your `PATH`.
 netanvil-cli test --url https://example.com --rps 1000 --duration 30s
 ```
 
+A test like this runs on this machine alone and needs no certificates.
+
 For adaptive rate control (find max RPS under a latency constraint):
 
 ```sh
@@ -72,11 +74,26 @@ to each agent's CPU core count and aggregating metrics centrally.
 ### Trying it on one machine
 
 Agents, leaders and everybody who uses them prove who they are with certificates
-(mTLS). This makes what you need to try everything on one machine, and prints the
-commands to go on with:
+(mTLS). This makes all that you need to try everything on one machine, in
+`~/.config/netanvil`:
 
 ```sh
 netanvil-cli certs init
+```
+
+Then start two agents, each in a terminal of its own:
+
+```sh
+netanvil-cli agent --listen 127.0.0.1:9091 --cores 1
+netanvil-cli agent --listen 127.0.0.1:9092 --cores 1
+```
+
+The leader shares the load between them. Give it the URL of something that you may
+test:
+
+```sh
+netanvil-cli leader --workers localhost:9091,localhost:9092 \
+  --url http://localhost:8080 --rps 100 --duration 10s
 ```
 
 These certificates are of no use on other machines.

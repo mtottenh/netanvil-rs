@@ -246,6 +246,40 @@ A proxy in front of a service has to pass on the connections as they are. If it 
 TLS itself, the service only sees the certificate of the proxy, so all its users can
 do the same.
 
+# WHEN A CONNECTION FAILS
+
+*netanvil-cli* says what is wrong with a certificate and what helps. Others, such as
+*curl*(1), only show a few words of OpenSSL. When the service has refused the client,
+these are:
+
+_certificate required_
+	The client has shown none. For *curl*(1), see *USE WITH OTHER PROGRAMS*.
+
+_unknown ca_
+	Another CA has signed the certificate of the client than the one in _ca.crt_ of
+	the service. *list* shows the fingerprint of that on both machines.
+
+_certificate expired_
+	By the clock of the service, the certificate of the client has ended, or its
+	time has not come yet. Compare the clocks, and see *RENEWAL*.
+
+_unsupported certificate_
+	The client has shown the certificate of an agent or a server.
+
+When the client has refused the service, these are:
+
+_unable to get local issuer certificate_
+	The client does not know the CA of the service. It needs _ca.crt_ of that. For
+	*curl*(1), see *USE WITH OTHER PROGRAMS*.
+
+_no alternative certificate subject name matches_
+	The certificate of the service is for other addresses. Use one of them, or get
+	a certificate for this one as well.
+
+Otherwise there is an answer that says more. Its status is 400 without _https_, and
+403 if the certificate is good, but not for this. With *RUST_LOG*=_debug_, a service
+also logs why a connection has ended.
+
 # CERTIFICATES OF OTHER PROGRAMS
 
 Services look for kind and name in a URI among the alternative names of a

@@ -129,6 +129,13 @@ fn assert_in_order(text: &str, expected: &[&str]) {
     }
 }
 
+/// Another press of Ctrl-C, after one that was seen. Earlier than this, it would be the
+/// same one, by somebody who holds the key down.
+fn interrupt_again(terminal: &mut Terminal) {
+    std::thread::sleep(Duration::from_millis(800));
+    terminal.send(CTRL_C);
+}
+
 /// Say yes to this question, which wants to be read first.
 fn answer(terminal: &mut Terminal, key: &str, question: &str) {
     terminal.send(key);
@@ -223,10 +230,8 @@ fn ctrl_c_waits_for_the_last_requests_and_again_it_does_not() {
     terminal.wait_for_text("of 20 requests/s");
     terminal.send(CTRL_C);
     terminal.wait_for_text("STOPPING");
-    // It is one press if somebody holds the key down.
-    std::thread::sleep(Duration::from_millis(500));
     assert!(terminal.screen.is_other());
-    terminal.send(CTRL_C);
+    interrupt_again(&mut terminal);
     assert_eq!(terminal.end().code(), Some(1));
     assert!(terminal.is_restored());
     let result = result.json();
@@ -577,12 +582,10 @@ fn a_leader_ends_after_the_third_interrupt() {
     let agent = agents[0].process.id() as i32;
     // SAFETY: this only sends a signal to a process that is still there.
     unsafe { libc::kill(agent, libc::SIGSTOP) };
-    std::thread::sleep(Duration::from_millis(400));
-    terminal.send(CTRL_C);
+    interrupt_again(&mut terminal);
     terminal.wait_for_text("Stopping at once");
-    std::thread::sleep(Duration::from_millis(400));
+    interrupt_again(&mut terminal);
     let begin = Instant::now();
-    terminal.send(CTRL_C);
     assert_eq!(terminal.end().code(), Some(1));
     assert!(begin.elapsed() < Duration::from_secs(3), "it waits");
     assert!(terminal.is_restored());

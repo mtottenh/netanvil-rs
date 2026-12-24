@@ -1,11 +1,14 @@
 //! A terminal for tests: it runs a program, types, and knows what is on the screen.
 
 use std::collections::BTreeSet;
-use std::ffi::c_int;
+use std::ffi::{c_int, CStr, OsStr};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
@@ -227,6 +230,8 @@ pub struct Terminal {
     pub screen: Screen,
     /// `None` once the terminal is gone.
     master: Option<File>,
+    /// What programs open to write to it.
+    name: PathBuf,
     child: Child,
     /// Nobody reads what the program writes.
     pub is_stalled: bool,
@@ -260,16 +265,19 @@ impl Terminal {
         stderr: Option<File>,
     ) -> Self {
         let (mut master, mut tty) = (-1, -1);
+        let mut name = [0; 256];
         let size = size(width, height);
         // It is not changed, but not every system promises that.
         let size = std::ptr::from_ref(&size).cast_mut();
         // SAFETY: the pointers are valid or null. Both descriptors are new, so they
         // belong to nobody else.
         let (master, tty) = unsafe {
-            let result = libc::openpty(&mut master, &mut tty, null_mut(), null_mut(), size);
-            check(result);
+            let to = name.as_mut_ptr();
+            check(libc::openpty(&mut master, &mut tty, to, null_mut(), size));
             (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(tty))
         };
+        // SAFETY: names are much shorter, so there is a zero at the end.
+        let name = unsafe { CStr::from_ptr(name.as_ptr()) };
         for (fd, command, value) in [
             (&master, libc::F_SETFD, libc::FD_CLOEXEC),
             (&tty, libc::F_SETFD, libc::FD_CLOEXEC),
@@ -306,9 +314,25 @@ impl Terminal {
         Self {
             screen: Screen::new(width, height),
             master: Some(master.into()),
+            name: OsStr::from_bytes(name.to_bytes()).into(),
             child,
             is_stalled: false,
             before,
+        }
+    }
+
+    /// Read nothing any more, and take all room that is left in its buffer. What is
+    /// on the screen is of no use afterwards.
+    pub fn fill(&mut self) {
+        self.is_stalled = true;
+        let mut options = File::options();
+        let options = options.write(true);
+        let options = options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        let mut tty = options.open(&self.name).unwrap();
+        // The kernel makes some room when it moves what it has.
+        for _ in 0..20 {
+            while tty.write(b" ").is_ok_and(|written| written > 0) {}
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -409,7 +433,13 @@ impl Terminal {
             && screen.shows_cursor
             && !screen.marks_pastes
             && screen.wraps
-            && settings(self.master()) == self.before
+            && self.has_its_settings()
+    }
+
+    /// Whether what somebody types is a line for the shell again, whatever is on the
+    /// screen.
+    pub fn has_its_settings(&self) -> bool {
+        settings(self.master()) == self.before
     }
 }
 

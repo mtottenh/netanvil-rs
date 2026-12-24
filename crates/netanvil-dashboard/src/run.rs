@@ -86,8 +86,19 @@ pub struct Dashboard {
 const TICK: Duration = Duration::from_millis(250);
 /// Keys that come faster share a picture.
 const BETWEEN_KEYS: Duration = Duration::from_millis(30);
-/// Who holds Ctrl-C down for a moment has pressed it once.
-const ONE_PRESS: Duration = Duration::from_millis(300);
+/// A key that is held down comes again after up to about this time, and then faster.
+const ONE_PRESS: Duration = Duration::from_millis(700);
+
+/// Presses of a key. Whoever holds it down has pressed it once.
+#[derive(Default)]
+struct Presses(Option<Instant>);
+
+impl Presses {
+    fn is_new(&mut self, now: Instant) -> bool {
+        let last = self.0.replace(now);
+        last.is_none_or(|last| now.saturating_duration_since(last) >= ONE_PRESS)
+    }
+}
 
 impl Dashboard {
     /// Show it. The error says why that is not possible here, and then nothing has
@@ -125,7 +136,7 @@ impl Dashboard {
                 state: State::Away,
                 is_covered: false,
                 interrupts: 0,
-                pressed: None,
+                presses: Presses::default(),
                 next_tick: now,
                 drawn: now,
                 is_new: true,
@@ -234,8 +245,8 @@ struct View<S> {
     /// Between [`Source::cover`] and [`Source::uncover`].
     is_covered: bool,
     interrupts: u32,
-    /// When Ctrl-C was pressed the last time.
-    pressed: Option<Instant>,
+    /// Of Ctrl-C.
+    presses: Presses,
     /// When to look for news again.
     next_tick: Instant,
     /// When the last picture was drawn.
@@ -414,12 +425,9 @@ impl<S: Source> View<S> {
     }
 
     fn ctrl_c(&mut self) {
-        let now = self.app.clock;
-        let is_held = |last| now.saturating_duration_since(last) < ONE_PRESS;
-        if self.pressed.is_some_and(is_held) {
+        if !self.presses.is_new(self.app.clock) {
             return;
         }
-        self.pressed = Some(now);
         match self.ctrl_c {
             CtrlC::Leave => self.close(),
             // The handler counts, so it can end the process if all else fails.
@@ -453,5 +461,27 @@ impl<S: Source> View<S> {
             (self.shown, self.drawn, self.is_new) = (shown, now, false);
         }
         self.terminal.send()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_that_is_held_down_is_pressed_once() {
+        let begin = Instant::now();
+        let mut presses = Presses::default();
+        let mut new_at = |times: &[u64]| -> Vec<u64> {
+            let is_new = |ms: &&u64| presses.is_new(begin + Duration::from_millis(**ms));
+            times.iter().filter(is_new).copied().collect()
+        };
+        // It comes again after half a second, and then 30 times a second.
+        let held: Vec<_> = [0, 660]
+            .into_iter()
+            .chain((690..3_000).step_by(33))
+            .collect();
+        assert_eq!(new_at(&held), [0]);
+        assert_eq!(new_at(&[3_800, 4_600, 4_700]), [3_800, 4_600]);
     }
 }

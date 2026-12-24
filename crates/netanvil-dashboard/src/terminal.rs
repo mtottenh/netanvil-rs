@@ -75,18 +75,19 @@ pub fn restore(patience: Duration) -> bool {
     lock();
     LEFT.store(END.len(), SeqCst);
     let (tty, until) = (TTY.load(SeqCst), Instant::now() + patience);
+    // First, because it never waits: another signal may end the process meanwhile.
+    // SAFETY: `enter` has written the settings, see `Settings`. What was typed for
+    // the view is not for the shell.
+    unsafe {
+        libc::tcflush(tty, libc::TCIFLUSH);
+        libc::tcsetattr(tty, libc::TCSANOW, (*BEFORE.0.get()).as_ptr());
+    }
     while !send_end() {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
         wait_for_room(Some(left));
-    }
-    // SAFETY: `enter` has written the settings, see `Settings`. What was typed for
-    // the view is not for the shell.
-    unsafe {
-        libc::tcflush(tty, libc::TCIFLUSH);
-        libc::tcsetattr(tty, libc::TCSANOW, (*BEFORE.0.get()).as_ptr());
     }
     unlock();
     true

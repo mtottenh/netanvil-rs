@@ -170,6 +170,13 @@ fn answer(terminal: &mut Terminal, key: &str, question: &str) {
     terminal.send("y");
 }
 
+/// Another press of Ctrl-C, after one that was seen. Earlier than this, it would be the
+/// same one.
+fn interrupt_again(terminal: &mut Terminal) {
+    std::thread::sleep(Duration::from_millis(800));
+    terminal.send("\x03");
+}
+
 fn pause(terminal: &mut Terminal) {
     answer(terminal, "p", "Pause");
 }
@@ -245,8 +252,7 @@ fn it_follows_the_size_of_the_terminal() {
     }
     terminal.send("\x03");
     terminal.wait_for_text("Stopping");
-    std::thread::sleep(Duration::from_millis(400));
-    terminal.send("\x03");
+    interrupt_again(&mut terminal);
     assert!(terminal.end().success());
     assert_in_order(&terminal, &["a line of the log", "the report"]);
 }
@@ -273,12 +279,11 @@ fn ctrl_l_repairs_what_others_have_written() {
 #[test]
 fn the_third_interrupt_ends_the_program_whatever_it_does() {
     let mut terminal = start("never end");
-    for expected in ["waiting for the last requests", "Ctrl-C again ends without"] {
-        terminal.send("\x03");
-        terminal.wait_for_text(expected);
-        std::thread::sleep(Duration::from_millis(400));
-    }
     terminal.send("\x03");
+    terminal.wait_for_text("waiting for the last requests");
+    interrupt_again(&mut terminal);
+    terminal.wait_for_text("Ctrl-C again ends without");
+    interrupt_again(&mut terminal);
     assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     assert!(terminal.is_restored());
 }
@@ -319,8 +324,7 @@ fn a_panic_elsewhere_is_reported_but_not_on_the_view() {
     assert!(!terminal.screen.text().contains("a part is lost"));
     terminal.send("\x03");
     terminal.wait_for_text("Stopping");
-    std::thread::sleep(Duration::from_millis(400));
-    terminal.send("\x03");
+    interrupt_again(&mut terminal);
     assert!(terminal.end().success());
     let expected = ["a line of the log", "a part is lost", "the report"];
     assert_in_order(&terminal, &expected);
@@ -423,8 +427,7 @@ fn nobody_waits_for_a_terminal_that_takes_nothing() {
     // It still obeys, and ends, although nobody reads what it writes.
     terminal.send("\x03");
     wait_for_text_in(&file, "Interrupted(1)");
-    std::thread::sleep(Duration::from_millis(400));
-    terminal.send("\x03");
+    interrupt_again(&mut terminal);
     assert!(terminal.end().success());
     wait_for_text_in(&file, "the report");
 }
@@ -438,14 +441,27 @@ fn a_terminal_that_takes_nothing_at_the_end_is_restored_later() {
     terminal.wait_for_text("checkout-soak");
     stall(&mut terminal);
     terminal.send("\x03");
-    std::thread::sleep(Duration::from_millis(400));
-    terminal.send("\x03");
+    wait_for_text_in(&file, "Interrupted(1)");
+    interrupt_again(&mut terminal);
     wait_for_text_in(&file, "does not know that");
     std::thread::sleep(Duration::from_millis(200));
     assert!(!std::fs::read_to_string(&file).unwrap().contains("report"));
     terminal.is_stalled = false;
     assert!(terminal.end().success());
     assert!(terminal.is_restored(), "{:?}", terminal.screen);
+}
+
+/// Whoever sends a second signal does not wait for such a terminal. When it takes
+/// something again, the shell gets lines as before.
+#[test]
+fn a_second_signal_leaves_the_settings_in_order() {
+    let mut terminal = start("run");
+    terminal.fill();
+    terminal.signal(libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(200));
+    terminal.signal(libc::SIGTERM);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
+    assert!(terminal.has_its_settings());
 }
 
 /// Read nothing any more, until its buffer is full. That takes a few pictures.

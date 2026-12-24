@@ -30,10 +30,17 @@ pub(crate) enum Rule {
     Secret,
     /// Change it: whom we trust.
     Trusted,
-    /// Change which files are in it. Nobody can if it is mounted for reading
-    /// only.
-    Directory { read_only: bool },
+    /// Exchange the files in it, or add one that is missing.
+    Directory {
+        /// It is mounted like that here. Others may be able to write into it
+        /// elsewhere.
+        read_only: bool,
+    },
 }
+
+/// In a directory with this bit, others can add files, but not move or delete
+/// those that are there.
+const STICKY: u32 = 0o1000;
 
 impl Rule {
     fn check(self, owner: u32, mode: u32, me: u32) -> Result<(), String> {
@@ -45,10 +52,10 @@ impl Rule {
             // container with a mounted secret.
             Self::Secret if owner == 0 => 0o037,
             Self::Secret => 0o077,
-            // A mounted secret of Kubernetes. Otherwise everybody could write
-            // into its directory.
-            Self::Directory { read_only: true } => 0,
-            Self::Trusted | Self::Directory { read_only: false } => 0o022,
+            // A mounted secret of Kubernetes, whose mode is 1777. What others
+            // add elsewhere belongs to them, and so it is not used.
+            Self::Directory { read_only: true } if mode & STICKY != 0 => 0,
+            Self::Trusted | Self::Directory { .. } => 0o022,
         };
         if mode & denied == 0 {
             return Ok(());
@@ -62,8 +69,13 @@ impl Rule {
             Self::Trusted => {
                 format!("others can change it, its mode is {mode:04o}. Use chmod go-w")
             }
-            Self::Directory { .. } => format!(
-                "others can replace the files in it, its mode is {mode:04o}. Use chmod go-w"
+            Self::Directory { read_only } => format!(
+                "others can replace the files in it, its mode is {mode:04o}. Use chmod go-w{}",
+                if read_only {
+                    " where it can be changed"
+                } else {
+                    ""
+                }
             ),
         })
     }
@@ -324,8 +336,15 @@ mod tests {
         assert!(dir.check(0, 0o1777, ME).is_err());
         // A mounted secret.
         let mounted = Rule::Directory { read_only: true };
-        assert_eq!(mounted.check(0, 0o1777, ME), Ok(()));
-        assert!(mounted.check(OTHER, 0o755, ME).is_err());
+        for mode in [0o1777, 0o755, 0o500] {
+            assert_eq!(mounted.check(0, mode, ME), Ok(()), "{mode:o}");
+            assert!(mounted.check(OTHER, mode, ME).is_err(), "{mode:o}");
+        }
+        // Where it is not read-only, others could exchange its files.
+        for mode in [0o777, 0o775, 0o757, 0o6777] {
+            let error = mounted.check(0, mode, ME).unwrap_err();
+            assert!(error.contains(&format!("{mode:04o}")), "{error}");
+        }
     }
 
     #[test]

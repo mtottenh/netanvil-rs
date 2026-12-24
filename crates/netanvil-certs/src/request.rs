@@ -95,9 +95,17 @@ impl Request {
                                     continue;
                                 }
                             };
-                            if !addresses.contains(&address) {
-                                addresses.push(address);
+                            if addresses.contains(&address) {
+                                continue;
                             }
+                            // Now, as it takes long to compare very many.
+                            if addresses.len() == MAX_ADDRESSES {
+                                return Err(format!(
+                                    "the certificate request names more than {MAX_ADDRESSES} \
+                                     addresses, which nobody could check"
+                                ));
+                            }
+                            addresses.push(address);
                         }
                     }
                     _ if extension.oid == oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME => {
@@ -106,12 +114,6 @@ impl Request {
                     _ => leave_out("extensions such as usages"),
                 }
             }
-        }
-        if addresses.len() > MAX_ADDRESSES {
-            return Err(format!(
-                "the certificate request names {} addresses, but {MAX_ADDRESSES} are enough",
-                addresses.len()
-            ));
         }
         Ok(Self {
             key: PublicKey::from_der(info.subject_pki.raw)?,
@@ -236,7 +238,12 @@ mod tests {
     fn nobody_can_check_a_thousand_addresses() {
         let names = |count| (0..count).map(|i| dns(&format!("a{i}.example"))).collect();
         assert_eq!(read(&der(named(names(100)))).unwrap().addresses.len(), 100);
-        assert!(error(&der(named(names(101)))).contains("101"));
+        // Whatever comes after them is not looked at.
+        let bad = [names(101), vec![dns("a b")]].concat();
+        for too_many in [names(101), bad] {
+            let error = error(&der(named(too_many)));
+            assert!(error.contains("more than 100"), "{error}");
+        }
         // The same one again is not another one.
         let same = vec![dns("a.example"); 101];
         assert_eq!(read(&der(named(same))).unwrap().addresses.len(), 1);

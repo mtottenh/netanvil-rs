@@ -834,7 +834,7 @@ fn event_log_marks_the_requests_of_the_warmup() {
     let dir = tempfile::tempdir().unwrap();
     let result = run_clean(TestConfig {
         duration: Duration::from_secs(2),
-        warmup_duration: Some(Duration::from_secs(1)),
+        warmup: Some(Duration::from_secs(1)),
         event_log: Some(EventLogOutput {
             output_dir: dir.path().to_str().unwrap().into(),
             sample_rate: 1.0,

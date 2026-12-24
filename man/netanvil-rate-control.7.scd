@@ -389,8 +389,8 @@ error. With *--api-port*, it is only a warning, as the signal can be pushed.
 	Poll a JSON object and use this field of it, as _external:FIELD_. For
 	*netanvil-cli test*(1), the URL has to be http://. A leader also accepts
 	https://. Proxy settings such as _http_proxy_ are not used, and redirects
-	are not followed. Only an answer with a status from 200 to 299 counts. Otherwise the
-	signal is missing.
+	are not followed. Only a complete answer with a status from 200 to 299 counts.
+	Otherwise the signal is missing.
 
 A signal must be known to rise or to fall when the rate rises. *--limit* tells
 from _<_ or _>_, and *--setpoint* from _,falls_. If that is wrong, the rate goes to

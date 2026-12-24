@@ -46,6 +46,9 @@ impl WrongWay {
         let at = self.low.partition_point(|(low, _)| *low < rate * 0.999);
         self.low.insert(at, (rate, value));
         self.low.truncate(LOW_VALUES);
+        // The rate may have grown fast.
+        let near = self.low[0].0 * DIFFERENT;
+        self.low.retain(|(low, _)| *low <= near);
         if self.high.is_none_or(|(highest, _)| rate >= highest) {
             self.high = Some((rate, value));
         }
@@ -144,6 +147,7 @@ mod tests {
         let (lowest, highest) = ((10.0, Bound::Lowest), (900.0, Bound::Highest));
         let idle = |rate: f64| 100.0 - rate / 10.0;
         let busy = |rate: f64| rate / 10.0;
+        assert!(warned(HigherIsWorse, 50.0, (0.0, Bound::Lowest), idle));
         assert!(warned(HigherIsWorse, 50.0, lowest, idle));
         assert!(warned(LowerIsWorse, 50.0, lowest, busy));
         assert!(warned(HigherIsWorse, 95.0, highest, idle));

@@ -16,7 +16,7 @@ use netanvil_net::{
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::RequestExecutor;
+use netanvil_types::{Protocol, RequestExecutor, UdpProtocolConfig};
 
 use crate::counter::{DnsPacketSource, QueryCounter};
 use crate::wire::{self, Response, NXDOMAIN};
@@ -47,11 +47,11 @@ pub struct DnsConfig {
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Protocol::Dns.facts().default_request_timeout,
             nxdomain_is_error: false,
             tcp_fallback: true,
             max_sockets: DEFAULT_MAX_SOCKETS,
-            loss_timeout: Duration::from_secs(1),
+            loss_timeout: UdpProtocolConfig::default().loss_timeout,
             source_addr: None,
         }
     }

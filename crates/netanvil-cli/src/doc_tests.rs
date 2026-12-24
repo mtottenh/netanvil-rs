@@ -1537,6 +1537,83 @@ fn lists_of_protocols_and_plugin_types_are_complete() {
     report("incomplete lists", failures);
 }
 
+/// The part of a file under a heading, up to the next one of any level.
+fn section(file: &str, heading: &str) -> String {
+    let text = read(file);
+    let start = format!("\n{heading}\n");
+    let (_, section) = text
+        .split_once(&start)
+        .unwrap_or_else(|| panic!("{file}: no section {heading:?}"));
+    section.split("\n#").next().unwrap().into()
+}
+
+/// The cells of the tables in a text, row by row.
+fn cells(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    let rows = text.lines().filter(|l| l.trim_start().starts_with('|'));
+    rows.map(|row| row.split('|').map(str::trim).collect())
+}
+
+#[test]
+fn tables_of_protocols_say_what_the_program_does() {
+    let plugins = "docs/plugins.md";
+    let architecture = "docs/architecture.md";
+    let shapes = section(plugins, "### Protocol Detection");
+    let reference = section(plugins, "### Lua Plugin");
+    let output = section(plugins, "### WASM Plugin");
+    let support = section(plugins, "### Protocol Support by Plugin Type");
+    let crates = section(architecture, "## Protocols");
+    let mut failures = Vec::new();
+    let mut expect = |is_right: bool, what: String| {
+        if !is_right {
+            failures.push(what);
+        }
+    };
+
+    let columns = cells(&support).next().unwrap();
+    for protocol in Protocol::ALL {
+        let facts = protocol.facts();
+        let schemes = facts.schemes.iter().map(|s| format!("`{}://`", s.name));
+        let schemes = schemes.collect::<Vec<_>>().join(", ");
+        let title = facts.title;
+        let has_shape = cells(&shapes).any(|row| row[1] == schemes && row[2] == title);
+        expect(
+            has_shape,
+            format!("{plugins}: no shape for {title}, {schemes}"),
+        );
+        let is_described = reference.contains(&format!("\n{title} ({schemes}):\n"));
+        expect(is_described, format!("{plugins}: no reference for {title}"));
+        let has_fields = cells(&output).any(|row| row[1].split(", ").any(|name| name == title));
+        expect(
+            has_fields,
+            format!("{plugins}: no fields in WASM for {title}"),
+        );
+        let name = format!("`netanvil-{}`", facts.name);
+        let has_crate = cells(&crates).any(|row| row[1].starts_with(title) && row[2] == name);
+        expect(has_crate, format!("{architecture}: no row for {title}"));
+        expect(
+            columns.contains(&title),
+            format!("{plugins}: support of {title} by plugins"),
+        );
+    }
+    for plugin in PluginType::ALL {
+        let facts = plugin.facts();
+        let is_it = |name: &str| PluginType::from_name(name) == Some(*plugin);
+        let Some(row) = cells(&support).find(|row| is_it(row[1])) else {
+            expect(false, format!("{plugins}: support by {}", facts.name));
+            continue;
+        };
+        for (column, answer) in columns.iter().zip(&row).skip(2) {
+            let supported = !facts.only_http || *column == Protocol::Http.facts().title;
+            let expected = if supported { "Yes" } else { "No" };
+            expect(
+                column.is_empty() || *answer == expected,
+                format!("{plugins}: {column} with {} is {answer}", facts.name),
+            );
+        }
+    }
+    report("wrong tables", failures);
+}
+
 /// The row of a table that has this in its first or in another column.
 fn row(file: &str, cell: &str) -> String {
     let text = read(file);

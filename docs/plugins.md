@@ -484,8 +484,7 @@ started with `--allow-js-plugins`.
 ## Multi-Protocol Plugins
 
 Plugins are not limited to HTTP. All but hybrid plugins can generate requests for
-any supported protocol: HTTP, DNS, TCP, UDP, and Redis. The protocol is
-determined by the `--url` scheme, and the plugin's `generate()` function must
+any supported protocol. The protocol is determined by the `--url` scheme, and the plugin's `generate()` function must
 return a table (or struct) matching that protocol.
 
 ### Protocol Detection
@@ -565,7 +564,7 @@ test configuration (`--url` and CLI flags).
 
 ### Targets
 
-DNS, TCP, UDP and Redis requests go to the `--url` targets in turn. A plugin can
+Requests of all protocols but HTTP go to the `--url` targets in turn. A plugin can
 send a request elsewhere by also returning `target = "HOST:PORT"`. A host name is
 looked up the first time it is used. That blocks the core, for at most the time
 limit of one call; if the address is not known by then, requests to that name
@@ -1180,25 +1179,25 @@ example of `on_response`.
 ```
 Is the protocol HTTP?
   |
-  No (DNS, TCP, UDP) --> Do you need per-request logic?
-  |                        |
-  |                        No --> Use native generator (no plugin needed)
-  |                        |
-  |                        Yes --> Do you need Rust crates or compiled speed?
-  |                                  |
-  |                                  No --> Use LUA
-  |                                  |
-  |                                  Yes --> Use WASM
+  No --> Do you need per-request logic?
+  |        |
+  |        No --> Use native generator (no plugin needed)
+  |        |
+  |        Yes --> Do you need Rust crates or compiled speed?
+  |                  |
+  |                  No --> Use LUA
+  |                  |
+  |                  Yes --> Use WASM
   |
-  Yes (HTTP) --> Do you need per-request logic?
-                   |
-                   No --> Use HYBRID (fastest, simplest)
-                   |
-                   Yes --> Do you need Rust crates or large data structures?
-                             |
-                             No --> Use LUA (easiest to write, fast enough)
-                             |
-                             Yes --> Use WASM (most powerful, but harder workflow)
+  Yes --> Do you need per-request logic?
+            |
+            No --> Use HYBRID (fastest, simplest)
+            |
+            Yes --> Do you need Rust crates or large data structures?
+                      |
+                      No --> Use LUA (easiest to write, fast enough)
+                      |
+                      Yes --> Use WASM (most powerful, but harder workflow)
 ```
 
 ### Decision Matrix

@@ -1239,13 +1239,15 @@ fn test_server_metrics_udp_datagrams() {
         metrics.datagrams_received
     );
 
-    // The server saw >= 99% of client requests, or was too slow to.
+    // The server saw >= 99% of what was sent, or was too slow to. If it answers
+    // too late, some requests never get a socket, and are errors of the client.
     let arrived = metrics.datagrams_received + overload_drops(udp_addr);
+    let sent = result.total_requests - result.client_errors;
     assert!(
-        arrived as f64 >= result.total_requests as f64 * 0.99,
-        "datagrams_received ({}) should be >= 99% of total_requests ({})",
+        arrived as f64 >= sent as f64 * 0.99,
+        "datagrams_received ({}) should be >= 99% of the requests sent ({})",
         metrics.datagrams_received,
-        result.total_requests
+        sent
     );
 
     // datagrams_sent within 1% of datagrams_received (echo sends one per recv)

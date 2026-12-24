@@ -449,6 +449,22 @@ fn a_stop_command_reaches_busy_workers_directly() {
 }
 
 #[test]
+fn the_end_of_the_load_elsewhere_cuts_nothing_off() {
+    let mut fake = fake(Duration::from_secs(3600));
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    fake.metrics_tx.send(snapshot(5)).unwrap();
+    tx.send(WorkerCommand::EndLoad).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!((result.total_requests, result.incomplete), (5, None));
+    assert!(fake.control_rx.is_empty());
+    let mut commands = fake.command_rx.drain();
+    assert!(commands.any(|c| matches!(c, TimerCommand::Stop { .. })));
+}
+
+#[test]
 fn invalid_external_rates_are_ignored() {
     let mut fake = fake(Duration::from_secs(1));
     let (tx, rx) = flume::unbounded();

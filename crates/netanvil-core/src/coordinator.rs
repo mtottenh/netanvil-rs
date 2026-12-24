@@ -79,6 +79,8 @@ pub struct Coordinator {
     external_command_rx: Option<flume::Receiver<WorkerCommand>>,
     /// When an external Stop command was carried out.
     stopped: Option<Instant>,
+    /// Whether that was before the end of the load, so that some is missing.
+    cut_off: bool,
 }
 
 /// The number of dispatched requests whose outcome a snapshot reports.
@@ -138,6 +140,7 @@ impl Coordinator {
             on_drain: None,
             external_command_rx: None,
             stopped: None,
+            cut_off: false,
         }
     }
 
@@ -273,6 +276,7 @@ impl Coordinator {
             if limit_reached || self.start_time.elapsed() >= self.test_duration {
                 // Too late to have cut anything off.
                 self.stopped = None;
+                self.cut_off = false;
                 break limit_reached;
             }
             if self.stopped.is_some() {
@@ -379,7 +383,7 @@ impl Coordinator {
 
     fn what_is_missing(&mut self) -> Option<String> {
         let mut missing = Vec::new();
-        if self.stopped.is_some() {
+        if self.cut_off {
             missing.push("the test was stopped before its end".into());
         }
         let stuck = self.threads.running();
@@ -594,13 +598,19 @@ impl Coordinator {
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
                 let at = *self.stopped.get_or_insert_with(Instant::now);
+                self.cut_off = true;
                 for worker in &self.io_workers {
                     let _ = worker.control_tx.send(WorkerControl::AbandonLate);
                 }
                 TimerCommand::Stop { at }
             }
+            WorkerCommand::EndLoad => {
+                let at = *self.stopped.get_or_insert_with(Instant::now);
+                TimerCommand::Stop { at }
+            }
             WorkerCommand::StopNow => {
                 self.stopped.get_or_insert_with(Instant::now);
+                self.cut_off = true;
                 self.drain_timeout = Duration::ZERO;
                 abort(&self.timer_handle, &self.io_workers);
                 return;

@@ -204,9 +204,10 @@ async fn stop(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     let request: StopRequest = parse(&body)?;
     let mut node = agent.lock();
     let test = addressed(&mut node, &request.test)?;
-    match request.now {
-        true => test.stop_now(),
-        false => test.stop(),
+    match (request.now, request.load_ended) {
+        (true, _) => test.stop_now(),
+        (false, true) => test.end_load(),
+        (false, false) => test.stop(),
     }
     Ok(done())
 }

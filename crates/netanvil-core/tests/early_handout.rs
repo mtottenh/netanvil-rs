@@ -226,6 +226,19 @@ fn a_stop_while_a_worker_is_stuck_loses_nothing() {
 }
 
 #[test]
+fn a_stuck_worker_sends_the_rest_if_the_load_ended_elsewhere() {
+    let config = TestConfig {
+        drain_timeout: Some(60 * SECOND),
+        ..two_workers(400.0, 60 * SECOND)
+    };
+    let end = vec![(ms(1500), WorkerCommand::EndLoad)];
+    let result = run(config, Some((ms(500), ms(2000))), end).result;
+    assert_eq!((result.abandoned_requests, &result.incomplete), (0, &None));
+    // Everything until the end, also that of the worker that was stuck.
+    assert!(result.total_requests >= 550, "{result:?}");
+}
+
+#[test]
 fn a_limited_number_of_requests_is_exact_even_if_a_worker_is_stuck() {
     let config = TestConfig {
         max_requests: Some(6_000),

@@ -811,7 +811,10 @@ fn take_early_commands(
     commands: &mut Vec<WorkerCommand>,
 ) -> Result<()> {
     for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
-        if matches!(command, WorkerCommand::Stop | WorkerCommand::StopNow) {
+        if matches!(
+            command,
+            WorkerCommand::Stop | WorkerCommand::EndLoad | WorkerCommand::StopNow
+        ) {
             return Err(NetAnvilError::StoppedEarly);
         }
         commands.push(command);

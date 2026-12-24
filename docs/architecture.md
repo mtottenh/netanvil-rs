@@ -396,7 +396,8 @@ when the test ends.
    requests are cancelled and reported as abandoned, and connections are closed.
    UDP and DNS datagrams without a reply by then count as lost. If somebody stops
    the test, a worker that is behind does not work off its queue: requests that it
-   would start more than a millisecond late are abandoned as well.
+   would start more than a millisecond late are abandoned as well. The end of the
+   duration or a limit cuts nothing off, also if the leader has to tell its agents.
 
 Every scheduled request is either dispatched or counted as dropped, unless a
 limit on the number of requests forbids it. Every dispatched request ends up in
@@ -1268,7 +1269,10 @@ during 4.3 seconds.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with
-an `autostop_threshold` of 10 can end with several thousand.
+an `autostop_threshold` of 10 can end with several thousand. The leader then stops
+the agents and says that the load has ended (`load_ended`), as opposed to being
+cancelled. So workers that are behind still send what was due before, as in a test
+on one node. The same goes for an agent that goes on after the end of the duration.
 
 ### Sharing the load
 

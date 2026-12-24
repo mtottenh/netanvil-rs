@@ -520,6 +520,7 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     let now = StopRequest {
         test: test_ref("now"),
         now: true,
+        load_ended: false,
     };
     for _ in 0..2 {
         assert_eq!(agent.command("stop", &now), None);

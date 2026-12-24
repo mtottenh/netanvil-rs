@@ -369,7 +369,8 @@ impl TestQueue {
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
             if is_second && !inner.store.unwanted().contains(&id.0) {
-                let ids = [inner.store.unwanted(), &[id.0.clone()]].concat();
+                let mut ids = inner.store.unwanted().to_vec();
+                ids.push(id.0.clone());
                 inner.store.set_unwanted(ids);
             }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);

@@ -6,6 +6,7 @@
 //! The tests measure rates and latencies, so they do not share the machine with
 //! each other: all of them are serial, whatever the test runner's thread count.
 
+use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -177,6 +178,76 @@ fn accepted_connections_have_tcp_nodelay() {
             is_it.then(|| socket.tcp_nodelay().unwrap())
         });
     assert_eq!(nodelay, Some(true));
+}
+
+/// Request-response exchanges in one batch of
+/// [`test_tcp_server_keeps_up_with_a_plain_one`].
+const EXCHANGES: usize = 500;
+
+/// How long [`EXCHANGES`] exchanges of 64 bytes for 256 take on `stream`.
+fn time_exchanges(stream: &mut std::net::TcpStream) -> Duration {
+    let (request, mut response) = ([1u8; 64], [0u8; 256]);
+    let start = std::time::Instant::now();
+    for _ in 0..EXCHANGES {
+        stream.write_all(&request).unwrap();
+        stream.read_exact(&mut response).unwrap();
+    }
+    start.elapsed()
+}
+
+/// The server does not hold up even a few of its responses: a batch of
+/// exchanges takes no longer than a few times what it takes with a plain
+/// blocking peer on the same machine, in the same run.
+///
+/// The two take turns, and the best batch of each counts, so that a busy moment
+/// does not decide. This covers one connection only.
+#[test]
+#[serial_test::serial]
+fn test_tcp_server_keeps_up_with_a_plain_one() {
+    let server = netanvil_test_servers::tcp::start_tcp_echo();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).unwrap();
+        let (mut request, response) = ([0u8; 64], [2u8; 256]);
+        while stream.read_exact(&mut request).is_ok() {
+            stream.write_all(&response).unwrap();
+        }
+    });
+    let connect = |addr| {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+    };
+    let mut ours = connect(server.addr);
+    let header = netanvil_tcp::encode_header(
+        &TcpRequestSpec {
+            target: server.addr,
+            payload: Vec::new(),
+            framing: TcpFraming::Raw,
+            expect_response: true,
+            response_max_bytes: 256,
+            mode: TcpTestMode::RR,
+            request_size: 64,
+            response_size: 256,
+            latency_us: None,
+            error_rate: None,
+        },
+        false,
+    );
+    ours.write_all(&header).unwrap();
+    let mut plain = connect(plain_addr);
+
+    let (mut our_best, mut plain_best) = (Duration::MAX, Duration::MAX);
+    for _ in 0..8 {
+        our_best = our_best.min(time_exchanges(&mut ours));
+        plain_best = plain_best.min(time_exchanges(&mut plain));
+    }
+    assert!(
+        our_best < plain_best * 4 + Duration::from_millis(200),
+        "{EXCHANGES} exchanges took {our_best:?}, with a plain peer {plain_best:?}"
+    );
 }
 
 #[test]

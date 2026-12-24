@@ -388,6 +388,28 @@ fn ctrl_z_gives_the_terminal_to_the_shell_and_fg_brings_the_view_back() {
     }
 }
 
+/// As `kill %1` does it in many shells: a stopped program only notices the first signal
+/// after the second one.
+#[test]
+fn a_stopped_program_can_be_ended() {
+    for (signal, name) in [(libc::SIGTERM, "TERM"), (libc::SIGHUP, "HUP")] {
+        let script = format!(
+            r#"set -m; "$0" "$@"; echo "stopped with $?"
+            kill -{name} %1; kill -CONT %1
+            for i in $(seq 200); do kill -0 %1 2>/dev/null && sleep 0.05; done
+            wait %1; echo "ended with $?""#
+        );
+        let mut command = command("run", &["sh", "-c", &script]);
+        let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
+        terminal.wait_for_text("checkout-soak");
+        terminal.send("\x1a");
+        assert!(terminal.end().success());
+        let expected = format!("ended with {}", 128 + signal);
+        assert_in_order(&terminal, &["stopped with 148", &expected]);
+        assert!(!terminal.screen.normal().contains("the report"));
+    }
+}
+
 #[test]
 fn nobody_waits_for_a_terminal_that_takes_nothing() {
     // What the program itself has to say goes to a file. It would wait else, as it

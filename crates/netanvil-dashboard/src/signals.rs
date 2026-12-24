@@ -75,7 +75,7 @@ impl Wakes {
 
     /// All that came since the last time.
     pub fn read(&self) -> Vec<Wake> {
-        let mut buf = [0; 64];
+        let mut buf = [0_u8; 64];
         // SAFETY: the pointer and the length are those of a slice.
         let read = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
         let read = &buf[..usize::try_from(read).unwrap_or(0)];
@@ -270,5 +270,30 @@ pub fn is_ignored(signal: c_int) -> bool {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigaction(signal, std::ptr::null(), &mut action);
         action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shells send SIGCONT together with the signal that ends a stopped job, and so
+    /// does the kernel when a terminal is gone.
+    #[test]
+    fn signals_that_come_together_are_told_apart() {
+        let wakes = Wakes::new().unwrap();
+        assert_eq!(wakes.read(), []);
+        for signal in [libc::SIGTERM, libc::SIGCONT, libc::SIGINT] {
+            tell(signal);
+        }
+        look();
+        let expected = [
+            Wake::End(libc::SIGTERM),
+            Wake::GoesOn,
+            Wake::Interrupt,
+            Wake::Look,
+        ];
+        assert_eq!(wakes.read(), expected);
+        assert_eq!(wakes.read(), []);
     }
 }

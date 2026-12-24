@@ -291,9 +291,10 @@ than the number of lost datagrams in *Packet loss*, as most requests were not
 sent, *Total delay* has a maximum of about the length of the pause, and the
 assessment is "CLIENT SATURATED" with too few connections. Set *--max-in-flight* a
 little higher than *--udp-max-sockets*, so that only a few requests can wait, or
-use more *--cores* or a lower rate. For UDP, *--udp-matching sequenced* helps as
-well if the server supports it: it needs no socket per request, so nothing queues
-up for one.
+use more *--cores* or a lower rate. The limit has a price: of a short burst, it
+also drops requests that would have got a socket in time. For UDP, *--udp-matching
+sequenced* helps as well if the server supports it: it needs no socket per
+request, so nothing queues up for one.
 
 A datagram that was sent after such a wait and got no reply is counted as lost if
 it had as much time as others needed, and at least half of *--timeout*. If it had

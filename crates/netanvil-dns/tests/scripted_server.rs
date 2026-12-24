@@ -555,7 +555,15 @@ async fn a_query_that_is_refused_is_lost_even_if_it_had_to_wait_before() {
 #[compio::test]
 async fn a_backlog_is_not_sent_at_once_after_an_outage() {
     const SOCKETS: usize = 20;
-    let (server, received) = slow_server(Duration::ZERO, SOCKETS);
+    // Shows that the server usually does not lose that many.
+    const BEFORE: usize = 100;
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = received.clone();
+    let server = delayed_server(usize::MAX, move |index| {
+        count.fetch_add(1, SeqCst);
+        let is_lost = (BEFORE..BEFORE + SOCKETS).contains(&index);
+        (!is_lost).then_some(0)
+    });
     let executor = DnsExecutor::with_config(DnsConfig {
         request_timeout: Duration::from_secs(60),
         loss_timeout: Duration::from_millis(300),
@@ -563,8 +571,12 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
         ..Default::default()
     });
     let spec = spec(server);
+    for _ in 0..BEFORE {
+        let r = run_with(&executor, &spec).await;
+        assert!(r.error.is_none(), "{r:?}");
+    }
     let mut lost: FuturesUnordered<_> = (0..SOCKETS).map(|_| run_with(&executor, &spec)).collect();
-    while received.load(SeqCst) < SOCKETS {
+    while received.load(SeqCst) < BEFORE + SOCKETS {
         let step = pin!(compio::time::sleep(Duration::from_millis(1)));
         futures::future::select(lost.next(), step).await;
     }

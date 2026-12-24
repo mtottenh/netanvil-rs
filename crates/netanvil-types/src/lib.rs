@@ -58,7 +58,7 @@ pub use request::{
     ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence, Outcome,
     ProtocolSpec, RequestContext, TimingBreakdown,
 };
-pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use signal::{read_answer, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
 pub use spec::{RateSpecConfig, SpecError, TestSpec};
 pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};

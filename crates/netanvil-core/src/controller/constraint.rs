@@ -6,6 +6,7 @@ use netanvil_types::MetricsSummary;
 use serde::{Deserialize, Serialize};
 
 use super::history::RateHistory;
+use super::wrong_way::Bound;
 
 /// What a constraint sees when it is evaluated.
 pub struct EvalContext<'a> {
@@ -99,6 +100,13 @@ pub trait Constraint {
     /// it replaces.
     fn settle(&mut self, before: f64, applied: f64);
 
+    /// After `settle`, except during warmup: `rate` applies for another `dt`. That
+    /// was decided by the constraint `by`, or by none, and may be a bound.
+    fn decided(&mut self, rate: f64, by: Option<&str>, bound: Option<Bound>, dt: Duration);
+
+    /// Somebody else decides on the rate from now on, until `on_resume`.
+    fn on_pause(&mut self);
+
     /// Called instead of `evaluate` during warmup, unless the constraint is
     /// catastrophic.
     fn observe_warmup(&mut self, _ctx: &EvalContext) {}
@@ -106,6 +114,10 @@ pub trait Constraint {
     /// Control was handed back after a time in which the constraint was not
     /// evaluated: forget what no longer describes the present.
     fn on_resume(&mut self, now: Instant);
+
+    /// What the user has to know about the control so far, in full sentences
+    /// without a period.
+    fn warnings(&self) -> Vec<String>;
 
     /// Internal values for the control trace.
     fn state(&self) -> Vec<(String, f64)>;

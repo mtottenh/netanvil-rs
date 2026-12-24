@@ -264,7 +264,10 @@ While lost requests hold all sockets, many others can queue up. To send all of
 them once there is room could be more than the server can take, even if the rate
 of the test is not. So if at some time more requests were lost than answered, only
 as many of the queue are sent as were answered then. The others fail at once with
-the same client-side error, as if they had waited too long.
+the same client-side error, as if they had waited too long. That is also so if the
+server could have taken them all, which cannot be known. They count neither as
+errors of the server nor as lost, and if they are many, the test reports that it
+had too few connections.
 
 A datagram that was sent after such a wait and got no reply is counted as lost if
 it had as much time as others needed, and at least half of *--timeout*. If it had

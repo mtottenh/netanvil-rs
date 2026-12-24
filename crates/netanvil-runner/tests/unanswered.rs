@@ -551,8 +551,6 @@ fn sending_resumes_soon_after_an_outage() {
     }
 }
 
-/// The server answers everything, but takes most of the timeout. There are
-/// sockets for a third of the requests only.
 /// It decides when requests make room for others. With sequenced matching that is
 /// only a matter of the in-flight limit, as they share a socket.
 #[test]
@@ -576,6 +574,49 @@ fn the_loss_timeout_applies_to_both_kinds_of_matching() {
     }
 }
 
+/// The server answers nothing for a while. The requests that queue up behind the
+/// lost ones are then not sent, to not overload it, but it could have answered
+/// them. So they are neither lost nor failures of the server.
+#[test]
+fn a_backlog_that_is_not_sent_is_not_blamed_on_the_server() {
+    let udp = ProtocolConfig::Udp(UdpProtocolConfig {
+        payload: b"ping".to_vec(),
+        max_sockets: Some(20),
+        ..Default::default()
+    });
+    let dropped = Arc::new(AtomicU64::new(0));
+    let count = dropped.clone();
+    let outage = Duration::from_millis(1000)..Duration::from_millis(1700);
+    let addr = udp_server(move |at| {
+        let is_dropped = outage.contains(&at);
+        count.fetch_add(is_dropped.into(), SeqCst);
+        (!is_dropped).then_some(Duration::ZERO)
+    });
+    let result = result_of(TestConfig {
+        duration: Duration::from_secs(5),
+        rate: RateConfig::Static { rps: 500.0 },
+        ..config(&[addr], udp)
+    });
+    // Nothing waited for the two seconds after which it has to fail anyway:
+    // the first requests give up after one, and then there is room.
+    let dropped = dropped.load(SeqCst);
+    let given_up = result.packets_given_up;
+    let not_sent = result.client_errors - given_up;
+    assert!(not_sent > 100, "{not_sent} not sent, {dropped} dropped");
+    let errors_of_server = result.total_errors - result.client_errors;
+    assert!(errors_of_server <= dropped, "{errors_of_server}, {dropped}");
+    assert!(result.packets_lost + given_up <= dropped, "{dropped}");
+    assert_eq!(
+        result.saturation.assessment,
+        SaturationAssessment::ClientSaturated,
+        "{:?}",
+        result.saturation
+    );
+    assert_summary_says(&result, "too few connections");
+}
+
+/// The server answers everything, but takes most of the timeout. There are
+/// sockets for a third of the requests only.
 #[test]
 fn a_lack_of_sockets_is_not_blamed_on_the_server() {
     let addr = udp_server(|_| Some(Duration::from_millis(150)));

@@ -1,0 +1,173 @@
+{
+  "adaptive": {
+    "targets": [
+      "https://a.example/"
+    ],
+    "method": "GET",
+    "duration": "90.5s",
+    "rate": {
+      "type": "Adaptive",
+      "bounds": {
+        "min_rps": 1.0,
+        "max_rps": 9.0
+      },
+      "warmup": null,
+      "initial_rps": null,
+      "constraints": [
+        {
+          "type": "Setpoint",
+          "id": "s",
+          "metric": "LatencyP99",
+          "smoother": null,
+          "target": 1.0,
+          "gains": {
+            "kp": 0.1,
+            "ki": 0.2,
+            "kd": 0.0
+          }
+        }
+      ],
+      "increase": {
+        "type": "Additive",
+        "increment": 5.0
+      },
+      "cooldown": {
+        "feedback_delay": "12s"
+      },
+      "floor": {
+        "fraction": 0.0
+      },
+      "rate_change_limits": {
+        "max_increase_pct": 0.1,
+        "max_decrease_pct": 0.5
+      }
+    },
+    "headers": [],
+    "body": {
+      "base64": "/w=="
+    },
+    "num_cores": 0,
+    "timeout": null,
+    "error_status_threshold": 400,
+    "scheduler": "ConstantRate",
+    "http_version": "Http1",
+    "protocol": null,
+    "plugin": null,
+    "connection_policy": null,
+    "external_metrics_url": null,
+    "external_metrics_field": null,
+    "max_requests": null,
+    "autostop_threshold": null,
+    "max_in_flight": 0,
+    "health_sample_rate": 0.0,
+    "control_trace": null,
+    "control_interval": "3s",
+    "refusestop_threshold": 3,
+    "target_bytes": 4,
+    "graceful_shutdown": true,
+    "max_connections": 7,
+    "connect_timeout": "2s",
+    "dns_mode": "V6",
+    "bandwidth_limit_bps": 56000,
+    "tls_client": {
+      "client_cert": "cert",
+      "client_key": "[not stored]",
+      "ca_cert": null,
+      "verify_server": true,
+      "sni_override": null,
+      "cipher_list": null,
+      "disable_session_resumption": false
+    },
+    "md5_check_enabled": false
+  },
+  "redis": {
+    "targets": [
+      "redis://127.0.0.1:1"
+    ],
+    "method": "GET",
+    "duration": "1s",
+    "rate": {
+      "type": "Step",
+      "steps": [
+        [
+          "0s",
+          1.0
+        ],
+        [
+          "0.5s",
+          2.0
+        ]
+      ]
+    },
+    "headers": [],
+    "num_cores": 0,
+    "timeout": null,
+    "error_status_threshold": 400,
+    "scheduler": "ConstantRate",
+    "http_version": "Http1",
+    "protocol": {
+      "type": "Redis",
+      "password": "[not stored]",
+      "db": null,
+      "command": "PING",
+      "args": []
+    },
+    "plugin": null,
+    "connection_policy": null,
+    "external_metrics_url": null,
+    "external_metrics_field": null,
+    "max_requests": null,
+    "autostop_threshold": null,
+    "max_in_flight": 0,
+    "health_sample_rate": 0.0,
+    "control_trace": null,
+    "control_interval": "3s",
+    "graceful_shutdown": false,
+    "md5_check_enabled": false
+  },
+  "udp": {
+    "targets": [
+      "udp://127.0.0.1:9"
+    ],
+    "method": "GET",
+    "duration": "30s",
+    "rate": {
+      "type": "Static",
+      "rps": 10.0
+    },
+    "headers": [],
+    "num_cores": 0,
+    "timeout": "2s",
+    "error_status_threshold": 400,
+    "scheduler": "ConstantRate",
+    "http_version": "Http1",
+    "protocol": {
+      "type": "Udp",
+      "payload_hex": "00ff",
+      "expect_response": true,
+      "matching": "raw",
+      "max_sockets": 9,
+      "loss_timeout": {
+        "secs": 2,
+        "nanos": 0
+      }
+    },
+    "plugin": null,
+    "connection_policy": null,
+    "external_metrics_url": null,
+    "external_metrics_field": null,
+    "max_requests": null,
+    "autostop_threshold": null,
+    "drain_timeout": "1500ms",
+    "max_in_flight": "unlimited",
+    "health_sample_rate": 0.0,
+    "control_trace": null,
+    "control_interval": "5s",
+    "warmup_duration": "2s",
+    "graceful_shutdown": true,
+    "md5_check_enabled": false,
+    "criteria": [
+      "error-rate < 1"
+    ]
+  }
+}

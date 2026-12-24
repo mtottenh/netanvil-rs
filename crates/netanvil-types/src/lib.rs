@@ -14,6 +14,7 @@ pub mod kinds;
 pub mod load;
 pub mod metrics;
 pub mod node;
+pub mod old_format;
 pub mod parse;
 pub mod placement;
 pub mod redis_spec;

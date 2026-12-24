@@ -5,15 +5,15 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use netanvil_test_servers::dns::start_dns_echo;
+use netanvil_test_servers::dns::start_dns_echo_with_config;
 use netanvil_test_servers::protocol::{
     HEADER_MIN, MODE_BIDIR, MODE_RR, MODE_SINK, MODE_SOURCE, VERSION_V2,
 };
 use netanvil_test_servers::tcp::{start_tcp_echo, start_tcp_echo_with_config};
-use netanvil_test_servers::udp::start_udp_echo;
+use netanvil_test_servers::udp::start_udp_echo_with_config;
 use netanvil_test_servers::{ServerConfig, TestServer};
 
 fn header(mode: u8) -> Vec<u8> {
@@ -92,32 +92,63 @@ fn assert_closed(clients: Vec<TcpStream>, before: usize, what: &str) {
     }
 }
 
-/// Without connections, nothing but the grace period gives a server the time
-/// to cancel what its own socket waits for.
-fn assert_idle_servers_close(before: usize) {
-    let stop: [(&str, fn()); 4] = [
-        ("TCP echo", || drop(start_tcp_echo())),
-        ("UDP echo", || drop(start_udp_echo())),
-        ("DNS echo", || drop(start_dns_echo())),
-        ("test", || {
-            drop(TestServer::builder().tcp(0).udp(0).dns(0).build())
-        }),
-    ];
-    for (what, stop) in stop {
-        stop();
-        assert_eq!(
-            open_sockets(),
-            before,
-            "the {what} server left sockets open"
-        );
-    }
+/// Let a server wait for datagrams, on its own socket and on one for a client.
+fn exchange_datagram(server: SocketAddr) {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    client.connect(server).unwrap();
+    // Long enough for a DNS query.
+    client.send(&[0; 32]).unwrap();
+    client.recv(&mut [0; 512]).unwrap();
+}
+
+/// Without TCP connections, nothing but the grace period gives a server the
+/// time to cancel what its sockets wait for.
+fn assert_servers_without_connections_close(before: usize) {
+    let config = || ServerConfig {
+        udp_idle_timeout_secs: 60,
+        ..ServerConfig::udp_default()
+    };
+    // Until it certainly waits for input.
+    let settle = || std::thread::sleep(Duration::from_millis(50));
+
+    let server = start_tcp_echo();
+    settle();
+    drop(server);
+    assert_eq!(open_sockets(), before, "TCP echo server");
+
+    let server = start_udp_echo_with_config(config());
+    exchange_datagram(server.addr);
+    settle();
+    drop(server);
+    assert_eq!(open_sockets(), before, "UDP echo server");
+
+    let server = start_dns_echo_with_config(config());
+    exchange_datagram(server.addr);
+    settle();
+    drop(server);
+    assert_eq!(open_sockets(), before, "DNS echo server");
+
+    let server = TestServer::builder()
+        .tcp(0)
+        .udp(0)
+        .dns(0)
+        .config(config())
+        .build();
+    exchange_datagram(server.udp_addr().unwrap());
+    exchange_datagram(server.dns_addr().unwrap());
+    settle();
+    drop(server);
+    assert_eq!(open_sockets(), before, "test server");
 }
 
 #[test]
 fn stopping_a_server_closes_its_sockets() {
     allow_many_files();
     let before = open_sockets();
-    assert_idle_servers_close(before);
+    assert_servers_without_connections_close(before);
     for silent in [3, 3000] {
         let server = start_tcp_echo_with_config(ServerConfig::default());
         let open = clients(server.addr, silent);

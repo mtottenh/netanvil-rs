@@ -175,7 +175,9 @@ impl WorkersObserver for Onlooker {
     }
 
     fn update(&mut self, update: &WorkersUpdate) {
-        *self.interval.borrow_mut() = Some(update.into());
+        if !update.workers.is_empty() {
+            *self.interval.borrow_mut() = Some(update.into());
+        }
     }
 }
 

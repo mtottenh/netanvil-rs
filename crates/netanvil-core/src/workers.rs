@@ -1,7 +1,7 @@
 //! What each worker does, for whoever looks for the one that is in trouble.
 //!
 //! The coordinator merges the reports of the workers and forgets which was whose.
-//! While somebody is interested, it also adds them up for each worker.
+//! While an observer is interested, it also adds them up for each worker.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -14,28 +14,41 @@ use crate::timer_thread::TimerStats;
 
 /// What the workers did between two ticks.
 pub struct WorkersUpdate<'a> {
+    /// Whether this is the first one: nothing was sent before.
+    pub is_first: bool,
     /// The time between them, without what comes after the end of the test.
     pub length: Duration,
     /// Requests that were due in this time, from the rate that was in force.
     pub due: f64,
     /// Those that the timer thread has handed to the workers, and those that it
-    /// dropped because it was itself too late.
+    /// dropped because a worker was too far behind, or it was itself too late.
     pub handed_out: u64,
-    pub missed: u64,
+    pub dropped: u64,
+    /// What each worker did. Empty if the observer was not interested in all of this
+    /// time.
     pub workers: &'a [WorkerWindow],
     /// For how long each of them has not reported, if that is too long.
     pub silent: &'a [Option<Duration>],
 }
 
+impl WorkersUpdate<'_> {
+    /// Requests that the timer thread dropped because it was itself too late. Only
+    /// known together with the workers.
+    pub fn missed(&self) -> u64 {
+        let for_workers = self.workers.iter().map(|worker| worker.dropped).sum();
+        // This was read before them, so they can be ahead.
+        self.dropped.saturating_sub(for_workers)
+    }
+}
+
 /// Is told what each worker does, in the thread that controls the test. It must
 /// never wait there.
 pub trait WorkersObserver {
-    /// Whether to put the numbers together until the next tick. Each report of a
-    /// worker costs about 10 µs then.
+    /// Whether to tell the workers apart until the next tick. Each report of a worker
+    /// costs about 10 µs then.
     fn is_interested(&self) -> bool;
 
-    /// Called at each tick before `on_progress`, if it was interested in the whole
-    /// time since the last one.
+    /// Called at each tick before `on_progress`.
     fn update(&mut self, update: &WorkersUpdate);
 }
 
@@ -43,6 +56,7 @@ pub trait WorkersObserver {
 pub(crate) struct WorkersWatch {
     observer: Box<dyn WorkersObserver>,
     is_interested: bool,
+    is_first: bool,
     since: Instant,
     windows: Vec<WorkerWindow>,
     /// What the timer thread had counted at the last tick: all that it handed out
@@ -57,6 +71,7 @@ impl WorkersWatch {
         Self {
             is_interested: observer.is_interested(),
             observer,
+            is_first: true,
             since: start,
             windows: vec![WorkerWindow::default(); num_workers],
             handed_out: 0,
@@ -74,34 +89,30 @@ impl WorkersWatch {
     pub fn tick(&mut self, now: Instant, saturation: &SaturationDetector, timer: &TimerStats) {
         let was_interested = self.is_interested;
         self.is_interested = self.observer.is_interested();
-        if !was_interested && !self.is_interested {
-            return;
-        }
         let since = |last: &mut u64, total: u64| total - std::mem::replace(last, total);
-        let handed_out = since(
-            &mut self.handed_out,
-            timer.dispatched.load(Ordering::Relaxed),
-        );
-        let all_dropped = since(&mut self.all_dropped, timer.dropped.load(Ordering::Relaxed));
-        let mut for_workers = 0;
+        // First, see `WorkersUpdate::missed`.
+        let dropped = since(&mut self.all_dropped, timer.dropped.load(Ordering::Relaxed));
         for (worker, last) in self.dropped.iter_mut().enumerate() {
             self.windows[worker].dropped = since(last, timer.dropped_by(worker));
-            for_workers += self.windows[worker].dropped;
         }
-        if was_interested {
-            let end = saturation.within_test(now);
-            let workers = 0..self.windows.len();
-            let silent: Vec<_> = workers.map(|w| saturation.silence(w, now)).collect();
-            self.observer.update(&WorkersUpdate {
-                length: end.saturating_duration_since(self.since),
-                due: saturation.due_in_last_tick(),
-                handed_out,
-                // Counted one after the other, so the sum can be ahead.
-                missed: all_dropped.saturating_sub(for_workers),
-                workers: &self.windows,
-                silent: &silent,
-            });
-        }
+        let known = 0..if was_interested {
+            self.windows.len()
+        } else {
+            0
+        };
+        let silent = known.clone().map(|w| saturation.silence(w, now));
+        self.observer.update(&WorkersUpdate {
+            is_first: std::mem::take(&mut self.is_first),
+            length: (saturation.within_test(now)).saturating_duration_since(self.since),
+            due: saturation.due_in_last_tick(),
+            handed_out: since(
+                &mut self.handed_out,
+                timer.dispatched.load(Ordering::Relaxed),
+            ),
+            dropped,
+            silent: &silent.collect::<Vec<_>>(),
+            workers: &self.windows[known],
+        });
         self.windows.fill(WorkerWindow::default());
         self.since = now;
     }
@@ -120,13 +131,16 @@ mod tests {
     #[derive(Clone, Default)]
     struct Curious {
         is_interested: Rc<Cell<bool>>,
-        /// Requests and drops by worker, those silent, and requests that were due,
-        /// handed out and missed.
+        /// Requests and drops by worker, those silent, and those that the timer thread
+        /// missed.
         told: Rc<RefCell<Vec<Told>>>,
+        /// Requests that were due, handed out and dropped.
+        sums: Rc<RefCell<Vec<(f64, u64, u64)>>>,
         lengths: Rc<RefCell<Vec<Duration>>>,
+        updates: Rc<Cell<u32>>,
     }
 
-    type Told = (Vec<u64>, Vec<u64>, Vec<bool>, (f64, u64, u64));
+    type Told = (Vec<u64>, Vec<u64>, Vec<bool>, u64);
 
     impl WorkersObserver for Curious {
         fn is_interested(&self) -> bool {
@@ -134,13 +148,22 @@ mod tests {
         }
 
         fn update(&mut self, update: &WorkersUpdate) {
+            let earlier = self.updates.replace(self.updates.get() + 1);
+            assert_eq!(update.is_first, earlier == 0);
             self.lengths.borrow_mut().push(update.length);
+            self.sums
+                .borrow_mut()
+                .push((update.due.round(), update.handed_out, update.dropped));
+            assert_eq!(update.workers.len(), update.silent.len());
+            if update.workers.is_empty() {
+                return;
+            }
             let workers = update.workers.iter();
             self.told.borrow_mut().push((
                 workers.clone().map(|w| w.counts.requests).collect(),
                 workers.map(|w| w.dropped).collect(),
                 update.silent.iter().map(Option::is_some).collect(),
-                (update.due.round(), update.handed_out, update.missed),
+                update.missed(),
             ));
         }
     }
@@ -196,12 +219,22 @@ mod tests {
         assert_eq!(
             *curious.told.borrow(),
             [
-                (vec![63, 20], vec![0, 2], vec![false; 2], (100.0, 83, 0)),
-                (vec![50, 0], vec![0, 0], vec![false; 2], (100.0, 50, 4)),
-                (vec![40, 0], vec![0, 0], vec![false, true], (100.0, 40, 0)),
+                (vec![63, 20], vec![0, 2], vec![false; 2], 0),
+                (vec![50, 0], vec![0, 0], vec![false; 2], 4),
+                (vec![40, 0], vec![0, 0], vec![false, true], 0),
             ]
         );
-        assert_eq!(*curious.lengths.borrow(), [TICK; 3]);
+        // All together are known also without that.
+        let of_all = [
+            (100.0, 2, 7),
+            (100.0, 2, 5),
+            (100.0, 83, 2),
+            (100.0, 50, 4),
+            (100.0, 40, 0),
+            (100.0, 30, 0),
+        ];
+        assert_eq!(*curious.sums.borrow(), of_all);
+        assert_eq!(*curious.lengths.borrow(), [TICK; 6]);
     }
 
     #[test]
@@ -218,7 +251,7 @@ mod tests {
             watch.tick(now, &saturation, &timer);
         }
         assert_eq!(*curious.lengths.borrow(), [TICK, TICK / 2]);
-        let due = curious.told.take().into_iter().map(|(.., (due, _, _))| due);
+        let due = curious.sums.take().into_iter().map(|(due, ..)| due);
         assert!(due.eq([100.0, 50.0]));
     }
 }

@@ -33,7 +33,7 @@ impl From<&WorkersUpdate<'_>> for Interval {
             length: update.length,
             due: update.due,
             handed_out: update.handed_out,
-            missed: update.missed,
+            missed: update.missed(),
             workers: update.workers.to_vec(),
             silent: update.silent.to_vec(),
         }

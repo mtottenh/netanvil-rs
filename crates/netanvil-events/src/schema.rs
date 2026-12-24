@@ -214,12 +214,13 @@ impl EventSchemaBuilder {
     fn build_arrow_schema(&self) -> Schema {
         let mut fields = Vec::new();
 
-        // Always present: identity + timestamp + status + protocol
+        // Always present: identity, timestamp, status, protocol and phase
         fields.push(Field::new("request_id", DataType::UInt64, false));
         fields.push(Field::new("core_id", DataType::UInt16, false));
         fields.push(Field::new("timestamp_us", DataType::UInt64, false));
         fields.push(Field::new("status", DataType::UInt16, false));
         fields.push(Field::new("protocol", DataType::Utf8, false));
+        fields.push(Field::new("warmup", DataType::Boolean, false));
 
         // Coordinated omission
         if self.include_co {
@@ -290,6 +291,7 @@ mod tests {
         assert!(fields.contains(&"timestamp_us"));
         assert!(fields.contains(&"status"));
         assert!(fields.contains(&"protocol"));
+        assert!(fields.contains(&"warmup"));
         // Timing/bytes/errors not included by default
         assert!(!fields.contains(&"total_us"));
         assert!(!fields.contains(&"bytes_sent"));

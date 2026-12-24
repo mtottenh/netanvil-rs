@@ -807,6 +807,61 @@ fn event_log_names_the_protocol() {
     assert!(!log.windows(4).any(|w| w == b"http"));
 }
 
+/// Another test may write to the directory after this one has been checked.
+#[test]
+fn an_event_log_is_never_written_over() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let test = prepare(TestConfig {
+        event_log: Some(EventLogOutput {
+            output_dir: dir.path().to_str().unwrap().into(),
+            sample_rate: 1.0,
+        }),
+        ..config(&[url(&server, "http")], None)
+    })
+    .unwrap();
+    let log = dir.path().join("events_core_0.arrow");
+    std::fs::write(&log, "precious").unwrap();
+
+    let error = test.run(Hooks::default()).unwrap_err().to_string();
+    assert!(error.contains("events_core_0.arrow"), "{error}");
+    assert_eq!(std::fs::read(&log).unwrap(), b"precious");
+    assert!(server.requests().is_empty());
+}
+
+/// Without the warmup, the log has the requests of the result.
+#[test]
+fn event_log_marks_the_requests_of_the_warmup() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let result = run_clean(TestConfig {
+        duration: Duration::from_secs(2),
+        warmup_duration: Some(Duration::from_secs(1)),
+        event_log: Some(EventLogOutput {
+            output_dir: dir.path().to_str().unwrap().into(),
+            sample_rate: 1.0,
+        }),
+        ..config(&[url(&server, "http")], None)
+    });
+
+    let file = std::fs::File::open(dir.path().join("events_core_0.arrow")).unwrap();
+    // Rows of the warmup, and measured ones.
+    let mut rows = [0, 0];
+    for batch in StreamReader::try_new(file, None).unwrap() {
+        let batch = batch.unwrap();
+        let column = batch.column_by_name("warmup").expect("a column `warmup`");
+        let column = column.as_any().downcast_ref::<BooleanArray>().unwrap();
+        for warmup in column {
+            rows[usize::from(!warmup.unwrap())] += 1;
+        }
+    }
+    assert!(rows[0] > 0, "{rows:?}");
+    assert_eq!(rows[1], result.total_requests);
+    assert_eq!(rows[0] + rows[1], server.requests().len() as u64);
+}
+
 /// The log and the results classify status codes by the same threshold.
 #[test]
 fn event_log_uses_the_configured_error_threshold() {

@@ -908,7 +908,7 @@ fn an_overloaded_timer_does_not_make_the_rate_look_higher() {
 struct PanickingRecorder;
 
 impl EventRecorder for PanickingRecorder {
-    fn record(&self, _result: &ExecutionResult) {
+    fn record(&self, _result: &ExecutionResult, _warmup: bool) {
         panic!("deliberate panic");
     }
     fn flush(&self) {}
@@ -933,7 +933,7 @@ struct ForgetfulRecorder {
 }
 
 impl EventRecorder for ForgetfulRecorder {
-    fn record(&self, _result: &ExecutionResult) {
+    fn record(&self, _result: &ExecutionResult, _warmup: bool) {
         self.records.set(self.records.get() + 1);
         self.lost.set(self.lost.get() + self.records.get() % 2);
     }

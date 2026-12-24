@@ -258,7 +258,20 @@ protocol than that of the target, unless it is given with its default value.
 
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
-	_events\_core\_N.arrow_ for post-test statistical analysis. If the disk
+	_events\_core\_N.arrow_ for post-test statistical analysis. The directory
+	is created if necessary. A test is refused, before it sends anything, if
+	the directory already has such files: use a new one for each test, or move
+	or remove them.
+
+	The log also has the requests of the warmup (*--warmup*), which the results
+	leave out. They have _true_ in the column _warmup_, so leave out those rows
+	before calculating percentiles to compare with the results. Requests without
+	an end are not in the log: those that were not sent, and those that were
+	abandoned because they were unfinished at the end. The results have the
+	number of the latter as _abandoned\_requests_ ("Abandoned" in text). That
+	does not include requests of the warmup.
+
+	If the disk
 	cannot keep up, events are left out. The results then say how many, and
 	the command ends with status 1. If the disk is full, the file ends with
 	the last batch that fit.

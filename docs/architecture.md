@@ -721,11 +721,20 @@ See [plugins.md](plugins.md) for the user-facing plugin guide.
 
 ## Event log
 
-With an event log, each worker collects one row per request and hands full
-batches to a writer thread, which is shared by all workers of the test. File I/O
+With an event log, each worker collects one row per completed request and hands
+full batches to a writer thread, which is shared by all workers of the test. File I/O
 therefore never blocks a worker. The queue is bounded: if the disk cannot keep
 up, whole batches are dropped, and the result says how many rows are missing. At
 the end the worker waits until its file is complete.
+
+The column `warmup` says whether the request belongs to the warmup. The worker
+passes on what it decided for its metrics, so the other rows are those of the
+result.
+
+A directory holds the log of one test, as files of an earlier one could not be
+told apart from its own. The runner refuses a test whose directory already has
+such files, and no file is ever opened that exists, also if another test creates
+it in the meantime.
 
 A batch is written as a whole. If that fails, for example because the disk is
 full, the file is cut off after the last complete batch, and nothing more is

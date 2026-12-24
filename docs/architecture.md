@@ -163,9 +163,16 @@ servers of a local test and of an agent, and the leader. They need little time, 
 a machine with too much to do, they would get it late. Then a stop or a new rate would
 wait, and a leader could take an agent for lost. Loading a plugin is ordinary work and
 has no such priority. Like all negative nice values, these need `CAP_SYS_NICE` or a
-limit that allows them (`ulimit -e`); without, all threads keep the priority of the
-process. Nice values only count among the threads of a control group (and of a session,
-if the kernel groups by session). Between groups, their CPU weights decide.
+limit that allows them. `ulimit -e 35` is enough for -15. If less is allowed, the
+threads that control a test take what they can get above the workers. Without any
+right, all threads keep the priority of the process. Nice values only count among the
+threads of a control group (and of a session, if the kernel groups by session).
+Between groups, their CPU weights decide.
+
+If the coordinator shares the only CPU of a worker, it interrupts that a little more
+often, which the slowest 1% of the requests show: with one CPU and a debug build, a
+p99 lateness of 19 instead of 5 us was measured. With a CPU of its own, there was no
+difference.
 
 **Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
 request by its own clock, never before it is due. To sleep until exactly then would
@@ -780,6 +787,13 @@ same in both:
 | `PUT /targets`, `PUT /headers` | Replace all of them |
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
+
+Commands take effect at once, not at the end of the control interval. That includes
+all changes of the rate that need no measurements: a hold and its end, a new rate or
+step, and new bounds of an adaptive rate that the present one is outside of. A new
+limit of a constraint shows in the next decision. `GET /metrics` and `GET /status` are
+only updated with each control interval, so until then they show the target rate as it
+was. `GET /controller` shows the present one.
 
 - 400: the body is wrong. Rates, targets and headers have to be ones that the test
   could have started with.

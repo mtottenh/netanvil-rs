@@ -372,7 +372,12 @@ The rate never rises without evidence that the target is healthy:
 ## Holding the rate
 
 *PUT /hold* on the control API holds the rate at a value and suspends the
-controller. After *DELETE /hold* it continues from the held rate.
+controller. After *DELETE /hold*, an adaptive rate continues from the held one, or
+from the nearest of its bounds, for example from the lowest after a pause (_0_). A
+static rate returns to its value, and steps to the one that is due by then.
+
+This and changes with *PUT /controller* take effect at once. */metrics* and
+*/status* show the target rate of the last control interval until the next one.
 
 ## Accepted values
 

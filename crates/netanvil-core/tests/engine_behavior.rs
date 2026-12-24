@@ -3,6 +3,7 @@ mod common;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -615,6 +616,126 @@ fn a_test_nobody_waits_for_is_not_started() {
         .expect("the test was started")
         .unwrap_err();
     assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
+}
+
+/// All commands that change the rate without a look at measurements, with the
+/// longest control interval that there is.
+#[test]
+fn commands_that_change_the_rate_do_not_wait_for_the_end_of_a_window() {
+    use serde_json::json;
+    let hold = |rps| Some(WorkerCommand::Hold(HoldCommand::Hold(rps)));
+    let release = || Some(WorkerCommand::Hold(HoldCommand::Release));
+    let adaptive = |initial_rps: f64| {
+        let config = json!({ "Adaptive": {
+            "bounds": { "min_rps": 2.0, "max_rps": 1000.0 },
+            "initial_rps": initial_rps,
+            "constraints": [],
+        }});
+        serde_json::from_value(config).unwrap()
+    };
+    let steps = vec![(Duration::ZERO, 2.0), (Duration::from_secs(3000), 500.0)];
+    // Each command makes a slow rate fast, or a fast one slow.
+    let tests = [
+        (
+            RateConfig::Static { rps: 2.0 },
+            false,
+            vec![
+                ("a hold", hold(500.0), json!({})),
+                ("the end of a hold", release(), json!({})),
+                ("set_rate", None, json!({ "rps": 500.0 })),
+                ("a pause", hold(0.0), json!({})),
+                ("the end of a pause", release(), json!({})),
+                ("set_rate", None, json!({ "rps": 2.0 })),
+            ],
+        ),
+        (
+            RateConfig::Step { steps },
+            false,
+            vec![
+                ("jump_to_step", None, json!({ "step_index": 1 })),
+                ("jump_to_step", None, json!({ "step_index": 0 })),
+                ("set_step_rps", None, json!({ "rps": 500.0 })),
+                ("a pause", hold(0.0), json!({})),
+                ("the end of a pause", release(), json!({})),
+            ],
+        ),
+        (
+            adaptive(2.0),
+            false,
+            vec![
+                ("set_min_rps", None, json!({ "min_rps": 500.0 })),
+                ("a pause", hold(0.0), json!({})),
+                // It goes on from the held rate, but within its bounds.
+                ("the end of a pause", release(), json!({})),
+            ],
+        ),
+        (
+            adaptive(500.0),
+            true,
+            vec![("set_max_rps", None, json!({ "max_rps": 2.0 }))],
+        ),
+    ];
+    for (rate, mut is_fast, commands) in tests {
+        let config = TestConfig {
+            rate,
+            control_interval: Duration::from_secs(60),
+            ..an_hour_at(2.0)
+        };
+        let sent = Arc::new(AtomicU64::new(0));
+        let count = sent.clone();
+        let (tx, rx) = flume::unbounded();
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let user = std::thread::spawn(move || {
+            ready_rx.recv().unwrap();
+            for (name, command, params) in commands {
+                let given = Instant::now();
+                match command {
+                    Some(command) => tx.send(command).unwrap(),
+                    None => {
+                        let (response_tx, response_rx) = flume::bounded(1);
+                        let command = WorkerCommand::ControllerUpdate {
+                            action: name.into(),
+                            params,
+                            response_tx,
+                        };
+                        tx.send(command).unwrap();
+                        response_rx.recv().unwrap().unwrap();
+                    }
+                }
+                is_fast = !is_fast;
+                loop {
+                    let before = sent.load(Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let new = sent.load(Ordering::Relaxed) - before;
+                    if (new > 50) == is_fast {
+                        break;
+                    }
+                    let waited = given.elapsed();
+                    assert!(waited < Duration::from_secs(20), "{name}: {new} requests");
+                }
+            }
+            tx.send(WorkerCommand::Stop).unwrap();
+        });
+        http_test(config, move |_| Counted(count.clone()))
+            .external_commands(rx)
+            .ready_signal(ready_tx)
+            .run()
+            .unwrap();
+        user.join().unwrap();
+    }
+}
+
+/// Counts what it executes.
+struct Counted(Arc<AtomicU64>);
+
+impl RequestExecutor for Counted {
+    type Spec = HttpRequestSpec;
+    type PacketSource = netanvil_types::NoopPacketSource;
+
+    async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        MockExecutor::instant().execute(spec, context).await
+    }
 }
 
 /// The nice value of the current thread.

@@ -318,6 +318,9 @@ Live control API on port 8080 -- start the test in the background then poll:
 	curl -X PUT http://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
 	```
 
+	The new rate applies at once, but _/metrics_ only shows it after the next
+	control interval.
+
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-rate-control*(7),

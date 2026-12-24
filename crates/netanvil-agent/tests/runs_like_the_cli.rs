@@ -675,6 +675,47 @@ fn control_requests_reach_the_running_test() {
     agent.finish();
 }
 
+/// Without waiting for the end of a control interval.
+#[test]
+fn a_running_test_changes_its_rate_at_once() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let test = TestConfig {
+        duration: Duration::from_secs(300),
+        control_interval: Duration::from_secs(60),
+        rate: RateConfig::Static { rps: 2.0 },
+        ..config("http", &target, None)
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    let fast = json!({ "rps": 200.0 });
+    let set_rate = json!({ "action": "set_rate", "rps": 200.0 });
+    let started = Instant::now();
+    for (method, path, body, is_fast) in [
+        ("PUT", "/hold", &fast, true),
+        ("DELETE", "/hold", &json!({}), false),
+        ("PUT", "/rate", &fast, true),
+        ("DELETE", "/hold", &json!({}), false),
+        ("PUT", "/controller", &set_rate, true),
+    ] {
+        let (status, error) = agent.send(method, path, body);
+        assert_eq!(status, 200, "{method} {path}: {error}");
+        loop {
+            let before = target.requests().len();
+            std::thread::sleep(Duration::from_millis(500));
+            if (target.requests().len() - before > 20) == is_fast {
+                break;
+            }
+            let waited = started.elapsed();
+            assert!(
+                waited < Duration::from_secs(50),
+                "{method} {path} did nothing"
+            );
+        }
+    }
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    agent.finish();
+}
+
 #[test]
 fn a_plugin_sees_new_targets_the_way_the_user_wrote_them() {
     let agent = Agent::start();

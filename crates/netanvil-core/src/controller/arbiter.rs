@@ -650,6 +650,27 @@ impl Arbiter {
         }
     }
 
+    /// Apply bounds that somebody has changed, without waiting for the end of a
+    /// window. Each window ends within the bounds anyway.
+    fn keep_within_bounds(&mut self) {
+        let rate = self.rate.clamp(self.bounds.min_rps, self.bounds.max_rps);
+        if rate == self.rate {
+            return;
+        }
+        let now = self.clock.now();
+        tracing::info!(previous = self.rate, rate, "rate moved into the new bounds");
+        self.history.record(now, self.rate);
+        // The present window says little about either of the rates.
+        self.known_good.restart_streak();
+        for c in &mut self.constraints {
+            c.settle(self.rate, rate);
+        }
+        if rate > self.rate {
+            self.last_increase = Some(now);
+        }
+        self.rate = rate;
+    }
+
     fn cooldown_remaining(&self, now: Instant) -> f64 {
         self.cooldown_until
             .saturating_duration_since(now)
@@ -782,6 +803,7 @@ impl RateController for Arbiter {
                 }
                 let previous = std::mem::replace(&mut self.bounds.max_rps, max);
                 self.ceiling.set_end_value(max);
+                self.keep_within_bounds();
                 Ok(json!({
                     "ok": true,
                     "previous_max_rps": previous,
@@ -802,6 +824,7 @@ impl RateController for Arbiter {
                     max_rps: self.bounds.max_rps,
                 }
                 .lowest_rate();
+                self.keep_within_bounds();
                 Ok(json!({
                     "ok": true,
                     "previous_min_rps": previous,

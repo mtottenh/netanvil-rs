@@ -183,8 +183,9 @@ fn keys_change_the_test() {
     terminal.wait_for_text("HELD at 20/s");
     wait_until("requests", || last() < Some(Duration::from_millis(500)));
     answer(&mut terminal, "r", "Release the rate?");
+    // That rate can still be on the screen from before.
+    terminal.wait_for_text("RUNNING");
     terminal.wait_for_text("of 200 requests/s");
-    assert!(terminal.screen.text().contains("RUNNING"));
     answer(&mut terminal, "s", "Stop the test?");
     assert_eq!(terminal.end().code(), Some(1));
     assert!(terminal.is_restored());
@@ -543,7 +544,7 @@ fn a_leader_obeys_keys() {
     terminal.wait_for_text("of 100 requests/s");
     answer(&mut terminal, "p", "Pause the test?");
     terminal.wait_for_text("PAUSED");
-    terminal.wait_for_text("of 0 requests/s");
+    terminal.wait_for_text("paused by hand: nothing is sent");
     let sent = server.requests().len();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(server.requests().len(), sent, "it is paused");

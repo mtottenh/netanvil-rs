@@ -7,6 +7,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use compio::driver::ProactorBuilder;
+use compio::runtime::{Runtime, RuntimeBuilder};
 use netanvil_metrics::{
     AggregateMetrics, CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
 };
@@ -16,6 +18,7 @@ use netanvil_types::{
     RequestScheduler, Result, SchedulerConfig, TestConfig,
 };
 
+use crate::breaks::{self, Breaks};
 use crate::clock::Clock;
 use crate::command::{ScheduledRequest, WorkerCommand, WorkerControl};
 use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
@@ -658,6 +661,20 @@ fn prepare_worker_thread(core_id: usize, cpu: Option<CpuId>) {
     }
 }
 
+/// Create a runtime with these options, or without them if the kernel does not
+/// know them.
+///
+/// A worker asks for completions all the time. With `coop_taskrun` (Linux 5.19),
+/// the kernel has them ready when it does, and no longer interrupts the worker
+/// for each one.
+fn build_runtime(options: &ProactorBuilder) -> std::io::Result<Runtime> {
+    let build = |options: ProactorBuilder| RuntimeBuilder::new().with_proactor(options).build();
+    build(options.clone()).or_else(|error| {
+        tracing::debug!("io_uring without cooperative task running: {error}");
+        build(ProactorBuilder::new())
+    })
+}
+
 /// Body of an I/O worker thread: build the core-local pipeline and run it.
 fn run_worker<E, F>(
     pipeline: &Pipeline<E, F>,
@@ -671,8 +688,7 @@ where
 {
     let config = &pipeline.config;
     let core_id = worker.core_id;
-    let runtime = compio::runtime::RuntimeBuilder::new()
-        .build()
+    let runtime = build_runtime(ProactorBuilder::new().coop_taskrun(true).taskrun_flag(true))
         .map_err(|e| format!("cannot create the I/O runtime: {e}"))?;
 
     runtime.block_on(async {
@@ -826,9 +842,10 @@ type Schedulers = Vec<Box<dyn RequestScheduler>>;
 
 /// Start a timer thread for these workers. After `prepare`, it reports that it
 /// is ready and waits for the schedule, or for its sender to be dropped.
+/// `prepare` returns the breaks the thread has to take.
 fn spawn_timer(
     links: Vec<WorkerLink>,
-    prepare: impl FnOnce() + Send + 'static,
+    prepare: impl FnOnce() -> Breaks + Send + 'static,
     events_tx: flume::Sender<ThreadEvent>,
     permit: Option<SendPermit>,
 ) -> Result<(TimerThreadHandle, flume::Sender<Schedulers>)> {
@@ -838,11 +855,11 @@ fn spawn_timer(
     let (start_tx, start_rx) = flume::bounded::<Schedulers>(1);
     let ready_tx = events_tx.clone();
     let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
-        prepare();
+        let breaks = prepare();
         let _ = ready_tx.send(ThreadEvent::Ready);
         drop(ready_tx);
         if let Ok(schedulers) = start_rx.recv() {
-            timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit);
+            timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit, breaks);
         }
         Ok(())
     })?;
@@ -854,26 +871,39 @@ fn spawn_timer(
     Ok((handle, start_tx))
 }
 
-fn prepare_timer_thread(cpu: Option<CpuId>) {
+/// Returns the breaks the thread has to take.
+fn prepare_timer_thread(cpu: Option<CpuId>) -> Breaks {
     if let Some(cpu) = cpu {
         if let Err(e) = pin_current_thread(cpu) {
             tracing::warn!(%cpu, "failed to pin timer thread: {e}");
         }
     }
 
-    // Elevate timer priority: try SCHED_FIFO first, fall back to nice -20
     #[cfg(target_os = "linux")]
-    unsafe {
+    return prioritize_timer(breaks::real_time_share(), || {
         let param = libc::sched_param { sched_priority: 50 };
-        if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
-            tracing::info!("timer thread: SCHED_FIFO priority 50");
-        } else if libc::setpriority(libc::PRIO_PROCESS, 0, -20) == 0 {
-            // SCHED_FIFO requires CAP_SYS_NICE
-            tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
-        } else {
-            tracing::warn!("timer thread: failed to elevate priority");
-        }
+        // SAFETY: `param` is valid. Requires CAP_SYS_NICE.
+        unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 }
+    });
+    #[cfg(not(target_os = "linux"))]
+    Breaks::none()
+}
+
+/// Try real-time priority first, if a share of the time is allowed for it, and
+/// fall back to nice -20. Returns the breaks the thread has to take.
+#[cfg(target_os = "linux")]
+fn prioritize_timer(share: Option<f64>, set_real_time: impl FnOnce() -> bool) -> Breaks {
+    if let Some(share) = share.filter(|_| set_real_time()) {
+        tracing::info!(share, "timer thread: SCHED_FIFO priority 50");
+        return Breaks::with_awake_share(share);
     }
+    // SAFETY: only sets the priority of this thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) } == 0 {
+        tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
+    } else {
+        tracing::warn!("timer thread: failed to elevate priority");
+    }
+    Breaks::none()
 }
 
 /// Apply response signals and termination conditions from the config.
@@ -888,6 +918,40 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without them, the kernel stops the thread for 50 ms at a time.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_real_time_timer_takes_breaks() {
+        // On a thread of its own, because this changes its priority.
+        let share = |allowed, possible: bool| {
+            let run = move || prioritize_timer(allowed, || possible).awake_share();
+            std::thread::spawn(run).join().unwrap()
+        };
+        assert!((share(Some(0.6), true) - 0.6).abs() < 1e-9);
+        assert_eq!(share(Some(0.6), false), 1.0);
+        assert_eq!(share(None, true), 1.0);
+        // The same with what this machine permits.
+        let run = || {
+            let breaks = prepare_timer_thread(None);
+            // SAFETY: only asks for the policy of this thread.
+            let policy = unsafe { libc::sched_getscheduler(0) };
+            (policy == libc::SCHED_FIFO, breaks.awake_share() < 1.0)
+        };
+        let (is_real_time, takes_breaks) = std::thread::spawn(run).join().unwrap();
+        assert_eq!(is_real_time, takes_breaks);
+    }
+
+    #[test]
+    fn a_kernel_that_does_not_know_an_option_gets_the_defaults() {
+        // On its own, this is invalid on every kernel.
+        let mut options = ProactorBuilder::new();
+        options.taskrun_flag(true);
+        let result = RuntimeBuilder::new().with_proactor(options.clone()).build();
+        assert!(result.is_err());
+        let runtime = build_runtime(&options).unwrap();
+        assert_eq!(runtime.block_on(async { 7 }), 7);
+    }
     use netanvil_types::NextRequest;
 
     #[test]
@@ -912,7 +976,10 @@ mod tests {
     fn the_timer_is_ready_when_it_is_prepared() {
         let (events_tx, events_rx) = flume::unbounded();
         let (go, wait) = flume::bounded::<()>(0);
-        let prepare = move || wait.recv().unwrap();
+        let prepare = move || {
+            wait.recv().unwrap();
+            Breaks::none()
+        };
         let (mut timer, start) = spawn_timer(vec![], prepare, events_tx, None).unwrap();
         let soon = || Instant::now() + Duration::from_millis(50);
         assert!(await_threads(1, &events_rx, None, soon()).is_err());

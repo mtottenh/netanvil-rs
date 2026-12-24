@@ -419,6 +419,90 @@ fn an_early_response_does_not_cost_the_connection() {
     assert_eq!(server.accepted(), 1);
 }
 
+/// Answers with `response` once it has read `some` bytes of a body, and then
+/// does not read on. Closes the connection if `closes`.
+fn server_that_stops_reading(some: usize, response: &'static [u8], closes: bool) -> RawServer {
+    raw_server(move |_, mut stream| {
+        let mut reader = BufReader::with_capacity(1000, &stream);
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+        }
+        reader.read_exact(&mut vec![0; some]).unwrap();
+        stream.write_all(response).unwrap();
+        stream.flush().unwrap();
+        if closes {
+            // Closing with unread data also resets the connection, which can
+            // overtake the response.
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        } else {
+            std::mem::forget(stream);
+        }
+    })
+}
+
+/// More than all the buffers on the way take.
+fn endless_upload(url: String) -> HttpRequestSpec {
+    HttpRequestSpec {
+        method: Method::POST,
+        body: Some(vec![1; 20 << 20].into()),
+        ..get(url)
+    }
+}
+
+#[test]
+fn a_response_in_the_middle_of_the_body_counts_even_if_the_server_closes() {
+    let response = b"HTTP/1.1 413 Too Large\r\ncontent-length: 3\r\n\r\nbig";
+    let server = server_that_stops_reading(100_000, response, true);
+    block_on(async {
+        let executor = HttpExecutor::with_config(timeout(5000));
+        for _ in 0..3 {
+            let result = send(&executor, endless_upload(server.url())).await;
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert_eq!((result.status, result.response_size), (Some(413), 3));
+        }
+    });
+    assert_eq!(server.accepted(), 3);
+}
+
+#[test]
+fn a_server_that_closes_in_the_middle_of_the_body_is_an_error() {
+    // With unread data, so that the connection is reset.
+    let server = raw_server(|_, mut stream| {
+        stream.read_exact(&mut [0; 100_000]).unwrap();
+    });
+    block_on(async {
+        let executor = HttpExecutor::with_config(timeout(5000));
+        for _ in 0..3 {
+            let result = send(&executor, endless_upload(server.url())).await;
+            let error = result.error.unwrap();
+            assert!(matches!(&error, ExecutionError::Http(_)), "{error:?}");
+            assert_eq!(result.status, None);
+            assert!((100_000..20 << 20).contains(&result.bytes_sent));
+        }
+    });
+    assert_eq!(server.accepted(), 3);
+}
+
+#[test]
+fn a_timeout_in_the_middle_of_sending_reports_what_was_sent() {
+    let server = server_that_stops_reading(100_000, b"", false);
+    block_on(async {
+        let executor = HttpExecutor::with_config(timeout(300));
+        for _ in 0..2 {
+            let result = send(&executor, endless_upload(server.url())).await;
+            assert!(matches!(result.error, Some(ExecutionError::Timeout)));
+            assert_eq!(result.status, None);
+            // Not the whole body, although it is in memory.
+            let sent = result.bytes_sent;
+            assert!((100_000..20 << 20).contains(&sent), "{sent}");
+        }
+    });
+    assert_eq!(server.accepted(), 2);
+}
+
 /// A connection given to a waiting request that is cancelled before it could
 /// use it goes to the next one.
 #[test]

@@ -30,7 +30,7 @@ use crate::connect::Endpoint;
 use crate::error::{self, Declined};
 use crate::lifetime::{Lifetime, CLOSE_TIMEOUT};
 use crate::progress::Progress;
-use crate::stream::{HttpStream, Peer};
+use crate::stream::{CurrentBody, HttpStream, Peer};
 use crate::tasks::Tasks;
 
 pub(crate) type HttpRequest = Request<Full<Bytes>>;
@@ -85,6 +85,8 @@ impl Allowance {
 struct Shared {
     allowance: Rc<Allowance>,
     written: Rc<Cell<u64>>,
+    /// Told about the body of each HTTP/1 request.
+    body: Option<CurrentBody>,
     peer: Peer,
     /// Why the connection ended, if no request was told.
     failure: RefCell<Option<ExecutionError>>,
@@ -163,6 +165,7 @@ impl Conn {
         let shared = Rc::new(Shared {
             allowance,
             written: stream.written(),
+            body: stream.body(),
             peer: stream.peer(),
             failure: RefCell::default(),
             lifetime: Rc::default(),
@@ -267,15 +270,22 @@ impl Conn {
         }
     }
 
-    /// Send a request and wait for the head of the response.
+    /// Send a request, whose body is `body`, and wait for the head of the
+    /// response.
     pub(crate) async fn send(
         &mut self,
         request: HttpRequest,
+        body: Option<&Bytes>,
     ) -> Result<Response<Incoming>, SendFailure> {
         let shared = &self.users.0;
         self.is_busy.set(true);
         let result = match &mut self.sender {
-            Sender::H1(sender) => sender.try_send_request(request).await,
+            Sender::H1(sender) => {
+                if let (Some(current), Some(body)) = (&shared.body, body) {
+                    current.set(body);
+                }
+                sender.try_send_request(request).await
+            }
             Sender::H2(sender) => sender.try_send_request(request).await,
         };
         let mut e: TrySendError<_> = match result {

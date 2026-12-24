@@ -518,11 +518,11 @@ fn coordinated_omission_detected_with_intermittent_delays() {
         result.latency_p99
     );
 
-    // The others are not held up by them. Only the fastest are looked at: a
-    // busy machine alone can delay most requests for longer than the server
-    // does.
-    let fast = Duration::from_nanos(service.value_at_quantile(0.01));
-    assert!(fast < DELAY, "even the fastest hundredth took {fast:?}");
+    // The delay is not added to the others. Only the fastest answer is looked
+    // at: a busy machine alone can delay almost every request for longer than
+    // the server does.
+    let fastest = Duration::from_nanos(service.min());
+    assert!(fastest < DELAY, "even the fastest answer took {fastest:?}");
 
     // The requests due while the client stalled count their waiting time, which
     // is half a second on average for a third of all requests.

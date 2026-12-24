@@ -24,7 +24,7 @@ use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    Access, ApiResponse, JsonBody, Permission, Port, Refused, Route, Routes, Service,
+    Access, ApiResponse, HealthPort, JsonBody, Permission, Port, Refused, Route, Routes, Service,
 };
 
 use crate::cluster;
@@ -37,6 +37,8 @@ pub struct AgentServer {
     service: Service,
     /// Optional second listener for metrics only.
     metrics: Option<Service>,
+    /// Optional listener for those without a certificate.
+    health: Option<HealthPort>,
     agent: Agent,
 }
 
@@ -60,6 +62,7 @@ impl AgentServer {
         Ok(Self {
             service,
             metrics: None,
+            health: None,
             agent,
         })
     }
@@ -78,6 +81,16 @@ impl AgentServer {
         let service = Service::bind_metrics(Port::Agent, bind_addr, access)?;
         let addr = service.local_addr()?;
         self.metrics = Some(service);
+        Ok(addr)
+    }
+
+    /// Also tell everybody who can reach this address whether a restart would help:
+    /// that is so if threads of an earlier test are in the way of every other one.
+    /// An agent that is busy with a test is healthy. Returns the address.
+    pub fn serve_health(&mut self, addr: SocketAddr) -> std::io::Result<SocketAddr> {
+        let port = HealthPort::bind(addr)?;
+        let addr = port.local_addr()?;
+        self.health = Some(port);
         Ok(addr)
     }
 
@@ -113,13 +126,19 @@ impl AgentServer {
         let Self {
             service,
             metrics,
+            health,
             agent,
         } = self;
         rt.block_on(async move {
             let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
+            let health = health.map(|port| {
+                let agent = agent.clone();
+                port.serve(move || !agent.lock().is_blocked())
+            });
             tokio::select! {
                 ended = service.serve(routes().with_state(agent)) => ended,
                 ended = if_any(metrics) => ended,
+                ended = if_any(health) => ended,
             }
         })
     }

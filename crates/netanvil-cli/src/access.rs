@@ -1,6 +1,7 @@
 //! Arguments about certificates. Every service needs one, and so does each of its
 //! clients.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -200,6 +201,18 @@ pub struct Exposure {
     /// event logs). Without it, tests that ask for one are refused.
     #[arg(long, value_name = "DIR")]
     artifact_dir: Option<PathBuf>,
+
+    /// Also tell everybody who can reach this address whether a restart would
+    /// help, and nothing else: for Kubernetes and load balancers, which have no
+    /// certificate. GET /health is answered with 200 or 503, over plain HTTP
+    #[arg(long, value_name = "IP:PORT", value_parser = complete_address)]
+    pub health_listen: Option<SocketAddr>,
+}
+
+/// Whoever opens a port for everybody has to say where.
+fn complete_address(address: &str) -> Result<SocketAddr, String> {
+    let example = "it takes an IP address and a port, for example 0.0.0.0:8081";
+    address.parse().map_err(|_| example.into())
 }
 
 impl Exposure {
@@ -286,6 +299,27 @@ mod tests {
             ("it's", r"'it'\''s'"),
         ] {
             assert_eq!(quoted(Path::new(path)), expected);
+        }
+    }
+
+    /// Nobody opens a port for everybody without saying so, and where.
+    #[test]
+    fn a_health_port_is_there_if_somebody_names_its_address() {
+        #[derive(clap::Parser)]
+        struct Args {
+            #[command(flatten)]
+            exposure: Exposure,
+        }
+        let health = |args: &[&str]| {
+            let args = <Args as clap::Parser>::try_parse_from([&["agent"], args].concat());
+            args.map(|args| args.exposure.health_listen)
+        };
+        assert_eq!(health(&[]).unwrap(), None);
+        let given = health(&["--health-listen", "0.0.0.0:8081"]).unwrap();
+        assert_eq!(given, "0.0.0.0:8081".parse().ok());
+        for half in ["8081", "0.0.0.0", ":8081", "localhost:8081"] {
+            let error = health(&["--health-listen", half]).unwrap_err().to_string();
+            assert!(error.contains("for example 0.0.0.0:8081"), "{error}");
         }
     }
 

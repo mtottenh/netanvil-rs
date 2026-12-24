@@ -722,7 +722,7 @@ build without it.
 
 | Who | What they can do | What stops them |
 |-----|------------------|-----------------|
-| Somebody on the network without a certificate | Connect to every open port | There is no answer without one. Limits apply before that |
+| Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
@@ -820,6 +820,17 @@ on a machine that many people reach.
 `--metrics-port` serves metrics alone, for networks in which it should not reach the
 API at all. What it shows are numbers and the IDs of agents, which contain their host
 names unless `--node-id` is used. It accepts only `GET` and `HEAD`, and reads no bodies.
+
+**Health.** Kubernetes and load balancers have no certificate. For them, `agent` and
+`leader-server` can open a port of its own with `--health-listen`, which is the only
+one without TLS and only exists if somebody asks for it. `HealthPort` in
+`netanvil-serve` gets nothing but a function that says yes or no, so nobody can add
+anything to it: it answers `GET /health` with 200 or 503, and everything else with
+404. It has limits of its own: 16 connections, of which a random one is closed for a
+new one, with 2 seconds and 4 KB each. The answer is no if only a restart would help.
+That is the case for an agent with threads of earlier tests that do not end, as it
+takes no other test. It is not the case for an agent that is busy, nor for a leader
+as long as that can answer.
 
 ### Where services listen
 

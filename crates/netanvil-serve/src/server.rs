@@ -322,7 +322,7 @@ async fn ask_for_tls(mut stream: TcpStream) -> Ended {
 
 /// Close a connection. If something was unread then, the client could lose what it
 /// was told last.
-async fn hang_up(mut stream: TcpStream) -> io::Result<()> {
+pub(crate) async fn hang_up(mut stream: TcpStream) -> io::Result<()> {
     const PATIENCE: Duration = Duration::from_secs(5);
     stream.shutdown().await?;
     let mut unread = vec![0; 1024];

@@ -27,7 +27,8 @@ metrics. Without certificates, none of them starts any more. A `test` without
   `tls_config`. This also goes for `--metrics-port`.
 - *Direct use of an agent*, without a leader, needs the certificate of a leader.
 - *Probes* of Kubernetes and load balancers, which have no certificate, cannot use
-  `/health` of a leader any more.
+  `/health` of a leader any more. There is a port for them, if you want it:
+  `--health-listen 0.0.0.0:8081`, also for agents.
 
 Files that are in `~/.config/netanvil` or `/etc/netanvil` do not need the options
 `--tls-*` any more. If these are used, it has to be all three.

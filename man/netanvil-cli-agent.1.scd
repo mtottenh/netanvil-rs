@@ -119,9 +119,8 @@ certificate is signed by the CA in _ca.crt_ and says that they are
 - for _metrics_, which can do only that.
 
 Everybody else is refused, also with a certificate of the same CA. So the key of
-one agent is of no use at another, and people need the API of a leader, which
-records what they do. The certificates of *netanvil-cli-certs*(1) are read at the start.
-Restart the agent for new ones.
+one agent is of no use at another, and people need the API of a leader. The
+certificates are read at the start. Restart the agent for new ones.
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -144,6 +143,23 @@ Restart the agent for new ones.
 	_/metrics_ and _/metrics/prometheus_. Clients need a certificate for
 	_metrics_ here as well. Omit to disable.
 
+# HEALTH OPTIONS
+
+*--health-listen* _IP:PORT_
+	Another port, for Kubernetes and load balancers, which have no certificate.
+	Everybody who can reach it can ask with *GET /health*, over plain HTTP,
+	whether a restart would help, and nothing else. Omit to disable.
+
+	The status is 200 if the agent works, also while it is busy with a test.
+	It is 503 if threads of an earlier test do not end, so that the agent
+	refuses all others. The address has to be complete: _0.0.0.0:8081_ stands
+	for all interfaces.
+
+	The same probe is good for liveness and for readiness, because the leader
+	has to reach a busy agent. Under full load, an answer can take a while.
+	So use _timeoutSeconds: 5_, _periodSeconds: 10_ and _failureThreshold: 6_,
+	and only a minute without an answer restarts the agent.
+
 # ENVIRONMENT
 
 *NETANVIL_CERTS*
@@ -165,6 +181,10 @@ Agent on a specific interface with 16 workers:
 Agent with a port of its own for Prometheus:
 
 	netanvil-cli agent --metrics-port 9100
+
+Agent in Kubernetes, with a port for the probes:
+
+	netanvil-cli agent --health-listen 0.0.0.0:8081
 
 Under a typical systemd unit, _ExecStart_ would be:
 

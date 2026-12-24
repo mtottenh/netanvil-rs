@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
-use netanvil_serve::{Port, Service};
+use netanvil_serve::{HealthPort, Port, Service};
 use netanvil_types::SubmissionPolicy;
 
 use crate::access::{self, ApiFiles, Certificates, ClusterFiles, Exposure};
@@ -27,7 +27,7 @@ pub fn run(
     external_metrics_url: Option<String>,
     external_metrics_field: Option<String>,
 ) -> Result<()> {
-    let artifact_dir = exposure.artifact_dir()?;
+    let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
     access::refuse_tokens(&[
         access::AGENT_TOKEN,
         access::API_TOKEN,
@@ -53,7 +53,16 @@ pub fn run(
     let metrics = metrics_port
         .map(|port| super::listen_for_metrics(Port::LeaderServer, port, access))
         .transpose()?;
+    let health = health_listen
+        .map(|addr| {
+            let port = HealthPort::bind(addr);
+            port.with_context(|| format!("cannot listen on --health-listen {addr}"))
+        })
+        .transpose()?;
     tracing::info!(addr = %api.local_addr()?, "leader API listening");
+    if let Some(port) = &health {
+        tracing::info!(addr = %port.local_addr()?, "health listening");
+    }
 
     // Open result store.
     let store = ResultStore::open(&results_dir, max_results)
@@ -105,6 +114,14 @@ pub fn run(
                 None => std::future::pending().await,
             }
         };
+        let health = async {
+            match health {
+                // If it hangs, there is no answer. A restart would not help against
+                // anything else, such as agents that cannot be reached.
+                Some(port) => port.serve(|| true).await,
+                None => std::future::pending().await,
+            }
+        };
         let interrupted = async {
             signals.next().await;
             tracing::warn!(
@@ -119,6 +136,7 @@ pub fn run(
             _ = scheduler => Ok(()),
             result = api => result.context("leader API server failed"),
             result = metrics => result.context("metrics server failed"),
+            result = health => result.context("health port failed"),
             _ = interrupted => Err(anyhow!("interrupted; the agents may still be busy for a while")),
         }
     })

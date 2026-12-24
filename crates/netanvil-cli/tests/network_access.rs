@@ -695,6 +695,10 @@ fn all_ports() -> (Vec<Port>, impl Sized) {
         routes,
         counted,
     };
+    for process in [&agent, &daemon, &test, &leader] {
+        // Only for those who ask for it.
+        assert!(!process.log().contains("health listening"));
+    }
     let ports = vec![
         port("agent", &agent, "agent", AGENT_ROUTES, AT_AN_AGENT),
         port(
@@ -866,6 +870,72 @@ fn nobody_else_can_talk_to_any_port() {
         let answer = client(Kind::Operator).get(plain).send().unwrap();
         assert_eq!(answer.status().as_u16(), 400, "{}", port.name);
     }
+}
+
+/// Everybody can ask it, so there must not be anything else.
+#[test]
+fn a_health_port_only_says_whether_a_service_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let health = ["--health-listen", "127.0.0.1:0"];
+    let agent = Running::start(command(&AGENT).args(health));
+    let addr = agent.addr("agent");
+    let results = dir.path().to_str().unwrap();
+    let mut daemon = vec!["leader-server", "--workers", &addr];
+    daemon.extend(["--results-dir", results, "--listen", "127.0.0.1:0"]);
+    let daemon = Running::start(command(&daemon).args(health));
+
+    // One test keeps the agent busy, and another one waits for its end.
+    let (operator, api) = (client(Kind::Operator), daemon.addr("leader API"));
+    for _ in 0..2 {
+        let mut test = submission();
+        test["duration"] = "300s".into();
+        assert_eq!(post(&operator, &api, "/tests", &test).0, 200);
+    }
+    let leader = client(Kind::Leader);
+    let started = Instant::now();
+    while !agent.log().contains("test started") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{}",
+            agent.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let anybody = Client::builder().no_proxy().build().unwrap();
+    for service in [&agent, &daemon] {
+        let addr = service.addr("health");
+        let ask = |method: &str, path: &str| {
+            let request = anybody.request(method.parse().unwrap(), format!("http://{addr}{path}"));
+            let answer = request.send().unwrap();
+            let mut headers: Vec<_> = answer.headers().keys().map(|h| h.to_string()).collect();
+            headers.sort();
+            assert_eq!(headers, ["connection", "content-length"]);
+            (answer.status().as_u16(), answer.text().unwrap())
+        };
+        assert_eq!(ask("GET", "/health"), (200, "ok".into()));
+        for (method, path, _) in [AGENT_ROUTES, LEADER_ROUTES, TEST_ROUTES].concat() {
+            if (method, path) != ("GET", "/health") {
+                assert_eq!(ask(method, path), (404, String::new()), "{method} {path}");
+            }
+        }
+        // Nor does a certificate change that.
+        let answer = leader.get(format!("https://{addr}/health")).send();
+        assert!(answer.unwrap_err().is_connect());
+    }
+    let state = leader
+        .get(url(&agent.addr("agent"), "/info"))
+        .send()
+        .unwrap();
+    assert_eq!(state.json::<Value>().unwrap()["state"], "Running");
+    let waiting = operator.get(url(&api, "/tests?status=queued")).send();
+    let waiting = waiting.unwrap().json::<Value>().unwrap();
+    assert_eq!(waiting["tests"].as_array().unwrap().len(), 1, "{waiting}");
+
+    let taken = agent.addr("health");
+    let error = failure(command(&AGENT).args(["--health-listen", &taken]));
+    let expected = format!("cannot listen on --health-listen {taken}");
+    assert!(error.contains(&expected), "{error}");
 }
 
 #[test]

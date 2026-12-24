@@ -187,7 +187,7 @@ Key API endpoints:
 | `/tests/{id}/hold` | DELETE | Resume dynamic rate control |
 | `/tests/{id}/signal` | PUT | Push an external signal value |
 | `/agents` | GET | List discovered agents |
-| `/health` | GET | Health check |
+| `/health` | GET | Always `ok`. For probes, which have no certificate, use `--health-listen` |
 
 See [Security](docs/architecture.md#security) for who can do what, and what
 submitted tests may contain.

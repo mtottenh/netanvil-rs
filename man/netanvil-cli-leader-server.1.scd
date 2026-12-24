@@ -120,6 +120,18 @@ the same.
 	identical regardless of which leader variant is running. Clients need a
 	certificate for _metrics_ or an _operator_ here as well. Omit to disable.
 
+# HEALTH OPTIONS
+
+*--health-listen* _IP:PORT_
+	Another port, for Kubernetes and load balancers, which have no certificate.
+	Everybody who can reach it can ask with *GET /health*, over plain HTTP,
+	whether a restart would help, and nothing else. Omit to disable.
+
+	The status is always 200: if the daemon hangs, there is no answer, and a
+	restart would not help against anything else, such as agents that cannot be
+	reached. The address has to be complete: _0.0.0.0:8081_ stands for all
+	interfaces. For the settings of a probe, see *netanvil-cli-agent*(1).
+
 # EXTERNAL METRICS
 
 *--external-metrics-url* _URL_

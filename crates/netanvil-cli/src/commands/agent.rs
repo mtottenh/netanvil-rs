@@ -26,7 +26,7 @@ pub fn run(
     max_plugin_load_timeout: Duration,
     max_plugin_call_timeout: Duration,
 ) -> Result<(), Failure> {
-    let artifact_dir = exposure.artifact_dir()?;
+    let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
     access::refuse_tokens(&[access::AGENT_TOKEN, access::METRICS_TOKEN])?;
 
     // Before auto-detecting cores: a previous --isolate-cpus run may have
@@ -76,6 +76,12 @@ pub fn run(
             .serve_metrics(&port.to_string(), access)
             .with_context(|| format!("cannot listen on --metrics-port {port}"))?;
         tracing::info!(%addr, "metrics listening");
+    }
+    if let Some(addr) = health_listen {
+        let addr = server
+            .serve_health(addr)
+            .with_context(|| format!("cannot listen on --health-listen {addr}"))?;
+        tracing::info!(%addr, "health listening");
     }
 
     if let Some(dir) = artifact_dir {

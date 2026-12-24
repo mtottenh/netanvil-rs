@@ -31,7 +31,7 @@ mod udp;
 
 pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
-pub use connect::{close_socket, ConnectOptions};
+pub use connect::{close_socket, connect, ConnectOptions};
 pub use descriptors::{connection_budget, descriptor_limit, raise_descriptor_limit, socket_budget};
 pub use error::{classify_connect, classify_io, invalid_request};
 pub use health::{probe, SocketState};

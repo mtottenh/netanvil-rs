@@ -244,28 +244,72 @@ when *--drain-timeout* expires. The summary shows the resulting packet loss.
 The number of requests that can wait for a reply is limited by the number of
 sockets (see *--udp-max-sockets*) and by *--max-in-flight*. To make room for
 others when there are too many, a request may be given up once a request sent
-*--udp-loss-timeout* later has been answered, because its own reply is then
-unlikely to come. This is a client-side error. Whether such a datagram was lost is
-not known, so packet loss is shown as a range: from none of them to all of them. A
-server that is slow but answers in order is never cut off. While a server does
-not answer at all, one request is given up per *--udp-loss-timeout*, to notice
-when it comes back.
+*--udp-loss-timeout* later has been answered, and it has waited well beyond the
+usual time, because its own reply is then unlikely to come. This is a client-side
+error. Whether such a datagram was lost is not known, so packet loss is shown as a
+range: from none of them to all of them. A server that is slow but answers in
+order is not cut off. While a server does not answer at all, a request is given up
+now and then to notice when it comes back: one per *--udp-loss-timeout*, or up to
+16 if the server usually answers fast.
 
 When all sockets are taken, further requests wait for one, and the wait is part
-of their latency. After twice the *--udp-loss-timeout* they fail with a
-client-side error. When *--max-in-flight* is reached, requests are not sent. This
-still happens if more than about three quarters of that number get lost within
-the *--udp-loss-timeout*: with the default limit of at most 4096 per core, at more
-than 3000 lost datagrams per second and core. Lower *--udp-loss-timeout* or raise
-*--max-in-flight* in this case.
+of their latency. They fail with a client-side error after twice the
+*--udp-loss-timeout*, or when they get a socket so late that a reply is not to be
+expected within *--timeout*. How long it may take is judged by some hundred of the
+latest replies from the same target: as long as the slowest of them, except for a
+single one that took longer than all others. A request is only sent if it has
+that much time and a little more, or half of *--timeout* before the first reply.
+
+A datagram that was sent after such a wait and got no reply is counted as lost if
+it had as much time as others needed, and at least half of *--timeout*. If it had
+less than that, the target must have answered later ones when the reply was
+overdue, or nothing at all for longer than *--timeout*. Otherwise the datagram was
+given up, because the target may have paused or become slower.
+
+To notice when a server answers some requests much more slowly than others, a few
+of those that waited get nearly all of *--timeout* when others got no reply. Until
+one of them shows it, slow replies are taken for lost ones. If they are rare, that
+can last, and the lower end of the packet loss is too high: at most by the share of
+the slow replies. This only happens while requests have to wait for a socket.
+
+When *--max-in-flight* is reached, requests are not sent. This happens if more
+than that number get lost within the *--udp-loss-timeout*: with the default limit
+of at most 4096 per core, at more than about 4000 lost datagrams per second and
+core, or when a server does not answer for a while. Once an outage has lasted for
+the *--udp-loss-timeout*, sending resumes soon after it ends. If more get lost all
+the time, lower *--udp-loss-timeout* or raise *--max-in-flight*. With _raw_
+matching, each request in flight needs a socket, so beyond 4096 per core
+*--udp-max-sockets* has to be raised as well.
+
+These limits are shared by all targets. A target that never answers takes up
+nearly all of them, even among healthy ones: a core then sends about
+*--max-in-flight* divided by *--timeout* requests per second to it, some 800 with
+the defaults, and no more than that to each of the others. Remove such a target
+from the test.
 
 *--udp-matching* _MODE_
 	How replies are matched to requests. Default: _raw_.
-	- _raw_: one socket per request in flight, works with any service
+	- _raw_: one socket per request in flight, works with any service.
+	  A duplicated reply that arrives while the next request uses the socket
+	  is taken for its reply, and hides if that one gets lost. When there are
+	  more replies than requests, a warning says so, and the upper end of the
+	  packet loss is raised by their number. This is no upper limit: a
+	  duplicate that hides a loss is not noticed, so more can be lost than
+	  that, above all if few sockets are used again and again. The loss of a
+	  network that duplicates datagrams can only be measured with _sequenced_
+	  matching.
 	- _sequenced_: datagrams start with an 8-byte sequence number, which the
 	  server has to return at the start of its reply, as an echo server
 	  does. Needs only one socket per target, and recognises late and
 	  duplicate replies.
+
+	With _raw_ matching, the socket of a request without a reply is closed, so a
+	late reply finds nobody, unless a new socket happens to get the same local
+	port before it arrives. The request on that socket then seems to be answered
+	too early. So does each later one, until the socket is idle when the reply to
+	the one before arrives. This is only frequent if many requests time out before
+	their replies arrive. It can also raise the lower end of the packet loss a
+	little.
 
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the
@@ -277,7 +321,7 @@ than 3000 lost datagrams per second and core. Lower *--udp-loss-timeout* or rais
 	How long a request can count on getting its reply when there is no room
 	for others. Default: _1s_.
 
-The last two are for _raw_ matching of requests that expect a reply.
+The last two are for requests that expect a reply.
 
 # DNS OPTIONS
 

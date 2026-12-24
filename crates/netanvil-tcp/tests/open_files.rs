@@ -1,7 +1,7 @@
 //! The limit on connections holds while many requests time out together. This limits
 //! the open files of the process, so it is the only test in this file.
 
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
@@ -9,6 +9,7 @@ use netanvil_tcp::{SimpleTcpGenerator, TcpConfig, TcpExecutor, TcpFraming};
 use netanvil_types::{
     ClientError, ExecutionError, RequestContext, RequestExecutor, RequestGenerator,
 };
+use socket2::{Domain, Socket, Type};
 
 const LIMIT: usize = 32;
 
@@ -45,16 +46,48 @@ fn context() -> RequestContext {
     }
 }
 
+/// A server that lets connection attempts wait: its queue is full. Works until
+/// the returned sockets are dropped.
+fn unreachable_server() -> (SocketAddr, Vec<Socket>) {
+    let socket = || Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let listener = socket();
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    listener.bind(&any.into()).unwrap();
+    listener.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut sockets = vec![listener];
+    let is_full = |queued: &[Socket]| {
+        let connected = |s: &Socket| s.peer_addr().is_ok();
+        queued.iter().skip(1).any(|s| !connected(s))
+    };
+    while !is_full(&sockets) {
+        let client = socket();
+        client.set_nonblocking(true).unwrap();
+        let _in_progress = client.connect(&addr);
+        std::thread::sleep(Duration::from_millis(5));
+        sockets.push(client);
+    }
+    (addr.as_socket().unwrap(), sockets)
+}
+
 #[compio::test]
 async fn connection_limit_holds_while_requests_time_out() {
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Accepted by the kernel, but never answered.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (unreachable, _sockets) = unreachable_server();
+    for target in [silent.local_addr().unwrap(), unreachable] {
+        time_out_in_waves(target).await;
+        // Until all of its sockets are closed.
+        compio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn time_out_in_waves(target: SocketAddr) {
     let executor = TcpExecutor::with_config(TcpConfig {
         request_timeout: Duration::from_millis(200),
         max_connections: LIMIT,
         ..Default::default()
     });
-    // Accepted by the kernel, but never answered.
-    let target = server.local_addr().unwrap();
     let mut generator =
         SimpleTcpGenerator::new(vec![target], b"ping".to_vec(), TcpFraming::Raw, true);
     let spec = generator.generate(&context()).unwrap();

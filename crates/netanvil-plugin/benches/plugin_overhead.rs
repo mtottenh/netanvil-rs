@@ -86,7 +86,8 @@ impl RequestGenerator for NativeGenerator {
                 ("Content-Type".into(), "application/json".into()),
                 ("X-Request-ID".into(), format!("{}", ctx.request_id)),
             ],
-            body: Some(body.into_bytes()),
+            body: Some(body.into_bytes().into()),
+            ..Default::default()
         })
     }
 }

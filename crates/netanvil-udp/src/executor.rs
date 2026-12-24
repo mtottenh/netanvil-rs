@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
@@ -46,8 +45,8 @@ pub struct UdpConfig {
     /// reply fails with [`ClientError::GaveUp`] if a request sent this
     /// much later has been answered already: its reply is then most likely
     /// lost, but as nobody waited long enough to be sure, it is counted
-    /// separately. While a target answers nothing at all, only one request per
-    /// `loss_timeout` is given up, to notice when it comes back.
+    /// separately. While a target answers nothing at all, only one request at a
+    /// time is given up, to notice when it comes back.
     ///
     /// A request that does not get a socket within twice this time fails with
     /// [`ClientError::PoolExhausted`].
@@ -104,21 +103,16 @@ impl<T> PerTarget<T> {
         Self(RefCell::default())
     }
 
-    async fn get_or_open(
+    fn get_or_open(
         &self,
         target: SocketAddr,
         usable: impl Fn(&T) -> bool,
-        open: impl Future<Output = Result<T, ExecutionError>>,
+        open: impl FnOnce() -> Result<T, ExecutionError>,
     ) -> Result<Rc<T>, ExecutionError> {
-        let existing = || self.0.borrow().get(&target).filter(|t| usable(t)).cloned();
-        if let Some(existing) = existing() {
-            return Ok(existing);
+        if let Some(existing) = self.0.borrow().get(&target).filter(|t| usable(t)) {
+            return Ok(existing.clone());
         }
-        let opened = Rc::new(open.await?);
-        // Another request may have been faster.
-        if let Some(existing) = existing() {
-            return Ok(existing);
-        }
+        let opened = Rc::new(open()?);
         self.0.borrow_mut().insert(target, opened.clone());
         Ok(opened)
     }
@@ -133,26 +127,37 @@ impl<T> PerTarget<T> {
 /// which covers timeouts, errors and cancellation.
 struct Datagram<'a> {
     tracker: &'a RefCell<LossTracker>,
+    attempt: &'a Attempt,
     seq: u64,
 }
 
 impl<'a> Datagram<'a> {
-    fn new(tracker: &'a RefCell<LossTracker>) -> Self {
+    fn new(tracker: &'a RefCell<LossTracker>, attempt: &'a Attempt) -> Self {
         let seq = tracker.borrow_mut().reserve();
-        Self { tracker, seq }
+        Self {
+            tracker,
+            attempt,
+            seq,
+        }
     }
 
     fn sent(&self) {
         self.tracker.borrow_mut().on_sent(self.seq, true);
     }
 
-    fn answered(&self) {
+    fn answered(self) {
         self.tracker.borrow_mut().on_receive(self.seq);
+        std::mem::forget(self);
     }
 
     /// The request stopped waiting although the reply may still come.
     fn given_up(&self) {
         self.tracker.borrow_mut().give_up_early(self.seq);
+    }
+
+    /// There will be no reply, however long one waits.
+    fn lost(&self) {
+        self.tracker.borrow_mut().give_up(self.seq);
     }
 
     /// No reply is expected, so there is nothing to give up on.
@@ -164,7 +169,11 @@ impl<'a> Datagram<'a> {
 
 impl Drop for Datagram<'_> {
     fn drop(&mut self) {
-        self.tracker.borrow_mut().give_up(self.seq);
+        if self.attempt.was_cut_short() {
+            self.given_up();
+        } else {
+            self.lost();
+        }
     }
 }
 
@@ -209,7 +218,10 @@ impl RequestExecutor for UdpExecutor {
     type PacketSource = UdpPacketSource;
 
     fn packet_counter_source(&self) -> Option<UdpPacketSource> {
-        Some(UdpPacketSource(self.tracker.clone()))
+        Some(UdpPacketSource {
+            tracker: self.tracker.clone(),
+            surplus_replies: self.exclusive.surplus_replies().clone(),
+        })
     }
 
     async fn execute(&self, spec: &UdpRequestSpec, context: &RequestContext) -> ExecutionResult {
@@ -230,6 +242,10 @@ impl RequestExecutor for UdpExecutor {
         self.exclusive.reclaimer().set_in_flight_limit(limit);
     }
 
+    fn in_flight_limit_reached(&self) {
+        self.exclusive.in_flight_limit_reached();
+    }
+
     fn update_targets(&self, targets: &Targets) {
         let current: HashSet<_> = targets.addrs().iter().copied().collect();
         let keep = |target: &SocketAddr| current.contains(target);
@@ -240,11 +256,8 @@ impl RequestExecutor for UdpExecutor {
 }
 
 impl UdpExecutor {
-    async fn open(&self, target: SocketAddr) -> Result<UdpSocket, ExecutionError> {
-        self.connect
-            .connect_udp(target)
-            .await
-            .map_err(classify_connect)
+    fn open(&self, target: SocketAddr) -> Result<UdpSocket, ExecutionError> {
+        self.connect.udp_socket(target).map_err(classify_connect)
     }
 
     async fn raw_exchange(
@@ -253,9 +266,11 @@ impl UdpExecutor {
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
         let mut lease = self.exclusive.acquire(spec.target, attempt).await?;
-        let ExclusiveSocket { socket, waiting } = lease.conn();
+        let ExclusiveSocket {
+            socket, waiting, ..
+        } = lease.conn();
 
-        let datagram = Datagram::new(&self.tracker);
+        let datagram = Datagram::new(&self.tracker, attempt);
         self.send(socket, None, &spec.payload, attempt)
             .await
             .map_err(|e| classify_io("send", e))?;
@@ -274,7 +289,10 @@ impl UdpExecutor {
         };
         let BufResult(result, buf) = received;
         self.receive_buffers.give(buf);
-        let len = result.map_err(|e| classify_io("receive", e))?;
+        let len = result.map_err(|e| {
+            datagram.lost();
+            classify_io("receive", e)
+        })?;
         datagram.answered();
         give_up.answered();
         attempt.first_byte();
@@ -289,11 +307,10 @@ impl UdpExecutor {
         spec: &UdpRequestSpec,
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
-        let open = self.open(spec.target);
-        let socket = self.outbound.get_or_open(spec.target, |_| true, open);
-        let socket = socket.await?;
+        let open = || self.open(spec.target);
+        let socket = self.outbound.get_or_open(spec.target, |_| true, open)?;
 
-        let datagram = Datagram::new(&self.tracker);
+        let datagram = Datagram::new(&self.tracker, attempt);
         let mut refused = None;
         let mut result = self.send(&socket, None, &spec.payload, attempt).await;
         if let Err(e) = result {
@@ -316,14 +333,14 @@ impl UdpExecutor {
         spec: &UdpRequestSpec,
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
-        let open = async {
-            let socket = self.open(spec.target).await?;
+        let open = || {
+            let socket = self.open(spec.target)?;
             Ok(Channel::open(socket, self.tracker.clone()))
         };
         let usable = |channel: &Channel| !channel.is_closed();
-        let channel = self.channels.get_or_open(spec.target, usable, open).await?;
+        let channel = self.channels.get_or_open(spec.target, usable, open)?;
 
-        let datagram = Datagram::new(&self.tracker);
+        let datagram = Datagram::new(&self.tracker, attempt);
         let seq = datagram.seq;
         // Registered before sending: the reply can be faster than the
         // completion of the send.

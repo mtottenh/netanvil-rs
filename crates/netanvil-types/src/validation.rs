@@ -5,6 +5,7 @@
 //! with the same message. Checks that need the network, the file system or a
 //! plugin runtime happen when the runner prepares the test.
 
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use crate::config::{
@@ -17,16 +18,19 @@ use crate::target::{check_target, without_credentials};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 /// Upper bound on configured durations. Far beyond any real test, and small
-/// enough that adding it to an `Instant` cannot overflow.
-const MAX_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+/// enough that adding a few of them to an `Instant` cannot overflow.
+pub const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// The coordinator reacts to commands once per interval, so this is also the
-/// longest that stopping a test can take.
-const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60);
+/// The control intervals that a test may have. Agents report on windows of one
+/// second, so a leader would find nothing new more often than that. The upper
+/// limit is there because the progress and metrics of a running test are only
+/// updated once per interval.
+const CONTROL_INTERVALS: RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(60);
 
-/// Threads are pinned with `cpu_set_t`, which has room for 1024 CPUs. Some are
-/// left for the timer and coordinator threads.
-const MAX_CORES: usize = 1000;
+/// More than any machine has CPUs. Whether there are enough CPUs is not checked:
+/// a leader does not know those of its agents, and tests may want to share them.
+const MAX_CORES: usize = 10_000;
 
 /// The lowest rate above zero, one request in about twelve days. With a much
 /// lower one the time between requests does not fit in a `Duration`.
@@ -47,8 +51,15 @@ fn check_duration(name: &str, d: Duration) -> Result<()> {
     if d.is_zero() {
         return fail(format!("{name} must be greater than zero"));
     }
+    check_not_too_long(name, d)
+}
+
+/// Refuse durations above [`MAX_DURATION`].
+pub fn check_not_too_long(name: &str, d: Duration) -> Result<()> {
     if d > MAX_DURATION {
-        return fail(format!("{name} is too large: {d:?}"));
+        return fail(format!(
+            "{name} must not be longer than 365 days, got {d:?}"
+        ));
     }
     Ok(())
 }
@@ -87,23 +98,47 @@ impl TestConfig {
             );
         }
         check_duration("duration", self.duration)?;
-        check_duration("control_interval", self.control_interval)?;
-        if self.control_interval > MAX_CONTROL_INTERVAL {
+        if !CONTROL_INTERVALS.contains(&self.control_interval) {
             return fail(format!(
-                "control_interval must not exceed {MAX_CONTROL_INTERVAL:?}, got {:?}",
+                "control_interval must be between {:?} and {:?}, got {:?}",
+                CONTROL_INTERVALS.start(),
+                CONTROL_INTERVALS.end(),
                 self.control_interval
             ));
         }
+        for (name, option, limit) in [
+            ("max_requests", "--max-requests", self.max_requests),
+            (
+                "autostop_threshold",
+                "--max-errors",
+                self.autostop_threshold,
+            ),
+            (
+                "refusestop_threshold",
+                "--max-refused",
+                self.refusestop_threshold,
+            ),
+            ("target_bytes", "--max-bytes", self.target_bytes),
+        ] {
+            // It would be reached before the first request.
+            if limit == Some(0) {
+                return fail(format!(
+                    "{name} ({option}) must be at least 1; leave it out for no limit"
+                ));
+            }
+        }
         if self.num_cores > MAX_CORES {
             return fail(format!(
-                "num_cores must not exceed {MAX_CORES}, got {}",
+                "num_cores must not exceed {MAX_CORES}, got {}. Each one is a thread with its \
+                 own memory and connections, and more of them than CPUs make requests late",
                 self.num_cores
             ));
         }
+        if let Some(d) = self.drain_timeout {
+            check_not_too_long("drain_timeout", d)?;
+        }
         if let Some(d) = self.warmup_duration {
-            if d > MAX_DURATION {
-                return fail(format!("warmup_duration is too large: {d:?}"));
-            }
+            check_not_too_long("warmup_duration", d)?;
             if !d.is_zero() && d >= self.duration {
                 return fail(format!(
                     "warmup_duration of {d:?} leaves nothing to measure in a test of {:?}",
@@ -355,20 +390,20 @@ impl TestConfig {
                     return fail("udp: max_sockets must be at least 1");
                 }
                 check_duration("udp: loss_timeout", udp.loss_timeout)?;
-                // Both are about sockets that wait for a reply of their own.
-                let reason = match udp.matching {
-                    _ if !udp.expect_response => "without expect_response",
-                    UdpMatching::Sequenced => "with sequenced matching",
-                    UdpMatching::Raw => return Ok(()),
-                };
-                let default = UdpProtocolConfig::default();
-                let ignored = [
-                    ("max_sockets", udp.max_sockets.is_some()),
-                    ("loss_timeout", udp.loss_timeout != default.loss_timeout),
-                ];
-                match ignored.iter().find(|(_, is_set)| *is_set) {
-                    Some((name, _)) => fail(format!("udp: {name} has no effect {reason}")),
-                    None => Ok(()),
+                // Both are about waiting for replies, and the first is about
+                // sockets that wait for a reply of their own.
+                let has_limit = udp.max_sockets.is_some();
+                let has_timeout = udp.loss_timeout != UdpProtocolConfig::default().loss_timeout;
+                let no_effect = |name, reason| fail(format!("udp: {name} has no effect {reason}"));
+                match (udp.expect_response, udp.matching) {
+                    (false, _) if has_limit => no_effect("max_sockets", "without expect_response"),
+                    (false, _) if has_timeout => {
+                        no_effect("loss_timeout", "without expect_response")
+                    }
+                    (true, UdpMatching::Sequenced) if has_limit => {
+                        no_effect("max_sockets", "with sequenced matching")
+                    }
+                    _ => Ok(()),
                 }
             }
             ProtocolConfig::Dns(dns) => {
@@ -714,21 +749,43 @@ mod tests {
     }
 
     #[test]
+    fn limits_that_are_reached_from_the_start_are_refused() {
+        type Limit = fn(&mut TestConfig) -> &mut Option<u64>;
+        let limits: [(Limit, &str); 4] = [
+            (|c| &mut c.max_requests, "max_requests"),
+            (|c| &mut c.autostop_threshold, "autostop_threshold"),
+            (|c| &mut c.refusestop_threshold, "refusestop_threshold"),
+            (|c| &mut c.target_bytes, "target_bytes"),
+        ];
+        for (limit, name) in limits {
+            rejects(with(|c| *limit(c) = Some(0)), name);
+            with(|c| *limit(c) = Some(1)).unwrap();
+        }
+    }
+
+    #[test]
     fn durations_and_rates() {
         rejects(with(|c| c.duration = Duration::ZERO), "duration");
-        rejects(with(|c| c.duration = Duration::MAX), "duration");
-        rejects(
-            with(|c| c.control_interval = Duration::ZERO),
-            "control_interval",
-        );
+        let day = Duration::from_secs(24 * 3600);
+        with(|c| c.duration = 365 * day).unwrap();
+        with(|c| c.drain_timeout = Some(365 * day)).unwrap();
+        for too_long in [366 * day, Duration::MAX] {
+            rejects(with(|c| c.duration = too_long), "duration");
+            rejects(with(|c| c.drain_timeout = Some(too_long)), "drain_timeout");
+        }
         rejects(
             with(|c| c.connections.request_timeout = Some(Duration::ZERO)),
             "request_timeout",
         );
-        rejects(
-            with(|c| c.control_interval = Duration::from_secs(300_000_000)),
-            "control_interval",
-        );
+        for millis in [0, 999, 60_001, 300_000_000_000] {
+            rejects(
+                with(|c| c.control_interval = Duration::from_millis(millis)),
+                "control_interval must be between 1s and 60s",
+            );
+        }
+        for secs in [1, 60] {
+            with(|c| c.control_interval = Duration::from_secs(secs)).unwrap();
+        }
         rejects(with(|c| c.num_cores = 100_000), "num_cores");
         rejects(
             with(|c| c.warmup_duration = Some(c.duration)),
@@ -1025,6 +1082,11 @@ mod tests {
                 (UdpMatching::Raw, false, "without expect_response"),
                 (UdpMatching::Sequenced, false, "without expect_response"),
             ] {
+                if expect_response && name == "loss_timeout" {
+                    // Too many can wait for replies on a single socket as well.
+                    udp(edit, matching, expect_response).unwrap();
+                    continue;
+                }
                 let expected = format!("udp: {name} has no effect {reason}");
                 rejects(udp(edit, matching, expect_response), &expected);
                 // As if it had not been given.

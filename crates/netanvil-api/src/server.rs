@@ -1,4 +1,6 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
@@ -26,6 +28,8 @@ pub struct ControlServerHandle {
 pub struct ControlState {
     pub shared_state: SharedState,
     pub command_tx: flume::Sender<WorkerCommand>,
+    /// Somebody has told the test to stop.
+    stopping: Arc<AtomicBool>,
 }
 
 /// HTTP control server for a running load test.
@@ -82,6 +86,7 @@ impl ControlServer {
             let state = ControlState {
                 shared_state: self.shared_state,
                 command_tx: self.command_tx,
+                stopping: Arc::default(),
             };
 
             let served = self.service.serve(routes().with_state(state)).await;
@@ -356,6 +361,12 @@ async fn put_signal(
     responses((status = 200, body = ApiResponse)),
     tag = "control")]
 async fn post_stop(State(state): State<ControlState>) -> Json<ApiResponse> {
-    let _ = state.command_tx.send(WorkerCommand::Stop);
+    // The second time, whoever it is does not want to wait for the requests in
+    // flight any longer.
+    let command = match state.stopping.swap(true, Ordering::Relaxed) {
+        false => WorkerCommand::Stop,
+        true => WorkerCommand::StopNow,
+    };
+    let _ = state.command_tx.send(command);
     Json(ApiResponse::success())
 }

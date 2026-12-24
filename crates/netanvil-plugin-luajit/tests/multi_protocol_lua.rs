@@ -70,7 +70,7 @@ fn lua_http_post_with_body() {
 
     let spec = gen.generate(&mock_ctx(99, 0)).unwrap();
     assert_eq!(spec.method, http::Method::POST);
-    assert_eq!(spec.body, Some(b"{\"id\":99}".to_vec()));
+    assert_eq!(spec.body.as_deref(), Some(&b"{\"id\":99}"[..]));
 }
 
 #[test]

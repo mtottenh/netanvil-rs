@@ -8,7 +8,7 @@
 //! are independent states, and shutting down begins with flushing.
 
 use std::cell::Cell;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io::{self, IoSlice};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
@@ -21,6 +21,7 @@ use compio::net::TcpStream;
 use futures_rustls::client::TlsStream;
 
 use crate::observed::Observer;
+use crate::tasks::Sockets;
 use crate::throttle::MaybeThrottled;
 
 /// First size of a connection's read buffer.
@@ -33,6 +34,57 @@ const MAX_PENDING_WRITE: usize = 64 * 1024;
 const TLS_RECORD: usize = 16 * 1024;
 
 type Op<T> = Pin<Box<dyn Future<Output = T>>>;
+
+/// Performs one operation after the other in the same future, so that only the
+/// first of them allocates one.
+struct Series<I, O> {
+    slots: Rc<Slots<I, O>>,
+    future: Op<()>,
+    is_running: bool,
+}
+
+struct Slots<I, O> {
+    input: Cell<Option<I>>,
+    output: Cell<Option<O>>,
+}
+
+impl<I: 'static, O: 'static> Series<I, O> {
+    fn new(mut operation: impl AsyncFnMut(I) -> O + 'static) -> Self {
+        let slots = Rc::new(Slots {
+            input: Cell::default(),
+            output: Cell::default(),
+        });
+        let ends = slots.clone();
+        let future = Box::pin(async move {
+            loop {
+                // Polled only when there is an operation, so nothing has to
+                // wake it.
+                let input = poll_fn(|_| ends.input.take().map_or(Poll::Pending, Poll::Ready)).await;
+                ends.output.set(Some(operation(input).await));
+            }
+        });
+        Self {
+            slots,
+            future,
+            is_running: false,
+        }
+    }
+
+    /// Begins with the next poll.
+    fn start(&mut self, input: I) {
+        debug_assert!(!self.is_running);
+        self.slots.input.set(Some(input));
+        self.is_running = true;
+    }
+
+    /// The result of the operation that was started last.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<O> {
+        let _never_ends = self.future.as_mut().poll(cx);
+        let output = ready!(self.slots.output.take().map_or(Poll::Pending, Poll::Ready));
+        self.is_running = false;
+        Poll::Ready(output)
+    }
+}
 
 /// The receiving side of a socket: throttled and sampled as configured.
 pub(crate) struct SocketReader {
@@ -57,9 +109,6 @@ impl SocketReader {
         result
     }
 }
-
-/// The reader comes back with the result of its operation.
-type FinishedRead = (SocketReader, BufResult<usize, Vec<u8>>);
 
 /// Tells whether the server has closed a connection, for as long as the
 /// connection has a socket.
@@ -100,38 +149,48 @@ impl Drop for PeerOwner {
 /// Every operation owns what it needs, so nothing here refers to itself, and
 /// dropping the stream cancels whatever is in progress.
 pub(crate) struct SocketIo {
-    /// First, so that it is cleared before the socket is closed.
+    /// First, so that it is cleared before the socket is closed. The socket
+    /// stays open at least until the operations and the field below are dropped.
     peer: PeerOwner,
 
-    reader: Option<SocketReader>,
+    reads: Series<Vec<u8>, BufResult<usize, Vec<u8>>>,
     read_buf: Vec<u8>,
     read_pos: usize,
-    read_op: Option<Op<FinishedRead>>,
+    is_throttled: bool,
     eof: bool,
 
-    writer: TcpStream,
+    socket: TcpStream,
     /// Accepted, but not yet given to the kernel.
     pending: Vec<u8>,
-    write_op: Option<Op<BufResult<(), Vec<u8>>>>,
+    writes: Series<Vec<u8>, BufResult<(), Vec<u8>>>,
 
     shutdown_op: Option<Op<io::Result<()>>>,
     is_shut_down: bool,
+    sockets: Rc<Sockets>,
+}
+
+impl Drop for SocketIo {
+    fn drop(&mut self) {
+        self.sockets.release(&self.socket);
+    }
 }
 
 impl SocketIo {
-    pub(crate) fn new(reader: SocketReader, writer: TcpStream) -> Self {
+    pub(crate) fn new(mut reader: SocketReader, socket: TcpStream, sockets: Rc<Sockets>) -> Self {
+        let mut writer = socket.clone();
         Self {
-            peer: PeerOwner(Peer(Rc::new(Cell::new(Some(writer.as_raw_fd()))))),
-            reader: Some(reader),
+            peer: PeerOwner(Peer(Rc::new(Cell::new(Some(socket.as_raw_fd()))))),
+            is_throttled: reader.is_throttled(),
+            reads: Series::new(async move |buf| reader.read(buf).await),
             read_buf: Vec::with_capacity(MIN_READ),
             read_pos: 0,
-            read_op: None,
             eof: false,
-            writer,
+            socket,
             pending: Vec::new(),
-            write_op: None,
+            writes: Series::new(async move |buf| writer.write_all(buf).await),
             shutdown_op: None,
             is_shut_down: false,
+            sockets,
         }
     }
 
@@ -139,25 +198,19 @@ impl SocketIo {
     /// stream.
     fn poll_received(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         while self.read_pos == self.read_buf.len() && !self.eof {
-            if let Some(mut reader) = self.reader.take() {
+            if !self.reads.is_running {
                 let mut buf = std::mem::take(&mut self.read_buf);
                 // The last read filled the buffer, so there was probably more.
                 // A throttled connection keeps reading in small steps.
                 let capacity = buf.capacity();
-                if buf.len() == capacity && capacity < MAX_READ && !reader.is_throttled() {
+                if buf.len() == capacity && capacity < MAX_READ && !self.is_throttled {
                     buf = Vec::with_capacity(MIN_READ.max(capacity * 2));
                 }
                 buf.clear();
                 self.read_pos = 0;
-                self.read_op = Some(Box::pin(async move {
-                    let result = reader.read(buf).await;
-                    (reader, result)
-                }));
+                self.reads.start(buf);
             }
-            let op = self.read_op.as_mut().expect("reader is in the operation");
-            let (reader, BufResult(result, buf)) = ready!(op.as_mut().poll(cx));
-            self.read_op = None;
-            self.reader = Some(reader);
+            let BufResult(result, buf) = ready!(self.reads.poll(cx));
             self.read_buf = buf;
             match result {
                 Ok(n) => self.eof = n == 0,
@@ -172,9 +225,8 @@ impl SocketIo {
 
     /// Finish the write in progress, if any.
     fn poll_write_op(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(op) = &mut self.write_op {
-            let BufResult(result, buf) = ready!(op.as_mut().poll(cx));
-            self.write_op = None;
+        if self.writes.is_running {
+            let BufResult(result, buf) = ready!(self.writes.poll(cx));
             result?;
             // Reuse the allocation.
             if self.pending.is_empty() {
@@ -187,10 +239,7 @@ impl SocketIo {
 
     /// Give everything accepted so far to the kernel.
     fn start_write(&mut self) {
-        debug_assert!(self.write_op.is_none());
-        let buf = std::mem::take(&mut self.pending);
-        let mut writer = self.writer.clone();
-        self.write_op = Some(Box::pin(async move { writer.write_all(buf).await }));
+        self.writes.start(std::mem::take(&mut self.pending));
     }
 
     /// Wait until more bytes can be accepted; returns how many.
@@ -266,10 +315,10 @@ impl futures_util::AsyncWrite for SocketIo {
         let this = &mut *self;
         ready!(this.poll_drain(cx))?;
         if !this.is_shut_down {
-            let writer = &this.writer;
+            let socket = &this.socket;
             let op = this.shutdown_op.get_or_insert_with(|| {
-                let mut writer = writer.clone();
-                Box::pin(async move { writer.shutdown().await })
+                let mut socket = socket.clone();
+                Box::pin(async move { socket.shutdown().await })
             });
             let result = ready!(op.as_mut().poll(cx));
             this.shutdown_op = None;
@@ -431,7 +480,7 @@ mod tests {
         });
         let tcp = TcpStream::from_std(client).unwrap();
         let reader = SocketReader::new(MaybeThrottled::Direct(tcp.clone()), None);
-        let mut io = SocketIo::new(reader, tcp);
+        let mut io = SocketIo::new(reader, tcp, Rc::default());
         let data: Vec<u8> = (0..1_000_000u32).map(|n| n as u8).collect();
         io.write_all(&data).await.unwrap();
         io.close().await.unwrap();

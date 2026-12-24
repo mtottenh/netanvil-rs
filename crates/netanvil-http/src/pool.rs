@@ -968,9 +968,12 @@ mod tests {
         let pool = Pool::new(server.port, 0);
         let (idle, _) = pool.acquire().await;
         let (released, _) = pool.acquire().await;
+        let idle_peer = idle.users.0.peer.clone();
         pool.put_back(idle).await;
         let peer = released.users.0.peer.clone();
         assert!(!peer.has_closed());
+        let fds = [&idle_peer, &peer].map(|peer| peer.0.get().unwrap());
+        let sockets = fds.map(|fd| std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap());
 
         // The response arrives, and the thread is held up before the
         // connection is back in the pool.
@@ -987,7 +990,13 @@ mod tests {
 
         turn(50).await;
         assert_eq!(pool.origin.open.get(), 0);
-        assert!(peer.0.get().is_none(), "the socket is gone");
+        assert!(peer.0.get().is_none(), "the stream is gone");
+        // So is everything that owned a part of the sockets, such as the
+        // futures for reading and writing.
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let open = std::fs::read_link(entry.unwrap().path());
+            assert!(!open.is_ok_and(|open| sockets.contains(&open)));
+        }
     }
 
     /// A request can outlive the interest in its connection.

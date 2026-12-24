@@ -39,7 +39,7 @@ Coordinator (main thread, synchronous loop, one tick per control interval: at le
   ├── AggregateMetrics (merged from per-core snapshots)
   └── TimerThreadHandle + IoWorkerHandles
 
-Timer Thread (core 0, synchronous spin-loop, ~1us precision)
+Timer Thread (a physical core of its own, synchronous spin-loop, ~1us precision)
   ├── Scheduler[0..N] (one per I/O worker, min-heap dispatch)
   └── Bounded fire channels → I/O workers
 
@@ -54,11 +54,12 @@ I/O Worker (per-core, compio runtime, !Send)
 
 - `netanvil-types` — Traits, data types, `TestSpec` and `TestConfig` with their parsing and validation, pass/fail criteria. No async runtime or channels.
 - `netanvil-proto` — Messages between leader, agents and API clients, and mTLS setup. Depends on types and metrics.
-- `netanvil-sampling` — Samplers for value distributions and lifecycle counters.
+- `netanvil-topology` — CPUs, cores and their kinds, last-level caches, NUMA domains, sockets, affinity. Facts only, no placement policy. Depends on no other crate of the workspace.
+- `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector and aggregation. Depends on types and hdrhistogram.
-- `netanvil-core` — Engine, Coordinator, timer thread, I/O workers, rate controllers. Depends on types, metrics and compio.
+- `netanvil-core` — Engine, Coordinator, timer thread, I/O workers, rate controllers. Depends on types, metrics, topology and compio.
 - `netanvil-http` — HTTP executor (hyper + rustls), generator and transformers. Depends on compio.
-- `netanvil-net` — Connection layer shared by TCP, UDP, DNS and Redis. Its connection pool is used by TCP and Redis; HTTP only uses its error classification. Depends on compio.
+- `netanvil-net` — Connection layer shared by TCP, UDP, DNS and Redis. Its connection pool is used by TCP and Redis; HTTP uses its error classification and its rule for reusing connections. Depends on compio.
 - `netanvil-tcp`, `netanvil-udp`, `netanvil-dns`, `netanvil-redis` — One protocol each.
 - `netanvil-events` — Per-request event log (Arrow IPC).
 - `netanvil-serve` — How the network services listen, authenticate and limit their clients (axum, rustls). Depends on no other crate of the workspace. Every service has to be run by it.
@@ -66,7 +67,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
 - `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
 - `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics, proto and serve; must not depend on the runner, protocol or plugin crates.
-- `netanvil-plugin` — Plugin system (WASM, Rhai, Hybrid Lua). Depends on wasmtime, rhai, mlua.
+- `netanvil-plugin` — Plugin system (WASM, Rhai, Hybrid Lua). Depends on wasmtime and rhai.
 - `netanvil-plugin-luajit` — LuaJIT per-request generator. Depends on mlua/luajit.
 - `netanvil-plugin-lua54` — Lua 5.4 per-request generator. Depends on mlua/lua54. Not in default-members (link conflict with LuaJIT).
 - `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.
@@ -99,7 +100,6 @@ Control-plane trait:
 Every advanced feature is a new trait implementation or a decorator:
 - Rate control on a new kind of rule → `impl Constraint` (threshold and setpoint/PID constraints under the `Arbiter`)
 - Plugin generators → `impl RequestGenerator` (WASM, Lua, Hybrid, Rhai)
-- Connection policies → `impl RequestTransformer` (`ConnectionPolicyTransformer`)
 - Profiling or tracing → decorator wrapping `RequestExecutor`
 - Distributed mode → `DistributedCoordinator` (HTTP-based, in netanvil-distributed)
 

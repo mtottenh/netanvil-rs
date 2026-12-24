@@ -23,7 +23,7 @@ fn finished_http_tests_leave_no_open_files() {
             duration: Duration::from_millis(500),
             rate: RateConfig::Static { rps: 100.0 },
             num_cores: 2,
-            control_interval: Duration::from_millis(100),
+            control_interval: Duration::from_secs(1),
             connections: ConnectionConfig {
                 connection_policy,
                 ..Default::default()
@@ -32,7 +32,7 @@ fn finished_http_tests_leave_no_open_files() {
         };
         let result = run(config, Hooks::default()).unwrap();
         assert!(result.total_requests > 10);
-        assert_eq!(result.total_errors, 0);
+        assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     };
     // Whatever is only created once.
     run(ConnectionPolicy::KeepAlive);

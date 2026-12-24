@@ -36,8 +36,7 @@ pub fn get(url: impl Into<String>) -> HttpRequestSpec {
     HttpRequestSpec {
         method: http::Method::GET,
         url: url.into(),
-        headers: vec![],
-        body: None,
+        ..Default::default()
     }
 }
 

@@ -337,12 +337,15 @@ fn io_worker_exits_on_channel_disconnect() {
     );
 }
 
+/// The URL and the names of the headers.
+type SentSpec = (String, Vec<String>);
+
 /// Execute 20 requests, send `update`, execute 20 more. Returns the specs of
 /// both groups.
-fn specs_around_update(update: WorkerControl) -> (Vec<HttpRequestSpec>, Vec<HttpRequestSpec>) {
+fn specs_around_update(update: WorkerControl) -> (Vec<SentSpec>, Vec<SentSpec>) {
     let (fire_tx, fire_rx) = flume::unbounded();
     let (control_tx, control_rx) = flume::unbounded();
-    let (spec_tx, spec_rx) = flume::unbounded::<HttpRequestSpec>();
+    let (spec_tx, spec_rx) = flume::unbounded::<SentSpec>();
 
     let driver = std::thread::spawn(move || {
         let batch = || -> Vec<_> {
@@ -362,7 +365,9 @@ fn specs_around_update(update: WorkerControl) -> (Vec<HttpRequestSpec>, Vec<Http
         fire_rx,
         None,
         move |spec, _| {
-            spec_tx.send(spec).unwrap();
+            let names = spec.all_headers().map(|(name, _)| name.to_string());
+            let names = names.collect();
+            spec_tx.send((spec.url, names)).unwrap();
             std::future::ready(())
         },
     );
@@ -379,8 +384,13 @@ fn io_worker_handles_target_update() {
         ]
         .into(),
     ));
-    assert!(before.iter().all(|s| s.url.contains("original.test")));
-    let count = |suffix: &str| after.iter().filter(|s| s.url.ends_with(suffix)).count();
+    assert!(before.iter().all(|(url, _)| url.contains("original.test")));
+    let count = |suffix: &str| {
+        after
+            .iter()
+            .filter(|(url, _)| url.ends_with(suffix))
+            .count()
+    };
     assert_eq!(
         (count("new-target.test/a"), count("new-target.test/b")),
         (10, 10),
@@ -395,14 +405,11 @@ fn io_worker_handles_header_update() {
         ("X-New-Header".into(), "new-value".into()),
         ("Authorization".into(), "Bearer token123".into()),
     ]));
-    let names = |spec: &HttpRequestSpec| -> Vec<String> {
-        spec.headers.iter().map(|(name, _)| name.clone()).collect()
-    };
-    assert!(before.iter().all(|s| names(s) == ["X-Original"]));
+    assert!(before.iter().all(|(_, names)| names == &["x-original"]));
     // The original header is replaced, not appended to.
     assert!(after
         .iter()
-        .all(|s| names(s) == ["X-New-Header", "Authorization"]));
+        .all(|(_, names)| names == &["x-new-header", "authorization"]));
 }
 
 #[test]

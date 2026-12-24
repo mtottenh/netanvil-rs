@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use http::HeaderName;
-use netanvil_core::isolation::CoreLayout;
+use netanvil_core::placement::CoreLayout;
 use netanvil_core::{
     EventRecorderFactory, GenericGeneratorFactory, GenericTestBuilder, GenericTransformerFactory,
     HealthCounters, LayoutCallback, TestResult,
@@ -235,7 +235,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
 /// The workers are pinned by the time they create their executors, and cannot
 /// tell any more how many of them share the limits of the process.
 fn workers(config: &TestConfig) -> usize {
-    netanvil_core::isolation::worker_count(config.num_cores)
+    netanvil_core::placement::worker_count(config.num_cores)
 }
 
 /// Connections per core: to each target, and in total.
@@ -250,7 +250,7 @@ pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
 /// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for
 /// what a plugin leaves out; without a plugin, `native` makes the generator.
 fn prepare_socket<S, G, T, E>(
-    mut config: TestConfig,
+    config: TestConfig,
     options: S::Config,
     native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
     transformer: impl Fn() -> T + Send + Sync + 'static,
@@ -262,10 +262,6 @@ where
     T: RequestTransformer<Spec = S> + 'static,
     E: RequestExecutor<Spec = S> + 'static,
 {
-    // The threshold classifies HTTP status codes. These protocols report
-    // failures as errors and have no such codes.
-    config.error_status_threshold = 0;
-
     let generators: GenericGeneratorFactory<S> = match &config.plugin {
         Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?.factory,
         None => {
@@ -310,7 +306,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
                 .method
                 .parse()
                 .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
-            let body = config.body.as_ref().map(|body| body.0.clone());
+            let body = config.body.as_ref().map(|body| body.0.clone().into());
             netanvil_http::generator_factory(config.targets.clone(), method, body)
         }
     };

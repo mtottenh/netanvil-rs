@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
 use netanvil_net::{
-    classify_connect, classify_io, invalid_request, Attempt, BufferCache, Checkout, ConnectOptions,
-    Lease, Pool, PoolConfig, ReusePolicy, StreamReader, REPLY_STALLED,
+    classify_connect, classify_io, connect, invalid_request, Attempt, BufferCache, Checkout,
+    ConnectOptions, Lease, Pool, PoolConfig, ReusePolicy, StreamReader, REPLY_STALLED,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
@@ -236,25 +236,27 @@ impl TcpExecutor {
         let connecting = Instant::now();
         let stream = match agreement.mode {
             TcpTestMode::Sink | TcpTestMode::Bidir => {
-                self.connect.connect_tcp_stream(agreement.target).await
+                self.connect.tcp_stream_socket(agreement.target)
             }
-            _ => self.connect.connect_tcp(agreement.target).await,
-        }
-        .map_err(classify_connect)?;
-        attempt.connected(connecting.elapsed());
-
-        let inbound = if agreement.drained {
-            Inbound::Drained(Drain::spawn(&stream))
-        } else if agreement.mode == TcpTestMode::Source {
-            Inbound::Stream(StreamReader::new())
-        } else {
-            Inbound::Replies(StreamReader::new())
+            _ => self.connect.tcp_socket(agreement.target),
         };
-        Ok(vacancy.fill(TcpConn {
-            stream,
-            inbound,
+        let mut lease = vacancy.fill(TcpConn {
+            stream: stream.map_err(classify_connect)?,
+            inbound: match agreement.mode {
+                TcpTestMode::Source => Inbound::Stream(StreamReader::new()),
+                _ => Inbound::Replies(StreamReader::new()),
+            },
             uses: self.reuse.start(),
-        }))
+        });
+        let conn = lease.conn();
+        connect(&conn.stream, agreement.target)
+            .await
+            .map_err(classify_connect)?;
+        attempt.connected(connecting.elapsed());
+        if agreement.drained {
+            conn.inbound = Inbound::Drained(Drain::spawn(&conn.stream));
+        }
+        Ok(lease)
     }
 
     fn agreement(&self, spec: &TcpRequestSpec) -> Agreement {

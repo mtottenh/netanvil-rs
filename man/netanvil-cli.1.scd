@@ -88,8 +88,10 @@ the measurements it has:
 
 *leader* stops its agents and writes the result when it is interrupted for the
 first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only an
-_error_. A signal while it writes the result ends it without another word. *test*
-ends at once and writes nothing.
+_error_. A signal while it writes the result ends it without another word. One
+that arrives when the test is ending anyway, within about its last 40 milliseconds,
+can be too late to stop it: the result is then complete, and the exit status is that
+of a test that was not interrupted. *test* ends at once and writes nothing.
 
 # EXIT STATUS
 
@@ -169,14 +171,15 @@ mentioned. *netanvil-cli* never changes any of these settings.
 	for them. This is only measured with *--health-sample-rate*. Use aRFS
 	(*ethtool -K DEV ntuple on*) or RFS (_net.core.rps_sock_flow_entries_).
 
-Two more things can matter, but are not checked:
-
-*NUMA domains*
-	A server with several sockets has several. Linux calls them nodes, and
-	the one of the network card is in
+	Workers can be in another NUMA domain than the network card, so that all
+	packets have to cross between them. A server with several sockets has
+	several domains. Linux calls them nodes, and the one of the card is in
 	_/sys/class/net/DEV/device/numa_node_. If it has enough cores for all
 	workers and two more, start the test there with
-	*numactl -N N -m N*, where _N_ is its number.
+	*numactl -N N -m N*, where _N_ is its number, or use its CPUs in
+	*--cpu-layout*.
+
+One more thing can matter, but is not checked:
 
 *Idle CPUs*
 	A CPU that sleeps deeply between two requests takes up to some hundred

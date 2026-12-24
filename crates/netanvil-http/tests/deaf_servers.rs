@@ -28,7 +28,7 @@ fn open_files() -> usize {
 fn upload(url: &str) -> HttpRequestSpec {
     HttpRequestSpec {
         method: Method::POST,
-        body: Some(vec![7; 20 << 20]),
+        body: Some(vec![7; 20 << 20].into()),
         ..get(url)
     }
 }

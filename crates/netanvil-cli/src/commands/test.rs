@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -12,7 +13,7 @@ use netanvil_types::{
     MetricsSource, NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig, TestSpec,
 };
 
-use crate::access::{warn_unencrypted, ApiToken};
+use crate::access::{self, Certificates};
 use crate::cpu_args::CpuArgs;
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
@@ -22,9 +23,9 @@ pub fn run(
     cpus: CpuArgs,
     output: OutputArgs,
     api_port: Option<u16>,
-    api_token: ApiToken,
+    certs: Option<PathBuf>,
 ) -> Result<ExitCode, Failure> {
-    let config = check(spec, api_port.is_some(), &api_token)?;
+    let (config, api) = check(spec, api_port, certs)?;
     cpus.apply(config.num_cores).map_err(Failure::usage)?;
     describe(&config);
 
@@ -42,8 +43,8 @@ pub fn run(
     })?;
 
     let mut hooks = Hooks::new();
-    if let Some(port) = api_port {
-        hooks = serve(port, api_token, state.clone(), hooks)?;
+    if let Some((port, access)) = api {
+        hooks = serve(port, access, state.clone(), hooks)?;
     }
     let progress = Rc::new(RefCell::new(Progress::new()));
     let shown = progress.clone();
@@ -61,12 +62,13 @@ pub fn run(
     output::finish(&result, &verdict, error, output.format)
 }
 
-/// What can be checked before anything is started.
+/// What can be checked before anything is started. Also returns what the control API
+/// needs, if there is one.
 pub(crate) fn check(
     spec: TestSpec,
-    has_api: bool,
-    api_token: &ApiToken,
-) -> Result<TestConfig, Failure> {
+    api_port: Option<u16>,
+    certs: Option<PathBuf>,
+) -> Result<(TestConfig, Option<(u16, Access)>), Failure> {
     let config = spec.into_config().map_err(Failure::usage)?;
     // Below, an error would not name the option.
     if let Some(source) = &config.external_metrics {
@@ -74,36 +76,23 @@ pub(crate) fn check(
             .map_err(|e| Failure::usage(anyhow::anyhow!("--external-metrics-url: {e}")))?;
     }
     config.validate().map_err(Failure::usage)?;
-    super::check_signals(&config, has_api).map_err(Failure::usage)?;
-    if !has_api {
-        api_token.check_unused().map_err(Failure::usage)?;
-    }
-    Ok(config)
+    super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
+    let api = |port| {
+        access::refuse_tokens(&[access::API_TOKEN])?;
+        let access = Certificates::new(certs)?.of_a_test("the control API (--api-port)")?;
+        anyhow::Ok((port, access))
+    };
+    let api = api_port.map(api).transpose().map_err(Failure::usage)?;
+    Ok((config, api))
 }
 
 /// Offer the control API while the test runs.
-fn serve(port: u16, token: ApiToken, state: SharedState, hooks: Hooks) -> Result<Hooks, Failure> {
-    let access = Access {
-        token: token.load().map_err(Failure::usage)?,
-        ..Default::default()
-    };
-    let has_token = access.is_protected();
+fn serve(port: u16, access: Access, state: SharedState, hooks: Hooks) -> Result<Hooks, Failure> {
     let (server, test) = ControlServer::new(&port.to_string(), access, state)
         .context(format!("failed to start API server on port {port}"))?;
     let addr = server.local_addr().context("no address for the API")?;
     let _server_handle = server.spawn();
     tracing::info!(%addr, "control API listening");
-    if has_token {
-        // This API has no certificates.
-        let what = format!("Clients send the token to {addr}");
-        warn_unencrypted(&what, "no token and an SSH tunnel to this machine");
-    }
-    if addr.ip().is_loopback() {
-        tracing::info!(
-            "only programs on this machine can use the control API; with a token \
-             (--api-token-file), others can, too"
-        );
-    }
     let TestSide {
         commands,
         on_drain,

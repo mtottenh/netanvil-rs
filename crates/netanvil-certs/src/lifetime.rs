@@ -18,6 +18,9 @@ impl Lifetime {
     /// Of a CA of ours. Another one means new files on every machine.
     pub const CA: Self = Self::days(5 * 365);
 
+    /// By how much a certificate begins in the past, for machines whose clock is slow.
+    pub const HEAD_START: Self = Self(Duration::from_secs(5 * MINUTE));
+
     /// Of the certificate of an owner of this kind, if the CA of the cluster
     /// signs it. This is the usual life and the longest one.
     pub const fn longest(kind: Kind) -> Self {
@@ -172,6 +175,7 @@ mod tests {
         assert_eq!(days(Kind::Server), 365);
         assert_eq!(days(Kind::Leader), 90);
         assert_eq!(Lifetime::CA.as_duration().as_secs() / DAY, 5 * 365);
+        assert_eq!(Lifetime::HEAD_START.as_duration().as_secs(), 5 * MINUTE);
         for person in [Kind::Viewer, Kind::Submitter, Kind::Operator] {
             assert_eq!(days(person), 30);
         }

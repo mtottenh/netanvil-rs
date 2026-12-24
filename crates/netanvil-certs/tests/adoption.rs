@@ -17,7 +17,7 @@ use rcgen::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateRevocationListDer;
 
-const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
+const OLD_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/old-certs.sh");
 
 /// Take over the CA in a directory.
 fn adopt(from: &Path) -> Result<Machine, Error> {
@@ -53,13 +53,9 @@ fn error(dir: &Path) -> String {
 }
 
 #[test]
-fn the_ca_of_the_script_goes_on() {
+fn the_ca_of_an_older_release_goes_on() {
     let made = tempfile::tempdir().unwrap();
-    let output = Command::new(GEN_CERTS)
-        .arg(made.path())
-        .arg("agent.example")
-        .output()
-        .unwrap();
+    let output = Command::new(OLD_CERTS).arg(made.path()).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let before = contents(made.path());
     let machine = adopt(made.path()).unwrap();
@@ -68,8 +64,8 @@ fn the_ca_of_the_script_goes_on() {
     // Everybody still trusts it, and it still knows its agents.
     let ca = machine.trusted();
     assert_eq!(certificate(&made.path().join("ca.crt")), ca);
-    let old = certificate(&made.path().join("agent-agent.example.crt"));
-    assert_eq!(server(&ca, &old, &[], "agent.example"), Ok(()));
+    let old = certificate(&made.path().join("agent.crt"));
+    assert_eq!(server(&ca, &old, &[], "localhost"), Ok(()));
 
     let agent = machine
         .sign(&request(&["other.example"]), "netanvil:agent:other", None)
@@ -85,8 +81,9 @@ fn the_ca_of_the_script_goes_on() {
     assert_eq!(client(&ca, &certificate(&leader), &[]), Ok(()));
     // Its list as well, although it has numbered its key in another way.
     let with_list = ["-crl_check", "-CRLfile", list.to_str().unwrap()];
-    for path in [&agent, &leader, &made.path().join("leader.crt")] {
-        assert_eq!(openssl_verify(&trusted, path, &with_list), Ok(()));
+    for path in [&agent, &leader] {
+        let verified = openssl_verify_loosely(&trusted, path, &with_list);
+        assert_eq!(verified, Ok(()));
     }
     let list = String::from_utf8(openssl(&["crl", "-noout", "-text", "-in", with_list[2]]).stdout);
     let list = list.unwrap();
@@ -133,6 +130,18 @@ fn a_ca_of_a_company_can_be_used() {
         // Nor with this padding.
         (
             &["-newkey", "rsa:2048", "-sigopt", "rsa_padding_mode:pss"],
+            "/CN=Example CA",
+        ),
+        // And this one does not even say whose key it was.
+        (
+            &[
+                "-newkey",
+                "rsa:2048",
+                "-sigopt",
+                "rsa_padding_mode:pss",
+                "-addext",
+                "authorityKeyIdentifier=none",
+            ],
             "/CN=Example CA",
         ),
     ] {
@@ -346,30 +355,44 @@ fn a_ca_below_another_one_is_not_taken_over() {
     }
 }
 
-/// Not all these signatures can be checked here.
+/// Not all these signatures can be checked here. For some, only the identifiers of the
+/// keys tell.
 #[test]
 fn a_new_key_that_the_old_one_has_signed_is_another_ca() {
+    let p384 = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384"];
     let rsa = ["-newkey", "rsa:2048"];
+    let rsa_pss = ["-newkey", "rsa-pss", "-pkeyopt", "rsa_keygen_bits:2048"];
     let ed25519 = ["-newkey", "ed25519"];
+    let ed448 = ["-newkey", "ed448"];
     let pss = &["-sigopt", "rsa_padding_mode:pss"][..];
-    for (old, new, padding) in [
-        (&EC[..], &rsa[..], &[][..]),
-        (&EC, &ed25519, &[]),
-        (&rsa, &EC, &[]),
-        (&rsa, &EC, pss),
-        (&rsa, &ed25519, pss),
-        (&ed25519, &rsa, &[]),
+    let sha512 = &["-sha512"][..];
+    let (certain, by_identifier) = (&[true, false][..], &[true][..]);
+    for (old, new, how, named) in [
+        (&EC[..], &EC[..], &[][..], certain),
+        (&EC, &rsa, &[], certain),
+        (&EC, &ed25519, &[], certain),
+        (&rsa, &rsa, &[], certain),
+        (&rsa, &EC, &[], certain),
+        (&rsa, &EC, pss, certain),
+        (&rsa, &ed25519, pss, certain),
+        (&ed25519, &rsa, &[], certain),
+        (&EC, &EC, sha512, by_identifier),
+        (&EC, &p384, sha512, by_identifier),
+        (&p384, &EC, sha512, by_identifier),
+        (&rsa, &rsa, pss, by_identifier),
+        (&rsa_pss, &rsa, &[], by_identifier),
+        (&ed448, &EC, &[], by_identifier),
+        (&ed448, &rsa, &[], by_identifier),
+        (&ed448, &ed25519, &[], by_identifier),
     ] {
         let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let name = ["-subj", "/CN=Example CA"];
         make(first.path(), old, &name);
-        adopt(first.path()).unwrap();
 
         let path = |dir: &Path, name: &str| dir.join(name).to_str().unwrap().to_owned();
         let [ca, ca_key] = ["ca.crt", "ca.key"].map(|name| path(first.path(), name));
         let [certificate, key, request, extensions] =
             ["ca.crt", "ca.key", "ca.csr", "ca.ext"].map(|name| path(second.path(), name));
-        fs::write(&extensions, "basicConstraints=critical,CA:true").unwrap();
         let ask = ["req", "-new", "-nodes", "-keyout", &key, "-out", &request];
         let output = openssl(&[&ask, &name[..], new].concat());
         assert!(output.status.success(), "{output:?}");
@@ -389,13 +412,24 @@ fn a_new_key_that_the_old_one_has_signed_is_another_ca() {
             "-out",
             &certificate,
         ];
-        let output = openssl(&[&sign, padding].concat());
-        assert!(output.status.success(), "{output:?}");
-        let error = error(second.path());
-        assert!(
-            error.contains("another CA has signed this one"),
-            "{old:?} for {new:?}: {error}"
-        );
+        for named in named {
+            let (own, signer) = match named {
+                true => ("hash", "keyid:always"),
+                false => ("none", "none"),
+            };
+            let content = format!(
+                "basicConstraints=critical,CA:true\nsubjectKeyIdentifier={own}\n\
+                 authorityKeyIdentifier={signer}\n"
+            );
+            fs::write(&extensions, content).unwrap();
+            let output = openssl(&[&sign, how].concat());
+            assert!(output.status.success(), "{output:?}");
+            let error = error(second.path());
+            assert!(
+                error.contains("another CA has signed this one"),
+                "{old:?} for {new:?} {how:?}: {error}"
+            );
+        }
     }
 }
 

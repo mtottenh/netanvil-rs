@@ -1,5 +1,6 @@
-//! Runs the real binary: it makes certificates, and today's agents and leaders
-//! work with them.
+//! Runs the real binary: it makes certificates, and all services work with them.
+
+mod clients;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -10,8 +11,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use clients::https;
+use netanvil_certs::{Ca, Files, Places, Scope};
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 
@@ -47,10 +50,8 @@ impl User {
             .env("PATH", path)
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
-            .env_remove("RUST_LOG");
-        for name in ["CERTS", "AGENT_TOKEN", "API_TOKEN", "METRICS_TOKEN"] {
-            command.env_remove(format!("NETANVIL_{name}"));
-        }
+            .env_remove("RUST_LOG")
+            .env_remove("NETANVIL_CERTS");
         command
     }
 
@@ -135,12 +136,13 @@ impl Drop for Running {
     }
 }
 
-struct Agent {
+struct Service {
     _process: Running,
     port: String,
 }
 
-impl Agent {
+impl Service {
+    /// The first address in the log is the one that counts.
     fn start(mut command: Command) -> Self {
         let process = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
         let mut process = Running(process.unwrap());
@@ -151,7 +153,7 @@ impl Agent {
             // To the end, or the agent could not write any more.
             for line in log.lines().map_while(Result::ok) {
                 if let (true, Some((_, addr))) =
-                    (line.contains("agent listening"), line.split_once("addr="))
+                    (line.contains(" listening"), line.split_once("addr="))
                 {
                     let addr = addr.split_whitespace().next().unwrap();
                     let port = addr.rsplit(':').next().unwrap();
@@ -164,30 +166,28 @@ impl Agent {
         let port = port.recv_timeout(Duration::from_secs(60));
         Self {
             _process: process,
-            port: port.expect("the agent says nothing").unwrap(),
+            port: port.expect("the service says nothing").unwrap(),
         }
     }
 }
 
+/// The options for files that are not called as usual.
 fn options(dir: &str, name: &str) -> String {
     format!("--tls-ca {dir}/ca.crt --tls-cert {dir}/{name}.crt --tls-key {dir}/{name}.key")
 }
 
-/// An agent for the certificate with this name.
-fn agent(user: &User, dir: &str, name: &str) -> Agent {
-    let options = options(dir, name);
-    let args = format!("agent --listen 127.0.0.1:0 --cores 1 {options}");
-    Agent::start(user.command(&args))
+/// An agent with these certificates.
+fn agent(user: &User, certificates: &str) -> Service {
+    let args = format!("agent --listen 127.0.0.1:0 --cores 1 {certificates}");
+    Service::start(user.command(&args))
 }
 
-/// Run a test with the certificate of this name. Returns its exit code and what
-/// it says to stderr.
-fn leader(user: &User, dir: &str, name: &str, agent: &Agent, target: &Recording) -> (i32, String) {
+/// Run a test with these certificates. Returns its exit code and what it says to
+/// stderr.
+fn leader(user: &User, certificates: &str, agent: &Service, target: &Recording) -> (i32, String) {
     let args = format!(
-        "leader --workers localhost:{} --url http://{}/ --rps 50 --duration 1s {}",
-        agent.port,
-        target.addr,
-        options(dir, name)
+        "leader --workers localhost:{} --url http://{}/ --rps 50 --duration 1s {certificates}",
+        agent.port, target.addr,
     );
     let (code, _, stderr) = finish(&mut user.command(&args));
     (code, stderr)
@@ -197,34 +197,184 @@ fn leader(user: &User, dir: &str, name: &str, agent: &Agent, target: &Recording)
 fn commands(text: &str) -> Vec<&str> {
     let lines = text.lines().filter_map(|line| line.strip_prefix("  "));
     lines
-        .filter(|line| line.starts_with("netanvil-cli "))
+        .filter(|line| line.starts_with("netanvil-cli ") || line.starts_with("curl "))
         .collect()
+}
+
+/// A line with other values than it shows.
+fn with(line: &str, others: &[(&str, &str)]) -> String {
+    others.iter().fold(line.into(), |line, (shown, used)| {
+        assert!(line.contains(shown), "no {shown} in {line}");
+        line.replace(shown, used)
+    })
 }
 
 #[test]
 fn a_try_out_works_as_it_says() {
     let user = User::new();
     let said = user.succeed("init");
-    let [run_agent, run_leader] = commands(&said)[..] else {
+    let [run_agent, run_leader, run_test, ask] = commands(&said)[..] else {
         panic!("{said}");
     };
-    let agent = run_agent.replace("127.0.0.1:9090", "127.0.0.1:0") + " --cores 1";
-    let agent = Agent::start(user.shell(&agent));
+    let line = with(run_agent, &[("127.0.0.1:9090", "127.0.0.1:0")]);
+    let agent = Service::start(user.shell(&(line + " --cores 1")));
     let target = recording::http();
-    let mut line = run_leader.to_owned();
-    for (shown, used) in [
-        ("localhost:9090", format!("localhost:{}", agent.port)),
-        ("http://localhost:8080", format!("http://{}/", target.addr)),
-        ("--duration 10s", "--duration 1s".into()),
-    ] {
-        assert!(line.contains(shown), "{line}");
-        line = line.replace(shown, &used);
-    }
+    let url = format!("http://{}/", target.addr);
+    let line = with(
+        run_leader,
+        &[
+            ("localhost:9090", &format!("localhost:{}", agent.port)),
+            ("http://localhost:8080", &url),
+            ("--duration 10s", "--duration 1s"),
+        ],
+    );
     let (code, _, stderr) = finish(&mut user.shell(&line));
     assert_eq!(code, 0, "{stderr}");
     assert!(!target.requests().is_empty());
-    // Two for this machine, and the CA.
-    assert_eq!(user.succeed("list").lines().count(), 3);
+
+    let line = with(
+        run_test,
+        &[
+            ("--api-port 8081", "--api-port 0"),
+            ("http://localhost:8080", &url),
+            ("--duration 10s", "--duration 60s"),
+        ],
+    );
+    let test = Service::start(user.shell(&(line + " --cores 1")));
+    let line = with(
+        ask,
+        &[("localhost:8081", &format!("localhost:{}", test.port))],
+    );
+    let (code, stdout, stderr) = finish(&mut user.shell(&(line + " --fail --silent --show-error")));
+    assert_eq!(code, 0, "{stderr}");
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(status["state"].is_string(), "{status}");
+    // Four are for this machine, and its CA has signed them.
+    let list = user.succeed("list");
+    for kind in ["agent", "server", "leader", "operator"] {
+        let line = format!("  {kind:<8}  localhost  until ");
+        assert_eq!(list.matches(&line).count(), 2, "{list}");
+    }
+    assert_eq!(list.matches("Trusted CA, until ").count(), 1, "{list}");
+    assert_eq!(list.lines().count(), 11, "{list}");
+}
+
+/// The commands below a heading of README.md, up to the next one.
+fn in_the_readme(heading: &str) -> Vec<String> {
+    let readme = include_str!("../../../README.md");
+    let (_, section) = readme.split_once(&format!("\n### {heading}\n")).unwrap();
+    commands_of_blocks(section.split("\n### ").next().unwrap())
+}
+
+/// The commands in the blocks of a text, each in one line.
+fn commands_of_blocks(markdown: &str) -> Vec<String> {
+    let blocks = markdown.split("```sh\n").skip(1);
+    let blocks = blocks.map(|block| block.split("```").next().unwrap());
+    let text = blocks.collect::<String>().replace("\\\n", "");
+    let commands = text.lines().filter(|line| !line.starts_with('#'));
+    commands.map(String::from).collect()
+}
+
+/// For somebody who has never used this program.
+#[test]
+fn the_first_steps_lead_to_a_leader_with_two_agents() {
+    let steps = in_the_readme("Trying it on one machine");
+    let docs = include_str!("../../../docs/README.md");
+    assert_eq!(commands_of_blocks(docs), steps);
+    let [init, first, second, leader] = &steps[..] else {
+        panic!("{steps:?}");
+    };
+    let user = User::new();
+    let (code, _, stderr) = finish(&mut user.shell(init));
+    assert_eq!(code, 0, "{stderr}");
+    let agents = [(first, "9091"), (second, "9092")].map(|(line, port)| {
+        let line = with(line, &[(&format!("127.0.0.1:{port}"), "127.0.0.1:0")]);
+        (Service::start(user.shell(&line)), port)
+    });
+    let target = recording::http();
+    let mut line = with(
+        leader,
+        &[
+            ("http://localhost:8080", &format!("http://{}/", target.addr)),
+            ("--duration 10s", "--duration 1s"),
+        ],
+    );
+    for (agent, port) in &agents {
+        let used = format!("localhost:{}", agent.port);
+        line = with(&line, &[(&format!("localhost:{port}"), &used)]);
+    }
+    let (code, stdout, stderr) = finish(&mut user.shell(&line));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Nodes:          2\n"), "{stdout}");
+    assert!(!target.requests().is_empty());
+}
+
+/// From several machines without anything to a test on them.
+#[test]
+fn a_cluster_comes_about_as_the_readme_says() {
+    let steps = in_the_readme("Certificates for a cluster");
+    let [init, request, request_as_leader, sign, sign_other, sign_leader, install] = &steps[..]
+    else {
+        panic!("{steps:?}");
+    };
+    let run = |user: &User, line: &str| {
+        let (code, _, stderr) = finish(&mut user.shell(line));
+        assert_eq!(code, 0, "{line}: {stderr}");
+    };
+    let admin = User::new();
+    run(&admin, init);
+    // An address in the file stands for one that this machine has.
+    let [agent, other, leader] = [
+        ("agent", "10.0.0.2", "127.0.0.2", request, sign),
+        ("agent", "10.0.0.3", "127.0.0.3", request, sign_other),
+        (
+            "leader",
+            "leader1",
+            "leader1",
+            request_as_leader,
+            sign_leader,
+        ),
+    ]
+    .map(|(kind, shown, name, request, sign)| {
+        let machine = User::new();
+        run(&machine, &request.replace("10.0.0.2", name));
+        let request = machine.path(&format!(".config/netanvil/{kind}.csr"));
+        fs::copy(request, admin.path(&format!("{name}.csr"))).unwrap();
+        run(&admin, &(with(sign, &[(shown, name)]) + " --yes"));
+        let certificate = format!("{name}.crt");
+        fs::copy(admin.path(&certificate), machine.path(&certificate)).unwrap();
+        let ca = admin.path(".config/netanvil/ca.crt");
+        fs::copy(ca, machine.path("ca.crt")).unwrap();
+        run(&machine, &(with(install, &[("10.0.0.2", name)]) + " --yes"));
+        machine
+    });
+
+    let run_agent = in_the_readme("Running agents");
+    let agents = [(&agent, "127.0.0.2"), (&other, "127.0.0.3")].map(|(machine, address)| {
+        // They have the same host name here.
+        let here = format!("--listen {address}:0 --node-id {address} --cores 1");
+        let line = with(&run_agent[0], &[("--listen 9090", &here)]);
+        Service::start(machine.shell(&line))
+    });
+    let run_leader = in_the_readme("Running a one-shot test from the leader");
+    let target = recording::http();
+    let line = with(
+        &run_leader[0],
+        &[
+            ("10.0.0.2:9090", &format!("127.0.0.2:{}", agents[0].port)),
+            ("10.0.0.3:9090", &format!("127.0.0.3:{}", agents[1].port)),
+            (
+                "https://target.example.com",
+                &format!("http://{}/", target.addr),
+            ),
+            ("--rps 5000", "--rps 100"),
+            ("--duration 60s", "--duration 1s"),
+        ],
+    );
+    let (code, stdout, stderr) = finish(&mut leader.shell(&line));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Nodes:          2\n"), "{stdout}");
+    assert!(!target.requests().is_empty());
 }
 
 /// Each machine makes its own key, and somebody carries requests and
@@ -240,9 +390,16 @@ fn a_cluster_works_with_signed_requests() {
         shown,
         "netanvil-cli certs request ADDRESS...\n\
          netanvil-cli certs request --as leader\n\
+         netanvil-cli certs request --as server ADDRESS...\n\
+         netanvil-cli certs request --as operator\n\
          netanvil-cli certs sign NAME.csr --as agent --name NAME --certs cluster\n\
-         netanvil-cli certs sign NAME.csr --as leader --name NAME --certs cluster"
+         netanvil-cli certs sign NAME.csr --as server --name NAME --certs cluster\n\
+         netanvil-cli certs sign NAME.csr --as leader --name NAME --certs cluster\n\
+         netanvil-cli certs sign NAME.csr --as operator --name NAME --certs cluster\n\
+         netanvil-cli certs install NAME.crt ca.crt"
     );
+    let ca = said.lines().find(|line| line.contains("sha256:"));
+    let ca = ca.unwrap().trim();
     for (machine, request, kind, name, sign) in [
         (
             &agent_machine,
@@ -261,7 +418,10 @@ fn a_cluster_works_with_signed_requests() {
     ] {
         let said = machine.succeed(&format!("{request} --certs certs"));
         let key = said.lines().find(|line| line.contains("sha256:")).unwrap();
-        assert_eq!(commands(&said), [sign]);
+        let [shown, install] = commands(&said)[..] else {
+            panic!("{said}");
+        };
+        assert_eq!(shown, sign);
         carry(
             machine.path(&format!("certs/{kind}.csr")),
             admin.path(&format!("{name}.csr")),
@@ -270,23 +430,37 @@ fn a_cluster_works_with_signed_requests() {
         let (code, stdout, stderr) = finish(&mut admin.shell(&sign));
         assert_eq!(code, 0, "{stderr}");
         assert!(stderr.contains(key.trim()), "{stderr}");
-        assert!(stdout.contains(&format!("as {kind}.crt")), "{stdout}");
+        assert!(stdout.contains(ca), "{stdout}");
+        let install = install.replace("NAME", name);
+        assert_eq!(format!("{} --certs certs", commands(&stdout)[0]), install);
+
         carry(
             admin.path(&format!("{name}.crt")),
-            machine.path(&format!("certs/{kind}.crt")),
+            machine.path(&format!("{name}.crt")),
         );
-        carry(admin.path("cluster/ca.crt"), machine.path("certs/ca.crt"));
+        carry(admin.path("cluster/ca.crt"), machine.path("ca.crt"));
+        let (code, stdout, stderr) = finish(&mut machine.shell(&(install + " --yes")));
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            stderr.contains(key.trim()) && stderr.contains(ca),
+            "{stderr}"
+        );
+        let service = format!("netanvil-cli {kind}");
+        assert!(commands(&stdout)[0].starts_with(&service), "{stdout}");
+        // Whoever compares them sees that it is the same one.
+        assert!(machine.succeed("list --certs certs").contains(ca));
     }
     let list = admin.succeed("list --certs cluster");
     let lines: Vec<_> = list.lines().collect();
-    assert_eq!(lines.len(), 3, "{list}");
+    assert_eq!(lines.len(), 4, "{list}");
+    assert!(lines[0].contains(ca), "{list}");
     assert!(
-        lines[0].starts_with("agent   agent.example  until "),
+        lines[2].starts_with("  agent   agent.example  until "),
         "{list}"
     );
-    assert!(lines[0].ends_with("  agent.example, localhost"), "{list}");
+    assert!(lines[2].ends_with("  agent.example, localhost"), "{list}");
     assert!(
-        lines[1].starts_with("leader  leader1        until "),
+        lines[3].starts_with("  leader  leader1        until "),
         "{list}"
     );
 
@@ -300,63 +474,591 @@ fn a_cluster_works_with_signed_requests() {
         "{stderr}"
     );
     assert!(stderr.contains("for the same key"), "{stderr}");
-    let next = leader_machine.path("certs/leader.crt");
-    assert_ne!(
-        fs::read(admin.path("leader1-2.crt")).unwrap(),
-        fs::read(&next).unwrap()
-    );
-    carry(admin.path("leader1-2.crt"), next);
+    let [new, used, old] = ["leader1-2.crt", "certs/leader.crt", "certs/leader.crt.old"]
+        .map(|name| leader_machine.path(name));
+    let last = fs::read(&used).unwrap();
+    carry(admin.path("leader1-2.crt"), new.clone());
+    // The machine knows the CA by now, so there is nothing to ask.
+    leader_machine.succeed("install leader1-2.crt --certs certs");
+    assert_eq!(fs::read(&used).unwrap(), fs::read(new).unwrap());
+    assert_eq!(fs::read(old).unwrap(), last);
 
-    let running = agent(&agent_machine, "certs", "agent");
+    let running = agent(&agent_machine, "--certs certs");
     let target = recording::http();
-    // An agent cannot use another one, whatever else its machine has.
-    let (code, stderr) = leader(&agent_machine, "certs", "agent", &running, &target);
-    assert_ne!(code, 0, "{stderr}");
-    assert!(target.requests().is_empty());
-    let (code, stderr) = leader(&leader_machine, "certs", "leader", &running, &target);
+    let (code, stderr) = leader(&leader_machine, "--certs certs", &running, &target);
     assert_eq!(code, 0, "{stderr}");
     assert!(!target.requests().is_empty());
 }
 
-/// This needs `openssl`, as the script does.
-#[test]
-fn a_cluster_with_certificates_of_the_script_goes_on() {
-    let user = User::new();
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
-    let made = Command::new(script).arg(user.path("old")).output().unwrap();
+/// Certificates as they were made for older programs, in a directory of `user`.
+fn old_certificates(user: &User, dir: &str) {
+    let script = "/../netanvil-certs/tests/old-certs.sh";
+    let script = format!("{}{script}", env!("CARGO_MANIFEST_DIR"));
+    let made = Command::new(script).arg(user.path(dir)).output().unwrap();
     assert!(made.status.success(), "{made:?}");
+}
+
+/// Its agents keep what they have. As certificates of clients, those are of no use
+/// any more, and nor are those that leaders had.
+#[test]
+fn a_cluster_with_older_certificates_goes_on() {
+    let user = User::new();
+    old_certificates(&user, "old");
     let said = user.succeed("init --ca old --certs new");
     assert!(said.contains("old is not needed any more"), "{said}");
-    // Whatever that was. Of a CA that is new, nobody has a certificate yet.
-    let warning = "What this CA has signed before stays valid";
-    assert!(said.contains(warning), "{said}");
-    let instead = "netanvil-cli certs init --cluster --certs DIR";
-    assert_eq!(commands(&said)[0], instead);
+    let about_old_ones = "Leaders need new ones";
+    assert!(said.contains(about_old_ones), "{said}");
     let said = user.succeed("init --cluster --certs other");
-    assert!(!said.contains(warning), "{said}");
+    assert!(!said.contains(about_old_ones), "{said}");
     user.succeed("request localhost --certs new");
     user.succeed("request --as leader --certs new");
     user.succeed("sign new/agent.csr --as agent --yes --certs new");
     user.succeed("sign new/leader.csr --as leader --name a --yes --certs new");
 
     let target = recording::http();
-    let agents = [
-        agent(&user, "old", "agent-localhost"),
-        agent(&user, "new", "agent"),
-    ];
-    for agent in &agents {
-        for dir in ["old", "new"] {
-            let (code, stderr) = leader(&user, dir, "leader", agent, &target);
-            assert_eq!(code, 0, "{dir}: {stderr}");
-        }
-    }
-    // Nor does this CA make certificates for the other direction.
-    for (dir, name) in [("old", "agent-localhost"), ("new", "agent")] {
+    let (old, new) = (options("old", "agent"), "--certs new");
+    for (certificates, warnings) in [(old.as_str(), 1), (new, 0)] {
+        let agent = agent(&user, certificates);
         let before = target.requests().len();
-        let (code, stderr) = leader(&user, dir, name, &agents[0], &target);
-        assert_ne!(code, 0, "{stderr}");
+        let (code, stderr) = leader(&user, new, &agent, &target);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(target.requests().len() > before);
+        // However often the leader has connected.
+        let warning = "the certificate of localhost only says that it is for this address";
+        assert_eq!(stderr.matches(warning).count(), warnings, "{stderr}");
+
+        let before = target.requests().len();
+        let reason = "the certificate does not say who has it";
+        for name in ["agent", "leader"] {
+            let (code, stderr) = leader(&user, &options("old", name), &agent, &target);
+            assert_eq!(code, 2, "{stderr}");
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+        // Nor with a program that does not look at it.
+        let file = |name: &str| user.path("old").join(name);
+        let client = https(&Files {
+            trusted: file("ca.crt"),
+            certificate: file("agent.crt"),
+            key: file("agent.key"),
+        });
+        for path in ["/info", "/metrics", "/stop"] {
+            let url = format!("https://localhost:{}{path}", agent.port);
+            let answer = match path {
+                "/stop" => client.post(url).send(),
+                _ => client.get(url).send(),
+            };
+            let answer = answer.unwrap();
+            assert_eq!(answer.status().as_u16(), 403, "{path}");
+            assert!(answer.text().unwrap().contains(reason), "{path}");
+        }
         assert_eq!(target.requests().len(), before);
     }
+    // Nobody has to replace what goes on.
+    let list = user.succeed("list --certs old");
+    for (name, said) in [
+        (
+            "agent",
+            "Leaders accept it for an agent, with a warning, until 2",
+        ),
+        (
+            "leader",
+            "so nobody accepts it. For one that does: netanvil-cli certs request",
+        ),
+    ] {
+        let expected = format!("old/{name}.crt: this certificate does not say");
+        let line = list.lines().find(|line| line.starts_with(&expected));
+        assert!(line.is_some_and(|line| line.contains(said)), "{list}");
+    }
+}
+
+/// Do all that `machine` was told to do for its next certificate: it goes to the CA of
+/// `admin` and back. `name` is that of the owner, if nobody knows it yet.
+fn follow(said: &str, machine: &User, admin: &User, cluster: &str, name: &str) {
+    let said = said.replace("NAME", name);
+    let (_, said) = said.split_once("Copy ").unwrap();
+    let (request, copy) = said.split_once(" to the machine with the CA as ").unwrap();
+    let copy = copy.split([',', ' ']).next().unwrap();
+    fs::copy(machine.path(request), admin.path(copy)).unwrap();
+    let [sign, install] = commands(said)[..] else {
+        panic!("{said}");
+    };
+    let run = |user: &User, line: &str| {
+        let (code, _, stderr) = finish(&mut user.shell(line));
+        assert_eq!(code, 0, "{line}: {stderr}");
+    };
+    run(admin, &format!("{sign} --yes --certs {cluster}"));
+    let certificate = copy.replace(".csr", ".crt");
+    fs::copy(admin.path(&certificate), machine.path(&certificate)).unwrap();
+    let ca = admin.path(&format!("{cluster}/ca.crt"));
+    fs::copy(ca, machine.path("ca.crt")).unwrap();
+    run(machine, &format!("{install} --yes"));
+}
+
+/// The part of a message that begins with this command, up to the end of its line.
+fn command_in<'a>(said: &'a str, command: &str) -> &'a str {
+    let start = said
+        .find(command)
+        .unwrap_or_else(|| panic!("no {command} in {said}"));
+    said[start..].lines().next().unwrap()
+}
+
+/// Certificates end after a while, and whoever has made them by a single command does
+/// not know another one.
+#[test]
+fn a_try_out_can_go_on_after_its_end() {
+    let user = User::new();
+    let kinds = [Kind::Agent, Kind::Server, Kind::Leader, Kind::Operator];
+    let earlier = SystemTime::now() - Duration::from_secs(400 * 24 * 60 * 60);
+    let places = Places::new(Some(user.path("my-certs"))).unwrap();
+    let ca = Ca::new(Scope::ThisMachine, earlier).unwrap();
+    let dir = places.for_new_files().unwrap();
+    dir.init(&ca, &kinds, earlier).unwrap();
+
+    let agent_args = "agent --listen 127.0.0.1:0 --cores 1 --certs my-certs";
+    let (code, _, stderr) = finish(&mut user.command(agent_args));
+    assert_ne!(code, 0);
+    let renew = command_in(&stderr, "netanvil-cli certs renew");
+    assert_eq!(renew, "netanvil-cli certs renew agent --certs my-certs");
+    let again = "netanvil-cli certs renew agent server leader operator --certs my-certs";
+    let list = user.succeed("list --certs my-certs");
+    assert_eq!(command_in(&list, "netanvil-cli"), again);
+    // This one is refused, but names the other.
+    let refused = user.fail("init --certs my-certs", 1);
+    assert_eq!(command_in(&refused, "netanvil-cli"), again);
+    let (code, stdout, stderr) = finish(&mut user.shell(again));
+    assert_eq!(code, 0, "{stderr}");
+    for kind in kinds {
+        let line = format!("Certificate for the {kind} localhost\n");
+        assert!(stdout.contains(&line), "{stdout}");
+    }
+    assert_eq!(stdout.matches("has to be started again").count(), 1);
+
+    let agent = agent(&user, "--certs my-certs");
+    let target = recording::http();
+    let (code, stderr) = leader(&user, "--certs my-certs", &agent, &target);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!target.requests().is_empty());
+    let list = user.succeed("list --certs my-certs");
+    assert!(!list.contains("certs renew"), "{list}");
+    // Not longer than wanted, either.
+    let said = user.succeed("renew leader --for 1h --certs my-certs");
+    let (_, until) = said.split_once("valid until: ").unwrap();
+    let day = |time| netanvil_certs::utc(time)[..10].to_owned();
+    let hour = Duration::from_secs(60 * 60);
+    let days = [SystemTime::now(), SystemTime::now() + hour].map(day);
+    assert!(days.contains(&until[..10].into()), "{until}");
+}
+
+/// The leader uses one that is not in the certificate of the agent.
+#[test]
+fn an_agent_gets_one_more_address() {
+    let [admin, machine] = [User::new(), User::new()];
+    admin.succeed("init --cluster --certs cluster");
+    admin.succeed("request --as leader --certs cluster");
+    admin.succeed("sign cluster/leader.csr --as leader --name a --yes --certs cluster");
+    let said = machine.succeed("request node1 127.0.0.2");
+    follow(&said, &machine, &admin, "cluster", "");
+    let start = || {
+        let args = "agent --listen 127.0.0.3:0 --cores 1";
+        Service::start(machine.command(args))
+    };
+    let target = recording::http();
+    let leader = |agent: &Service| {
+        let args = format!(
+            "leader --workers 127.0.0.3:{} --url http://{}/ --rps 50 --duration 1s --certs cluster",
+            agent.port, target.addr
+        );
+        finish(&mut admin.command(&args))
+    };
+    let agent = start();
+    let (code, _, stderr) = leader(&agent);
+    assert_ne!(code, 0);
+    let error = stderr.lines().last().unwrap();
+    let request = command_in(error, "netanvil-cli certs request");
+    assert_eq!(
+        request,
+        "netanvil-cli certs request node1 127.0.0.2 127.0.0.3 --as agent"
+    );
+    let (code, said, stderr) = finish(&mut machine.shell(request));
+    assert_eq!(code, 0, "{stderr}");
+    // It is the same agent, and goes on in the meantime.
+    assert!(said.contains(".csr --as agent\n"), "{said}");
+    drop(start());
+    follow(&said, &machine, &admin, "cluster", "");
+    drop(agent);
+    let (code, _, stderr) = leader(&start());
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!target.requests().is_empty());
+}
+
+/// There is a key already, of an older program or of somebody else.
+#[test]
+fn a_machine_with_an_older_key_gets_a_certificate() {
+    let [admin, machine] = [User::new(), User::new()];
+    old_certificates(&admin, "old");
+    admin.succeed("init --ca old --certs cluster");
+    fs::create_dir(machine.path("certs")).unwrap();
+    for (from, to) in [
+        ("ca.crt", "ca.crt"),
+        ("leader.crt", "leader.crt"),
+        ("leader.key", "leader.key"),
+        // A name of its own.
+        ("agent.crt", "agent.pem"),
+        ("agent.key", "agent.key"),
+    ] {
+        fs::copy(
+            admin.path(&format!("old/{from}")),
+            machine.path(&format!("certs/{to}")),
+        )
+        .unwrap();
+    }
+    let load = "--workers localhost:9 --url http://localhost:9/ --duration 1s --certs certs";
+    let (code, _, stderr) = finish(&mut machine.command(&format!("leader {load}")));
+    assert_ne!(code, 0);
+    let request = command_in(&stderr, "netanvil-cli certs request");
+    let (code, said, stderr) = finish(&mut machine.shell(request));
+    assert_eq!(code, 0, "{stderr}");
+    follow(&said, &machine, &admin, "cluster", "leader1");
+
+    let (code, _, stderr) = finish(&mut machine.command("agent --certs certs"));
+    assert_ne!(code, 0);
+    assert!(stderr.contains("certs/agent.crt, but a key"), "{stderr}");
+    // There is none.
+    assert!(!stderr.contains(".csr"), "{stderr}");
+    command_in(&stderr, "netanvil-cli certs request --certs certs <name");
+    let said = machine.succeed("request localhost --certs certs");
+    follow(&said, &machine, &admin, "cluster", "");
+
+    let running = agent(&machine, "--certs certs");
+    let target = recording::http();
+    let (code, stderr) = leader(&machine, "--certs certs", &running, &target);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!target.requests().is_empty());
+}
+
+/// Somebody does not remember what was left to do.
+#[test]
+fn whoever_asks_twice_is_told_how_to_go_on() {
+    let [admin, machine] = [User::new(), User::new()];
+    admin.succeed("init --cluster --certs cluster");
+    machine.succeed("request localhost --certs certs");
+    for (args, waiting) in [
+        ("request other --certs certs", "certs/agent"),
+        ("renew agent --certs certs", "certs/agent.new"),
+    ] {
+        if waiting == "certs/agent.new" {
+            machine.succeed(args);
+        }
+        let before = machine.contents();
+        let refused = machine.fail(args, 1);
+        assert_eq!(machine.contents(), before);
+        for expected in [
+            format!("{waiting}.csr still waits for its certificate"),
+            format!("remove {waiting}.csr and {waiting}.key first"),
+        ] {
+            assert!(refused.contains(&expected), "{refused}");
+        }
+        follow(&refused, &machine, &admin, "cluster", "");
+    }
+    drop(agent(&machine, "--certs certs"));
+}
+
+#[test]
+fn several_certificates_can_be_renewed_together() {
+    let [admin, machine] = [User::new(), User::new()];
+    admin.succeed("init --cluster --certs cluster");
+    let said = machine.succeed("request localhost --certs certs");
+    follow(&said, &machine, &admin, "cluster", "");
+    // Whatever was done is said, also if the rest fails.
+    let (code, stdout, stderr) = machine.certs("renew leader agent --certs certs");
+    assert_eq!(code, 1);
+    assert!(stderr.contains("there is nothing to renew"), "{stderr}");
+    assert!(stderr.contains("certs request --as leader"), "{stderr}");
+    assert!(stdout.contains("certs/agent.new.csr"), "{stdout}");
+    follow(&stdout, &machine, &admin, "cluster", "");
+    // That is said where the request is signed.
+    let before = machine.contents();
+    let refused = machine.fail("renew agent --for 1d --certs certs", 1);
+    assert!(refused.contains("--for belongs to"), "{refused}");
+    assert_eq!(machine.contents(), before);
+    machine.fail("renew --certs certs", 2);
+    machine.fail("renew agent --certs nowhere", 1);
+}
+
+/// The agent of this machine joins another cluster, but its leader does not.
+#[test]
+fn certificates_of_two_clusters_do_not_go_unnoticed() {
+    let [admin, machine] = [User::new(), User::new()];
+    for (cluster, request) in [
+        ("one", "request --as leader"),
+        ("two", "request localhost 127.0.0.1"),
+    ] {
+        admin.succeed(&format!("init --cluster --certs {cluster}"));
+        let said = machine.succeed(&format!("{request} --certs certs"));
+        // With another CA than before.
+        follow(&said, &machine, &admin, cluster, cluster);
+    }
+    let about_leader = "certs/leader.crt: no CA in ca.crt has signed this";
+    let renew = "netanvil-cli certs renew leader --certs certs";
+    let list = machine.succeed("list --certs certs");
+    assert!(list.contains(about_leader), "{list}");
+    assert_eq!(command_in(&list, "netanvil-cli"), renew);
+    // The same certificate again changes nothing, and still says so.
+    let (code, _, stderr) = machine.certs("install localhost.crt --certs certs");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains(about_leader), "{stderr}");
+
+    let target = recording::http();
+    let running = agent(&machine, "--certs certs");
+    let (code, stderr) = leader(&machine, "--certs certs", &running, &target);
+    assert_ne!(code, 0);
+    let warning = "no CA in certs/ca.crt has signed certs/leader.crt";
+    assert!(stderr.contains(warning), "{stderr}");
+    assert_eq!(command_in(&stderr, "netanvil-cli"), renew);
+    let reason = "it does not trust the CA of the certificate of this leader";
+    assert!(stderr.contains(reason), "{stderr}");
+    assert!(stderr.contains("names what it has not signed"), "{stderr}");
+
+    // It is no error, as the other side can trust another CA on purpose.
+    let said = machine.succeed(command_in(&list, "renew"));
+    follow(&said, &machine, &admin, "two", "");
+    let (code, stderr) = leader(&machine, "--certs certs", &running, &target);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains(warning), "{stderr}");
+    assert!(!machine.succeed("list --certs certs").contains("no CA in"));
+}
+
+/// The commands in the comments of an example, each in one line.
+fn commands_of_comments(example: &str) -> Vec<String> {
+    let comments = example.lines().filter_map(|line| line.strip_prefix("#   "));
+    let text = comments.map(|line| line.to_owned() + "\n");
+    let text = text.collect::<String>().replace("\\\n", "");
+    text.lines().map(String::from).collect()
+}
+
+/// What an example has for this key, wherever that is.
+fn values<'a>(example: &'a str, key: &str) -> Vec<&'a str> {
+    let lines = example.lines().map(str::trim_start);
+    let values = lines.filter_map(|line| line.strip_prefix(key)?.strip_prefix(": "));
+    values.collect()
+}
+
+/// Everything but Kubernetes itself, and the names that it gives.
+#[test]
+fn the_example_for_kubernetes_works() {
+    let example = include_str!("../../../examples/kubernetes.yaml");
+    let user = User::new();
+    for line in commands_of_comments(example) {
+        let Some(secret) = line.strip_prefix("kubectl create secret generic ") else {
+            let confirmed = line.replace("certs sign", "certs sign --yes");
+            let (code, _, stderr) = finish(&mut user.shell(&confirmed));
+            assert_eq!(code, 0, "{line}: {stderr}");
+            continue;
+        };
+        // A directory with files of these names.
+        let mut words = secret.split_whitespace();
+        let dir = user.path(words.next().unwrap());
+        fs::DirBuilder::new().mode(0o755).create(&dir).unwrap();
+        for file in words.filter(|word| *word != "--from-file") {
+            let to = dir.join(Path::new(file).file_name().unwrap());
+            fs::copy(user.path(file), &to).unwrap();
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+    }
+    assert_eq!(values(example, "defaultMode"), ["0400"; 2]);
+    assert_eq!(
+        values(example, "mountPath"),
+        ["/certs", "/certs", "/results"]
+    );
+
+    let args = example.split("args: ").skip(1);
+    let args = args.map(|args| {
+        let args = args.split_inclusive(']').next().unwrap();
+        serde_json::from_str::<Vec<String>>(args).unwrap().join(" ")
+    });
+    let services = args.zip(values(example, "secretName"));
+    let services = services.map(|(args, secret)| {
+        let args = with(
+            &args,
+            &[("/certs", secret), ("0.0.0.0:8081", "127.0.0.1:0")],
+        );
+        let args = args.replace("/results", "results");
+        let more = match args.starts_with("agent ") {
+            true => "--cores 1",
+            false => "",
+        };
+        let args = format!("{args} --listen 127.0.0.1:0 {more}");
+        (Service::start(user.command(&args)), args)
+    });
+    let services: Vec<_> = services.collect();
+    let [(agent, _), (leader, leader_args)] = &services[..] else {
+        panic!("{} services", services.len());
+    };
+
+    user.succeed("request --as operator --certs me");
+    user.succeed("sign me/operator.csr --as operator --name me --yes --certs cluster");
+    let (_, workers) = leader_args.split_once("--workers ").unwrap();
+    let workers = workers.split(' ').next().unwrap().split(',');
+    let agents = workers.map(|worker| (worker, "/info", "leader/leader", agent));
+    let api = "leader.default.svc.cluster.local:8080";
+    let api = (api, "/tests", "me/operator", leader);
+    let mut asked = 0;
+    for (address, path, client, service) in agents.chain([api]) {
+        let (host, port) = address.split_once(':').unwrap();
+        assert!(values(example, "- port").contains(&port));
+        let mut command = Command::new("curl");
+        command.args(["--silent", "--show-error", "--fail", "--noproxy", "*"]);
+        command.args(["--max-time", "60", "--cacert", "cluster/ca.crt"]);
+        command.args(["--cert", &format!("{client}.crt")]);
+        command.args(["--key", &format!("{client}.key")]);
+        command.args(["--resolve", &format!("{host}:{}:127.0.0.1", service.port)]);
+        command.arg(format!("https://{host}:{}{path}", service.port));
+        let (code, _, stderr) = finish(&mut user.prepare(command));
+        assert_eq!(code, 0, "{address}: {stderr}");
+        asked += 1;
+    }
+    assert_eq!(asked, 3);
+}
+
+#[test]
+fn prometheus_can_read_metrics_as_in_its_example() {
+    let example = include_str!("../../../examples/prometheus.yml");
+    let value = |key| values(example, key)[..].first().copied().unwrap();
+    let there = |text: &str| with(text, &[("/etc/prometheus/netanvil", "certs")]);
+    let [admin, user] = [User::new(), User::new()];
+    // The services are on this machine.
+    admin.succeed("init --certs cluster");
+    let commands = commands_of_comments(example);
+    let [request, renew] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    for command in [request, renew] {
+        let (code, said, stderr) = finish(&mut user.shell(&there(command)));
+        assert_eq!(code, 0, "{stderr}");
+        follow(&said, &user, &admin, "cluster", "prometheus");
+    }
+
+    let agent = agent(&admin, "--certs cluster");
+    let args = "leader-server --workers localhost:9 --listen 127.0.0.1:0 --results-dir results";
+    let leader = Service::start(admin.command(&format!("{args} --certs cluster")));
+    let file = |key| user.path(&there(value(key)));
+    let prometheus = https(&Files {
+        trusted: file("ca_file"),
+        certificate: file("cert_file"),
+        key: file("key_file"),
+    });
+    for service in [&agent, &leader] {
+        let (scheme, path) = (value("scheme"), value("metrics_path"));
+        let url = format!("{scheme}://localhost:{}{path}", service.port);
+        let answer = prometheus.get(url).send().unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        // Without it, Prometheus does not take the answer for metrics.
+        let kind = answer.headers()["content-type"].to_str().unwrap();
+        assert!(kind.starts_with("text/plain; version=0.0.4"), "{kind}");
+        assert!(answer.text().unwrap().starts_with("# "));
+    }
+}
+
+/// A section of netanvil-cli-certs(1).
+fn section(heading: &str) -> &'static str {
+    let manual = include_str!("../../../man/netanvil-cli-certs.1.scd");
+    let (_, section) = manual.split_once(&format!("\n# {heading}\n")).unwrap();
+    section.split("\n# ").next().unwrap()
+}
+
+/// Whoever looks into the directory can find out what everything is.
+#[test]
+fn the_manual_explains_every_file() {
+    let user = User::new();
+    user.succeed("init --certs certs");
+    // What it replaces, and what it leaves for the next time.
+    user.succeed("renew agent --certs certs");
+    user.succeed("request localhost --certs certs");
+    let files = section("FILES");
+    let all = fs::read_dir(user.path("certs")).unwrap();
+    let all = all.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let all: Vec<_> = all.collect();
+    let others = ["agent.key.old", "agent.new.key", "certs.lock", "ca"];
+    assert!(others.iter().all(|name| all.iter().any(|one| one == name)));
+    for name in all {
+        let is_explained = [format!("_{name}_"), format!("_{name}/_")];
+        let is_explained = is_explained.iter().any(|name| files.contains(name));
+        assert!(is_explained, "{name}");
+    }
+}
+
+/// It has only these few words for each mistake.
+#[test]
+fn the_manual_explains_what_curl_says() {
+    let section = section("WHEN A CONNECTION FAILS");
+    let words = section
+        .lines()
+        .filter_map(|line| line.strip_prefix('_')?.strip_suffix('_'));
+    let mut explained: Vec<_> = words.collect();
+
+    let user = User::new();
+    let now = SystemTime::now();
+    let earlier = now - Duration::from_secs(100 * 24 * 60 * 60);
+    let [ca, another] = [(); 2].map(|_| Ca::new(Scope::ThisMachine, earlier).unwrap());
+    for (name, ca, time) in [
+        ("own", &ca, now),
+        // The certificate of a leader is valid for 90 days.
+        ("ended", &ca, earlier),
+        ("other", &another, now),
+    ] {
+        let places = Places::new(Some(user.path(name))).unwrap();
+        let kinds = [Kind::Agent, Kind::Server, Kind::Leader];
+        let dir = places.for_new_files().unwrap();
+        dir.init(ca, &kinds, time).unwrap();
+    }
+    let agent = agent(&user, "--certs own");
+    let ask = |ca: &str, client: Option<&str>, host: &str| {
+        let mut command = Command::new("curl");
+        command.args(["--silent", "--show-error", "--noproxy", "*"]);
+        command.args(["--max-time", "60", "--cacert", &format!("{ca}/ca.crt")]);
+        if let Some(client) = client {
+            command.args(["--cert", &format!("{client}.crt")]);
+            command.args(["--key", &format!("{client}.key")]);
+        }
+        let here = format!("agent.example:{}:127.0.0.1", agent.port);
+        command.args(["--resolve", &here]);
+        command.arg(format!("https://{host}:{}/info", agent.port));
+        finish(&mut user.prepare(command))
+    };
+    let (code, _, stderr) = ask("own", Some("own/leader"), "localhost");
+    assert_eq!(code, 0, "{stderr}");
+    let elsewhere = "no alternative certificate subject name matches";
+    for (ca, client, host, said) in [
+        ("own", None, "localhost", "certificate required"),
+        ("own", Some("other/leader"), "localhost", "unknown ca"),
+        (
+            "own",
+            Some("ended/leader"),
+            "localhost",
+            "certificate expired",
+        ),
+        (
+            "own",
+            Some("own/server"),
+            "localhost",
+            "unsupported certificate",
+        ),
+        (
+            "other",
+            Some("own/leader"),
+            "localhost",
+            "unable to get local issuer certificate",
+        ),
+        // What is best known of all, but not for a client.
+        ("own", Some("own/ca/ca"), "localhost", "certificate unknown"),
+        ("own", Some("own/leader"), "agent.example", elsewhere),
+    ] {
+        let (code, _, stderr) = ask(ca, client, host);
+        assert!(code != 0 && stderr.contains(said), "{said}: {stderr}");
+        let known = explained.iter().position(|words| *words == said);
+        explained.remove(known.unwrap_or_else(|| panic!("{said} is not explained")));
+    }
+    assert!(explained.is_empty(), "{explained:?}");
 }
 
 /// Whoever goes on with one for a single machine is told that it stays one.
@@ -434,7 +1136,11 @@ fn nothing_is_replaced() {
         user.succeed(args);
         let before = user.contents();
         let error = user.fail(args, 1);
-        assert!(error.contains("exists already"), "{error}");
+        let expected = match args.starts_with("request") {
+            true => "still waits for its certificate",
+            false => "exists already",
+        };
+        assert!(error.contains(expected), "{error}");
         assert_eq!(user.contents(), before, "{args}");
     }
     // Not even by a CA of another kind.
@@ -444,6 +1150,12 @@ fn nothing_is_replaced() {
         assert!(error.contains("--certs with another directory"), "{error}");
     }
     assert_eq!(user.contents(), before);
+    // It is said before anybody has to answer a question.
+    let sign = "sign agent/agent.csr --as agent --certs cluster";
+    let error = user.fail(sign, 1);
+    let advice = "exists already, so nothing was changed. The certificate gets the name of the \
+                  request, so give a copy of that another name";
+    assert!(error.contains(advice), "{error}");
 }
 
 /// Nobody could answer the question.
@@ -480,7 +1192,15 @@ fn without_a_terminal_signing_needs_yes() {
     }
 
     user.succeed(&format!("{sign} --yes"));
-    assert_eq!(user.succeed("list --certs cluster").lines().count(), 2);
+    assert_eq!(signed_by(&user, "cluster"), 1);
+}
+
+/// How many certificates the CA in a directory has signed.
+fn signed_by(user: &User, dir: &str) -> usize {
+    let list = user.succeed(&format!("list --certs {dir}"));
+    let heading = format!("Signed by the CA in {dir}/ca:");
+    let signed = list.lines().skip_while(|line| *line != heading);
+    signed.count().checked_sub(1).expect("the heading")
 }
 
 /// A new terminal: the side of the person and that of the program.
@@ -520,59 +1240,132 @@ fn only_a_clear_yes_signs() {
     {
         let name = format!("{i}.csr");
         fs::copy(user.path("agent/agent.csr"), user.path(&name)).unwrap();
-        let (mut person, program) = terminal();
-        let args = format!("certs sign {name} --as agent --name node1 --for 12h --certs cluster");
-        let mut command = user.command(&args);
-        command.stdin(program.try_clone().unwrap()).stderr(program);
-        let process = command.stdout(Stdio::null()).spawn().unwrap();
-        let mut process = Running(process);
-        // It has the terminal open as well, and would keep it if the program
-        // ends early.
-        drop(command);
-        let mut question = String::new();
-        let mut byte = [0];
-        while !question.ends_with("Sign it? [y/N] ") {
-            assert_eq!(person.read(&mut byte).unwrap(), 1, "{question}");
-            question.push(byte[0].into());
-        }
+        let args = format!("sign {name} --as agent --name node1 --for 12h --certs cluster");
+        let (question, has_worked) = answer(&user, &args, "Sign it?", typed);
         for expected in ["agent node1", "agent.example, 10.0.0.2", key.trim()] {
             assert!(question.contains(expected), "{question}");
         }
-        person.write_all(typed.as_bytes()).unwrap();
-        let status = process.0.wait().unwrap();
-        assert_eq!(status.success(), is_yes, "{typed:?}: {status}");
+        assert_eq!(has_worked, is_yes, "{typed:?}");
         assert_eq!(user.path(&format!("{i}.crt")).exists(), is_yes);
         signed += usize::from(is_yes);
-        let list = user.succeed("list --certs cluster");
-        assert_eq!(list.lines().count(), signed + 1, "{typed:?}: {list}");
+        assert_eq!(signed_by(&user, "cluster"), signed, "{typed:?}");
     }
 }
 
-/// Everybody else would get more than the word says, as the services let every
-/// client with a certificate do everything.
+/// Type an answer to a question of `netanvil-cli certs`. Returns what was shown
+/// before, and whether the command has done its work.
+fn answer(user: &User, args: &str, question: &str, typed: &str) -> (String, bool) {
+    let (mut person, program) = terminal();
+    let mut command = user.command(&format!("certs {args}"));
+    command.stdin(program.try_clone().unwrap()).stderr(program);
+    let process = command.stdout(Stdio::null()).spawn().unwrap();
+    let mut process = Running(process);
+    // It has the terminal open as well, and would keep it if the program ends early.
+    drop(command);
+    let mut shown = String::new();
+    let mut byte = [0];
+    while !shown.ends_with(&format!("{question} [y/N] ")) {
+        assert_eq!(person.read(&mut byte).unwrap(), 1, "{shown}");
+        shown.push(byte[0].into());
+    }
+    person.write_all(typed.as_bytes()).unwrap();
+    (shown, process.0.wait().unwrap().success())
+}
+
+/// It decides who controls the machine.
 #[test]
-fn only_agents_and_leaders_get_certificates() {
+fn a_ca_is_only_trusted_after_a_clear_yes() {
     let user = User::new();
-    user.succeed("init --cluster --certs cluster");
-    user.succeed("request --as leader --certs leader");
-    let before = user.contents();
-    for kind in Kind::ALL {
-        if matches!(kind, Kind::Agent | Kind::Leader) {
-            continue;
+    for (ca, names) in [("one", ["a", "b"]), ("two", ["c", "d"])] {
+        user.succeed(&format!("init --cluster --certs {ca}"));
+        if ca == "one" {
+            user.succeed("request agent.example --certs agent");
         }
-        for args in [
-            format!("request --as {kind} --certs other"),
-            format!("sign leader/leader.csr --as {kind} --name a --yes --certs cluster"),
-        ] {
-            let error = user.fail(&args, 2);
-            assert!(error.contains("agent, leader"), "{error}");
+        for name in names {
+            let request = user.path(&format!("{name}.csr"));
+            fs::copy(user.path("agent/agent.csr"), request).unwrap();
+            let sign = format!("sign {name}.csr --as agent --name {name} --yes --certs {ca}");
+            user.succeed(&sign);
         }
     }
+    let fingerprint = |ca: &str| {
+        let list = user.succeed(&format!("list --certs {ca}"));
+        let (_, fingerprint) = list.lines().next().unwrap().split_once(": ").unwrap();
+        fingerprint.to_owned()
+    };
+    let [one, two] = ["one", "two"].map(fingerprint);
+    assert_ne!(one, two);
+    let trusts = |ca: &str| {
+        let own = fs::read(user.path("agent/ca.crt")).ok();
+        own == fs::read(user.path(&format!("{ca}/ca.crt"))).ok()
+    };
+
+    let question = "Is this the right CA?";
+    let first = "install a.crt one/ca.crt --certs agent";
+    let before = user.contents();
+    let error = user.fail(first, 1);
+    for expected in ["Certificate for the agent a", &one, "--yes"] {
+        assert!(error.contains(expected), "{error}");
+    }
+    for no in ["\n", "no\n"] {
+        let (shown, has_worked) = answer(&user, first, question, no);
+        assert!(shown.contains(&one) && !has_worked, "{shown}");
+        assert_eq!(user.contents(), before);
+    }
+    let (_, has_worked) = answer(&user, first, question, "y\n");
+    assert!(has_worked && trusts("one"));
+
+    // No question where nothing changes, whether the CA comes along or not.
+    user.succeed("install b.crt --certs agent");
+    user.succeed("install a.crt one/ca.crt --certs agent");
+    // Another CA would take the machine away from the first.
+    let other = "install c.crt two/ca.crt --certs agent";
+    let before = user.contents();
+    let (shown, has_worked) = answer(&user, other, question, "n\n");
+    assert!(!has_worked, "{shown}");
+    let would = format!("would trust the CA:     {two}");
+    let would_not = format!("would not trust this one any more: {one}");
+    for expected in [would, would_not] {
+        assert!(shown.contains(&expected), "{shown}");
+    }
     assert_eq!(user.contents(), before);
+    user.succeed(&format!("{other} --yes"));
+    assert!(trusts("two"));
+}
+
+/// No service would accept the others.
+#[test]
+fn only_those_whom_services_know_get_certificates() {
+    use Kind::*;
+    let user = User::new();
+    user.succeed("init --cluster --certs cluster");
+    let before = user.contents();
+    for kind in Kind::ALL {
+        let is_known = !matches!(kind, Viewer | Submitter);
+        let (address, name) = match kind {
+            Agent | Server => ("a.example", ""),
+            _ => ("", "--name a"),
+        };
+        for args in [
+            format!("request {address} --as {kind} --certs {kind}"),
+            format!("sign {kind}/{kind}.csr --as {kind} {name} --yes --certs cluster"),
+        ] {
+            if is_known {
+                user.succeed(&args);
+                continue;
+            }
+            let error = user.fail(&args, 2);
+            let known = "agent, server, leader, operator, signal, metrics";
+            assert!(error.contains(known), "{error}");
+        }
+        assert_eq!(user.path(kind.as_str()).exists(), is_known, "{kind}");
+    }
+    assert!(user.contents().len() > before.len());
     user.succeed("init");
     for kind in Kind::ALL {
         let made = user.path(&format!(".config/netanvil/{kind}.crt")).exists();
-        assert_eq!(made, matches!(kind, Kind::Agent | Kind::Leader), "{kind}");
+        let is_needed = matches!(kind, Agent | Server | Leader | Operator);
+        assert_eq!(made, is_needed, "{kind}");
     }
 }
 
@@ -610,6 +1403,7 @@ fn a_mistake_changes_nothing() {
         ),
         ("request --certs new", 1, "certs request ADDRESS..."),
         ("request agent:9090 --certs new", 2, "without a port"),
+        ("request 0.0.0.0 --certs new", 1, "only good for listening"),
         (
             "request --as leader a.example --certs new",
             1,
@@ -672,8 +1466,28 @@ fn a_mistake_changes_nothing() {
             "nothing.csr",
         ),
         ("sign agent/agent.csr --as agent --yes", 1, "certs init"),
-        ("list --certs agent", 1, "no CA in agent"),
-        ("list --certs nowhere", 1, "no CA in nowhere"),
+        ("install --certs agent", 2, "<FILE>"),
+        (
+            "install agent/agent.csr --certs agent --yes",
+            1,
+            "there is no certificate in it",
+        ),
+        (
+            "install try-out/agent.crt try-out/ca.crt --certs agent --yes",
+            1,
+            "this is not the key of",
+        ),
+        (
+            "install try-out/server.crt try-out/ca.crt --certs agent --yes",
+            1,
+            "certs request ADDRESS... --as server",
+        ),
+        (
+            "install try-out/agent.crt --certs nowhere --yes",
+            1,
+            "there is no nowhere/agent.key",
+        ),
+        ("list --certs nowhere", 1, "no certificates in nowhere"),
     ] {
         let error = user.fail(args, code);
         assert!(error.contains(expected), "{args}: {error}");
@@ -719,7 +1533,7 @@ fn an_agent_whose_address_is_no_name_gets_one() {
         let dir = address.replace(['*', ':'], "x");
         let said = user.succeed(&format!("request {address} agent.example --certs {dir}"));
         let sign = "netanvil-cli certs sign NAME.csr --as agent --name NAME";
-        assert_eq!(commands(&said), [sign], "{said}");
+        assert_eq!(commands(&said)[0], sign, "{said}");
         assert!(said.contains("with a name for this agent"), "{said}");
     }
 }

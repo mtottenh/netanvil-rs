@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Certificates of a netanvil-rs cluster: who signs them, what they say and where they are"
 
+[features]
+# Certificates for the tests of other crates.
+testing = []
+
 [dependencies]
 netanvil-serve = { workspace = true }
 libc = { workspace = true }
@@ -16,4 +20,5 @@ rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3"
 thiserror = { workspace = true }
 time = { version = "0.3", features = ["std"] }
+tracing = { workspace = true }
 x509-parser = { version = "0.16", features = ["verify"] }

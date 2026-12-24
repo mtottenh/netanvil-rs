@@ -3,10 +3,11 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 use common::*;
+use netanvil_certs::files::{self, Rule};
 use netanvil_certs::{Address, Ca, Error, Request, Scope};
 use netanvil_serve::Kind;
 
@@ -161,7 +162,11 @@ fn keys_stay_where_they_are_made() {
     let addresses: Vec<Address> = vec!["agent.example".parse().unwrap()];
     // Also in directories that are not there yet.
     let dir = dir(&agent.tmp.path().join("a/b/certs"));
-    let fingerprint = dir.new_request(Kind::Agent, &addresses).unwrap();
+    let made = dir.new_request(Kind::Agent, &addresses).unwrap();
+    assert_eq!(made.key, dir.key(Kind::Agent));
+    assert_eq!(made.request, dir.request(Kind::Agent));
+    assert_eq!(made.addresses, addresses);
+    let fingerprint = made.fingerprint;
     for (path, (mode, content)) in contents(&agent.tmp.path().join("a")) {
         let expected = if path.is_dir() { 0o700 } else { 0o600 };
         assert_eq!(mode, expected, "{path:?}");
@@ -187,20 +192,22 @@ fn a_new_request_does_not_replace_anything() {
     let request = || machine.dir.new_request(Kind::Leader, &[]);
     request().unwrap();
     let before = contents(machine.tmp.path());
-    assert!(matches!(request(), Err(Error::Exists(_))));
+    assert!(matches!(request(), Err(Error::Waiting(_))));
     assert_eq!(contents(machine.tmp.path()), before);
 
     // One of them is enough: it may belong to something else.
     for name in ["leader.key", "leader.csr", "leader.crt"] {
         let machine = Machine::empty();
-        fs::create_dir(machine.dir.path()).unwrap();
-        fs::write(machine.dir.path().join(name), "mine").unwrap();
-        let before = contents(machine.tmp.path());
-        let error = machine.dir.new_request(Kind::Leader, &[]).unwrap_err();
-        assert!(error.to_string().contains(name), "{error}");
-        assert_eq!(contents(machine.tmp.path()), before);
+        let dir = machine.dir.path();
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join(name), "mine").unwrap();
+        machine.dir.new_request(Kind::Leader, &[]).unwrap();
+        let mut expected = [name, "leader.new.csr", "leader.new.key"];
+        expected.sort();
+        assert_eq!(names(dir), expected);
+        assert_eq!(fs::read(dir.join(name)).unwrap(), b"mine");
     }
-    // Nor for a client with addresses, or a server without.
+    // None for a client with addresses, or a server without.
     let machine = Machine::empty();
     machine.dir.new_request(Kind::Agent, &[]).unwrap_err();
     let addresses = Address::this_machine();
@@ -297,4 +304,56 @@ fn a_ca_that_others_can_change_or_read_is_not_used() {
     assert!(machine.dir.init(&new_ca(), &OWN, now()).is_err());
     assert!(machine.dir.new_request(Kind::Leader, &[]).is_err());
     assert_eq!(fs::read_dir(machine.dir.path()).unwrap().count(), 0);
+}
+
+/// Whoever can replace something on the way decides what is read in the end.
+#[test]
+fn a_link_is_only_as_good_as_all_directories_on_its_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = |path: &str| tmp.path().join(path);
+    for dir in ["secret", "secret/..1", "shared", "own"] {
+        fs::create_dir(at(dir)).unwrap();
+        chmod(&at(dir), 0o755);
+    }
+    fs::write(at("secret/..1/ca.crt"), "a CA").unwrap();
+    // As Kubernetes makes them.
+    symlink("..1", at("secret/..data")).unwrap();
+    symlink("..data/ca.crt", at("secret/ca.crt")).unwrap();
+    symlink("../secret/ca.crt", at("shared/ca.crt")).unwrap();
+    symlink(at("shared/ca.crt"), at("own/ca.crt")).unwrap();
+
+    let all = ["secret", "shared", "own"];
+    let read = |dir: &str| files::read(&at(dir).join("ca.crt"), Rule::Trusted);
+    for dir in all {
+        assert_eq!(read(dir).unwrap(), b"a CA", "{dir}");
+    }
+    for (unsafe_dir, seen_as, concerns) in [
+        ("secret/..1", "secret/..data", &all[..]),
+        ("secret", "secret", &["shared", "own"]),
+        ("shared", "shared", &["own"]),
+    ] {
+        chmod(&at(unsafe_dir), 0o777);
+        for dir in all {
+            let result = read(dir);
+            if !concerns.contains(&dir) {
+                assert_eq!(result.unwrap(), b"a CA", "{dir}");
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            let file = at(dir).join("ca.crt");
+            assert!(error.starts_with(file.to_str().unwrap()), "{error}");
+            // Links are named as they are written.
+            assert!(error.contains(seen_as), "{error}");
+            assert!(error.contains("its mode is 0777"), "{error}");
+        }
+        chmod(&at(unsafe_dir), 0o755);
+    }
+
+    fs::remove_file(at("secret/..data")).unwrap();
+    let error = read("own").unwrap_err().to_string();
+    assert!(error.contains("No such file"), "{error}");
+    fs::remove_file(at("secret/ca.crt")).unwrap();
+    symlink(at("own/ca.crt"), at("secret/ca.crt")).unwrap();
+    let error = read("own").unwrap_err().to_string();
+    assert!(error.contains("Too many levels"), "{error}");
 }

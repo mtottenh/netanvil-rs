@@ -276,7 +276,7 @@ fn requests_do_not_fail_on_connections_closed_while_the_client_was_held_up() {
         let server = hello_server(tls);
         let relay = Relay::to(server.addr);
         let scheme = if https { "https" } else { "http" };
-        let spec = get(&format!("{scheme}://localhost:{}/", relay.addr.port()));
+        let spec = get(format!("{scheme}://localhost:{}/", relay.addr.port()));
         block_on(async {
             let executor = HttpExecutor::with_config(HttpConfig {
                 http_version: version,

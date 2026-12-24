@@ -253,10 +253,11 @@ mod tests {
         let (good, bad) = (payload(b'a'), payload(b'\n'));
         for _ in 0..2 {
             assert!(searched.is_unambiguous(&good, b"\n"));
+            // The payload is remembered, but not for this delimiter.
+            assert!(!searched.is_unambiguous(&good, b"a"));
             assert!(!searched.is_unambiguous(&bad, b"\n"));
             assert!(searched.is_unambiguous(&bad.slice(..LARGE), b"\n"));
             assert!(!searched.is_unambiguous(&bad, b"\n"));
-            assert!(!searched.is_unambiguous(&good, b"a"));
         }
         assert!(searched.is_unambiguous(&good, b"\n"));
         let known = searched.0.borrow();

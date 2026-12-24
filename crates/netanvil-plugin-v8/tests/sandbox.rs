@@ -551,3 +551,29 @@ fn a_field_that_nothing_reads_is_an_error() {
     let script = "function generate() { return { url: 'http://a/', body: undefined }; }";
     load(script).unwrap().generate(&context()).unwrap();
 }
+
+#[test]
+fn a_field_from_a_prototype_does_not_hide_an_unknown_one() {
+    let script =
+        "class Request { constructor() { this._u = 1; } get url() { return 'http://a/'; } }
+        function generate() { return new Request(); }";
+    let error = load(script).unwrap().generate(&context()).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("unknown field '_u'"), "{error}");
+    let script = "class Request { get url() { return 'http://a/'; } }
+        function generate() { return new Request(); }";
+    load(script).unwrap().generate(&context()).unwrap();
+}
+
+#[test]
+fn the_message_says_which_header_is_wrong() {
+    for (headers, part) in [
+        ("{ a: '1', b: true }", "the value of 'b'"),
+        ("[['a', '1'], ['b']]", "entry [1]"),
+        ("[['a', '1'], null]", "entry [1]"),
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        let expected = format!("; {part} is something else");
+        assert!(error.contains(&expected), "{headers}: {error}");
+    }
+}

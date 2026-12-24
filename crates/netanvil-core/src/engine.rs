@@ -37,9 +37,12 @@ const MIN_CONTROL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long workers may take to build their request pipelines.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Time between the moment all workers are ready and the start of the
+/// Time between the moment all threads are ready and the start of the
 /// schedule. Leaves room to start the timer thread.
 const START_LEAD: Duration = Duration::from_millis(5);
+
+/// Told which CPUs the threads of a test get.
+pub type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
 
 /// Optional connections between a test run and its surroundings.
 #[derive(Default)]
@@ -53,7 +56,7 @@ pub struct TestOptions {
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
     /// Creates a per-request event recorder for each I/O worker.
     pub event_recorder_factory: Option<crate::EventRecorderFactory>,
-    /// Notified once all workers are ready. If nobody listens any more by then,
+    /// Notified once all threads are ready. If nobody listens any more by then,
     /// the test is not started.
     pub ready_tx: Option<flume::Sender<()>>,
     /// If set, the ready test waits for a message before it generates load.
@@ -69,6 +72,8 @@ pub struct TestOptions {
     /// Invoked when no more requests are sent and the wait for outstanding
     /// ones begins.
     pub on_drain: Option<Box<dyn FnOnce()>>,
+    /// Invoked before the threads are started.
+    pub on_layout: Option<LayoutCallback>,
 }
 
 /// Builder for configuring and running a load test with any protocol.
@@ -164,7 +169,7 @@ where
         self
     }
 
-    /// Set a readiness signal. Fired once all workers are ready. If the receiver
+    /// Set a readiness signal. Fired once all threads are ready. If the receiver
     /// is gone by then, the test fails instead of sending unsupervised load.
     pub fn ready_signal(mut self, tx: flume::Sender<()>) -> Self {
         self.options.ready_tx = Some(tx);
@@ -199,9 +204,15 @@ where
         self
     }
 
+    /// Set a callback for the CPUs that the threads get.
+    pub fn on_layout(mut self, callback: impl FnOnce(&CoreLayout) + 'static) -> Self {
+        self.options.on_layout = Some(Box::new(callback));
+        self
+    }
+
     /// Build and run the test. Blocks until completion.
     ///
-    /// Fails if the configuration is unusable, if the workers do not get ready
+    /// Fails if the configuration is unusable, if the threads do not get ready
     /// or are told to stop before that, or if a worker or the timer thread
     /// fails while the test is running.
     pub fn run(self) -> Result<TestResult> {
@@ -215,9 +226,13 @@ where
             send_permit,
             on_window,
             on_drain,
+            on_layout,
         } = self.options;
         let config = self.config;
         let plan = Plan::new(&config, external_commands.is_some())?;
+        if let Some(callback) = on_layout {
+            callback(plan.layout());
+        }
 
         // The controller comes first: if it cannot be built, no thread has to
         // be cleaned up. Its clock stands still until the schedule starts.
@@ -234,7 +249,6 @@ where
             clock.clone(),
             config.control_trace.as_deref(),
         )?;
-        let initial_rps = rate_controller.current_rate();
         let signals = match (&config.external_metrics_url, &config.external_metrics_field) {
             (Some(url), Some(field)) => {
                 let poller = HttpSignalPoller::new(url, field);
@@ -272,8 +286,16 @@ where
 
         let (events_tx, events_rx) = flume::unbounded();
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
-        let setup = await_workers(
-            io_workers.len(),
+        // With the workers, so that a timer that comes late delays the start
+        // instead of the first requests.
+        let (timer_handle, start_timer) = {
+            let cpus = plan.cpus.clone();
+            let prepare = move || prepare_timer_thread(cpus.layout().timer);
+            spawn_timer(links, prepare, events_tx, permit.clone())
+        }
+        .inspect_err(|_| abort_workers(&io_workers))?;
+        let setup = await_threads(
+            io_workers.len() + 1,
             &events_rx,
             external_commands.as_ref(),
             Instant::now() + SETUP_TIMEOUT,
@@ -315,19 +337,6 @@ where
                 measure_from: start_time + plan.warmup,
             });
         }
-        let num_workers = plan.num_workers();
-        let schedulers = build_schedulers(config, initial_rps, num_workers, placement, start_time);
-        let timer_handle = spawn_timer(
-            schedulers,
-            links,
-            plan.cpus.clone(),
-            events_tx,
-            permit.clone(),
-        )
-        .map_err(|error| {
-            abort_workers(&io_workers);
-            error
-        })?;
 
         let mut coordinator = Coordinator::new(
             rate_controller,
@@ -349,6 +358,11 @@ where
         for command in early_commands {
             coordinator.handle_external_command(command);
         }
+        let initial_rps = coordinator.initial_rate();
+        let num_workers = plan.num_workers();
+        let schedulers = build_schedulers(config, initial_rps, num_workers, placement, start_time);
+        // If the thread is gone, the coordinator finds out why.
+        let _ = start_timer.send(schedulers);
         if let Some(callback) = on_progress {
             coordinator.on_progress(callback);
         }
@@ -697,7 +711,7 @@ where
             None => Rc::new(NoopEventRecorder),
         };
 
-        let _ = ready_tx.send(ThreadEvent::WorkerReady);
+        let _ = ready_tx.send(ThreadEvent::Ready);
         drop(ready_tx);
 
         io_worker_loop(
@@ -734,7 +748,7 @@ fn take_early_commands(
     Ok(())
 }
 
-/// Wait for the go-ahead, for as long as it takes. The workers are idle.
+/// Wait for the go-ahead, for as long as it takes. The threads are idle.
 fn await_start(
     gate: &flume::Receiver<Placement>,
     events_rx: &flume::Receiver<ThreadEvent>,
@@ -761,13 +775,13 @@ fn await_start(
     }
 }
 
-/// Wait until every worker has built its pipeline, so that setup time neither
-/// delays requests nor counts as latency.
+/// Wait until every worker has built its pipeline and the timer thread runs, so
+/// that setup time neither delays requests nor counts as latency.
 ///
-/// Returns the commands that arrived in the meantime. Fails if a worker fails,
+/// Returns the commands that arrived in the meantime. Fails if a thread fails,
 /// at the deadline, or on a stop command: there is no result to return then.
-fn await_workers(
-    num_workers: usize,
+fn await_threads(
+    num_threads: usize,
     events_rx: &flume::Receiver<ThreadEvent>,
     commands_rx: Option<&flume::Receiver<WorkerCommand>>,
     deadline: Instant,
@@ -776,22 +790,22 @@ fn await_workers(
     let mut ready = 0;
     loop {
         take_early_commands(commands_rx, &mut commands)?;
-        if ready == num_workers {
+        if ready == num_threads {
             return Ok(commands);
         }
         let failure = match events_rx.recv_timeout(SETUP_POLL_INTERVAL) {
-            Ok(ThreadEvent::WorkerReady) => {
+            Ok(ThreadEvent::Ready) => {
                 ready += 1;
                 continue;
             }
             Ok(ThreadEvent::Exited(exit)) => exit.describe(),
             Err(flume::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
             Err(flume::RecvTimeoutError::Timeout) => format!(
-                "{} of {num_workers} workers did not get ready in time",
-                num_workers - ready
+                "{} of {num_threads} threads did not get ready in time",
+                num_threads - ready
             ),
             Err(flume::RecvTimeoutError::Disconnected) => {
-                "all workers exited during startup".into()
+                "all threads exited during startup".into()
             }
         };
         return Err(NetAnvilError::Engine(failure));
@@ -804,26 +818,36 @@ fn abort_workers(workers: &[IoWorkerHandle]) {
     }
 }
 
+type Schedulers = Vec<Box<dyn RequestScheduler>>;
+
+/// Start a timer thread for these workers. After `prepare`, it reports that it
+/// is ready and waits for the schedule, or for its sender to be dropped.
 fn spawn_timer(
-    schedulers: Vec<Box<dyn RequestScheduler>>,
     links: Vec<WorkerLink>,
-    cpus: Arc<CpuClaim>,
+    prepare: impl FnOnce() + Send + 'static,
     events_tx: flume::Sender<ThreadEvent>,
     permit: Option<SendPermit>,
-) -> Result<TimerThreadHandle> {
+) -> Result<(TimerThreadHandle, flume::Sender<Schedulers>)> {
     let (command_tx, command_rx) = flume::unbounded();
     let stats = TimerStats::new();
     let thread_stats = stats.clone();
+    let (start_tx, start_rx) = flume::bounded::<Schedulers>(1);
+    let ready_tx = events_tx.clone();
     let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
-        prepare_timer_thread(cpus.layout().timer);
-        timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit);
+        prepare();
+        let _ = ready_tx.send(ThreadEvent::Ready);
+        drop(ready_tx);
+        if let Ok(schedulers) = start_rx.recv() {
+            timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit);
+        }
         Ok(())
     })?;
-    Ok(TimerThreadHandle {
+    let handle = TimerThreadHandle {
         command_tx,
         thread: Some(thread),
         stats,
-    })
+    };
+    Ok((handle, start_tx))
 }
 
 fn prepare_timer_thread(cpu: Option<usize>) {
@@ -870,14 +894,45 @@ mod tests {
     }
 
     #[test]
-    fn workers_must_get_ready_in_time() {
+    fn threads_must_get_ready_in_time() {
         let (events_tx, events_rx) = flume::unbounded();
-        events_tx.send(ThreadEvent::WorkerReady).unwrap();
+        events_tx.send(ThreadEvent::Ready).unwrap();
         let soon = || Instant::now() + Duration::from_millis(50);
-        assert!(await_workers(1, &events_rx, None, soon()).is_ok());
-        events_tx.send(ThreadEvent::WorkerReady).unwrap();
-        let error = await_workers(2, &events_rx, None, soon()).unwrap_err();
-        assert!(error.to_string().contains("1 of 2 workers"), "{error}");
+        assert!(await_threads(1, &events_rx, None, soon()).is_ok());
+        events_tx.send(ThreadEvent::Ready).unwrap();
+        let error = await_threads(2, &events_rx, None, soon()).unwrap_err();
+        assert!(error.to_string().contains("1 of 2 threads"), "{error}");
+    }
+
+    #[test]
+    fn the_timer_is_ready_when_it_is_prepared() {
+        let (events_tx, events_rx) = flume::unbounded();
+        let (go, wait) = flume::bounded::<()>(0);
+        let prepare = move || wait.recv().unwrap();
+        let (mut timer, start) = spawn_timer(vec![], prepare, events_tx, None).unwrap();
+        let soon = || Instant::now() + Duration::from_millis(50);
+        assert!(await_threads(1, &events_rx, None, soon()).is_err());
+        go.send(()).unwrap();
+        let later = Instant::now() + SETUP_TIMEOUT;
+        assert!(await_threads(1, &events_rx, None, later).is_ok());
+
+        // It ends if the test does not start.
+        drop(start);
+        timer.thread.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn a_timer_that_cannot_be_prepared_fails_the_test() {
+        let (events_tx, events_rx) = flume::unbounded();
+        let prepare = || panic!("deliberate panic");
+        let (_timer, _start) = spawn_timer(vec![], prepare, events_tx, None).unwrap();
+        let later = Instant::now() + SETUP_TIMEOUT;
+        let error = await_threads(1, &events_rx, None, later).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("netanvil-timer: panicked: deliberate"),
+            "{error}"
+        );
     }
 
     #[test]

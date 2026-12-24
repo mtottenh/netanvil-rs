@@ -36,13 +36,18 @@ pub enum WorkerCommand {
 /// target/header/stop commands are forwarded to I/O workers as [`WorkerControl`].
 #[derive(Debug, Clone)]
 pub enum TimerCommand {
-    /// Update the aggregate target rate. Timer thread distributes to its schedulers.
-    UpdateRate(f64),
+    /// Change the total rate, which the timer thread distributes to its schedulers.
+    UpdateRate {
+        rps: f64,
+        /// When it was decided. However late the timer gets to it, the schedule
+        /// changes at this time, so that no request goes missing.
+        at: std::time::Instant,
+    },
     /// Forward target URL updates to I/O workers.
     UpdateTargets(Targets),
     /// Forward header updates to I/O workers.
     UpdateMetadata(Vec<(String, String)>),
-    /// Stop dispatching and exit. Workers finish what is in flight.
+    /// Dispatch what is due, then exit. Workers finish what is in flight.
     Stop,
     /// Stop dispatching and exit. Workers exit without waiting for anything.
     Abort,

@@ -165,9 +165,10 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one. An error
   means that a cancelled test may run when the daemon is started again.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
-  cancelled or during which an agent failed. It has the state of each agent,
-  and in _verdict_ whether the test has passed its _criteria_. A test that did
-  not is _completed_ nevertheless.
+  cancelled or during which an agent failed. It has the state of each agent
+  with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in
+  _verdict_ whether the test has passed its _criteria_. A test that did not is
+  _completed_ nevertheless.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
   _Unreachable_ as _state_.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
@@ -212,9 +213,9 @@ of options:
 
 _max_requests_ is the exact number of requests of all agents together. Only if an
 agent is lost there can be more, because the others replace what it did not
-report. The other limits for the whole test are checked whenever the agents have reported, which is
-once per control interval and at least every 3 seconds. Until then the load goes
-on, so the result can exceed them.
+report. The other limits for the whole test are checked whenever the agents have
+reported, which is once per control interval and at least every 3 seconds. Until
+then the load goes on, so the result can exceed them.
 
 Passwords for Redis, private keys in _tls_client_, and an
 _external_metrics_url_ with a password are only kept in memory. What is stored and

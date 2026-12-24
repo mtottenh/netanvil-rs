@@ -24,6 +24,12 @@ and control API have `--api-token-file`. To go on without either, start agents w
 - **A test in which no request succeeded ends with 3.** It used to end with 0.
 - **A test that was stopped through its control API ends with 1**, and so does one
   whose event log or control trace could not be written completely.
+- **A test that the machine cannot run is refused, with exit code 2.** That is the
+  case if there are not enough open files for the workers and one connection, or if
+  the kernel has no local ports to give away. Such a test used to end with 1 or to
+  have only errors. Raise the hard limit on open files, use fewer `--cores`, or
+  widen `net.ipv4.ip_local_port_range`. Agents refuse such tests as well. Other
+  limits only lead to warnings, see "Limits of the machine" in netanvil-cli(1).
 - The time limit for UDP and DNS requests is 5 seconds unless `--timeout` or
   `request_timeout` says something else. It was 30 seconds.
 - With `--output json`, there is a document even if the test could not run. It
@@ -34,6 +40,9 @@ and control API have `--api-token-file`. To go on without either, start agents w
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **The duration in a result can be longer than the one that was asked for**, and
+  the rates lower, if the load generator was behind at the end. What it sent late
+  used to count, but not the time in which it did.
 - **Requests that run into the connect timeout count as timeouts**, no longer as
   failed connections, so `refusestop_threshold` does not include them.
 - **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as

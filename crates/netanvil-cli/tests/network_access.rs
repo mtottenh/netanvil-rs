@@ -775,6 +775,12 @@ fn ask(addr: &str, method: &str, path: &str, token: Option<&str>) -> u16 {
 fn a_leader_cannot_choose_files_of_an_agent() {
     let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
     let addr = agent.addr("agent");
+    let config = TestConfig {
+        targets: vec!["https://127.0.0.1:1/".into()],
+        control_trace: Some("trace.jsonl".into()),
+        rate: serde_json::from_value(adaptive_rate()).unwrap(),
+        ..Default::default()
+    };
     let mut request = PrepareRequest {
         protocol_version: PROTOCOL_VERSION,
         release: String::new(),
@@ -783,12 +789,8 @@ fn a_leader_cannot_choose_files_of_an_agent() {
             leader_id: "l-1".into(),
         },
         lease_ms: 10_000,
-        config: TestConfig {
-            targets: vec!["https://127.0.0.1:1/".into()],
-            control_trace: Some("trace.jsonl".into()),
-            rate: serde_json::from_value(adaptive_rate()).unwrap(),
-            ..Default::default()
-        },
+        planned_load: config.planned_load(),
+        config,
     };
     let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
     assert_eq!(status, 400, "{answer}");

@@ -248,6 +248,7 @@ mod tests {
                 leader_id: "l".into(),
             },
             lease_ms: 1000,
+            planned_load: TestConfig::default().planned_load(),
             config: TestConfig {
                 targets: vec!["x".repeat(MAX_BODY_BYTES)],
                 ..Default::default()

@@ -248,6 +248,8 @@ struct Phase<M> {
     outstanding: Rc<Cell<u64>>,
     /// In-flight drops since the last snapshot.
     drops: u64,
+    /// When the latest request since the last snapshot was started.
+    last_start: Option<Instant>,
 }
 
 impl<M> Phase<M> {
@@ -256,6 +258,7 @@ impl<M> Phase<M> {
             metrics,
             outstanding: Rc::new(Cell::new(0)),
             drops: 0,
+            last_start: None,
         }
     }
 }
@@ -484,6 +487,7 @@ where
                 return;
             }
         };
+        phase.last_start = Some(dequeued);
         outstanding.set(outstanding.get() + 1);
         let spec = self.transformer.transform(spec, &context);
 
@@ -569,6 +573,7 @@ where
             let Some(phase) = phase else { continue };
             let mut snapshot = phase.metrics.snapshot();
             snapshot.counts.in_flight_drops = std::mem::take(&mut phase.drops);
+            snapshot.last_start = phase.last_start.take();
             snapshot.in_flight_count = self.limit.in_flight() as u64;
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];

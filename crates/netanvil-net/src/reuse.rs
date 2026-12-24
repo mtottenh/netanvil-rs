@@ -49,7 +49,7 @@ impl ReusePolicy {
         }
     }
 
-    /// Count a request on a connection. Returns whether it may carry another.
+    /// Count a request on a connection, before or after it. Returns whether it may carry another.
     pub fn completed(&self, uses: &mut Uses) -> bool {
         uses.completed = uses.completed.saturating_add(1);
         match &self.policy {

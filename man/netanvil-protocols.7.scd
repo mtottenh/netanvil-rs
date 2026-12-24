@@ -61,7 +61,11 @@ Multiple *--url* arguments select round-robin across targets.
 	- _uniform:50,200_
 	- _normal:100,20_ (mean, stddev)
 
-	Omit for unlimited lifetime.
+	Omit for unlimited lifetime. The last request on an HTTP/1.1 connection
+	has a _Connection: close_ header. HTTP/2 requests share a connection until
+	it has carried this many, and later ones share the next. A connection
+	carries fewer if *--persistent-ratio* is below _1_, if the server closes
+	it, or if a request on it fails or asks to close it.
 
 *--bandwidth* _LIMIT_
 	Bandwidth cap for modem-speed simulation. Throttles TCP reads to create
@@ -265,7 +269,9 @@ than 3000 lost datagrams per second and core. Lower *--udp-loss-timeout* or rais
 
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the
-	core's share of half the open files limit (*ulimit -n*), at most 4096.
+	core's share of half the open files limit (*ulimit -n*) or of nine tenths
+	of the local ports (_net.ipv4.ip_local_port_range_), whichever is less, at
+	most 4096.
 
 *--udp-loss-timeout* _DURATION_
 	How long a request can count on getting its reply when there is no room

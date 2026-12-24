@@ -146,6 +146,11 @@ generated) gives its permission back at once, so that another one replaces it.
 The test ends when the last request is complete. Its duration and rates refer to
 the time until one more would have been due: 3 requests at 4 rps take 0.75 s.
 
+A worker that is behind when the test ends still sends what is in its channel.
+The duration and the rates of the result then refer to the time until the last
+request was sent, if that is more than 0.1% longer. So they do not claim a rate
+that the client did not achieve.
+
 ### Threads and CPUs
 
 The CPUs the process may use (its affinity mask) are assigned in order: the
@@ -159,25 +164,29 @@ gets its original affinity back when the test ends.
 ### Life of a test
 
 1. The configuration is validated and the rate controller is built.
-2. The workers start and build their pipelines. The schedule starts only when
-   all of them are ready, so setup time is not measured. Constant-rate workers
+2. The workers start and build their pipelines, and the timer thread takes its
+   CPU and priority. The schedule starts only when all of them are ready, so
+   setup time is neither measured nor missing from it. Constant-rate workers
    are staggered by a fraction of their interval; Poisson workers have
    independent random streams. In a distributed test, both go by the place of a
-   worker among those of all agents. The test fails if the workers are not ready
+   worker among those of all agents. The test fails if a thread is not ready
    after 30 seconds, if it is stopped before that, or if whoever asked for a
    ready signal is gone.
 3. The timer thread dispatches requests until the test ends or is stopped. If it
-   is behind then, it first dispatches everything that is already due.
+   is behind then, it first dispatches everything that is already due. Every
+   change of the rate has the time at which it was decided, and the schedule
+   changes at that time, however late the timer thread gets to it.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
    requests are cancelled and reported as abandoned, and connections are closed.
    UDP and DNS datagrams without a reply by then count as lost.
 
-Every dispatched request ends up in exactly one of three counters: completed,
-dropped at the in-flight limit, or abandoned. A panic while executing a request
-counts as an error of that request. If a worker (including its metrics) or the
-timer thread itself fails, the other threads are stopped at once and the test
-returns an error.
+Every scheduled request is either dispatched or counted as dropped, unless a
+limit on the number of requests forbids it. Every dispatched request ends up in
+exactly one of three counters: completed, dropped at the in-flight limit, or
+abandoned. A panic while executing a request counts as an error of that request.
+If a worker (including its metrics) or the timer thread itself fails, the other
+threads are stopped at once and the test returns an error.
 
 Requests that were due during the configured warmup period reach the rate
 controller but are left out of the results, however late they complete. The
@@ -207,6 +216,47 @@ reaches the in-flight limit if rate × latency exceeds it, so if that is the onl
 signal, the report and a one-time warning say so and suggest a higher limit.
 Requests can also be unfinished because the drain timeout is short compared to
 the latency.
+
+### Limits of the machine
+
+`netanvil-runner` compares the planned load with the machine before the test
+(`preflight.rs`), and looks at counters of the kernel before and after it
+(`watch.rs`). Both only judge facts: `machine.rs` reads the files of the kernel,
+below a root directory that tests replace, and `servers.rs` finds the addresses
+of the targets. A missing file means that a limit is not known, and nothing is
+said about it.
+
+A test is **refused** only if it could not send anything, whatever the target
+does: if the open files are not enough for the runtime of each worker and one
+connection, or if there is no local port. All else is a **warning**:
+
+- *UDP sockets, with a configured limit.* The default limit leaves some local ports
+  free: all workers together use nine tenths of them at most.
+- *Ports, with a new connection per request.* They only run out if this side
+  closes connections first, which is up to the target.
+- *Ports and files, with a limit on connections.* The limit is what a slow target
+  would lead to. A connection is only opened when it is needed.
+- *A CPU quota.* It delays requests but does not prevent them. The preflight check
+  only compares it with the timer thread, which spins shortly before each
+  request and sleeps otherwise (`timer_cpu_share`), and only if that has no real-time priority, as the
+  quota does not apply then. After the test, the number of throttled periods tells
+  what really happened.
+- *Interrupts and queues of the network device.* These need a high rate to
+  matter, so there is a threshold for each, and nothing is said about targets that
+  are not behind a hardware device.
+
+Each address and port of a target has all local ports to itself, so ports are
+counted for each server, however many names it has. That can need DNS. It is only
+asked if the ports for one address are not enough for all requests together, and
+for two seconds at most: a warning must not delay a test or its result.
+
+The check for workers in another NUMA domain than the network device says nothing
+yet, because the runner does not know which cores belong to one. Linux calls such
+a domain a node, which is an agent here.
+
+Warnings are logged and are part of the result. An agent does not find the rate in
+its configuration, so `prepare` tells it separately what to expect. Its warnings
+are part of its reports.
 
 ### In-flight limit
 
@@ -279,10 +329,11 @@ faster. So:
   answer (`TimedOut`, `Broken`, `GaveUp`) as slower than any limit. When more
   than 1% are like that, the p99 lies among them, and a p99 constraint is
   violated however fast the others are. Requests that were turned down
-  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse. How
-  many are acceptable is up to error rate constraints. But when more than half of
-  all requests fail, no latency limit is met: otherwise the few that are served
-  quickly would let the rate grow without end. `NotIssued` says nothing about the target.
+  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse.
+  How many are acceptable is up to error rate constraints. But when more than
+  half of all requests fail (judged from several windows if they are few), no
+  latency limit is met: otherwise the few that are served quickly would let the
+  rate grow without end. `NotIssued` says nothing about the target.
   `Outcome::latency_evidence()` decides this for each outcome.
 
 The two histograms answer different questions:
@@ -666,10 +717,10 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 
 | Command | Carries, besides the test | Effect |
 |---------|---------------------------|--------|
-| `prepare` | protocol version, `TestConfig`, lease | Load everything the test needs. Answers at once; progress shows in reports |
+| `prepare` | protocol version, `TestConfig`, lease, planned load | Load everything the test needs. Answers at once; progress shows in reports |
 | `start` | the same as `rate`, and which of all workers are the agent's | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
-| `report` | time of the last report received | Return phase, latest window and running totals |
+| `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
 | `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 
@@ -762,11 +813,22 @@ cluster. The leader enforces them whenever the agents have reported. For
 `max_requests` it divides the permission: every `start` and `rate` says how many
 requests the agent may send in total. The leader never grants more than the
 limit altogether, and grants each agent only what it needs until the next
-requests, so that a slow agent does not keep much of it. What a lost agent has
-not used as of its last report is given to the others. It may have sent more
-since then, at most what it was allowed to, so the limit is exact only as long
-as no agent is lost. A lost agent whose result can be fetched at the end counts
-with all its requests.
+requests, so that a slow agent does not keep much of it. It never takes back
+what it has granted, because it could not know whether the agent has just used
+it. The requests of a few seconds are therefore shared out at the start, and if
+one agent is much slower than the others, a short test takes as long as that one
+needs for its share. What a lost agent has not used as of its last report is
+given to the others. It may have sent more since then, at most what it was
+allowed to, so the limit is exact only as long as no agent is lost. A lost agent
+whose result can be fetched at the end counts with all its requests.
+
+The duration of the test is that of the agent that sent for the longest time. If
+`max_requests` ended the test, each agent reports the time until its own next
+request would have been due. That is later than the next one of the whole
+cluster, because an agent has only a part of the rate. The leader therefore takes
+the average of these times, but at least the time until the last request was
+sent. So two requests at 0.5 per second take 4 seconds on three agents, as they do
+on one.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with
@@ -910,7 +972,7 @@ whatever the criteria say. The exit codes of `test` and
 |---|---|
 | 0 | The test ran as configured and met all criteria |
 | 1 | The test could not be started or completed. There may be a result, but it is not that of the whole test |
-| 2 | The arguments or the configuration are wrong, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
+| 2 | The arguments or the configuration are wrong, or need more than the machine allows, in the opinion of the CLI or of every agent that refused it. Nothing was sent |
 | 3 | The test was completed, but did not meet all criteria |
 
 Only the result goes to stdout: a report, or with `--output json` one JSON
@@ -922,7 +984,7 @@ Everything else goes to stderr.
 ```text
 netanvil-types          Traits, data types, TestConfig parsing and validation.
 netanvil-proto          Leader/agent messages and mTLS setup.
-netanvil-sampling       Distribution sampling and lifecycle counters.
+netanvil-sampling       Distribution sampling.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
@@ -942,7 +1004,8 @@ netanvil-plugin-luajit  LuaJIT per-request generator.
 netanvil-plugin-lua54   Lua 5.4 per-request generator (excluded from default build).
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
 netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
-netanvil-runner         Turns a TestConfig into a running test.
+netanvil-runner         Turns a TestConfig into a running test, and compares it with
+                        the machine.
 netanvil-agent          Remotely controlled node: runs tests on request.
 netanvil-cli            CLI entry point.
 ```

@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
-use netanvil_runner::Hooks;
-use netanvil_types::{NetAnvilError, NodeId, NodeState, Placement, SubmissionPolicy, TestConfig};
+use netanvil_runner::{Hooks, Machine};
+use netanvil_types::{
+    NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, SubmissionPolicy, TestConfig,
+};
 
 use crate::progress::Progress;
 
@@ -27,6 +29,7 @@ pub(crate) struct Agent {
     pub start_timeout: Duration,
     /// What tests may do on this machine.
     pub policy: SubmissionPolicy,
+    machine: Machine,
 }
 
 pub(crate) struct Node {
@@ -59,6 +62,8 @@ pub(crate) struct Test {
     pub progress: Progress,
     /// Why this node ended the test, if it did so on its own account.
     abandoned_because: Option<String>,
+    /// Limits of this machine that matter for the test.
+    pub warnings: Vec<String>,
     /// Present once finished.
     pub outcome: Option<Outcome>,
 }
@@ -270,6 +275,7 @@ impl Agent {
             })),
             start_timeout,
             policy: SubmissionPolicy::for_agent(None),
+            machine: Machine::this(),
         }
     }
 
@@ -285,7 +291,8 @@ impl Agent {
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(&config)?;
-        let launched = self.launch(config, None)?;
+        let load = config.planned_load();
+        let launched = self.launch(config, load, None)?;
         let mut guard = AbandonOnDrop {
             agent: self,
             number: Some(launched.number),
@@ -300,12 +307,13 @@ impl Agent {
     pub fn prepare(
         &self,
         config: TestConfig,
+        load: PlannedLoad,
         test: TestRef,
         lease: Duration,
     ) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(&config)?;
-        let launched = self.launch(config, Some(Owner::new(test, lease)))?;
+        let launched = self.launch(config, load, Some(Owner::new(test, lease)))?;
         let number = launched.number;
         let agent = self.clone();
         tokio::spawn(async move {
@@ -366,7 +374,12 @@ impl Agent {
         }
     }
 
-    fn launch(&self, mut config: TestConfig, owner: Option<Owner>) -> Result<Launched, StartError> {
+    fn launch(
+        &self,
+        mut config: TestConfig,
+        load: PlannedLoad,
+        owner: Option<Owner>,
+    ) -> Result<Launched, StartError> {
         let (command_tx, command_rx) = flume::unbounded();
         let (ready_tx, ready_rx) = flume::bounded(1);
         let (error_tx, error_rx) = flume::bounded(1);
@@ -406,6 +419,7 @@ impl Agent {
                 last_seq: 0,
                 progress: progress.clone(),
                 abandoned_because: None,
+                warnings: Vec::new(),
                 outcome: None,
             });
             (node.tests_started, node.shared_state.clone(), artifacts)
@@ -437,16 +451,16 @@ impl Agent {
                 hooks = hooks.start_gate(gate);
             }
             // False if the test was abandoned while it was loading.
-            let begin_run = || match agent.lock().unfinished(number) {
+            let begin_run = |warnings: &[String]| match agent.lock().unfinished(number) {
                 Some(test) => {
                     test.loading = false;
+                    test.warnings = warnings.to_vec();
                     true
                 }
                 None => false,
             };
-            let Some(result) = run_unless_abandoned(config, hooks, begin_run) else {
-                return;
-            };
+            let result = run_unless_abandoned(&agent.machine, config, load, hooks, begin_run);
+            let Some(result) = result else { return };
             if let Ok(result) = &result {
                 shared_state.complete(result);
             }
@@ -509,6 +523,9 @@ impl Agent {
             ),
         };
         if let Some(test) = self.lock().unfinished(number) {
+            if let Some(result) = &outcome.result {
+                test.warnings.clone_from(&result.warnings);
+            }
             test.finish(outcome);
         }
         // Only now, so that a client told of a failure finds the node idle.
@@ -533,19 +550,21 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
-/// Prepare and run a test. `begin_run` is asked in between; `None` means that
-/// it said no.
+/// Prepare and run a test. `begin_run` is asked in between and gets the warnings
+/// about this machine; `None` means that it said no.
 ///
 /// A panic becomes an error: an agent has to survive whatever a configuration
 /// provokes and be ready for the next test.
 fn run_unless_abandoned(
+    machine: &Machine,
     config: TestConfig,
+    load: PlannedLoad,
     hooks: Hooks,
-    begin_run: impl FnOnce() -> bool,
+    begin_run: impl FnOnce(&[String]) -> bool,
 ) -> Option<netanvil_types::Result<TestResult>> {
-    let run = || match netanvil_runner::prepare(config) {
+    let run = || match netanvil_runner::prepare_on(machine, config, load) {
         Err(e) => Some(Err(e)),
-        Ok(test) => begin_run().then(|| test.run(hooks)),
+        Ok(test) => begin_run(test.warnings()).then(|| test.run(hooks)),
     };
     // Unwind safety: the closure and its hooks share the node and the live
     // metrics with the server. Both are behind mutexes that are only held to
@@ -565,6 +584,7 @@ fn run_unless_abandoned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_types::RateConfig;
 
     #[test]
     fn a_panic_becomes_an_error() {
@@ -572,39 +592,82 @@ mod tests {
             targets: vec!["http://127.0.0.1:9".into()],
             ..Default::default()
         };
-        let outcome = run_unless_abandoned(config.clone(), Hooks::new(), || panic!("boom {}", 1));
-        let error = outcome.unwrap().unwrap_err().to_string();
-        assert!(error.contains("boom 1"), "{error}");
+        let run = |begin_run: fn(&[String]) -> bool| {
+            let hooks = Hooks::new();
+            let load = config.planned_load();
+            run_unless_abandoned(&Machine::this(), config.clone(), load, hooks, begin_run)
+        };
+        let error = run(|_| panic!("boom {}", 1)).unwrap().unwrap_err();
+        assert!(error.to_string().contains("boom 1"), "{error}");
 
-        assert!(run_unless_abandoned(config, Hooks::new(), || false).is_none());
+        assert!(run(|_| false).is_none());
+    }
+
+    fn agent() -> Agent {
+        let start_timeout = Duration::from_secs(1);
+        Agent::new(NodeId("a".into()), "127.0.0.1:1".into(), 1, start_timeout)
+    }
+
+    fn await_end(agent: &Agent) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while agent.lock().active_test().is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn what_shows_at_the_end_of_a_test_is_reported_as_well() {
+        let kernel = tempfile::tempdir().unwrap();
+        let write = |file: &str, content: &str| {
+            let path = kernel.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write("proc/self/cgroup", "0::/\n");
+        write("sys/fs/cgroup/cpu.max", "100000 100000\n");
+        write("sys/fs/cgroup/cpu.stat", "nr_periods 7\nnr_throttled 0\n");
+        let mut agent = agent();
+        agent.machine = Machine::at(kernel.path(), None);
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            duration: Duration::from_secs(60),
+            rate: RateConfig::Static { rps: 0.0 },
+            ..Default::default()
+        };
+        let load = config.planned_load();
+        let Ok(test) = agent.launch(config, load, None) else {
+            panic!("not started")
+        };
+        let warnings = || agent.lock().test.as_ref().unwrap().warnings.clone();
+        test.ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(warnings(), Vec::<String>::new());
+        write("sys/fs/cgroup/cpu.stat", "nr_periods 17\nnr_throttled 5\n");
+        agent.lock().unfinished(test.number).unwrap().stop();
+        await_end(&agent);
+        let warnings = warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("in 5 of 10 periods"), "{warnings:?}");
     }
 
     #[test]
     fn a_test_that_has_been_replaced_cannot_change_its_successor() {
-        let agent = Agent::new(
-            NodeId("a".into()),
-            "127.0.0.1:1".into(),
-            1,
-            Duration::from_secs(1),
-        );
+        let agent = agent();
         // Rejected when it is prepared.
         let config = TestConfig {
             targets: vec!["udp://127.0.0.1".into()],
             ..Default::default()
         };
+        let load = config.planned_load();
         assert!(matches!(
-            agent.launch(config, None),
+            agent.launch(config, load, None),
             Ok(Launched { number: 1, .. })
         ));
         assert!(agent.lock().unfinished(2).is_none());
         let (error_tx, _error_rx) = flume::bounded(1);
         let stale = Err(NetAnvilError::Other("stale".into()));
         agent.record_outcome(7, stale, &error_tx);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while agent.lock().active_test().is_some() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        await_end(&agent);
         let node = agent.lock();
         let outcome = node.test.as_ref().unwrap().outcome.as_ref().unwrap();
         assert!(!outcome.error.as_ref().unwrap().contains("stale"));

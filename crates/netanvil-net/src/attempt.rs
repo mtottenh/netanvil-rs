@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
 
 use crate::wait::ConnectionWait;
@@ -27,6 +28,7 @@ pub struct Attempt {
     framed_reply: Cell<Option<FramedReply>>,
     ignored: RefCell<Option<String>>,
     status: Cell<Option<u16>>,
+    body: RefCell<Option<Bytes>>,
 }
 
 /// A reply whose end is found by a rule the user chose, and may have chosen
@@ -55,6 +57,7 @@ impl Attempt {
             framed_reply: Cell::new(None),
             ignored: RefCell::default(),
             status: Cell::new(None),
+            body: RefCell::default(),
         }
     }
 
@@ -133,6 +136,11 @@ impl Attempt {
         self.status.set(Some(status));
     }
 
+    /// The content of the complete response, for a plugin that asked for it.
+    pub fn body(&self, body: impl Into<Bytes>) {
+        self.body.replace(Some(body.into()));
+    }
+
     /// Drive `request` for at most `timeout` and build the result.
     pub async fn run(
         &self,
@@ -198,7 +206,7 @@ impl Attempt {
             response_size: self.bytes_received.get(),
             error,
             response_headers: None,
-            response_body: None,
+            response_body: self.body.take(),
         }
     }
 }

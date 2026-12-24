@@ -6,8 +6,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use netanvil_redis::{RedisExecutor, SimpleRedisGenerator};
-use netanvil_tcp::{SimpleTcpGenerator, TcpExecutor, TcpFraming, TcpTestMode};
+use netanvil_redis::{RedisConfig, RedisExecutor, SimpleRedisGenerator};
+use netanvil_tcp::{SimpleTcpGenerator, TcpConfig, TcpExecutor, TcpFraming, TcpTestMode};
 use netanvil_types::{RequestContext, RequestExecutor, RequestGenerator};
 use netanvil_udp::{SimpleUdpGenerator, UdpConfig, UdpExecutor, UdpMatching};
 
@@ -108,7 +108,17 @@ where
 }
 
 #[track_caller]
-fn check_below<G, E>(limit: usize, name: &str, mut generator: G, executor: E)
+fn check_below<G, E>(limit: usize, name: &str, generator: G, executor: E)
+where
+    G: RequestGenerator,
+    E: RequestExecutor<Spec = G::Spec>,
+{
+    let each = allocated(name, generator, executor);
+    assert!(each < limit, "{name}: {each} bytes per request");
+}
+
+#[track_caller]
+fn allocated<G, E>(name: &str, mut generator: G, executor: E) -> usize
 where
     G: RequestGenerator,
     E: RequestExecutor<Spec = G::Spec>,
@@ -137,8 +147,7 @@ where
         }
         (ALLOCATED.get() - before) / requests as usize
     };
-    let each = compio::runtime::Runtime::new().unwrap().block_on(run);
-    assert!(each < limit, "{name}: {each} bytes per request");
+    compio::runtime::Runtime::new().unwrap().block_on(run)
 }
 
 #[test]
@@ -204,4 +213,46 @@ fn requests_allocate_no_memory_for_their_payload() {
     let server = replies_with(get.len(), format!("${PAYLOAD}\r\n{value}\r\n").into());
     let generator = SimpleRedisGenerator::new(vec![server], "GET".into(), vec!["key".into()]);
     check("redis GET", generator, RedisExecutor::new(TIMEOUT));
+}
+
+/// For a plugin that asks for the bodies of responses. That costs memory for
+/// them, which the test above would have noticed.
+#[test]
+fn bodies_are_copied_about_once_if_they_are_wanted() {
+    let payload = vec![b'x'; PAYLOAD];
+    let mut results = Vec::new();
+    for framing in [TcpFraming::Raw, TcpFraming::LengthPrefixed { width: 4 }] {
+        let name = format!("tcp {framing}");
+        let generator = SimpleTcpGenerator::new(vec![tcp_echo()], payload.clone(), framing, true);
+        let executor = TcpExecutor::with_config(TcpConfig {
+            keep_response_bodies: true,
+            ..Default::default()
+        });
+        results.push((allocated(&name, generator, executor), name));
+    }
+    for matching in [UdpMatching::Raw, UdpMatching::Sequenced] {
+        let name = format!("udp {matching:?}");
+        let executor = UdpExecutor::with_config(UdpConfig {
+            matching,
+            keep_response_bodies: true,
+            ..Default::default()
+        });
+        let generator = SimpleUdpGenerator::new(vec![udp_echo()], payload.clone(), true);
+        results.push((allocated(&name, generator, executor), name));
+    }
+    let value = "x".repeat(PAYLOAD);
+    let get = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
+    let server = replies_with(get.len(), format!("${PAYLOAD}\r\n{value}\r\n").into());
+    let generator = SimpleRedisGenerator::new(vec![server], "GET".into(), vec!["key".into()]);
+    let executor = RedisExecutor::with_config(RedisConfig {
+        keep_response_bodies: true,
+        ..Default::default()
+    });
+    results.push((allocated("redis", generator, executor), "redis".into()));
+    for (each, name) in results {
+        println!("{name}: {each}");
+        // The memory for a reply that arrives in parts grows by doubling.
+        let expected = PAYLOAD..4 * PAYLOAD;
+        assert!(expected.contains(&each), "{name}: {each} bytes per request");
+    }
 }

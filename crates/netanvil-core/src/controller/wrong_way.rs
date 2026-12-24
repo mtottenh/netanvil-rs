@@ -139,12 +139,16 @@ impl WrongWay {
             SignalDirection::HigherIsWorse => "falls",
             SignalDirection::LowerIsWorse => "rises",
         };
-        let warning = format!(
+        let mut warning = format!(
             "the rate went to its {which} value, but that did not bring the signal '{name}' \
              closer to {goal}: it was {:.4} at {:.0} rps and {:.4} at {:.0} rps; if it {other} \
              when the rate rises, its direction has to be given the other way round",
             low.1, low.0, high.1, high.0
         );
+        if bound == Bound::Lowest && rise > -NOTABLE * goal / 2.0 {
+            // It has hardly moved.
+            warning.push_str(", or it may be beyond that even without load");
+        }
         tracing::warn!("{warning}");
         self.warning = Some(warning);
     }
@@ -179,6 +183,28 @@ mod tests {
         }
         let warning = watch.warning();
         warning.is_some_and(|w| w.contains("other way round"))
+    }
+
+    #[test]
+    fn a_signal_that_hardly_moves_may_be_too_high_without_load() {
+        let end = (10.0, Bound::Lowest);
+        let warning = |signal: fn(f64) -> f64| {
+            let mut watch = WrongWay::default();
+            for i in 0..30 {
+                let rate = if i < 3 { 1000.0 } else { end.0 };
+                watch.observe(rate, signal(rate));
+                let bound = (i >= 3).then_some(end.1);
+                watch.check(bound, POLICY_TICK, ("s", HigherIsWorse), 50.0);
+            }
+            watch.warning().unwrap()
+        };
+        let weak = warning(|rate| 60.0 + rate / 1000.0);
+        assert!(
+            weak.ends_with("or it may be beyond that even without load"),
+            "{weak}"
+        );
+        let wrong = warning(|rate| 200.0 - rate / 10.0);
+        assert!(wrong.ends_with("the other way round"), "{wrong}");
     }
 
     #[test]

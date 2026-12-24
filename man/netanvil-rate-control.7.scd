@@ -412,8 +412,9 @@ error. With *--api-port*, it is only a warning, as the signal can be pushed.
 A signal must be known to rise or to fall when the rate rises. *--limit* tells
 from _<_ or _>_, and *--setpoint* from _,falls_. If that is wrong, the rate goes to
 *--min-rps* or *--max-rps* and stays there. When that happens and the signal has
-moved away from its limit or target, there is a warning in the log and in the notes
-to the result, 30 seconds after the rate has got there. To _--max-rps_ that can take
+moved away from its limit or target, or at the lowest rate has hardly moved, there
+is a warning in the log and in the notes to the result, 30 seconds after the rate
+has got there. To _--max-rps_ that can take
 half of the test because of the ceiling, and longer with a setpoint that has low
 gains. In a shorter test, a wrong direction goes unnoticed. There is also a note if
 the signal was beyond its limit or target at the end even at the lowest rate.

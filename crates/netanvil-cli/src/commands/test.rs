@@ -8,7 +8,7 @@ use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
-use netanvil_types::{NetAnvilError, ProtocolConfig, RateConfig, TestConfig, TestSpec};
+use netanvil_types::{NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig, TestSpec};
 
 use crate::access::{warn_unencrypted, ApiToken};
 use crate::cpu_args::CpuArgs;
@@ -29,6 +29,10 @@ pub fn run(
     let criteria = config.criteria.clone();
     let state = SharedState::new();
     state.set_test(&config);
+    if matches!(&config.plugin, Some(plugin) if plugin.plugin_type == PluginType::Js) {
+        // The script belongs to the user of this process.
+        netanvil_runner::allow_js_plugins().map_err(Failure::usage)?;
+    }
     let test = netanvil_runner::prepare(config).map_err(|e| match e {
         // For example a plugin with a syntax error.
         NetAnvilError::Config(_) => Failure::usage(e),

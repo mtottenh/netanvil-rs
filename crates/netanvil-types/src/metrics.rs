@@ -356,7 +356,8 @@ impl SaturationInfo {
 pub enum ClientSignal {
     /// Fewer than 90% of the requests that were due were dispatched.
     TooFewRequests,
-    /// More than 1% of the requests were dropped, because a worker was behind.
+    /// More than 1% of the requests were dropped, because a worker was behind,
+    /// or more than 5% were still waiting for it at the end.
     Backpressure,
     /// Requests started late: by more than 5 ms on average, or more than 10% of
     /// them by more than 1 ms.

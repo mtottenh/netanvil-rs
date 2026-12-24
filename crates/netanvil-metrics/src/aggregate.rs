@@ -283,6 +283,11 @@ impl AggregateMetrics {
         self.abandoned_requests
     }
 
+    /// Requests that have no outcome, although no worker says so.
+    pub fn add_abandoned(&mut self, requests: u64) {
+        self.abandoned_requests += requests;
+    }
+
     pub fn source_count(&self) -> usize {
         self.source_count
     }

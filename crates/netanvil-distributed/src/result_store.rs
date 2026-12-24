@@ -22,7 +22,7 @@ use netanvil_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
-use crate::test_info::{TestId, TestInfo, TestSpec};
+use crate::test_info::{TestId, TestInfo, TestSpec, TestStatus};
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +363,23 @@ impl ResultStore {
         Ok(())
     }
 
+    /// Remove a test if it is stored as one that is still to be run.
+    pub fn forget_queued(&mut self, id: &TestId) -> std::io::Result<()> {
+        let is_it = |i: &TestInfo| i.id == *id && i.status == TestStatus::Queued;
+        if !self.index.iter().any(|(_, i)| is_it(i)) {
+            return Ok(());
+        }
+        match fs::remove_file(self.entry_path(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => self.index.retain(|(_, i)| !is_it(i)),
+        }
+        // Without this, the file could be back after a crash of the machine.
+        match fs::File::open(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            dir => dir?.sync_all(),
+        }
+    }
+
     /// Load a single test entry by ID.
     pub fn load_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         // An ID comes from a client. Only a known one may become a path.
@@ -488,10 +505,16 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     }
     let mut new = fs::OpenOptions::new();
     let mut file = new.write(true).create_new(true).mode(0o600).open(&tmp)?;
-    file.write_all(data)?;
-    // Otherwise the new name can reach the disk before the data.
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
+    let mut replace = || {
+        file.write_all(data)?;
+        // Otherwise the new name can reach the disk before the data.
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    replace().inspect_err(|_| {
+        // On a full disk, others need the space.
+        let _ = fs::remove_file(&tmp);
+    })?;
     if let Some(dir) = path.parent() {
         fs::File::open(dir)?.sync_all()?;
     }
@@ -501,19 +524,19 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_info::{format_timestamp, TestStatus};
-    use std::time::SystemTime;
 
     fn make_info(id: &str, status: TestStatus) -> TestInfo {
         TestInfo {
             id: TestId(id.into()),
             status,
-            created_at: format_timestamp(SystemTime::now()),
+            // For all from the same second.
+            created_at: "2026-01-02T03:04:05Z".into(),
             started_at: None,
             completed_at: None,
             config_summary: "test".into(),
             error: None,
             invalid: false,
+            not_stored: None,
         }
     }
 
@@ -750,12 +773,8 @@ mod tests {
     fn one_unreadable_file_does_not_hide_the_other_tests() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = ResultStore::open(dir.path(), 100).unwrap();
-        // All from the same second.
-        let created_at = format_timestamp(SystemTime::now());
         for i in (1..12).rev() {
-            let mut entry = entry(i, TestStatus::Queued);
-            entry.info.created_at = created_at.clone();
-            store.save(&entry).unwrap();
+            store.save(&entry(i, TestStatus::Queued)).unwrap();
         }
         fs::write(dir.path().join("t-5.json"), "{ \"info\":").unwrap();
         // What releases with a separate index have left behind.
@@ -807,6 +826,29 @@ mod tests {
         assert_eq!(read_entry(&old).unwrap().info.status, TestStatus::Running);
         let new = store.load_entry(&TestId("t-1".into())).unwrap();
         assert_eq!(new.info.status, TestStatus::Completed);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_file_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t-1.json");
+        fs::create_dir(&path).unwrap();
+        assert!(atomic_write(&path, b"new").is_err());
+        let files = fs::read_dir(dir.path()).unwrap();
+        assert_eq!(files.count(), 1);
+    }
+
+    #[test]
+    fn only_a_queued_test_can_be_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.save(&entry(1, TestStatus::Queued)).unwrap();
+        store.save(&entry(2, TestStatus::Running)).unwrap();
+        for id in ["t-1", "t-2", "t-3"] {
+            store.forget_queued(&TestId(id.into())).unwrap();
+        }
+        assert_eq!(ids(&store), ["t-2"]);
+        assert_eq!(ids(&ResultStore::open(dir.path(), 10).unwrap()), ["t-2"]);
     }
 
     #[test]

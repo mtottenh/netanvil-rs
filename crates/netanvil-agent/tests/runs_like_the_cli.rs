@@ -1,17 +1,16 @@
 //! What an agent accepts, and that it runs a configuration the same way as
 //! the runner does when the CLI calls it.
 
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
-use netanvil_proto::AGENT_START_TIMEOUT;
+use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_runner::Hooks;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
     BoundsConfig, ConstraintConfig, DnsProtocolConfig, EventLogOutput, ExternalMetricRef,
-    GainsConfig, MetricRef, PluginConfig, PluginType, ProtocolConfig, RateConfig,
+    GainsConfig, MetricRef, PluginConfig, PluginLimits, PluginType, ProtocolConfig, RateConfig,
     RedisProtocolConfig, RequestBody, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig,
     TestConfig, UdpProtocolConfig,
 };
@@ -99,6 +98,7 @@ fn lua(source: &str) -> Option<PluginConfig> {
     Some(PluginConfig {
         plugin_type: PluginType::Lua,
         source: source.into(),
+        limits: Default::default(),
     })
 }
 
@@ -125,6 +125,19 @@ fn an_agent_sends_what_the_cli_sends() {
         Option<ProtocolConfig>,
         &'static str,
     );
+    let rhai = |scheme: &str| {
+        let request = match scheme {
+            "http" => "url: targets[0], method: \"PATCH\"",
+            "dns" => "query_name: \"rhai\"",
+            "redis" => "command: \"RHAI\"",
+            _ => "payload: \"rhai\"",
+        };
+        Some(PluginConfig {
+            plugin_type: PluginType::Rhai,
+            source: format!("fn generate(ctx) {{ #{{ {request} }} }}").into(),
+            limits: Default::default(),
+        })
+    };
     let cases: [Case; 5] = [
         (
             "http",
@@ -144,7 +157,7 @@ fn an_agent_sends_what_the_cli_sends() {
         );
         // A UDP test without a payload would send only sequence numbers.
         let native = (scheme != "udp").then_some(None);
-        for plugin in native.into_iter().chain([lua(&script)]) {
+        for plugin in native.into_iter().chain([lua(&script), rhai(scheme)]) {
             let by_cli = start_server();
             let by_agent = start_server();
             let run = |server: &Recording| TestConfig {
@@ -233,6 +246,168 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     assert!(!server.requests().is_empty());
 }
 
+#[test]
+fn the_operator_limits_what_plugins_may_use() {
+    let mut server = AgentServer::new("127.0.0.1:0", 2, None).unwrap();
+    let default = server.max_plugin_limits();
+    assert!((128..=2048).contains(&default.memory_mb), "{default:?}");
+    assert_eq!(default.load_timeout_ms, 30_000);
+    assert_eq!(default.call_timeout_ms, 5_000);
+    let max = PluginLimits {
+        load_timeout_ms: 2_000,
+        call_timeout_ms: 200,
+        memory_mb: 100,
+    };
+    server.set_max_plugin_limits(max);
+    let agent = Agent::serve(server);
+    let target = recording::http();
+    let asks_for = |num_cores, limits| {
+        let mut plugin = lua("function generate() error('no') end");
+        plugin.as_mut().unwrap().limits = limits;
+        TestConfig {
+            num_cores,
+            plugin,
+            ..config("http", &target, None)
+        }
+    };
+    let more_time = PluginLimits {
+        call_timeout_ms: 201,
+        ..max
+    };
+    let more_loading = PluginLimits {
+        load_timeout_ms: 2_001,
+        ..max
+    };
+    let more_memory = PluginLimits {
+        memory_mb: 101,
+        ..max
+    };
+    for (num_cores, limits, expected) in [
+        (1, more_time, "200 ms"),
+        (1, more_loading, "2000 ms"),
+        (1, more_memory, "100 MiB"),
+        (3, max, "200 MiB, but the test asks for 300 MiB"),
+    ] {
+        let (status, error) = agent.start_test(&asks_for(num_cores, limits));
+        assert_eq!(status, 400, "{limits:?}: {error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(agent.is_idle());
+    }
+    // 0 stands for all cores of the agent.
+    assert_eq!(agent.start_test(&asks_for(0, max)), (200, "".into()));
+    agent.finish();
+}
+
+/// Whatever generates the requests, a test cannot name files of the agent.
+#[test]
+fn the_submission_policy_applies_to_every_plugin_type() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let ca = json!({ "ca_cert": "/etc/ssl/ca.pem" });
+    for plugin_type in [
+        PluginType::Hybrid,
+        PluginType::Lua,
+        PluginType::Rhai,
+        PluginType::Wasm,
+        PluginType::Js,
+    ] {
+        let base = || TestConfig {
+            plugin: Some(PluginConfig {
+                plugin_type,
+                // Not even loaded.
+                source: b"?".to_vec(),
+                limits: PluginLimits::default(),
+            }),
+            ..config("http", &target, None)
+        };
+        for (field, test) in [
+            (
+                "control_trace",
+                TestConfig {
+                    control_trace: Some("trace".into()),
+                    ..base()
+                },
+            ),
+            (
+                "event_log",
+                TestConfig {
+                    event_log: Some(EventLogOutput {
+                        output_dir: "events".into(),
+                        sample_rate: 1.0,
+                    }),
+                    ..base()
+                },
+            ),
+            (
+                "tls_client.ca_cert",
+                TestConfig {
+                    tls_client: Some(serde_json::from_value(ca.clone()).unwrap()),
+                    ..base()
+                },
+            ),
+        ] {
+            let (status, error) = agent.start_test(&test);
+            assert_eq!(status, 400, "{plugin_type:?} {field}: {error}");
+            assert!(error.contains(field), "{plugin_type:?}: {error}");
+            let request = PrepareRequest {
+                protocol_version: PROTOCOL_VERSION,
+                release: RELEASE.into(),
+                test: TestRef {
+                    test_id: "t".into(),
+                    leader_id: "l".into(),
+                },
+                lease_ms: 5000,
+                planned_load: test.planned_load(),
+                config: test,
+            };
+            let url = format!("{}/cluster/prepare", agent.url);
+            let reply = agent.client.post(url).json(&request).send().unwrap();
+            let answer = reply.text().unwrap();
+            assert!(answer.contains(field), "{plugin_type:?}: {answer}");
+            assert!(agent.is_idle());
+        }
+    }
+}
+
+#[test]
+fn a_test_refused_for_its_plugin_leaves_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    server.set_artifact_dir(dir.path().into());
+    let max = server.max_plugin_limits();
+    let agent = Agent::serve(server);
+    let target = recording::http();
+    let adaptive = serde_json::json!({"Adaptive": {
+        "bounds": {"min_rps": 10.0, "max_rps": 100.0},
+        "constraints": [{
+            "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0,
+        }],
+    }});
+    let test = |limits| {
+        let mut plugin = lua("function generate() error('no') end");
+        plugin.as_mut().unwrap().limits = limits;
+        TestConfig {
+            plugin,
+            // Creates a file, and needs a rate that is controlled.
+            control_trace: Some("trace".into()),
+            rate: serde_json::from_value(adaptive.clone()).unwrap(),
+            ..config("http", &target, None)
+        }
+    };
+    let too_much = PluginLimits {
+        call_timeout_ms: max.call_timeout_ms + 1,
+        ..Default::default()
+    };
+    let (status, error) = agent.start_test(&test(too_much));
+    assert_eq!(status, 400, "{error}");
+    assert!(error.contains("a call timeout of at most"), "{error}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // So the name is still free.
+    let answer = agent.start_test(&test(PluginLimits::default()));
+    assert_eq!(answer, (200, "".into()));
+    agent.finish();
+}
+
 /// The default of the protocol, not the 30 seconds of others: with those, the
 /// requests would be abandoned after the longest default drain of 10 seconds.
 #[test]
@@ -269,65 +444,21 @@ fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
     }
 }
 
-/// A test with a plugin that gets stuck the `stuck`th time that it is loaded,
-/// until the file `release` exists.
-struct StuckPlugin {
-    stuck: usize,
-    /// Gets a byte each time the plugin is loaded.
-    loads: PathBuf,
-    release: PathBuf,
-    /// Created when the stuck load is over.
-    loaded: PathBuf,
-}
-
-impl StuckPlugin {
-    fn new(test: &str, stuck: usize) -> Self {
-        let file = |name| {
-            let name = format!("{test}-{}-{name}", std::process::id());
-            let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-            let _ = std::fs::remove_file(&path);
-            path
-        };
-        Self {
-            stuck,
-            loads: file("loads"),
-            release: file("release"),
-            loaded: file("loaded"),
-        }
-    }
-
-    fn config(&self, server: &Recording) -> TestConfig {
-        let script = format!(
-            "local file = io.open('{loads}', 'a'); file:write('x'); file:close()
-            file = io.open('{loads}'); local load = #file:read('*a'); file:close()
-            if load == {stuck} then
-                repeat file = io.open('{release}') until file
-                file:close()
-                io.open('{loaded}', 'w'):close()
-            end
-            function generate(ctx) return {{ url = 'http://{addr}/' }} end",
-            loads = self.loads.display(),
-            stuck = self.stuck,
-            release = self.release.display(),
-            loaded = self.loaded.display(),
-            addr = server.addr
-        );
-        TestConfig {
-            plugin: lua(&script),
-            ..config("http", server, None)
-        }
-    }
-
-    /// Let the stuck load end, and wait for that.
-    fn release(&self) {
-        std::fs::write(&self.release, "").unwrap();
-        wait_until("the abandoned plugin is loaded", || self.loaded.exists());
-    }
-
-    fn remove_files(self) {
-        for file in [self.loads, self.release, self.loaded] {
-            std::fs::remove_file(file).unwrap();
-        }
+/// A test whose plugin takes `seconds` of wall clock time to load, or up to one
+/// second less, however busy the machine is.
+fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
+    let script = format!(
+        "local start = os.time()
+        while os.time() - start < {seconds} do end
+        function generate(ctx) return {{ url = 'http://{}/' }} end",
+        server.addr
+    );
+    let mut plugin = lua(&script).unwrap();
+    // The longest that an agent allows.
+    plugin.limits.load_timeout_ms = 30_000;
+    TestConfig {
+        plugin: Some(plugin),
+        ..config("http", server, None)
     }
 }
 
@@ -335,16 +466,13 @@ impl StuckPlugin {
 fn a_test_that_takes_too_long_to_start_is_abandoned() {
     let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
     // Also the limit for the second test, which needs a fraction of a second on
-    // an idle machine. The first one cannot start however long this is.
+    // an idle machine. The first one takes far longer to load.
     server.set_start_timeout(Duration::from_secs(15));
     let agent = Agent::serve(server);
     let target = recording::http();
-    let plugin = StuckPlugin::new("abandoned-start", 1);
 
     let started = Instant::now();
-    let (status, error) = agent.start_test(&plugin.config(&target));
-    // The timeout that was set, not the longer one an agent has by default.
-    assert!(started.elapsed() < AGENT_START_TIMEOUT, "timeout ignored");
+    let (status, error) = agent.start_test(&slow_to_load(&target, 25));
     assert_eq!(status, 500);
     assert!(error.contains("timed out"), "{error}");
     // The plugin is still loading, but the node is free.
@@ -355,42 +483,43 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     // Neither the end of the loading nor the next test revives it.
     let next = recording::http();
     assert_eq!(agent.start_test(&config("http", &next, None)).0, 200);
-    plugin.release();
-    std::thread::sleep(Duration::from_secs(1));
     agent.finish();
+    std::thread::sleep(Duration::from_secs(27).saturating_sub(started.elapsed()));
     assert!(!next.requests().is_empty());
     assert!(target.requests().is_empty());
-    plugin.remove_files();
 }
 
-/// The configuration has been loaded once, and now each I/O worker loads it.
+/// One thread that is still loading for an abandoned test is tolerated. With
+/// two, the next test of a leader waits until one has ended.
 #[test]
-fn a_test_abandoned_while_its_workers_load_is_stopped() {
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    // Time enough for everything that comes before the workers.
-    server.set_start_timeout(Duration::from_secs(10));
-    let agent = Agent::serve(server);
+fn a_new_test_waits_for_the_threads_of_abandoned_ones() {
+    let agent = Agent::start();
     let target = recording::http();
-    // The second load is that of the only worker.
-    let plugin = StuckPlugin::new("abandoned-workers", 2);
-    let (status, error) = agent.start_test(&plugin.config(&target));
-    assert_eq!(status, 500);
-    assert!(error.contains("timed out"), "{error}");
-    // Freed without waiting for the worker, which is still loading. The engine
-    // would give up on it by itself 30 seconds after starting it, at least 20
-    // seconds from now.
-    let failed = Instant::now();
-    wait_until("the node is free", || agent.is_idle());
-    assert!(failed.elapsed() < Duration::from_secs(10), "not stopped");
-    let result = agent.get("/test/result");
-    assert!(result["error"].as_str().unwrap().contains("timed out"));
-    assert_eq!(std::fs::read(&plugin.loads).unwrap().len(), 2);
-    assert!(!plugin.loaded.exists());
-    plugin.release();
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(agent.is_idle());
+    let slow = slow_to_load(&target, 4);
+    let next = recording::http();
+    let next = config("http", &next, None);
+    let request = PrepareRequest {
+        protocol_version: PROTOCOL_VERSION,
+        release: RELEASE.into(),
+        test: TestRef {
+            test_id: "test".into(),
+            leader_id: "leader".into(),
+        },
+        lease_ms: 5000,
+        planned_load: next.planned_load(),
+        config: next,
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            // Answered only when the loading is over.
+            scope.spawn(|| agent.start_test(&slow));
+            wait_until("the test is loading", || !agent.is_idle());
+            assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+        }
+        let reply = agent.send("POST", "/cluster/prepare", &request);
+        assert_eq!(reply, (200, "".into()));
+    });
     assert!(target.requests().is_empty());
-    plugin.remove_files();
 }
 
 #[test]
@@ -585,6 +714,12 @@ fn the_event_log_is_written_by_an_agent() {
         }),
         ..config("http", &server, None)
     };
+    // A test that does not start leaves nothing that is in the way.
+    let broken = TestConfig {
+        plugin: lua("this is not Lua"),
+        ..test.clone()
+    };
+    assert_eq!(agent.start_test(&broken).0, 400);
     assert_eq!(agent.start_test(&test).0, 200);
     agent.finish();
     let log = dir.path().join("events/events_core_0.arrow");

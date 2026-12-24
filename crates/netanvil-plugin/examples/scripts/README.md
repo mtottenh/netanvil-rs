@@ -1,17 +1,21 @@
 # Plugin Examples
 
-Example Lua, Rhai, and WASM request generators for netanvil-rs.
+Example Lua, Rhai, JavaScript and WASM request generators for netanvil-rs.
 
 ## Plugin Modes
 
-netanvil-rs supports three plugin execution modes:
+netanvil-rs supports these plugin execution modes:
 
-| Mode | Language | Per-request overhead | Use case |
-|------|----------|---------------------|----------|
-| **Hybrid** | Lua (config only) | 0 ns | Static URL patterns, weighted routing |
-| **Lua** | LuaJIT | ~2 us | Dynamic logic, conditional paths, state |
-| **Rhai** | Rhai | ~5 us | Sandboxed scripting, no C dependencies |
-| **WASM** | Rust/C/etc | ~1 us | Maximum performance with full flexibility |
+| Mode | Language | Use case |
+|------|----------|----------|
+| **Hybrid** | Lua, once at startup | Static URL patterns, weighted routing |
+| **Lua** | Lua per request | Dynamic logic, conditional paths, state |
+| **Rhai** | Rhai per request | Like Lua, with a syntax like Rust |
+| **WASM** | Rust, C | Maximum performance with full flexibility |
+| **JavaScript** | V8, in builds with `--features v8` | Like Lua |
+
+See [docs/plugins.md](../../../../docs/plugins.md) for their limits and
+performance.
 
 ## Protocol Support
 
@@ -25,14 +29,17 @@ table varies by protocol:
 | **TCP**  | `payload` (string or bytes) |
 | **UDP**  | `payload` (string or bytes) |
 
-Hybrid mode is HTTP-only. Lua, Rhai, and WASM plugins work with all protocols.
+Hybrid mode is HTTP-only. All other plugins work with all protocols.
 
 ## Examples
+
+To write your own first plugin step by step, in Lua or in WASM, follow
+[Write Your First Plugin](../../../../docs/plugins.md#write-your-first-plugin).
 
 ### Getting Started
 
 - **[generator.lua](generator.lua)** — Minimal Lua generator: round-robin URLs with JSON body. Start here to understand the plugin API contract.
-- **[generator.rhai](generator.rhai)** — Same generator in Rhai syntax.
+- **[generator.rhai](generator.rhai)** — The same in Rhai.
 - **[hybrid_config.lua](hybrid_config.lua)** — Zero-overhead hybrid mode: URL patterns with weighted selection, evaluated entirely in native Rust.
 
 ### HTTP Workloads
@@ -48,11 +55,11 @@ Hybrid mode is HTTP-only. Lua, Rhai, and WASM plugins work with all protocols.
 
 ### WASM
 
-See [`examples/wasm-plugin/`](../../../../examples/wasm-plugin/) for a Rust-based WASM guest module implementing the binary RequestGenerator protocol.
+See [`examples/wasm-plugin/`](../../../../examples/wasm-plugin/) for a WASM plugin written in Rust.
 
 ## Plugin API
 
-Every Lua/Rhai plugin must define a `generate(ctx)` function. The context
+Every Lua, Rhai or JavaScript plugin must define a `generate(ctx)` function. The context
 is the same across all protocols:
 
 ```lua

@@ -113,14 +113,33 @@ impl SharedState {
     }
 
     /// The test has ended. Its counters now include what happened after the last
-    /// tick, so that they agree with the result.
+    /// tick, so that they agree with the result. Nothing has a rate or a latency
+    /// any more.
     pub fn complete(&self, result: &TestResult) {
         let mut inner = self.inner.lock().unwrap();
-        inner.status.state = "completed".into();
-        inner.status.total_requests = result.total_requests;
-        inner.status.total_errors = result.total_errors;
+        inner.status = TestStatus {
+            state: "completed".into(),
+            remaining_secs: 0.0,
+            target_rps: 0.0,
+            current_rps: 0.0,
+            total_requests: result.total_requests,
+            total_errors: result.total_errors,
+            ..inner.status.clone()
+        };
         let Some(metrics) = &mut inner.metrics else {
             return;
+        };
+        *metrics = MetricsView {
+            current_rps: 0.0,
+            target_rps: 0.0,
+            remaining_secs: 0.0,
+            latency_p50_ms: None,
+            latency_p90_ms: None,
+            latency_p99_ms: None,
+            service_time_p50_ms: None,
+            service_time_p90_ms: None,
+            service_time_p99_ms: None,
+            ..std::mem::take(metrics)
         };
         metrics.set_counts(&result.counts);
         metrics.set_packets(&result.packets());
@@ -263,6 +282,27 @@ mod tests {
         let body = crate::handlers::build_prometheus_body(&state);
         assert!(!body.contains("\nnetanvil_service_time_p99_seconds"));
         assert!(!body.contains("\nnetanvil_error_rate"));
+    }
+
+    #[test]
+    fn a_completed_test_has_no_rate() {
+        let state = SharedState::new();
+        state.update_from_progress(&progress());
+        state.complete(&TestResult {
+            total_requests: 9600,
+            ..Default::default()
+        });
+        let status = state.get_status();
+        assert_eq!((status.current_rps, status.target_rps), (0.0, 0.0));
+        assert_eq!(status.total_requests, 9600);
+        let body = crate::handlers::build_prometheus_body(&state);
+        for line in ["netanvil_request_rate 0.0", "netanvil_target_rps 0.0"] {
+            assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
+        }
+        assert!(
+            !body.contains("\nnetanvil_service_time_p99_seconds"),
+            "{body}"
+        );
     }
 
     #[test]

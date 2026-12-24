@@ -9,8 +9,8 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use crate::config::{
-    ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginType,
-    Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
+    ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginLimits,
+    PluginType, Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
     UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
@@ -82,6 +82,24 @@ fn check_fraction(name: &str, v: f64) -> Result<()> {
     } else {
         fail(format!("{name} must be between 0.0 and 1.0, got {v}"))
     }
+}
+
+/// The upper bounds matter because an agent runs whatever is submitted to it.
+fn check_plugin_limits(limits: &PluginLimits) -> Result<()> {
+    let check = |name, value: u64, allowed: std::ops::RangeInclusive<u64>| {
+        if allowed.contains(&value) {
+            Ok(())
+        } else {
+            fail(format!(
+                "plugin.limits.{name} must be between {} and {}, got {value}",
+                allowed.start(),
+                allowed.end()
+            ))
+        }
+    };
+    check("load_timeout_ms", limits.load_timeout_ms, 1..=60_000)?;
+    check("call_timeout_ms", limits.call_timeout_ms, 1..=10_000)?;
+    check("memory_mb", limits.memory_mb.into(), 16..=2048)
 }
 
 impl TestConfig {
@@ -168,6 +186,15 @@ impl TestConfig {
                 return fail(format!(
                     "hybrid plugins only support HTTP, but the test protocol is {protocol}"
                 ));
+            }
+            check_plugin_limits(&plugin.limits)?;
+            if plugin.plugin_type == PluginType::Hybrid
+                && plugin.limits.call_timeout_ms != PluginLimits::default().call_timeout_ms
+            {
+                return fail(
+                    "plugin.limits.call_timeout_ms has no effect with a hybrid plugin, which is \
+                     only called when it is loaded",
+                );
             }
         }
 
@@ -969,6 +996,7 @@ mod tests {
         let plugin = PluginConfig {
             plugin_type: PluginType::Wasm,
             source: source.clone(),
+            limits: PluginLimits::default(),
         };
         let json = serde_json::to_string(&plugin).unwrap();
         assert!(json.len() < source.len() * 3 / 2, "{}", json.len());
@@ -988,8 +1016,23 @@ mod tests {
             Some(PluginConfig {
                 plugin_type,
                 source: source.to_vec(),
+                limits: PluginLimits::default(),
             })
         };
+        for (limits, name) in [
+            (r#"{"load_timeout_ms": 60001}"#, "load_timeout_ms"),
+            (r#"{"call_timeout_ms": 0}"#, "call_timeout_ms"),
+            (r#"{"call_timeout_ms": 10001}"#, "call_timeout_ms"),
+            (r#"{"memory_mb": 15}"#, "memory_mb"),
+            (r#"{"memory_mb": 2049}"#, "memory_mb"),
+        ] {
+            let limits: PluginLimits = serde_json::from_str(limits).unwrap();
+            let config = with(|c| {
+                c.plugin = plugin(PluginType::Lua, b"x");
+                c.plugin.as_mut().unwrap().limits = limits;
+            });
+            rejects(config, name);
+        }
         rejects(with(|c| c.plugin = plugin(PluginType::Lua, b"")), "empty");
         rejects(
             with(|c| c.plugin = plugin(PluginType::Lua, b"\xff")),
@@ -1005,6 +1048,13 @@ mod tests {
                 c.plugin = plugin(PluginType::Hybrid, b"x");
             }),
             "hybrid",
+        );
+        rejects(
+            with(|c| {
+                c.plugin = plugin(PluginType::Hybrid, b"x");
+                c.plugin.as_mut().unwrap().limits.call_timeout_ms = 5;
+            }),
+            "call_timeout_ms has no effect with a hybrid plugin",
         );
         with(|c| {
             c.targets.clear();
@@ -1214,6 +1264,7 @@ mod tests {
                 c.plugin = plugin.then(|| PluginConfig {
                     plugin_type: PluginType::Lua,
                     source: b"x".to_vec(),
+                    limits: Default::default(),
                 });
             })
         };

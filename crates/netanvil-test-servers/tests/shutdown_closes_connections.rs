@@ -1,4 +1,5 @@
-//! A stopped server closes the TCP connections that are still open.
+//! A stopped server closes its own sockets and the TCP connections that are
+//! still open.
 //!
 //! One test only, because it counts the sockets of the whole process.
 #![cfg(target_os = "linux")]
@@ -7,10 +8,12 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+use netanvil_test_servers::dns::start_dns_echo;
 use netanvil_test_servers::protocol::{
     HEADER_MIN, MODE_BIDIR, MODE_RR, MODE_SINK, MODE_SOURCE, VERSION_V2,
 };
-use netanvil_test_servers::tcp::start_tcp_echo_with_config;
+use netanvil_test_servers::tcp::{start_tcp_echo, start_tcp_echo_with_config};
+use netanvil_test_servers::udp::start_udp_echo;
 use netanvil_test_servers::{ServerConfig, TestServer};
 
 fn header(mode: u8) -> Vec<u8> {
@@ -89,10 +92,32 @@ fn assert_closed(clients: Vec<TcpStream>, before: usize, what: &str) {
     }
 }
 
+/// Without connections, nothing but the grace period gives a server the time
+/// to cancel what its own socket waits for.
+fn assert_idle_servers_close(before: usize) {
+    let stop: [(&str, fn()); 4] = [
+        ("TCP echo", || drop(start_tcp_echo())),
+        ("UDP echo", || drop(start_udp_echo())),
+        ("DNS echo", || drop(start_dns_echo())),
+        ("test", || {
+            drop(TestServer::builder().tcp(0).udp(0).dns(0).build())
+        }),
+    ];
+    for (what, stop) in stop {
+        stop();
+        assert_eq!(
+            open_sockets(),
+            before,
+            "the {what} server left sockets open"
+        );
+    }
+}
+
 #[test]
-fn stopping_a_server_closes_its_tcp_connections() {
+fn stopping_a_server_closes_its_sockets() {
     allow_many_files();
     let before = open_sockets();
+    assert_idle_servers_close(before);
     for silent in [3, 3000] {
         let server = start_tcp_echo_with_config(ServerConfig::default());
         let open = clients(server.addr, silent);

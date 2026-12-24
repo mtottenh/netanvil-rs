@@ -5,6 +5,7 @@
 //! Protocol-specific columns (response headers, constants) are added explicitly.
 
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -84,7 +85,12 @@ impl EventSchema {
             let path = dir.join(file_name(core_id));
             let file = File::create_new(&path)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-            created.0.push(path);
+            let metadata = file.metadata()?;
+            created.0.push(CreatedFile {
+                path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            });
             files.push(Some(file));
         }
         // Not in the workers, whose CPU and priority it would inherit.
@@ -104,7 +110,14 @@ impl EventSchema {
 
 /// The files that were created for a log. Dropping this removes them.
 #[must_use = "the files are removed when this is dropped"]
-pub struct LogFiles(Vec<PathBuf>);
+pub struct LogFiles(Vec<CreatedFile>);
+
+/// A file, and what tells it apart from another one at the same path.
+struct CreatedFile {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
 
 impl LogFiles {
     /// The test has started: the files stay, whatever becomes of it.
@@ -115,8 +128,19 @@ impl LogFiles {
 
 impl Drop for LogFiles {
     fn drop(&mut self) {
-        for path in &self.0 {
-            if let Err(e) = std::fs::remove_file(path) {
+        for CreatedFile {
+            path,
+            device,
+            inode,
+        } in &self.0
+        {
+            // The directory may have been replaced meanwhile, for example by a
+            // link to another log.
+            let ours = std::fs::symlink_metadata(path)
+                .is_ok_and(|m| (m.dev(), m.ino()) == (*device, *inode));
+            if !ours {
+                tracing::warn!("not removing {}: it is not ours", path.display());
+            } else if let Err(e) = std::fs::remove_file(path) {
                 tracing::warn!("cannot remove the unused {}: {e}", path.display());
             }
         }

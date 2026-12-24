@@ -751,8 +751,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = ResultStore::open(dir.path(), 100).unwrap();
         // All from the same second.
+        let created_at = format_timestamp(SystemTime::now());
         for i in (1..12).rev() {
-            store.save(&entry(i, TestStatus::Queued)).unwrap();
+            let mut entry = entry(i, TestStatus::Queued);
+            entry.info.created_at = created_at.clone();
+            store.save(&entry).unwrap();
         }
         fs::write(dir.path().join("t-5.json"), "{ \"info\":").unwrap();
         // What releases with a separate index have left behind.

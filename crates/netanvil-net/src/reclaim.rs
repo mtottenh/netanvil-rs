@@ -714,7 +714,10 @@ mod tests {
 
     #[test]
     fn a_single_reply_makes_only_some_give_up() {
-        let (reclaimer, waiting) = setup();
+        // If this thread is held up for that long, the first replies do count.
+        const MARGIN: Duration = Duration::from_millis(500);
+        let reclaimer = Reclaimer::new(MARGIN);
+        let waiting = reclaimer.waiting("127.0.0.1:1".parse().unwrap());
         let early: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
         // In order, so these say nothing.
         for _ in 0..10 {
@@ -777,7 +780,7 @@ mod tests {
     #[test]
     fn a_backlog_is_sent_if_the_target_only_loses_some_requests() {
         for (sent, step) in [(80, 10), (1000, 5), (1000, 3)] {
-            let (waiting, now) = after_losses(sent, |i| i % step == 0);
+            let (waiting, now) = after_losses(sent, |i| i.is_multiple_of(step));
             assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 1000, "{step}");
         }
         // Too few to tell.

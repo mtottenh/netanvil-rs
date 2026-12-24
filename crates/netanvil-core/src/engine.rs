@@ -46,6 +46,14 @@ const START_LEAD: Duration = Duration::from_millis(5);
 /// Told which CPUs the threads of a test get.
 pub type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
 
+/// Creates the event recorders of a test with this many I/O workers.
+pub type OpenEventRecorders =
+    Box<dyn FnOnce(usize) -> Result<(crate::EventRecorderFactory, KeepEventRecords)>>;
+
+/// Called when the test starts, to keep what [`OpenEventRecorders`] has created.
+/// A test that ends before that drops it, which has to remove it again.
+pub type KeepEventRecords = Box<dyn FnOnce()>;
+
 /// Optional connections between a test run and its surroundings.
 #[derive(Default)]
 pub struct TestOptions {
@@ -62,6 +70,9 @@ pub struct TestOptions {
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
     /// Creates a per-request event recorder for each I/O worker.
     pub event_recorder_factory: Option<crate::EventRecorderFactory>,
+    /// Makes that factory once the number of workers is known, and before any
+    /// is started. Used instead of the one above.
+    pub open_event_recorders: Option<OpenEventRecorders>,
     /// Notified once all threads are ready. If nobody listens any more by then,
     /// the test is not started.
     pub ready_tx: Option<flume::Sender<()>>,
@@ -184,6 +195,14 @@ where
         self
     }
 
+    /// Like [`event_recorder_factory`](Self::event_recorder_factory), for
+    /// recorders whose outputs are created together. An error ends the test
+    /// before any thread is started.
+    pub fn open_event_recorders(mut self, open: OpenEventRecorders) -> Self {
+        self.options.open_event_recorders = Some(open);
+        self
+    }
+
     /// Set a readiness signal. Fired once all threads are ready. If the receiver
     /// is gone by then, the test fails instead of sending unsupervised load.
     pub fn ready_signal(mut self, tx: flume::Sender<()>) -> Self {
@@ -243,6 +262,7 @@ where
             keep_in_flight_limit,
             pushed_signal_source,
             event_recorder_factory,
+            open_event_recorders,
             ready_tx,
             start_gate,
             send_permit,
@@ -252,6 +272,9 @@ where
             workers_observer,
         } = self.options;
         let config = self.config;
+        // Declared early, to be removed last if the test does not start.
+        let new_trace;
+        let keep_event_records;
         let rate_can_be_overridden = external_commands.is_some() && !keep_in_flight_limit;
         let plan = Plan::new(&config, rate_can_be_overridden)?;
         if let Some(callback) = on_layout {
@@ -261,6 +284,7 @@ where
         // The controller comes first: if it cannot be built, no thread has to
         // be cleaned up. Its clock stands still until the schedule starts.
         let clock = Arc::new(ScheduleClock::new());
+        new_trace = crate::TraceFile::open(&config.rate, config.control_trace.as_deref());
         let rate_controller = crate::build_rate_controller(
             &config.rate,
             &crate::ControlTiming {
@@ -275,6 +299,19 @@ where
         )?;
         let signals = config.external_metrics.as_ref();
         let signals = signals.map(HttpSignalPoller::new).transpose()?;
+
+        // Before the pinning: this may start a thread for writing.
+        let event_recorder_factory = match open_event_recorders {
+            Some(open) => {
+                let (factory, keep) = open(plan.num_workers())?;
+                keep_event_records = Some(keep);
+                Some(factory)
+            }
+            None => {
+                keep_event_records = None;
+                event_recorder_factory
+            }
+        };
 
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.
@@ -346,6 +383,12 @@ where
             abort_workers(&io_workers);
             NetAnvilError::Engine(format!("cannot start a thread for external signals: {e}"))
         })?;
+
+        // The test starts: from here on, its files stay, however it ends.
+        new_trace.start();
+        if let Some(keep) = keep_event_records {
+            keep();
+        }
 
         let start_time = Instant::now() + START_LEAD;
         clock.start(start_time);

@@ -83,13 +83,17 @@ pub fn run(
             shown.borrow_mut().show(update.elapsed, line);
         });
 
-    let result = test.run(hooks).context("load test failed");
+    let result = test.run(hooks);
     let has_line = !view.as_ref().is_some_and(View::is_open);
     drop(view);
     if has_line {
         progress.borrow().end();
     }
-    let result = result?;
+    let result = result.map_err(|e| match e {
+        // For example an event log that cannot be created.
+        NetAnvilError::Config(_) => Failure::usage(e),
+        _ => anyhow::Error::from(e).context("load test failed").into(),
+    })?;
     let verdict = result.judge(&criteria);
     let error = result.incomplete.clone().map(anyhow::Error::msg);
     output::finish(&result, &verdict, error, output.format)

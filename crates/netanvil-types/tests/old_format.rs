@@ -441,9 +441,13 @@ fn an_explanation_never_repeats_what_may_be_secret() {
 
     // The host helps to recognize a URL.
     let mut hook = stored["http"]["spec"].clone();
-    hook["targets"] = json!([format!("https://a.example:1/{MARKER}"), "http://[::1]:80/"]);
+    hook["targets"] = json!([
+        format!("https://a.example:1/{MARKER}"),
+        "http://[::1]:80/",
+        "http://me:80/x@a/"
+    ]);
     let explanation = explain_test(&hook).unwrap();
-    let expected = r#""targets":["https://a.example:1/[fill in]","http://[::1]:80/"]"#;
+    let expected = r#""targets":["https://a.example:1/[fill in]","http://[::1]:80/","[fill in]"]"#;
     assert!(explanation.contains(expected), "{explanation}");
 
     // Nothing is said about JSON that does not fit, where the value may be the

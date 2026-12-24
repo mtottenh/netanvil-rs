@@ -635,8 +635,16 @@ async fn each_change_is_in_the_audit_log_once() {
                 200,
                 Some("push_signal"),
             ),
-            // No more than once per minute from the same program.
+            // Another line about the same comes only after a while.
             (&program, "PUT", of_test("/signal"), signal, 200, None),
+            (
+                &program,
+                "PUT",
+                of_test("/signal"),
+                json!({ "name": "memory", "value": 1 }),
+                200,
+                Some("push_signal"),
+            ),
             // Nothing changes.
             (&ann, "PUT", of_test("/controller"), update, 400, None),
             (&ann, "PUT", of_test("/hold"), json!({}), 400, None),
@@ -685,6 +693,9 @@ async fn each_change_is_in_the_audit_log_once() {
         for line in &lines {
             assert_eq!(line["error"].is_null(), line["status"] == 200, "{line}");
         }
+        let signals = lines.iter().map(|line| &line["signal"]);
+        let signals: Vec<_> = signals.filter(|name| !name.is_null()).collect();
+        assert_eq!(signals, ["load", "memory"]);
     };
     LocalSet::new().run_until(test).await;
 }

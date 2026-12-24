@@ -141,16 +141,22 @@ says so.
 
 A line has the _time_ in UTC, _name_, _kind_ and _serial_ number of the certificate
 that the client has shown, its _address_, the _permission_ that it needed, _method_
-and _path_ of the request, the ID of the _test_, and the _status_ of the answer with
-its _error_. *netanvil-cli certs list* shows the same serial numbers.
+and _path_ of the request, the ID of the _test_, the name of the _signal_ if it is one,
+and the _status_ of the answer with its _error_. *netanvil-cli certs list* shows the
+same serial numbers.
 
 There are also lines for clients that are refused, with the status 403. Somebody who
 does not even get a connection, because a certificate has ended or comes from another
-CA, is there with _address_ and _error_ only. Of what repeats itself, and of the
-signals of the same program, there is at most one line per minute, and _left\_out_
-says how many there were since the one before. Requests that only read something, or
+CA, is there with _address_ and _error_ only. Requests that only read something, or
 that were not possible, are not in the file. They are in the log with
 *RUST_LOG*=_debug_.
+
+Refusals and signals can come in any number. If the same one comes again and again, there
+is at most one line per minute: for the first one at once, and for the last one at the
+end of the minute, so it can come after others with a later _time_. _left\_out_ says how
+many there were in between. A signal with another name or for another test is not the
+same. If one certificate has more than 100 different ones within a minute, each further
+signal has a line, and all further refusals share one.
 
 The file grows with each change. It can be moved away at any time: the daemon then
 begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a

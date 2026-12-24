@@ -1719,13 +1719,19 @@ fn limits_of_records() -> Vec<Place> {
         seconds => format!("{seconds} seconds"),
     };
     let at_most_one = format!("at most one line per {pause}");
+    let different = format!("{} different ones", Audit::DIFFERENT);
     let (changes, signals) = (TestInfo::KEPT_CHANGES, TestInfo::KEPT_SIGNALS);
     let changes = format!("first {changes} changes, at most {signals} of them signals");
     vec![
         (
             architecture,
             paragraph(architecture, "A successful change always has a line"),
-            vec![at_most_one.clone()],
+            vec![at_most_one.clone(), different.clone()],
+        ),
+        (
+            architecture,
+            row(architecture, "`method`, `path`"),
+            vec![format!("cut after {} characters", Audit::LONGEST_TEXT)],
         ),
         (
             architecture,
@@ -1740,7 +1746,7 @@ fn limits_of_records() -> Vec<Place> {
         (
             daemon,
             section(daemon, "# AUDIT LOG"),
-            vec![at_most_one, changes],
+            vec![at_most_one, different, changes],
         ),
         (
             certs,

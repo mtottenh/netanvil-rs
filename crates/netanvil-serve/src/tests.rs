@@ -20,7 +20,7 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    AboutTest, Access, Audit, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES,
+    About, Access, Audit, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -371,7 +371,7 @@ fn changes_and_refusals_are_recorded() {
     let path = dir.path().join("audit");
     let mut service = bind(Port::LeaderServer);
     service.set_audit(Audit::to(path.clone()).unwrap());
-    let new = || async { (axum::Extension(AboutTest("t-9".into())), "ok") };
+    let new = || async { (axum::Extension(About::Test("t-9".into())), "ok") };
     use Permission::*;
     let routes = Routes::default()
         .add(ReadTests, Method::GET, "/tests/{id}", || async { "ok" })

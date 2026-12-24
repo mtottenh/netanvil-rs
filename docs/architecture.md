@@ -891,20 +891,24 @@ and does not start without it.
 | Field | Content |
 |-------|---------|
 | `time` | When the answer was ready, in UTC |
+| `address` | Where the connection comes from |
 | `name`, `kind` | What the certificate says about the client, or `null` if it has no clear mark |
 | `serial` | The serial number of the certificate, as in `certs list` |
-| `address` | Where the connection comes from |
 | `permission` | What was needed, such as `submit_plugin`. For a path that does not exist, `null` |
-| `method`, `path` | The request |
-| `test` | The ID of the test that it is about, or `null` |
+| `method`, `path` | The request. What a client has written is cut after 200 characters |
+| `test`, `signal` | The ID of the test and the name of the signal that it is about, or `null` |
 | `status`, `error` | The answer, and what was wrong if it is not a success |
-| `left_out` | How many of the same were not written down since the last line about them |
+| `left_out` | How many of the same there were between the last line about them and this one |
 
 A successful change always has a line, also if the client hangs up before it gets the
-answer. The same refusal of the same certificate has at most one line per minute, and so
-have the signals of one program, as both can come in any number. Reads, and requests that
-are not possible, are only in the log, at the level `debug`. So are those of a leader
-to an agent, which writes down instead whose test it prepares.
+answer. Only refusals and signals can come in any number. If one is the same as an
+earlier one, except for `time` and `address`, there is at most one line per minute: the
+first one is written at once, and of those that follow the last one, at the end of the
+minute or when a leader daemon ends. Within that time, 100 different ones of one
+certificate are told apart. Beyond that, each signal has a line of its own, and all
+refusals, which change nothing, share one. Reads, and requests that are not possible,
+are only in the log, at the level `debug`. So are those of a leader to an agent, which
+writes down instead whose test it prepares.
 
 A client whose certificate has ended, comes from another CA or is not there at all gets
 no connection. Such a line only has `time`, `address`, `error` and `left_out`, because

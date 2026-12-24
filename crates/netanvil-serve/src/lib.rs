@@ -36,7 +36,7 @@ mod tests;
 
 pub use access::{is_loopback, Access, Caller, Credentials, Port, Who};
 pub use answer::{without_values, ApiResponse, JsonBody, Refused};
-pub use audit::{timestamp, AboutTest, Audit};
+pub use audit::{timestamp, About, Audit};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;
 pub use mark::{Kind, Mark, Name, Serial, Usage};

@@ -17,58 +17,58 @@ use axum::RequestExt;
 use rustls::CertificateError;
 use serde::Serialize;
 use time::OffsetDateTime;
-use tokio::time::Instant;
 
 use crate::access::{Client, Needed};
-use crate::{Permission, Refused, Serial};
-
-/// Beyond this number, those are forgotten that nobody has to count any more.
-const REMEMBERED: usize = 1000;
+use crate::{Name, Permission, Refused, Serial};
 
 /// Where a service writes down each change and who has made it, and whom it has
 /// refused. That is always the log of the program, and maybe a file as well.
 ///
-/// Refusals and signals can come in any number. So if the same certificate does the
-/// same again within [`Audit::PAUSE`], that is only counted. The next line about it has
-/// the number. The same goes for connections that are refused for the same reason.
+/// Refusals and signals can come in any number. So the first one has its line at once.
+/// If the same happens again within [`Audit::PAUSE`], then the last one of those has a
+/// line at the end of that time, or of the runtime, with the number of the others.
 #[derive(Clone, Default)]
 pub struct Audit(Arc<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    file: Option<PathBuf>,
-    repeated: Mutex<HashMap<Again, Repeated>>,
+    /// Nobody else writes to it meanwhile.
+    file: Option<Mutex<PathBuf>>,
+    /// What has had a line within the last [`Audit::PAUSE`], and the last time that the
+    /// same has happened since then.
+    repeated: Mutex<HashMap<Event, Option<Occurrence>>>,
 }
 
-/// What counts as the same again.
-#[derive(PartialEq, Eq, Hash)]
-enum Again {
-    Request(Option<Serial>, Option<Permission>, StatusCode),
-    /// From anywhere: there is no end of addresses.
-    Connection(&'static str),
-}
-
-struct Repeated {
-    since: Instant,
-    left_out: u64,
-}
-
-/// Says which test an answer is about, if the path of the request does not. A
-/// handler adds it to its answer with [`axum::Extension`].
+/// What an answer is about, if the path of the request does not say so. A handler adds
+/// it to its answer with [`axum::Extension`].
 #[derive(Debug, Clone)]
-pub struct AboutTest(pub String);
+pub enum About {
+    /// The ID of a test.
+    Test(String),
+    /// The name of a signal.
+    Signal(String),
+}
 
 impl Audit {
-    /// How long the same is only counted after it was written down. The documentation
-    /// gives this, and is tested with it.
+    /// How long the same has no other line. The documentation gives this and the next
+    /// ones, and is tested with them.
     pub const PAUSE: Duration = Duration::from_secs(60);
+
+    /// So many different events of one certificate are told apart within that time. Those
+    /// beyond them are not the same as anything, so each of them has a line. Only refusals,
+    /// which change nothing, are then all the same.
+    pub const DIFFERENT: usize = 100;
+
+    /// So many characters of what a client has written are in a line. A real path is
+    /// shorter.
+    pub const LONGEST_TEXT: usize = 200;
 
     /// Also append each line to this file. It exists afterwards, and is opened again
     /// for each line, so that it can be moved away at any time.
     pub fn to(file: PathBuf) -> io::Result<Self> {
         open(&file)?;
         Ok(Self(Arc::new(Inner {
-            file: Some(file),
+            file: Some(file.into()),
             repeated: Mutex::default(),
         })))
     }
@@ -76,79 +76,116 @@ impl Audit {
     /// Write down what has become of a request, if it is one of those that matter.
     pub(crate) fn record(&self, asked: &Asked, answer: &Response) {
         let status = answer.status();
-        let needed = asked.needed.get();
-        let left_out = match weight(needed, status) {
-            Weight::Always => Some(0),
-            Weight::Sometimes => {
-                let serial = asked.client.serial.clone();
-                self.count(Again::Request(serial, needed, status))
-            }
-            Weight::Never => None,
-        };
-        match left_out {
-            Some(left_out) => self.write(&asked.line(answer, left_out)),
-            None => tracing::debug!("{} {}: {status}", asked.method, asked.path),
+        let now = || Occurrence::now(asked.client.address);
+        match weight(asked.needed.get(), status) {
+            Weight::Always => self.0.write(&asked.event(answer), &now()),
+            Weight::Sometimes => self.write_first_and_last(asked.event(answer), now()),
+            Weight::Never => tracing::debug!("{} {}: {status}", asked.method, asked.path),
         }
     }
 
     /// Write down that somebody got no connection, if a certificate is the reason. It
-    /// does not become known which one.
+    /// does not become known which one. From wherever they come, they are the same.
     pub(crate) fn record_no_connection(&self, address: SocketAddr, error: &io::Error) {
         let error = error.get_ref().and_then(|e| e.downcast_ref());
-        let Some(why) = error.and_then(about_certificate) else {
-            return;
-        };
-        if let Some(left_out) = self.count(Again::Connection(why)) {
-            self.write(&Line {
-                error: Some(why),
-                left_out,
-                ..Line::from(address)
-            });
+        if let Some(why) = error.and_then(about_certificate) {
+            let event = Event {
+                error: Some(why.into()),
+                ..Event::default()
+            };
+            self.write_first_and_last(event, Occurrence::now(address));
         }
     }
 
-    fn write(&self, line: &Line) {
-        let is_refusal = line.error.is_some();
-        let line = in_ascii(&serde_json::to_string(line).expect("nothing in it can fail"));
-        match is_refusal {
-            true => tracing::warn!("audit: {line}"),
-            false => tracing::info!("audit: {line}"),
+    /// Has to be called in a tokio runtime.
+    fn write_first_and_last(&self, mut event: Event, now: Occurrence) {
+        let mut repeated = self.0.repeated.lock().unwrap();
+        if !repeated.contains_key(&event) {
+            let others = repeated.keys().filter(|other| other.serial == event.serial);
+            if others.count() >= Self::DIFFERENT {
+                if event.status != Some(StatusCode::FORBIDDEN.as_u16()) {
+                    drop(repeated);
+                    return self.0.write(&event, &now);
+                }
+                event = event.one_of_many();
+            }
         }
-        if let Some(path) = &self.0.file {
-            // In one piece, so that lines are never mixed.
-            let line = line + "\n";
-            let written = open(path).and_then(|mut file| file.write_all(line.as_bytes()));
-            if let Err(e) = written {
-                tracing::error!("cannot write to the audit log {}: {e}", path.display());
+        match repeated.get_mut(&event) {
+            Some(last) => {
+                let left_out = last.take().map_or(0, |last| last.left_out + 1);
+                *last = Some(Occurrence { left_out, ..now });
+            }
+            None => {
+                repeated.insert(event.clone(), None);
+                drop(repeated);
+                self.0.write(&event, &now);
+                tokio::spawn(self.clone().write_last(event));
             }
         }
     }
 
-    /// How many of the same were left out since the last line about it, or `None` if
-    /// this one is left out, too.
-    fn count(&self, again: Again) -> Option<u64> {
-        let now = Instant::now();
-        let is_recent = |r: &Repeated| now.duration_since(r.since) < Self::PAUSE;
-        let mut repeated = self.0.repeated.lock().unwrap();
-        if repeated.len() >= REMEMBERED {
-            repeated.retain(|_, r| is_recent(r));
+    /// Write down the last one of each pause, until there is none.
+    async fn write_last(self, event: Event) {
+        loop {
+            tokio::time::sleep(Self::PAUSE).await;
+            let last = {
+                let mut repeated = self.0.repeated.lock().unwrap();
+                let last = repeated.get_mut(&event).and_then(Option::take);
+                if last.is_none() {
+                    repeated.remove(&event);
+                }
+                last
+            };
+            match last {
+                Some(last) => self.0.write(&event, &last),
+                None => return,
+            }
         }
-        if let Some(r) = repeated.get_mut(&again).filter(|r| is_recent(r)) {
-            r.left_out += 1;
-            return None;
-        }
-        let new = Repeated {
-            since: now,
-            left_out: 0,
+    }
+}
+
+impl Inner {
+    fn write(&self, event: &Event, occurrence: &Occurrence) {
+        let line = Line {
+            time: &occurrence.time,
+            address: occurrence.address,
+            event,
+            left_out: occurrence.left_out,
         };
-        let old = repeated.insert(again, new);
-        Some(old.map_or(0, |r| r.left_out))
+        let line = in_ascii(&serde_json::to_string(&line).expect("nothing in it can fail"));
+        match event.error {
+            Some(_) => tracing::warn!("audit: {line}"),
+            None => tracing::info!("audit: {line}"),
+        }
+        if let Some(path) = &self.file {
+            let path = path.lock().unwrap();
+            if let Err(e) = append(&path, &line) {
+                tracing::error!("cannot write to the audit log {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+impl Drop for Inner {
+    /// Write what still waits. The tasks that wait with it are gone.
+    fn drop(&mut self) {
+        let repeated = std::mem::take(&mut self.repeated);
+        for (event, last) in repeated.into_inner().unwrap_or_default() {
+            if let Some(last) = last {
+                self.write(&event, &last);
+            }
+        }
     }
 }
 
 fn open(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.append(true).create(true).mode(0o600).open(path)
+}
+
+fn append(path: &Path, line: &str) -> io::Result<()> {
+    // In one piece, so that lines are never mixed.
+    open(path)?.write_all(format!("{line}\n").as_bytes())
 }
 
 enum Weight {
@@ -228,25 +265,33 @@ impl Asked {
         }
     }
 
-    fn line<'a>(&'a self, answer: &'a Response, left_out: u64) -> Line<'a> {
+    fn event(&self, answer: &Response) -> Event {
         let caller = self.client.caller.as_ref().ok();
         let of_answer = answer.extensions();
-        Line {
-            name: caller.map(|caller| caller.who().name.as_str()),
+        let (test, signal) = match of_answer.get() {
+            Some(About::Test(id)) => (Some(id), None),
+            Some(About::Signal(name)) => (None, Some(name)),
+            None => (None, None),
+        };
+        Event {
+            name: caller.map(|caller| caller.who().name.clone()),
             kind: caller.map(|caller| caller.kind().as_str()),
-            serial: self.client.serial.as_ref(),
+            serial: self.client.serial.clone(),
             permission: self.needed.get(),
-            method: Some(self.method.as_str()),
-            path: Some(&self.path),
-            test: match &self.test {
-                Some(id) => Some(id),
-                None => of_answer.get::<AboutTest>().map(|about| &about.0),
-            },
+            method: Some(shortened(self.method.as_str())),
+            path: Some(shortened(&self.path)),
+            test: self.test.as_ref().or(test).map(|id| shortened(id)),
+            signal: signal.map(|name| shortened(name)),
             status: Some(answer.status().as_u16()),
-            error: of_answer.get::<Refused>().map(|r| r.error.as_str()),
-            left_out,
-            ..Line::from(self.client.address)
+            error: of_answer.get::<Refused>().map(|r| r.error.clone()),
         }
+    }
+}
+
+fn shortened(text: &str) -> String {
+    match text.char_indices().nth(Audit::LONGEST_TEXT) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.into(),
     }
 }
 
@@ -268,35 +313,58 @@ fn in_ascii(json: &str) -> String {
 /// `docs/architecture.md` explains the fields.
 #[derive(Serialize)]
 struct Line<'a> {
-    time: String,
-    name: Option<&'a str>,
-    kind: Option<&'a str>,
-    serial: Option<&'a Serial>,
+    time: &'a str,
     address: SocketAddr,
-    permission: Option<Permission>,
-    method: Option<&'a str>,
-    path: Option<&'a str>,
-    test: Option<&'a String>,
-    status: Option<u16>,
-    error: Option<&'a str>,
+    #[serde(flatten)]
+    event: &'a Event,
     left_out: u64,
 }
 
-impl From<SocketAddr> for Line<'_> {
-    /// What is known about everybody.
-    fn from(client: SocketAddr) -> Self {
+/// If all of this is equal, the same has happened again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
+struct Event {
+    name: Option<Name>,
+    kind: Option<&'static str>,
+    serial: Option<Serial>,
+    permission: Option<Permission>,
+    method: Option<String>,
+    path: Option<String>,
+    test: Option<String>,
+    signal: Option<String>,
+    status: Option<u16>,
+    error: Option<String>,
+}
+
+impl Event {
+    /// The same for all refusals of this certificate that are too many to tell them apart.
+    fn one_of_many(self) -> Self {
+        let (number, pause) = (Audit::DIFFERENT, Audit::PAUSE.as_secs());
+        Self {
+            name: self.name,
+            kind: self.kind,
+            serial: self.serial,
+            status: self.status,
+            error: Some(format!(
+                "one of more than {number} different refusals within {pause} seconds"
+            )),
+            ..Self::default()
+        }
+    }
+}
+
+/// One time that something has happened.
+struct Occurrence {
+    time: String,
+    address: SocketAddr,
+    /// How often it has happened between the last line about it and this time.
+    left_out: u64,
+}
+
+impl Occurrence {
+    fn now(client: SocketAddr) -> Self {
         Self {
             time: timestamp(SystemTime::now()),
-            name: None,
-            kind: None,
-            serial: None,
             address: (client.ip().to_canonical(), client.port()).into(),
-            permission: None,
-            method: None,
-            path: None,
-            test: None,
-            status: None,
-            error: None,
             left_out: 0,
         }
     }
@@ -322,6 +390,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use axum::response::IntoResponse;
+    use serde_json::{json, Value};
 
     use super::*;
     use crate::access::Rules;
@@ -361,77 +430,246 @@ mod tests {
 
     const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
 
-    /// Requests with their answers, and how many earlier ones the line about each of
-    /// them counts, or `None` if there is no line.
-    async fn lines(requests: &[(&Asked, StatusCode)]) -> Vec<Option<u64>> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit");
-        let audit = Audit::to(path.clone()).unwrap();
-        let mut seen = 0;
-        let mut lines = Vec::new();
-        for (asked, status) in requests {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            audit.record(asked, &status.into_response());
-            let text = std::fs::read_to_string(&path).unwrap();
-            let new = text.lines().skip(seen).map(|line| {
-                let line: serde_json::Value = serde_json::from_str(line).unwrap();
-                line["left_out"].as_u64().unwrap()
-            });
-            let new: Vec<_> = new.collect();
-            assert!(new.len() <= 1);
-            seen += new.len();
-            lines.push(new.first().copied());
+    /// A record with a file that is read here.
+    struct Written {
+        audit: Audit,
+        dir: tempfile::TempDir,
+        /// How many lines are known already.
+        seen: usize,
+    }
+
+    impl Written {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                audit: Audit::to(dir.path().join("audit")).unwrap(),
+                dir,
+                seen: 0,
+            }
         }
-        lines
+
+        /// The new lines.
+        fn lines(&mut self) -> Vec<Value> {
+            let text = std::fs::read_to_string(self.dir.path().join("audit")).unwrap();
+            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            let new: Vec<_> = lines.skip(self.seen).collect();
+            self.seen += new.len();
+            new
+        }
+
+        /// The numbers of those that were left out before each of the new lines.
+        fn left_out(&mut self) -> Vec<u64> {
+            let lines = self.lines();
+            let numbers = lines.iter().map(|line| line["left_out"].as_u64().unwrap());
+            numbers.collect()
+        }
+
+        /// The same request three times, and the lines about it: at once, and after a pause.
+        async fn three_times(&mut self, asked: &Asked, status: StatusCode) -> [Vec<u64>; 2] {
+            for _ in 0..3 {
+                self.audit.record(asked, &status.into_response());
+            }
+            let at_once = self.left_out();
+            // Now and then for as long as somebody wants it.
+            tokio::time::sleep(3 * Audit::PAUSE).await;
+            [at_once, self.left_out()]
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn every_change_has_a_line_and_nothing_else_has_as_many() {
         use Permission::*;
         let ca = Ca::new();
-        let ann = |needed| asked(&ca, "netanvil:operator:ann", needed);
         let ok = StatusCode::OK;
+        let every_time = [vec![0; 3], vec![]];
+        let first_and_last = [vec![0], vec![1]];
+        let never = [vec![], vec![]];
         for (needed, status, expected) in [
-            (SubmitTest, ok, [Some(0); 3]),
-            (ControlOwnTests, ok, [Some(0); 3]),
+            (SubmitTest, ok, &every_time),
+            (ControlOwnTests, ok, &every_time),
             (
                 ControlAnyTest,
                 StatusCode::INTERNAL_SERVER_ERROR,
-                [Some(0); 3],
+                &every_time,
             ),
-            (PushSignal, ok, [Some(0), None, None]),
-            (ControlOwnTests, FORBIDDEN, [Some(0), None, None]),
-            (ReadTests, FORBIDDEN, [Some(0), None, None]),
+            (PushSignal, ok, &first_and_last),
+            (ControlOwnTests, FORBIDDEN, &first_and_last),
+            (ReadTests, FORBIDDEN, &first_and_last),
             // Nothing has changed.
-            (ControlOwnTests, StatusCode::CONFLICT, [None; 3]),
-            (SubmitTest, StatusCode::BAD_REQUEST, [None; 3]),
-            (ReadTests, ok, [None; 3]),
-            (ReadMetrics, ok, [None; 3]),
+            (ControlOwnTests, StatusCode::CONFLICT, &never),
+            (SubmitTest, StatusCode::BAD_REQUEST, &never),
+            (ReadTests, ok, &never),
+            (ReadMetrics, ok, &never),
             // About these, an agent has its own.
-            (DriveAgent, ok, [None; 3]),
+            (DriveAgent, ok, &never),
         ] {
-            let asked = ann(needed);
-            let lines = lines(&[(&asked, status); 3]).await;
-            assert_eq!(lines, expected, "{needed:?} {status}");
+            let asked = asked(&ca, "netanvil:operator:ann", needed);
+            let lines = Written::new().three_times(&asked, status).await;
+            assert_eq!(&lines, expected, "{needed:?} {status}");
         }
     }
 
+    /// Of what goes on for a long time, there is a line per minute, and the numbers in
+    /// them add up.
     #[tokio::test(start_paused = true)]
     async fn repeated_refusals_are_counted() {
         let ca = Ca::new();
         let submit = |mark| asked(&ca, mark, Permission::SubmitTest);
         let [ann, bob] = ["netanvil:viewer:ann", "netanvil:viewer:bob"].map(submit);
-        // One per second.
-        let mut requests = vec![(&ann, FORBIDDEN); 130];
-        // Nobody hides behind the refusals of somebody else.
-        requests[10] = (&bob, FORBIDDEN);
-        let lines = lines(&requests).await;
-        let written: Vec<_> = lines
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| Some((i, (*n)?)))
-            .collect();
-        assert_eq!(written, [(0, 0), (10, 0), (60, 58), (120, 59)]);
+        let mut written = Written::new();
+        let mut lines = Vec::new();
+        for i in 0..40 {
+            if i < 26 {
+                written.audit.record(&ann, &FORBIDDEN.into_response());
+            }
+            if i == 1 {
+                // Nobody hides behind the refusals of somebody else.
+                written.audit.record(&bob, &FORBIDDEN.into_response());
+            }
+            // Never at the moment when a minute ends.
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            lines.extend(written.left_out().into_iter().map(|n| (i, n)));
+        }
+        assert_eq!(lines, [(0, 0), (1, 0), (8, 7), (17, 8), (25, 7)]);
+        assert_eq!(7 + 8 + 7 + 4, 26);
+        assert!(written.audit.0.repeated.lock().unwrap().is_empty());
+    }
+
+    /// It is not the same if it is about something else.
+    #[tokio::test(start_paused = true)]
+    async fn different_things_have_lines_of_their_own() {
+        let ca = Ca::new();
+        let mut written = Written::new();
+        let wants = |mark, method, path: &str, needed| Asked {
+            method,
+            path: path.into(),
+            test: path.split('/').nth(2).map(String::from),
+            ..asked(&ca, mark, needed)
+        };
+        let any = Permission::ControlAnyTest;
+        for (method, path) in [
+            (Method::DELETE, "/tests/t-1"),
+            (Method::DELETE, "/tests/t-2"),
+            (Method::PUT, "/tests/t-2/hold"),
+            (Method::DELETE, "/tests/t-2/hold"),
+        ] {
+            let asked = wants("netanvil:submitter:ci", method.clone(), path, any);
+            for _ in 0..2 {
+                written.audit.record(&asked, &FORBIDDEN.into_response());
+            }
+            let lines = written.lines();
+            let seen = lines.iter().map(|l| (&l["method"], &l["path"], &l["test"]));
+            let test = asked.test.clone();
+            let expected = (json!(method.as_str()), json!(path), json!(test));
+            assert!(
+                seen.eq([(&expected.0, &expected.1, &expected.2)]),
+                "{lines:?}"
+            );
+        }
+        for (test, name) in [("t-1", "load"), ("t-1", "memory"), ("t-2", "load")] {
+            let path = format!("/tests/{test}/signal");
+            let mark = "netanvil:signal:monitoring";
+            let asked = wants(mark, Method::PUT, &path, Permission::PushSignal);
+            for _ in 0..2 {
+                let about = axum::Extension(About::Signal(name.into()));
+                written.audit.record(&asked, &(about, "ok").into_response());
+            }
+            let lines = written.lines();
+            let seen = lines.iter().map(|line| (&line["test"], &line["signal"]));
+            assert!(seen.eq([(&json!(test), &json!(name))]), "{lines:?}");
+        }
+    }
+
+    /// Whoever does many different things cannot hide a change, nor fill the disk by being
+    /// refused.
+    #[tokio::test(start_paused = true)]
+    async fn beyond_a_limit_changes_have_lines_and_refusals_a_number() {
+        let ca = Ca::new();
+        let mut written = Written::new();
+        let mut monitoring = asked(&ca, "netanvil:signal:monitoring", Permission::PushSignal);
+        monitoring.path = "/tests/t-1/signal".into();
+        let mut viewer = asked(&ca, "netanvil:viewer:v", Permission::ControlOwnTests);
+        let mut push = |name: String| {
+            let about = axum::Extension(About::Signal(name));
+            written
+                .audit
+                .record(&monitoring, &(about, "ok").into_response());
+            written.lines().len()
+        };
+        for i in 0..Audit::DIFFERENT + 50 {
+            assert_eq!(push(format!("s{i}")), 1);
+        }
+        // Those that are known, and those that are not.
+        assert_eq!((push("s0".into()), push("load".into())), (0, 1));
+        assert_eq!(push("load".into()), 1);
+
+        // The limit is that of one certificate.
+        for i in 0..Audit::DIFFERENT + 50 {
+            viewer.path = format!("/tests/{i}/hold");
+            written.audit.record(&viewer, &FORBIDDEN.into_response());
+        }
+        let lines = written.lines();
+        assert_eq!(lines.len(), Audit::DIFFERENT + 1);
+        let line = &lines[Audit::DIFFERENT];
+        let serial = viewer.client.serial.as_ref().unwrap().to_string();
+        assert_eq!(
+            (&line["name"], &line["serial"]),
+            (&json!("v"), &json!(serial))
+        );
+        assert_eq!(
+            (&line["path"], &line["status"]),
+            (&json!(null), &json!(403))
+        );
+        let error = "one of more than 100 different refusals within 60 seconds";
+        assert_eq!(line["error"], error);
+        tokio::time::sleep(2 * Audit::PAUSE).await;
+        let lines = written.lines();
+        let counted = lines.iter().filter(|line| line["error"] == error);
+        // The first one has had a line, and this is the last one.
+        assert!(
+            counted.map(|line| &line["left_out"]).eq([&json!(48)]),
+            "{lines:?}"
+        );
+    }
+
+    /// Not even if nothing else comes.
+    #[test]
+    fn what_waits_is_written_at_the_end_of_the_program() {
+        let ca = Ca::new();
+        let asked = asked(&ca, "netanvil:viewer:v", Permission::SubmitTest);
+        let mut written = Written::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for _ in 0..5 {
+                written.audit.record(&asked, &FORBIDDEN.into_response());
+            }
+        });
+        assert_eq!(written.left_out(), [0]);
+        drop(runtime);
+        written.audit = Audit::default();
+        assert_eq!(written.left_out(), [3]);
+    }
+
+    /// The path and the name come from the client.
+    #[tokio::test]
+    async fn a_line_is_never_long() {
+        let ca = Ca::new();
+        let mut asked = asked(&ca, "netanvil:signal:s", Permission::PushSignal);
+        asked.path = format!("/tests/{}/signal", "\u{e4}".repeat(5000));
+        asked.test = Some("t".repeat(5000));
+        let about = axum::Extension(About::Signal("x".repeat(100_000)));
+        let event = asked.event(&(about, "ok").into_response());
+        for text in [event.path, event.test, event.signal] {
+            let text = text.unwrap();
+            assert!(
+                text.ends_with("...") && text.chars().count() == 203,
+                "{text}"
+            );
+        }
+        assert_eq!(shortened(&"x".repeat(200)), "x".repeat(200));
     }
 
     #[tokio::test]
@@ -439,22 +677,25 @@ mod tests {
         let ca = Ca::new();
         let asked = asked(&ca, "netanvil:submitter:ci", Permission::ControlOwnTests);
         let refused = Refused::new(FORBIDDEN, "not yours");
-        let mut line = serde_json::json!(asked.line(&refused.into_response(), 7));
+        let mut written = Written::new();
+        written.audit.record(&asked, &refused.into_response());
+        let mut line = written.lines().remove(0);
         assert!(line["time"].take().as_str().unwrap().ends_with('Z'));
         let serial = asked.client.serial.as_ref().unwrap().to_string();
-        let expected = serde_json::json!({
+        let expected = json!({
             "time": null,
+            "address": "127.0.0.1:1",
             "name": "ci",
             "kind": "submitter",
             "serial": serial,
-            "address": "127.0.0.1:1",
             "permission": "control_own_tests",
             "method": "PUT",
             "path": "/tests/t-1/hold",
             "test": "t-1",
+            "signal": null,
             "status": 403,
             "error": "not yours",
-            "left_out": 7,
+            "left_out": 0,
         });
         assert_eq!(line, expected);
     }
@@ -472,11 +713,8 @@ mod tests {
     async fn somebody_without_a_name_has_a_number() {
         let ca = Ca::new();
         let asked = asked(&ca, "https://example.com/", Permission::ReadTests);
-        let line = serde_json::json!(asked.line(&FORBIDDEN.into_response(), 0));
-        assert!(
-            line["name"].is_null() && line["serial"].is_string(),
-            "{line}"
-        );
+        let event = asked.event(&FORBIDDEN.into_response());
+        assert!(event.name.is_none() && event.serial.is_some(), "{event:?}");
     }
 
     /// Otherwise, each repetition would have a line of its own.

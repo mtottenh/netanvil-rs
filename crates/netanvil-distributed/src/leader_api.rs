@@ -17,8 +17,8 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    timestamp, AboutTest, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes,
-    Service, Who,
+    timestamp, About, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes, Service,
+    Who,
 };
 use netanvil_types::ControllerView;
 use utoipa::OpenApi;
@@ -137,7 +137,7 @@ async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
     JsonBody(spec): JsonBody<TestSpec>,
-) -> Result<(Extension<AboutTest>, Json<Value>), Refused> {
+) -> Result<(Extension<About>, Json<Value>), Refused> {
     let id = state.queue.enqueue(spec, &caller).map_err(|e| match e {
         EnqueueError::NotAllowed(refused) => refused,
         EnqueueError::Invalid(e) => Refused::invalid(format!("invalid spec: {e}")),
@@ -145,7 +145,7 @@ async fn create_test(
     })?;
     let info = state.queue.get_info(&id);
     let body = Json(json!({ "ok": true, "test": info }));
-    Ok((Extension(AboutTest(id.0)), body))
+    Ok((Extension(About::Test(id.0)), body))
 }
 
 async fn list_tests(
@@ -334,11 +334,11 @@ async fn put_signal(
     caller: Caller,
     Path(id): Path<String>,
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
-) -> Answer<ApiResponse> {
-    let id = TestId(id);
+) -> Result<(Extension<About>, Json<ApiResponse>), Refused> {
+    let (id, about) = (TestId(id), About::Signal(name.clone()));
     let sent = state.queue.send_signal(&id, name, value, &caller);
     sent.map_err(|e| not_sent(&state, &id, e))?;
-    Ok(Json(ApiResponse::success()))
+    Ok((Extension(about), Json(ApiResponse::success())))
 }
 
 async fn cancel_test(

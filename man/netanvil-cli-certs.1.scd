@@ -336,7 +336,7 @@ Otherwise there is an answer that says more. Its status is 400 without _https_, 
 403 if the certificate is good, but not for this.
 
 The log of the service says whom it has refused, and why, in the lines with _audit:_.
-There is at most one per minute for the same reason. With *RUST_LOG*=_debug_, it has
+There is at most one per minute that says the same. With *RUST_LOG*=_debug_, it has
 every connection that failed.
 
 # CERTIFICATES OF OTHER PROGRAMS

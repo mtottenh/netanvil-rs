@@ -110,6 +110,18 @@ async fn nobody_learns_who_is_in_the_list() {
     leader.log_in(start("ann", &ann)).await;
 }
 
+/// Whoever cannot prove anything does not even find out that there is no list.
+#[tokio::test]
+async fn the_proof_comes_before_the_list() {
+    let leader = Leader::new();
+    let good = start("ann", &SshKeyPair::ed25519());
+    let mut bad = good.clone();
+    bad.name = "bob".into();
+    is_refused(&leader.refusal(bad).await, "signature is wrong");
+    let failure = leader.refusal(good).await;
+    assert!(matches!(failure, Failure::Unavailable(_)), "{failure:?}");
+}
+
 /// The proof is for exactly this request on this connection.
 #[tokio::test]
 async fn a_proof_is_no_use_to_anybody_else() {

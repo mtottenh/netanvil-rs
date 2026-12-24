@@ -235,9 +235,11 @@ fn a_certificate_names_one_login() {
     };
     let (mark, login) = ("netanvil:operator:ann", login().to_string());
     let other = login.replace("0123", "4567");
-    let good = with(&[&login, mark, "https://example.com"]).unwrap();
+    // Something in another URI is not a login.
+    let link = format!("https://example.com/?{other}");
+    let good = with(&[&link, &login, mark]).unwrap();
     assert_eq!(good.login.unwrap().to_string(), login);
-    assert_eq!(with(&[mark]).unwrap().login, None);
+    assert_eq!(with(&[&link, mark]).unwrap().login, None);
     for (uris, reason) in [
         (&[mark, &login, &other][..], "more than one login"),
         (&[mark, &login, &login], "more than one login"),

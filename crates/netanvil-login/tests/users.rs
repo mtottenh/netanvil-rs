@@ -3,7 +3,7 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use common::*;
 use netanvil_certs::Error;
@@ -213,6 +213,7 @@ fn it_shows_what_has_changed_when() {
         (users.changed(), each)
     };
     let (first, second) = (Time::from(now()), Time::from(later));
+    assert_eq!(Time::from(now() + Duration::from_millis(500)), first);
     assert_eq!(changed(&leader), (first, vec![first, first]));
     let ids: Vec<_> = leader.users().iter().map(User::id).collect();
 

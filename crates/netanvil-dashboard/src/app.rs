@@ -225,6 +225,14 @@ impl App {
         self.moment()?.figures(&self.place)
     }
 
+    /// The rate that the controller has chosen before the one that is shown, unless
+    /// somebody has held it then.
+    pub fn wanted_before(&self) -> Option<f64> {
+        let before = &self.model.history.get(self.index()?.checked_sub(1)?)?.now;
+        let control = before.control.as_ref().filter(|_| before.held.is_none())?;
+        Some(control.wants)
+    }
+
     /// Whether this screen makes sense here.
     pub fn has(&self, screen: Screen) -> bool {
         match screen {

@@ -16,7 +16,7 @@
    p99 under 200 ms       112      200 ms ▆▆▆▆▆▆▆▆▆········   56%
  ► failures under 5%       13      5.0 %  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆  257%  holds it back
 
-   No increase for another 2 s, to see what the last change does.
+   That is more than allowed. If it lasts, the rate falls.
 
 
 

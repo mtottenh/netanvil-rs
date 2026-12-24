@@ -705,6 +705,7 @@ impl MadeUp {
             now,
             allowed: Some(allowed),
             is_goal: false,
+            is_lowest: false,
         };
         let failed = f.failed_by_target().map(|part| part * 100.0);
         let limits = vec![

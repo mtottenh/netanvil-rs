@@ -270,11 +270,12 @@ impl Page<'_> {
             text += ". Held by hand";
         } else if let Some(reason) = control.and_then(|control| control.held_back_by.as_ref()) {
             text += &format!(". Held back by {reason}");
-        } else if control.is_some_and(|control| {
-            let is_most = control.most.is_some_and(|most| control.wants >= most);
-            control.kind == ControllerType::Arbiter && !control.is_exploring && !is_most
-        }) {
-            text += ", and rising";
+        } else if let Some((now, before)) = control.map(|c| c.wants).zip(app.wanted_before()) {
+            // What the controller will do is not known, only what it has done.
+            let is_adaptive = control.is_some_and(|c| c.kind == ControllerType::Arbiter);
+            if is_adaptive && now > 1.001 * before {
+                text += ", and rising";
+            }
         }
         (word, text)
     }

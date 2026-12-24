@@ -14,6 +14,7 @@ use made_up::{MadeUp, TESTS};
 use netanvil_dashboard::{view, App, Key, Look};
 use netanvil_proto::live::*;
 use netanvil_proto::log::{Level, Line};
+use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
@@ -370,6 +371,108 @@ fn more_than_was_asked_for_is_not_ok() {
     assert_eq!(load(5.0, 9.0), " Load     ok     9 of 5 requests/s");
     let few = " Load     ok     20,400 of 20,000 requests/s";
     assert_eq!(load(20_000.0, 20_400.0), few);
+}
+
+/// The controller waits before it acts, so the view says what it has done, and does not
+/// promise what it only may do.
+#[test]
+fn what_the_controller_does_is_what_it_has_done() {
+    let says = |limit: Limit, wants: [f64; 2], change: &dyn Fn(&mut Control)| {
+        let mut app = with("fine", |now| {
+            now.control = Some(Control {
+                kind: ControllerType::Arbiter,
+                wants: wants[0],
+                least: Some(20.0),
+                most: Some(1000.0),
+                is_exploring: false,
+                limits: vec![limit.clone()],
+                held_back_by: Some("latency".into()),
+                no_increase_for: None,
+                steps: Vec::new(),
+            });
+        });
+        let mut now = app.now().unwrap().clone();
+        now.number += 1;
+        now.at += 1.0;
+        let control = now.control.as_mut().unwrap();
+        control.wants = wants[1];
+        change(control);
+        app.clock += Duration::from_secs(1);
+        app.model.push(now, app.clock);
+        let overview = text(&draw(&mut app, 100, 30));
+        let load = overview.lines().find(|line| line.starts_with(" Load "));
+        let rises = load.expect("the load").contains(", and rising");
+        assert_eq!(rises, wants[1] > wants[0], "{overview}");
+        keys(&mut app, "5");
+        let screen = text(&draw(&mut app, 100, 30));
+        let rest = screen
+            .lines()
+            .skip_while(|line| !line.contains(" latency "));
+        let said: Vec<_> = rest.skip(2).take(2).map(|l| l.trim().to_string()).collect();
+        said.join(" ").trim().to_string()
+    };
+    let latency = Limit {
+        name: "latency".into(),
+        metric: "p99 response time".into(),
+        unit: "ms".into(),
+        now: Some(52.0),
+        allowed: Some(50.0),
+        is_goal: false,
+        is_lowest: false,
+    };
+    let same = |_: &mut Control| ();
+    let over = says(latency.clone(), [133.1, 133.1], &same);
+    assert_eq!(
+        over,
+        "That is more than allowed. If it lasts, the rate falls."
+    );
+    let waits = |control: &mut Control| control.no_increase_for = Some(6.0);
+    let fell = says(latency.clone(), [133.1, 119.8], &waits);
+    let expected = "It has lowered the rate from 133 to 120/s. That is more than allowed. If it \
+                    lasts, the rate falls again.";
+    assert_eq!(fell, expected);
+    let lowest = says(latency.clone(), [20.0, 20.0], &same);
+    let expected = "That is more than allowed. The rate cannot get any lower.";
+    assert_eq!(lowest, expected);
+
+    let fine = Limit {
+        now: Some(20.0),
+        ..latency.clone()
+    };
+    let waiting = says(fine.clone(), [119.8, 119.8], &waits);
+    let expected = "No increase for another 6 s, to see what the last change does.";
+    assert_eq!(waiting, expected);
+    let free = |control: &mut Control| control.held_back_by = None;
+    let rose = says(fine.clone(), [119.8, 131.8], &free);
+    let expected = "It has raised the rate from 120 to 132/s. There is room under every limit.";
+    assert_eq!(rose, expected);
+    let silent = |control: &mut Control| {
+        control.held_back_by = Some("no request is answered".into());
+    };
+    let unanswered = says(fine, [119.8, 119.8], &silent);
+    let expected = "No request is answered. If it lasts, the rate falls.";
+    assert_eq!(unanswered, expected);
+
+    // Twice as much as has to be free.
+    let idle = Limit {
+        now: Some(40.0),
+        allowed: Some(20.0),
+        unit: String::new(),
+        is_lowest: true,
+        ..latency
+    };
+    let enough = says(idle.clone(), [100.0, 100.0], &free);
+    assert_eq!(enough, "There is room under every limit.");
+    let mut app = with("fine", |now| {
+        now.control.as_mut().unwrap().kind = ControllerType::Arbiter;
+        now.control.as_mut().unwrap().limits = vec![idle.clone()];
+    });
+    keys(&mut app, "5");
+    let screen = text(&draw(&mut app, 100, 30));
+    let row = screen.lines().find(|line| line.contains(" latency "));
+    let row: Vec<_> = row.unwrap().split_whitespace().collect();
+    assert_eq!(row[1..4], ["40", "from", "20"]);
+    assert_eq!(row.last(), Some(&"50%"));
 }
 
 #[test]

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use netanvil_metrics::WorkerWindow;
-use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef};
+use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef, SignalDirection};
 use netanvil_types::target::without_secrets;
 use netanvil_types::text::printable;
 use netanvil_types::{
@@ -396,6 +396,23 @@ pub struct Limit {
     /// The value is to be reached instead of avoided.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_goal: bool,
+    /// Low values are the bad ones, such as of the free capacity of a server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_lowest: bool,
+}
+
+impl Limit {
+    /// How much of what is allowed is used: above 1 is too much. `None` if it is not
+    /// known, and for a goal.
+    pub fn used(&self) -> Option<f64> {
+        let allowed = self.allowed.filter(|allowed| *allowed > 0.0)?;
+        let now = self.now.filter(|_| !self.is_goal)?;
+        Some(match self.is_lowest {
+            // Nothing left is far too little, but still a number.
+            true => allowed / now.max(allowed * 1e-3),
+            false => now / allowed,
+        })
+    }
 }
 
 // --- From the engine ----------------------------------------------------------------
@@ -962,6 +979,7 @@ impl Limit {
         let name = constraint["id"].as_str().unwrap_or("?").to_string();
         let state = &constraint["state"];
         let metric = metric_of(&name, rate);
+        let is_lowest = metric.is_some_and(is_bad_when_low);
         let (metric, unit, scale) = metric.map_or(("?".into(), "", 1.0), describe);
         let number = |name: &str| known(state[name].as_f64()? * scale);
         Self {
@@ -971,6 +989,7 @@ impl Limit {
             now: number("smoothed"),
             allowed: number("limit").or_else(|| number("target")),
             is_goal: state["target"].is_number(),
+            is_lowest,
         }
     }
 }
@@ -986,6 +1005,13 @@ fn metric_of<'a>(id: &str, rate: &'a RateConfig) -> Option<&'a MetricRef> {
         };
         (name == id).then_some(metric)
     })
+}
+
+fn is_bad_when_low(metric: &MetricRef) -> bool {
+    let MetricRef::External(signal) = metric else {
+        return false;
+    };
+    signal.direction == SignalDirection::LowerIsWorse
 }
 
 /// What a limit is about, its unit, and what to multiply its values with.
@@ -1250,6 +1276,8 @@ mod tests {
                 {"type": "Threshold", "id": "timeouts", "metric": "TimeoutFraction",
                  "threshold": 0.02},
                 {"type": "Setpoint", "id": "load", "metric": {"name": "cpu"}, "target": 70.0},
+                {"type": "Threshold", "id": "idle", "threshold": 20.0,
+                 "metric": {"name": "idle", "direction": "LowerIsWorse"}},
             ],
         }}))
         .unwrap();
@@ -1260,6 +1288,7 @@ mod tests {
                  "smoothed": 100.0}},
                 {"id": "timeouts", "class": "x", "state": {"severity": 0.0}},
                 {"id": "load", "class": "x", "state": {"target": 70.0, "smoothed": 35.5}},
+                {"id": "idle", "class": "x", "state": {"limit": 20.0, "smoothed": 50.0}},
                 {"id": "unheard of", "class": "x", "state": {"limit": 3.0}},
             ],
             "binding": "latency", "in_cooldown": true, "cooldown_remaining_secs": 4.5,
@@ -1280,9 +1309,16 @@ mod tests {
                 ("p99 response time", "ms", Some(100.0), Some(200.0), false),
                 ("requests that time out", "%", None, None, false),
                 ("cpu", "", Some(35.5), Some(70.0), true),
+                ("idle", "", Some(50.0), Some(20.0), false),
                 ("?", "", None, Some(3.0), false),
             ]
         );
+        // Of what is to stay above 20, 50 is more than enough. A goal has no limit.
+        let used: Vec<_> = control.limits.iter().map(Limit::used).collect();
+        assert_eq!(used, [Some(0.5), None, None, Some(0.4), None]);
+        let mut idle = control.limits[3].clone();
+        idle.now = Some(0.0);
+        assert_eq!(idle.used(), Some(1000.0));
     }
 
     #[test]
@@ -1334,6 +1370,7 @@ mod tests {
                     now: None,
                     allowed: None,
                     is_goal: true,
+                    is_lowest: true,
                 }],
                 held_back_by: Some(bad()),
                 no_increase_for: None,

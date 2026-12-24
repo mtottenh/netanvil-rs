@@ -1,6 +1,6 @@
 //! Who decides about the rate, and what holds it back.
 
-use netanvil_proto::live::{Control, Limit, Secs, Snapshot};
+use netanvil_proto::live::{Control, Limit, Phase, Snapshot};
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -10,17 +10,20 @@ use ratatui::widgets::Widget;
 
 use super::parts::*;
 use super::Page;
+use crate::findings::capital;
 use crate::fmt;
-
-/// How much of a limit is used, if it is one.
-fn used(limit: &Limit) -> Option<f64> {
-    let allowed = limit.allowed.filter(|allowed| *allowed > 0.0)?;
-    Some(limit.now? / allowed)
-}
 
 /// A value with few digits, whatever it measures.
 fn value(value: Option<f64>) -> String {
     fmt::ms(value)
+}
+
+fn allowed(limit: &Limit) -> String {
+    let allowed = value(limit.allowed);
+    match limit.is_lowest && limit.allowed.is_some() {
+        true => format!("from {allowed}"),
+        false => allowed,
+    }
 }
 
 impl Page<'_> {
@@ -144,11 +147,11 @@ impl Page<'_> {
         let mut lines = Vec::new();
         for limit in &control.limits {
             let holds = held_back_by == Some(&limit.name);
-            let used = used(limit).filter(|_| !limit.is_goal);
+            let used = limit.used();
             let cells = used.map_or(0.0, |used| (used.min(1.0) * bar as f64).round()) as usize;
             let style = if holds { look.warn() } else { look.good() };
             let name = if holds { look.bold() } else { Style::new() };
-            let (now, allowed) = (value(limit.now), value(limit.allowed));
+            let (now, allowed) = (value(limit.now), allowed(limit));
             let mut line = vec![
                 Span::styled(if holds { " ► " } else { "   " }, look.warn()),
                 Span::styled(pad(&limit.name, names), name),
@@ -169,32 +172,63 @@ impl Page<'_> {
         }
         lines.push(Line::default());
         lines.extend(self.held(now));
-        if now.held.is_none() {
-            let text = what_it_does(control, held_back_by);
-            lines.push(Line::from(format!("   {text}")));
+        if now.held.is_none() && matches!(now.phase, Phase::Warmup | Phase::Running) {
+            let text = what_it_does(control, self.app.wanted_before());
+            let text = text.into_iter().map(|text| format!("   {text}"));
+            lines.extend(text.map(Line::from));
         }
         self.lines(split(body, 1).1, buf, lines);
     }
 }
 
-fn what_it_does(control: &Control, held_back_by: Option<&str>) -> String {
-    let limit = |reason: &str| control.limits.iter().find(|limit| limit.name == reason);
-    let wait = control.no_increase_for.map(|secs: Secs| {
-        format!("No increase for another {secs:.0} s, to see what the last change does.")
+/// What the controller has just done, and what it waits for. It does not act at once:
+/// it waits whether trouble lasts, and after a change whether that helps. So this must
+/// not promise a change that only may come.
+fn what_it_does(control: &Control, before: Option<f64>) -> Vec<String> {
+    let rate = |rate| fmt::rate(rate, 9);
+    let now = control.wants;
+    // Less than that is not worth a line, and may come from rounding.
+    let changed = before.filter(|before| (now - before).abs() > 0.001 * before);
+    let fell = changed.is_some_and(|before| now < before);
+    let last = changed.map(|before| {
+        let what = if fell { "lowered" } else { "raised" };
+        format!(
+            "It has {what} the rate from {} to {}/s.",
+            rate(before),
+            rate(now)
+        )
     });
-    match (control.is_exploring, wait, held_back_by) {
-        (true, ..) => "It is looking for a rate to begin with.".into(),
-        (_, Some(wait), _) => wait,
-        (_, None, Some(reason)) => match limit(reason) {
-            Some(limit) if used(limit).is_some_and(|used| used > 1.0) => {
-                "That is more than allowed, so the rate falls.".into()
+
+    let reason = control.held_back_by.as_deref();
+    let limit = reason.and_then(|reason| control.limits.iter().find(|l| l.name == reason));
+    let is_over = |limit: &Limit| limit.used().is_some_and(|used| used > 1.0);
+    // Such as that no request is answered.
+    let other = reason.filter(|_| limit.is_none());
+    let next = if control.is_exploring {
+        "It is looking for a rate to begin with.".into()
+    } else if other.is_some() || control.limits.iter().any(is_over) {
+        let what = other.map_or("That is more than allowed.".into(), |other| {
+            format!("{}.", capital(other))
+        });
+        let next = match fell {
+            _ if control.least.is_some_and(|least| now <= least) => {
+                "The rate cannot get any lower."
             }
-            Some(_) => "The rate stays until there is more room under that limit.".into(),
-            None => format!("Held back by {reason}."),
-        },
-        (_, None, None) if control.most.is_some_and(|most| control.wants >= most) => {
-            "It is at the highest rate that is allowed.".into()
+            true => "If it lasts, the rate falls again.",
+            false => "If it lasts, the rate falls.",
+        };
+        format!("{what} {next}")
+    } else if let Some(secs) = control.no_increase_for {
+        format!("No increase for another {secs:.0} s, to see what the last change does.")
+    } else if let Some(limit) = limit {
+        match limit.is_goal {
+            true => "The rate follows that goal.".into(),
+            false => "The rate rises again when there is more room under that limit.".into(),
         }
-        (_, None, None) => "There is room under every limit, so the rate rises.".into(),
-    }
+    } else if control.most.is_some_and(|most| now >= most) {
+        "It is at the highest rate that is allowed.".into()
+    } else {
+        "There is room under every limit.".into()
+    };
+    last.into_iter().chain([next]).collect()
 }

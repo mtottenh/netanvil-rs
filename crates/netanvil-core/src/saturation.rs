@@ -207,6 +207,11 @@ impl SaturationDetector {
         self.recent.ticks.back().map_or(0.0, |(_, _, due)| *due)
     }
 
+    /// `now`, or the end of the test if that was earlier.
+    pub fn within_test(&self, now: Instant) -> Instant {
+        self.end.map_or(now, |end| end.min(now))
+    }
+
     /// Requests that the timer thread has dropped so far, not counting those of
     /// the warmup.
     pub fn dropped(&self, timer: &TimerStats) -> u64 {

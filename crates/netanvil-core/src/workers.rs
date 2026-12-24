@@ -14,6 +14,7 @@ use crate::timer_thread::TimerStats;
 
 /// What the workers did between two ticks.
 pub struct WorkersUpdate<'a> {
+    /// The time between them, without what comes after the end of the test.
     pub length: Duration,
     /// Requests that were due in this time, from the rate that was in force.
     pub due: f64,
@@ -88,10 +89,11 @@ impl WorkersWatch {
             for_workers += self.windows[worker].dropped;
         }
         if was_interested {
+            let end = saturation.within_test(now);
             let workers = 0..self.windows.len();
             let silent: Vec<_> = workers.map(|w| saturation.silence(w, now)).collect();
             self.observer.update(&WorkersUpdate {
-                length: now.saturating_duration_since(self.since),
+                length: end.saturating_duration_since(self.since),
                 due: saturation.due_in_last_tick(),
                 handed_out,
                 // Counted one after the other, so the sum can be ahead.
@@ -121,6 +123,7 @@ mod tests {
         /// Requests and drops by worker, those silent, and requests that were due,
         /// handed out and missed.
         told: Rc<RefCell<Vec<Told>>>,
+        lengths: Rc<RefCell<Vec<Duration>>>,
     }
 
     type Told = (Vec<u64>, Vec<u64>, Vec<bool>, (f64, u64, u64));
@@ -131,7 +134,7 @@ mod tests {
         }
 
         fn update(&mut self, update: &WorkersUpdate) {
-            assert_eq!(update.length, TICK);
+            self.lengths.borrow_mut().push(update.length);
             let workers = update.workers.iter();
             self.told.borrow_mut().push((
                 workers.clone().map(|w| w.counts.requests).collect(),
@@ -198,5 +201,24 @@ mod tests {
                 (vec![40, 0], vec![0, 0], vec![false, true], (100.0, 40, 0)),
             ]
         );
+        assert_eq!(*curious.lengths.borrow(), [TICK; 3]);
+    }
+
+    #[test]
+    fn the_last_interval_ends_with_the_test() {
+        let start = Instant::now();
+        let mut saturation = SaturationDetector::new(1, start, 3 * TICK / 2, TICK);
+        saturation.start(100.0);
+        let (timer, nothing) = (TimerStats::new(), AggregateMetrics::new());
+        let curious = Curious::default();
+        curious.is_interested.set(true);
+        let mut watch = WorkersWatch::new(Box::new(curious.clone()), 1, start);
+        for now in [start + TICK, start + 2 * TICK] {
+            saturation.tick(now, &nothing, &nothing, &timer, 100.0);
+            watch.tick(now, &saturation, &timer);
+        }
+        assert_eq!(*curious.lengths.borrow(), [TICK, TICK / 2]);
+        let due = curious.told.take().into_iter().map(|(.., (due, _, _))| due);
+        assert!(due.eq([100.0, 50.0]));
     }
 }

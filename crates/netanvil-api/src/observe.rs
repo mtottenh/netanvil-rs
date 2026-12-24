@@ -41,6 +41,22 @@ impl From<&WorkersUpdate<'_>> for Interval {
 }
 
 impl Interval {
+    /// The time that the reports of the workers are about, on average. They come a
+    /// little before the interval ends, so in the first one that is less than `length`.
+    pub fn covered(&self) -> Duration {
+        let reports = self.workers.iter().map(|worker| worker.worker_ns);
+        let reports: Vec<_> = reports.filter(|ns| *ns > 0).collect();
+        match reports.len() as u64 {
+            0 => self.length,
+            count => Duration::from_nanos(reports.iter().sum::<u64>() / count),
+        }
+    }
+
+    /// Requests per second that were due.
+    fn rate(&self) -> f64 {
+        self.due / self.length.as_secs_f64().max(1e-3)
+    }
+
     /// Add what happened after this.
     pub fn merge(&mut self, later: Self) {
         self.length += later.length;
@@ -70,6 +86,8 @@ pub struct Threads {
     ids: BTreeMap<Role, i32>,
     before: Option<Before>,
     in_flight: Vec<Option<u64>>,
+    /// Requests that each worker had in flight before the first look.
+    at_first: Option<u64>,
 }
 
 /// The totals at the last look.
@@ -117,7 +135,14 @@ impl Threads {
             ids: BTreeMap::new(),
             before: None,
             in_flight: Vec::new(),
+            at_first: None,
         }
+    }
+
+    /// The first interval begins together with the test.
+    pub fn from_the_beginning(mut self) -> Self {
+        self.at_first = Some(0);
+        self
     }
 
     /// What each thread did in this `interval`, which has just ended and has begun
@@ -130,7 +155,7 @@ impl Threads {
 
     fn look_at(&mut self, now: Instant, interval: &Interval, in_view: Option<Role>) -> Vec<Thread> {
         let workers = interval.workers.len();
-        self.in_flight.resize(workers, None);
+        self.in_flight.resize(workers, self.at_first);
         self.find(workers);
         let totals = Before {
             at: now,
@@ -246,8 +271,8 @@ impl Threads {
         match id {
             Some((role, _)) => format!("{role} of this test"),
             None if u.process == self.process => format!("{} of this process", u.thread_name),
-            None if u.program == u.thread_name => format!("{} (process {})", u.program, u.process),
-            None => format!("{}, {} (process {})", u.program, u.thread_name, u.process),
+            None if u.program == u.thread_name => format!("{} (pid {})", u.program, u.process),
+            None => format!("{}, {} (pid {})", u.program, u.thread_name, u.process),
         }
     }
 }
@@ -348,9 +373,12 @@ fn thread(role: Role, figures: Figures) -> Thread {
 
 fn worker_thread(interval: &Interval, worker: usize, in_flight: &mut Option<u64>) -> Thread {
     let window = &interval.workers[worker];
-    let asked = interval.due / interval.workers.len() as f64;
-    let asked = asked / interval.length.as_secs_f64().max(1e-3);
-    let figures = Figures::of_worker(window, interval.length, Some(asked), *in_flight);
+    let asked = interval.rate() / interval.workers.len() as f64;
+    let covered = match window.worker_ns {
+        0 => interval.length,
+        ns => Duration::from_nanos(ns),
+    };
+    let figures = Figures::of_worker(window, covered, Some(asked), *in_flight);
     if window.in_flight.is_some() {
         *in_flight = window.in_flight;
     }
@@ -369,7 +397,7 @@ fn timer(interval: &Interval) -> Thread {
         total: 0,
     };
     let figures = Figures {
-        asked: Some(rounded(interval.due / secs)),
+        asked: Some(rounded(interval.rate())),
         sent: Some(rounded(interval.handed_out as f64 / secs)),
         delays: (requests > 0).then(|| Delays {
             timer: rounded(waited as f64 / requests as f64 / 1e6),
@@ -623,14 +651,32 @@ mod tests {
         let users: Vec<_> = others.users.iter().map(|u| (&*u.name, u.part)).collect();
         assert_eq!(
             users,
-            [
-                ("postgres (process 91)", 0.25),
-                ("backup (process 92)", 0.05)
-            ]
+            [("postgres (pid 91)", 0.25), ("backup (pid 92)", 0.05)]
         );
         assert!(is_about(timer.time.unwrap().works, 0.1));
         // All of them do what they should.
         assert_eq!((timer.cause, first.cause, second.cause), (None, None, None));
+    }
+
+    #[test]
+    fn workers_report_before_their_first_interval_ends() {
+        let mut interval = on_time();
+        for worker in &mut interval.workers {
+            (worker.counts.requests, worker.worker_ns) = (87, 900_000_000);
+        }
+        assert_eq!(interval.covered(), Duration::from_millis(900));
+        let mut lab = Lab::new();
+        let [_, first, _] = lab.look(&interval);
+        assert_eq!(first.figures.sent, None, "nobody knows what was in flight");
+        lab.threads = lab.threads.from_the_beginning();
+        lab.threads.in_flight.clear();
+        let [_, first, _] = lab.look(&interval);
+        assert_eq!(first.figures.asked, Some(100.0));
+        // 87 have an outcome and 3 have not.
+        assert_eq!(first.figures.sent, Some(100.0));
+        // A silent worker has sent nothing, and says nothing about the others.
+        interval.workers[1] = WorkerWindow::default();
+        assert_eq!(interval.covered(), Duration::from_millis(900));
     }
 
     #[test]
@@ -734,10 +780,7 @@ mod tests {
         // The last look at the programs was not at the start of this interval.
         assert_eq!(next(&mut lab, 12, Some(Role::Worker(0))), []);
         let users = next(&mut lab, 13, Some(Role::Worker(0)));
-        assert_eq!(
-            (&*users[0].name, users[0].part),
-            ("tiny (process 91)", 0.01)
-        );
+        assert_eq!((&*users[0].name, users[0].part), ("tiny (pid 91)", 0.01));
     }
 
     #[test]

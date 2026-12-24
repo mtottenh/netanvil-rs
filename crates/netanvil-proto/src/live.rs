@@ -1,0 +1,1247 @@
+//! What a running test looks like to somebody who watches it.
+//!
+//! A dashboard shows tests of this machine, tests on many agents, and tests of a
+//! leader somewhere else. These types describe all of them, and travel between
+//! agents, leader and viewer. **This file is the only place that makes them from
+//! what the engine measures**, so a change of the names there ends here.
+//!
+//! `None` always means "unknown", never zero. Times without a unit in their name
+//! are in milliseconds if they are latencies, and otherwise in seconds.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use netanvil_metrics::WorkerWindow;
+use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef};
+use netanvil_types::text::printable;
+use netanvil_types::{
+    ClientSignal, ControllerType, ControllerView, Counts, MetricsSummary, RateConfig,
+    SaturationInfo, ServerSignal,
+};
+use serde::{Deserialize, Serialize};
+
+/// Seconds since the test began to send.
+pub type Secs = f64;
+
+// --- What is shown ---------------------------------------------------------------
+
+/// A test at one moment.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Greater than in every earlier one. There can be gaps.
+    pub number: u64,
+    pub at: Secs,
+    /// The time that the figures are about.
+    pub interval: Secs,
+    pub phase: Phase,
+    /// The rate at which somebody holds the test, whatever its controller wants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<f64>,
+    pub figures: Figures,
+    #[serde(default, skip_serializing_if = "Signals::is_empty")]
+    pub signals: Signals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Control>,
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Nothing is sent yet.
+    #[default]
+    Preparing,
+    Warmup,
+    Running,
+    /// Nothing is sent any more, but some requests are not answered yet.
+    Draining,
+    Finished,
+}
+
+/// What does not change with every snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct About {
+    /// How to call the test: its ID at a leader, or its target.
+    pub name: String,
+    /// Protocol and targets.
+    pub what: String,
+    /// How long it is going to send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned: Option<Secs>,
+    /// The first part of that, which does not count for the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<Secs>,
+    /// Whether it runs on agents. Otherwise there is one node, which is this
+    /// machine.
+    pub on_agents: bool,
+    /// More about the nodes, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nodes: BTreeMap<String, AboutNode>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AboutNode {
+    pub address: String,
+    /// What it said about its machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// An agent, or the only machine of a test.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub name: String,
+    pub state: State,
+    /// How old its latest report is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age: Option<Secs>,
+    /// Why it does not take part in the test any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub figures: Figures,
+    #[serde(default, skip_serializing_if = "Signals::is_empty")]
+    pub signals: Signals,
+    /// Its threads. If nobody looks at this node, only those in trouble.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<Thread>,
+    /// How busy each of its workers is, in percent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy: Vec<Option<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    #[default]
+    Preparing,
+    Running,
+    /// It waits for its last requests.
+    Draining,
+    Finished,
+    /// It does not answer any more.
+    Lost,
+    /// It could not run the test, or not to its end.
+    Failed,
+}
+
+/// The same figures for a test, a node and a thread.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Figures {
+    /// Requests per second that were due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<f64>,
+    /// Those that were sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<f64>,
+    /// Those with an outcome, whatever it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<f64>,
+    /// How long successful requests took, from the time at which they were due.
+    #[serde(default, skip_serializing_if = "Quantiles::is_unknown")]
+    pub response: Quantiles,
+    /// The same from their start. The difference is the time that they waited in the
+    /// client.
+    #[serde(default, skip_serializing_if = "Quantiles::is_unknown")]
+    pub service: Quantiles,
+    /// Part of the requests that started more than a millisecond late.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delays: Option<Delays>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight: Option<u64>,
+    /// `None` if there is no limit, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<Failures>,
+}
+
+/// Latencies in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quantiles {
+    pub p50: Option<f64>,
+    pub p90: Option<f64>,
+    pub p99: Option<f64>,
+}
+
+/// Where requests waited before they started, in milliseconds on average.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Delays {
+    /// For the timer thread, which hands them out.
+    pub timer: f64,
+    /// For a worker that was asleep or busy.
+    pub worker: f64,
+    /// For other requests in the worker, and to be generated.
+    pub tasks: f64,
+    /// The longest of all in this time.
+    pub longest: f64,
+}
+
+/// What became of a request without success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// The target answered with an error.
+    Rejected,
+    TimedOut,
+    NoConnection,
+    /// The exchange with the target failed half way.
+    Broken,
+    /// It failed in the client.
+    FailedHere,
+    /// Not sent, because the worker was too far behind to take it.
+    Dropped,
+    /// Not sent, because too many others were not answered yet.
+    NotSent,
+    /// The generator made no request.
+    NotGenerated,
+}
+
+impl Kind {
+    pub const ALL: [Self; 8] = [
+        Self::Rejected,
+        Self::TimedOut,
+        Self::NoConnection,
+        Self::Broken,
+        Self::FailedHere,
+        Self::Dropped,
+        Self::NotSent,
+        Self::NotGenerated,
+    ];
+
+    /// Whether the target has a part in it.
+    pub fn is_of_target(self) -> bool {
+        matches!(
+            self,
+            Self::Rejected | Self::TimedOut | Self::NoConnection | Self::Broken
+        )
+    }
+}
+
+/// Requests without success. What is missing did not happen.
+///
+/// Most of the time, there are none, or a few kinds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BTreeMap<Kind, Failed>", into = "BTreeMap<Kind, Failed>")]
+pub struct Failures(Vec<(Kind, Failed)>);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Failed {
+    pub per_sec: f64,
+    /// Since the end of the warm-up, as in the result. Not known for a thread.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub total: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Why the engine counts the target or the client as saturated.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signals {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target: Vec<ServerSignal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client: Vec<ClientSignal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Hands the requests to the workers.
+    Timer,
+    Worker(u16),
+}
+
+/// A thread of a test.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    pub role: Role,
+    /// The CPUs that it may use, such as `5` or `0-3,8`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    /// Whether that is only one, and nobody else in this test has it.
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<Time>,
+    /// Who else used its CPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others: Option<Others>,
+    /// How long it has not reported, if that is too long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<Secs>,
+    pub figures: Figures,
+    /// Why it is in trouble. `None` if it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+}
+
+/// How a thread spent the last interval, as parts of it. The rest was free.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Time {
+    pub works: f64,
+    /// Ready to run, but without a CPU.
+    pub waits: f64,
+}
+
+/// Who else used the CPUs of a thread, as parts of their time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Others {
+    /// Threads of this and other programs.
+    pub programs: f64,
+    pub interrupts: f64,
+    /// Given to other machines by the hypervisor.
+    pub stolen: f64,
+    /// The programs that used most of it, if that was looked at. Others may not be
+    /// visible from where the test runs, as in a container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<User>,
+    /// What shares a core with its CPU, and slows it down when it is busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling: Option<Sibling>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct User {
+    /// Such as `postgres (process 812)`, or `worker 2 of this test`.
+    pub name: String,
+    pub part: f64,
+}
+
+/// The other CPUs of a physical core.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sibling {
+    pub cpus: String,
+    pub busy: f64,
+}
+
+/// Why a thread is in trouble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// It is ready to run, but others have its CPU.
+    CpuTaken(By),
+    /// All its time is used up.
+    NoTimeLeft,
+    /// Requests wait for others in the same worker.
+    SlowTasks,
+    /// It does not report any more.
+    Silent,
+    Unclear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    Programs,
+    Interrupts,
+    Hypervisor,
+    /// The process has used up the CPU time that it may use, as in a container
+    /// with a limit.
+    Quota,
+    Unknown,
+}
+
+/// What the controller of the rate does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Control {
+    pub kind: ControllerType,
+    /// The rate that it wants, also while another one is held.
+    pub wants: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<f64>,
+    /// It is looking for a rate to begin with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_exploring: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<Limit>,
+    /// What holds the rate back: the name of a limit, or another reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back_by: Option<String>,
+    /// It does not raise the rate for so long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_increase_for: Option<Secs>,
+    /// The planned steps: when, and to which rate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<(Secs, f64)>,
+}
+
+/// A rule of an adaptive controller.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    pub name: String,
+    pub metric: String,
+    /// `ms`, `%`, or empty if it is not known.
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<f64>,
+    /// `None` as long as it follows from measurements that are still missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<f64>,
+    /// The value is to be reached instead of avoided.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_goal: bool,
+}
+
+// --- From the engine ----------------------------------------------------------------
+
+/// Numbers for people do not need more than six digits, and every other one would
+/// have to be sent.
+pub fn rounded(value: f64) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    // Powers of ten above 1 are exact, those below are not.
+    let digits = 5 - value.abs().log10().floor() as i32;
+    let scale = 10_f64.powi(digits.abs().min(300));
+    match digits >= 0 {
+        true => (value * scale).round() / scale,
+        false => (value / scale).round() * scale,
+    }
+}
+
+fn known(value: f64) -> Option<f64> {
+    value.is_finite().then(|| rounded(value.max(0.0)))
+}
+
+fn ms(ns: u64) -> f64 {
+    rounded(ns as f64 / 1e6)
+}
+
+fn mean_ms(sum_ns: u64, count: u64) -> f64 {
+    rounded(sum_ns as f64 / count.max(1) as f64 / 1e6)
+}
+
+/// What the engine measured in a while, for a test or a node.
+pub struct Measured<'a> {
+    pub length: Duration,
+    /// Requests that were due in this time.
+    pub due: Option<f64>,
+    /// What had an outcome in this time, and since the end of the warm-up.
+    pub counts: Counts,
+    pub totals: Counts,
+    /// Requests that were dropped since the end of the warm-up, because a worker
+    /// was too far behind.
+    pub dropped_total: u64,
+    /// Requests in flight at the beginning.
+    pub in_flight_before: Option<u64>,
+    pub window: &'a MetricsSummary,
+    pub saturation: &'a SaturationInfo,
+}
+
+/// How many requests were sent: those with an outcome that were, and those that
+/// are in flight now but were not before.
+fn sent(counts: &Counts, before: Option<u64>, now: Option<u64>) -> Option<u64> {
+    let started = counts.requests - counts.not_issued.min(counts.requests);
+    Some((started + now?).saturating_sub(before?))
+}
+
+fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u64)>) -> Failures {
+    let of = |counts: &Counts, dropped: u64, kind| match kind {
+        Kind::Rejected => counts.rejected,
+        Kind::TimedOut => counts.timeouts,
+        Kind::NoConnection => counts.not_connected,
+        Kind::Broken => counts.broken(),
+        Kind::FailedHere => counts.client_errors,
+        Kind::Dropped => dropped,
+        Kind::NotSent => counts.in_flight_drops,
+        Kind::NotGenerated => counts.generator_errors,
+    };
+    let all = Kind::ALL.into_iter().map(|kind| {
+        let failed = Failed {
+            per_sec: rounded(of(counts, dropped, kind) as f64 / secs),
+            total: totals.map_or(0, |(totals, dropped)| of(totals, dropped, kind)),
+        };
+        (kind, failed)
+    });
+    all.filter(|(_, failed)| *failed != Failed::default())
+        .collect()
+}
+
+impl Figures {
+    pub fn new(measured: &Measured) -> Self {
+        let (window, saturation) = (measured.window, measured.saturation);
+        let secs = measured.length.as_secs_f64().max(1e-3);
+        let per_sec = |count: f64| known(count / secs);
+        let sent = sent(
+            &measured.counts,
+            measured.in_flight_before,
+            window.in_flight,
+        );
+        // Without requests, the engine says zero.
+        let had_requests = window.total_requests > 0;
+        Self {
+            asked: measured.due.and_then(per_sec),
+            sent: sent.and_then(|sent| per_sec(sent as f64)),
+            done: per_sec(measured.counts.requests as f64),
+            response: Quantiles {
+                p50: window.latency_p50_ns.map(ms),
+                p90: window.latency_p90_ns.map(ms),
+                p99: window.latency_p99_ns.map(ms),
+            },
+            service: Quantiles {
+                p50: window.service_time_p50_ns.map(ms),
+                p90: window.service_time_p90_ns.map(ms),
+                p99: window.service_time_p99_ns.map(ms),
+            },
+            late: had_requests
+                .then_some(saturation.delayed_request_ratio)
+                .and_then(known),
+            delays: had_requests.then(|| Delays {
+                timer: ms(saturation.timer_delay_mean_ns),
+                worker: ms(saturation.worker_delay_mean_ns),
+                tasks: ms(saturation.task_delay_mean_ns),
+                longest: ms(saturation.scheduling_delay_max_ns),
+            }),
+            in_flight: window.in_flight,
+            in_flight_limit: limit(saturation.in_flight_capacity),
+            failed: Some(failures(
+                secs,
+                &measured.counts,
+                saturation.backpressure_drops,
+                Some((&measured.totals, measured.dropped_total)),
+            )),
+        }
+    }
+
+    /// The figures of one worker. It is `asked` for as many requests as the others.
+    pub fn of_worker(
+        window: &WorkerWindow,
+        length: Duration,
+        asked: Option<f64>,
+        in_flight_before: Option<u64>,
+    ) -> Self {
+        let secs = length.as_secs_f64().max(1e-3);
+        let per_sec = |count: f64| known(count / secs);
+        let counts = &window.counts;
+        let requests = counts.requests;
+        let sent = sent(counts, in_flight_before, window.in_flight);
+        Self {
+            asked: asked.and_then(known),
+            sent: sent.and_then(|sent| per_sec(sent as f64)),
+            done: per_sec(requests as f64),
+            response: Quantiles {
+                p99: window.response_p99_ns.map(ms),
+                ..Default::default()
+            },
+            service: Quantiles {
+                p99: window.service_p99_ns.map(ms),
+                ..Default::default()
+            },
+            late: (requests > 0).then(|| rounded(window.delayed as f64 / requests as f64)),
+            delays: (requests > 0).then(|| Delays {
+                timer: mean_ms(window.timer_delay_sum_ns, requests),
+                worker: mean_ms(window.worker_delay_sum_ns, requests),
+                tasks: mean_ms(window.task_delay_sum_ns, requests),
+                longest: ms(window.longest_delay_ns),
+            }),
+            in_flight: window.in_flight,
+            in_flight_limit: limit(window.in_flight_capacity),
+            failed: Some(failures(secs, counts, window.dropped, None)),
+        }
+    }
+
+    /// How many requests ended in this way.
+    pub fn failed(&self, kind: Kind) -> Option<Failed> {
+        Some(self.failed.as_ref()?.of(kind))
+    }
+
+    /// Part of the requests with an outcome that failed, and not in the client.
+    pub fn failed_by_target(&self) -> Option<f64> {
+        let done = self.done.filter(|done| *done > 0.0)?;
+        let failed = self.failed.as_ref()?;
+        let of_target = Kind::ALL.into_iter().filter(|kind| kind.is_of_target());
+        Some(of_target.map(|kind| failed.of(kind).per_sec).sum::<f64>() / done)
+    }
+
+    /// Part of the requests that were due that was sent.
+    pub fn achieved(&self) -> Option<f64> {
+        let asked = self.asked.filter(|asked| *asked > 0.0)?;
+        Some(self.sent? / asked)
+    }
+}
+
+impl Failures {
+    pub fn of(&self, kind: Kind) -> Failed {
+        let failed = self.0.iter().find(|(k, _)| *k == kind);
+        failed.map_or(Failed::default(), |(_, failed)| *failed)
+    }
+}
+
+impl FromIterator<(Kind, Failed)> for Failures {
+    fn from_iter<I: IntoIterator<Item = (Kind, Failed)>>(failed: I) -> Self {
+        Self(failed.into_iter().collect())
+    }
+}
+
+impl From<BTreeMap<Kind, Failed>> for Failures {
+    fn from(failed: BTreeMap<Kind, Failed>) -> Self {
+        failed.into_iter().collect()
+    }
+}
+
+impl From<Failures> for BTreeMap<Kind, Failed> {
+    fn from(failed: Failures) -> Self {
+        failed.0.into_iter().collect()
+    }
+}
+
+/// The engine says 0 if there is none.
+fn limit(capacity: u64) -> Option<u64> {
+    (capacity > 0).then_some(capacity)
+}
+
+impl Quantiles {
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Signals {
+    pub fn is_empty(&self) -> bool {
+        self.target.is_empty() && self.client.is_empty()
+    }
+}
+
+impl From<&SaturationInfo> for Signals {
+    fn from(info: &SaturationInfo) -> Self {
+        Self {
+            target: info.server_signals.clone(),
+            client: info.client_signals.clone(),
+        }
+    }
+}
+
+impl Role {
+    /// The thread that the engine gives this name.
+    pub fn of_thread(name: &str) -> Option<Self> {
+        match name.strip_prefix("netanvil-")? {
+            "timer" => Some(Self::Timer),
+            name => name.strip_prefix("io-")?.parse().ok().map(Self::Worker),
+        }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timer => f.write_str("timer"),
+            Self::Worker(number) => write!(f, "worker {number}"),
+        }
+    }
+}
+
+impl Node {
+    pub fn thread(&self, role: Role) -> Option<&Thread> {
+        self.threads.iter().find(|thread| thread.role == role)
+    }
+}
+
+impl Snapshot {
+    pub fn node(&self, name: &str) -> Option<&Node> {
+        self.nodes.iter().find(|node| node.name == name)
+    }
+
+    /// Take in what the controller says about itself. `rate` is the configuration of
+    /// the test: the controller does not say what its limits are about.
+    pub fn set_control(&mut self, view: &ControllerView, rate: &RateConfig) {
+        self.held = match view.held {
+            true => Some(rounded(view.held_rps.unwrap_or(view.info.current_rps))),
+            false => None,
+        };
+        self.control = Some(Control::new(view, rate));
+    }
+
+    /// Names, messages and numbers come from other machines. Make them fit for a
+    /// screen, whatever they are.
+    pub fn make_harmless(&mut self) {
+        bound(&mut self.at, LONGEST);
+        bound(&mut self.interval, LONGEST);
+        self.held.iter_mut().for_each(|rate| bound(rate, MOST));
+        self.figures.make_harmless();
+        self.nodes.iter_mut().for_each(Node::make_harmless);
+        if let Some(control) = &mut self.control {
+            control.make_harmless();
+        }
+    }
+}
+
+/// No number of requests, milliseconds or bytes is greater than this.
+const MOST: f64 = 1e15;
+/// Seconds: more than 100 years.
+const LONGEST: f64 = 4e9;
+/// Longer names do not help anybody.
+const MAX_NAME: usize = 200;
+
+fn bound(value: &mut f64, most: f64) {
+    // JSON has no others, so nothing real is lost.
+    *value = if value.is_finite() {
+        value.clamp(0.0, most)
+    } else {
+        0.0
+    };
+}
+
+fn clean(text: &mut String) {
+    if let std::borrow::Cow::Owned(changed) = printable(text) {
+        *text = changed;
+    }
+    if text.len() > MAX_NAME {
+        *text = text.chars().take(MAX_NAME).chain(['…']).collect();
+    }
+}
+
+impl Node {
+    pub fn make_harmless(&mut self) {
+        clean(&mut self.name);
+        self.age.iter_mut().for_each(|age| bound(age, LONGEST));
+        // This one may be longer than a name: people have to read all of it.
+        if let Some(error) = &mut self.error {
+            *error = printable(error).into_owned();
+        }
+        self.figures.make_harmless();
+        self.threads.truncate(usize::from(u16::MAX));
+        self.busy.truncate(usize::from(u16::MAX));
+        self.threads.iter_mut().for_each(Thread::make_harmless);
+    }
+}
+
+impl Thread {
+    pub fn make_harmless(&mut self) {
+        self.cpus.iter_mut().for_each(clean);
+        self.silent.iter_mut().for_each(|secs| bound(secs, LONGEST));
+        self.figures.make_harmless();
+        if let Some(time) = &mut self.time {
+            bound(&mut time.works, 1.0);
+            bound(&mut time.waits, 1.0);
+        }
+        if let Some(others) = &mut self.others {
+            bound(&mut others.programs, 1.0);
+            bound(&mut others.interrupts, 1.0);
+            bound(&mut others.stolen, 1.0);
+            others.users.truncate(20);
+            for user in &mut others.users {
+                clean(&mut user.name);
+                bound(&mut user.part, 1.0);
+            }
+            if let Some(sibling) = &mut others.sibling {
+                clean(&mut sibling.cpus);
+                bound(&mut sibling.busy, 1.0);
+            }
+        }
+    }
+}
+
+impl Figures {
+    fn make_harmless(&mut self) {
+        let rates = [&mut self.asked, &mut self.sent, &mut self.done];
+        let quantiles = [&mut self.response, &mut self.service];
+        let quantiles = quantiles.into_iter();
+        let latencies = quantiles.flat_map(|q| [&mut q.p50, &mut q.p90, &mut q.p99]);
+        for value in rates.into_iter().chain(latencies).flatten() {
+            bound(value, MOST);
+        }
+        self.late.iter_mut().for_each(|part| bound(part, 1.0));
+        if let Some(d) = &mut self.delays {
+            for delay in [&mut d.timer, &mut d.worker, &mut d.tasks, &mut d.longest] {
+                bound(delay, MOST);
+            }
+        }
+        for (_, failed) in self.failed.iter_mut().flat_map(|failed| &mut failed.0) {
+            bound(&mut failed.per_sec, MOST);
+        }
+    }
+}
+
+impl About {
+    /// As for [`Snapshot::make_harmless`].
+    pub fn make_harmless(&mut self) {
+        clean(&mut self.name);
+        clean(&mut self.what);
+        self.planned
+            .iter_mut()
+            .for_each(|secs| bound(secs, LONGEST));
+        self.warmup.iter_mut().for_each(|secs| bound(secs, LONGEST));
+        let nodes = std::mem::take(&mut self.nodes).into_iter();
+        let nodes = nodes.map(|(mut name, mut about)| {
+            clean(&mut name);
+            clean(&mut about.address);
+            for note in &mut about.notes {
+                *note = printable(note).into_owned();
+            }
+            (name, about)
+        });
+        self.nodes = nodes.collect();
+    }
+}
+
+impl Control {
+    fn make_harmless(&mut self) {
+        bound(&mut self.wants, MOST);
+        let times = self.no_increase_for.iter_mut();
+        times.for_each(|secs| bound(secs, LONGEST));
+        for value in [&mut self.least, &mut self.most].into_iter().flatten() {
+            bound(value, MOST);
+        }
+        self.held_back_by.iter_mut().for_each(clean);
+        self.limits.truncate(100);
+        for limit in &mut self.limits {
+            clean(&mut limit.name);
+            clean(&mut limit.metric);
+            clean(&mut limit.unit);
+            for value in [&mut limit.now, &mut limit.allowed].into_iter().flatten() {
+                bound(value, MOST);
+            }
+        }
+        self.steps.truncate(10_000);
+        for (at, rate) in &mut self.steps {
+            bound(at, LONGEST);
+            bound(rate, MOST);
+        }
+    }
+
+    fn new(view: &ControllerView, rate: &RateConfig) -> Self {
+        let params = &view.info.params;
+        let number = |name: &str| params[name].as_f64().and_then(known);
+        let limits = params["constraints"].as_array().into_iter().flatten();
+        let steps = params["steps"].as_array().into_iter().flatten();
+        Self {
+            kind: view.info.controller_type,
+            wants: rounded(view.info.current_rps),
+            least: number("min_rps"),
+            most: number("max_rps"),
+            is_exploring: params["phase"] == "warmup",
+            limits: limits.map(|limit| Limit::new(limit, rate)).collect(),
+            held_back_by: params["binding"].as_str().map(|name| match name {
+                "no-completions" => "no request is answered".into(),
+                name => name.into(),
+            }),
+            no_increase_for: number("cooldown_remaining_secs").filter(|secs| *secs > 0.0),
+            steps: steps
+                .filter_map(|step| Some((step["offset_secs"].as_f64()?, step["rps"].as_f64()?)))
+                .collect(),
+        }
+    }
+}
+
+impl Limit {
+    fn new(constraint: &serde_json::Value, rate: &RateConfig) -> Self {
+        let name = constraint["id"].as_str().unwrap_or("?").to_string();
+        let state = &constraint["state"];
+        let metric = metric_of(&name, rate);
+        let (metric, unit, scale) = metric.map_or(("?".into(), "", 1.0), describe);
+        let number = |name: &str| known(state[name].as_f64()? * scale);
+        Self {
+            name,
+            metric,
+            unit: unit.into(),
+            now: number("smoothed"),
+            allowed: number("limit").or_else(|| number("target")),
+            is_goal: state["target"].is_number(),
+        }
+    }
+}
+
+fn metric_of<'a>(id: &str, rate: &'a RateConfig) -> Option<&'a MetricRef> {
+    let RateConfig::Adaptive { constraints, .. } = rate else {
+        return None;
+    };
+    constraints.iter().find_map(|constraint| {
+        let (name, metric) = match constraint {
+            ConstraintConfig::Threshold(c) => (&c.id, &c.metric),
+            ConstraintConfig::Setpoint(c) => (&c.id, &c.metric),
+        };
+        (name == id).then_some(metric)
+    })
+}
+
+/// What a limit is about, its unit, and what to multiply its values with.
+fn describe(metric: &MetricRef) -> (String, &'static str, f64) {
+    let (name, unit, scale) = match metric {
+        MetricRef::External(signal) => return (signal.name.clone(), "", 1.0),
+        MetricRef::Internal(metric) => match metric {
+            InternalMetric::LatencyP50 => ("p50 response time", "ms", 1.0),
+            InternalMetric::LatencyP90 => ("p90 response time", "ms", 1.0),
+            InternalMetric::LatencyP99 => ("p99 response time", "ms", 1.0),
+            InternalMetric::ErrorRate => ("requests that fail", "%", 1.0),
+            InternalMetric::ThroughputSend => ("data sent", "Mbit/s", 1.0),
+            InternalMetric::ThroughputRecv => ("data received", "Mbit/s", 1.0),
+            // The configuration has parts of 1.
+            InternalMetric::TimeoutFraction => ("requests that time out", "%", 100.0),
+            InternalMetric::InFlightDropFraction => ("not sent, too many waiting", "%", 100.0),
+        },
+    };
+    (name.into(), unit, scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn seconds(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    /// 2 s in which 300 requests were due.
+    fn figures(window: &MetricsSummary, saturation: &SaturationInfo, counts: Counts) -> Figures {
+        Figures::new(&Measured {
+            length: seconds(2),
+            due: Some(300.0),
+            counts,
+            totals: Counts {
+                rejected: 70,
+                timeouts: 9,
+                errors: 79,
+                requests: 5_000,
+                ..Default::default()
+            },
+            dropped_total: 0,
+            in_flight_before: Some(10),
+            window,
+            saturation,
+        })
+    }
+
+    #[test]
+    fn what_was_not_measured_is_unknown() {
+        let empty = figures(
+            &MetricsSummary::default(),
+            &SaturationInfo::default(),
+            Counts::default(),
+        );
+        assert_eq!((empty.asked, empty.done), (Some(150.0), Some(0.0)));
+        // No worker has said how many are in flight.
+        assert_eq!((empty.sent, empty.in_flight), (None, None));
+        assert_eq!((empty.late, empty.delays), (None, None));
+        assert!(empty.response.is_unknown() && empty.service.is_unknown());
+        assert_eq!(
+            (empty.in_flight_limit, empty.failed_by_target()),
+            (None, None)
+        );
+        assert_eq!(empty.achieved(), None);
+        let nothing = Figures::default();
+        assert_eq!(nothing.failed(Kind::Rejected), None);
+    }
+
+    #[test]
+    fn a_slow_target_does_not_make_the_load_look_lower() {
+        let window = MetricsSummary {
+            total_requests: 100,
+            in_flight: Some(214),
+            latency_p99_ns: Some(1_234_567_890),
+            service_time_p99_ns: Some(20_000_000),
+            ..Default::default()
+        };
+        let saturation = SaturationInfo {
+            delayed_request_ratio: 0.25,
+            worker_delay_mean_ns: 1_500_000,
+            scheduling_delay_max_ns: 9_000_000,
+            in_flight_capacity: 4096,
+            backpressure_drops: 6,
+            ..Default::default()
+        };
+        let counts = Counts {
+            requests: 100,
+            errors: 34,
+            rejected: 20,
+            timeouts: 10,
+            client_errors: 4,
+            not_issued: 4,
+            ..Default::default()
+        };
+        let figures = figures(&window, &saturation, counts);
+        // 96 were sent and have an outcome, and 204 more wait for one.
+        assert_eq!((figures.sent, figures.done), (Some(150.0), Some(50.0)));
+        assert_eq!(figures.achieved(), Some(1.0));
+        assert_eq!(figures.response.p99, Some(1234.57));
+        assert_eq!(figures.service.p99, Some(20.0));
+        assert_eq!(figures.late, Some(0.25));
+        let delays = figures.delays.unwrap();
+        assert_eq!((delays.worker, delays.longest), (1.5, 9.0));
+        assert_eq!(figures.in_flight_limit, Some(4096));
+
+        let failed = |kind| {
+            let failed = figures.failed(kind).unwrap();
+            (failed.per_sec, failed.total)
+        };
+        assert_eq!(failed(Kind::Rejected), (10.0, 70));
+        assert_eq!(failed(Kind::TimedOut), (5.0, 9));
+        assert_eq!(failed(Kind::Dropped), (3.0, 0));
+        assert_eq!(failed(Kind::Broken), (0.0, 0));
+        assert_eq!(figures.failed_by_target(), Some(0.3));
+    }
+
+    #[test]
+    fn a_worker_has_the_same_figures() {
+        let mut window = WorkerWindow::default();
+        window.counts.requests = 50;
+        window.dropped = 4;
+        window.task_delay_sum_ns = 100_000_000;
+        window.delayed = 25;
+        window.response_p99_ns = Some(7_000_000);
+        window.in_flight = Some(3);
+        let figures = Figures::of_worker(&window, seconds(2), Some(26.0), Some(1));
+        assert_eq!((figures.asked, figures.sent), (Some(26.0), Some(26.0)));
+        assert_eq!((figures.late, figures.response.p99), (Some(0.5), Some(7.0)));
+        assert_eq!(figures.delays.unwrap().tasks, 2.0);
+        let dropped = figures.failed(Kind::Dropped).unwrap();
+        assert_eq!((dropped.per_sec, dropped.total), (2.0, 0));
+        let silent = Figures::of_worker(&WorkerWindow::default(), seconds(2), None, None);
+        assert_eq!(
+            (silent.late, silent.sent, silent.done),
+            (None, None, Some(0.0))
+        );
+    }
+
+    #[test]
+    fn numbers_have_six_digits() {
+        for (value, expected) in [
+            (0.0, 0.0),
+            (1234.56789, 1234.57),
+            (0.000123456789, 0.000123457),
+            (98_765_432.1, 98_765_400.0),
+            (-1.23456789, -1.23457),
+            (f64::INFINITY, f64::INFINITY),
+        ] {
+            assert_eq!(rounded(value), expected, "{value}");
+        }
+        for extreme in [f64::MAX, f64::MIN_POSITIVE, 5e-324] {
+            assert!(rounded(extreme).is_finite(), "{extreme}");
+        }
+        assert_eq!(known(f64::NAN), None);
+        assert_eq!(known(-1.0), Some(0.0));
+    }
+
+    fn view(kind: ControllerType, params: serde_json::Value) -> ControllerView {
+        ControllerView {
+            info: netanvil_types::ControllerInfo {
+                controller_type: kind,
+                current_rps: 1000.0,
+                editable_actions: vec![],
+                params,
+            },
+            held: false,
+            held_rps: None,
+        }
+    }
+
+    #[test]
+    fn limits_say_what_they_are_about() {
+        let rate: RateConfig = serde_json::from_value(json!({"Adaptive": {
+            "bounds": {"min_rps": 10.0, "max_rps": 5000.0},
+            "constraints": [
+                {"type": "Threshold", "id": "latency", "metric": "LatencyP99", "threshold": 200.0},
+                {"type": "Threshold", "id": "timeouts", "metric": "TimeoutFraction",
+                 "threshold": 0.02},
+                {"type": "Setpoint", "id": "load", "metric": {"name": "cpu"}, "target": 70.0},
+            ],
+        }}))
+        .unwrap();
+        let params = json!({
+            "phase": "warmup", "min_rps": 10.0, "max_rps": 5000.0,
+            "constraints": [
+                {"id": "latency", "class": "x", "state": {"severity": 0.5, "limit": 200.0,
+                 "smoothed": 100.0}},
+                {"id": "timeouts", "class": "x", "state": {"severity": 0.0}},
+                {"id": "load", "class": "x", "state": {"target": 70.0, "smoothed": 35.5}},
+                {"id": "unheard of", "class": "x", "state": {"limit": 3.0}},
+            ],
+            "binding": "latency", "in_cooldown": true, "cooldown_remaining_secs": 4.5,
+        });
+        let mut snapshot = Snapshot::default();
+        snapshot.set_control(&view(ControllerType::Arbiter, params), &rate);
+        let control = snapshot.control.unwrap();
+        assert_eq!((control.least, control.most), (Some(10.0), Some(5000.0)));
+        assert_eq!(control.held_back_by.as_deref(), Some("latency"));
+        assert_eq!(control.no_increase_for, Some(4.5));
+        assert!(control.is_exploring);
+        let limits: Vec<_> = control
+            .limits
+            .iter()
+            .map(|l| (&*l.metric, &*l.unit, l.now, l.allowed, l.is_goal))
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                ("p99 response time", "ms", Some(100.0), Some(200.0), false),
+                ("requests that time out", "%", None, None, false),
+                ("cpu", "", Some(35.5), Some(70.0), true),
+                ("?", "", None, Some(3.0), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_rate_is_not_that_of_the_controller() {
+        let fixed = RateConfig::Static { rps: 1000.0 };
+        let mut view = view(ControllerType::Static, json!({"rps": 1000.0}));
+        view.held = true;
+        view.held_rps = Some(0.0);
+        let mut snapshot = Snapshot::default();
+        snapshot.set_control(&view, &fixed);
+        assert_eq!(snapshot.held, Some(0.0));
+        assert_eq!(snapshot.control.as_ref().unwrap().wants, 1000.0);
+        view.held = false;
+        snapshot.set_control(&view, &fixed);
+        assert_eq!(snapshot.held, None);
+    }
+
+    #[test]
+    fn threads_are_known_by_their_names() {
+        assert_eq!(Role::of_thread("netanvil-timer"), Some(Role::Timer));
+        assert_eq!(Role::of_thread("netanvil-io-12"), Some(Role::Worker(12)));
+        for other in ["netanvil-io-", "netanvil-api", "tokio", ""] {
+            assert_eq!(Role::of_thread(other), None, "{other}");
+        }
+        assert_eq!(Role::Worker(3).to_string(), "worker 3");
+    }
+
+    /// A snapshot with something in each field.
+    fn full() -> Snapshot {
+        let figures = Figures {
+            asked: Some(1.0),
+            failed: Some([(Kind::NotSent, Failed::default())].into_iter().collect()),
+            ..Default::default()
+        };
+        let bad = || "a\x1b[2J".to_string();
+        Snapshot {
+            held: Some(0.0),
+            signals: Signals {
+                target: vec![ServerSignal::Errors],
+                client: vec![ClientSignal::LateStarts],
+            },
+            control: Some(Control {
+                kind: ControllerType::Step,
+                wants: 1.0,
+                least: None,
+                most: None,
+                is_exploring: false,
+                limits: vec![Limit {
+                    name: bad(),
+                    metric: bad(),
+                    unit: bad(),
+                    now: None,
+                    allowed: None,
+                    is_goal: true,
+                }],
+                held_back_by: Some(bad()),
+                no_increase_for: None,
+                steps: vec![(1.0, 2.0)],
+            }),
+            nodes: vec![Node {
+                name: bad(),
+                state: State::Lost,
+                error: Some(bad()),
+                figures: figures.clone(),
+                busy: vec![Some(3), None],
+                threads: vec![Thread {
+                    role: Role::Worker(1),
+                    cpus: Some(bad()),
+                    is_pinned: true,
+                    time: Some(Time::default()),
+                    others: Some(Others {
+                        users: vec![User {
+                            name: bad(),
+                            part: 0.5,
+                        }],
+                        sibling: Some(Sibling {
+                            cpus: bad(),
+                            busy: 0.5,
+                        }),
+                        ..Default::default()
+                    }),
+                    silent: Some(3.0),
+                    figures: figures.clone(),
+                    cause: Some(Cause::CpuTaken(By::Quota)),
+                }],
+                ..Default::default()
+            }],
+            figures,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_snapshot_survives_the_journey() {
+        let sent = full();
+        let json = serde_json::to_string(&sent).unwrap();
+        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), sent);
+        // An older release leaves out what it does not know.
+        let old = json!({
+            "number": 1, "at": 2.0, "interval": 3.0, "phase": "running", "figures": {}, "nodes": [],
+        });
+        let old: Snapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            (old.phase, old.figures),
+            (Phase::Running, Figures::default())
+        );
+    }
+
+    #[test]
+    fn no_number_is_beyond_all_bounds() {
+        let mut snapshot = full();
+        let node = &mut snapshot.nodes[0];
+        node.figures.done = Some(f64::MAX);
+        node.figures.late = Some(-3.0);
+        node.figures.response.p90 = Some(f64::INFINITY);
+        node.threads[0].time = Some(Time {
+            works: 1e18,
+            waits: f64::NAN,
+        });
+        let user = User {
+            name: "ä".repeat(1_000),
+            part: 7.0,
+        };
+        node.threads[0].others.as_mut().unwrap().users = vec![user; 100];
+        snapshot.make_harmless();
+        let node = &snapshot.nodes[0];
+        assert_eq!(node.figures.done, Some(1e15));
+        assert_eq!(
+            (node.figures.late, node.figures.response.p90),
+            (Some(0.0), Some(0.0))
+        );
+        let time = node.threads[0].time.unwrap();
+        assert_eq!((time.works, time.waits), (1.0, 0.0));
+        let users = &node.threads[0].others.as_ref().unwrap().users;
+        assert_eq!((users.len(), users[0].part), (20, 1.0));
+        assert_eq!(users[0].name.chars().count(), 201);
+    }
+
+    #[test]
+    fn nothing_from_elsewhere_controls_the_terminal() {
+        let mut snapshot = full();
+        snapshot.make_harmless();
+        let mut about = About {
+            name: "\x07".into(),
+            what: "\u{202e}".into(),
+            nodes: [(
+                "\r".into(),
+                AboutNode {
+                    address: "\x1b".into(),
+                    notes: vec!["\n".into()],
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        about.make_harmless();
+        let shown = format!("{snapshot:?} {about:?}");
+        // Debug output escapes such characters, and then has one backslash less.
+        for raw in [
+            "\"a\\u{1b}[2J\"",
+            "\"\\u{7}\"",
+            "\"\\r\"",
+            "\"\\n\"",
+            "\"\\u{1b}\"",
+        ] {
+            assert!(!shown.contains(raw), "{raw} in {shown}");
+        }
+        assert_eq!(shown.matches("a\\\\u{1b}[2J").count(), 9, "{shown}");
+    }
+}

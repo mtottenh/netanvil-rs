@@ -16,6 +16,9 @@ pub const AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
 pub const LEADER_START_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub mod cluster;
+pub mod history;
+pub mod live;
+pub mod log;
 pub mod messages;
 
 pub use messages::{

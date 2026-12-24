@@ -1,0 +1,24 @@
+ checkout-soak                           HELD at 999T/s  4:13 of 10:00  0 s old
+ ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
+─ What failed ──── per second─ of all─── in total─ seen by──────────────────────
+▶ rejected               990T    100%      18447P all 12 agents
+  timed out              990T    100%      18447P all 12 agents
+  no connection          990T    100%      18447P all 12 agents
+  broken                 990T    100%      18447P all 12 agents
+  failed here            990T    100%      18447P all 12 agents
+  dropped, busy          990T    100%      18447P all 12 agents
+  not sent, limit        990T    100%      18447P all 12 agents
+  not generated          990T    100%      18447P all 12 agents
+  The target answered with an error.
+─ rejected, per second ──── last 0:32 ─  ─ By agent, most first ─── per second ─
+ 1.2P ┤                                   lg-01         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤                               ▃   lg-02         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤                               █   lg-03         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤                               █   lg-04         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+ 600T ┤                               █   lg-05         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤                               █   lg-06         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤                               █   lg-07         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤                               █   lg-08         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█   lg-09         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+ ↑↓ choose  Esc back  l log  r release  p pause  s stop  ? help  q leave

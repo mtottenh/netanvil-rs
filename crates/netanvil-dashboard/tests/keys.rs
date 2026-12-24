@@ -1,0 +1,385 @@
+//! What the keys do, on made-up tests.
+
+mod made_up;
+
+use std::time::Duration;
+
+use made_up::MadeUp;
+use netanvil_dashboard::app::{matches, Item, Question, Screen};
+use netanvil_dashboard::model::Place;
+use netanvil_dashboard::{Action, App, Command, Key};
+use netanvil_proto::live::{Kind, Phase, Role};
+use netanvil_proto::log::Level;
+
+fn app(which: &str) -> App {
+    MadeUp::at_its_point(which).1
+}
+
+/// Press these keys, with time to read before each.
+fn press(app: &mut App, keys: &str) -> Vec<Action> {
+    let mut actions = Vec::new();
+    for key in keys.split_whitespace() {
+        let key = match key {
+            "enter" => Key::Enter,
+            "esc" => Key::Esc,
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "tab" => Key::Tab,
+            "backtab" => Key::BackTab,
+            "home" => Key::Home,
+            "end" => Key::End,
+            "pagedown" => Key::PageDown,
+            "backspace" => Key::Backspace,
+            "space" => Key::Char(' '),
+            key => {
+                let mut chars = key.chars();
+                let key = chars.next().unwrap();
+                assert_eq!(chars.next(), None, "{keys}");
+                Key::Char(key)
+            }
+        };
+        app.clock += Duration::from_secs(1);
+        actions.extend(app.key(key));
+    }
+    actions
+}
+
+fn node(name: &str) -> Place {
+    Place::Node(name.into())
+}
+
+fn worker(name: &str, number: u16) -> Place {
+    Place::Thread(name.into(), Role::Worker(number))
+}
+
+#[test]
+fn enter_goes_to_the_trouble_and_escape_comes_back() {
+    let mut app = app("worker");
+    assert_eq!(press(&mut app, "enter"), []);
+    assert_eq!(app.place, worker("lg-07", 3));
+    press(&mut app, "l");
+    assert_eq!((app.screen, &app.place), (Screen::Log, &worker("lg-07", 3)));
+    press(&mut app, "esc");
+    assert_eq!(app.screen, Screen::Overview);
+    press(&mut app, "esc");
+    // Where it came from is chosen, to go on with the next one.
+    assert_eq!(app.place, node("lg-07"));
+    assert_eq!(app.current(), Some(Item::Member(worker("lg-07", 3))));
+    press(&mut app, "esc");
+    assert_eq!(app.place, Place::Test);
+    assert_eq!(app.current(), Some(Item::Member(node("lg-07"))));
+    // Escape never closes the view.
+    assert_eq!(press(&mut app, "esc esc esc"), []);
+    assert_eq!(press(&mut app, "q"), [Action::Leave]);
+}
+
+#[test]
+fn a_test_on_one_machine_has_no_level_above_it() {
+    let mut app = app("machine");
+    let top = node("this machine");
+    assert_eq!(app.place, top);
+    press(&mut app, "2 enter");
+    assert_eq!(app.place, worker("this machine", 0));
+    press(&mut app, "esc esc esc esc");
+    assert_eq!(app.place, top);
+    assert!(app.has(Screen::Control));
+}
+
+#[test]
+fn screens_belong_to_places() {
+    let mut app = app("worker");
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        press(&mut app, "tab");
+        seen.push(app.screen);
+    }
+    let all = [
+        Screen::Members,
+        Screen::Latency,
+        Screen::Failures,
+        Screen::Control,
+        Screen::Log,
+        Screen::Overview,
+    ];
+    assert_eq!(seen, all);
+    press(&mut app, "backtab");
+    assert_eq!(app.screen, Screen::Log);
+    // Who changes to another agent stays on the screen.
+    press(&mut app, "1 enter esc 3 ]");
+    assert_eq!((&app.place, app.screen), (&node("lg-08"), Screen::Latency));
+    press(&mut app, "[ [");
+    assert_eq!(app.place, node("lg-06"));
+    // There is one controller, so an agent has no such screen.
+    press(&mut app, "5");
+    assert_eq!(app.screen, Screen::Latency);
+}
+
+#[test]
+fn members_are_found_and_sorted() {
+    let mut app = app("agents");
+    press(&mut app, "2");
+    let first = |app: &App| match app.items().first() {
+        Some(Item::Member(place)) => place.name(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first(&app), "lg-11");
+    // By name, the lowest rate, the latest, the highest p99.
+    let mut order = Vec::new();
+    for _ in 0..5 {
+        press(&mut app, "o");
+        order.push(first(&app));
+    }
+    assert_eq!(order, ["lg-01", "lg-05", "lg-05", "lg-05", "lg-11"]);
+    press(&mut app, "/ s t u c k");
+    assert!(app.typing);
+    // Keys are text now, also those that would change the test.
+    assert_eq!(press(&mut app, "backspace k enter"), []);
+    assert_eq!(app.items(), [Item::Member(node("lg-21"))]);
+    press(&mut app, "enter");
+    assert_eq!(app.place, node("lg-21"));
+    press(&mut app, "esc 2 esc");
+    assert_eq!(app.filter, "");
+    assert_eq!((app.screen, app.items().len()), (Screen::Members, 24));
+}
+
+#[test]
+fn the_log_is_searched_and_leads_to_a_thread() {
+    let mut app = app("worker");
+    press(&mut app, "6");
+    assert_eq!(app.current(), None);
+    let all = app.rows().len();
+    press(&mut app, "/ d r o p p e d space ! 5 : 1 1 enter");
+    assert_eq!(app.log_filter, "dropped !5:11");
+    let rows = app.rows();
+    assert_eq!(rows.len(), 6, "of {all}");
+    assert!(rows.iter().all(|row| row.lines == 1));
+    // The end is followed until a line is chosen.
+    assert_eq!(app.current(), None);
+    press(&mut app, "up");
+    assert_eq!(app.current(), Some(Item::Line(rows[5].line)));
+    press(&mut app, "down");
+    assert_eq!(app.current(), None);
+    // The timer thread wrote it, but it is about a worker.
+    press(&mut app, "up enter");
+    assert_eq!(app.place, worker("lg-07", 3));
+}
+
+#[test]
+fn lines_that_say_the_same_take_one_row() {
+    let mut app = app("worker");
+    press(&mut app, "6 / s t a r t i n g enter home");
+    let rows = app.rows();
+    let many = rows.iter().find(|row| row.lines == 96).expect("96 workers");
+    assert_eq!((many.nodes.len(), many.threads.len()), (12, 8));
+    // Enter shows each of them, f folds them again.
+    let count = |app: &App| app.rows().len();
+    let folded = count(&app);
+    while app.current() != Some(Item::Line(many.line)) {
+        press(&mut app, "down");
+    }
+    press(&mut app, "enter");
+    assert_eq!(count(&app), 96 + 12);
+    assert_eq!(app.place, Place::Test);
+    press(&mut app, "f");
+    assert_eq!(count(&app), folded);
+}
+
+#[test]
+fn the_log_of_a_place_has_what_was_said_there() {
+    let mut app = app("agents");
+    press(&mut app, "enter l");
+    assert_eq!(app.place, node("lg-11"));
+    let text = |app: &App| -> Vec<String> {
+        let rows = app.rows();
+        let lines = rows.iter().map(|row| app.model.line(row.line).unwrap());
+        lines.map(|line| line.text.clone()).collect()
+    };
+    // Also what the leader said about it.
+    let said = text(&app).join("\n");
+    assert!(said.contains("trying again node=lg-11"), "{said}");
+    assert!(said.contains("preparing a test"), "{said}");
+    assert!(!said.contains("coordinator tick"), "{said}");
+    press(&mut app, "d");
+    assert!(text(&app).join("\n").contains("coordinator tick"));
+    press(&mut app, "w");
+    assert_eq!(app.level, Level::Warn);
+    assert!(app
+        .rows()
+        .iter()
+        .all(|row| { app.model.line(row.line).unwrap().level <= Level::Warn }));
+}
+
+#[test]
+fn going_back_in_time() {
+    let mut app = app("worker");
+    let number = |app: &App| app.now().unwrap().number;
+    assert_eq!(number(&app), 252);
+    // To where the first problem begins, and to the second before.
+    press(&mut app, "b");
+    assert_eq!(number(&app), 171);
+    assert_eq!(app.problems().len(), 1);
+    press(&mut app, "left");
+    assert_eq!((number(&app), app.problems().len()), (170, 0));
+    press(&mut app, "right right");
+    assert_eq!(number(&app), 172);
+    // The log ends there, too.
+    press(&mut app, "6");
+    let last = app.rows().last().map(|row| row.line).unwrap();
+    assert!(app.model.line(last).unwrap().at < 173.0);
+    // It stands still while the test goes on, and escape goes back to now.
+    let mut test = MadeUp::new("worker", app.clock);
+    let mut other = test.app(260);
+    other.back = Some(172);
+    assert_eq!(number(&other), 172);
+    press(&mut other, "esc");
+    assert_eq!(number(&other), 260);
+    press(&mut app, "space");
+    assert_eq!(number(&app), 252);
+}
+
+#[test]
+fn nothing_changes_without_an_answer() {
+    let hold = |rate| Action::Tell(vec![Command::Hold(rate)]);
+    let mut app = app("fine");
+    // Any other key is a no, also Enter.
+    for keys in ["p n", "p enter", "s esc", "S space", "s s"] {
+        assert_eq!(press(&mut app, keys), [], "{keys}");
+        assert_eq!(app.question, None, "{keys}");
+    }
+    assert_eq!(press(&mut app, "p y"), [hold(0.0)]);
+    assert_eq!(press(&mut app, "h 5 0 0 enter"), [hold(500.0)]);
+    assert_eq!(press(&mut app, "h 1 2 , 5 k enter"), [hold(125_000.0)]);
+    assert_eq!(press(&mut app, "h enter"), []);
+    assert_eq!(app.question, Some(Question::Hold(String::new())));
+    assert_eq!(press(&mut app, ". enter x"), []);
+    assert_eq!(app.question, None);
+    let stop = |command| [Action::Tell(vec![command])];
+    assert_eq!(press(&mut app, "s y"), stop(Command::Stop));
+    assert_eq!(press(&mut app, "S y"), stop(Command::StopNow));
+}
+
+/// Whoever types a command in the wrong window does not answer questions.
+#[test]
+fn an_answer_that_comes_too_fast_is_none() {
+    let mut app = app("fine");
+    for c in "systemctl stop py".chars() {
+        app.clock += Duration::from_millis(60);
+        assert_eq!(app.key(Key::Char(c)), None, "{c}");
+    }
+    let mut app = self::app("fine");
+    app.key(Key::Char('s'));
+    app.key(Key::Char('y'));
+    // The question is still there.
+    assert_eq!(app.question, Some(Question::Stop));
+    app.clock += Duration::from_millis(300);
+    assert!(app.key(Key::Char('y')).is_some());
+    // But no digit of a rate is lost.
+    let mut app = self::app("fine");
+    "h500"
+        .chars()
+        .for_each(|c| assert_eq!(app.key(Key::Char(c)), None));
+    let hold = Action::Tell(vec![Command::Hold(500.0)]);
+    assert_eq!(app.key(Key::Enter), Some(hold));
+}
+
+/// A pause ends with what was there before it.
+#[test]
+fn going_on_after_a_pause() {
+    let tell = |app: &mut App, test: &mut MadeUp, keys: &str| {
+        let mut told = Vec::new();
+        for action in press(app, keys) {
+            let Action::Tell(commands) = action else {
+                panic!("{keys}")
+            };
+            commands.iter().for_each(|command| test.apply(*command));
+            told.extend(commands);
+        }
+        (0..3).for_each(|_| test.step(app));
+        told
+    };
+    // A fixed rate, and one that is held.
+    let (mut test, mut app) = MadeUp::at_its_point("fine");
+    assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(0.0)]);
+    assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Release]);
+    assert_eq!(
+        tell(&mut app, &mut test, "h 7 0 0 0 enter"),
+        [Command::Hold(7000.0)]
+    );
+    assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(0.0)]);
+    assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(7000.0)]);
+    assert_eq!(tell(&mut app, &mut test, "r y"), [Command::Release]);
+
+    // An adaptive one would begin again with its lowest rate, so it gets the last.
+    let (mut test, mut app) = MadeUp::at_its_point("target");
+    let wants = app.latest().unwrap().control.as_ref().unwrap().wants;
+    assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(0.0)]);
+    assert_eq!(
+        tell(&mut app, &mut test, "p y"),
+        [Command::Hold(wants), Command::Release]
+    );
+    // Also if somebody else has paused it.
+    test.apply(Command::Hold(0.0));
+    (0..3).for_each(|_| test.step(&mut app));
+    let told = tell(&mut app, &mut test, "p y");
+    assert!(
+        matches!(told[..], [Command::Hold(rate), Command::Release] if rate > 1_000.0),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn keys_that_are_not_allowed_do_nothing_and_say_so() {
+    let mut app = app("fine");
+    app.may_change = false;
+    for key in ["p", "h", "r", "s", "S"] {
+        assert_eq!(press(&mut app, key), []);
+        assert_eq!(app.question, None);
+        assert!(app.notice.take().unwrap().contains("certificate"));
+    }
+}
+
+#[test]
+fn a_test_that_ends_takes_only_the_last_command() {
+    let (mut test, mut app) = MadeUp::at_its_point("fine");
+    test.apply(Command::Stop);
+    test.step(&mut app);
+    assert_eq!(app.latest().unwrap().phase, Phase::Draining);
+    assert_eq!(press(&mut app, "p"), []);
+    assert_eq!(app.question, None);
+    assert_eq!(
+        press(&mut app, "S y"),
+        [Action::Tell(vec![Command::StopNow])]
+    );
+    (0..4).for_each(|_| test.step(&mut app));
+    assert_eq!(press(&mut app, "S y"), []);
+}
+
+#[test]
+fn pasted_text_is_text() {
+    let mut app = app("fine");
+    app.paste("sy\nSy\n");
+    assert_eq!((app.question.clone(), app.filter.as_str()), (None, ""));
+    press(&mut app, "2 /");
+    app.paste("lg-0\x1b1\n");
+    assert_eq!(app.filter, "lg-01");
+}
+
+#[test]
+fn a_kind_of_failure_is_chosen_for_its_chart() {
+    let mut app = app("target");
+    press(&mut app, "4 down");
+    assert_eq!(app.current(), Some(Item::Kind(Kind::TimedOut)));
+    press(&mut app, "end enter");
+    assert_eq!(app.current(), Some(Item::Kind(Kind::NotGenerated)));
+    assert_eq!(app.screen, Screen::Failures);
+}
+
+#[test]
+fn a_filter_wants_all_words_and_none_with_a_mark() {
+    assert!(matches("LG-07 worker 3 LATE", "late lg-07"));
+    assert!(!matches("lg-07 worker 3 LATE", "late lg-08"));
+    assert!(!matches("lg-07 worker 3 LATE", "lg !late"));
+    assert!(matches("lg-07", "  ! "));
+}

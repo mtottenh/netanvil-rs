@@ -1,0 +1,955 @@
+//! From figures to an answer: what is wrong, where, and why.
+//!
+//! The same trouble in many places is one problem of what they have in common. If
+//! most threads of an agent are late, that is about the agent. If most agents are,
+//! it is about the test.
+//!
+//! The limits are those of the engine, which says in `signals` what it counts as
+//! saturation, so that the view and the result of a test agree.
+
+use netanvil_proto::history::History;
+use netanvil_proto::live::{
+    About, By, Cause, Figures, Kind, Node, Role, Secs, Snapshot, State, Thread,
+};
+use netanvil_types::{ClientSignal, ServerSignal};
+
+use crate::fmt;
+use crate::model::{workers, Moment, Place};
+
+/// How something is, worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Word {
+    Lost,
+    Stuck,
+    Fails,
+    Slow,
+    Late,
+    Low,
+    /// Not a trouble, but it may explain one.
+    Note,
+    Unknown,
+    Ok,
+}
+
+impl Word {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Lost => "LOST",
+            Self::Stuck => "STUCK",
+            Self::Fails => "FAILS",
+            Self::Slow => "SLOW",
+            Self::Late => "LATE",
+            Self::Low => "LOW",
+            Self::Note => "note",
+            Self::Unknown => "?",
+            Self::Ok => "ok",
+        }
+    }
+
+    pub fn is_trouble(self) -> bool {
+        self < Self::Note
+    }
+}
+
+/// What is not as it should be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Side {
+    Load,
+    Target,
+    Client,
+}
+
+/// What tells one problem from another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topic {
+    pub place: Place,
+    pub side: Side,
+    pub word: Word,
+    /// Empty unless it is a note, as there can be several.
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub topic: Topic,
+    /// Short, for a list.
+    pub text: String,
+    /// What it means and what helps.
+    pub advice: String,
+    pub since: Secs,
+    /// It is part of a problem of the whole test, so it is only shown where it is.
+    pub is_part: bool,
+}
+
+impl Problem {
+    fn new(
+        place: &Place,
+        side: Side,
+        word: Word,
+        text: impl Into<String>,
+        advice: impl Into<String>,
+    ) -> Self {
+        let topic = Topic {
+            place: place.clone(),
+            side,
+            word,
+            note: String::new(),
+        };
+        Self {
+            topic,
+            text: text.into(),
+            advice: advice.into(),
+            since: 0.0,
+            is_part: false,
+        }
+    }
+
+    pub fn place(&self) -> &Place {
+        &self.topic.place
+    }
+
+    pub fn word(&self) -> Word {
+        self.topic.word
+    }
+}
+
+const LATE: f64 = 0.10;
+const FAILING: f64 = 0.05;
+const TOO_LOW: f64 = 0.99;
+/// A target that answers fewer requests than are sent falls behind. A single
+/// interval with fewer answers says little.
+const ANSWERED: f64 = 0.90;
+const BEHIND_FOR: usize = 3;
+
+// --- Threads ------------------------------------------------------------------------
+
+pub fn word_of_thread(thread: &Thread) -> Word {
+    let has_reported = match thread.role {
+        Role::Timer => thread.figures.sent.is_some(),
+        Role::Worker(_) => thread.figures.in_flight.is_some(),
+    };
+    match thread.cause {
+        Some(Cause::Silent) => Word::Stuck,
+        Some(_) => Word::Late,
+        None if has_reported => Word::Ok,
+        None => Word::Unknown,
+    }
+}
+
+/// `CPU 5`, or `CPUs 0-3`.
+pub fn cpus_of(thread: &Thread) -> String {
+    match thread.cpus.as_deref() {
+        None => "a CPU".into(),
+        Some(cpus) if cpus.contains(|c: char| !c.is_ascii_digit()) => format!("CPUs {cpus}"),
+        Some(cpu) => format!("CPU {cpu}"),
+    }
+}
+
+/// What to do about somebody who takes the CPU of a thread.
+fn against(by: By, thread: &Thread) -> String {
+    let cpus = cpus_of(thread);
+    let users = thread.others.as_ref().map_or(&[][..], |o| &o.users);
+    match (by, users) {
+        (By::Programs, []) => format!(
+            "Other threads or programs use it. Keep them off {cpus}, or give the test other CPUs \
+             with --cpu-layout."
+        ),
+        (By::Programs, [first, ..]) if first.name.ends_with(" of this test") => format!(
+            "The {} takes {} of it. Each thread of a test needs a CPU of its own: use fewer \
+             workers (--cores), or say with --cpu-layout who runs where.",
+            first.name,
+            fmt::part(first.part)
+        ),
+        (By::Programs, [first, ..]) => format!(
+            "{} takes {} of it. Keep others off {cpus}, or give the test other CPUs with \
+             --cpu-layout.",
+            capital(&first.name),
+            fmt::part(first.part)
+        ),
+        (By::Interrupts, _) => format!(
+            "Interrupts of devices take it. Move them to other CPUs than {cpus} \
+             (/proc/irq/N/smp_affinity_list)."
+        ),
+        (By::Hypervisor, _) => "The hypervisor gives it to other machines meanwhile. Use a \
+                                machine with CPUs of its own."
+            .into(),
+        (By::Quota, _) => "This process may use only so much CPU time, as in a container with a \
+                           limit, and has used it up. Raise that limit, or lower the rate."
+            .into(),
+        (By::Unknown, _) => "Something uses it that cannot be seen from here.".into(),
+    }
+}
+
+/// What is wrong with a thread, and what helps.
+fn describe(cause: Cause, thread: &Thread) -> (String, String) {
+    let time = thread.time.unwrap_or_default();
+    let cpus = cpus_of(thread);
+    let is_timer = thread.role == Role::Timer;
+    let others = thread.others.as_ref();
+    match cause {
+        Cause::CpuTaken(By::Quota) => (
+            "had to stop: its CPU time is used up".into(),
+            against(By::Quota, thread),
+        ),
+        // The thread itself does not notice these.
+        Cause::CpuTaken(by @ (By::Interrupts | By::Hypervisor)) if time.waits < 0.05 => {
+            let (who, part) = match by {
+                By::Interrupts => ("interrupts", others.map_or(0.0, |o| o.interrupts)),
+                _ => ("the hypervisor", others.map_or(0.0, |o| o.stolen)),
+            };
+            let text = format!("{who} took {} of {cpus}", fmt::part(part));
+            (text, against(by, thread))
+        }
+        Cause::CpuTaken(by) => {
+            let waits = fmt::part(time.waits);
+            let who = others.and_then(|others| others.users.first());
+            let who = who.filter(|_| by == By::Programs);
+            let who = who.map_or(String::new(), |user| format!(": {}", user.name));
+            (
+                format!("waits {waits} of the time for {cpus}{who}"),
+                format!(
+                    "It was ready to run, but had to wait for {cpus}. {}",
+                    against(by, thread)
+                ),
+            )
+        }
+        Cause::NoTimeLeft if is_timer => (
+            format!("has no time left, works {}", fmt::part(time.works)),
+            "One thread hands out all requests, and cannot do more on this CPU. Use more agents, \
+             or a lower rate."
+                .into(),
+        ),
+        Cause::NoTimeLeft => (
+            format!("has no time left, works {}", fmt::part(time.works)),
+            "Its CPU does nothing else and is not fast enough for its part of the load. Use more \
+             workers (--cores) or more agents, or make the requests cheaper to generate."
+                .into(),
+        ),
+        Cause::SlowTasks => {
+            let wait = fmt::ms(thread.figures.delays.map(|delays| delays.tasks));
+            (
+                format!("requests wait {wait} ms for each other"),
+                format!(
+                    "Its requests wait {wait} ms on average for others in the same worker, while \
+                     its CPU has time left. Most likely a plugin takes long for each request."
+                ),
+            )
+        }
+        Cause::Silent => (
+            format!(
+                "has not reported for {}",
+                seconds(thread.silent.unwrap_or_default())
+            ),
+            "It should report twice in each interval. Most likely a call of a plugin has not \
+             returned. Until it does, this worker sends nothing."
+                .into(),
+        ),
+        Cause::Unclear => (
+            match is_timer {
+                true => "hands out requests late".into(),
+                false => "starts requests late".into(),
+            },
+            "Neither its own work nor other programs explain it, so the reason is not known."
+                .into(),
+        ),
+    }
+}
+
+fn seconds(secs: Secs) -> String {
+    match secs {
+        secs if secs < 120.0 => format!("{secs:.0} s"),
+        secs => fmt::clock(secs),
+    }
+}
+
+pub fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).collect()
+}
+
+/// What is wrong with a thread, without the time since when.
+pub fn of_thread(node: &str, thread: &Thread) -> Option<Problem> {
+    let (text, advice) = describe(thread.cause?, thread);
+    let place = Place::Thread(node.to_string(), thread.role);
+    let word = word_of_thread(thread);
+    Some(Problem::new(&place, Side::Client, word, text, advice))
+}
+
+// --- Nodes --------------------------------------------------------------------------
+
+/// What an agent is in trouble with that has most of its workers in the same.
+fn common(node: &Node, here: &Place, on_agents: bool) -> Option<Problem> {
+    let all = workers(node).count();
+    let causes: Vec<_> = workers(node).filter_map(|t| Some((t, t.cause?))).collect();
+    let kind = std::mem::discriminant::<Cause>;
+    let same = |one: &Cause| causes.iter().filter(|(_, c)| kind(c) == kind(one)).count();
+    let mut all_causes = causes.iter();
+    let (first, cause) = all_causes.find(|(_, cause)| all > 1 && same(cause) * 2 > all)?;
+    let of = format!("{} of {all} workers", same(cause));
+    let (text, advice) = describe(*cause, first);
+    let (text, advice) = match cause {
+        Cause::NoTimeLeft => (
+            format!("{of} have no time left"),
+            match on_agents {
+                true => {
+                    "The load is too high for this machine. Give it more cores or a smaller \
+                         share, or add agents."
+                }
+                false => {
+                    "The load is too high for these workers. Use more of them (--cores), a \
+                          lower rate, or several machines (netanvil-cli leader)."
+                }
+            }
+            .into(),
+        ),
+        Cause::SlowTasks => (
+            format!("in {of}, requests wait for each other"),
+            "Requests wait for others in the same worker, while the CPUs have time left. Most \
+             likely a plugin takes long for each request."
+                .into(),
+        ),
+        Cause::Silent => (format!("{of} do not report"), advice),
+        Cause::CpuTaken(By::Quota) => {
+            (format!("{of} had to stop: the CPU time is used up"), advice)
+        }
+        Cause::CpuTaken(_) => (
+            format!("{of} wait for their CPUs"),
+            format!("One of them, {}, {text}. {advice}", first.role),
+        ),
+        Cause::Unclear => (format!("{of} start requests late"), advice),
+    };
+    let word = word_of_thread(first);
+    Some(Problem::new(here, Side::Client, word, text, advice))
+}
+
+/// The most frequent failure that the target has a part in.
+fn main_failure(figures: &Figures) -> Kind {
+    let of_target = Kind::ALL.into_iter().filter(|kind| kind.is_of_target());
+    let rate = |kind: &Kind| figures.failed(*kind).map_or(0.0, |failed| failed.per_sec);
+    let most = of_target.max_by(|a, b| rate(a).total_cmp(&rate(b)));
+    most.unwrap_or(Kind::Rejected)
+}
+
+pub fn name_of(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Rejected => "rejected",
+        Kind::TimedOut => "timed out",
+        Kind::NoConnection => "no connection",
+        Kind::Broken => "broken",
+        Kind::FailedHere => "failed here",
+        Kind::Dropped => "dropped, busy",
+        Kind::NotSent => "not sent, limit",
+        Kind::NotGenerated => "not generated",
+    }
+}
+
+pub fn meaning_of(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Rejected => "The target answered with an error.",
+        Kind::TimedOut => "The target did not answer in time.",
+        Kind::NoConnection => "There was no connection to the target.",
+        Kind::Broken => "The exchange with the target failed half way.",
+        Kind::FailedHere => "It failed in this client; the target is not involved.",
+        Kind::Dropped => "Not sent: the client was too far behind to take it.",
+        Kind::NotSent => "Not sent: too many others are still unanswered.",
+        Kind::NotGenerated => "The generator or plugin made no request.",
+    }
+}
+
+/// Whether less was sent than asked for, beyond what chance explains.
+pub fn is_low(figures: &Figures, interval: Secs) -> bool {
+    let (Some(asked), Some(sent)) = (figures.asked, figures.sent) else {
+        return false;
+    };
+    let (due, sent) = (asked * interval, sent * interval);
+    sent + 3.0 * due.sqrt() + 1.0 < TOO_LOW * due
+}
+
+fn is_behind(figures: &Figures) -> bool {
+    let (Some(sent), Some(done)) = (figures.sent, figures.done) else {
+        return false;
+    };
+    sent > 0.0 && done < ANSWERED * sent
+}
+
+/// What the figures and the engine say about a node or the whole test.
+struct Seen<'a> {
+    place: &'a Place,
+    figures: &'a Figures,
+    interval: Secs,
+    target: &'a [ServerSignal],
+    client: &'a [ClientSignal],
+    was_behind: bool,
+}
+
+impl Seen<'_> {
+    fn problem(&self, side: Side, word: Word, text: String, advice: &str) -> Problem {
+        Problem::new(self.place, side, word, text, advice)
+    }
+
+    fn fails(&self) -> Option<Problem> {
+        let failed = self.figures.failed_by_target();
+        let failed = failed.filter(|part| *part > FAILING)?;
+        let kind = main_failure(self.figures);
+        let of = |kind| self.figures.failed(kind).unwrap_or_default().per_sec;
+        let of_target = Kind::ALL.into_iter().filter(|kind| kind.is_of_target());
+        let mostly = match of(kind) < 0.99 * of_target.map(of).sum::<f64>() {
+            true => ", mostly",
+            false => ":",
+        };
+        let (failed, name) = (fmt::part(failed), name_of(kind));
+        let text = format!("{failed} of the requests{mostly} {name}");
+        Some(self.problem(Side::Target, Word::Fails, text, meaning_of(kind)))
+    }
+
+    fn fails_here(&self) -> Option<Problem> {
+        if self.client.contains(&ClientSignal::Errors) {
+            let failed = |kind| self.figures.failed(kind);
+            let of = |kind| failed(kind).map_or(0.0, |failed| failed.per_sec);
+            let kind = match of(Kind::NotGenerated) > of(Kind::FailedHere) {
+                true => Kind::NotGenerated,
+                false => Kind::FailedHere,
+            };
+            let text = format!("requests fail in the client: {}", name_of(kind));
+            let advice = format!("{} The log may say why.", meaning_of(kind));
+            return Some(self.problem(Side::Client, Word::Fails, text, &advice));
+        }
+        let too_few = self.client.contains(&ClientSignal::TooFewConnections);
+        too_few.then(|| {
+            self.problem(
+                Side::Client,
+                Word::Fails,
+                "too few connections for the requests that wait".into(),
+                "The target is slow or does not answer, or --max-connections is too low for the \
+                 rate.",
+            )
+        })
+    }
+
+    fn slow(&self) -> Option<Problem> {
+        let f = self.figures;
+        let waiting = f.in_flight.map(|n| fmt::count(n as f64));
+        let waiting = waiting.unwrap_or(fmt::UNKNOWN.into());
+        let (text, advice) = if self.target.contains(&ServerSignal::NoResponses) {
+            (
+                format!("nothing is answered any more, {waiting} requests wait"),
+                "The target has not answered for much longer than it took before, while more and \
+                 more requests wait for it.",
+            )
+        } else if self.target.contains(&ServerSignal::InFlightLimit) {
+            (
+                format!("{waiting} requests wait for answers, more are not sent"),
+                "The target answers more slowly than requests are due. If it should cope with \
+                 more of them at the same time, raise --max-in-flight.",
+            )
+        } else if self.target.contains(&ServerSignal::SlowResponses) {
+            (
+                format!("p99 is {} ms from the start", fmt::ms(f.service.p99)),
+                "The target takes long to answer. This is without the time that requests waited \
+                 in the client.",
+            )
+        } else if self.was_behind && is_behind(f) {
+            let part = f.done.zip(f.sent).map(|(done, sent)| done / sent);
+            (
+                format!(
+                    "answers only {} of the requests",
+                    fmt::known(part, fmt::part)
+                ),
+                "More and more requests wait for an answer: the target gets more than it can \
+                 answer.",
+            )
+        } else {
+            return None;
+        };
+        Some(self.problem(Side::Target, Word::Slow, text, advice))
+    }
+
+    /// For when no thread explains it.
+    fn late(&self) -> Option<Problem> {
+        let late = self.figures.late.unwrap_or_default();
+        let (text, advice) =
+            if self.client.contains(&ClientSignal::Backpressure) {
+                let dropped = self.figures.failed(Kind::Dropped).unwrap_or_default();
+                (
+                format!("too busy, drops {} requests/s", fmt::per_sec(dropped.per_sec)),
+                "Its workers were too far behind to take all requests. Use more cores or agents, \
+                 or a lower rate.",
+            )
+            } else if self.client.contains(&ClientSignal::LateStarts) || late > LATE {
+                (
+                    format!("{} of the requests start late", fmt::part(late)),
+                    "They wait in the client before they are sent. Screen 3 shows where.",
+                )
+            } else {
+                return None;
+            };
+        Some(self.problem(Side::Client, Word::Late, text, advice))
+    }
+
+    fn low(&self) -> Option<Problem> {
+        let is_low = self.client.contains(&ClientSignal::TooFewRequests)
+            || is_low(self.figures, self.interval);
+        let achieved = self.figures.achieved().filter(|_| is_low)?;
+        Some(self.problem(
+            Side::Load,
+            Word::Low,
+            format!("sends {} of what it should", fmt::part(achieved)),
+            "Nothing else explains it. Screen 4 shows what became of the others.",
+        ))
+    }
+}
+
+fn gone(node: &Node, here: &Place) -> Problem {
+    let error = node.error.as_deref();
+    let (text, advice) = match node.state {
+        State::Failed => (
+            error.map_or("failed".into(), |error| format!("failed: {error}")),
+            "It does not take part any more. Its log may say more.".into(),
+        ),
+        _ => (
+            format!("no answer for {}", seconds(node.age.unwrap_or_default())),
+            format!(
+                "{}It stops to send by itself, as every agent does without its leader. The others \
+                 take over its share if they can. Look at the machine and its network. What is \
+                 shown here is what it said last.",
+                error.map_or(String::new(), |error| format!("{}. ", capital(error)))
+            ),
+        ),
+    };
+    Problem::new(here, Side::Client, Word::Lost, text, advice)
+}
+
+fn of_node(node: &Node, interval: Secs, was_behind: bool, on_agents: bool) -> Vec<Problem> {
+    let here = Place::Node(node.name.clone());
+    if matches!(node.state, State::Lost | State::Failed) {
+        return vec![gone(node, &here)];
+    }
+    let mut problems = Vec::new();
+    let common = common(node, &here, on_agents);
+    // The timer thread is no worker, and one that is stuck is worse than late.
+    let is_told = |thread: &&Thread| {
+        let common = common.as_ref().map(Problem::word);
+        thread.role == Role::Timer || Some(word_of_thread(thread)) != common
+    };
+    let others = node.threads.iter().filter(is_told);
+    problems.extend(others.filter_map(|thread| of_thread(&node.name, thread)));
+    problems.extend(common);
+    let seen = Seen {
+        place: &here,
+        figures: &node.figures,
+        interval,
+        target: &node.signals.target,
+        client: &node.signals.client,
+        was_behind,
+    };
+    let has = |problems: &[Problem], word| problems.iter().any(|p: &Problem| p.word() == word);
+    let is_stuck = seen.client.contains(&ClientSignal::UnresponsiveWorker);
+    if is_stuck && !has(&problems, Word::Stuck) {
+        problems.push(seen.problem(
+            Side::Client,
+            Word::Stuck,
+            "a worker does not report".into(),
+            "Most likely a call of a plugin has not returned.",
+        ));
+    }
+    if !has(&problems, Word::Late) && !has(&problems, Word::Stuck) {
+        problems.extend(seen.late());
+    }
+    let others = [seen.fails(), seen.fails_here(), seen.slow()];
+    problems.extend(others.into_iter().flatten());
+    if problems.is_empty() {
+        problems.extend(seen.low());
+    }
+    problems
+}
+
+/// Whether the target has fallen behind in the latest intervals, too.
+fn was_behind(history: &History<Moment>, of: impl Fn(&Moment) -> Option<&Figures>) -> bool {
+    let earlier = history.iter().rev().take(BEHIND_FOR - 1);
+    earlier.filter(|m| of(m).is_some_and(is_behind)).count() == BEHIND_FOR - 1
+}
+
+/// What is wrong now, worst first, and how each node is. Without the times.
+pub fn find(about: &About, now: &Snapshot, history: &History<Moment>) -> (Vec<Problem>, Vec<Word>) {
+    let of_nodes = now.nodes.iter().map(|node| {
+        let was_behind = was_behind(history, |moment| {
+            moment.now.node(&node.name).map(|node| &node.figures)
+        });
+        of_node(node, now.interval, was_behind, about.on_agents)
+    });
+    let of_nodes: Vec<_> = of_nodes.collect();
+    let words = now.nodes.iter().zip(&of_nodes).map(|(node, problems)| {
+        let is_known = node.figures.done.is_some() && node.state != State::Preparing;
+        let otherwise = if is_known { Word::Ok } else { Word::Unknown };
+        let worst = problems.iter().map(Problem::word).min();
+        worst.unwrap_or(otherwise)
+    });
+    let words = words.collect();
+    let mut problems: Vec<_> = of_nodes.into_iter().flatten().collect();
+    if about.on_agents {
+        join(now, history, &mut problems);
+    }
+    let notes = now.nodes.iter().flat_map(|node| {
+        let place = Place::Node(node.name.clone());
+        let notes = about.nodes.get(&node.name).map_or(&[][..], |n| &n.notes);
+        notes.iter().map(move |note| {
+            let advice = "This was said about the machine before the test.";
+            let mut problem = Problem::new(&place, Side::Client, Word::Note, note, advice);
+            problem.topic.note = note.clone();
+            problem
+        })
+    });
+    problems.extend(notes);
+    problems.sort_by_key(Problem::word);
+    (problems, words)
+}
+
+/// What most agents see is about what they have in common.
+fn join(now: &Snapshot, history: &History<Moment>, problems: &mut Vec<Problem>) {
+    let takes_part = |node: &&Node| matches!(node.state, State::Running | State::Draining);
+    let running = now.nodes.iter().filter(takes_part).count();
+    let test = Seen {
+        place: &Place::Test,
+        figures: &now.figures,
+        interval: now.interval,
+        target: &now.signals.target,
+        client: &now.signals.client,
+        was_behind: was_behind(history, |moment| Some(&moment.now.figures)),
+    };
+    let of_test = [
+        (Side::Target, Word::Fails, test.fails()),
+        (Side::Client, Word::Fails, test.fails_here()),
+        (Side::Target, Word::Slow, test.slow()),
+        (Side::Client, Word::Late, None),
+    ];
+    for (side, word, whole) in of_test {
+        let same = |p: &Problem| p.topic.side == side && p.topic.word == word;
+        let is_of_node = |p: &Problem| same(p) && matches!(p.place(), Place::Node(_));
+        let count = problems.iter().filter(|p| is_of_node(p)).count();
+        if running > 1 && count * 2 > running {
+            let whole = match word {
+                Word::Late => {
+                    let first = problems.iter().find(|p| is_of_node(p));
+                    let advice = first.map_or(String::new(), |p| {
+                        format!("On {}, {}. {}", p.place().name(), p.text, p.advice)
+                    });
+                    let text = format!("{count} of {running} agents are too slow for the rate");
+                    Some(Problem::new(&Place::Test, side, word, text, advice))
+                }
+                _ => whole.map(|mut whole| {
+                    whole.text += &format!(", seen by {count} of {running} agents");
+                    whole.advice +=
+                        " Most agents see it, so look for the reason at the target, or \
+                                     on the way that they share.";
+                    whole
+                }),
+            };
+            if let Some(whole) = whole {
+                for part in problems.iter_mut().filter(|p| is_of_node(p)) {
+                    part.is_part = true;
+                }
+                problems.push(whole);
+            }
+        } else if !problems.iter().any(same) {
+            // No agent is over the limit, but all together are.
+            problems.extend(whole);
+        } else if side == Side::Target && word == Word::Fails && count == 1 && running > 1 {
+            for only in problems.iter_mut().filter(|p| is_of_node(p)) {
+                only.advice += " The other agents do not see this, so look for the reason between \
+                                this machine and the target.";
+            }
+        }
+    }
+    if !problems.iter().any(|p| p.word().is_trouble()) {
+        problems.extend(test.low());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use netanvil_proto::live::{Failed, Failures, Others, Phase, Signals, Time, User};
+
+    use super::*;
+
+    fn thread(number: u16, cause: Option<Cause>) -> Thread {
+        Thread {
+            role: Role::Worker(number),
+            cpus: Some((number + 2).to_string()),
+            time: Some(Time {
+                works: 0.41,
+                waits: 0.52,
+            }),
+            others: None,
+            silent: None,
+            figures: Figures {
+                in_flight: Some(1),
+                ..Default::default()
+            },
+            cause,
+        }
+    }
+
+    /// Sends and gets answers as it should.
+    fn node(name: &str, causes: &[Option<Cause>]) -> Node {
+        let threads = causes.iter().zip(0..);
+        Node {
+            name: name.into(),
+            state: State::Running,
+            age: Some(0.5),
+            error: None,
+            figures: figures(1_000.0, 0.0),
+            signals: Signals::default(),
+            threads: threads.map(|(cause, n)| thread(n, *cause)).collect(),
+            busy: Vec::new(),
+        }
+    }
+
+    fn figures(rate: f64, rejected: f64) -> Figures {
+        let failed = Failed {
+            per_sec: rejected,
+            total: 1,
+        };
+        let all = Kind::ALL.map(|kind| match kind {
+            Kind::Rejected => (kind, failed),
+            _ => (kind, Failed::default()),
+        });
+        Figures {
+            asked: Some(rate),
+            sent: Some(rate),
+            done: Some(rate),
+            late: Some(0.0),
+            failed: Some(all.into_iter().collect::<Failures>()),
+            ..Default::default()
+        }
+    }
+
+    fn snapshot(nodes: Vec<Node>) -> Snapshot {
+        Snapshot {
+            number: 1,
+            interval: 1.0,
+            phase: Phase::Running,
+            figures: figures(1_000.0 * nodes.len() as f64, 0.0),
+            nodes,
+            ..Default::default()
+        }
+    }
+
+    /// Place, word and text of all problems, and the words of the nodes.
+    fn found(now: &Snapshot) -> (Vec<String>, Vec<Word>) {
+        let about = About {
+            on_agents: true,
+            ..Default::default()
+        };
+        let (problems, words) = find(&about, now, &History::new(10));
+        let problems = problems.iter().map(|p| {
+            let place = match p.place() {
+                Place::Test => "test".to_string(),
+                Place::Node(name) => name.clone(),
+                Place::Thread(name, role) => format!("{name}/{role}"),
+            };
+            let part = if p.is_part { " (part)" } else { "" };
+            format!("{place} {} {}{part}", p.word().text(), p.text)
+        });
+        (problems.collect(), words)
+    }
+
+    const TAKEN: Option<Cause> = Some(Cause::CpuTaken(By::Programs));
+    const FULL: Option<Cause> = Some(Cause::NoTimeLeft);
+
+    #[test]
+    fn a_cause_that_most_workers_have_is_one_of_their_machine() {
+        let one = node("a", &[None, TAKEN, None, None]);
+        let most = node("b", &[FULL, FULL, None, FULL]);
+        // Most are in trouble, but not the same one.
+        let mixed = node("c", &[FULL, TAKEN, Some(Cause::Silent), None]);
+        let (problems, words) = found(&snapshot(vec![one, most, mixed]));
+        assert_eq!(words, [Word::Late, Word::Late, Word::Stuck]);
+        assert_eq!(
+            problems,
+            [
+                "c/worker 2 STUCK has not reported for 0 s",
+                "a/worker 1 LATE waits 52% of the time for CPU 3",
+                "b LATE 3 of 4 workers have no time left",
+                "c/worker 0 LATE has no time left, works 41%",
+                "c/worker 1 LATE waits 52% of the time for CPU 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn what_most_agents_have_is_said_once() {
+        let mut nodes: Vec<_> = ["a", "b", "c", "d"]
+            .map(|name| node(name, &[None, None]))
+            .into();
+        for node in &mut nodes[..3] {
+            node.figures = figures(1_000.0, 200.0);
+        }
+        let mut now = snapshot(nodes);
+        now.figures = figures(4_000.0, 600.0);
+        let expected = [
+            "a FAILS 20% of the requests: rejected (part)",
+            "b FAILS 20% of the requests: rejected (part)",
+            "c FAILS 20% of the requests: rejected (part)",
+            "test FAILS 15% of the requests: rejected, seen by 3 of 4 agents",
+        ];
+        assert_eq!(found(&now).0, expected);
+        // One of them alone is about its machine.
+        now.nodes[0].figures = figures(1_000.0, 0.0);
+        now.nodes[1].figures = figures(1_000.0, 0.0);
+        now.figures = figures(4_000.0, 200.0);
+        let about = About {
+            on_agents: true,
+            ..Default::default()
+        };
+        let (problems, _) = find(&about, &now, &History::new(10));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].advice.contains("other agents do not see this"));
+    }
+
+    #[test]
+    fn the_whole_can_be_over_a_limit_when_no_part_is() {
+        let mut now = snapshot(vec![node("a", &[None]), node("b", &[None])]);
+        now.signals.target = vec![ServerSignal::SlowResponses];
+        now.figures.service.p99 = Some(6_000.0);
+        assert_eq!(found(&now).0, ["test SLOW p99 is 6,000 ms from the start"]);
+    }
+
+    #[test]
+    fn an_agent_that_is_gone_has_only_this_problem() {
+        let mut lost = node("a", &[TAKEN, TAKEN]);
+        lost.state = State::Lost;
+        lost.age = Some(12.4);
+        lost.figures = figures(1_000.0, 500.0);
+        let mut failed = node("b", &[None]);
+        failed.state = State::Failed;
+        failed.error = Some("no such plugin".into());
+        let (problems, words) = found(&snapshot(vec![lost, failed]));
+        assert_eq!(
+            problems,
+            ["a LOST no answer for 12 s", "b LOST failed: no such plugin"]
+        );
+        assert_eq!(words, [Word::Lost, Word::Lost]);
+    }
+
+    #[test]
+    fn the_client_is_late_even_if_no_thread_says_why() {
+        let mut late = node("a", &[None, None]);
+        late.figures.late = Some(0.31);
+        // This one drops, and the thread that did it is known.
+        let mut busy = node("b", &[None, TAKEN]);
+        busy.signals.client = vec![ClientSignal::Backpressure];
+        let (problems, _) = found(&snapshot(vec![late, busy]));
+        assert_eq!(
+            problems,
+            [
+                "a LATE 31% of the requests start late",
+                "b/worker 1 LATE waits 52% of the time for CPU 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_known_before_there_are_figures() {
+        let mut loading = node("a", &[None]);
+        loading.state = State::Preparing;
+        loading.figures = Figures::default();
+        let mut silent = node("b", &[None]);
+        silent.figures = Figures::default();
+        let (problems, words) = found(&snapshot(vec![loading, silent]));
+        assert_eq!(problems, Vec::<String>::new());
+        assert_eq!(words, [Word::Unknown, Word::Unknown]);
+    }
+
+    /// The fewer requests, the more chance has to say.
+    #[test]
+    fn too_few_requests_are_told_from_chance() {
+        let sent = |asked: f64, sent: f64| {
+            let figures = Figures {
+                asked: Some(asked),
+                sent: Some(sent),
+                ..Default::default()
+            };
+            is_low(&figures, 1.0)
+        };
+        assert!(!sent(10.0, 7.0));
+        assert!(!sent(1_000.0, 950.0));
+        assert!(sent(1_000.0, 850.0));
+        assert!(!sent(100_000.0, 99_500.0));
+        assert!(sent(100_000.0, 97_000.0));
+        assert!(!is_low(&Figures::default(), 1.0));
+    }
+
+    /// One interval with fewer answers can be chance; three in a row are not.
+    #[test]
+    fn a_target_that_falls_behind_is_slow() {
+        let mut now = snapshot(vec![node("a", &[None])]);
+        now.nodes[0].figures.done = Some(700.0);
+        let about = About::default();
+        let mut history = History::new(10);
+        let mut found = Vec::new();
+        for _ in 0..4 {
+            let (problems, words) = find(&about, &now, &history);
+            found.push(problems.first().map(|p| p.text.clone()));
+            let moment = Moment {
+                now: now.clone(),
+                problems,
+                words,
+                is_reduced: false,
+            };
+            history.push(moment, |_| 0);
+        }
+        let behind = Some("answers only 70% of the requests".to_string());
+        assert_eq!(found, [None, None, behind.clone(), behind]);
+    }
+
+    #[test]
+    fn who_takes_the_cpu_decides_what_helps() {
+        let mut thread = thread(3, None);
+        let mut told = |by, users: &[(&str, f64)]| {
+            thread.cause = Some(Cause::CpuTaken(by));
+            let users = users.iter().map(|(name, part)| User {
+                name: name.to_string(),
+                part: *part,
+            });
+            thread.others = Some(Others {
+                interrupts: 0.44,
+                stolen: 0.33,
+                users: users.collect(),
+                ..Default::default()
+            });
+            let problem = of_thread("a", &thread).unwrap();
+            (problem.text, problem.advice)
+        };
+        let (text, advice) = told(By::Programs, &[("postgres (pid 8)", 0.4), ("sshd", 0.1)]);
+        assert_eq!(text, "waits 52% of the time for CPU 5: postgres (pid 8)");
+        assert!(advice.contains("Postgres (pid 8) takes 40% of it. Keep others off CPU 5"));
+        let (_, advice) = told(By::Programs, &[("worker 1 of this test", 0.4)]);
+        assert!(advice.contains("use fewer workers (--cores)"), "{advice}");
+        let (_, advice) = told(By::Interrupts, &[]);
+        assert!(advice.contains("other CPUs than CPU 5"), "{advice}");
+        let (text, advice) = told(By::Quota, &[]);
+        assert_eq!(text, "had to stop: its CPU time is used up");
+        assert!(advice.contains("container"), "{advice}");
+        let (text, _) = told(By::Unknown, &[]);
+        assert_eq!(text, "waits 52% of the time for CPU 5");
+        // Interrupts do not make a thread wait in line, they stop it.
+        thread.time = Some(Time {
+            works: 0.5,
+            waits: 0.01,
+        });
+        thread.cause = Some(Cause::CpuTaken(By::Hypervisor));
+        let problem = of_thread("a", &thread).unwrap();
+        assert_eq!(problem.text, "the hypervisor took 33% of CPU 5");
+    }
+
+    #[test]
+    fn several_cpus_are_named_as_such() {
+        let mut thread = thread(0, None);
+        assert_eq!(cpus_of(&thread), "CPU 2");
+        thread.cpus = Some("0-3,8".into());
+        assert_eq!(cpus_of(&thread), "CPUs 0-3,8");
+        thread.cpus = None;
+        assert_eq!(cpus_of(&thread), "a CPU");
+    }
+}

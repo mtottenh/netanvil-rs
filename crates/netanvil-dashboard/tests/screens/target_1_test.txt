@@ -1,0 +1,24 @@
+ find-the-limit                                 RUNNING  3:23 of 10:00  1 s old
+ ━━━━━━━━━━━━━━━━━━━━━━━━▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 13!
+ Load     ok     70,371 of 70,409 requests/s. Held back by failures under 5%
+ Target   FAILS  13% of the requests, mostly rejected, seen by 12 of 12 agents
+ Client   ok     0.02% of the requests start more than 1 ms late
+ Agents   0/12   !!!!!!!!!!!!  12 fail
+─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+ 160k ┤                                    500 ┤              ▆
+      ┤███████████████▄▄▄▄▄                    ┤              █
+  80k ┤█████████████████████████▄▄▄▄▄▂▂    250 ┤              █▄▄▅▄▄
+      ┤████████████████████████████████        ┤▇▇▇▇▇▇▇▇▇▇▇▇▇▇██████▅▅▅▅▅▂▂▂▂▂▁▁
+      ┤████████████████████████████████        ┤████████████████████████████████
+─ Problems 1 ─────────────────────────────────────────────────────────── since ─
+▶  FAILS  all  13% of the requests, mostly rejected, seen by 12 of 12 age… 3:06
+─ Agents 12 ────────── rate/s── sent── late─ p99, ms─ failed─ threads───────────
+  lg-01      FAILS      5,867   100%  0.02%      119     13% ▃▃▃▃▃▃▃▃          ┃
+  lg-02      FAILS      5,866   100%  0.01%      109     13% ▄▃▃▃▃▃▃▃          ┃
+  lg-03      FAILS      5,864  99.9%  0.01%      115     13% ▃▃▃▃▃▃▃▃          ┃
+  lg-04      FAILS      5,863  99.9%  0.02%      114     13% ▃▃▃▃▃▃▃▃          ┃
+  lg-05      FAILS      5,863  99.9%  0.02%      111     13% ▃▃▃▃▃▃▃▃          │
+  lg-06      FAILS      5,862  99.9%  0.03%      115     13% ▃▃▃▃▃▃▃▃          │
+  lg-07      FAILS      5,861  99.9%  0.02%      108     13% ▃▃▃▃▃▃▃▃          │
+ ↑↓ choose  Enter open  l log  p pause  s stop  h hold  ? help  q leave

@@ -1403,6 +1403,7 @@ netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for
 netanvil-runner         Turns a TestConfig into a running test, and compares it with
                         the machine.
 netanvil-agent          Remotely controlled node: runs tests on request.
+netanvil-dashboard      Live view of a test in the terminal.
 netanvil-cli            CLI entry point.
 ```
 
@@ -1427,6 +1428,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `api` | `types`, `topology`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
+| `dashboard` | `types`, `proto` |
 | `cli` | `types`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
@@ -1446,6 +1448,7 @@ by a single crate: a second one that wants it has to add a row.
 | `x509-parser` | `serve`, `certs` |
 | `ring`, `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |
+| `ratatui` | `dashboard` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 
 Two crates are at the bottom of everything, so these are all the libraries that they

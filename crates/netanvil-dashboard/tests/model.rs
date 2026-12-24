@@ -1,0 +1,166 @@
+//! What the view remembers of a test.
+
+mod made_up;
+
+use std::time::{Duration, Instant};
+
+use made_up::MadeUp;
+use netanvil_dashboard::model::{Model, Place};
+use netanvil_dashboard::App;
+use netanvil_proto::live::{About, Phase, Role, Snapshot, State};
+use netanvil_proto::log::{Level, Line};
+
+fn noticed(app: &App) -> Vec<String> {
+    let lines = app.model.log.iter().filter(|line| line.noticed.is_some());
+    let lines = lines.map(|line| {
+        let node = line.node.as_deref().unwrap_or("-");
+        let thread = line.of_thread().map(|t| t.to_string()).unwrap_or_default();
+        let text = line.text.split(':').next().unwrap_or_default();
+        format!("{:.0} {node} {thread} {:?} {text}", line.at, line.level)
+    });
+    lines.collect()
+}
+
+#[test]
+fn the_log_says_when_a_problem_begins_and_ends() {
+    let mut test = MadeUp::new("worker", Instant::now());
+    let mut app = test.app(180);
+    let begin = "171 lg-07 worker 3 Warn waits 48% of the time for CPU 5";
+    assert_eq!(noticed(&app), [begin]);
+    test.heal();
+    // It could come back at once, so nothing is said before it is gone for a while.
+    (0..2).for_each(|_| test.step(&mut app));
+    assert_eq!(noticed(&app), [begin]);
+    (0..20).for_each(|_| test.step(&mut app));
+    let end = "183 lg-07 worker 3 Info no longer LATE, after 0";
+    assert_eq!(noticed(&app), [begin, end]);
+}
+
+#[test]
+fn a_problem_of_most_agents_is_told_once_and_shown_on_each() {
+    let (_, mut app) = MadeUp::at_its_point("target");
+    let told = noticed(&app);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].starts_with("186 -  Error 15% of the requests"),
+        "{told:?}"
+    );
+    assert_eq!(app.problems().len(), 1);
+    app.go(Place::Node("lg-04".into()), app.screen);
+    assert_eq!(app.problems().len(), 1);
+    assert!(!app.problems()[0].text.contains("seen by"));
+}
+
+fn snapshot(number: u64, at: f64, phase: Phase) -> Snapshot {
+    Snapshot {
+        number,
+        at,
+        interval: 1.0,
+        phase,
+        ..Default::default()
+    }
+}
+
+fn line(age_ms: u64, level: Level, text: &str) -> Line {
+    Line {
+        number: 0,
+        age_ms,
+        level,
+        node: None,
+        thread: None,
+        text: text.into(),
+    }
+}
+
+/// Times in the log are those of the test, also for what was said before it began.
+#[test]
+fn the_time_of_a_line_fits_to_the_figures() {
+    let start = Instant::now() + Duration::from_secs(1_000);
+    let after = |secs: f64| start + Duration::from_secs_f64(secs);
+    let mut model = Model::new(About::default(), start);
+    model.write(line(0, Level::Info, "first"), after(0.5));
+    model.push(snapshot(1, 0.0, Phase::Preparing), after(1.0));
+    model.push(snapshot(2, 0.0, Phase::Preparing), after(2.0));
+    assert_eq!(model.time(after(2.5)), None);
+    assert_eq!(model.age(after(2.5)), Some(0.5));
+    model.write(line(250, Level::Info, "second"), after(3.0));
+    // It began 4 seconds after the model.
+    model.push(snapshot(3, 1.0, Phase::Running), after(5.0));
+    model.write(line(500, Level::Info, "third"), after(6.0));
+    // This one was on its way for a while.
+    model.push(snapshot(4, 2.0, Phase::Running), after(6.8));
+    let times: Vec<_> = model.log.iter().map(|line| line.at).collect();
+    assert_eq!(times, [-3.5, -1.25, 1.5]);
+    assert_eq!(model.time(after(7.0)), Some(3.0));
+    assert_eq!(model.age(after(7.0)), Some(1.0));
+    // Only one that was there before the test, and nothing from then to look at.
+    let phases = model.history.iter().map(|moment| moment.now.phase);
+    assert!(phases.eq([Phase::Running, Phase::Running]));
+    // The same ones again change nothing.
+    model.push(snapshot(3, 1.0, Phase::Running), after(9.0));
+    assert_eq!(model.history.len(), 2);
+}
+
+#[test]
+fn lines_that_come_late_are_put_where_they_belong() {
+    let start = Instant::now() + Duration::from_secs(1_000);
+    let mut model = Model::new(About::default(), start);
+    let now = start + Duration::from_secs(10);
+    for (age, text) in [(5_000, "b"), (1_000, "d"), (2_000, "c"), (u64::MAX, "a")] {
+        model.write(line(age, Level::Info, text), now);
+    }
+    let texts: String = model.log.iter().map(|line| &*line.text).collect();
+    assert_eq!(texts, "abcd");
+}
+
+#[test]
+fn details_do_not_push_out_what_matters() {
+    let start = Instant::now();
+    let mut model = Model::new(About::default(), start);
+    model.write(line(0, Level::Warn, "this matters"), start);
+    for n in 0..50_000 {
+        model.write(line(0, Level::Debug, &n.to_string()), start);
+    }
+    assert!(model.log.len() <= 5_000, "{}", model.log.len());
+    assert_eq!(model.log[0].text, "this matters");
+    assert_eq!(model.log.back().unwrap().text, "49999");
+    // But there is an end to everything.
+    for n in 0..50_000 {
+        model.write(line(0, Level::Warn, &n.to_string()), start);
+    }
+    assert!(model.log.len() <= 5_000, "{}", model.log.len());
+    assert!(model.log.len() > 4_000, "{}", model.log.len());
+    assert_ne!(model.log[0].text, "this matters");
+}
+
+/// An hour of 24 agents.
+#[test]
+fn a_long_test_does_not_fill_the_memory() {
+    let (_, app) = MadeUp::at_its_point("agents");
+    let now = app.latest().unwrap().clone();
+    let mut model = Model::new(app.model.about.clone(), app.clock);
+    for number in 1..=3_600 {
+        let at = number as f64;
+        let now = Snapshot {
+            number,
+            at,
+            ..now.clone()
+        };
+        model.push(now, app.clock + Duration::from_secs_f64(at));
+    }
+    assert!(model.history.len() <= 1_000);
+    let threads = |moment: &netanvil_dashboard::model::Moment| {
+        let nodes = moment.now.nodes.iter();
+        nodes.map(|node| node.threads.len()).sum::<usize>()
+    };
+    let all = 24 * 9;
+    let with_all = model.history.iter().rev().take_while(|m| threads(m) == all);
+    assert_eq!(with_all.count(), 100);
+    // Those that were in trouble are still known, and how busy the others were.
+    let old = &model.history[10];
+    assert!((1..20).contains(&threads(old)), "{}", threads(old));
+    let node = &old.now.nodes[0];
+    assert_eq!((node.state, node.busy.len()), (State::Running, 8));
+    let stuck = Place::Thread("lg-21".into(), Role::Worker(5));
+    assert!(old.thread(&stuck).is_some());
+}

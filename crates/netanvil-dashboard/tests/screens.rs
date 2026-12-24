@@ -1,0 +1,366 @@
+//! Draws made-up tests into a buffer, and compares it with what is in `screens/`.
+//!
+//! After a change that is meant to be, `UPDATE_SCREENS=1 cargo test -p
+//! netanvil-dashboard --test screens` writes these files again. Look at the
+//! differences before you commit them.
+
+mod made_up;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use made_up::{MadeUp, TESTS};
+use netanvil_dashboard::{view, App, Key, Look};
+use netanvil_proto::live::*;
+use netanvil_proto::log::{Level, Line};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
+
+fn draw_with(app: &mut App, look: Look, width: u16, height: u16) -> Buffer {
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    view::draw(app, look, area, &mut buf);
+    buf
+}
+
+fn draw(app: &mut App, width: u16, height: u16) -> Buffer {
+    draw_with(app, Look::default(), width, height)
+}
+
+fn text(buf: &Buffer) -> String {
+    let rows = buf.content().chunks(buf.area.width.into());
+    let rows = rows.map(|row| {
+        let row: String = row.iter().map(|cell| cell.symbol()).collect();
+        row.trim_end().to_string() + "\n"
+    });
+    rows.collect()
+}
+
+/// Compare the screen with the file of this name.
+fn compare(name: &str, app: &mut App, width: u16, height: u16) {
+    let drawn = text(&draw(app, width, height));
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/screens");
+    let file = dir.join(format!("{name}.txt"));
+    if std::env::var_os("UPDATE_SCREENS").is_some() {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, &drawn).unwrap();
+        return;
+    }
+    let expected = fs::read_to_string(&file).unwrap_or_default();
+    if drawn != expected {
+        let lines = drawn
+            .lines()
+            .zip(expected.lines().chain(std::iter::repeat("")));
+        let first = lines.enumerate().find(|(_, (a, b))| a != b);
+        panic!(
+            "{} is not what is drawn. First difference: {first:#?}\n\n{drawn}",
+            file.display()
+        );
+    }
+}
+
+fn keys(app: &mut App, keys: &str) {
+    for key in keys.split_whitespace() {
+        let key = match key {
+            "enter" => Key::Enter,
+            "esc" => Key::Esc,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "space" => Key::Char(' '),
+            key => Key::Char(key.chars().next().unwrap()),
+        };
+        assert_eq!(app.key(key), None);
+    }
+}
+
+fn app(which: &str) -> App {
+    MadeUp::at_its_point(which).1
+}
+
+#[test]
+fn one_worker_in_trouble_from_the_cluster_to_its_log() {
+    let mut app = app("worker");
+    compare("worker_1_test", &mut app, 80, 24);
+    keys(&mut app, "enter");
+    compare("worker_2_thread", &mut app, 80, 24);
+    keys(&mut app, "l");
+    compare("worker_3_log", &mut app, 80, 24);
+    keys(&mut app, "esc esc");
+    compare("worker_4_agent", &mut app, 80, 24);
+}
+
+#[test]
+fn before_there_are_figures() {
+    // Nothing at all, agents that get ready, and the first second.
+    let mut test = MadeUp::new("start", Instant::now());
+    compare("start_1_nothing", &mut test.app(0), 80, 24);
+    for (seconds, name) in [(4, "start_2_ready"), (7, "start_3_begins")] {
+        let mut test = MadeUp::new("start", Instant::now());
+        compare(name, &mut test.app(seconds), 80, 24);
+    }
+}
+
+#[test]
+fn all_is_well() {
+    compare("fine", &mut app("fine"), 80, 24);
+}
+
+#[test]
+fn a_target_that_gives_up() {
+    let mut app = app("target");
+    compare("target_1_test", &mut app, 80, 24);
+    for (key, name) in [("3", "latency"), ("4", "failures"), ("5", "control")] {
+        keys(&mut app, key);
+        compare(&format!("target_{key}_{name}"), &mut app, 80, 24);
+    }
+}
+
+#[test]
+fn a_large_terminal_shows_more_at_once() {
+    let mut agents = app("agents");
+    compare("agents_1_test", &mut agents, 160, 50);
+    let mut worker = app("worker");
+    keys(&mut worker, "enter");
+    compare("worker_2_thread_large", &mut worker, 160, 50);
+}
+
+#[test]
+fn a_test_without_agents_begins_at_its_machine() {
+    let mut app = app("machine");
+    compare("machine_1_overview", &mut app, 80, 24);
+    keys(&mut app, "2");
+    compare("machine_2_threads", &mut app, 80, 24);
+}
+
+#[test]
+fn looking_back() {
+    let mut app = app("worker");
+    keys(&mut app, "b");
+    compare("back_1_to_the_beginning", &mut app, 80, 24);
+}
+
+#[test]
+fn questions_and_help() {
+    let mut app = app("worker");
+    keys(&mut app, "s");
+    compare("question", &mut app, 80, 24);
+    keys(&mut app, "?");
+    app.clock += Duration::from_secs(1);
+    keys(&mut app, "n ?");
+    compare("help", &mut app, 80, 24);
+}
+
+/// No panic, and nothing outside of the screen, whatever the size.
+#[test]
+fn every_size_works() {
+    let sizes = [
+        (1, 1),
+        (10, 3),
+        (39, 7),
+        (40, 8),
+        (41, 14),
+        (60, 12),
+        (75, 40),
+        (76, 13),
+        (80, 24),
+        (119, 60),
+        (120, 30),
+        (300, 9),
+        (500, 200),
+    ];
+    for (which, ..) in TESTS {
+        let mut app = app(which);
+        for path in ["", "enter", "enter enter"] {
+            let mut app = App::new(app.model.about.clone(), app.clock);
+            let mut test = MadeUp::new(which, app.clock);
+            (0..40).for_each(|_| test.step(&mut app));
+            keys(&mut app, path);
+            for screen in ["1", "2", "3", "4", "5", "6"] {
+                keys(&mut app, screen);
+                for (width, height) in sizes {
+                    draw(&mut app, width, height);
+                }
+            }
+        }
+        for (width, height) in sizes {
+            draw(&mut app, width, height);
+        }
+    }
+    let line = text(&draw(&mut app("worker"), 30, 3));
+    assert!(line.starts_with("LATE 99.7k/s p99 "), "{line}");
+}
+
+#[test]
+fn everything_important_is_there_in_a_small_terminal() {
+    compare("small_40x8", &mut app("agents"), 40, 8);
+    compare("small_60x16", &mut app("agents"), 60, 16);
+}
+
+fn with(which: &str, change: impl Fn(&mut Snapshot)) -> App {
+    let app = app(which);
+    let mut now = app.model.history.back().unwrap().now.clone();
+    now.number += 1;
+    now.at += 1.0;
+    change(&mut now);
+    let mut app = app;
+    let arrived = app.clock + Duration::from_millis(100);
+    app.model.push(now, arrived);
+    app.clock = arrived;
+    app
+}
+
+#[test]
+fn very_large_numbers_do_not_break_the_columns() {
+    let mut app = with("worker", |now| {
+        let huge = |figures: &mut Figures| {
+            figures.asked = Some(9.876e14);
+            figures.sent = Some(1e300);
+            figures.done = Some(f64::INFINITY);
+            figures.response.p99 = Some(1.23e14);
+            figures.in_flight = Some(u64::MAX);
+            let failed = Failed {
+                per_sec: 9.9e14,
+                total: u64::MAX,
+            };
+            figures.failed = Some(Kind::ALL.map(|kind| (kind, failed)).into_iter().collect());
+        };
+        huge(&mut now.figures);
+        now.held = Some(9.99e14);
+        for node in &mut now.nodes {
+            huge(&mut node.figures);
+            node.threads.iter_mut().for_each(|t| huge(&mut t.figures));
+        }
+    });
+    compare("huge_1_test", &mut app, 80, 24);
+    keys(&mut app, "4");
+    compare("huge_2_failures", &mut app, 80, 24);
+}
+
+/// What agents, targets and plugins say can contain anything.
+#[test]
+fn hostile_text_stays_text() {
+    let hostile = "\x1b[2J\x1b]0;x\x07\r\nroot# \u{202e}\u{9b}31m";
+    let mut app = with("worker", |now| {
+        now.nodes[1].name = hostile.into();
+        now.nodes[2].name = "北京".repeat(300);
+        now.nodes[3].name = "e\u{301}\u{200d}\u{200b}".repeat(9);
+        now.nodes[4].name = String::new();
+        now.nodes[5].state = State::Failed;
+        now.nodes[5].error = Some(hostile.repeat(3));
+        let others = now.nodes[6].threads[4].others.as_mut().unwrap();
+        others.users[0].name = hostile.into();
+        now.nodes[6].threads[4].cpus = Some(hostile.into());
+        now.control.as_mut().unwrap().held_back_by = Some(hostile.into());
+    });
+    let mut about = app.model.about.clone();
+    about.name = hostile.into();
+    app.model.describe(about);
+    let line = |node: Option<&str>| Line {
+        number: 1,
+        age_ms: u64::MAX,
+        level: Level::Error,
+        node: node.map(Into::into),
+        thread: None,
+        text: hostile.repeat(2),
+    };
+    app.model.write(line(Some(hostile)), app.clock);
+    app.model.write(line(None), app.clock);
+    let mut seen = String::new();
+    for screen in ["1", "2", "3", "4", "5", "6"] {
+        keys(&mut app, screen);
+        for (width, height) in [(80, 24), (160, 50), (200, 200)] {
+            seen += &text(&draw(&mut app, width, height));
+        }
+    }
+    let odd = |c: char| c != '\n' && (c.is_control() || c == '\u{202e}');
+    assert!(!seen.contains(odd), "{seen:?}");
+    // It is shown, so that somebody can see what it is.
+    assert!(
+        seen.contains("\\u{1b}[2J\\u{1b}]0;x\\u{7}\\r\\nroot#"),
+        "{seen}"
+    );
+    // The second cell of a wide sign is empty.
+    assert!(seen.contains("北 京 北 京"), "{seen}");
+}
+
+#[test]
+fn colour_only_repeats_what_is_there_without_it() {
+    for (which, ..) in TESTS {
+        let mut app = app(which);
+        for screen in ["1", "2", "3", "4", "5", "6"] {
+            keys(&mut app, screen);
+            let look = Look {
+                colour: false,
+                unicode: true,
+            };
+            let plain = draw_with(&mut app, look, 120, 40);
+            assert_eq!(text(&plain), text(&draw(&mut app, 120, 40)));
+            let has_colour = plain
+                .content()
+                .iter()
+                .any(|cell| cell.fg != Color::Reset || cell.bg != Color::Reset);
+            assert!(!has_colour);
+        }
+    }
+}
+
+#[test]
+fn the_background_is_that_of_the_terminal() {
+    // Whether that is light or dark is not known, so no colour is chosen for it, and
+    // no text is black or white.
+    for (which, ..) in TESTS {
+        let drawn = draw(&mut app(which), 160, 50);
+        for cell in drawn.content() {
+            assert_eq!(cell.bg, Color::Reset);
+            let known = [
+                Color::Reset,
+                Color::Red,
+                Color::Green,
+                Color::Yellow,
+                Color::Cyan,
+            ];
+            assert!(known.contains(&cell.fg), "{cell:?}");
+        }
+    }
+}
+
+#[test]
+fn without_unicode_there_is_a_sign_of_ascii_for_all() {
+    let look = Look {
+        colour: true,
+        unicode: false,
+    };
+    for (which, ..) in TESTS {
+        let mut app = app(which);
+        for screen in ["1", "2", "3", "4", "5", "6", "?"] {
+            keys(&mut app, screen);
+            let whole = draw(&mut app, 160, 50);
+            let plain = draw_with(&mut app, look, 160, 50);
+            for (whole, plain) in whole.content().iter().zip(plain.content()) {
+                let (whole, plain) = (whole.symbol(), plain.symbol());
+                assert!(plain.is_ascii());
+                assert!(plain != "?" || whole == "?", "no sign for {whole:?}");
+            }
+        }
+    }
+    let mut app = app("worker");
+    let drawn = text(&draw_with(&mut app, look, 80, 24));
+    assert!(drawn.contains("lg-07 > worker 3"), "{drawn}");
+}
+
+#[test]
+fn the_chosen_row_is_marked_without_turning_bars_around() {
+    let mut app = app("machine");
+    keys(&mut app, "2 down");
+    let drawn = draw(&mut app, 80, 24);
+    let chosen: Vec<_> = (0..80).map(|x| &drawn[(x, 5)]).collect();
+    let row: String = chosen.iter().map(|cell| cell.symbol()).collect();
+    assert!(row.starts_with("▶ worker 1"), "{row}");
+    for cell in chosen {
+        let is_bar = cell.symbol() == "▆";
+        let is_reversed = cell.modifier.contains(Modifier::REVERSED);
+        assert_ne!(is_bar, is_reversed, "{cell:?} in {row}");
+    }
+}

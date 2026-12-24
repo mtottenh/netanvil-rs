@@ -1,0 +1,24 @@
+ checkout-╭ Help, any key closes it ────────────────────────────────╮0  2 s old
+ ━━━━━━━━━│ ↑ ↓, Enter   choose something, and open it              │┄┄┄┄┄┄┄┄┄┄
+  1 Overvi│ Esc          one step back; never leaves the view       │8!
+ Load     │ 1 to 6, Tab  another screen of the same place           │
+ Target   │ [ ]          the agent or thread before, after          │
+ Client   │ l            the log of what is chosen                  │ostgres (…
+ Agents   │ /            find agents or threads; in the log, search │
+─ Rate/s  │ e w i d, f   level of the log; unfold repeated lines    │ere ───────
+ 120k ┤▁▁▁│ o            another order                              │         ░
+      ┤███│ Space, ← →   stand still, and go through the past       │ ░   ░░  ░
+  60k ┤███│ b            back to when the chosen problem began      │░░░░╌░░░░░░
+      ┤███│ z            charts of the whole test                   │███████████
+      ┤███│ p, h, r      pause, hold at a rate, release             │███████████
+─ Problems│ s, S         stop, stop at once; both write the result  │─── since ─
+▶  LATE   │ Ctrl-C       stop with a result; again: at once         │ (pi… 2:51
+─ Agents 1│ q            leave the view, the test goes on           │───────────
+  lg-07   │  LOST        an agent does not answer                   │          ┃
+  lg-01   │  STUCK       a thread does not report                   │          ┃
+  lg-02   │  FAILS       more than 5% of the requests fail          │          ┃
+  lg-03   │  SLOW        answers take over 5 s, or do not come      │          ┃
+  lg-04   │  LATE        requests start more than 1 ms late         │          │
+  lg-05   │  LOW         less is sent than was asked for            │          │
+  lg-06   │ ░            should not be there; – is not known        │          │
+ ↑↓ choose╰─────────────────────────────────────────────────────────╯ve

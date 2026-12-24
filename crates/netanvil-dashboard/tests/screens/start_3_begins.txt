@@ -1,0 +1,24 @@
+ checkout-soak                                  WARM-UP  0:01 of 10:00  1 s old
+ ━┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log
+ Load     ok     39,984 of 40,000 requests/s
+ Target   ok     p99 is 39 ms from the start of a request, 0.01% fail
+ Client   ok     0.02% of the requests start more than 1 ms late
+ Agents   5/5    ■■■■■
+─ Rate/s  █ sent ░ not sent ───────────  ─ p99, ms  █ target ░ late here ───────
+  50k ┤                                     40 ┤                               ▇
+      ┤                               █        ┤                               █
+  25k ┤                               █     20 ┤                               █
+      ┤                               █        ┤                               █
+      ┤                               █        ┤                               █
+─ Problems ─────────────────────────────────────────────────────────────────────
+   none
+─ Agents 5 ─────────── rate/s── sent── late─ p99, ms─ failed─ threads───────────
+▶ lg-01      ok         7,994  99.9%  0.02%       39   0.01% ▄▄▄▄▅▄▄▄
+  lg-02      ok         7,995  99.9%  0.02%       38   0.01% ▄▅▄▄▄▄▄▄
+  lg-03      ok         7,999   100%  0.02%       39   0.01% ▄▄▄▄▄▅▄▄
+  lg-04      ok         7,997   100%  0.03%       39   0.01% ▅▄▄▅▄▄▄▄
+  lg-05      ok         7,999   100%  0.03%       40   0.01% ▅▅▅▄▄▄▄▄
+
+
+ ↑↓ choose  Enter open  l log  p pause  s stop  h hold  ? help  q leave

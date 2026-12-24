@@ -1,0 +1,24 @@
+ find-the-limit                                 RUNNING  3:23 of 10:00  1 s old
+ ━━━━━━━━━━━━━━━━━━━━━━━━▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 13!
+─ What failed ──── per second─ of all─── in total─ seen by──────────────────────
+▶ rejected              8,651     12%     217,759 all 12 agents
+  timed out               384   0.55%       9,342
+  no connection             0      0%           0
+  broken                    0      0%           0
+  failed here               0      0%           0
+  dropped, busy             0      0%           0
+  not sent, limit           0      0%           0
+  not generated             0      0%           0
+  The target answered with an error.
+─ rejected, per second ──── last 0:32 ─  ─ By agent, most first ─── per second ─
+  20k ┤              ▂                    lg-01          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤              █  ▄                 lg-12          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤              █ ██ ▃   ▁           lg-02          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤              █▃██▄█▄█ █           lg-08          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+  10k ┤              ████████▅█▁▇▆▁▂▃▂    lg-11          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤              █████████████████▇   lg-03          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤              ██████████████████   lg-09          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤              ██████████████████   lg-10          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+      ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁██████████████████   lg-04          721  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
+ ↑↓ choose  Esc back  l log  p pause  s stop  h hold  ? help  q leave

@@ -1,0 +1,15 @@
+[package]
+name = "netanvil-dashboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Full-screen view of a running load test for the terminal"
+
+[dependencies]
+netanvil-proto = { workspace = true }
+netanvil-types = { workspace = true }
+libc = { workspace = true }
+# Only the widgets. Its default features bring crossterm, which can block when it
+# writes to a terminal, and which nothing here needs: see src/terminal.rs.
+ratatui = { version = "0.30.2", default-features = false }

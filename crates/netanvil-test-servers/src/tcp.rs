@@ -36,6 +36,29 @@ use crate::{finish_unless, ServerConfig, SHUTDOWN_GRACE};
 /// connection of every worker alike.
 static TCP_INFO_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Chooses the reads of one worker after which `TCP_INFO` is sampled.
+///
+/// All connections of the worker share the generator. One per connection, seeded
+/// with something that comes back such as the descriptor, would choose the same
+/// reads again and again.
+struct Sampler {
+    rate: f64,
+    rng: RefCell<SmallRng>,
+}
+
+impl Sampler {
+    fn new(rate: f64, rng: SmallRng) -> Self {
+        Self {
+            rate,
+            rng: RefCell::new(rng),
+        }
+    }
+
+    fn chooses(&self) -> bool {
+        self.rate > 0.0 && self.rng.borrow_mut().gen::<f64>() < self.rate
+    }
+}
+
 /// TCP stream that looks at its `TCP_INFO` after a fraction of its reads.
 ///
 /// Implements `AsyncRead` + `AsyncWrite` so handlers use it as a drop-in
@@ -43,8 +66,7 @@ static TCP_INFO_REFUSED: AtomicBool = AtomicBool::new(false);
 struct ObservedStream<'a> {
     inner: &'a compio::net::TcpStream,
     metrics: &'a WorkerMetrics,
-    sample_rate: f64,
-    rng: SmallRng,
+    sampler: &'a Sampler,
     /// Retransmits of this connection that are counted already.
     retransmits: u32,
 }
@@ -53,27 +75,21 @@ impl<'a> ObservedStream<'a> {
     fn new(
         inner: &'a compio::net::TcpStream,
         metrics: &'a WorkerMetrics,
-        sample_rate: f64,
+        sampler: &'a Sampler,
     ) -> Self {
-        let seed = inner.as_raw_fd() as u64 ^ 0xDEAD_BEEF_CAFE_BABE;
         Self {
             inner,
             metrics,
-            sample_rate,
-            rng: SmallRng::seed_from_u64(seed),
+            sampler,
             retransmits: 0,
         }
-    }
-
-    fn should_sample(&mut self) -> bool {
-        self.sample_rate > 0.0 && self.rng.gen::<f64>() < self.sample_rate
     }
 }
 
 impl AsyncRead for ObservedStream<'_> {
     async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
         let result = self.inner.read(buf).await;
-        if result.0.is_ok() && self.should_sample() {
+        if result.0.is_ok() && self.sampler.chooses() {
             sample_tcp_info(
                 self.inner,
                 self.metrics,
@@ -192,6 +208,7 @@ pub fn start_tcp_echo_on(addr: &str) -> TcpEchoHandle {
 
 /// Start a TCP echo server with full configuration.
 pub fn start_tcp_echo_with_config(config: ServerConfig) -> TcpEchoHandle {
+    config.check();
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = shutdown.clone();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<SocketAddr>();
@@ -347,7 +364,10 @@ pub(crate) async fn tcp_accept_loop(
 
     let connections = Rc::new(Connections::default());
     let max_connections = config.max_connections;
-    let sample_rate = config.tcp_health_sample_rate;
+    let sampler = Rc::new(Sampler::new(
+        config.tcp_health_sample_rate,
+        SmallRng::from_entropy(),
+    ));
     let limit_logged = Cell::new(false);
 
     loop {
@@ -377,8 +397,9 @@ pub(crate) async fn tcp_accept_loop(
 
                 let pool = Rc::clone(&pool);
                 let task_metrics = metrics.clone();
+                let sampler = Rc::clone(&sampler);
                 connections.spawn(metrics.clone(), async move {
-                    handle_tcp_connection(stream, &pool, &task_metrics, sample_rate).await;
+                    handle_tcp_connection(stream, &pool, &task_metrics, &sampler).await;
                 });
             }
             Some(Err(e)) => {
@@ -400,9 +421,9 @@ async fn handle_tcp_connection(
     stream: compio::net::TcpStream,
     pool: &BufPool,
     metrics: &WorkerMetrics,
-    sample_rate: f64,
+    sampler: &Sampler,
 ) {
-    let mut observed = ObservedStream::new(&stream, metrics, sample_rate);
+    let mut observed = ObservedStream::new(&stream, metrics, sampler);
     handle_tcp_protocol(&mut observed, pool, metrics).await;
 }
 
@@ -828,6 +849,28 @@ mod tests {
         assert!(refused.load(Ordering::Relaxed));
         sample_tcp_info(&listener, &metrics, &mut retransmits, &refused);
         assert_eq!(metrics.snapshot().tcp_rtt_count, 1);
+    }
+
+    #[compio::test]
+    async fn one_request_connections_are_sampled_at_the_rate() {
+        use std::io::Write;
+
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = BufPool::new(1024, 4);
+        let metrics = WorkerMetrics::new();
+        let sampler = Sampler::new(0.1, SmallRng::seed_from_u64(1));
+        // One after the other, so that the descriptors are reused.
+        for _ in 0..1000 {
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            client.write_all(b"ping").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_tcp_connection(stream, &pool, &metrics, &sampler).await;
+        }
+        // Two reads each: the request and the end of the connection.
+        let samples = metrics.snapshot().tcp_rtt_count;
+        assert!((150..=250).contains(&samples), "{samples} of 2000 reads");
     }
 
     #[compio::test]

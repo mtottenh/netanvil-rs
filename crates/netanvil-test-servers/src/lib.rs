@@ -57,7 +57,7 @@ pub struct ServerConfig {
     /// Metrics reporting interval in seconds. Default: 1.0.
     pub report_interval_secs: f64,
     /// Fraction of TCP reads after which getsockopt(TCP_INFO) is sampled.
-    /// Records RTT, retransmits, and lost segments into server metrics.
+    /// Records RTT and retransmits into server metrics.
     /// 0.0 = disabled (default), 1.0 = every read, 0.01 = ~1% of reads.
     pub tcp_health_sample_rate: f64,
     /// UDP send rate limit in bytes/sec per client. 0 = unlimited.
@@ -90,7 +90,23 @@ impl Default for ServerConfig {
     }
 }
 
+/// Whether `rate` can be a [`ServerConfig::tcp_health_sample_rate`].
+fn check_sample_rate(rate: f64) -> Result<(), String> {
+    if (0.0..=1.0).contains(&rate) {
+        Ok(())
+    } else {
+        Err(format!("must be between 0.0 and 1.0, got {rate}"))
+    }
+}
+
 impl ServerConfig {
+    /// Panics on a setting that no server can be started with.
+    fn check(&self) {
+        if let Err(e) = check_sample_rate(self.tcp_health_sample_rate) {
+            panic!("tcp_health_sample_rate {e}");
+        }
+    }
+
     /// Create a UDP/DNS-tuned config with 4 MiB buffers.
     pub fn udp_default() -> Self {
         Self {
@@ -238,8 +254,8 @@ impl TestServerBuilder {
     }
 
     /// Set the TCP_INFO sample rate (0.0–1.0).  When > 0, that fraction of TCP
-    /// reads is followed by getsockopt(TCP_INFO), recording RTT, retransmits,
-    /// and lost segments.  If the system refuses it, sampling stops with a
+    /// reads is followed by getsockopt(TCP_INFO), recording RTT and
+    /// retransmits.  If the system refuses it, sampling stops with a
     /// warning.
     pub fn tcp_health_sample_rate(mut self, rate: f64) -> Self {
         self.config.tcp_health_sample_rate = rate;
@@ -272,8 +288,13 @@ impl TestServerBuilder {
     }
 
     /// Build and start the server. Blocks until all workers are ready.
+    ///
+    /// Panics if the sample rate is not between 0.0 and 1.0, or if a port
+    /// cannot be served.
     pub fn build(self) -> TestServer {
         use compio::net::SocketOpts;
+
+        self.config.check();
 
         // Resolve port 0 → actual OS-assigned ports
         let tcp_port = self

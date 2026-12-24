@@ -49,8 +49,6 @@ pub struct WorkerMetrics {
     pub tcp_rtt_max_us: AtomicU64,
     /// Total TCP retransmits across all sampled connections.
     pub tcp_retransmits: AtomicU64,
-    /// Total TCP lost segments across all sampled connections.
-    pub tcp_lost: AtomicU64,
 }
 
 impl Default for WorkerMetrics {
@@ -75,7 +73,6 @@ impl WorkerMetrics {
             tcp_rtt_count: AtomicU64::new(0),
             tcp_rtt_max_us: AtomicU64::new(0),
             tcp_retransmits: AtomicU64::new(0),
-            tcp_lost: AtomicU64::new(0),
         }
     }
 
@@ -95,7 +92,6 @@ impl WorkerMetrics {
             tcp_rtt_count: self.tcp_rtt_count.load(Ordering::Relaxed),
             tcp_rtt_max_us: self.tcp_rtt_max_us.load(Ordering::Relaxed),
             tcp_retransmits: self.tcp_retransmits.load(Ordering::Relaxed),
-            tcp_lost: self.tcp_lost.load(Ordering::Relaxed),
         }
     }
 
@@ -114,8 +110,6 @@ impl WorkerMetrics {
         *counted_retransmits = info.tcpi_total_retrans;
         self.tcp_retransmits
             .fetch_add(u64::from(new), Ordering::Relaxed);
-        self.tcp_lost
-            .fetch_add(info.tcpi_lost as u64, Ordering::Relaxed);
     }
 
     #[inline]
@@ -180,7 +174,6 @@ pub struct WorkerSnapshot {
     pub tcp_rtt_count: u64,
     pub tcp_rtt_max_us: u64,
     pub tcp_retransmits: u64,
-    pub tcp_lost: u64,
 }
 
 /// Aggregated metrics across all workers at a point in time.
@@ -204,8 +197,6 @@ pub struct ServerMetricsSummary {
     pub tcp_rtt_max_us: u64,
     /// Total TCP retransmits.
     pub tcp_retransmits: u64,
-    /// Total TCP lost segments.
-    pub tcp_lost: u64,
 }
 
 impl ServerMetricsSummary {
@@ -230,7 +221,6 @@ impl ServerMetricsSummary {
                 summary.tcp_rtt_max_us = snap.tcp_rtt_max_us;
             }
             summary.tcp_retransmits += snap.tcp_retransmits;
-            summary.tcp_lost += snap.tcp_lost;
         }
         summary.connections_active = summary
             .connections_accepted

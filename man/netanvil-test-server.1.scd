@@ -70,8 +70,8 @@ The binary supports three invocation patterns:
 
 *--tcp-health-sample-rate* _RATE_
 	Fraction of TCP reads (0.0-1.0) after which to sample
-	getsockopt(TCP_INFO). Records RTT, retransmits, and lost segments into
-	server metrics. Retransmits are counted up to the latest sample of each
+	getsockopt(TCP_INFO). Records RTT and retransmits into server metrics.
+	A value outside 0.0 to 1.0 is refused. Retransmits are counted up to the latest sample of each
 	connection. If the system refuses TCP_INFO, the server warns once and
 	goes on without samples. Default: _0.0_ (disabled).
 

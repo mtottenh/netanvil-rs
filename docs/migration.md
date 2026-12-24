@@ -295,6 +295,15 @@ soon as the state is no longer `draining`. With `test --api-port`, there is no a
 any more when the test is over. Messages about missing fields of a body have other
 words.
 
+### The test server
+
+- **The number of lost segments is gone**: `netanvil_server_tcp_lost_total` of
+  `--report prometheus`, and `tcp_lost` of `--report json`. The kernel says how many
+  segments it takes to be lost at a moment, and adding that up over samples counted
+  the same ones again and again. `netanvil_server_tcp_retransmits_total` and
+  `tcp_retransmits` remain.
+- **A `--tcp-health-sample-rate` below 0.0 or above 1.0, or `NaN`, is an error.**
+
 ### Programs that use the Rust crates
 
 **Configured headers are no longer in `HttpRequestSpec::headers`.** This compiles

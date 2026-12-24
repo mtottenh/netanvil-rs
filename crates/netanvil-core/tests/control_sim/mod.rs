@@ -212,25 +212,27 @@ impl Loop {
 
 impl Loop {
     /// One window on `queue`, with a command after `part` of it. The command
-    /// returns the rate from then on.
+    /// returns the rate from then on. The capacity is one before the command and
+    /// another after it.
     pub fn run_with_command(
         &mut self,
         part: f64,
         queue: &mut Queue,
-        capacity: f64,
+        capacity: [f64; 2],
         command: impl FnOnce(&mut Self) -> f64,
     ) {
         let (before, after) = (part * self.dt, (1.0 - part) * self.dt);
-        let old = queue.step(self.rate(), capacity, before);
+        let old = queue.step(self.rate(), capacity[0], before);
         self.clock.advance(Duration::from_secs_f64(before));
         let rate = command(self);
-        let new = queue.step(rate, capacity, after);
+        let new = queue.step(rate, capacity[1], after);
         self.clock.advance(Duration::from_secs_f64(after));
         self.time += self.dt;
         let slowest = old.latency_p99_ns.max(new.latency_p99_ns).unwrap();
         let total = old.total_requests + new.total_requests;
         let summary = MetricsSummary {
             total_requests: total,
+            unanswered_count: old.unanswered_count + new.unanswered_count,
             request_rate: total as f64 / self.dt,
             window_duration: Duration::from_secs_f64(self.dt),
             in_flight: new.in_flight,

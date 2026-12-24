@@ -19,6 +19,7 @@ use super::floor::KnownGoodRate;
 use super::growth::{growth_ticks, Growth};
 use super::history::RateHistory;
 use super::policy_ticks;
+use super::shortfall::Shortfall;
 use super::threshold::EXTREME_SEVERITY;
 use super::trace::{ArbiterRecord, EvaluationRecord, Participation, TickRecord, TraceRecorder};
 use super::wrong_way::Bound;
@@ -128,6 +129,7 @@ pub struct Arbiter {
     last_tick: Instant,
     last_increase: Option<Instant>,
     history: RateHistory,
+    shortfall: Shortfall,
     /// The rate that is applied instead of `rate` during a hold.
     held: Option<f64>,
     /// Latest measured p99, as an estimate of how long requests take.
@@ -191,6 +193,7 @@ impl Arbiter {
             last_tick: now,
             last_increase: None,
             history: RateHistory::default(),
+            shortfall: Shortfall::default(),
             held: None,
             latency: Duration::ZERO,
             cooldown_until: now,
@@ -339,7 +342,8 @@ impl Arbiter {
     ///
     /// If a limit was violated already, the requests from before can get slower
     /// for as long as the target works on their queue. So the wait follows the
-    /// latency, and it does not matter how bad it gets. If all was well, there is
+    /// latency, and it does not matter how bad it gets, unless requests pile up
+    /// at the new rate as well. If all was well, there is
     /// no such queue: what gets bad now is news, and must neither prolong the
     /// wait nor be ignored. In both cases, a wait that is over stays over.
     fn see_command(&mut self, momentary: &[f64], now: Instant) {
@@ -362,6 +366,17 @@ impl Arbiter {
             } else if !backoff.is_waiting(slot, delay, now) {
                 backoff.waiting_until[slot] = Some(now);
             }
+        }
+    }
+
+    /// Requests pile up at the new rate. So it is not only the old ones that are
+    /// slow, and the metrics can be judged.
+    fn stop_waiting_for_command(&mut self, now: Instant) {
+        let Some(backoff) = self.backoff.as_mut().filter(|b| b.commanded) else {
+            return;
+        };
+        for end in &mut backoff.waiting_until {
+            *end = Some(end.map_or(now, |end| end.min(now)));
         }
     }
 
@@ -466,11 +481,15 @@ impl Arbiter {
         if self.warmup.is_some_and(|(_, end)| now >= end) {
             self.finish_warmup();
         }
+        self.history.record(now, self.rate);
+        let latency = self.timing.metrics_delay + self.latency.min(MAX_LATENCY_DELAY);
+        self.shortfall.observe(summary, &self.history, latency, now);
+        if self.shortfall.is_certain() {
+            self.stop_waiting_for_command(now);
+        }
         if let Some(ns) = summary.latency_p99_ns {
             self.latency = Duration::from_nanos(ns);
         }
-
-        self.history.record(now, self.rate);
         self.answered |= summary.total_requests > 0;
 
         // ── Evaluate ──
@@ -833,6 +852,10 @@ impl RateController for Arbiter {
     fn resume_from(&mut self, rps: f64) {
         let now = self.clock.now();
         self.rate = rps.clamp(self.bounds.min_rps, self.bounds.max_rps);
+        if now.duration_since(self.last_tick) > self.timing.control_interval {
+            // Nobody has counted the answers for a while.
+            self.shortfall = Shortfall::default();
+        }
         self.last_tick = now;
         // Whatever was in progress belongs to the time before the hold.
         self.backoff = None;

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_dashboard::{is_gone, App, Command, CtrlC, Dashboard, Look, Setup, Source, PATIENCE};
-use netanvil_proto::live::About;
+use netanvil_proto::live::{About, Phase};
 use netanvil_proto::log::{missing, Level, Line, Log};
 
 use crate::stderr;
@@ -70,6 +70,8 @@ struct Output {
     /// Number of the latest line that the view has.
     last: u64,
     is_open: IsOpen,
+    /// The test comes to its end, or was told to.
+    is_ending: bool,
 }
 
 impl Output {
@@ -79,11 +81,19 @@ impl Output {
             last: log.last(),
             log,
             is_open: Arc::new(AtomicBool::new(true)),
+            is_ending: false,
         }
+    }
+
+    /// Somebody has told the test to do that.
+    fn told(&mut self, command: Command) {
+        self.is_ending |= matches!(command, Command::Stop | Command::StopNow);
     }
 
     /// Give the view what is new. Returns whether there was something.
     fn take_in(&mut self, app: &mut App) -> bool {
+        let phase = app.latest().map(|latest| latest.phase);
+        self.is_ending |= matches!(phase, Some(Phase::Draining | Phase::Finished));
         stderr::get().take_in();
         let lines = self.log.after(self.last, usize::MAX);
         let (now, missing) = (Instant::now(), missing(self.last, &lines));
@@ -116,7 +126,12 @@ impl Output {
     /// Somebody has left the view.
     fn left(&mut self) {
         self.is_open.store(false, Relaxed);
-        tracing::info!("the test goes on without the view; Ctrl-C stops it, with a result");
+        match self.is_ending {
+            true => tracing::info!("the view is closed, and the test comes to its end"),
+            false => {
+                tracing::info!("the test goes on without the view; Ctrl-C stops it, with a result")
+            }
+        }
     }
 }
 

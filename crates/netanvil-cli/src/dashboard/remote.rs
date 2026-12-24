@@ -224,6 +224,7 @@ impl Source for Remote {
     }
 
     fn tell(&mut self, command: Command) {
+        self.output.told(command);
         self.wish(Wish::Tell(command));
     }
 

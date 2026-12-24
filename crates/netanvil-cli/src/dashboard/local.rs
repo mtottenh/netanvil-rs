@@ -262,6 +262,7 @@ impl Source for Local {
     }
 
     fn tell(&mut self, command: Command) {
+        self.output.told(command);
         // It fails if the test has just ended.
         let _ = self.commands.send(match command {
             Command::Hold(rate) => WorkerCommand::Hold(HoldCommand::Hold(rate)),

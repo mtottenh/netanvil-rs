@@ -243,6 +243,29 @@ fn ctrl_c_waits_for_the_last_requests_and_again_it_does_not() {
     );
 }
 
+/// Whoever leaves the view then must not think that the load goes on.
+#[test]
+fn leaving_a_test_that_was_stopped_says_that_it_ends() {
+    let _alone = alone();
+    let server = recording::http_after(Duration::from_secs(3600));
+    let mut command = view(&server, "--rps 20 --duration 10m --timeout 1h");
+    let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+    terminal.wait_for_text("of 20 requests/s");
+    answer(&mut terminal, "s", "Stop the test?");
+    terminal.wait_for_text("STOPPING");
+    terminal.send("q");
+    terminal.wait_for("the normal screen", |screen| {
+        !screen.is_other() && screen.normal().contains("the view is closed")
+    });
+    // In the terminal, this is a signal now, and the first one of its kind.
+    terminal.send(CTRL_C);
+    terminal.wait_for_text("interrupted: stopping");
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().code(), Some(1));
+    let normal = terminal.screen.normal();
+    assert!(!normal.contains("goes on without the view"), "{normal}");
+}
+
 #[test]
 fn ctrl_c_at_the_very_beginning_counts() {
     let _alone = alone();

@@ -5,10 +5,11 @@
 //! and that metrics are collected and rate can be adjusted mid-test.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
+use netanvil_serve::Kind;
 use netanvil_types::{
     ConnectionConfig, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpProtocolConfig,
 };
@@ -17,11 +18,13 @@ use netanvil_types::{
 // Simple HTTP client helpers (same pattern as api_behavior.rs)
 // ---------------------------------------------------------------------------
 
-fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+fn connect(kind: Kind, addr: &str) -> impl Read + Write {
+    let config = testing::client(kind, Kind::Agent);
+    testing::connect(addr, config, Duration::from_secs(5))
+}
+
+fn http_get(kind: Kind, addr: &str, path: &str) -> (u16, String) {
+    let mut stream = connect(kind, addr);
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
@@ -33,10 +36,7 @@ fn http_get(addr: &str, path: &str) -> (u16, String) {
 }
 
 fn http_post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut stream = connect(Kind::Leader, addr);
     write!(
         stream,
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -49,10 +49,7 @@ fn http_post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
 }
 
 fn http_put(addr: &str, path: &str, body: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut stream = connect(Kind::Leader, addr);
     write!(
         stream,
         "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -65,10 +62,7 @@ fn http_put(addr: &str, path: &str, body: &str) -> (u16, String) {
 }
 
 fn http_post(addr: &str, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut stream = connect(Kind::Leader, addr);
     write!(
         stream,
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -94,7 +88,8 @@ fn parse_http_response(raw: &str) -> (u16, String) {
 /// Start an agent on a free port and return its address. It serves until the
 /// process exits.
 fn start_agent() -> String {
-    let server = AgentServer::new("127.0.0.1:0", 1, None).expect("start agent");
+    let access = testing::access(Kind::Agent);
+    let server = AgentServer::new("127.0.0.1:0", 1, None, access).expect("start agent");
     let addr = server.local_addr().unwrap().to_string();
     std::thread::spawn(move || server.run());
     addr
@@ -146,7 +141,7 @@ fn poll_metrics_until_requests(api_addr: &str, timeout: Duration) -> serde_json:
             panic!("timed out waiting for metrics with requests > 0");
         }
         std::thread::sleep(Duration::from_millis(300));
-        let (status, body) = http_get(api_addr, "/metrics");
+        let (status, body) = http_get(Kind::Metrics, api_addr, "/metrics");
         if status == 200 {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
                 if json["total_requests"].as_u64().unwrap_or(0) > 0 {
@@ -336,7 +331,7 @@ fn agent_tcp_rate_control() {
     std::thread::sleep(Duration::from_millis(1000));
 
     // Verify the target RPS increased
-    let (status, body) = http_get(&api_addr, "/status");
+    let (status, body) = http_get(Kind::Leader, &api_addr, "/status");
     assert_eq!(status, 200);
     let status_json: serde_json::Value = serde_json::from_str(&body).unwrap();
     let target = status_json["target_rps"].as_f64().unwrap_or(0.0);

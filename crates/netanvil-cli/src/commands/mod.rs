@@ -5,7 +5,17 @@ pub mod leader_server;
 mod signals;
 pub mod test;
 
+use anyhow::Context;
+use netanvil_serve::{Access, Port, Service};
 use netanvil_types::TestConfig;
+
+/// Listen on `--metrics-port` of a leader.
+fn listen_for_metrics(leader: Port, port: u16, access: Access) -> anyhow::Result<Service> {
+    let service = Service::bind_metrics(leader, &port.to_string(), access)
+        .with_context(|| format!("cannot listen on --metrics-port {port}"))?;
+    tracing::info!(addr = %service.local_addr()?, "metrics listening");
+    Ok(service)
+}
 
 /// Fail if the rate depends on a signal that nothing can provide. `has_api` is
 /// whether others can send one while the test runs.

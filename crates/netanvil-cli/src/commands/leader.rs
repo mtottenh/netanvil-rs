@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,10 +9,10 @@ use anyhow::{anyhow, Context};
 use netanvil_distributed::{
     CancelResult, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
-use netanvil_serve::Token;
-use netanvil_types::{TestConfig, TestSpec, TlsConfig};
+use netanvil_serve::{Access, Credentials, Port};
+use netanvil_types::{TestConfig, TestSpec};
 
-use crate::access::{AgentCredentials, MetricsAccess};
+use crate::access::{self, Certificates, ClusterFiles};
 use crate::commands::signals::Signals;
 use crate::output::{self, Failure, OutputArgs, Progress};
 
@@ -19,26 +20,16 @@ pub fn run(
     workers: Vec<String>,
     spec: TestSpec,
     output: OutputArgs,
-    agents: AgentCredentials,
-    allow_unencrypted_target_key: bool,
+    certs: Option<PathBuf>,
+    files: ClusterFiles,
     metrics_port: Option<u16>,
-    metrics_access: MetricsAccess,
 ) -> Result<ExitCode, Failure> {
     let summary = spec.summary();
     let Checked {
         config,
-        tls,
-        token,
-        metrics_token,
-    } = check(
-        spec,
-        &workers,
-        agents,
-        allow_unencrypted_target_key,
-        metrics_port,
-        metrics_access,
-    )?;
-    let is_open = tls.is_none() && token.is_none();
+        credentials,
+        metrics,
+    } = check(spec, certs, files, metrics_port)?;
 
     tracing::info!(
         agents = workers.len(),
@@ -47,8 +38,8 @@ pub fn run(
     );
 
     // Before the test, so that it does not run unobserved.
-    let metrics = metrics_port
-        .map(|port| MetricsAccess::listen(port, metrics_token))
+    let metrics = metrics
+        .map(|(port, access)| super::listen_for_metrics(Port::Test, port, access))
         .transpose()?;
 
     // --- Run through the same TestQueue/scheduler path as daemon mode ---
@@ -75,9 +66,7 @@ pub fn run(
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {
         workers,
-        tls,
-        token,
-        allow_unencrypted_target_key,
+        credentials,
         // The test has its own.
         external_metrics: None,
         agents: Arc::new(Mutex::new(Vec::new())),
@@ -173,7 +162,7 @@ pub fn run(
     }
 
     let info = info.context("the test is not known any more")?;
-    let error = info.error.map(|error| explain(&error, is_open));
+    let error = info.error.map(|e| anyhow!("the test failed: {e}"));
     let error = match error {
         // Whoever stopped the test needs to know what else went wrong.
         Some(error) if was_interrupted.get() => {
@@ -203,56 +192,40 @@ pub fn run(
 /// A test that can be handed to the agents.
 pub(crate) struct Checked {
     pub config: TestConfig,
-    pub tls: Option<TlsConfig>,
-    pub token: Option<Token>,
-    pub metrics_token: Option<Token>,
+    /// Of the leader.
+    pub credentials: Credentials,
+    /// Where to offer metrics, if anybody wants them.
+    pub metrics: Option<(u16, Access)>,
 }
 
 /// What can be checked before any agent is contacted.
 pub(crate) fn check(
     spec: TestSpec,
-    workers: &[String],
-    agents: AgentCredentials,
-    allow_unencrypted_target_key: bool,
+    certs: Option<PathBuf>,
+    files: ClusterFiles,
     metrics_port: Option<u16>,
-    metrics_access: MetricsAccess,
 ) -> Result<Checked, Failure> {
     let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
     super::check_signals(&config, false).map_err(Failure::usage)?;
 
-    metrics_access
-        .check_used(metrics_port)
-        .map_err(Failure::usage)?;
-    let metrics_token = metrics_access.load().map_err(Failure::usage)?;
-    let (tls, token) = agents
-        .load(workers, metrics_token.as_ref())
-        .map_err(Failure::usage)?;
-    if !allow_unencrypted_target_key {
-        netanvil_distributed::check_secrets(&config, tls.is_some()).map_err(|e| {
-            Failure::usage(anyhow!(
-                "{e}, where anyone on the network can read it. Encrypt the connections to the \
-                 agents with --tls-ca, --tls-cert and --tls-key, or accept the risk with \
-                 --allow-unencrypted-target-key"
-            ))
-        })?;
-    }
+    let certificates = || {
+        access::refuse_tokens(&[access::AGENT_TOKEN, access::METRICS_TOKEN])?;
+        let certificates = Certificates::new(certs)?;
+        let credentials = certificates.leader(files)?;
+        let metrics = match metrics_port {
+            Some(port) => {
+                let what = "the metrics of the leader (--metrics-port)";
+                Some((port, certificates.of_a_test(what)?))
+            }
+            None => None,
+        };
+        anyhow::Ok((credentials, metrics))
+    };
+    let (credentials, metrics) = certificates().map_err(Failure::usage)?;
     Ok(Checked {
         config,
-        tls,
-        token,
-        metrics_token,
+        credentials,
+        metrics,
     })
-}
-
-/// `is_open` is whether the agents were contacted without any credentials.
-fn explain(error: &str, is_open: bool) -> anyhow::Error {
-    if is_open && error.to_lowercase().contains("connection refused") {
-        return anyhow!(
-            "the test failed: {error}\n\
-             Agents that were started without a token or certificates only accept leaders on \
-             the same machine. Start them with --agent-token-file, and this leader as well."
-        );
-    }
-    anyhow!("the test failed: {error}")
 }

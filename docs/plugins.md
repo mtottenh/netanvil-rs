@@ -624,7 +624,6 @@ leader is started. `leader` has the same options for plugins as `test`:
 
 ```bash
 netanvil-cli leader --workers agent1:9090,agent2:9090 \
-  --agent-token-file netanvil.token \
   --url http://api.example.com --plugin generator.lua \
   --rps 20000 --duration 60s
 ```

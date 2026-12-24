@@ -9,8 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::run_test;
+use netanvil_core::GenericTestBuilder;
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, RateConfig, SchedulerConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, GenerateError, HttpRequestSpec, RateConfig, RequestContext, RequestGenerator,
+    SchedulerConfig, TestConfig,
+};
 
 // ---------------------------------------------------------------------------
 // Test server
@@ -334,14 +338,33 @@ fn latency_reflects_server_delay() {
     );
 }
 
+/// Holds up its worker once, as a client that cannot keep up would.
+struct StallingGenerator {
+    inner: Box<dyn RequestGenerator<Spec = HttpRequestSpec>>,
+    generated: u64,
+}
+
+impl RequestGenerator for StallingGenerator {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError> {
+        self.generated += 1;
+        if self.generated == 100 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        self.inner.generate(context)
+    }
+}
+
+/// Every check is either a lower bound that a slower machine only exceeds more,
+/// or compares with the server's delay, far above what a request takes.
 #[test]
 fn coordinated_omission_detected_with_intermittent_delays() {
+    const DELAY: Duration = Duration::from_millis(200);
     let server = start_test_server();
 
-    // Hit the /intermittent endpoint which delays every 20th request by 200ms.
-    // At 200 RPS, a 200ms stall means ~40 requests pile up behind it.
-    // Without CO correction, p99 would be ~200ms.
-    // With CO correction, those 40 queued requests show their true wait time.
+    // /intermittent delays every 20th request by DELAY. The client itself also
+    // stalls once, for a second, in which 200 requests become due.
     let config = TestConfig {
         targets: vec![format!("http://{}/intermittent", server.addr)],
         duration: Duration::from_secs(3),
@@ -355,23 +378,53 @@ fn coordinated_omission_detected_with_intermittent_delays() {
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
+    let generators =
+        netanvil_http::generator_factory(config.targets.clone(), http::Method::GET, None);
+    let result = GenericTestBuilder::new(
+        config,
+        |_| HttpExecutor::with_timeout(Duration::from_secs(10)),
+        Box::new(move |core| {
+            Box::new(StallingGenerator {
+                inner: generators(core),
+                generated: 0,
+            }) as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
+        }),
+        netanvil_http::transformer_factory(vec![]),
+    )
+    .run()
     .unwrap();
 
     assert!(result.total_requests > 300);
-    // p50 should be fast (most requests are instant)
+    assert_eq!(result.total_errors, 0);
+    let response = &result.histograms.response_time;
+    let service = &result.histograms.service_time;
+    let delay = DELAY.as_nanos() as u64;
+
+    // The server's delays show in the high percentiles: every delayed answer
+    // took at least that long.
+    let slow = service
+        .iter_recorded()
+        .filter(|v| v.value_iterated_to() >= delay);
+    let slow: u64 = slow.map(|v| v.count_at_value()).sum();
+    assert!(slow >= result.total_requests / 20, "{slow} slow requests");
     assert!(
-        result.latency_p50.unwrap() < Duration::from_millis(50),
-        "p50 should be fast for non-delayed requests: {:?}",
-        result.latency_p50
-    );
-    // p99 should reflect the periodic delays + queue buildup
-    assert!(
-        result.latency_p99 > Some(Duration::from_millis(10)),
-        "p99 should show impact of periodic delays: {:?}",
+        result.latency_p99 >= Some(DELAY),
+        "{:?}",
         result.latency_p99
+    );
+
+    // The others are not held up by them. Only the fastest are looked at: a
+    // busy machine alone can delay most requests for longer than the server
+    // does.
+    let fast = Duration::from_nanos(service.value_at_quantile(0.01));
+    assert!(fast < DELAY, "even the fastest hundredth took {fast:?}");
+
+    // The requests due while the client stalled count their waiting time, which
+    // is half a second on average for a third of all requests.
+    let waited = Duration::from_nanos((response.mean() - service.mean()).max(0.0) as u64);
+    assert!(
+        waited >= Duration::from_millis(100),
+        "latency counts only {waited:?} of waiting on average"
     );
 }
 

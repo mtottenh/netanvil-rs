@@ -567,9 +567,14 @@ fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
     let is_echo = mode == TcpTestMode::Echo;
     let sends_only = mode == TcpTestMode::Sink;
     let receives_only = mode == TcpTestMode::Source;
+    let default = TcpProtocolConfig::default();
     let ignored = [
         ("framing", !is_echo && tcp.framing != TcpFraming::Raw),
         ("expect_response", !is_echo && !tcp.expect_response),
+        (
+            "max_response_bytes",
+            !is_echo && tcp.max_response_bytes != default.max_response_bytes,
+        ),
         ("payload_hex", receives_only && !tcp.payload.is_empty()),
         (
             "request_size",
@@ -598,6 +603,22 @@ fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
             mode.names(),
             tcp.payload.len()
         ));
+    }
+    if tcp.max_response_bytes != default.max_response_bytes {
+        let limit = "tcp: max_response_bytes (--max-response-bytes)";
+        if tcp.max_response_bytes == 0 {
+            return fail(format!("{limit} must be at least 1"));
+        }
+        if !tcp.expect_response {
+            return fail(format!("{limit} has no effect without expect_response"));
+        }
+        if matches!(tcp.framing, TcpFraming::Raw | TcpFraming::FixedSize(_)) {
+            return fail(format!(
+                "{limit} has no effect with {} framing, which defines the size of the response; \
+                 it is for length-prefix and delimiter",
+                tcp.framing
+            ));
+        }
     }
     // Such a test would pass without having tested anything.
     let sends_nothing = tcp.request_size.is_zero() && tcp.payload.is_empty() && !has_plugin;
@@ -1167,7 +1188,7 @@ mod tests {
     #[test]
     fn tcp_options_have_to_fit_the_mode() {
         type Edit = fn(&mut TcpProtocolConfig);
-        let options: [(&str, Edit, &str); 7] = [
+        let options: [(&str, Edit, &str); 8] = [
             (
                 "framing",
                 |t| t.framing = TcpFraming::LengthPrefixed { width: 2 },
@@ -1191,6 +1212,16 @@ mod tests {
             ),
             ("latency_us", |t| t.latency_us = Some(5), "rr crr maerts"),
             ("error_rate", |t| t.error_rate = Some(5), "rr crr"),
+            (
+                "max_response_bytes",
+                |t| {
+                    if t.mode == TcpTestMode::Echo {
+                        t.framing = TcpFraming::LengthPrefixed { width: 4 };
+                    }
+                    t.max_response_bytes = 5;
+                },
+                "echo",
+            ),
         ];
         for mode in ["echo", "rr", "crr", "stream", "maerts", "bidir"] {
             // Something to transfer.
@@ -1211,6 +1242,29 @@ mod tests {
                     false => rejects(result, &format!("tcp: {name} has no effect in mode")),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_limit_on_responses_needs_a_server_that_decides_their_size() {
+        let limited = |framing: &str, expect_response, max| {
+            tcp(|t| {
+                t.framing = framing.parse().unwrap();
+                t.expect_response = expect_response;
+                t.max_response_bytes = max;
+            })
+        };
+        for framing in ["length-prefix:1", "length-prefix:4", "delimiter"] {
+            limited(framing, true, 5).unwrap();
+            limited(framing, true, usize::MAX).unwrap();
+            rejects(limited(framing, true, 0), "at least 1");
+            rejects(limited(framing, false, 5), "without expect_response");
+        }
+        for framing in ["raw", "fixed:9"] {
+            rejects(
+                limited(framing, true, 5),
+                &format!("with {framing} framing"),
+            );
         }
     }
 

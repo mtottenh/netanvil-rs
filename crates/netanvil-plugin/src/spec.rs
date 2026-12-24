@@ -29,7 +29,8 @@ use serde::de::DeserializeOwned;
 use crate::error::{PluginError, Result};
 use crate::types::PluginHttpRequestSpec;
 
-const RESPONSE_MAX_BYTES: usize = 65536;
+/// Larger than any datagram.
+const UDP_RESPONSE_MAX_BYTES: usize = 65536;
 
 /// Upper bound on remembered plugin-supplied host names, so that a script
 /// generating names cannot grow the cache without limit.
@@ -614,7 +615,7 @@ impl PluginSpec for TcpRequestSpec {
             payload,
             framing: config.framing.clone(),
             expect_response: config.expect_response,
-            response_max_bytes: RESPONSE_MAX_BYTES,
+            response_max_bytes: config.max_response_bytes,
             mode: config.mode,
             request_size,
             response_size: defaults.response_size.sample(&mut defaults.rng),
@@ -664,7 +665,7 @@ impl PluginSpec for UdpRequestSpec {
                 .payload
                 .map_or_else(|| defaults.payload.clone(), Bytes::from),
             expect_response: defaults.expect_response,
-            response_max_bytes: RESPONSE_MAX_BYTES,
+            response_max_bytes: UDP_RESPONSE_MAX_BYTES,
         })
     }
 }
@@ -888,6 +889,7 @@ mod tests {
             framing: netanvil_types::TcpFraming::LengthPrefixed { width: 2 },
             response_size: ValueDistribution::Fixed(77),
             expect_response: false,
+            max_response_bytes: 78,
             latency_us: Some(5),
             error_rate: Some(6),
             ..Default::default()
@@ -899,6 +901,7 @@ mod tests {
         assert_eq!(spec.framing, config.framing);
         assert_eq!((spec.request_size, spec.response_size), (9, 77));
         assert!(!spec.expect_response);
+        assert_eq!(spec.response_max_bytes, 78);
         assert_eq!((spec.latency_us, spec.error_rate), (Some(5), Some(6)));
         assert!(b.postcard(&tcp(70_000)).is_err());
 

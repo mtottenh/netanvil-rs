@@ -419,6 +419,9 @@ datagrams are ignored; if nothing else arrives until the timeout, the error says
 why they were not accepted.
 Response codes other than NOERROR and NXDOMAIN, such as SERVFAIL and REFUSED,
 count as errors. Truncated responses are requested again over TCP.
+Each takes a connection and a local port of its own, which cannot be used again
+for a minute. If they run out, the requests fail as errors of the client; use
+more target addresses or a lower rate.
 
 # REDIS OPTIONS
 
@@ -478,6 +481,12 @@ TCP targets support pluggable framing:
 *--delimiter* _BYTES_
 	Delimiter for *delimiter* framing. Backslash escapes accepted
 	(_\\r\\n_, _\\n_, _\\0_). Default: _\\r\\n_.
+
+*--max-response-bytes* _N_
+	For *length-prefix* and *delimiter*: a longer response is an error.
+	Default: _134217728_ (128 MiB). Responses are discarded while they arrive,
+	so long ones take no memory. The limit finds servers that use another
+	framing: text taken for a 4-byte length is longer than the default.
 
 # SIZE DISTRIBUTIONS
 

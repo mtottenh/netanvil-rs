@@ -126,7 +126,8 @@ impl StreamReader {
                 self.consume(delimiter.len());
                 return Ok(());
             }
-            self.fill(stream, 0).await?;
+            // A reply that was long so far probably goes on.
+            self.fill(stream, max - left).await?;
         }
     }
 

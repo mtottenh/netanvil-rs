@@ -197,8 +197,12 @@ impl ConnectionWait {
         };
         let timeout = self.timeout.get();
         match &*self.replies.borrow() {
-            Some(replies) => !replies.has_lost(sent, timeout, Instant::now()),
-            None => sent.elapsed() < timeout / 2,
+            Some(replies) if replies.longest_wait().is_some() => {
+                !replies.has_lost(sent, timeout, Instant::now())
+            }
+            // As much as a request needs to be sent. One that was alone may have
+            // had less, and then its timeout says nothing.
+            _ => sent.elapsed() < timeout / 2,
         }
     }
 
@@ -281,6 +285,17 @@ mod tests {
         }
         assert!(!was_cut_short(200));
         assert!(was_cut_short(50));
+    }
+
+    #[test]
+    fn a_silent_target_is_not_blamed_for_a_request_without_time() {
+        let target = Rc::<ReplyTimes>::default();
+        target.sent(Instant::now() - 5000 * MS);
+        for (sent, is_blamed) in [(100, false), (600, true)] {
+            let wait = wait(900 * MS, sent * MS);
+            wait.replies.replace(Some(target.clone()));
+            assert_eq!(!wait.was_cut_short(), is_blamed, "{sent}");
+        }
     }
 
     /// Targets learn from requests that are over.

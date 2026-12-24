@@ -72,7 +72,7 @@ fn tcp_echo() -> SocketAddr {
 }
 
 /// Answers each `size` bytes with `reply`.
-fn redis(size: usize, reply: Vec<u8>) -> SocketAddr {
+fn replies_with(size: usize, reply: Vec<u8>) -> SocketAddr {
     let reply: &'static [u8] = reply.leak();
     serve(move |mut stream| {
         let mut request = vec![0; size];
@@ -99,7 +99,16 @@ fn udp_echo() -> SocketAddr {
 /// Run requests one after the other, and count what those after the first few
 /// allocate.
 #[track_caller]
-fn check<G, E>(name: &str, mut generator: G, executor: E)
+fn check<G, E>(name: &str, generator: G, executor: E)
+where
+    G: RequestGenerator,
+    E: RequestExecutor<Spec = G::Spec>,
+{
+    check_below(LIMIT, name, generator, executor);
+}
+
+#[track_caller]
+fn check_below<G, E>(limit: usize, name: &str, mut generator: G, executor: E)
 where
     G: RequestGenerator,
     E: RequestExecutor<Spec = G::Spec>,
@@ -129,7 +138,7 @@ where
         (ALLOCATED.get() - before) / requests as usize
     };
     let each = compio::runtime::Runtime::new().unwrap().block_on(run);
-    assert!(each < LIMIT, "{name}: {each} bytes per request");
+    assert!(each < limit, "{name}: {each} bytes per request");
 }
 
 #[test]
@@ -165,15 +174,34 @@ fn requests_allocate_no_memory_for_their_payload() {
         check(&format!("udp {matching:?}"), generator, executor);
     }
 
+    // Far larger than what is read at once. Every read costs some hundred bytes.
+    let long = vec![b'x'; 1 << 20];
+    let limit = long.len() / 20;
+    let prefixed = [&(long.len() as u32).to_be_bytes()[..], &long].concat();
+    let delimited = [&long[..], b"\r\n"].concat();
+    for (framing, reply) in [
+        (TcpFraming::LengthPrefixed { width: 4 }, prefixed),
+        (TcpFraming::Delimiter(b"\r\n".to_vec()), delimited),
+    ] {
+        let name = format!("tcp {framing}, long reply");
+        let request = match framing {
+            TcpFraming::Delimiter(_) => 6,
+            _ => 8,
+        };
+        let servers = vec![replies_with(request, reply)];
+        let generator = SimpleTcpGenerator::new(servers, "ping", framing, true);
+        check_below(limit, &name, generator, TcpExecutor::new());
+    }
+
     let value = String::from_utf8(payload).unwrap();
     let args = vec!["key".to_string(), value.clone()];
     let set = format!("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n${PAYLOAD}\r\n{value}\r\n");
-    let server = redis(set.len(), b"+OK\r\n".to_vec());
+    let server = replies_with(set.len(), b"+OK\r\n".to_vec());
     let generator = SimpleRedisGenerator::new(vec![server], "SET".into(), args);
     check("redis SET", generator, RedisExecutor::new(TIMEOUT));
 
     let get = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
-    let server = redis(get.len(), format!("${PAYLOAD}\r\n{value}\r\n").into());
+    let server = replies_with(get.len(), format!("${PAYLOAD}\r\n{value}\r\n").into());
     let generator = SimpleRedisGenerator::new(vec![server], "GET".into(), vec!["key".into()]);
     check("redis GET", generator, RedisExecutor::new(TIMEOUT));
 }

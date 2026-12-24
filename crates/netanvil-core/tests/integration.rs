@@ -185,8 +185,9 @@ fn make_config(server: &TestServer, rps: f64, duration: Duration, cores: usize) 
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Every request of the schedule is accounted for, however late a slow machine
-/// gets to it: 200 per second for 3 seconds.
+/// Every request of the schedule is sent and recorded once, however late a slow
+/// machine gets to it: 200 per second for 3 seconds. So few fit into the queues
+/// that none has to be dropped.
 #[test]
 fn full_pipeline_generates_load_at_target_rate() {
     let server = start_test_server();
@@ -200,24 +201,18 @@ fn full_pipeline_generates_load_at_target_rate() {
     .unwrap();
 
     assert_eq!(result.total_errors, 0);
-    let not_sent = result.saturation.backpressure_drops + result.saturation.in_flight_drops;
-    let scheduled = result.total_requests + result.abandoned_requests + not_sent;
+    assert_eq!(result.abandoned_requests, 0);
+    assert_eq!(result.saturation.backpressure_drops, 0);
+    assert_eq!(result.saturation.in_flight_drops, 0);
     assert!(
-        (598..=602).contains(&scheduled),
-        "expected 600 requests to be scheduled, got {scheduled}"
-    );
-    assert!(
-        result.total_requests >= 100,
-        "only {} requests were answered",
+        (598..=602).contains(&result.total_requests),
+        "expected 600 requests, got {}",
         result.total_requests
     );
-
-    let server_count = server.request_count();
-    let sent = result.total_requests..=result.total_requests + result.abandoned_requests;
-    assert!(
-        sent.contains(&server_count),
-        "server saw {server_count} requests, expected {sent:?}"
-    );
+    assert_eq!(server.request_count(), result.total_requests);
+    let histograms = &result.histograms;
+    assert_eq!(histograms.response_time.len(), result.total_requests);
+    assert_eq!(histograms.service_time.len(), result.total_requests);
 }
 
 #[test]
@@ -317,7 +312,7 @@ fn step_rate_changes_throughput() {
     let recorded = gaps.clone();
     let generators =
         netanvil_http::generator_factory(config.targets.clone(), http::Method::GET, None);
-    GenericTestBuilder::new(
+    let result = GenericTestBuilder::new(
         config,
         |_| HttpExecutor::with_timeout(Duration::from_secs(10)),
         Box::new(move |core| {
@@ -335,6 +330,14 @@ fn step_rate_changes_throughput() {
     .unwrap();
 
     let mut gaps = gaps.lock().unwrap().clone();
+    // Everything that was due was sent and recorded once. Each core's first
+    // request has no gap.
+    let generated = gaps.len() as u64 + 2;
+    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.abandoned_requests, 0);
+    assert_eq!(result.total_requests, generated);
+    assert_eq!(server.request_count(), generated);
+    assert_eq!(result.histograms.response_time.len(), generated);
     gaps.sort();
     let slow = gaps
         .iter()
@@ -487,6 +490,15 @@ fn coordinated_omission_detected_with_intermittent_delays() {
     let response = &result.histograms.response_time;
     let service = &result.histograms.service_time;
     let delay = DELAY.as_nanos() as u64;
+    // Each request once: no more than were due, and one sample of each kind.
+    assert!(
+        result.total_requests <= 601,
+        "{} requests",
+        result.total_requests
+    );
+    assert_eq!(response.len(), result.total_requests, "response samples");
+    assert_eq!(service.len(), result.total_requests, "service samples");
+    assert_eq!(server.request_count(), result.total_requests, "missing results");
 
     // The server's delays show in the high percentiles: every delayed answer
     // took at least that long.

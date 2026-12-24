@@ -76,6 +76,8 @@ struct Fake {
     lies: Option<fn(&mut WindowReport)>,
     /// Time until a request completes, for the reports during the test.
     latency: f64,
+    /// From then on, it answers as if it had another test.
+    confused_at: Option<f64>,
     /// What it says about its machine at a time of the test.
     warns: fn(f64) -> Vec<String>,
 
@@ -126,6 +128,7 @@ fn agent(id: &str) -> Fake {
         last_words: "out of memory",
         lies: None,
         latency: 0.0,
+        confused_at: None,
         warns: |_| Vec::new(),
         config: None,
         prepared: None,
@@ -460,8 +463,17 @@ impl NodeClient for Cluster {
             let phase = a.phase();
             let failed = a.fails_at.is_some() && phase == TestPhase::Finished;
             let objects = a.objects.is_some();
+            let other = TestRef {
+                test_id: "other".into(),
+                leader_id: "x".into(),
+            };
+            let is_confused = a.confused_at.is_some_and(|at| a.elapsed() >= at);
             Ok(TestReport {
-                test: a.confuses.clone().unwrap_or(request.test.clone()),
+                test: match &a.confuses {
+                    _ if is_confused => other,
+                    Some(test) => test.clone(),
+                    None => request.test.clone(),
+                },
                 at_ms: a.prepared.unwrap().elapsed().as_millis() as u64,
                 phase: match a.goes_back {
                     _ if objects => TestPhase::Finished,
@@ -520,6 +532,7 @@ impl NodeClient for Cluster {
             }
             let mut result = NodeResult {
                 duration_secs: sending.as_secs_f64(),
+                last_sent_secs: sending.as_secs_f64(),
                 counts,
                 abandoned_requests: 1,
                 packets: PacketCounterDeltas {
@@ -1009,6 +1022,16 @@ async fn the_words_of_an_agent_are_only_text() {
         let error = error.as_ref().unwrap();
         assert!(error.contains("gone\\u{1b}[2J\\nPASSED"), "{error:?}");
     }
+    let warning = Fake {
+        warns: |_| vec!["slow\x1b[1m\nmachine\u{202e}".into()],
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[warning]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(
+        seen.result().nodes[0].warnings,
+        ["slow\\u{1b}[1m\\nmachine\\u{202e}"]
+    );
     let refusing = Fake {
         refuses: Some("go\naway"),
         ..agent("a")
@@ -1018,6 +1041,22 @@ async fn the_words_of_an_agent_are_only_text() {
         .await
         .error();
     assert!(error.contains("go\\naway"), "{error:?}");
+}
+
+/// It has the test of somebody else, or answers for another agent.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_only_answers_about_another_test_is_given_up() {
+    let confused = Fake {
+        confused_at: Some(2.0),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), confused]);
+    let began = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(4))).await;
+    assert_eq!(seen.result().nodes[1].status, NodeStatus::Lost);
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(error.contains("about test other of leader x"), "{error}");
+    assert!(began.elapsed() < secs(20.0), "{:?}", began.elapsed());
 }
 
 /// Its last usable report counts, and the others do its part.

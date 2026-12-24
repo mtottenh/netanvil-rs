@@ -1263,14 +1263,17 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         for (i, answer) in answers {
             let node = &mut self.nodes[i];
             // An agent that only sends nonsense is as good as lost.
-            let answer = answer.and_then(|report| match report.check() {
-                Ok(()) => Ok(report),
-                Err(e) => Err(NodeError::NoAnswer(format!("unusable report: {e}"))),
+            let answer = answer.and_then(|report| {
+                let usable = match report.test == self.test {
+                    true => report.check(),
+                    false => Err(format!("it is about {}", report.test)),
+                };
+                match usable {
+                    Ok(()) => Ok(report),
+                    Err(e) => Err(NodeError::NoAnswer(format!("unusable report: {e}"))),
+                }
             });
             match answer {
-                Ok(report) if report.test != self.test => {
-                    tracing::warn!(node = %node.id, "ignoring a report about {}", report.test);
-                }
                 Ok(report) => {
                     node.reported = Instant::now();
                     node.last_seen = SystemTime::now();
@@ -1283,6 +1286,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         node.report = report.window;
                     }
                     for warning in report.warnings {
+                        let warning = printable(&warning).into_owned();
                         let known: usize = node.warnings.iter().map(String::len).sum();
                         let fits = known + warning.len() <= MAX_WARNINGS;
                         if fits && !node.warnings.contains(&warning) {
@@ -1417,23 +1421,19 @@ fn sending_secs(node: &NodeOutcome) -> f64 {
     node.result.duration_secs
 }
 
-/// How long it took to send a limited number of requests, in seconds.
+/// How long it took to send a limited number of requests, in seconds: until the
+/// next request of the cluster would have been due.
 ///
-/// The time of a node lasts until its own next request would have been due. At
-/// its part of the rate, that is later than the next one of all nodes. On
-/// average, their times are as long as this number of requests takes at the
-/// whole rate. But a node can be behind the others, and it sent its last request
-/// one interval before the end of its time.
+/// The time of a node lasts until its own next request would have been due. The
+/// first of these is the next one of the cluster, as the workers of all nodes take
+/// turns. But a node can have had more requests to send than the others, or be
+/// behind them, and all requests were sent within the time.
 fn time_to_send_all(nodes: &[NodeOutcome]) -> f64 {
-    let rate: f64 = nodes.iter().map(|n| n.target_rps).sum();
-    let weighted = nodes.iter().map(|n| sending_secs(n) * n.target_rps);
-    let average = weighted.sum::<f64>() / rate;
-    let last_sent = nodes.iter().map(|n| match n.target_rps > 0.0 {
-        true => sending_secs(n) - n.target_rps.recip(),
-        false => sending_secs(n),
-    });
-    // Without a rate, the average is not a number and does not count.
-    last_sent.fold(average, f64::max)
+    // The time of any other node ends with its last report.
+    let on_time = nodes.iter().filter(|n| n.status == NodeStatus::Completed);
+    let next_due = on_time.map(sending_secs).reduce(f64::min);
+    let last_sent = nodes.iter().map(|n| n.result.last_sent_secs);
+    last_sent.fold(next_due.unwrap_or(0.0), f64::max)
 }
 
 /// What is known about a node that did not deliver its result.
@@ -1442,8 +1442,11 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         Some(warmup) => report.histograms.since(warmup).unwrap_or_default(),
         None => report.histograms.clone(),
     };
+    let duration_secs = (report.elapsed_secs - warmup.as_secs_f64()).max(0.0);
     NodeResult {
-        duration_secs: (report.elapsed_secs - warmup.as_secs_f64()).max(0.0),
+        duration_secs,
+        // It was sending until then.
+        last_sent_secs: duration_secs,
         counts: report.measured,
         abandoned_requests: 0,
         packets: PacketCounterDeltas::default(),
@@ -1522,38 +1525,46 @@ mod tests {
 
     #[test]
     fn a_few_requests_take_as_long_as_on_one_node() {
+        // Until the next request of a node is due, and when it sent its last one.
         let time = |nodes: &[(f64, f64)]| {
             let nodes = nodes
                 .iter()
-                .map(|&(duration_secs, target_rps)| NodeOutcome {
+                .map(|&(duration_secs, last_sent_secs)| NodeOutcome {
                     id: NodeId("a".into()),
                     addr: "a:1".into(),
                     status: NodeStatus::Completed,
                     error: None,
                     warnings: Vec::new(),
-                    target_rps,
+                    target_rps: 1.0,
                     result: NodeResult {
                         duration_secs,
+                        last_sent_secs,
                         ..Default::default()
                     },
                 });
-            time_to_send_all(&nodes.collect::<Vec<_>>())
+            nodes.collect::<Vec<_>>()
         };
-        let near = |actual: f64, expected: f64| {
+        let near = |nodes: &[NodeOutcome], expected: f64| {
+            let actual = time_to_send_all(nodes);
             assert!((actual - expected).abs() < 1e-6, "{actual}, not {expected}");
         };
-        near(time(&[(0.75, 4.0)]), 0.75);
-        // Two requests at 0.5 rps, and five at 1 rps. All agents begin at once.
-        let sixth = 1.0 / 6.0;
-        near(time(&[(6.0, sixth), (6.0, sixth), (0.0, sixth)]), 4.0);
-        let third = 1.0 / 3.0;
-        near(time(&[(6.0, third), (6.0, third), (3.0, third)]), 5.0);
-        // 60 and 20 requests at different rates.
-        near(time(&[(2.0, 30.0), (2.0, 10.0)]), 2.0);
-        // One was behind, and one was lost before it had sent anything.
-        near(time(&[(9.0, 10.0), (3.0, 10.0), (0.0, 10.0)]), 8.9);
-        // Paused after the last request.
-        near(time(&[(5.0, 0.0), (4.0, 0.0)]), 5.0);
+        near(&time(&[(0.75, 0.5)]), 0.75);
+        // Three requests at 2 rps, and five at 1 rps.
+        near(&time(&[(2.0, 1.0), (1.5, 0.5)]), 1.5);
+        near(&time(&[(6.0, 3.0), (7.0, 4.0), (5.0, 2.0)]), 5.0);
+        // One request for each of three nodes with one, two and three workers. At
+        // 2 rps, a worker has one every 3 seconds, and those of a node are
+        // neighbours: the second one of node b is due before the only one of c.
+        near(&time(&[(3.0, 0.0), (1.0, 0.5), (2.0, 1.5)]), 1.5);
+        // One was behind, and one had more to send than the other.
+        near(&time(&[(9.0, 9.0), (3.0, 2.9)]), 9.0);
+        near(&time(&[(9.0, 8.9), (3.0, 2.9)]), 8.9);
+        // One was lost early. The others did its part.
+        let mut lost = time(&[(0.0, 0.0), (4.0, 3.5), (4.5, 4.0)]);
+        lost[0].status = NodeStatus::Lost;
+        near(&lost, 4.0);
+        lost.truncate(1);
+        near(&lost, 0.0);
     }
 
     #[test]

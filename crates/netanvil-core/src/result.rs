@@ -20,6 +20,9 @@ pub struct TestResult {
     /// and without the wait for the last responses.
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
+    /// When the last of these requests was sent, in the same time as `duration`.
+    #[serde(skip)]
+    pub last_sent: Duration,
     /// Response time percentiles: from the intended send time to completion,
     /// including any delay inside the client. Only of requests that succeeded;
     /// `None` if none did.
@@ -139,6 +142,7 @@ impl TestResult {
             total_errors: counts.errors,
             generator_errors: counts.generator_errors,
             duration,
+            last_sent: Duration::ZERO,
             latency_p50: response(0.50),
             latency_p90: response(0.90),
             latency_p99: response(0.99),

@@ -687,6 +687,7 @@ fn a_few_requests_have_the_rate_at_which_they_were_sent() {
     .unwrap();
     assert_eq!(result.total_requests, 3);
     assert_near(result.duration.as_secs_f64(), 0.75, 0.01);
+    assert_near(result.last_sent.as_secs_f64(), 0.5, 0.05);
     assert_near(result.request_rate, 4.0, 0.05);
     assert_near(result.saturation.rate_achievement, 1.0, 0.02);
 

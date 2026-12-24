@@ -293,6 +293,7 @@ impl NodeResult {
     /// the agent has `reported` before.
     pub fn check(&self, reported: Option<&WindowReport>) -> Result<(), String> {
         check_time("duration_secs", self.duration_secs)?;
+        check_time("last_sent_secs", self.last_sent_secs)?;
         check_saturation(&self.saturation)?;
         match reported {
             Some(report) if self.counts.since(report.measured).is_none() => Err(format!(
@@ -388,6 +389,8 @@ pub struct NodeResult {
     /// How long requests were being sent. If the agent had used up all that it
     /// was allowed to send, until the next one would have been due.
     pub duration_secs: f64,
+    /// When the last request was sent, in the same time.
+    pub last_sent_secs: f64,
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,

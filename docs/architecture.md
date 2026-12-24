@@ -385,6 +385,12 @@ without any, `Waiting::limit_backlog()` looks at how densely they were lost. If 
 some time more were lost than answered, no more of the queue are sent than were
 answered then. The rest fails as `PoolExhausted`.
 
+A late reply to a closed socket must not reach a new one that got the same local
+port. So a table that all cores share notes when a socket on each port was closed
+(`ports.rs`), and `UdpSockets::open()` tries a few times to get one that was not
+closed recently. Only opening and closing a socket touches the table. While
+requests are answered, sockets are used again, so that does not happen per request.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:

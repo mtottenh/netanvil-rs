@@ -313,8 +313,9 @@ from the test.
 	  duplicate replies.
 
 	With _raw_ matching, the socket of a request without a reply is closed, so a
-	late reply finds nobody, unless a new socket happens to get the same local
-	port before it arrives. The request on that socket then seems to be answered
+	late reply finds nobody. Its local port is avoided for 5 seconds, unless
+	most local ports were closed in that time. If a reply is later than that,
+	or no other port was found, a new socket can have the same port. The request on that socket then seems to be answered
 	too early. So does each later one, until the socket is idle when the reply to
 	the one before arrives. This is only frequent if many requests time out before
 	their replies arrive. It can also raise the lower end of the packet loss a

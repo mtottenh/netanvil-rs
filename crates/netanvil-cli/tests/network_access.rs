@@ -931,13 +931,25 @@ fn a_daemon_writes_down_who_wants_to_change_something() {
     let in_results = results.join("audit.jsonl");
     let elsewhere = dir.path().join("elsewhere");
     let results = results.to_str().unwrap();
-    let option = ["--audit-log", elsewhere.to_str().unwrap()];
-    for (more, path) in [(&[][..], &in_results), (&option, &elsewhere)] {
+    let metrics = ["--metrics-port", "0"];
+    let option = [&metrics[..], &["--audit-log", elsewhere.to_str().unwrap()]].concat();
+    for (more, path) in [(&metrics[..], &in_results), (&option, &elsewhere)] {
         let daemon = Running::start(&mut command(&daemon(results, "127.0.0.1:0", more)));
-        let addr = daemon.addr("leader API");
-        for (kind, status) in [(Kind::Submitter, 200), (Kind::Viewer, 403)] {
-            let (answer, body) = post(&client(kind), &addr, "/tests", &submission());
-            assert_eq!(answer, status, "{body}");
+        let api = daemon.addr("leader API");
+        for (kind, status) in [
+            (Kind::Submitter, 200),
+            (Kind::Viewer, 403),
+            (Kind::Signal, 403),
+        ] {
+            // The other port has the same record.
+            let answer = match kind {
+                Kind::Signal => {
+                    let metrics = daemon.addr("metrics");
+                    get(&client(kind), &metrics, "/metrics/prometheus")
+                }
+                _ => post(&client(kind), &api, "/tests", &submission()).0,
+            };
+            assert_eq!(answer, status);
             // The answer comes after the line.
             let lines = std::fs::read_to_string(path).unwrap();
             let last = lines.lines().last().unwrap();
@@ -949,7 +961,7 @@ fn a_daemon_writes_down_who_wants_to_change_something() {
         let file = std::fs::metadata(path).unwrap();
         assert_eq!(file.permissions().mode() & 0o777, 0o600);
         let lines = std::fs::read_to_string(path).unwrap();
-        assert_eq!(lines.lines().count(), 2, "{lines}");
+        assert_eq!(lines.lines().count(), 3, "{lines}");
     }
 
     // A directory is not a file.

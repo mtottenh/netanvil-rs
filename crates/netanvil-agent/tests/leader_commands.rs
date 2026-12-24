@@ -646,15 +646,20 @@ fn refuses_changes(agent: &Agent, why: &str) {
 fn a_leader_of_another_version_is_told() {
     let agent = start_agent();
     // Nothing else about a future version is known.
-    let request = json!({ "protocol_version": PROTOCOL_VERSION + 1, "release": "9.9.9" });
-    let (status, body) = agent.send("POST", "/cluster/prepare", &request);
-    assert_eq!(status, 409);
-    assert_eq!(body["code"], "version_mismatch");
-    let error = body["error"].as_str().unwrap();
-    assert!(
-        error.contains("9.9.9") && error.contains(RELEASE),
-        "{error}"
-    );
+    let future = json!({ "protocol_version": PROTOCOL_VERSION + 1, "release": "9.9.9" });
+    // As version 9 has sent it. Its configuration cannot be read any more.
+    let old: Value = serde_json::from_str(include_str!("prepare-version-9.json")).unwrap();
+    assert!(serde_json::from_value::<TestConfig>(old["config"].clone()).is_err());
+    for (request, version) in [(future, PROTOCOL_VERSION + 1), (old, 9)] {
+        let (status, body) = agent.send("POST", "/cluster/prepare", &request);
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "version_mismatch");
+        let error = body["error"].as_str().unwrap();
+        let release = request["release"].as_str().unwrap();
+        for part in [release, RELEASE, &format!("version {version} ")] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
     let info = agent.leader.get(format!("{}/info", agent.url)).send();
     let info: NodeDescription = info.unwrap().json().unwrap();
     assert_eq!(info.protocol_version, PROTOCOL_VERSION);

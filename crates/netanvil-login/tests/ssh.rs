@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::*;
-use netanvil_login::{Binding, Method, Prover, SshKey, SshKeygen, Step, Subject};
+use netanvil_login::{Binding, Method, Prover, SshKey, SshKeygen, Step, Subject, Unproven};
 use serde_json::{json, Value};
 
 /// What the signatures in `tests/data` are for.
@@ -19,8 +19,10 @@ const RECORDED: Binding = Binding {
 async fn proven(message: Value, to: Binding) -> Result<String, String> {
     match SshKey.start(message, to).await {
         Ok(Step::Proven(Subject(subject))) => Ok(subject),
-        Ok(Step::Ask { .. }) => panic!("one message is enough"),
-        Err(refused) => Err(refused.0),
+        Err(Unproven::Refused(why)) => Err(why),
+        Ok(Step::Ask { .. }) | Err(Unproven::Unavailable(_)) => {
+            panic!("one message is enough, and nobody else is asked")
+        }
     }
 }
 

@@ -8,7 +8,7 @@ use netanvil_certs::{Details, Login, PublicKey, Request, UserCa};
 use netanvil_serve::{Mark, Name};
 use serde_json::Value;
 
-use crate::{Binding, Exchange, Method, Proof, Refused, Start, Step, Subject, User, Users};
+use crate::{Binding, Exchange, Method, Proof, Start, Step, Subject, Unproven, User, Users};
 
 /// Gives certificates to those who can prove that they are in the list of users.
 ///
@@ -21,6 +21,8 @@ use crate::{Binding, Exchange, Method, Proof, Refused, Start, Step, Subject, Use
 /// 3. Name, role and dates of the certificate come from the list, only the key
 ///    from the client.
 /// 4. The login is recorded, and only then the certificate is given away.
+///
+/// A login ends after 15 minutes, however many messages it needs.
 pub struct Issuer {
     methods: Vec<Box<dyn Method>>,
     ca: UserCa,
@@ -50,6 +52,24 @@ struct Asked {
     key: PublicKey,
     /// See [`Binding::request`].
     request: [u8; 32],
+    /// The end of this login.
+    until: SystemTime,
+}
+
+impl Asked {
+    /// How long a login can take, from the first message on.
+    const MINUTES: u64 = 15;
+
+    /// An error if the login has ended by now.
+    fn check_time(&self, now: SystemTime) -> Result<(), Failure> {
+        if now < self.until {
+            return Ok(());
+        }
+        Err(Failure::Unusable(format!(
+            "this login has taken more than {} minutes. Begin again",
+            Self::MINUTES
+        )))
+    }
 }
 
 /// A login that is about to succeed.
@@ -62,11 +82,11 @@ pub struct Granted<'a> {
 /// Why there is no certificate. The client is not told everything.
 #[derive(Debug)]
 pub enum Failure {
-    /// The message is wrong, whoever has sent it.
+    /// The message is wrong or comes too late, whoever has sent it.
     Unusable(String),
     /// Somebody could not prove that he is in the list of users.
-    Refused(Refused),
-    /// Nobody can log in at the moment.
+    Refused(String),
+    /// Nobody can log in at the moment, or not with this method.
     Unavailable(String),
 }
 
@@ -82,7 +102,7 @@ impl Failure {
                  log of the leader says which"
             }
             Self::Unavailable(_) => {
-                "nobody can log in at the moment. The log of the leader says why"
+                "nobody can log in like this at the moment. The log of the leader says why"
             }
         }
     }
@@ -90,17 +110,22 @@ impl Failure {
     /// What the log of the leader says.
     pub fn reason(&self) -> &str {
         match self {
-            Self::Unusable(why) | Self::Refused(Refused(why)) | Self::Unavailable(why) => why,
+            Self::Unusable(why) | Self::Refused(why) | Self::Unavailable(why) => why,
+        }
+    }
+}
+
+impl From<Unproven> for Failure {
+    fn from(why: Unproven) -> Self {
+        match why {
+            Unproven::Refused(why) => Self::Refused(why),
+            Unproven::Unavailable(why) => Self::Unavailable(why),
         }
     }
 }
 
 fn unavailable(why: impl fmt::Display) -> Failure {
     Failure::Unavailable(why.to_string())
-}
-
-fn refused(why: impl fmt::Display) -> Failure {
-    Failure::Refused(Refused(why.to_string()))
 }
 
 impl Issuer {
@@ -111,11 +136,13 @@ impl Issuer {
 
     /// Deal with the first message of a client. `connection` is
     /// [`Binding::connection`]. If `record` fails, there is no certificate.
+    ///
+    /// `now` is asked again after the proof, which can take its time.
     pub async fn start<E: fmt::Display>(
         &self,
         start: Start,
         connection: [u8; 32],
-        now: SystemTime,
+        now: impl Fn() -> SystemTime,
         record: impl FnOnce(&Granted) -> Result<(), E>,
     ) -> Result<Outcome, Failure> {
         let to = start.binding(connection);
@@ -147,22 +174,25 @@ impl Issuer {
             method: method.id(),
             key: request.key,
             request: to.request,
+            until: now() + Duration::from_secs(60 * Asked::MINUTES),
         };
-        let step = method.start(message, to).await;
-        self.go_on(asked, step.map_err(Failure::Refused)?, now, record)
+        let step = method.start(message, to).await?;
+        self.go_on(asked, step, now(), record)
     }
 
-    /// Deal with the next message of a client. One that comes too early is not
-    /// looked at.
+    /// Deal with the next message of a client. The method does not see one that
+    /// comes too early or too late.
     pub async fn next<E: fmt::Display>(
         &self,
         login: Unfinished,
         message: Value,
         connection: [u8; 32],
-        now: SystemTime,
+        now: impl Fn() -> SystemTime,
         record: impl FnOnce(&Granted) -> Result<(), E>,
     ) -> Result<Outcome, Failure> {
-        if now < login.not_before {
+        let came = now();
+        login.asked.check_time(came)?;
+        if came < login.not_before {
             return Ok(Outcome::Unfinished(login));
         }
         let Unfinished { asked, then, .. } = login;
@@ -170,8 +200,8 @@ impl Issuer {
             connection,
             request: asked.request,
         };
-        let step = then.next(message, to).await;
-        self.go_on(asked, step.map_err(Failure::Refused)?, now, record)
+        let step = then.next(message, to).await?;
+        self.go_on(asked, step, now(), record)
     }
 
     fn go_on<E: fmt::Display>(
@@ -181,19 +211,32 @@ impl Issuer {
         now: SystemTime,
         record: impl FnOnce(&Granted) -> Result<(), E>,
     ) -> Result<Outcome, Failure> {
+        asked.check_time(now)?;
         let Subject(subject) = match step {
             Step::Proven(subject) => subject,
             Step::Ask {
                 reply,
-                not_before,
+                not_before: wait,
                 then,
             } => {
+                // This can come from a service that the method has asked, so it can
+                // be anything.
+                let not_before = now.checked_add(wait).filter(|time| *time < asked.until);
+                let not_before = not_before.ok_or_else(|| {
+                    Failure::Unusable(format!(
+                        "this login would take more than {} minutes, because {} asks for a wait \
+                         of {} s. Begin again",
+                        Asked::MINUTES,
+                        asked.method,
+                        wait.as_secs()
+                    ))
+                })?;
                 return Ok(Outcome::Unfinished(Unfinished {
                     asked,
                     reply,
-                    not_before: now + not_before,
+                    not_before,
                     then,
-                }))
+                }));
             }
         };
         let proof = Proof {
@@ -202,14 +245,15 @@ impl Issuer {
         };
         let users = Users::read(&self.users).map_err(unavailable)?;
         let user = users.with_proof(&proof);
-        let user = user.ok_or_else(|| refused(format!("nobody is registered with {proof}")))?;
+        let user =
+            user.ok_or_else(|| Failure::Refused(format!("nobody is registered with {proof}")))?;
         if user.name != asked.name {
-            return Err(refused(format!(
+            return Err(Failure::Refused(format!(
                 "{proof} belongs to {}, but somebody wanted to log in with it as {}",
                 user.name, asked.name
             )));
         }
-        user.check_time(now).map_err(refused)?;
+        user.check_time(now).map_err(Failure::Refused)?;
 
         let mark = Mark {
             kind: user.role,

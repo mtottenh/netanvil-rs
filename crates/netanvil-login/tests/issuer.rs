@@ -6,14 +6,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use common::*;
-use netanvil_login::{roles, Failure, Prover, Refused, Start};
+use netanvil_login::{roles, Failure, Prover, Start};
 use netanvil_serve::Kind;
 use rcgen::{CertificateParams, DnType, SanType};
 
 /// All of them look the same to the client.
 fn is_refused(failure: &Failure, reason: &str) {
     assert!(matches!(failure, Failure::Refused(_)), "{failure:?}");
-    let other = Failure::Refused(Refused("something else".into()));
+    let other = Failure::Refused("something else".into());
     assert_eq!(failure.answer(), other.answer());
     assert!(failure.reason().contains(reason), "{}", failure.reason());
 }
@@ -232,7 +232,7 @@ async fn several_can_log_in_at_the_same_time() {
             let key = SshKeyPair::ed25519();
             leader.add(name, Kind::Viewer, key.proof());
             let (leader, start) = (leader.clone(), start(name, &key));
-            tokio::spawn(async move { leader.start(start, now()).await })
+            tokio::spawn(async move { leader.start(start).await })
         })
         .collect();
     for (login, name) in logins.into_iter().zip(names) {

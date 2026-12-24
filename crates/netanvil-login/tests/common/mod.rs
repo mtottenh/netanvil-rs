@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -21,24 +21,43 @@ use ring::signature::{
 };
 use serde_json::{json, Value};
 
+pub const MINUTE: Duration = Duration::from_secs(60);
 pub const HOUR: Duration = Duration::from_secs(60 * 60);
 pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The connection of all tests that need only one.
 pub const CONNECTION: [u8; 32] = [7; 32];
 
-/// The time of all tests. It does not move, and is a whole second like the dates
-/// in certificates.
+/// When all tests begin. It is a whole second like the dates in certificates.
 pub fn now() -> SystemTime {
     static NOW: LazyLock<SystemTime> =
         LazyLock::new(|| UNIX_EPOCH + Duration::from_secs(UNIX_EPOCH.elapsed().unwrap().as_secs()));
     *NOW
 }
 
+/// A clock that only goes on if a test wants it to.
+#[derive(Clone)]
+pub struct Clock(Arc<Mutex<SystemTime>>);
+
+impl Clock {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(now())))
+    }
+
+    pub fn time(&self) -> SystemTime {
+        *self.0.lock().unwrap()
+    }
+
+    pub fn go_on(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
 /// The machine of a leader.
 pub struct Leader {
     tmp: tempfile::TempDir,
     issuer: Issuer,
+    pub clock: Clock,
     /// Who has logged in, as in an audit log.
     record: Mutex<Vec<String>>,
     pub disk_is_full: AtomicBool,
@@ -50,12 +69,17 @@ impl Leader {
     }
 
     pub fn with(methods: Vec<Box<dyn Method>>) -> Self {
+        Self::with_clock(Clock::new(), methods)
+    }
+
+    pub fn with_clock(clock: Clock, methods: Vec<Box<dyn Method>>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let ca = UserCa::open(&tmp.path().join("ca"), now()).unwrap();
         let issuer = Issuer::new(ca, tmp.path().join("users.json"), methods);
         Self {
             tmp,
             issuer,
+            clock,
             record: Mutex::default(),
             disk_is_full: AtomicBool::default(),
         }
@@ -101,9 +125,10 @@ impl Leader {
         self.record.lock().unwrap().clone()
     }
 
-    pub async fn start(&self, start: Start, now: SystemTime) -> Result<Outcome, Failure> {
+    pub async fn start(&self, start: Start) -> Result<Outcome, Failure> {
         let write = |login: &Granted| self.write(login);
-        self.issuer.start(start, CONNECTION, now, write).await
+        let time = || self.clock.time();
+        self.issuer.start(start, CONNECTION, time, write).await
     }
 
     pub async fn next(
@@ -111,16 +136,16 @@ impl Leader {
         login: Unfinished,
         message: Value,
         connection: [u8; 32],
-        now: SystemTime,
     ) -> Result<Outcome, Failure> {
         let write = |login: &Granted| self.write(login);
-        let next = self.issuer.next(login, message, connection, now, write);
+        let time = || self.clock.time();
+        let next = self.issuer.next(login, message, connection, time, write);
         next.await
     }
 
     /// Log in with one message. That has to work.
     pub async fn log_in(&self, start: Start) -> Details {
-        match self.start(start, now()).await {
+        match self.start(start).await {
             Ok(outcome) => details(outcome),
             Err(failure) => panic!("{}", failure.reason()),
         }
@@ -128,7 +153,7 @@ impl Leader {
 
     /// Try to log in with one message, and get the reason why this did not work.
     pub async fn refusal(&self, start: Start) -> Failure {
-        let failure = self.start(start, now()).await.err();
+        let failure = self.start(start).await.err();
         failure.expect("the login should have been refused")
     }
 }

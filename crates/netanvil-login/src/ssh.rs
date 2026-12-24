@@ -19,7 +19,7 @@ use ssh_key::{HashAlg, Mpint, PublicKey, SshSig};
 
 use crate::method::BoxFuture;
 use crate::start::sha256;
-use crate::{Binding, Method, Prover, Refused, Step, Subject};
+use crate::{Binding, Method, Prover, Step, Subject, Unproven};
 
 /// Of the method, on both sides.
 const ID: &str = "ssh-key";
@@ -79,11 +79,11 @@ impl Method for SshKey {
         ID
     }
 
-    fn start(&self, message: Value, to: Binding) -> BoxFuture<'_, Result<Step, Refused>> {
+    fn start(&self, message: Value, to: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
         Box::pin(async move {
             Self::verify(message, &to)
                 .map(Step::Proven)
-                .map_err(Refused)
+                .map_err(Unproven::Refused)
         })
     }
 }

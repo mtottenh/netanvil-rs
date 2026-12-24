@@ -22,7 +22,7 @@ pub trait Method: Send + Sync {
     fn id(&self) -> &'static str;
 
     /// Look at the first message.
-    fn start(&self, message: Value, to: Binding) -> BoxFuture<'_, Result<Step, Refused>>;
+    fn start(&self, message: Value, to: Binding) -> BoxFuture<'_, Result<Step, Unproven>>;
 }
 
 /// What a message has led to.
@@ -30,7 +30,8 @@ pub enum Step {
     /// It is clear who this is.
     Proven(Subject),
     /// It is not clear yet. The client gets this reply, and can send the next
-    /// message after this time.
+    /// message after this time. That has to be before the login ends, see
+    /// [`Issuer`](crate::Issuer).
     Ask {
         reply: Value,
         not_before: Duration,
@@ -45,7 +46,7 @@ pub trait Exchange: Send {
         self: Box<Self>,
         message: Value,
         to: Binding,
-    ) -> BoxFuture<'static, Result<Step, Refused>>;
+    ) -> BoxFuture<'static, Result<Step, Unproven>>;
 }
 
 /// Who somebody is. It is the same each time, and never belongs to anybody else.
@@ -53,10 +54,16 @@ pub trait Exchange: Send {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject(pub String);
 
-/// Why a proof was not accepted. This is for the log of the leader, not for the
-/// client.
+/// Why it is not clear who somebody is. The text is for the log of the leader, not
+/// for the client. What comes from the client has to be quoted in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refused(pub String);
+pub enum Unproven {
+    /// The proof is wrong.
+    Refused(String),
+    /// Nobody can prove anything at the moment, for example because a service that
+    /// this method has to ask does not answer.
+    Unavailable(String),
+}
 
 /// The side of the client.
 pub trait Prover {

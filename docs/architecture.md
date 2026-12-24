@@ -688,9 +688,10 @@ and get a certificate for a short time. No service uses it yet. A `Method` only
 finds out who somebody is, such as the owner of an SSH key, and its types have no
 words for what they may do. The `Issuer` does the rest in the same way for all
 methods: it looks for the proof in the list of users and takes name, role and end
-date from there. If a login cannot be recorded, there is no certificate. The CA for
-these certificates is not that of the cluster, and agents do not trust it. So its
-key can be on a machine that many people reach.
+date from there. If a login cannot be recorded, there is no certificate. A method can
+need several messages, but every login ends after 15 minutes. The CA for these
+certificates is not that of the cluster, and agents do not trust it. So its key can be
+on a machine that many people reach.
 
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what

@@ -2,12 +2,15 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
+use netanvil_certs::Details;
 use netanvil_login::{
-    Binding, BoxFuture, Exchange, Method, Proof, Prover, Refused, SshKey, Start, Step, Subject,
+    Binding, BoxFuture, Exchange, Failure, Method, Outcome, Proof, Prover, SshKey, Start, Step,
+    Subject, Unproven,
 };
 use netanvil_serve::Kind;
 use rcgen::CertificateParams;
@@ -33,7 +36,7 @@ impl Method for Generous {
         "generous"
     }
 
-    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Refused>> {
+    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
         Box::pin(async {
             Ok(Step::Ask {
                 reply: greedy(),
@@ -45,7 +48,7 @@ impl Method for Generous {
 }
 
 impl Exchange for Generous {
-    fn next(self: Box<Self>, _: Value, _: Binding) -> BoxFuture<'static, Result<Step, Refused>> {
+    fn next(self: Box<Self>, _: Value, _: Binding) -> BoxFuture<'static, Result<Step, Unproven>> {
         Box::pin(async { Ok(Step::Proven(Subject(SOMEBODY.into()))) })
     }
 }
@@ -55,14 +58,15 @@ impl Exchange for Generous {
 /// If this does not compile any more because there is a new field, think about
 /// whether a method can use it to say what somebody may do. That must not be
 /// possible.
-fn all_words(step: Step) -> Option<Value> {
-    match step {
-        Step::Proven(Subject(text)) => Some(text.into()),
-        Step::Ask {
+fn all_words(said: Result<Step, Unproven>) -> Value {
+    match said {
+        Ok(Step::Proven(Subject(text))) => text.into(),
+        Ok(Step::Ask {
             reply,
             not_before: _,
             then: _,
-        } => Some(reply),
+        }) => reply,
+        Err(Unproven::Refused(why) | Unproven::Unavailable(why)) => why.into(),
     }
 }
 
@@ -88,8 +92,8 @@ async fn a_method_cannot_give_anybody_a_role() {
         Start::new("ann", request, CONNECTION, &mut Generous).unwrap()
     };
     let to = start().binding(CONNECTION);
-    let first = Generous.start(Value::Null, to).await.unwrap();
-    assert_eq!(all_words(first), Some(greedy()));
+    let first = Generous.start(Value::Null, to).await;
+    assert_eq!(all_words(first), greedy());
 
     let leader = Leader::with(vec![Box::new(SshKey), Box::new(Generous)]);
     let proof = |subject: &str| Proof {
@@ -97,9 +101,9 @@ async fn a_method_cannot_give_anybody_a_role() {
         subject: subject.into(),
     };
     let log_in = async || {
-        let login = unfinished(leader.start(start(), now()).await.unwrap());
+        let login = unfinished(leader.start(start()).await.unwrap());
         assert_eq!(login.reply(), &greedy());
-        leader.next(login, greedy(), CONNECTION, now()).await
+        leader.next(login, greedy(), CONNECTION).await
     };
 
     // Not in the list. Neither is the part that it did not make up.
@@ -129,7 +133,7 @@ struct Patient {
 }
 
 impl Patient {
-    fn step(&self, message: Value, to: Binding) -> Result<Step, Refused> {
+    fn step(&self, message: Value, to: Binding) -> Result<Step, Unproven> {
         let mut seen = self.seen.lock().unwrap();
         seen.push((message, to));
         let round = seen.len();
@@ -149,7 +153,7 @@ impl Method for Patient {
         "patient"
     }
 
-    fn start(&self, message: Value, to: Binding) -> BoxFuture<'_, Result<Step, Refused>> {
+    fn start(&self, message: Value, to: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
         Box::pin(async move { self.step(message, to) })
     }
 }
@@ -159,7 +163,7 @@ impl Exchange for Patient {
         self: Box<Self>,
         message: Value,
         to: Binding,
-    ) -> BoxFuture<'static, Result<Step, Refused>> {
+    ) -> BoxFuture<'static, Result<Step, Unproven>> {
         Box::pin(async move { self.step(message, to) })
     }
 }
@@ -182,30 +186,31 @@ async fn a_method_can_need_several_messages_and_time() {
     };
     let wanted = start.binding(CONNECTION).request;
 
-    let login = unfinished(leader.start(start, now()).await.unwrap());
+    let clock = &leader.clock;
+    let login = unfinished(leader.start(start).await.unwrap());
     assert_eq!(login.reply(), &json!({ "round": 1 }));
-    assert_eq!(login.wait(now()), Duration::from_secs(5));
+    assert_eq!(login.wait(clock.time()), Duration::from_secs(5));
 
     // Too early, so the method does not even see it.
-    let early = now() + Duration::from_secs(4);
-    let login = leader.next(login, "early".into(), [1; 32], early).await;
+    clock.go_on(Duration::from_secs(4));
+    let login = leader.next(login, "early".into(), [1; 32]).await;
     let login = unfinished(login.unwrap());
     assert_eq!(login.reply(), &json!({ "round": 1 }));
-    assert_eq!(login.wait(early), Duration::from_secs(1));
+    assert_eq!(login.wait(clock.time()), Duration::from_secs(1));
 
-    let second = now() + Duration::from_secs(5);
-    let login = leader.next(login, "two".into(), [2; 32], second).await;
+    clock.go_on(Duration::from_secs(1));
+    let login = leader.next(login, "two".into(), [2; 32]).await;
     let login = unfinished(login.unwrap());
     assert_eq!(login.reply(), &json!({ "round": 2 }));
-    assert_eq!(login.wait(second), Duration::from_secs(10));
+    assert_eq!(login.wait(clock.time()), Duration::from_secs(10));
     assert!(leader.record().is_empty());
 
-    let third = second + Duration::from_secs(60);
-    assert_eq!(login.wait(third), Duration::ZERO);
-    let done = leader.next(login, "three".into(), [3; 32], third).await;
+    clock.go_on(MINUTE);
+    assert_eq!(login.wait(clock.time()), Duration::ZERO);
+    let done = leader.next(login, "three".into(), [3; 32]).await;
     let certificate = details(done.unwrap());
     assert_eq!(certificate.mark.to_string(), "netanvil:operator:ann");
-    assert_eq!(certificate.until, third + DAY);
+    assert_eq!(certificate.until, clock.time() + DAY);
     assert_eq!(leader.record().len(), 1);
 
     // Always for what was asked for at first, but on another connection.
@@ -232,9 +237,184 @@ async fn somebody_can_be_removed_during_the_login() {
     leader.add("ann", Kind::Operator, proof);
     let request = request(CertificateParams::default());
     let start = Start::new("ann", request, CONNECTION, &mut Generous).unwrap();
-    let login = unfinished(leader.start(start, now()).await.unwrap());
+    let login = unfinished(leader.start(start).await.unwrap());
     leader.change(|users| users.clear());
-    let next = leader.next(login, Value::Null, CONNECTION, now()).await;
+    let next = leader.next(login, Value::Null, CONNECTION).await;
     let failure = next.err().unwrap();
     assert!(failure.reason().contains("nobody is registered"));
+}
+
+/// A method that has to ask a service elsewhere.
+#[derive(Clone)]
+struct Asks {
+    /// What the service says, one after the other.
+    says: Arc<Mutex<VecDeque<Says>>>,
+    clock: Clock,
+    /// How long it always needs for that.
+    takes: Duration,
+}
+
+#[derive(Clone)]
+enum Says {
+    /// Ask again after this time.
+    NotYet(Duration),
+    Is(&'static str),
+    Nothing(Unproven),
+}
+
+impl Asks {
+    fn step(&self) -> Result<Step, Unproven> {
+        self.clock.go_on(self.takes);
+        match self.says.lock().unwrap().pop_front().unwrap() {
+            Says::NotYet(not_before) => Ok(Step::Ask {
+                reply: Value::Null,
+                not_before,
+                then: Box::new(self.clone()),
+            }),
+            Says::Is(subject) => Ok(Step::Proven(Subject(subject.into()))),
+            Says::Nothing(why) => Err(why),
+        }
+    }
+}
+
+impl Method for Asks {
+    fn id(&self) -> &'static str {
+        "asks"
+    }
+
+    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        Box::pin(async { self.step() })
+    }
+}
+
+impl Exchange for Asks {
+    fn next(self: Box<Self>, _: Value, _: Binding) -> BoxFuture<'static, Result<Step, Unproven>> {
+        Box::pin(async move { self.step() })
+    }
+}
+
+const ANN: &str = "https://login.example.com 248289761001";
+
+/// Ann is a user of this leader, whose service says this and needs this long.
+fn asks(says: impl Into<VecDeque<Says>>, takes: Duration) -> Leader {
+    let clock = Clock::new();
+    let method = Asks {
+        says: Arc::new(Mutex::new(says.into())),
+        clock: clock.clone(),
+        takes,
+    };
+    let leader = Leader::with_clock(clock, vec![Box::new(method)]);
+    let proof = Proof {
+        method: "asks".into(),
+        subject: ANN.into(),
+    };
+    leader.add("ann", Kind::Operator, proof);
+    leader
+}
+
+fn ann() -> Start {
+    Start {
+        version: Start::VERSION,
+        name: "ann".into(),
+        method: "asks".into(),
+        request: request(CertificateParams::default()),
+        message: Value::Null,
+    }
+}
+
+/// Ann sends each message as soon as she can, until it is clear how this ends.
+async fn log_in(leader: &Leader) -> Result<Details, Failure> {
+    let mut outcome = leader.start(ann()).await?;
+    while let Outcome::Unfinished(login) = outcome {
+        leader.clock.go_on(login.wait(leader.clock.time()));
+        outcome = leader.next(login, Value::Null, CONNECTION).await?;
+    }
+    Ok(details(outcome))
+}
+
+/// However long a service wants to wait, or needs for its answer.
+#[tokio::test]
+async fn a_login_ends_after_a_while() {
+    let is_late = |failure: Failure| {
+        assert!(matches!(failure, Failure::Unusable(_)), "{failure:?}");
+        let answer = failure.answer();
+        assert!(answer.contains("more than 15 minutes"), "{answer}");
+    };
+    for (says, takes) in [
+        (Says::NotYet(15 * MINUTE), Duration::ZERO),
+        (Says::NotYet(Duration::MAX), Duration::ZERO),
+        (Says::Is(ANN), 15 * MINUTE),
+    ] {
+        is_late(log_in(&asks([says], takes)).await.unwrap_err());
+    }
+
+    // The first message counts, not the last one.
+    const SECOND: Duration = Duration::from_secs(1);
+    let rest = 10 * MINUTE - SECOND;
+    for (wait, sent_after, in_time) in [
+        (rest, rest, true),
+        (rest, rest + SECOND, false),
+        (rest + SECOND, Duration::ZERO, false),
+    ] {
+        let says = [Says::NotYet(5 * MINUTE), Says::NotYet(wait), Says::Is(ANN)];
+        let leader = asks(says, Duration::ZERO);
+        let login = unfinished(leader.start(ann()).await.unwrap());
+        leader.clock.go_on(5 * MINUTE);
+        let mut outcome = leader.next(login, Value::Null, CONNECTION).await;
+        if let Ok(Outcome::Unfinished(login)) = outcome {
+            leader.clock.go_on(sent_after);
+            outcome = leader.next(login, Value::Null, CONNECTION).await;
+        }
+        assert_eq!(outcome.is_ok(), in_time);
+        assert_eq!(leader.record().len(), usize::from(in_time));
+        if let Err(failure) = outcome {
+            is_late(failure);
+            // The service was not asked any more, so its answer is for the next login.
+            log_in(&leader).await.unwrap();
+        }
+    }
+}
+
+/// Then nobody should look for a mistake in his own proof.
+#[tokio::test]
+async fn a_service_that_does_not_answer_refuses_nobody() {
+    const WHY: &str = "login.example.com does not answer";
+    for (why, is_refused) in [
+        (Unproven::Unavailable(WHY.into()), false),
+        (Unproven::Refused(WHY.into()), true),
+    ] {
+        let nothing = Says::Nothing(why);
+        // The first time or later.
+        for says in [
+            vec![nothing.clone()],
+            vec![Says::NotYet(Duration::ZERO), nothing],
+        ] {
+            let failure = log_in(&asks(says, Duration::ZERO)).await.unwrap_err();
+            assert_eq!(matches!(failure, Failure::Refused(_)), is_refused);
+            assert_eq!(matches!(failure, Failure::Unavailable(_)), !is_refused);
+            assert_eq!(failure.reason(), WHY);
+            assert!(!failure.answer().contains("example.com"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_counts_is_the_time_after_the_proof() {
+    // Also if the proof needs a second message.
+    for says in [
+        vec![Says::Is(ANN)],
+        vec![Says::NotYet(Duration::ZERO), Says::Is(ANN)],
+    ] {
+        let leader = asks(says.clone(), 5 * MINUTE);
+        let certificate = log_in(&leader).await.unwrap();
+        let after = leader.clock.time();
+        assert_eq!(certificate.until, after + DAY);
+
+        // Her time ends while the service is asked for the last time.
+        let leader = asks(says, 5 * MINUTE);
+        leader.change(|users| users[0].until = Some((after - MINUTE).into()));
+        let failure = log_in(&leader).await.unwrap_err();
+        let reason = failure.reason();
+        assert!(reason.contains("only log in until"), "{reason}");
+    }
 }

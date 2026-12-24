@@ -238,7 +238,9 @@ fn max_plugin_time(given: &str, allowed: RangeInclusive<u64>) -> Result<Duration
     let (least, most) = allowed.into_inner();
     let [least, most] = [least, most].map(Duration::from_millis);
     if !(least..=most).contains(&time) {
-        let [least, most] = [least, most].map(format_duration);
+        // The least is less than a second.
+        let least = format!("{}ms", least.as_millis());
+        let most = format_duration(most);
         return Err(format!("a test may ask for {least} to {most}"));
     }
     Ok(time)

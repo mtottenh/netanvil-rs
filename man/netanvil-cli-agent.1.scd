@@ -89,11 +89,11 @@ leader. See *CERTIFICATES*.
 
 *--max-plugin-load-timeout* _DURATION_
 	Longest time that a test may allow its plugin for loading. Default: _30s_.
-	It can be up to _60s_.
+	It can be from _1ms_ to _60s_.
 
 *--max-plugin-call-timeout* _DURATION_
 	Longest time that a test may allow a single call of its plugin. Default:
-	_5s_. It can be up to _10s_.
+	_5s_. It can be from _1ms_ to _10s_.
 
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before

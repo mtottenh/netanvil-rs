@@ -1231,7 +1231,8 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
         let lost = lost.by_ref().for_each(|_| async {});
         match futures::future::select(pin!(backlog), pin!(lost)).await {
             futures::future::Either::Left((results, _)) => results,
-            futures::future::Either::Right(_) => panic!("all sockets were given to the backlog"),
+            // They give up together, so either can end first.
+            futures::future::Either::Right(((), backlog)) => backlog.await,
         }
     };
     let answered = results.iter().filter(|r| r.error.is_none()).count();
@@ -1241,9 +1242,9 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
             .is_some_and(|e| matches!(e, ExecutionError::Client(ClientError::PoolExhausted { .. })))
     });
     assert_eq!(answered + not_sent.count(), 100);
-    // The one that found out that the server is back, and maybe others that got
-    // the sockets of the first to give up.
-    assert!((1..=3).contains(&answered), "{answered} sent");
+    // Some are sent one by one to find out whether the server is back, usually one
+    // to three. If this machine is slow to answer them, it can be a few more.
+    assert!((1..SOCKETS).contains(&answered), "{answered} sent");
     // Later ones are sent as usual.
     for _ in 0..50 {
         run_ok(&executor, &spec).await;

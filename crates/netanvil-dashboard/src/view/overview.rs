@@ -5,7 +5,6 @@ use netanvil_proto::log::Level;
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
@@ -138,7 +137,7 @@ impl Page<'_> {
                 _ => "!",
             };
             let style = match word.is_trouble() {
-                true => look.trouble(word).add_modifier(Modifier::REVERSED),
+                true => look.badge(look.trouble(word)),
                 false => look.trouble(word),
             };
             line.push(Span::styled(sign, style));

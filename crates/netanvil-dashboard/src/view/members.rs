@@ -169,7 +169,7 @@ impl Page<'_> {
                 (Some(role), None) => format!("{role}: {}", problem.text),
                 _ => problem.text,
             };
-            return Line::from(Span::styled(text, look.trouble(problem.topic.word)));
+            return Line::from(text);
         }
         let last = app.index().map_or(0, |index| index + 1);
         let first = last.saturating_sub(usize::from(width).min(24));

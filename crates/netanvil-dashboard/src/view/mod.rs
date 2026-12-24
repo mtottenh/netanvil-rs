@@ -47,6 +47,23 @@ impl Default for Look {
 }
 
 impl Look {
+    /// What the environment says about the terminal.
+    pub fn detect() -> Self {
+        Self::of(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+    }
+
+    fn of(variable: impl Fn(&str) -> Option<String>) -> Self {
+        let locale = ["LC_ALL", "LC_CTYPE", "LANG"];
+        let locale = locale.into_iter().find_map(&variable).unwrap_or_default();
+        let locale = locale.to_lowercase();
+        // The font of the Linux console has too few signs.
+        let is_console = variable("TERM").is_some_and(|term| term == "linux");
+        Self {
+            colour: variable("NO_COLOR").is_none(),
+            unicode: ["utf-8", "utf8"].iter().any(|name| locale.contains(name)) && !is_console,
+        }
+    }
+
     fn fg(self, colour: Color) -> Style {
         match self.colour {
             true => Style::new().fg(colour),
@@ -66,8 +83,10 @@ impl Look {
         self.fg(Color::Green)
     }
 
+    /// For a sign or a word. Sentences and numbers that warn are bold, without a
+    /// colour, because yellow is hard to read on a light background.
     fn warn(self) -> Style {
-        self.fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        self.fg_or_bold(Color::Yellow)
     }
 
     fn bad(self) -> Style {
@@ -75,7 +94,27 @@ impl Look {
     }
 
     fn key(self) -> Style {
-        self.fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        self.fg_or_bold(Color::Cyan)
+    }
+
+    /// Never both: many terminals show a brighter colour if it is bold, and nobody can
+    /// read that on a light background.
+    fn fg_or_bold(self, colour: Color) -> Style {
+        match self.colour {
+            true => Style::new().fg(colour),
+            false => self.bold(),
+        }
+    }
+
+    /// The sign or word on a ground of its colour.
+    fn badge(self, style: Style) -> Style {
+        match style.fg {
+            // These can be as light as the background, which would be the text.
+            Some(colour @ (Color::Yellow | Color::Cyan)) => {
+                Style::new().fg(Color::Black).bg(colour)
+            }
+            _ => style.add_modifier(Modifier::REVERSED),
+        }
     }
 
     /// What the target needs, and what a thread works.
@@ -100,10 +139,7 @@ impl Look {
     fn word(self, word: Word) -> Span<'static> {
         let style = self.trouble(word);
         match word.is_trouble() {
-            true => Span::styled(
-                format!(" {} ", word.text()),
-                style.add_modifier(Modifier::REVERSED),
-            ),
+            true => Span::styled(format!(" {} ", word.text()), self.badge(style)),
             false => Span::styled(format!(" {}", word.text()), style),
         }
     }
@@ -196,7 +232,7 @@ impl Page<'_> {
         let last = row(area, area.height - 1);
         match &app.notice {
             Some(notice) => {
-                let notice = Span::styled(format!(" {notice}"), look.warn());
+                let notice = Span::styled(format!(" {notice}"), look.bold());
                 clip(Line::from(notice), last.width).render(last, buf);
             }
             None => self.keys(last, buf),
@@ -240,9 +276,8 @@ impl Page<'_> {
 
     fn state(&self, with_age: bool) -> Line<'static> {
         let (app, look) = (self.app, self.look);
-        let reversed = Modifier::REVERSED;
         let Some(now) = app.now() else {
-            let text = Span::styled(" STARTING ", look.warn().add_modifier(reversed));
+            let text = Span::styled(" STARTING ", look.badge(look.warn()));
             return Line::from(text);
         };
         if app.back.is_some() {
@@ -252,17 +287,17 @@ impl Page<'_> {
                 true => format!(" LOOKING BACK at {at}, {ago} ago "),
                 false => format!(" BACK at {at} "),
             };
-            return Line::from(Span::styled(text, look.key().add_modifier(reversed)));
+            return Line::from(Span::styled(text, look.badge(look.key())));
         }
         let warn = look.warn();
         let (text, style) = match (now.phase, now.held) {
             (Phase::Preparing, _) => ("STARTING".into(), warn),
-            (Phase::Draining, _) => ("STOPPING".into(), warn.add_modifier(reversed)),
-            (Phase::Finished, _) => ("OVER".into(), look.bold().add_modifier(reversed)),
-            (_, Some(0.0)) => ("PAUSED".into(), warn.add_modifier(reversed)),
+            (Phase::Draining, _) => ("STOPPING".into(), look.badge(warn)),
+            (Phase::Finished, _) => ("OVER".into(), look.badge(look.bold())),
+            (_, Some(0.0)) => ("PAUSED".into(), look.badge(warn)),
             (_, Some(rate)) => {
                 let text = format!("HELD at {}/s", fmt::count_in(rate, 11));
-                (text, warn.add_modifier(reversed))
+                (text, look.badge(warn))
             }
             (Phase::Warmup, _) => ("WARM-UP".into(), warn),
             (Phase::Running, _) => ("RUNNING".into(), look.good()),
@@ -321,7 +356,7 @@ impl Page<'_> {
             };
         }
         if let (Some(_), Some(now)) = (app.back, app.now()) {
-            let style = look.key().add_modifier(Modifier::REVERSED);
+            let style = look.badge(look.key());
             let cell = &mut buf[(area.x + column(now.at) as u16, area.y)];
             cell.set_char('▼').set_style(style);
         }
@@ -370,7 +405,7 @@ impl Page<'_> {
                 false => title,
             };
             let gap = if is_short { "" } else { " " };
-            let here = look.bold().add_modifier(Modifier::REVERSED);
+            let here = look.badge(look.bold());
             let (key, style) = match is_here {
                 true => (here, here),
                 false => (look.key(), Style::new()),
@@ -490,5 +525,35 @@ impl Page<'_> {
         let worst = app.moment().map_or(Word::Unknown, |m| m.word(&Place::Test));
         let text = format!("{} {sent}/s p99 {p99} ms", worst.text());
         clip(Line::from(text), area.width).render(row(area, 0), buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_says_what_the_terminal_can_show() {
+        for (variables, colour, unicode) in [
+            (&[("LANG", "de_DE.UTF-8")][..], true, true),
+            (&[("LANG", "C"), ("LC_ALL", "C.utf8")], true, true),
+            // The first one that is set counts.
+            (&[("LANG", "en_US.UTF-8"), ("LC_ALL", "C")], true, false),
+            (
+                &[("LANG", "en_US.UTF-8"), ("LC_CTYPE", "POSIX")],
+                true,
+                false,
+            ),
+            (&[], true, false),
+            (&[("LANG", "C.UTF-8"), ("NO_COLOR", "1")], false, true),
+            (&[("LANG", "C.UTF-8"), ("TERM", "linux")], true, false),
+            (&[("LANG", "C.UTF-8"), ("TERM", "screen")], true, true),
+        ] {
+            let look = Look::of(|name| {
+                let mut all = variables.iter();
+                Some(all.find(|(n, _)| *n == name)?.1.to_string())
+            });
+            assert_eq!(look, Look { colour, unicode }, "{variables:?}");
+        }
     }
 }

@@ -53,7 +53,7 @@ impl Page<'_> {
             0.0 => "The test is paused by hand.".into(),
             rate => format!("Somebody holds the rate at {}/s.", fmt::count(rate)),
         };
-        let mut line = vec![Span::raw(" "), Span::styled(what, look.warn())];
+        let mut line = vec![Span::raw(" "), Span::styled(what, look.bold())];
         if self.app.may_change {
             line.push(Span::raw("  "));
             line.push(Span::styled("r", look.key()));
@@ -160,7 +160,7 @@ impl Page<'_> {
                 ]),
             }
             if holds {
-                line.push(Span::styled("  holds it back", look.warn()));
+                line.push(Span::styled("  holds it back", look.bold()));
             }
             lines.push(Line::from(line));
         }
@@ -175,17 +175,20 @@ impl Page<'_> {
 }
 
 fn what_it_does(control: &Control, held_back_by: Option<&str>) -> String {
-    let is_limit = |reason: &str| control.limits.iter().any(|limit| limit.name == reason);
+    let limit = |reason: &str| control.limits.iter().find(|limit| limit.name == reason);
     let wait = control.no_increase_for.map(|secs: Secs| {
         format!("No increase for another {secs:.0} s, to see what the last change does.")
     });
     match (control.is_exploring, wait, held_back_by) {
         (true, ..) => "It is looking for a rate to begin with.".into(),
         (_, Some(wait), _) => wait,
-        (_, None, Some(reason)) if is_limit(reason) => {
-            "The rate stays until there is more room under that limit.".into()
-        }
-        (_, None, Some(reason)) => format!("Held back by {reason}."),
+        (_, None, Some(reason)) => match limit(reason) {
+            Some(limit) if used(limit).is_some_and(|used| used > 1.0) => {
+                "That is more than allowed, so the rate falls.".into()
+            }
+            Some(_) => "The rate stays until there is more room under that limit.".into(),
+            None => format!("Held back by {reason}."),
+        },
         (_, None, None) if control.most.is_some_and(|most| control.wants >= most) => {
             "It is at the highest rate that is allowed.".into()
         }

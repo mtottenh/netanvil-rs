@@ -3,7 +3,7 @@
 use netanvil_proto::log::Level;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
@@ -150,7 +150,7 @@ impl Page<'_> {
             let line = self.line(one, &app.log_filter, here.width.saturating_sub(1));
             line.render(here, buf);
             if Some(y) == chosen {
-                buf.set_style(here, Style::new().add_modifier(Modifier::REVERSED));
+                mark(here, buf);
             }
         }
         self.scrollbar(body, buf, rows.len(), offset);

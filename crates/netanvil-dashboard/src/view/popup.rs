@@ -2,6 +2,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
 
@@ -26,7 +27,10 @@ fn popup(look: Look, area: Rect, buf: &mut Buffer, title: &str, lines: Vec<Line<
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(look.key())
-        .title(Span::styled(format!(" {title} "), look.bold()));
+        .title(Span::styled(
+            format!(" {title} "),
+            look.bold().fg(Color::Reset),
+        ));
     let inner = block.inner(place);
     block.render(place, buf);
     for (y, line) in lines.into_iter().enumerate().take(inner.height.into()) {

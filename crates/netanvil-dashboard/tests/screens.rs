@@ -307,21 +307,34 @@ fn colour_only_repeats_what_is_there_without_it() {
 }
 
 #[test]
-fn the_background_is_that_of_the_terminal() {
-    // Whether that is light or dark is not known, so no colour is chosen for it, and
-    // no text is black or white.
+fn everything_can_be_read_on_a_light_and_on_a_dark_background() {
+    // Which one the terminal has is not known. So the colours are those that people
+    // choose for their terminal, and those that can be light are never bold, because
+    // many terminals show a brighter colour then. Only a badge has a background of
+    // its own, with a text that fits.
+    let known = [
+        Color::Reset,
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::Cyan,
+    ];
     for (which, ..) in TESTS {
-        let drawn = draw(&mut app(which), 160, 50);
-        for cell in drawn.content() {
-            assert_eq!(cell.bg, Color::Reset);
-            let known = [
-                Color::Reset,
-                Color::Red,
-                Color::Green,
-                Color::Yellow,
-                Color::Cyan,
-            ];
-            assert!(known.contains(&cell.fg), "{cell:?}");
+        let mut app = app(which);
+        for screen in ["1", "2", "3", "4", "5", "6", "?", "esc h", "esc s"] {
+            keys(&mut app, screen);
+            for cell in draw(&mut app, 160, 50).content() {
+                match (cell.fg, cell.bg) {
+                    (Color::Black, Color::Yellow | Color::Cyan) => {}
+                    (colour, Color::Reset) => {
+                        assert!(known.contains(&colour), "{cell:?}");
+                        let is_light = matches!(colour, Color::Yellow | Color::Cyan);
+                        let is_brighter = cell.modifier.contains(Modifier::BOLD);
+                        assert!(!(is_light && is_brighter), "{cell:?}");
+                    }
+                    _ => panic!("{cell:?}"),
+                }
+            }
         }
     }
 }
@@ -360,6 +373,10 @@ fn the_chosen_row_is_marked_without_turning_bars_around() {
     assert!(row.starts_with("▶ worker 1"), "{row}");
     for cell in chosen {
         let is_bar = cell.symbol() == "▆";
+        // A badge has a background of its own, whichever row is chosen.
+        if cell.bg != Color::Reset {
+            continue;
+        }
         let is_reversed = cell.modifier.contains(Modifier::REVERSED);
         assert_ne!(is_bar, is_reversed, "{cell:?} in {row}");
     }

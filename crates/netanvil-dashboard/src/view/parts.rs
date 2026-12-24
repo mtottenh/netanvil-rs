@@ -3,7 +3,7 @@
 use netanvil_proto::live::{Node, Thread, Time};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Cell, HighlightSpacing, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
@@ -174,8 +174,8 @@ pub fn heading(
 /// Bars that lie, one below the other. They leave a gap between the rows.
 pub const LYING: &str = "▆";
 
-/// Mark the chosen row. Bars and small charts stay as they are: turned around they
-/// would show the opposite.
+/// Mark the chosen row. Badges stay as they are, and so do bars and small charts:
+/// turned around they would show the opposite.
 pub fn mark(area: Rect, buf: &mut Buffer) {
     for x in area.left()..area.right() {
         let cell = &mut buf[(x, area.y)];
@@ -183,11 +183,14 @@ pub fn mark(area: Rect, buf: &mut Buffer) {
             cell.symbol(),
             "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇" | "█" | "░"
         );
-        let style = match is_bar {
-            true => Style::new().remove_modifier(Modifier::REVERSED),
-            false => Style::new().add_modifier(Modifier::REVERSED),
-        };
-        cell.set_style(style);
+        let is_badge = cell.bg != Color::Reset || cell.modifier.contains(Modifier::REVERSED);
+        if !is_bar && !is_badge {
+            cell.set_style(
+                Style::new()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::REVERSED),
+            );
+        }
     }
 }
 
@@ -354,7 +357,7 @@ pub fn map(look: Look, node: &Node, width: usize) -> Line<'static> {
     let sign = |group: &[(Word, Option<f64>)]| {
         let word = group.iter().map(|(word, _)| *word).min();
         if let Some(word) = word.filter(|word| word.is_trouble()) {
-            return Span::styled("!", look.trouble(word).add_modifier(Modifier::REVERSED));
+            return Span::styled("!", look.badge(look.trouble(word)));
         }
         let most = group.iter().filter_map(|(_, works)| *works);
         match most.reduce(f64::max) {
@@ -399,7 +402,7 @@ pub fn number(
 ) -> Line<'static> {
     let style = match value {
         None => look.dim(),
-        Some(_) if is_bad => look.warn(),
+        Some(_) if is_bad => look.bold(),
         Some(_) => Style::new(),
     };
     Line::from(Span::styled(fmt::known(value, how), style))

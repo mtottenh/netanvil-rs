@@ -312,7 +312,7 @@ impl Page<'_> {
                     Span::styled(text, style).render(place, buf);
                 }
             };
-            let style = if is_odd { look.warn() } else { look.bold() };
+            let style = if is_odd { look.bold() } else { Style::new() };
             put(fmt::known(own, how), columns[0], style);
             if compares {
                 put(fmt::known(usual, how), columns[1], Style::new());
@@ -324,7 +324,7 @@ impl Page<'_> {
                     _ => "  far more".into(),
                 };
                 let here = from(here, columns[1]);
-                clip(Line::from(Span::styled(text, look.warn())), here.width).render(here, buf);
+                clip(Line::from(Span::styled(text, look.bold())), here.width).render(here, buf);
             }
         }
     }

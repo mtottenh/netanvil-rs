@@ -850,9 +850,12 @@ fn certificates_of_two_clusters_do_not_go_unnoticed() {
     assert!(list.contains(about_leader), "{list}");
     assert_eq!(command_in(&list, "netanvil-cli"), renew);
     // The same certificate again changes nothing, and still says so.
-    let (code, _, stderr) = machine.certs("install localhost.crt --certs certs");
+    let (code, said, stderr) = machine.certs("install localhost.crt --certs certs");
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains(about_leader), "{stderr}");
+    // No key was replaced, so none has to be deleted.
+    assert!(said.contains("has to be started again"), "{said}");
+    assert!(!said.contains(".old"), "{said}");
 
     let target = recording::http();
     let running = agent(&machine, "--certs certs");

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
-use netanvil_certs::{Address, Ca, Error, Request, Scope, Unsigned};
+use netanvil_certs::{files, Address, Ca, Error, Request, Scope, Unsigned};
 use netanvil_serve::{Kind, Serial};
 
 fn addresses(all: &[&str]) -> Vec<Address> {
@@ -338,13 +338,24 @@ fn where_the_ca_is_everything_happens_at_once() {
         let ended = dir.files(kind).server(kind, now()).unwrap_err().to_string();
         assert!(ended.contains(&format!("certs renew {kind}")), "{ended}");
         let ca = dir.ca_of(kind).unwrap().unwrap();
-        // Nobody finds half of it in the way later.
-        let before = contents(dir.path());
+        // Nobody finds half of it in the way later. The lock is empty.
+        let all = || {
+            let mut all = contents(dir.path());
+            all.remove(&dir.path().join("certs.lock"));
+            all
+        };
+        let before = all();
         let too_long = Some("366d".parse().unwrap());
-        let error = dir.renew_here(&ca, kind, too_long, now());
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains("days"), "{error}");
-        assert_eq!(contents(dir.path()), before);
+        for (lifetime, time, reason) in [
+            (too_long, now(), "days"),
+            // Only the CA itself knows that.
+            (None, ca.until() + DAY, "make a new one"),
+        ] {
+            let error = dir.renew_here(&ca, kind, lifetime, time);
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(all(), before);
+        }
 
         let day = Some("1d".parse().unwrap());
         let details = dir.renew_here(&ca, kind, day, now()).unwrap();
@@ -396,6 +407,27 @@ fn where_the_ca_is_a_request_that_waits_is_used() {
     fs::remove_file(&next.key).unwrap();
     let details = dir.renew_here(&ca, Kind::Agent, None, now()).unwrap();
     assert_eq!(details.addresses, wanted);
+}
+
+/// Otherwise two could make a key at the same time, and only one of these stays.
+#[test]
+fn whoever_asks_waits_for_others() {
+    let machine = Machine::new(Scope::ThisMachine, &[Kind::Agent, Kind::Leader]);
+    let dir = &machine.dir;
+    let ca = dir.ca_of(Kind::Leader).unwrap().unwrap();
+    let request = || drop(dir.renew(Kind::Agent).unwrap());
+    let renew = || drop(dir.renew_here(&ca, Kind::Leader, None, now()).unwrap());
+    let both: [&(dyn Fn() + Sync); 2] = [&request, &renew];
+    for ask in both {
+        let busy = files::lock(&dir.path().join("certs")).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(ask);
+            // Long enough for somebody who does not wait.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished());
+            drop(busy);
+        });
+    }
 }
 
 /// Somebody who has the CA of one cluster can take part in another one.

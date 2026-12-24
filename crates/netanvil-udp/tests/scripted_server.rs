@@ -905,7 +905,9 @@ async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
         assert!(gave_up(&stuck.next().await.unwrap()), "{matching:?}");
         assert!(futures::poll!(stuck.next()).is_pending(), "{matching:?}");
         run_ok(&executor, &spec).await;
-        // The answer shows that the others will not be answered.
+        // The server is back. The answer to a request that was sent after that shows
+        // that the others will not be answered.
+        run_ok(&executor, &spec).await;
         for _ in 0..3 {
             executor.in_flight_limit_reached();
             assert!(gave_up(&stuck.next().await.unwrap()), "{matching:?}");
@@ -1196,19 +1198,23 @@ async fn a_request_that_is_refused_is_lost_even_if_it_had_to_wait_before() {
 /// The request that waited for it cannot use it any more, but later ones can.
 #[compio::test]
 async fn a_socket_that_comes_too_late_is_kept() {
-    let server = delayed_server(|index| Some(if index == 0 { 600 } else { 0 }));
+    let server = delayed_server(|index| Some(if index < 3 { 600 } else { 0 }));
     let executor = UdpExecutor::with_config(UdpConfig {
         request_timeout: Duration::from_secs(1),
         max_sockets: 1,
         ..Default::default()
     });
     let spec = spec(server.addr, b"ping");
+    // A single slow reply could be an exception.
+    for _ in 0..2 {
+        run_ok(&executor, &spec).await;
+    }
     let results = join_all((0..2).map(|_| run(&executor, &spec))).await;
     assert!(results[0].error.is_none(), "{results:?}");
     assert!(pool_exhausted(&results[1]), "{results:?}");
     run_ok(&executor, &spec).await;
     // The one in the middle was not sent.
-    assert_eq!((server.datagrams(), server.clients()), (2, 1));
+    assert_eq!((server.datagrams(), server.clients()), (4, 1));
 }
 
 /// While lost requests hold all sockets, others queue up. If the server came

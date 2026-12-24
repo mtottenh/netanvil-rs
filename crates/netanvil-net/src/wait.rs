@@ -215,7 +215,7 @@ impl ConnectionWait {
             return true;
         };
         match &*replies {
-            Some(replies) if replies.longest_wait().is_some() => {
+            Some(replies) if !replies.slowest_reply().is_zero() => {
                 !replies.has_lost(sent, timeout, now)
             }
             // With less than that, the timeout says nothing.
@@ -261,7 +261,7 @@ mod tests {
     fn a_request_is_only_sent_with_time_to_spare_for_the_reply() {
         // The longest wait for a reply, and what has to be left of the timeout.
         for (longest, needed) in [
-            (None, 500),
+            (None, 0),
             (Some(20), 25),
             (Some(400), 500),
             (Some(720), 860),
@@ -269,7 +269,9 @@ mod tests {
         ] {
             let target = Rc::<ReplyTimes>::default();
             if let Some(longest) = longest {
-                target.reply_took(longest * MS, Instant::now());
+                let now = Instant::now();
+                target.reply_took(longest * MS, now - longest * MS);
+                target.reply_took(longest * MS, now);
             }
             let after = |queued| {
                 let wait = wait(queued * MS, Duration::ZERO);
@@ -293,7 +295,9 @@ mod tests {
         // It has not replied to anything, but may still do so.
         assert!(was_cut_short(400));
         assert!(!was_cut_short(600));
-        target.reply_took(100 * MS, Instant::now());
+        for ago in [100, 0] {
+            target.reply_took(100 * MS, Instant::now() - ago * MS);
+        }
         // It has not replied to anything that was sent later.
         assert!(was_cut_short(200));
         for _ in 0..2 {
@@ -345,13 +349,17 @@ mod tests {
     #[test]
     fn a_reply_is_timed_without_the_wait() {
         let replies = Rc::<ReplyTimes>::default();
-        over(&replies, 20 * MS, None);
+        for _ in 0..2 {
+            std::thread::sleep(20 * MS);
+            over(&replies, 20 * MS, None);
+        }
         let longest = replies.longest_wait().unwrap();
         assert!((20 * MS..90 * MS).contains(&longest), "{longest:?}");
         // An error that came as a reply counts, one of the connection does not.
         over(&replies, 200 * MS, Some(ExecutionError::Connect("".into())));
         assert_eq!(replies.longest_wait(), Some(longest));
         for _ in 0..2 {
+            std::thread::sleep(300 * MS);
             over(&replies, 300 * MS, Some(ExecutionError::Other("".into())));
         }
         assert!(replies.longest_wait().unwrap() >= 300 * MS);

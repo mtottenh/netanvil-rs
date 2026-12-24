@@ -471,6 +471,14 @@ whether that says anything about the target. If requests were sent with less tim
 than some replies take, those replies would never be seen. The estimate would then
 forget them, and they would look like losses.
 
+A target that stops for a moment delays all requests on their way at once. That is
+one event, not many slow replies: a slow reply only counts beside another one if
+its request was sent after that had arrived, and a single one is ignored.
+Otherwise, the requests that waited meanwhile would be given up although the target
+is fast again, and the highest latencies of the test would be missing. For the same
+reason, after a silence only the reply to a request that was sent later shows that
+others are lost: what piled up may be answered in any order.
+
 For the same reason, the estimate cannot notice by itself that a target suddenly
 needs much longer. So while a target answers nothing, one request at a time does
 not have to wait in line: the newest one gets the next socket, and has nearly all
@@ -488,8 +496,8 @@ in `reclaim_simulation.rs` tests this with many intervals and timings. A request
 only counts as lost if it had as much time as the slowest of the latest replies
 took. As long as every request is answered, none of this has an effect.
 
-For connections, there is another rule, the same for TCP and Redis: a request is
-only given up if the reply would probably be too late (`probe.rs`). Replies come
+For connections, there is another rule, the same for TCP and Redis, as no loss has
+to be told from slow replies: a request is only given up if the reply would probably be too late (`probe.rs`). Replies come
 in groups: a target that stops for a moment delays as many as there are
 connections. If they made the target look slow, all that waited meanwhile would be
 given up although it is fast again, and with them, the highest latencies of the

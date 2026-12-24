@@ -71,6 +71,11 @@ struct Slowest {
     since: Option<Instant>,
     replies: usize,
     longest: Duration,
+    /// When that reply arrived.
+    longest_at: Option<Instant>,
+    /// Only of requests that were sent after that. If the target stops for a
+    /// moment, as many replies are slow as there are requests on their way. That
+    /// is still one accident.
     second_longest: Duration,
 }
 
@@ -115,11 +120,6 @@ impl ReplyTimes {
         if self.longest_wait().is_some_and(is_slow) {
             self.samples.set(SAMPLES_AFTER_SLOW_REPLY);
         }
-        if self.tried_until.get().is_some() {
-            // Requests with less time were not answered. So if this took longer
-            // than all others, it is no exception. Count it twice.
-            self.reply_took(now - since, now);
-        }
         self.reply_took(now - since, now);
         self.answered_one_sent_at(since, now);
     }
@@ -155,32 +155,42 @@ impl ReplyTimes {
         }
         current.since.get_or_insert(now);
         current.replies += 1;
-        if took > current.longest {
+        let was_waiting = |at| now.checked_sub(took).is_some_and(|since| since < at);
+        let same = [&mut *current, previous]
+            .into_iter()
+            .find(|period| period.longest_at.is_some_and(was_waiting));
+        if let Some(accident) = same {
+            if took > accident.longest {
+                accident.longest = took;
+                accident.longest_at = Some(now);
+            }
+        } else if took > current.longest {
             current.second_longest = std::mem::replace(&mut current.longest, took);
+            current.longest_at = Some(now);
         } else {
             current.second_longest = current.second_longest.max(took);
         }
     }
 
     /// The longest that a reply to the target should take, judging by the
-    /// latest ones. `None` before the first.
+    /// latest ones. `None` if too little is known.
     ///
-    /// The slowest of them is left out. If it took much longer than all others,
-    /// it was probably an accident, and says nothing about the next.
+    /// The slowest of them is left out, with those that were on their way at the
+    /// same time. If they took much longer than all others, it was probably an
+    /// accident, and says nothing about the next. Otherwise, requests that had to
+    /// wait meanwhile would not be sent any more. They would have had the highest
+    /// latency, so the target would look fast because it had stopped.
     pub(crate) fn longest_wait(&self) -> Option<Duration> {
         let [a, b] = &*self.slowest.borrow();
         let mut slowest = [a.longest, a.second_longest, b.longest, b.second_longest];
         slowest.sort_unstable();
-        match a.replies + b.replies {
-            0 => None,
-            1 => Some(slowest[3]),
-            _ => Some(slowest[2]),
-        }
+        Some(slowest[2]).filter(|longest| !longest.is_zero())
     }
 
-    /// How much of its `timeout` a request has to have left to be sent.
+    /// How much of its `timeout` a request has to have left to be sent. Zero if
+    /// too little is known.
     pub(crate) fn time_to_reply(&self, timeout: Duration) -> Duration {
-        self.longest_wait().map_or(timeout / 2, |longest| {
+        self.longest_wait().map_or(Duration::ZERO, |longest| {
             // Some may take a little longer. But never ask for all of the
             // timeout, or nothing would be sent to a target that is that slow.
             longest + (longest / 4).min(timeout.saturating_sub(longest) / 2)
@@ -188,8 +198,9 @@ impl ReplyTimes {
     }
 
     /// How long the slowest of the latest replies took, even if it was the only
-    /// one. As long as that is possible, a reply is not certain to be lost.
-    fn slowest_reply(&self) -> Duration {
+    /// one. As long as that is possible, a reply is not certain to be lost. Zero
+    /// before the first.
+    pub(crate) fn slowest_reply(&self) -> Duration {
         let [a, b] = &*self.slowest.borrow();
         a.longest.max(b.longest)
     }
@@ -209,7 +220,7 @@ impl ReplyTimes {
     }
 
     /// How long the target has answered nothing although it was sent requests.
-    fn silence(&self, now: Instant) -> Duration {
+    pub(crate) fn silence(&self, now: Instant) -> Duration {
         let since = self.unanswered_since.get().unwrap_or(now);
         now.saturating_duration_since(since)
     }
@@ -307,10 +318,10 @@ mod tests {
     fn longest_wait_ignores_an_outlier() {
         let ms = Duration::from_millis;
         let replies = ReplyTimes::default();
-        assert_eq!(replies.longest_wait(), None);
+        let mut now = Instant::now();
         for (took, longest) in [
             // The only one there is.
-            (500, 500),
+            (500, 0),
             (2, 2),
             (3, 3),
             // Not an accident any more.
@@ -319,18 +330,23 @@ mod tests {
             (600, 500),
             (1, 500),
         ] {
-            replies.reply_took(ms(took), Instant::now());
-            assert_eq!(replies.longest_wait(), Some(ms(longest)));
+            now += ms(took);
+            replies.reply_took(ms(took), now);
+            let known = replies.longest_wait().unwrap_or_default();
+            assert_eq!(known, ms(longest));
         }
     }
 
-    /// A target that has replied to a request sent at the start, after 100 ms.
+    /// A target that has replied to a request sent at the start, after 100 ms, and to
+    /// one before.
     /// Another was sent 10 ms after the reply.
     fn answered_once() -> (ReplyTimes, impl Fn(u64) -> Instant) {
         let start = Instant::now();
         let at = move |ms| start + Duration::from_millis(ms);
         let replies = ReplyTimes::default();
-        replies.reply_took(at(100) - start, at(100));
+        for at in [start, at(100)] {
+            replies.reply_took(Duration::from_millis(100), at);
+        }
         replies.answered_one_sent_at(start, at(100));
         replies.sent(at(110));
         (replies, at)
@@ -458,8 +474,8 @@ mod tests {
     fn more_requests_get_more_time_after_a_slow_reply() {
         let replies = ReplyTimes::default();
         let sent = Instant::now();
-        for _ in 0..2 {
-            replies.reply_took(MARGIN, sent);
+        for at in [sent - MARGIN, sent] {
+            replies.reply_took(MARGIN, at);
         }
         let now = sent + MARGIN * 5 / 4 + Duration::from_nanos(1);
         replies.sent(sent);
@@ -484,24 +500,34 @@ mod tests {
         assert!(replies.has_lost(at(110), timeout, at(910)));
     }
 
-    /// A single slow reply can be an exception. But not if requests that had
-    /// less time were not answered at all.
+    /// All that are on their way when the target stops for a moment are slow.
     #[test]
-    fn a_reply_after_silence_shows_how_long_others_will_take() {
+    fn a_pause_is_one_accident() {
         let ms = Duration::from_millis;
-        let sent = Instant::now() - ms(50);
-        for is_tried in [false, true] {
+        // It also is if a period ends meanwhile.
+        for before in [2, PERIOD_REPLIES - 5] {
             let replies = ReplyTimes::default();
-            replies.reply_took(ms(2), sent);
-            replies.reply_took(ms(2), sent);
-            replies.sent(sent);
-            if is_tried {
-                let is_selected = |_| replies.selects_sample(ms(1000), sent + ms(10));
-                assert!((0..100).any(is_selected));
+            let mut now = Instant::now();
+            let mut answered = |sent_before: u64, after: u64| {
+                now += ms(after);
+                replies.answered(now - ms(sent_before), now);
+                replies.longest_wait()
+            };
+            for _ in 0..before {
+                answered(2, 2);
             }
-            replies.answered(sent, Instant::now());
-            let longest = replies.longest_wait().unwrap();
-            assert_eq!(longest >= ms(50), is_tried, "{longest:?}");
+            for i in 0..100 {
+                assert_eq!(answered(500 + i % 7, 0), Some(ms(2)));
+            }
+            assert_eq!(answered(2, 2), Some(ms(2)));
+            // Another one, or it became slower.
+            assert_eq!(answered(400, 400), Some(ms(400)));
+        }
+        // That says nothing about others if it is all that is known.
+        let (replies, now) = (ReplyTimes::default(), Instant::now());
+        for i in 0..10 {
+            replies.answered(now - ms(500 + i), now);
+            assert_eq!(replies.longest_wait(), None);
         }
     }
 
@@ -514,7 +540,9 @@ mod tests {
             let mut now = Instant::now();
             let mut period = |took: [u64; 2]| {
                 for i in 0..count {
-                    replies.reply_took(ms(*took.get(i).unwrap_or(&1)), now);
+                    let took = ms(*took.get(i).unwrap_or(&1));
+                    now += took;
+                    replies.reply_took(took, now);
                     now += pause;
                 }
                 replies.longest_wait().unwrap()

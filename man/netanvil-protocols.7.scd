@@ -275,8 +275,9 @@ The number of requests that can wait for a reply is limited by the number of
 sockets (see *--udp-max-sockets*) and by *--max-in-flight*. To make room for
 others when there are too many, a request may be given up once a request sent
 *--udp-loss-timeout* later has been answered, and it has waited well beyond the
-usual time, because its own reply is then unlikely to come. This is a client-side
-error. Whether such a datagram was lost is not known, so packet loss is shown as a
+usual time, because its own reply is then unlikely to come. After a pause of the
+target, the later request must have been sent when the target was back. This is a
+client-side error. Whether such a datagram was lost is not known, so packet loss is shown as a
 range: from none of them to all of them. A server that is slow but answers in
 order is not cut off. While a server does not answer at all, a request is given up
 now and then to notice when it comes back: one per *--udp-loss-timeout*, or up to
@@ -287,8 +288,9 @@ of their latency. They fail with a client-side error after twice the
 *--udp-loss-timeout*, or when they get a socket so late that a reply is not to be
 expected within *--timeout*. How long it may take is judged by some hundred of the
 latest replies from the same target: as long as the slowest of them, except for a
-single one that took longer than all others. A request is only sent if it has
-that much time and a little more, or half of *--timeout* before the first reply.
+single one that took longer than all others, or several if a pause of the target
+delayed them together. A request is only sent if it has that much time and a little
+more. As long as too few replies are known, it is sent in any case.
 
 While lost requests hold all sockets, many others can queue up. To send all of
 them once there is room could be more than the server can take, even if the rate
@@ -297,7 +299,9 @@ the server usually loses, only as many of the queue are sent as were answered in
 that time. The others fail at once with the same client-side error, as if they had
 waited too long. That is also so if the server could have taken them all, which
 cannot be known. They count neither as errors of the server nor as lost, and if
-they are many, the test reports that it had too few connections.
+they are many, the test reports that it had too few connections. Their latency
+would have been high, but the percentiles do not contain it: the report says how
+many are missing. In *--require*, they count as slower than all others.
 
 This does not happen if each request is lost at random with the same probability,
 unless that is about 30 % or more: then the start of a test can look like an

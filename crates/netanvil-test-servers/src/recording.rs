@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -113,27 +114,43 @@ pub fn tcp_echo() -> Recording {
 /// Answers every request with an empty 200 and records
 /// `METHOD /path HTTP/1.1` followed by a space and the body, if any.
 pub fn http() -> Recording {
-    http_server(false, "", Duration::ZERO)
+    http_server(false, "", || ())
 }
 
 /// Like [`http`], but every answer takes this long.
 pub fn http_after(delay: Duration) -> Recording {
-    http_server(false, "", delay)
+    http_server(false, "", move || std::thread::sleep(delay))
+}
+
+/// Like [`http`], but there is no answer before the sender is dropped.
+pub fn http_held_back() -> (Recording, Sender<()>) {
+    let (sender, receiver) = channel();
+    let receiver = Arc::new(Mutex::new(receiver));
+    let wait = move || {
+        // Nobody sends anything, so this ends with an error.
+        let _ = receiver.lock().unwrap().recv();
+    };
+    (http_server(false, "", wait), sender)
 }
 
 /// Like [`http`], but records the headers too, except for `host`, as sorted
 /// `name: value` lines in lower case after the request line.
 pub fn http_with_headers() -> Recording {
-    http_server(true, "", Duration::ZERO)
+    http_server(true, "", || ())
 }
 
 /// Like [`http_with_headers`], and every answer carries the header line
 /// `header`, for example `x-session-token: abc`.
 pub fn http_issuing(header: &str) -> Recording {
-    http_server(true, &format!("{header}\r\n"), Duration::ZERO)
+    http_server(true, &format!("{header}\r\n"), || ())
 }
 
-fn http_server(keep_headers: bool, answer_headers: &str, delay: Duration) -> Recording {
+/// `wait` is called before each answer.
+fn http_server(
+    keep_headers: bool,
+    answer_headers: &str,
+    wait: impl Fn() + Clone + Send + 'static,
+) -> Recording {
     let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n{answer_headers}\r\n");
     serve_tcp(loopback(), move |recording, stream| {
         let mut writer = stream.try_clone()?;
@@ -169,7 +186,7 @@ fn http_server(keep_headers: bool, answer_headers: &str, delay: Duration) -> Rec
                 line.extend(body);
             }
             recording.record(line);
-            std::thread::sleep(delay);
+            wait();
             writer.write_all(answer.as_bytes())?;
         }
     })

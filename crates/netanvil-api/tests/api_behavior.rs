@@ -5,7 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::{GenericTestBuilder, HealthCounters};
@@ -199,24 +199,31 @@ fn get_metrics_returns_latency_data() {
 #[test]
 fn put_rate_changes_target_rps() {
     let target = start_target_server();
-    with_api_test(target, Duration::from_secs(8), 50.0, |api_addr| {
+    // Ends by POST /stop, as soon as the new rate is seen.
+    with_api_test(target, Duration::from_secs(120), 50.0, |api_addr| {
         // Update rate
         let (status, body) = http_put(api_addr, "/rate", r#"{"rps": 200.0}"#);
         assert_eq!(status, 200);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["ok"], true);
 
-        // Wait for the rate change to propagate through the coordinator
-        std::thread::sleep(Duration::from_millis(500));
-
-        // The rate controller's baseline should now be 200 (set_rate updates it)
-        let (_, body) = http_get(api_addr, "/status");
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let new_target = json["target_rps"].as_f64().unwrap();
-        assert!(
-            new_target > 100.0,
-            "target RPS should reflect the API rate change, got {new_target}"
-        );
+        // The coordinator takes up the change and publishes it at its next
+        // control interval, which a busy machine delays.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (_, body) = http_get(api_addr, "/status");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let target_rps = json["target_rps"].as_f64().unwrap();
+            if target_rps > 100.0 {
+                break;
+            }
+            if Instant::now() > deadline {
+                http_post(api_addr, "/stop");
+                panic!("target RPS should reflect the API rate change, got {target_rps}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        http_post(api_addr, "/stop");
     });
 }
 

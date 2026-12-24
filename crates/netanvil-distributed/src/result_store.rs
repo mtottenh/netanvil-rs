@@ -683,6 +683,22 @@ mod tests {
         assert_eq!(verdict.criteria[1].actual, None);
     }
 
+    /// Those of all agents, whether they timed out, were not sent or were abandoned.
+    #[test]
+    fn requests_without_an_answer_count_as_slower() {
+        let mut result = distributed();
+        let response = &mut result.histograms.response_time;
+        response.reset();
+        response.record_n(20_000_000, 85).unwrap();
+        response.record_n(500_000_000, 5).unwrap();
+        let criteria = ["latency-p80 < 100".parse().unwrap()];
+        let stored = StoredTestResult::from_distributed(&result, &criteria);
+        let judged = &stored.verdict.unwrap().criteria[1];
+        // The 86th of 90 answered and 17 others.
+        assert!((judged.actual.unwrap() - 500.0).abs() < 1.0, "{judged}");
+        assert_eq!((judged.met, judged.unanswered), (false, Some(17)));
+    }
+
     #[test]
     fn only_a_complete_test_can_pass() {
         let passed = |edit: fn(&mut DistributedTestResult)| {

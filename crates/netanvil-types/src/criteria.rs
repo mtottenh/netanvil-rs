@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::counts::Counts;
 use crate::parse::ParseError;
+use crate::rank::Waited;
 
 /// A condition on the result of a test, such as `latency-p99 < 200`.
 ///
@@ -201,25 +202,34 @@ enum Missing {
     NotMeasured,
     /// So many requests got no answer that the percentile lies among them.
     Unanswered {
-        count: u64,
-        waited: u64,
-        /// Part of `count`.
+        waited: Waited,
+        /// Part of the unanswered.
         not_sent: u64,
     },
     /// The latency of the few that succeeded is not that of the target.
-    MostFailed { count: u64, waited: u64 },
+    MostFailed { count: u64, due: u64 },
+}
+
+/// What a metric is, and what is behind it.
+struct Value {
+    value: f64,
+    /// Requests without an answer that count as slower.
+    unanswered: Option<u64>,
 }
 
 impl std::fmt::Display for Missing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotMeasured => f.write_str("nothing was measured"),
-            Self::Unanswered {
-                count,
-                waited,
-                not_sent,
-            } => {
-                write!(f, "{count} of {waited} requests got no answer")?;
+            Self::Unanswered { waited, not_sent } => {
+                let Waited {
+                    answered,
+                    unanswered,
+                } = waited;
+                write!(
+                    f,
+                    "{answered} requests were successful and {unanswered} got no answer"
+                )?;
                 if *not_sent > 0 {
                     write!(
                         f,
@@ -228,9 +238,9 @@ impl std::fmt::Display for Missing {
                 }
                 f.write_str(", which counts as slower than any limit")
             }
-            Self::MostFailed { count, waited } => write!(
+            Self::MostFailed { count, due } => write!(
                 f,
-                "{count} of {waited} requests failed, and no limit is met if that is more than half"
+                "{count} of {due} requests failed, and no limit is met if that is more than half"
             ),
         }
     }
@@ -249,48 +259,58 @@ impl Measured<'_> {
         }
     }
 
-    /// Fails if so many requests got no answer that this percentile is one of
-    /// them, or if most requests failed.
+    /// A percentile in milliseconds. Fails if it is a request without an answer,
+    /// or if most requests failed.
     ///
-    /// The rule is that of the rate controllers, see
-    /// [`Outcome::latency_evidence`](crate::Outcome::latency_evidence):
-    /// unanswered requests are slower than those that were measured, those that
-    /// were turned down only matter if more than half of all failed, and those
-    /// that were not issued do not count.
-    ///
-    /// A request dropped at the in-flight limit is one more without an answer:
-    /// it would have had to wait behind all those that fill the limit. That the
-    /// load generator was behind says nothing about the target.
-    fn check_answered(&self, percentile: f64) -> Result<(), Missing> {
+    /// The rule is that of the rate controllers, see [`Waited`]: unanswered
+    /// requests are slower than those that were measured. Those that were turned
+    /// down only matter if more than half of all failed, and those that were not
+    /// issued do not count. That the load generator was behind says nothing about
+    /// the target.
+    fn percentile(
+        &self,
+        percentile: f64,
+        of_answered: &dyn Fn(f64) -> Option<u64>,
+    ) -> Result<Value, Missing> {
         let counts = &self.counts;
+        let waited = Waited::new(counts, self.abandoned_requests);
         let without_outcome = self.abandoned_requests + counts.in_flight_drops;
-        let waited = counts.requests.saturating_sub(counts.not_issued) + without_outcome;
-        let unanswered = counts.unanswered + without_outcome;
-        // Percentiles such as 99.9 are not exact.
-        const ROUNDING: f64 = 1e-9;
-        if unanswered as f64 > waited as f64 * ((100.0 - percentile) / 100.0 + ROUNDING) {
+        let due = counts.requests.saturating_sub(counts.not_issued) + without_outcome;
+        let failed = counts.errors.saturating_sub(counts.not_issued) + without_outcome;
+        let most_failed = Missing::MostFailed { count: failed, due };
+        let have_most_failed = failed > due / 2;
+        let Some(quantile) = waited.quantile_of_answered(percentile / 100.0) else {
+            // Say what is behind most of the failures.
+            if have_most_failed && waited.unanswered < failed - waited.unanswered {
+                return Err(most_failed);
+            }
             return Err(Missing::Unanswered {
-                count: unanswered,
                 waited,
                 not_sent: counts.in_flight_drops,
             });
+        };
+        if have_most_failed {
+            return Err(most_failed);
         }
-        let failed = counts.errors.saturating_sub(counts.not_issued) + without_outcome;
-        if failed > waited / 2 {
-            return Err(Missing::MostFailed {
-                count: failed,
-                waited,
-            });
-        }
-        Ok(())
+        let ns = of_answered(quantile).ok_or(Missing::NotMeasured)?;
+        Ok(Value {
+            value: ns as f64 / 1e6,
+            unanswered: (waited.unanswered > 0).then_some(waited.unanswered),
+        })
     }
 
-    fn get(&self, metric: ResultMetric) -> Result<f64, Missing> {
-        let percentile = |p: f64, quantile: &dyn Fn(f64) -> Option<u64>| {
-            self.check_answered(p)?;
-            let ns = quantile(p / 100.0).ok_or(Missing::NotMeasured)?;
-            Ok(ns as f64 / 1e6)
-        };
+    fn get(&self, metric: ResultMetric) -> Result<Value, Missing> {
+        match metric {
+            ResultMetric::Latency(p) => self.percentile(p, self.response_time),
+            ResultMetric::ServiceTime(p) => self.percentile(p, self.service_time),
+            ResultMetric::Counted(counted) => Ok(Value {
+                value: self.counted(counted)?,
+                unanswered: None,
+            }),
+        }
+    }
+
+    fn counted(&self, counted: Counted) -> Result<f64, Missing> {
         let secs = self.duration.as_secs_f64();
         let per_second = |n: f64| match secs > 0.0 {
             true => Ok(n / secs),
@@ -299,11 +319,6 @@ impl Measured<'_> {
         let counts = &self.counts;
         let successful = counts.requests.saturating_sub(counts.errors);
         let failed = self.failures().total();
-        let counted = match metric {
-            ResultMetric::Latency(p) => return percentile(p, self.response_time),
-            ResultMetric::ServiceTime(p) => return percentile(p, self.service_time),
-            ResultMetric::Counted(counted) => counted,
-        };
         Ok(match counted {
             Counted::ErrorRate => {
                 let due = successful + failed;
@@ -410,6 +425,11 @@ pub struct Judgement {
     /// The measured value. Without one, the criterion is not met.
     pub actual: Option<f64>,
     pub met: bool,
+    /// How many requests without an answer count as slower than those that were
+    /// measured. With them, a percentile is higher than the one of the successful
+    /// requests, which is what the result shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<u64>,
     /// Why there is no value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -424,6 +444,10 @@ impl std::fmt::Display for Judgement {
             (Some(v), _) => write!(f, "{v:.3}"),
             (None, Some(reason)) => f.write_str(reason),
             (None, None) => f.write_str("no value"),
+        }?;
+        match self.unanswered {
+            Some(n) => write!(f, ", with {n} unanswered requests counted as slower"),
+            None => Ok(()),
         }
     }
 }
@@ -439,15 +463,16 @@ impl Verdict {
         let criteria: Vec<_> = std::iter::once(&anything)
             .chain(criteria)
             .map(|criterion| {
-                let (actual, reason) = match measured.get(criterion.metric) {
-                    Ok(value) => (Some(value), None),
-                    Err(missing) => (None, Some(missing.to_string())),
+                let (actual, unanswered, reason) = match measured.get(criterion.metric) {
+                    Ok(value) => (Some(value.value), value.unanswered, None),
+                    Err(missing) => (None, None, Some(missing.to_string())),
                 };
                 let met = |v| criterion.comparison.holds(v, criterion.limit);
                 Judgement {
                     criterion: criterion.clone(),
                     actual,
                     met: actual.is_some_and(met),
+                    unanswered,
                     reason,
                 }
             })
@@ -482,8 +507,11 @@ mod tests {
         backpressure_drops: u64,
     ) -> Verdict {
         let criteria: Vec<Criterion> = criteria.iter().map(|c| c.parse().unwrap()).collect();
-        let quantile = |unit: f64| {
-            move |q: f64| (counts.requests > counts.errors).then(|| (q * unit).round() as u64)
+        // Like a histogram, of as many successful requests as there were. Each
+        // took longer than the one before, and the last one `longest`.
+        let quantile = |longest: f64| {
+            let n = (counts.requests - counts.errors) as f64;
+            move |q: f64| (n > 0.0).then(|| ((q * n).ceil() / n * longest).round() as u64)
         };
         Verdict::new(
             &criteria,
@@ -517,10 +545,13 @@ mod tests {
             ..requests(100, 10)
         };
         // In the order of `NAMES`. Of 113 requests that were due, 90 succeeded.
+        // Another 7 got no answer. So half of 97 is the 49th.
         let rate = 2300.0 / 113.0;
         let values = [rate, 10.0, 100.0, 90.0, 23.0, 1.0, 3.0, 4.0, 6.0, 8.0, 16.0];
         let all = NAMES.iter().map(|(name, _)| *name).zip(values);
-        for (name, value) in all.chain([("latency-p90.5", 90.5), ("service-time-p50", 5.0)]) {
+        for (name, value) in
+            all.chain([("latency-p90.5", 97.777778), ("service-time-p50", 5.444444)])
+        {
             for (sign, met) in [("<=", true), (">=", true), ("<", false), (">", false)] {
                 let text = format!("{name} {sign} {value}");
                 let verdict = judge(&[&text], counts, 4);
@@ -585,8 +616,9 @@ mod tests {
         // An error page says nothing about the others, a request that was never
         // sent even less.
         assert!(judge(&["latency-p99 < 500"], requests(100, 50), 0).passed);
-        // Unless most are like that. Then the others do not matter.
-        for criterion in ["latency-p99 < 500", "service-time-p1 < 500"] {
+        // Unless most are like that. Then the others do not matter. Of the 51 that
+        // the percentile is about here, one may be unanswered for a p98.
+        for criterion in ["latency-p98 < 500", "service-time-p1 < 500"] {
             for (counts, abandoned) in [(requests(100, 51), 0), (requests(99, 49), 1)] {
                 let failed = counts.errors + abandoned;
                 let verdict = judge(&[criterion], counts, abandoned);
@@ -604,6 +636,47 @@ mod tests {
         };
         assert!(!judge(&["latency-p99 < 500"], not_issued, 0).passed);
         assert!(judge(&["latency-p98 < 500"], not_issued, 0).passed);
+    }
+
+    /// The requests without an answer are the slowest, so without them all others
+    /// seem to be faster than they are.
+    #[test]
+    fn requests_without_an_answer_move_the_percentiles() {
+        let lost = |unanswered, in_flight_drops, rejected| Counts {
+            unanswered,
+            in_flight_drops,
+            rejected,
+            ..requests(1000 - in_flight_drops, unanswered + rejected)
+        };
+        // The slowest successful request took 100 ms.
+        for (counts, abandoned, expected) in [
+            (lost(0, 0, 0), 0, Some(95.0)),
+            (lost(1, 0, 0), 0, Some(950.0 / 999.0 * 100.0)),
+            (lost(50, 0, 0), 0, Some(100.0)),
+            (lost(20, 20, 0), 10, Some(960.0 / 960.0 * 100.0)),
+            (lost(51, 0, 0), 0, None),
+            // Those that were turned down are not among the requests that it is
+            // about.
+            (lost(0, 0, 400), 0, Some(95.0)),
+            (lost(30, 0, 400), 0, Some(100.0)),
+            (lost(31, 0, 400), 0, None),
+        ] {
+            let verdict = judge(&["latency-p95 <= 95"], counts, abandoned);
+            let judged = &verdict.criteria[1];
+            let unanswered = counts.unanswered + counts.in_flight_drops + abandoned;
+            match (judged.actual, expected) {
+                (Some(ms), Some(expected)) => assert!((ms - expected).abs() < 1e-3, "{judged}"),
+                (actual, expected) => assert_eq!(actual, expected, "{judged}"),
+            }
+            assert_eq!(judged.met, unanswered == 0, "{judged}");
+            let explains = judged.unanswered.unwrap_or(0) == unanswered;
+            assert_eq!(explains, expected.is_some(), "{judged}");
+        }
+        let verdict = judge(&["latency-p95 < 95"], lost(50, 0, 0), 0);
+        assert_eq!(
+            verdict.criteria[1].to_string(),
+            "latency-p95 < 95: 100, with 50 unanswered requests counted as slower"
+        );
     }
 
     /// Once the limit is reached, a target that hangs only shows in requests that
@@ -632,7 +705,10 @@ mod tests {
         // Of these, there are too few of either kind alone.
         let verdict = judge(&["latency-p95 < 200"], dropped(95, 3), 3);
         let reason = verdict.criteria[1].reason.as_ref().unwrap();
-        assert!(reason.contains("6 of 101 requests"), "{reason}");
+        assert!(
+            reason.contains("95 requests were successful and 6 got no answer"),
+            "{reason}"
+        );
         assert!(reason.contains("3 of them were not sent"), "{reason}");
         // Both kinds count if most requests failed.
         let counts = Counts {

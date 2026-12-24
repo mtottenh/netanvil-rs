@@ -58,6 +58,11 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **Requests without an answer raise the latency in `--require`.** If 4% of all
+  got none, `latency-p95` is nearly the highest latency of the others, as these are
+  slower than all of them. It used to be the 95th percentile of the others, as in the
+  report, unless more than 5% got no answer. So a test can fail that has passed. The
+  verdict says how many there were. Limits and setpoints of an adaptive rate use the same percentile.
 - **An adaptive rate with a latency limit is also lowered when more than half of all
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end

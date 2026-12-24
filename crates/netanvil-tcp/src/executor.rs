@@ -15,7 +15,7 @@ use netanvil_net::{
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionPolicy, ExecutionError, ExecutionResult, RequestContext, RequestExecutor,
+    ConnectionPolicy, ExecutionError, ExecutionResult, Protocol, RequestContext, RequestExecutor,
 };
 
 use crate::conn::{Agreement, Drain, Inbound, RrSizes, TcpConn};
@@ -50,7 +50,7 @@ pub struct TcpConfig {
 impl Default for TcpConfig {
     fn default() -> Self {
         Self {
-            request_timeout: Duration::from_secs(30),
+            request_timeout: Protocol::Tcp.facts().default_request_timeout,
             max_connections: 0,
             max_total_connections: 0,
             idle_timeout: None,

@@ -35,7 +35,9 @@ mod udp;
 pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
 pub use connect::{close_socket, connect, ConnectOptions};
-pub use descriptors::{connection_budget, descriptor_limit, raise_descriptor_limit, socket_budget};
+pub use descriptors::{
+    connection_budget, descriptor_limit, raise_descriptor_limit, socket_budget, MAX_SOCKETS,
+};
 pub use error::{classify_connect, classify_io, invalid_request};
 pub use health::{probe, SocketState};
 pub use message::Message;
@@ -44,4 +46,4 @@ pub use pool::{Checkout, Closing, Key, Lease, Pool, PoolConfig, Reusable, Vacanc
 pub use reader::{find, StreamReader};
 pub use reclaim::{GiveUp, Reclaimer, Waiting};
 pub use reuse::{ReusePolicy, Uses};
-pub use udp::{ExclusiveSocket, UdpSockets, DEFAULT_MAX_SOCKETS};
+pub use udp::{ExclusiveSocket, UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM};

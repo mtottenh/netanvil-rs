@@ -8,7 +8,7 @@ use crate::config::{
     SetpointConstraintConfig, SmootherConfig, ThresholdConstraintConfig, ThresholdSource,
 };
 use crate::error::NetAnvilError;
-use crate::validation::MAX_DURATION;
+use crate::validation::{max_duration, MAX_DURATION};
 use crate::POLICY_TICK;
 
 /// Largest number accepted. Products of a few of these are still finite.
@@ -51,13 +51,19 @@ fn not_huge(name: &str, v: f64) -> Check {
 
 fn duration(name: &str, d: Duration) -> Check {
     ensure(d <= MAX_DURATION, || {
-        format!("{name} must not be longer than 365 days, got {d:?}")
+        format!(
+            "{name} must not be longer than {}, got {d:?}",
+            max_duration()
+        )
     })
 }
 
 fn ticks(name: &str, n: u32) -> Check {
     ensure(POLICY_TICK.saturating_mul(n) <= MAX_DURATION, || {
-        format!("{name} must not stand for more than 365 days, got {n} ticks of {POLICY_TICK:?}")
+        format!(
+            "{name} must not stand for more than {}, got {n} ticks of {POLICY_TICK:?}",
+            max_duration()
+        )
     })
 }
 

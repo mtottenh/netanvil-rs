@@ -11,19 +11,15 @@ use compio::net::TcpStream;
 use futures::future::{select, Either};
 use netanvil_net::{
     classify_io, close_socket, connect, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
-    Lease, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS,
+    Lease, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
 };
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::RequestExecutor;
+use netanvil_types::{Protocol, RequestExecutor, UdpProtocolConfig};
 
 use crate::counter::{DnsPacketSource, QueryCounter};
 use crate::wire::{self, Response, NXDOMAIN};
-
-/// Largest datagram UDP can carry. Servers are only asked for up to 4096
-/// bytes, but one that sends more must not have its response cut silently.
-const MAX_DATAGRAM: usize = 65535;
 
 /// Configuration of a [`DnsExecutor`].
 #[derive(Debug, Clone)]
@@ -51,11 +47,11 @@ pub struct DnsConfig {
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Protocol::Dns.facts().default_request_timeout,
             nxdomain_is_error: false,
             tcp_fallback: true,
             max_sockets: DEFAULT_MAX_SOCKETS,
-            loss_timeout: Duration::from_secs(1),
+            loss_timeout: UdpProtocolConfig::default().loss_timeout,
             source_addr: None,
         }
     }
@@ -108,6 +104,8 @@ impl DnsExecutor {
             sockets: UdpSockets::new(connect.clone(), config.max_sockets, config.loss_timeout),
             connect,
             counter: Rc::default(),
+            // Servers are only asked for up to 4096 bytes, but one that sends more
+            // must not have its response cut silently.
             receive_buffers: BufferCache::new(MAX_DATAGRAM),
             config,
         }

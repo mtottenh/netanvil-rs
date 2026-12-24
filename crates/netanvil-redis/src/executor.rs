@@ -17,7 +17,7 @@ use netanvil_net::{
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::{ConnectionPolicy, RequestExecutor};
+use netanvil_types::{ConnectionPolicy, Protocol, RequestExecutor};
 
 use crate::resp::{self, RespValue};
 
@@ -51,7 +51,7 @@ pub struct RedisConfig {
 impl Default for RedisConfig {
     fn default() -> Self {
         Self {
-            request_timeout: Duration::from_secs(30),
+            request_timeout: Protocol::Redis.facts().default_request_timeout,
             password: None,
             db: None,
             max_connections: 0,

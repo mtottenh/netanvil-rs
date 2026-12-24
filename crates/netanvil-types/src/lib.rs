@@ -10,9 +10,11 @@ pub mod criteria;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
+pub mod kinds;
 pub mod load;
 pub mod metrics;
 pub mod node;
+pub mod old_format;
 pub mod parse;
 pub mod placement;
 pub mod redis_spec;
@@ -33,11 +35,11 @@ pub use config::{
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
     DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
     HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
-    MissingSignalBehavior, PluginConfig, PluginLimits, PluginType, Protocol, ProtocolConfig,
-    RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
-    SchedulerConfig, SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig,
-    TargetMetric, TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource,
-    TlsClientConfig, TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
+    MissingSignalBehavior, PluginConfig, PluginLimits, ProtocolConfig, RateChangeLimitsConfig,
+    RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
+    SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
+    TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
+    TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
@@ -45,6 +47,7 @@ pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
+pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
     ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
@@ -58,7 +61,7 @@ pub use request::{
     ClientError, Delays, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence,
     Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
-pub use signal::{read_answer, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
+pub use signal::{read_answer, MetricsSource, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
 pub use spec::{RateSpecConfig, SpecError, TestSpec};
 pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
@@ -69,7 +72,8 @@ pub use traits::{
 };
 pub use udp_spec::UdpRequestSpec;
 pub use validation::{
-    check_headers, check_metrics_url, check_not_too_long, check_rps, MAX_HEADERS, MAX_RPS, MIN_RPS,
+    check_headers, check_not_too_long, check_rps, CONTROL_INTERVALS, MAX_DURATION, MAX_HEADERS,
+    MAX_RPS, MIN_RPS,
 };
 
 #[cfg(test)]

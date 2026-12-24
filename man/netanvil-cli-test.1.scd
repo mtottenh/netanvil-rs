@@ -65,10 +65,11 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	_500ms_, _10s_ or _1h_. Without a unit it is in seconds. Default: _10s_.
 
 *--rate-mode* _MODE_
-	Rate control mode: _static_ (default), _step_, _adaptive_. See *netanvil-rate-control*(7) for the full flag set.
+	Rate control mode: _static_, _step_ or _adaptive_. Default: _static_. See
+	*netanvil-rate-control*(7) for the full flag set.
 
 *--scheduler* _DISCIPLINE_
-	_constant_ (default), _poisson_ or _poisson:SEED_. See
+	_constant_, _poisson_ or _poisson:SEED_. Default: _constant_. See
 	*netanvil-rate-control*(7).
 
 The following rate-mode flags are documented in full in
@@ -117,7 +118,8 @@ The following rate-mode flags are documented in full in
 	machine is at its power limit, or to save energy.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
+	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
+	UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
@@ -177,8 +179,7 @@ The following rate-mode flags are documented in full in
 	At least one successful request is always required.
 
 *--warmup* _DURATION_
-	Time at the beginning that does not count towards the result. Default:
-	none.
+	Time at the beginning that does not count towards the result.
 
 *--max-requests* _N_, *--max-errors* _N_, *--max-refused* _N_, *--max-bytes* _N_
 	Stop the test before the end of *--duration* after this many requests,
@@ -226,7 +227,7 @@ protocol than that of the target, unless it is given with its default value.
 # OBSERVABILITY OPTIONS
 
 *--output* _FORMAT_
-	_text_ (default, human-readable) or _json_. Both go to stdout. See
+	_text_, for people, or _json_. Default: _text_. Both go to stdout. See
 	*netanvil-cli*(1).
 
 *--api-port* _PORT_

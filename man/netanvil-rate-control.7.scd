@@ -87,10 +87,13 @@ compares one metric with one limit or target, and the lowest rate that any of
 them asks for is used. Without further options it limits p99 latency to a
 multiple of what was measured during warmup.
 
-*--min-rps* _N_, *--max-rps* _N_
-	Range of the rate. Defaults: _10_ and _10000_. With a minimum of _0_ the
-	controller still sends 1 request per second, because without requests it
-	could not notice that the target has recovered.
+*--min-rps* _N_
+	Lowest rate. Default: _10_. With _0_ the controller still sends 1 request
+	per second, because without requests it could not notice that the target
+	has recovered.
+
+*--max-rps* _N_
+	Highest rate. Default: _10000_.
 
 *--latency-limit* _MS_
 	Threshold constraint: keep p99 latency below this value.
@@ -130,7 +133,7 @@ multiple of what was measured during warmup.
 
 *--baseline-floor* _MS_
 	Lowest baseline to assume. Prevents sub-millisecond services from getting
-	limits below the OS jitter envelope. Default: _4.0_ (enough for kernels
+	limits below the OS jitter envelope. Default: _4_ (enough for kernels
 	with a 100 Hz timer tick).
 
 *--ramp-max-errors* _PERCENT_

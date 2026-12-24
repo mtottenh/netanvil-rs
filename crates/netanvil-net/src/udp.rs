@@ -28,6 +28,9 @@ pub const DEFAULT_MAX_SOCKETS: usize = 128;
 const PORT_TRIES: usize = 8;
 const MIN_PORT_TRIES: usize = 2;
 
+/// Largest datagram UDP can carry.
+pub const MAX_DATAGRAM: usize = 65535;
+
 /// A connected UDP socket for one request at a time.
 pub struct ExclusiveSocket {
     pub socket: UdpSocket,

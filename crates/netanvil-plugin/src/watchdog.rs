@@ -145,11 +145,13 @@ impl Shared {
     /// Called on every tick after the time of `call` is up.
     fn try_interrupt(&self, call: u64) {
         let _guard = self.interrupting.lock().unwrap();
-        self.expired.store(true, SeqCst);
+        let earlier = self.expired.swap(true, SeqCst);
         if self.call.load(SeqCst) == call {
             (self.interrupt)();
         } else {
-            self.expired.store(false, SeqCst);
+            // An earlier tick may have interrupted the call, which `end` has yet
+            // to see.
+            self.expired.store(earlier, SeqCst);
         }
     }
 }
@@ -301,6 +303,24 @@ mod tests {
         std::thread::sleep(SHORT * 5);
         assert!(!flag.load(SeqCst));
         assert_eq!(watch.run(LONG, || 1, || ()), Some(1));
+    }
+
+    /// A call that was interrupted may end just before the next tick.
+    #[test]
+    fn a_late_tick_does_not_hide_an_interruption() {
+        let (watch, flag) = flag_watch();
+        let running = watch.start(LONG);
+        let call = watch.calls.get();
+        watch.shared.try_interrupt(call);
+        assert!(flag.load(SeqCst));
+        // The beginning of `end`.
+        watch.shared.call.store(call + 1, SeqCst);
+        watch.shared.try_interrupt(call);
+        assert!(running.finish(), "the interruption is forgotten");
+
+        // A tick that comes after the end leaves nothing behind.
+        watch.shared.try_interrupt(call);
+        assert_eq!(watch.run(LONG, || 1, || panic!("reset")), Some(1));
     }
 
     /// Calls that take about as long as the limit end while they are being

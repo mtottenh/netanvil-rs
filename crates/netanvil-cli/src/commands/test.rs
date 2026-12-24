@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anyhow::Context;
 
-use netanvil_api::{ControlServer, SharedState};
+use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
@@ -76,13 +76,12 @@ pub(crate) fn check(
 
 /// Offer the control API while the test runs.
 fn serve(port: u16, token: ApiToken, state: SharedState, hooks: Hooks) -> Result<Hooks, Failure> {
-    let (command_tx, command_rx) = flume::unbounded();
     let access = Access {
         token: token.load().map_err(Failure::usage)?,
         ..Default::default()
     };
     let has_token = access.is_protected();
-    let server = ControlServer::new(&port.to_string(), access, state.clone(), command_tx)
+    let (server, test) = ControlServer::new(&port.to_string(), access, state)
         .context(format!("failed to start API server on port {port}"))?;
     let addr = server.local_addr().context("no address for the API")?;
     let _server_handle = server.spawn();
@@ -98,9 +97,15 @@ fn serve(port: u16, token: ApiToken, state: SharedState, hooks: Hooks) -> Result
              (--api-token-file), others can, too"
         );
     }
+    let TestSide {
+        commands,
+        on_drain,
+        pushed_signals,
+    } = test;
     Ok(hooks
-        .commands(command_rx)
-        .pushed_signals(move || state.pushed_signals()))
+        .commands(commands)
+        .on_drain(on_drain)
+        .pushed_signals(pushed_signals))
 }
 
 /// Say what is about to happen.

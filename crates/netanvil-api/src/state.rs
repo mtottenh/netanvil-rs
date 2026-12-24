@@ -26,6 +26,10 @@ struct SharedStateInner {
     pub protocol: Option<Protocol>,
     /// How long the body of each of its requests is, if that is fixed.
     pub body_length: Option<usize>,
+    /// It sends no more requests, or has been told to stop.
+    pub is_ending: bool,
+    /// Somebody has asked it to stop, before its end or after.
+    pub was_asked_to_stop: bool,
 }
 
 impl Default for SharedState {
@@ -66,6 +70,22 @@ impl SharedState {
             .unwrap()
             .protocol
             .unwrap_or(Protocol::Http)
+    }
+
+    /// The test sends no more requests.
+    pub(crate) fn set_ending(&self) {
+        self.inner.lock().unwrap().is_ending = true;
+    }
+
+    /// Somebody asks the test to stop. Returns whether that is the first time.
+    pub(crate) fn ask_to_stop(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.is_ending = true;
+        !std::mem::replace(&mut inner.was_asked_to_stop, true)
+    }
+
+    pub fn is_ending(&self) -> bool {
+        self.inner.lock().unwrap().is_ending
     }
 
     /// Get the node identifier (if set).
@@ -150,7 +170,12 @@ impl SharedState {
     }
 
     pub fn get_status(&self) -> TestStatus {
-        self.inner.lock().unwrap().status.clone()
+        let inner = self.inner.lock().unwrap();
+        let mut status = inner.status.clone();
+        if inner.is_ending && status.state != "completed" {
+            status.state = "draining".into();
+        }
+        status
     }
 
     pub fn get_metrics(&self) -> Option<MetricsView> {
@@ -232,7 +257,7 @@ mod tests {
     fn histograms_and_counters_are_consistent() {
         let state = SharedState::new();
         state.update_from_progress(&progress());
-        let body = crate::handlers::build_prometheus_body(&state);
+        let body = crate::prometheus::exposition(&state);
         for line in [
             "netanvil_latency_nanoseconds_bucket{le=\"5000000\"} 100",
             "netanvil_latency_nanoseconds_bucket{le=\"+Inf\"} 9488",
@@ -257,7 +282,7 @@ mod tests {
         result.counts.requests = 9600;
         result.saturation.backpressure_drops = 75;
         state.complete(&result);
-        let body = crate::handlers::build_prometheus_body(&state);
+        let body = crate::prometheus::exposition(&state);
         for line in [
             "netanvil_requests_total 9600",
             "netanvil_backpressure_drops_total 75",
@@ -279,7 +304,7 @@ mod tests {
         for name in ["error_rate", "latency_p99_ms", "service_time_p50_ms"] {
             assert!(metrics[name].is_null(), "{name}: {}", metrics[name]);
         }
-        let body = crate::handlers::build_prometheus_body(&state);
+        let body = crate::prometheus::exposition(&state);
         assert!(!body.contains("\nnetanvil_service_time_p99_seconds"));
         assert!(!body.contains("\nnetanvil_error_rate"));
     }
@@ -295,7 +320,7 @@ mod tests {
         let status = state.get_status();
         assert_eq!((status.current_rps, status.target_rps), (0.0, 0.0));
         assert_eq!(status.total_requests, 9600);
-        let body = crate::handlers::build_prometheus_body(&state);
+        let body = crate::prometheus::exposition(&state);
         for line in ["netanvil_request_rate 0.0", "netanvil_target_rps 0.0"] {
             assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
         }
@@ -317,7 +342,7 @@ mod tests {
         assert!(m.total_requests > 0);
         assert!(m.current_rps > 0.0);
         assert_eq!(m.service_time_p99_ms, Some(15.0));
-        let prometheus = crate::handlers::build_prometheus_body(&state);
+        let prometheus = crate::prometheus::exposition(&state);
         assert!(prometheus.contains("\nnetanvil_service_time_p99_seconds 0.015"));
 
         // Reset (simulates test completion).

@@ -225,6 +225,11 @@ protocol than that of the target, unless it is given with its default value.
 	port for the endpoints. Only programs on this machine can use it unless
 	there is a token.
 
+	*POST /stop* ends the test, which then waits for its requests in flight
+	until the drain timeout. A second *POST /stop* ends it at once. If the
+	test has already come to its end by itself, the first one has no effect.
+	While the test waits, all changes are refused with status 409.
+
 *--api-token-file* _PATH_
 	File with a token of at least 16 characters. The control API is then
 	available on all interfaces, to clients that send

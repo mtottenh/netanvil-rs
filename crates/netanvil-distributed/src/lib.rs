@@ -27,4 +27,4 @@ pub use result_store::ResultStore;
 pub use secrets::check_secrets;
 pub use signal::HttpSignalPoller;
 pub use test_info::{TestId, TestInfo, TestSpec, TestStatus};
-pub use test_queue::{CancelResult, EnqueueError, QueueConfig, TestQueue};
+pub use test_queue::{CancelResult, EnqueueError, NotSent, QueueConfig, TestQueue};

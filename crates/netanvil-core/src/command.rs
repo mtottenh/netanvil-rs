@@ -7,8 +7,6 @@ use netanvil_types::{ControllerView, HoldCommand};
 /// Commands sent from the control API to the coordinator via channel.
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
-    /// Update this worker's target request rate.
-    UpdateRate(f64),
     /// Replace the target URL list mid-test.
     UpdateTargets(Targets),
     /// Replace the header list mid-test.

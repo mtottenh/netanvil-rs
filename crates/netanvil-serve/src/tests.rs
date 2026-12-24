@@ -46,7 +46,6 @@ fn routes() -> Routes {
         .add(Role::Control, Method::GET, "/see", ok)
         // The same path for others.
         .add(Role::Control, Method::PUT, "/metrics", ok)
-        .fallback(|| async { "fallback" })
 }
 
 fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr {
@@ -101,16 +100,17 @@ fn everything_needs_the_role_that_is_not_said_to_need_less() {
     let addr = service(protected());
     let wrong = "Authorization: Bearer example-for-nothing\r\n";
     let basic = "Authorization: Basic example-for-control\r\n";
-    for (request, nobody, metrics) in [
-        ("GET /health", 200, 200),
-        ("GET /docs", 200, 200),
-        ("GET /metrics", 401, 200),
-        ("HEAD /metrics", 401, 200),
-        ("GET /see", 401, 403),
-        ("POST /do", 401, 403),
-        ("GET /unknown", 401, 403),
-        ("GET /metrics/", 401, 403),
-        ("GET //metrics", 401, 403),
+    for (request, nobody, metrics, control) in [
+        ("GET /health", 200, 200, 200),
+        ("GET /docs", 200, 200, 200),
+        ("GET /metrics", 401, 200, 200),
+        ("HEAD /metrics", 401, 200, 200),
+        ("GET /see", 401, 403, 200),
+        ("POST /do", 401, 403, 200),
+        // Only who may see everything gets to know that there is nothing.
+        ("GET /unknown", 401, 403, 404),
+        ("GET /metrics/", 401, 403, 404),
+        ("GET //metrics", 401, 403, 404),
     ] {
         for header in ["", wrong, basic] {
             assert_eq!(
@@ -120,7 +120,7 @@ fn everything_needs_the_role_that_is_not_said_to_need_less() {
             );
         }
         assert_eq!(status(addr, request, METRICS, ""), metrics, "{request}");
-        assert_eq!(status(addr, request, CONTROL, ""), 200, "{request}");
+        assert_eq!(status(addr, request, CONTROL, ""), control, "{request}");
     }
 }
 
@@ -353,7 +353,69 @@ fn a_chunked_body_is_limited_too() {
     answers.read_exact(&mut answer).unwrap();
     let answer = String::from_utf8_lossy(&answer);
     assert!(answer.contains(" 413 "), "{answer}");
-    drop(writer);
+    // It could send everything.
+    assert!(writer.join().unwrap());
+}
+
+/// Otherwise it would see a broken connection instead.
+#[test]
+fn whoever_sends_too_much_gets_to_know_it() {
+    let addr = service(protected());
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let length = MAX_BODY_BYTES + (1 << 20);
+    let head =
+        format!("POST /do HTTP/1.1\r\nHost: x\r\n{CONTROL}{JSON}Content-Length: {length}\r\n\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    for _ in 0..length >> 20 {
+        stream.write_all(&vec![b' '; 1 << 20]).unwrap();
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains(" 413 "), "{answer}");
+    assert!(answer.contains(r#""ok":false"#), "{answer}");
+}
+
+#[test]
+fn whoever_asks_before_sending_too_much_need_not_send_it() {
+    let addr = service(protected());
+    let post = |length: usize| {
+        let expect = "Expect: 100-continue\r\nConnection: close\r\n";
+        format!(
+            "POST /do HTTP/1.1\r\nHost: x\r\n{CONTROL}{JSON}{expect}Content-Length: {length}\r\n\r\n"
+        )
+    };
+    let refused = exchange(addr, &post(MAX_BODY_BYTES + 1));
+    assert!(refused.starts_with("HTTP/1.1 413 "), "{refused}");
+    // One that is not too large is welcome.
+    let accepted = exchange(addr, &(post(2) + "{}"));
+    assert!(accepted.starts_with("HTTP/1.1 100 "), "{accepted}");
+    assert!(accepted.contains(" 200 "), "{accepted}");
+}
+
+#[test]
+fn a_method_that_a_path_does_not_have_is_refused_like_everything_else() {
+    let addr = service(protected());
+    for (request, allowed) in [
+        ("DELETE /do", "POST"),
+        ("POST /see", "GET,HEAD"),
+        ("POST /health", "GET,HEAD"),
+    ] {
+        let sent = format!("{request} HTTP/1.1\r\nHost: x\r\n{CONTROL}Connection: close\r\n\r\n");
+        let answer = exchange(addr, &sent);
+        assert!(answer.contains(" 405 "), "{answer}");
+        let head = answer.to_lowercase();
+        let allow = format!("\r\nallow: {}\r\n", allowed.to_lowercase());
+        assert!(head.contains(&allow), "{answer}");
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().unwrap().contains("method"), "{body}");
+    }
+    // Who may not use the path does not get to know its methods.
+    assert_eq!(status(addr, "DELETE /do", "", ""), 401);
 }
 
 #[test]

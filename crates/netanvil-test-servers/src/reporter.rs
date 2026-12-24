@@ -265,7 +265,6 @@ fn format_json(current: &[WorkerSnapshot], prev: &[WorkerSnapshot], elapsed: f64
     let mut sum_rtt_sum: u64 = 0;
     let mut sum_rtt_count: u64 = 0;
     let mut sum_retransmits: u64 = 0;
-    let mut sum_lost: u64 = 0;
 
     // Build per-worker array.
     let mut workers_json = String::from("[");
@@ -286,7 +285,6 @@ fn format_json(current: &[WorkerSnapshot], prev: &[WorkerSnapshot], elapsed: f64
         let rs = cur.tcp_rtt_sum_us.saturating_sub(prv.tcp_rtt_sum_us);
         let rc = cur.tcp_rtt_count.saturating_sub(prv.tcp_rtt_count);
         let rt = cur.tcp_retransmits.saturating_sub(prv.tcp_retransmits);
-        let lo = cur.tcp_lost.saturating_sub(prv.tcp_lost);
 
         sum_bytes_sent += bs;
         sum_bytes_recv += br;
@@ -298,7 +296,6 @@ fn format_json(current: &[WorkerSnapshot], prev: &[WorkerSnapshot], elapsed: f64
         sum_rtt_sum += rs;
         sum_rtt_count += rc;
         sum_retransmits += rt;
-        sum_lost += lo;
 
         if i > 0 {
             workers_json.push(',');
@@ -328,7 +325,7 @@ fn format_json(current: &[WorkerSnapshot], prev: &[WorkerSnapshot], elapsed: f64
          \"bytes_sent\":{},\"bytes_received\":{},\"bitrate_bps\":{:.0},\
          \"requests\":{},\"connections\":{},\"errors\":{},\
          \"datagrams_received\":{},\"datagrams_sent\":{},\
-         \"tcp_rtt_avg_us\":{:.1},\"tcp_retransmits\":{},\"tcp_lost\":{},\
+         \"tcp_rtt_avg_us\":{:.1},\"tcp_retransmits\":{},\
          \"workers\":{}}}",
         interval_start,
         elapsed,
@@ -342,7 +339,6 @@ fn format_json(current: &[WorkerSnapshot], prev: &[WorkerSnapshot], elapsed: f64
         sum_dgram_sent,
         rtt_avg,
         sum_retransmits,
-        sum_lost,
         workers_json,
     );
 }
@@ -476,11 +472,6 @@ fn format_prometheus(metrics: &[Arc<WorkerMetrics>]) -> String {
         "Total TCP retransmits from TCP_INFO sampling.",
         tcp_retransmits
     );
-    counter!(
-        "netanvil_server_tcp_lost_total",
-        "Total TCP lost segments from TCP_INFO sampling.",
-        tcp_lost
-    );
 
     // Derived gauge: connections currently active (accepted - closed).
     {
@@ -553,4 +544,25 @@ fn format_prometheus(metrics: &[Arc<WorkerMetrics>]) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_counted_as_lost_are_not_added_up() {
+        let metrics = Arc::new(WorkerMetrics::new());
+        // SAFETY: plain C data, for which zeros are valid.
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        // What the kernel takes to be lost at this moment, not a total.
+        info.tcpi_lost = 3;
+        let mut counted = 0;
+        metrics.record_tcp_info(&info, &mut counted);
+        metrics.record_tcp_info(&info, &mut counted);
+
+        let body = format_prometheus(&[metrics]);
+        assert!(body.contains("netanvil_server_tcp_retransmits_total 0"));
+        assert!(!body.contains("tcp_lost"), "{body}");
+    }
 }

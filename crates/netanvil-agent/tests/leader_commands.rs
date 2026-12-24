@@ -591,8 +591,13 @@ fn whoever_waits_for_the_end_finds_the_result() {
     agent.await_phase("t", TestPhase::Ready);
     assert_eq!(state(), "starting");
     assert_eq!(get("/test/result").0, 404);
+    let answered = server.requests().len();
     assert_eq!(agent.rate("start", "t", 1, 20.0), None);
     assert_eq!(state(), "running");
+    // With a request in flight, the first one does not end the test.
+    while server.requests().len() == answered {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // The agent is free for the next one.
     for _ in 0..2 {
         assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);

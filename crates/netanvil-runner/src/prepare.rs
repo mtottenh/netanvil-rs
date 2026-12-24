@@ -1,6 +1,7 @@
 //! Choosing and checking the components of a test.
 
 use std::cell::OnceCell;
+use std::path::Path;
 use std::rc::Rc;
 
 use http::HeaderName;
@@ -374,12 +375,7 @@ where
 {
     let protocol = config.protocol_kind();
     if let Some(log) = &config.event_log {
-        std::fs::create_dir_all(&log.output_dir).map_err(|e| {
-            invalid(format!(
-                "cannot create event log directory '{}': {e}",
-                log.output_dir
-            ))
-        })?;
+        prepare_log_dir(&log.output_dir)?;
     }
 
     Ok(Box::new(move |hooks, on_layout| {
@@ -418,6 +414,22 @@ where
         }
         builder.run()
     }))
+}
+
+/// Create the directory of the event log, which must not have one yet.
+fn prepare_log_dir(dir: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| invalid(format!("cannot create event log directory '{dir}': {e}")))?;
+    let existing = netanvil_events::existing_log(Path::new(dir))
+        .map_err(|e| invalid(format!("cannot read event log directory '{dir}': {e}")))?;
+    match existing {
+        None => Ok(()),
+        Some(file) => Err(invalid(format!(
+            "event log directory '{dir}' already has the log of a test ({}); \
+             use another directory, or move or remove its events_core_*.arrow files",
+            file.to_string_lossy()
+        ))),
+    }
 }
 
 /// Created when the test starts because timestamps are relative to an anchor.

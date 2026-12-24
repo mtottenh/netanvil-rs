@@ -249,7 +249,8 @@ CPUs in use by another test in the same process are left out, and so are those n
 to its timer, unless there are no others. A core of its own is then worth more for
 the timer than a fast one: it gets a slow core rather than one on which another test
 runs. With `--cpu-layout`, a test waits a few seconds for threads of the one before,
-and fails if its CPUs are still in use. Processes do not know of each other: to run
+and fails if its CPUs are still in use. An agent waits for those threads before it
+accepts a test, with or without a layout, so the test does not wait again. Processes do not know of each other: to run
 two at the same time, for example two agents, give each its own CPUs with `taskset`,
 `--cpu-layout` or a container. The calling thread gets its original affinity back
 when the test ends.
@@ -292,8 +293,8 @@ reported duration and rates cover only the time after the warmup.
 Each tick, and once for the whole test, the load is assessed:
 
 - **Client**: requests are not dispatched at the target rate, are dropped before
-  a worker takes them, start late (more than just a few), or fail inside the
-  client. Or there are too
+  a worker takes them or still wait for one at the end, start late (more than just
+  a few), or fail inside the client, for example because a plugin fails. Or there are too
   few connections for all requests that wait for an answer, which can also be the
   fault of a server that does not answer. Or a worker does not report any more,
   because a plugin call does not return. `client_signals` tells which. Except for
@@ -405,7 +406,7 @@ Each I/O worker runs the same pipeline per request:
 
 1. **Generate** — `RequestGenerator::generate()` produces a protocol-specific
    request spec (HTTP, TCP, UDP, DNS, or Redis). Generators may be native Rust
-   or a plugin runtime (Lua, WASM, V8, Rhai). When a generator returns an error,
+   or a plugin runtime (Lua, Rhai, WASM, V8). When a generator returns an error,
    the worker counts it with `MetricsCollector::record_generator_error()` and
    sends nothing; the remaining steps are skipped.
 
@@ -570,12 +571,29 @@ runtime supports all protocols at once.
 
 | Runtime | Crate | Notes |
 |---------|-------|-------|
-| Hybrid Lua | `netanvil-plugin` | Lua `configure()` runs once, native Rust hot path |
-| LuaJIT | `netanvil-plugin-luajit` | Per-request scripting via `generate(ctx)` |
-| Lua 5.4 | `netanvil-plugin-lua54` | Same API, excluded from default build (link conflict with LuaJIT) |
+| Hybrid Lua | `netanvil-plugin-luajit` (or `netanvil-plugin-lua54`, see below) runs the script, `netanvil-plugin` generates | Lua `configure()` runs once, native Rust hot path |
+| LuaJIT | `netanvil-plugin-luajit` | Per-request scripting via `generate(ctx)`, compiled to machine code |
+| Lua 5.4 | `netanvil-plugin-lua54` | In place of LuaJIT (`--no-default-features --features lua54`): both define the same C functions, so a program can only contain one. Shares the implementation of `netanvil-plugin-luajit` |
+| Rhai | `netanvil-plugin` | Per-request scripting, interpreted |
 | WASM | `netanvil-plugin` | Compiled module via wasmtime |
-| Rhai | `netanvil-plugin` | Embedded Rust-native scripting |
 | V8 JavaScript | `netanvil-plugin-v8` | Feature-gated (`--features v8`) due to binary size |
+
+Plugins are untrusted, because whoever may submit a test to an agent chooses the
+plugin. Every call into one runs through a `Watch` with a time limit. A single
+watchdog thread per process looks at all watches every 5 ms and interrupts calls
+that take too long, so the hot path only pays for two stores:
+
+| Runtime | How a call is interrupted | Afterwards | Memory limit |
+|---------|---------------------------|------------|--------------|
+| WASM | The engine's epoch advances; compiled code checks it in every loop | New instance | `ResourceLimiter` |
+| LuaJIT | A hook that raises an error is set in the state from outside. Compiled code normally ignores hooks. LuaJIT is therefore built with `LUAJIT_ENABLE_CHECKHOOK` (`third_party/luajit-src`), which makes it look for them in every loop and trace. Library functions that run long in C are replaced | State stays usable | Allocator of the state. LuaJIT does not cope with every failed allocation, so a layer in `third_party/luajit-src` lets some of them exceed the limit |
+| Lua 5.4 | A hook runs every 1,000 instructions, because it cannot be set from another thread | State stays usable | Allocator of the state |
+| Rhai | The interpreter asks before every operation | State stays usable; loaded again if its variables fill the memory | The global allocator counts what each thread allocates; checked before every operation |
+| V8 | `TerminateExecution` | Isolate stays usable; new one if it was out of memory | Heap limit and array buffer allocator |
+
+V8 does not enforce this against a determined script. The runner refuses
+JavaScript unless the process has called `allow_js_plugins()`, which the CLI does
+for its own tests and an agent only with `--allow-js-plugins`.
 
 See [plugins.md](plugins.md) for the user-facing plugin guide.
 
@@ -607,8 +625,10 @@ that accepts tests from a distributed leader or a manual operator. Same
 endpoints, plus `POST /test/start` and `POST /stop` for operators and
 `POST /cluster/...` for leaders (see [Distributed testing](#distributed-testing)).
 `POST /test/start` answers once the test is running: 400 with the reason if the
-configuration cannot run on this node, 409 if a test is already running. A test
-that is not running after 30 seconds, or whose client goes away before that, is
+configuration cannot run on this node or its plugin asks for more than the
+operator allows, 409 if a test is already running or threads of earlier tests
+have not stopped after another 5 seconds. In the latter case `/info` reports the
+state `Failed` and `/status` the state `stuck`. A test that is not running after 30 seconds, or whose client goes away before that, is
 abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
@@ -1005,7 +1025,9 @@ the leader would overwrite the change. `POST /stop` always works.
 
 A test that was stopped waits for its requests in flight until the drain timeout,
 which may be long, and so does one whose leader is gone. `POST /stop` during that time
-ends the test at once; the requests count as abandoned. The API of `netanvil-cli
+ends the test at once; the requests count as abandoned. A thread in a plugin call that
+does not return gets another 5 seconds and the time limits of the plugin; then the test
+ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
 test` does the same when it is called for the second time. A leader only repeats a stop
 because it got no answer, so that never shortens the wait.
 
@@ -1086,7 +1108,8 @@ limit. That cannot be told from the requests, but such a test has client signals
 in its saturation assessment.
 
 Whether a test ran and whether it passed are different questions. A test that
-lost an agent, was stopped, or lost records of its event log or control trace is
+lost an agent, was stopped, has a thread that did not stop, or lost records of its
+event log or control trace is
 not the one that was asked for. Its result has an `error`, and it has not passed,
 whatever the criteria say. The exit codes of `test` and
 `leader` are:
@@ -1126,9 +1149,9 @@ netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, authenticate and limit clients.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
-netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).
-netanvil-plugin-luajit  LuaJIT per-request generator.
-netanvil-plugin-lua54   Lua 5.4 per-request generator (excluded from default build).
+netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits).
+netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
+netanvil-plugin-lua54   The same with Lua 5.4, in builds without LuaJIT.
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
 netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
 netanvil-runner         Turns a TestConfig into a running test, and compares it with
@@ -1242,7 +1265,3 @@ layer:
    merges in the coordinator could become a bottleneck. Pre-aggregated counters
    for the rate controller (full histogram merge only for final reporting) may
    be needed.
-
-4. **LuaJIT/Lua 5.4 link conflict.** The two Lua runtimes cannot coexist in
-   the same binary due to symbol conflicts. Handled via workspace
-   `default-members` exclusion.

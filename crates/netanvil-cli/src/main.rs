@@ -1,5 +1,6 @@
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 
@@ -15,6 +16,7 @@ mod target_args;
 mod test_args;
 
 use output::{Failure, OutputFormat, USAGE};
+use parsing::parse_duration;
 
 /// Build version string: "0.1.14 (abc1234)" or "0.1.14 (abc1234-dirty)".
 pub const VERSION: &str = concat!(
@@ -76,6 +78,26 @@ enum Commands {
         /// Number of worker cores (0 = auto-detect)
         #[arg(long, default_value = "0")]
         cores: usize,
+
+        /// Accept JavaScript plugins. Only for agents that get their tests
+        /// from people you trust: the limits of these plugins can be evaded.
+        /// Needs a build with --features v8.
+        #[arg(long)]
+        allow_js_plugins: bool,
+
+        /// Most memory in MiB that a test may allow each instance of its plugin
+        /// (one per core). Default: half of the memory divided by the number
+        /// of cores, at least 128 and at most 2048.
+        #[arg(long, value_name = "MIB")]
+        max_plugin_memory: Option<u32>,
+
+        /// Longest --plugin-load-timeout that a test may ask for
+        #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
+        max_plugin_load_timeout: Duration,
+
+        /// Longest --plugin-call-timeout that a test may ask for
+        #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = parse_duration)]
+        max_plugin_call_timeout: Duration,
 
         /// Plain HTTP port for Prometheus metrics scraping, on all interfaces.
         /// When running with mTLS, Prometheus can scrape this port
@@ -281,6 +303,10 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             listen,
             node_id,
             cores,
+            allow_js_plugins,
+            max_plugin_memory,
+            max_plugin_load_timeout,
+            max_plugin_call_timeout,
             metrics_port,
             access,
             metrics_access,
@@ -288,6 +314,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             cpus,
             isolate_cpus,
         } => {
+            if allow_js_plugins {
+                netanvil_runner::allow_js_plugins().map_err(Failure::usage)?;
+            }
             commands::agent::run(
                 listen,
                 node_id,
@@ -298,6 +327,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 exposure,
                 cpus,
                 isolate_cpus,
+                max_plugin_memory,
+                max_plugin_load_timeout,
+                max_plugin_call_timeout,
             )?;
             Ok(ExitCode::SUCCESS)
         }

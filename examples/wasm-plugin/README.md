@@ -42,7 +42,7 @@ using a binary protocol:
 
 | Offset | Type   | Field        | Description                              |
 |--------|--------|--------------|------------------------------------------|
-| 0      | u64    | request_id   | Unique request ID; workers take turns     |
+| 0      | u64    | request_id   | Unique on one machine; workers take turns |
 | 8      | u32    | core_id      | Which core is executing (0-based)        |
 | 12     | u8     | flags        | Bit 0: is_sampled, Bit 1: has_session_id |
 | 13     | [u8;3] | _pad         | Alignment padding                        |
@@ -59,6 +59,9 @@ Your WASM module must export these C-ABI functions:
 | `init(input_len: i32) -> i32`     | Initialize with target URLs. Return 0 = success|
 | `generate(input_len: i32) -> i32` | Generate request. Return output byte length    |
 | `update_targets(input_len: i32) -> i32` | Update targets mid-test. Return 0 = success |
+
+Export `get_input_buf_len() -> i32` as well if the input buffer is not 65536 bytes
+long.
 
 ## Customizing
 

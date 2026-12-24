@@ -964,7 +964,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             End::Stop => now,
             End::TimeUp => now + self.straggler_grace,
         };
-        let deadline = stop_at + self.config.effective_drain_timeout() + self.lease + FINISH_MARGIN;
+        // The threads of an agent may be busy with a plugin for that long.
+        let plugin = self.config.plugin.as_ref();
+        let plugin_step = plugin.map_or(Duration::ZERO, |p| p.limits.longest_step());
+        let deadline = stop_at
+            + self.config.effective_drain_timeout()
+            + self.lease
+            + plugin_step
+            + FINISH_MARGIN;
         while self.nodes.iter().any(Node::is_open) {
             let now = Instant::now();
             if now >= deadline {

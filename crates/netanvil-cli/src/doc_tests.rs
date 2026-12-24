@@ -31,12 +31,7 @@ use crate::access::is_local;
 /// the file, a part of the command, a part of the message that it has to fail
 /// with, and why it is in the documentation. An entry whose example works makes
 /// the test fail, so that the list does not outlive its reasons.
-const EXPECTED_TO_FAIL: &[(&str, &str, &str, &str)] = &[(
-    "docs/plugins.md",
-    "--plugin-type rhai",
-    "unknown --plugin-type: rhai",
-    "the guide describes Rhai plugins, which the command line does not offer",
-)];
+const EXPECTED_TO_FAIL: &[(&str, &str, &str, &str)] = &[];
 
 /// Lines of code that mention `netanvil-` or `curl` without being a command: the
 /// file, a part of the line, and what it is.
@@ -707,6 +702,10 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             metrics_port: _,
             cpus: _,
             isolate_cpus: _,
+            allow_js_plugins: _,
+            max_plugin_memory: _,
+            max_plugin_load_timeout: _,
+            max_plugin_call_timeout: _,
         } => {
             let metrics_token = metrics_access.load().map_err(failed)?;
             let access = access.load(exposure, metrics_token).map_err(failed)?;

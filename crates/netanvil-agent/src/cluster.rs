@@ -93,6 +93,7 @@ async fn prepare(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::
         ));
     }
     let request: PrepareRequest = parse(&body)?;
+    agent.wait_until_free().await;
     {
         // The leader may repeat a request to which it got no answer.
         let mut node = agent.lock();
@@ -110,6 +111,7 @@ async fn prepare(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::
         .prepare(request.config, request.planned_load, request.test, lease)
         .map_err(|e| match e {
             StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
+            StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
             StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
             StartError::Failed(e) => Refused(RefusalCode::Other, e),
         })?;

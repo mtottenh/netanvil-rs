@@ -8,7 +8,6 @@
 //! - Hybrid (plugin config → native execution)
 //!
 //! Run: `cargo bench -p netanvil-plugin`
-//! For Lua 5.4 benchmarks: `cargo bench -p netanvil-plugin-lua54`
 
 use std::time::Instant;
 

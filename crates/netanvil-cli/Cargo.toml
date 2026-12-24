@@ -32,13 +32,17 @@ rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3"
 
 [features]
+# The Lua interpreter: exactly one of the first two. A program cannot contain both.
+default = ["luajit"]
+luajit = ["netanvil-runner/luajit"]
+lua54 = ["netanvil-runner/lua54"]
 v8 = ["netanvil-runner/v8"]
 
 [dev-dependencies]
+netanvil-plugin = { workspace = true }
 netanvil-test-servers = { workspace = true }
 netanvil-topology = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
-mlua = { version = "0.10", features = ["luajit", "vendored", "send"] }
 tempfile = "3"
 
 [package.metadata.deb]
@@ -52,8 +56,8 @@ High-performance network load testing framework built on \
 thread-per-core architecture with io_uring. Features coordinated \
 omission prevention, accurate HDR histogram percentiles, pluggable \
 rate control (PID, step, composite), and multi-protocol support \
-(HTTP/1.1, HTTP/2, TCP, UDP, DNS). Extensible via WASM, Lua, and \
-Rhai plugins."""
+(HTTP/1.1, HTTP/2, TCP, UDP, DNS). Extensible via Lua, WASM, \
+and Rhai plugins."""
 assets = [
     ["target/release/netanvil-cli", "usr/bin/", "755"],
     ["../../man/generated/netanvil-cli.1", "usr/share/man/man1/", "644"],

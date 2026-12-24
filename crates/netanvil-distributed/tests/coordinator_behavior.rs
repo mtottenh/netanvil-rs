@@ -16,8 +16,8 @@ use netanvil_distributed::{
 use netanvil_proto::cluster::*;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeInfo,
-    NodeState, PacketCounterDeltas, RateConfig, RateController, RateDecision, ResponseSignalConfig,
-    SaturationAssessment, TestConfig,
+    NodeState, PacketCounterDeltas, PluginConfig, PluginLimits, PluginType, RateConfig,
+    RateController, RateDecision, ResponseSignalConfig, SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
 
@@ -1775,6 +1775,35 @@ async fn agents_may_drain_as_long_as_the_test_allows() {
     let seen = run(&cluster, coordinator(&cluster, config)).await;
     assert_eq!(seen.result().error, None);
     assert_eq!(seen.result().abandoned_requests, 1);
+}
+
+/// Its threads may be busy with the plugin while nothing else is left to do.
+#[tokio::test(start_paused = true)]
+async fn agents_may_take_as_long_as_their_plugin() {
+    let mut config = TestConfig {
+        drain_timeout: Some(secs(1.0)),
+        ..config(10)
+    };
+    let slow = Fake {
+        drains_for: 30.0,
+        ..agent("a")
+    };
+    let cluster = Cluster::of(std::slice::from_ref(&slow));
+    let seen = run(&cluster, coordinator(&cluster, config.clone())).await;
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(error.contains("in time"), "{error}");
+
+    config.plugin = Some(PluginConfig {
+        plugin_type: PluginType::Lua,
+        source: Vec::new(),
+        limits: PluginLimits {
+            load_timeout_ms: 30_000,
+            ..Default::default()
+        },
+    });
+    let cluster = Cluster::of(&[slow]);
+    let seen = run(&cluster, coordinator(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
 }
 
 /// The time for which the agents were sending counts, not how long the leader

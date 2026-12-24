@@ -17,6 +17,8 @@ pub(crate) struct Threads {
     events: Option<flume::Receiver<ThreadEvent>>,
     /// Those that have not ended yet.
     running: usize,
+    /// Time they get to exit beyond the drain timeout.
+    exit_grace: Duration,
     /// When to stop waiting for them. Set once they were told to end.
     give_up_at: Option<Instant>,
 }
@@ -34,8 +36,20 @@ impl Threads {
         Self {
             events: Some(events),
             running: count,
+            exit_grace: EXIT_GRACE,
             give_up_at: None,
         }
+    }
+
+    /// Give the threads this much longer to exit, because a single step of a
+    /// worker may take that long.
+    pub fn extend_exit_grace(&mut self, by: Duration) {
+        self.exit_grace = EXIT_GRACE + by;
+    }
+
+    /// Those that have not ended yet.
+    pub fn running(&self) -> usize {
+        self.running
     }
 
     /// Sleep until `deadline`, or fail as soon as a thread does. Returns early
@@ -85,32 +99,29 @@ impl Threads {
         }
     }
 
-    /// Wait until all threads have ended, which can take them `drain_timeout`.
-    /// Less if `is_abort` says for a command that it has told them to abort.
+    /// Wait until all threads have ended, which can take them `drain_timeout`,
+    /// or should have. Those that are still [running](Self::running) then are
+    /// stuck. The time is up earlier if `is_abort` says for a command that it has
+    /// told them to abort.
     pub fn await_end<T>(
         &mut self,
         drain_timeout: Duration,
         mut commands: Option<&flume::Receiver<T>>,
         mut is_abort: impl FnMut(T) -> bool,
     ) -> Result<()> {
-        let mut deadline = Instant::now() + drain_timeout + EXIT_GRACE;
+        let mut deadline = Instant::now() + drain_timeout + self.exit_grace;
         self.give_up_at = Some(deadline);
         while self.running > 0 {
             match self.wait(deadline, commands) {
                 Wake::Exited(exit) => exit_result(&exit)?,
                 Wake::Command(Ok(command)) => {
                     if is_abort(command) {
-                        deadline = deadline.min(Instant::now() + EXIT_GRACE);
+                        deadline = deadline.min(Instant::now() + self.exit_grace);
                         self.give_up_at = Some(deadline);
                     }
                 }
                 Wake::Command(Err(_)) => commands = None,
-                Wake::Timeout => {
-                    return Err(NetAnvilError::Engine(format!(
-                        "{} threads did not stop in time, maybe because a plugin call does not return",
-                        self.running
-                    )));
-                }
+                Wake::Timeout => break,
             }
         }
         Ok(())
@@ -121,7 +132,7 @@ impl Threads {
     pub fn await_abort(&mut self) {
         let deadline = self
             .give_up_at
-            .unwrap_or_else(|| Instant::now() + EXIT_GRACE);
+            .unwrap_or_else(|| Instant::now() + self.exit_grace);
         let commands = None::<&flume::Receiver<()>>;
         while self.running > 0 && matches!(self.wait(deadline, commands), Wake::Exited(_)) {}
     }
@@ -131,6 +142,7 @@ impl Threads {
     pub fn join<'a>(&self, handles: impl Iterator<Item = &'a mut Option<JoinHandle<()>>>) {
         if self.running > 0 {
             tracing::error!(count = self.running, "leaving stuck threads behind");
+            // Dropping the handles keeps track of them.
             return;
         }
         for thread in handles {

@@ -19,7 +19,9 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use netanvil_core::WorkerCommand;
-use netanvil_types::{ControllerView, HoldCommand, NodeId, NodeInfo, SubmissionPolicy, TestConfig};
+use netanvil_types::{
+    ControllerView, HoldCommand, NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig,
+};
 
 use netanvil_api::handlers;
 use netanvil_proto::cluster::{NodeDescription, PROTOCOL_VERSION, RELEASE};
@@ -86,6 +88,16 @@ impl AgentServer {
     /// Let tests create files in this directory.
     pub fn set_artifact_dir(&mut self, dir: PathBuf) {
         self.agent.policy = SubmissionPolicy::for_agent(Some(dir));
+    }
+
+    /// The most that a test may ask for as the limits of its plugin. By default,
+    /// the plugins on all cores can use half of the memory.
+    pub fn set_max_plugin_limits(&mut self, limits: PluginLimits) {
+        self.agent.lock().max_plugin_limits = limits;
+    }
+
+    pub fn max_plugin_limits(&self) -> PluginLimits {
+        self.agent.lock().max_plugin_limits
     }
 
     /// How long a test may take to start, [`AGENT_START_TIMEOUT`] by default.
@@ -203,8 +215,12 @@ fn rate_commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused>
 // --- Handlers ---------------------------------------------------------------
 
 async fn get_status(State(state): State<Agent>) -> Json<TestStatus> {
-    let inner = state.lock();
-    Json(inner.shared_state.get_status())
+    let node = state.lock();
+    let mut status = node.shared_state.get_status();
+    if node.is_blocked() {
+        status.state = "stuck".into();
+    }
+    Json(status)
 }
 
 async fn get_metrics(State(state): State<Agent>) -> impl IntoResponse {
@@ -260,6 +276,7 @@ async fn post_test_start(
             StatusCode::CONFLICT,
             format!("test already running: {with}"),
         ),
+        Err(StartError::Blocked(e)) => (StatusCode::CONFLICT, e),
         Err(StartError::Rejected(e)) => (StatusCode::BAD_REQUEST, e),
         Err(StartError::Failed(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e),
     };
@@ -274,6 +291,10 @@ async fn get_test_result(State(state): State<Agent>) -> impl IntoResponse {
         (StatusCode::NOT_FOUND, body).into_response()
     };
     match node.test.as_ref().and_then(|t| t.outcome.as_ref()) {
+        // The test failed, but what is known of it may still help.
+        Some(Outcome {
+            result: Some(r), ..
+        }) if r.stuck_threads > 0 => Json(r).into_response(),
         Some(Outcome { error: Some(e), .. }) => missing(format!("the last test failed: {e}")),
         Some(Outcome {
             result: Some(r), ..

@@ -1,11 +1,14 @@
 use crate::command::WorkerControl;
+use crate::leftover::leave_behind;
 use netanvil_types::MetricsSnapshot;
 
 /// Coordinator's view of an I/O worker in the timer thread architecture.
 ///
 /// Rate, target and stop commands are routed through the timer thread. The
-/// coordinator collects metrics, and uses `control_tx` only to abort workers
-/// after a failure, when the timer thread may be gone.
+/// coordinator collects metrics, and uses `control_tx` only for what cannot
+/// wait for the timer thread, which may be gone after a failure.
+///
+/// A thread that still runs when its handle is dropped counts as left behind.
 pub struct IoWorkerHandle {
     pub metrics_rx: flume::Receiver<MetricsSnapshot>,
     /// Returns consumed snapshots, so that the worker can reuse their buffers.
@@ -13,6 +16,14 @@ pub struct IoWorkerHandle {
     pub control_tx: flume::Sender<WorkerControl>,
     pub thread: Option<std::thread::JoinHandle<()>>,
     pub core_id: usize,
+}
+
+impl Drop for IoWorkerHandle {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            leave_behind(thread);
+        }
+    }
 }
 
 /// Life signs of the engine's threads, sent to the coordinating thread.

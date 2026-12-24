@@ -31,7 +31,7 @@ pub use config::{
     ConnectionPolicy, ConstraintClassConfig, ConstraintConfig, CooldownPolicyConfig, DnsMode,
     DnsProtocolConfig, EventLogOutput, ExternalMetricRef, FloorPolicyConfig, GainsConfig,
     HttpVersion, InFlightCap, IncreasePolicyConfig, InternalMetric, MetricRef,
-    MissingSignalBehavior, PluginConfig, PluginType, Protocol, ProtocolConfig,
+    MissingSignalBehavior, PluginConfig, PluginLimits, PluginType, Protocol, ProtocolConfig,
     RateChangeLimitsConfig, RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
     SchedulerConfig, SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig,
     TargetMetric, TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource,

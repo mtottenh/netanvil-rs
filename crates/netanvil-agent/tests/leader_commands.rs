@@ -507,6 +507,7 @@ fn a_large_plugin_can_be_sent() {
         plugin: Some(netanvil_types::PluginConfig {
             plugin_type: netanvil_types::PluginType::Lua,
             source,
+            limits: Default::default(),
         }),
         ..config(&server, 1)
     };
@@ -606,6 +607,7 @@ fn stopping_a_test_before_it_is_ready_is_not_a_failure() {
         source: b"local s = os.clock() while os.clock() - s < 1 do end
             function generate(ctx) error('unused') end"
             .to_vec(),
+        limits: Default::default(),
     });
     assert_eq!(agent.prepare("t", LONG, &test), None);
     assert_eq!(agent.about("stop", "t"), None);

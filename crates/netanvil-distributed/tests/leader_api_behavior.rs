@@ -470,6 +470,7 @@ fn a_test_with_a_large_plugin_is_accepted() {
     let plugin = netanvil_types::PluginConfig {
         plugin_type: netanvil_types::PluginType::Lua,
         source,
+        limits: Default::default(),
     };
     let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
     spec["plugin"] = serde_json::to_value(plugin).unwrap();

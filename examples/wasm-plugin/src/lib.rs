@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawContext {
-    /// Unique request ID (partitioned by core).
+    /// Unique on one machine. Several agents use the same IDs.
     request_id: u64, // offset 0
     /// Which core is executing this request (0-based).
     core_id: u32, // offset 8

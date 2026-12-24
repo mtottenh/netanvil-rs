@@ -261,6 +261,7 @@ fn lua(source: String) -> Option<PluginConfig> {
     Some(PluginConfig {
         plugin_type: PluginType::Lua,
         source: source.into_bytes(),
+        limits: Default::default(),
     })
 }
 

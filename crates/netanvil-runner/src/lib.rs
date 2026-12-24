@@ -30,6 +30,9 @@ mod prepare;
 mod servers;
 mod watch;
 
+#[cfg(not(any(feature = "luajit", feature = "lua54")))]
+compile_error!("one of the features `luajit` and `lua54` is needed");
+
 use netanvil_core::{
     AggregateMetrics, EventRecorderFactory, ProgressUpdate, SendPermit, TestResult, WorkerCommand,
 };
@@ -37,6 +40,7 @@ pub use netanvil_net::raise_descriptor_limit;
 use netanvil_types::{Result, TestConfig};
 
 pub use machine::Machine;
+pub use plugin::allow_js_plugins;
 pub use prepare::{prepare, prepare_on, PreparedTest};
 
 /// Optional connections between a running test and its caller.

@@ -247,7 +247,8 @@ impl Source for Local {
         if let Some(answer) = self.controller.as_ref().map(|c| c.try_recv()) {
             if let Ok(view) = &answer {
                 let (control, held) = Control::of(view, &self.rate);
-                app.model.set_control(Some(control), held);
+                app.model.set_control(Some(control.clone()), held);
+                (self.snapshots.control, self.snapshots.held) = (Some(control), held);
                 is_new = true;
             }
             if !matches!(answer, Err(flume::TryRecvError::Empty)) {
@@ -309,6 +310,10 @@ struct Snapshots {
     /// When the test began to send, and the latest state of it.
     began: Option<Instant>,
     in_flight: Option<u64>,
+    /// What the controller has said last. It answers a little later than there are new
+    /// figures, and until then, this is the best that is known.
+    control: Option<Control>,
+    held: Option<f64>,
 }
 
 impl Snapshots {
@@ -319,6 +324,8 @@ impl Snapshots {
             began: None,
             // Nothing was sent before the beginning.
             in_flight: Some(0),
+            control: None,
+            held: None,
         }
     }
 
@@ -335,6 +342,8 @@ impl Snapshots {
             number: self.count,
             at: at.as_secs_f64(),
             phase,
+            held: self.held,
+            control: self.control.clone(),
             nodes: vec![Node {
                 name: THIS_MACHINE.into(),
                 state,
@@ -427,6 +436,80 @@ mod tests {
         let last = snapshots.borrow_mut().draining(ended.get().unwrap());
         told.borrow_mut().extend(last);
         (told.take(), result)
+    }
+
+    /// The controller answers a little later than there are new figures. Whoever pauses
+    /// the test in that moment wants to come back to the rate that is held.
+    #[test]
+    fn a_held_rate_stays_held_until_something_else_is_known() {
+        let (news, ready) = (sync_channel(8), flume::bounded(1));
+        let (commands, received) = flume::unbounded();
+        let mut view = Local {
+            news: news.1,
+            lost: Arc::default(),
+            ready: ready.1,
+            commands,
+            controller: None,
+            rate: RateConfig::Static { rps: 200.0 },
+            output: Output::new(Arc::new(Log::new(10))),
+            threads: Threads::new(|| None),
+            snapshots: Snapshots::new(None),
+        };
+        let mut app = App::new(About::default(), Instant::now());
+        ready.0.send(()).unwrap();
+        view.update(&mut app);
+        assert_eq!(app.latest().unwrap().held, None);
+        let answer = |held: Option<f64>| {
+            let Ok(WorkerCommand::ControllerInfo { response_tx }) = received.recv() else {
+                panic!("nobody has asked");
+            };
+            let info = netanvil_types::ControllerInfo {
+                controller_type: netanvil_types::ControllerType::Static,
+                current_rps: 200.0,
+                editable_actions: Vec::new(),
+                params: Default::default(),
+            };
+            let _ = response_tx.send(ControllerView {
+                info,
+                held: held.is_some(),
+                held_rps: held,
+            });
+        };
+        let tick = || {
+            let interval = Interval {
+                is_first: true,
+                length: Duration::from_secs(1),
+                due: 200.0,
+                handed_out: 200,
+                missed: 0,
+                workers: vec![Default::default()],
+                silent: vec![None],
+            };
+            let tick = Tick {
+                at: Instant::now(),
+                elapsed: Duration::from_secs(1),
+                interval,
+                totals: Counts::default(),
+                dropped: 0,
+                window: MetricsSummary::default(),
+                saturation: SaturationInfo::default(),
+            };
+            news.0.send(News::Tick(Box::new(tick))).unwrap();
+        };
+        answer(Some(50.0));
+        view.update(&mut app);
+        assert_eq!(app.latest().unwrap().held, Some(50.0));
+        tick();
+        view.update(&mut app);
+        let now = app.latest().unwrap();
+        assert_eq!((now.at, now.held), (1.0, Some(50.0)));
+        assert_eq!(now.control.as_ref().unwrap().wants, 200.0);
+        answer(None);
+        view.update(&mut app);
+        assert_eq!(app.latest().unwrap().held, None);
+        tick();
+        view.update(&mut app);
+        assert_eq!(app.latest().unwrap().held, None);
     }
 
     #[test]

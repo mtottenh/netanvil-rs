@@ -1658,6 +1658,28 @@ fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
     }
 }
 
+/// Also for the services, whose exit code a supervisor looks at.
+#[test]
+fn missing_certificates_are_a_wrong_configuration() {
+    let empty = tempfile::tempdir().unwrap();
+    let results = empty.path().join("results");
+    for args in [
+        "agent --listen 127.0.0.1:0 --cores 1".to_string(),
+        format!(
+            "leader-server --listen 127.0.0.1:0 --workers a:1 --results-dir {}",
+            results.display()
+        ),
+        "leader --workers a:1 --url http://127.0.0.1:1/".into(),
+        "test --api-port 0 --url http://127.0.0.1:1/".into(),
+    ] {
+        let mut command = cli(&args);
+        let command = command.args(["--certs".as_ref(), empty.path()]);
+        let ended = Ended::new(command.output().unwrap());
+        assert_eq!(ended.code, 2, "{args}: {}", ended.stderr);
+        assert!(ended.stderr.contains("needs certificates"), "{args}");
+    }
+}
+
 /// The URLs of a hybrid plugin are in its script.
 #[test]
 fn new_targets_without_an_effect_are_refused_by_a_test_on_this_machine() {

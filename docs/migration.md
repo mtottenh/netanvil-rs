@@ -105,6 +105,8 @@ to get the old number, which was the number of CPUs minus 2.
   the load, waits for the requests in flight, prints the result so far, and ends with
   1. It used to end at once without a result, as if killed by the signal. Interrupt it
   twice to end it at once, also with 1.
+- **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
+  used, as the other commands do. It was 1.
 
 ### Names of delays
 

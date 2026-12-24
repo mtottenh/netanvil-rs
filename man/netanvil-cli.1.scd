@@ -113,6 +113,8 @@ second one ends the wait.
 *2*
 	The arguments or the configuration are wrong, or the machine cannot run
 	the test, see *LIMITS OF THE MACHINE*. Nothing was sent to the target.
+	Missing or unusable certificates are part of the configuration, for all
+	commands.
 	This includes tests that the agents refuse, for example because of an
 	error in a plugin, unless an agent has another problem as well.
 

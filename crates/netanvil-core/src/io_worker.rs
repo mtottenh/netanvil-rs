@@ -16,7 +16,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -145,7 +145,7 @@ pub async fn io_worker_loop<G, T, E, M>(
     };
     tracing::info!(core_id, "io worker starting");
     // Drops the worker, and with it the executor, however it ends.
-    let outcome = catch_panic(worker.run(config)).await;
+    let outcome = catch_panic(pin!(worker.run(config))).await;
 
     tasks.cancel_all();
     let cancelled =
@@ -249,6 +249,8 @@ struct Phase<M> {
     outstanding: Rc<Cell<u64>>,
     /// In-flight drops since the last snapshot.
     drops: u64,
+    /// When the latest request since the last snapshot was started.
+    last_start: Option<Instant>,
 }
 
 impl<M> Phase<M> {
@@ -257,6 +259,7 @@ impl<M> Phase<M> {
             metrics,
             outstanding: Rc::new(Cell::new(0)),
             drops: 0,
+            last_start: None,
         }
     }
 }
@@ -501,6 +504,7 @@ where
                 return;
             }
         };
+        phase.last_start = Some(dequeued);
         outstanding.set(outstanding.get() + 1);
         let spec = self.transformer.transform(spec, &context);
 
@@ -514,7 +518,7 @@ where
             let task = key.started();
 
             let execution = async { executor.execute(&spec, &context).await };
-            let result = match catch_panic(execution).await {
+            let result = match catch_panic(pin!(execution)).await {
                 Ok(result) => result,
                 Err(payload) => panicked_result(&context, &*payload),
             };
@@ -586,6 +590,7 @@ where
             let Some(phase) = phase else { continue };
             let mut snapshot = phase.metrics.snapshot();
             snapshot.counts.in_flight_drops = std::mem::take(&mut phase.drops);
+            snapshot.last_start = phase.last_start.take();
             snapshot.in_flight_count = self.limit.in_flight() as u64;
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];
@@ -618,8 +623,10 @@ async fn yield_now() {
 }
 
 /// Await a future, returning the payload if it panics.
-async fn catch_panic<F: Future>(future: F) -> Result<F::Output, Box<dyn Any + Send>> {
-    let mut future = pin!(future);
+///
+/// Takes a reference, because an `async fn` stores its arguments twice, and
+/// this one would double the size of every request task.
+async fn catch_panic<F: Future>(mut future: Pin<&mut F>) -> Result<F::Output, Box<dyn Any + Send>> {
     poll_fn(|cx| {
         // Unwind safety: the future is not polled again after a panic. State it
         // shares with other requests is behind `RefCell`s, whose guards are

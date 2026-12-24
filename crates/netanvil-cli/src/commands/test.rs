@@ -11,16 +11,19 @@ use netanvil_serve::Access;
 use netanvil_types::{NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig, TestSpec};
 
 use crate::access::{warn_unencrypted, ApiToken};
+use crate::cpu_args::CpuArgs;
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
 
 pub fn run(
     spec: TestSpec,
+    cpus: CpuArgs,
     output: OutputArgs,
     api_port: Option<u16>,
     api_token: ApiToken,
 ) -> Result<ExitCode, Failure> {
     let config = check(spec, api_port.is_some(), &api_token)?;
+    cpus.apply(config.num_cores).map_err(Failure::usage)?;
     describe(&config);
 
     let criteria = config.criteria.clone();

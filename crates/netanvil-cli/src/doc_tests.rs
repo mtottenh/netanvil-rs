@@ -659,6 +659,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             test,
             api_port,
             api_token,
+            cpus: _,
             output: _,
         } => {
             let spec = test.into_spec(given).map_err(failed)?;
@@ -671,6 +672,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
         Commands::Leader {
             workers,
             test,
+            _cpus: _,
             output: _,
             agents,
             allow_unencrypted_target_key,
@@ -698,6 +700,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             node_id: _,
             cores: _,
             metrics_port: _,
+            cpus: _,
             isolate_cpus: _,
             allow_js_plugins: _,
             max_plugin_memory: _,
@@ -1111,6 +1114,7 @@ fn endpoints_in_the_documentation_exist() {
 /// Options that a manual page mentions which are those of another command.
 const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader.1.scd", "--artifact-dir", "agent"),
+    ("man/netanvil-cli-leader.1.scd", "--cpu-layout", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
 ];
 

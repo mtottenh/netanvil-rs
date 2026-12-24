@@ -81,8 +81,27 @@ The following rate-mode flags are documented in full in
 # WORKER AND TIMEOUT OPTIONS
 
 *--cores* _N_
-	Number of I/O worker cores. _0_ = auto-detect from available cores.
-	Default: _0_.
+	Number of I/O worker cores. _0_ = one for each available CPU, except for
+	the physical core of the timer thread and one CPU for everything else. On
+	machines with fewer than four cores: all CPUs but two. Default: _0_.
+	All workers get the same share of the rate, so the slowest one sets the
+	limit. On machines with several kinds of cores, for example performance
+	and efficiency cores, the log says how many workers fit on the fastest
+	ones. Cores that are too slow to be of any help get no worker by default.
+	Each worker is a thread with its own memory and connections. If there are
+	more of them than CPUs, they have to share, and requests are late. The log
+	says how many have no CPU of their own.
+
+*--cpu-layout* _LAYOUT_
+	CPUs of the threads, for example
+	_timer=0:workers=1-6:coordinator=7_. The coordinator is optional. Every
+	test logs its layout in this form, together with the L3 caches, NUMA
+	domains (nodes), kinds of cores and shared physical cores behind it. By
+	default, the timer thread gets a physical core of its own, and workers get
+	the fastest and closest cores first.
+	With *--cores*, only the first CPUs of the workers are used. It is an
+	error if the process may not use one of the CPUs, or if a test needs more
+	workers.
 
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.

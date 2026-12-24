@@ -8,6 +8,12 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// How long the threads of a test that has ended may still take before they count
+/// as stuck. Whatever has to wait for them waits that long. They notice the end
+/// within milliseconds, except while they are being set up, for example with a
+/// plugin.
+pub const THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 static LEFTOVER: Mutex<Vec<(Instant, JoinHandle<()>)>> = Mutex::new(Vec::new());
 
 /// Remember a thread that nobody waits for any more.
@@ -18,7 +24,8 @@ pub(crate) fn leave_behind(thread: JoinHandle<()>) {
 }
 
 /// How many threads of earlier tests in this process are still running, at
-/// least this long after they were given up.
+/// least this long after they were given up. When there are none, their CPUs are
+/// free as well.
 pub fn leftover_threads(since: Duration) -> usize {
     let mut threads = LEFTOVER.lock().unwrap();
     threads.retain(|(_, thread)| !thread.is_finished());

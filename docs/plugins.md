@@ -468,7 +468,7 @@ Because of the limits, two things are slower than in LuaJIT itself:
   creating them, but would not survive running out of memory then, so this is
   switched off. Each such table costs about 0.15 us. Only scripts that create very
   many for each request notice: a loop that adds up 100 vectors with a new table for
-  each sum takes 16 us instead of 1.3 us. Reuse tables, or use local variables.
+  each sum takes about 16 us instead of 1.5 us. Reuse tables, or use local variables.
 
 A script that exceeds the memory limit gets an error, which it can catch. The
 garbage collector and the compiler of LuaJIT may exceed the limit for a moment,

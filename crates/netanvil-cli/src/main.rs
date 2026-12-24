@@ -6,6 +6,7 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 
 mod access;
 mod commands;
+mod cpu_args;
 #[cfg(test)]
 mod doc_tests;
 mod output;
@@ -44,6 +45,9 @@ enum Commands {
     Test {
         #[command(flatten)]
         test: Box<test_args::TestArgs>,
+
+        #[command(flatten)]
+        cpus: cpu_args::CpuArgs,
 
         #[command(flatten)]
         output: output::OutputArgs,
@@ -111,6 +115,9 @@ enum Commands {
         #[command(flatten)]
         exposure: access::Exposure,
 
+        #[command(flatten)]
+        cpus: cpu_args::CpuArgs,
+
         /// Migrate system threads off hot-path CPU cores before starting.
         /// Shields timer and I/O worker cores from scheduling noise by
         /// moving non-essential threads (including other processes) to the
@@ -127,6 +134,9 @@ enum Commands {
 
         #[command(flatten)]
         test: Box<test_args::TestArgs>,
+
+        #[command(flatten)]
+        _cpus: cpu_args::NoCpuArgs,
 
         #[command(flatten)]
         output: output::OutputArgs,
@@ -277,11 +287,13 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
     match command {
         Commands::Test {
             test,
+            cpus,
             output,
             api_port,
             api_token,
         } => commands::test::run(
             test.into_spec(given).map_err(Failure::usage)?,
+            cpus,
             output,
             api_port,
             api_token,
@@ -299,6 +311,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             access,
             metrics_access,
             exposure,
+            cpus,
             isolate_cpus,
         } => {
             if allow_js_plugins {
@@ -312,6 +325,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 access,
                 metrics_access,
                 exposure,
+                cpus,
                 isolate_cpus,
                 max_plugin_memory,
                 max_plugin_load_timeout,
@@ -323,6 +337,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
         Commands::Leader {
             workers,
             test,
+            _cpus: _,
             output,
             agents,
             allow_unencrypted_target_key,
@@ -390,6 +405,9 @@ mod tests {
         for (name, own) in [
             ("test", &["output"][..]),
             ("test", &["api_port", "api_token_file"]),
+            ("test", &["cpu_layout"]),
+            // Only to say where it belongs.
+            ("leader", &["cpu_layout"]),
             ("leader", &["output"]),
             ("leader", &["workers", "tls_ca", "tls_cert", "tls_key"]),
             (
@@ -408,7 +426,7 @@ mod tests {
         let count = |name| options(cli.find_subcommand(name).unwrap()).len() - shared.len();
         assert_eq!(
             (count("test"), count("leader")),
-            (3, 9),
+            (4, 10),
             "a new option of its own?"
         );
     }

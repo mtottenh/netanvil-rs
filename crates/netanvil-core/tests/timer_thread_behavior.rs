@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use netanvil_core::timer_thread::{self, TimerStats, WorkerLink, FIRE_CHANNEL_CAPACITY};
+use netanvil_core::Breaks;
 use netanvil_core::ConstantRateScheduler;
 use netanvil_core::PoissonScheduler;
 use netanvil_core::{ScheduledRequest, SendPermit, TimerCommand, WorkerControl};
@@ -17,6 +18,11 @@ struct TestTimer {
     control_rxs: Vec<flume::Receiver<WorkerControl>>,
     stats: TimerStats,
     thread: std::thread::JoinHandle<()>,
+}
+
+fn rate_now(rps: f64) -> TimerCommand {
+    let at = Instant::now();
+    TimerCommand::UpdateRate { rps, at }
 }
 
 /// Run the timer loop in a background thread, with one worker per scheduler.
@@ -145,7 +151,7 @@ fn timer_rate_update_propagates_to_schedulers() {
     // Send rate update after 500ms
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
-        let _ = cmd_tx.send(TimerCommand::UpdateRate(400.0));
+        let _ = cmd_tx.send(rate_now(400.0));
     });
 
     thread.join().unwrap();
@@ -512,7 +518,7 @@ fn timer_reacts_to_commands_between_distant_requests() {
     assert!(matches!(message, Ok(WorkerControl::UpdateTargets(_))));
 
     // The pending request must not wait for the old schedule either.
-    timer.cmd_tx.send(TimerCommand::UpdateRate(1000.0)).unwrap();
+    timer.cmd_tx.send(rate_now(1000.0)).unwrap();
     assert!(timer.fire_rxs[0].recv_timeout(timeout).is_ok());
 
     timer.cmd_tx.send(TimerCommand::Stop).unwrap();
@@ -532,7 +538,7 @@ fn paused_timer_dispatches_nothing_until_resumed() {
     let paused = timer.fire_rxs[0].recv_timeout(Duration::from_millis(100));
     assert!(paused.is_err());
 
-    timer.cmd_tx.send(TimerCommand::UpdateRate(100.0)).unwrap();
+    timer.cmd_tx.send(rate_now(100.0)).unwrap();
     let resumed = timer.fire_rxs[0].recv_timeout(Duration::from_secs(5));
     assert!(resumed.is_ok());
 
@@ -625,7 +631,14 @@ fn run_with_permit(
         control_tx,
     };
     let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(scheduler)];
-    timer_thread::timer_loop_with_permit(schedulers, vec![link], cmd_rx, stats.clone(), permit);
+    timer_thread::timer_loop_with_permit(
+        schedulers,
+        vec![link],
+        cmd_rx,
+        stats.clone(),
+        permit,
+        Breaks::none(),
+    );
     let dropped = stats.dropped.load(std::sync::atomic::Ordering::Relaxed);
     (fire_rx.drain().count(), dropped)
 }
@@ -640,9 +653,54 @@ fn requests_overdue_at_the_stop_are_dispatched_or_counted() {
 
 #[test]
 fn pausing_does_not_forget_overdue_requests() {
-    let commands = vec![TimerCommand::UpdateRate(0.0), TimerCommand::Stop];
+    let commands = vec![rate_now(0.0), TimerCommand::Stop];
     let outcome = run_overdue(100.0, Duration::from_secs(1), commands, 1000);
     assert_eq!(outcome, (100, 0));
+}
+
+/// As if the thread had not run until the test was over: it finds what the
+/// coordinator has decided, but the schedule must be the same.
+#[test]
+fn a_late_timer_follows_the_rate_changes_at_their_times() {
+    let ms = Duration::from_millis;
+    let start = Instant::now() - ms(1000);
+    let rate = |rps, after| TimerCommand::UpdateRate {
+        rps,
+        at: start + ms(after),
+    };
+    let commands = vec![
+        rate(100.0, 0),
+        rate(1000.0, 500),
+        rate(0.0, 600),
+        rate(100.0, 800),
+        TimerCommand::Stop,
+    ];
+    let total = 50 + 100 + 20;
+    for capacity in [1000, 30] {
+        let paused = ConstantRateScheduler::new(0.0, start, Some(ms(1000)));
+        let (sent, dropped) = run_scheduler(paused, commands.clone(), capacity);
+        assert_eq!(sent as u64 + dropped, total);
+        // Unless the machine is very busy, all of it fits.
+        assert!(sent <= capacity);
+    }
+}
+
+/// The timer checks for commands between two requests, so it may already have
+/// sent some that were due after the change.
+#[test]
+fn a_rate_change_counts_what_was_sent_after_it() {
+    let ms = Duration::from_millis;
+    let start = Instant::now() - ms(1000);
+    let mut scheduler = ConstantRateScheduler::new(100.0, start, Some(ms(1000)));
+    // Until 0.6 s.
+    let sent_before = (0..60).filter_map(|_| scheduler.next_request_time());
+    assert_eq!(sent_before.count(), 60);
+    let change = TimerCommand::UpdateRate {
+        rps: 200.0,
+        at: start + ms(500),
+    };
+    let (sent, dropped) = run_scheduler(scheduler, vec![change, TimerCommand::Stop], 1000);
+    assert_eq!(60 + sent as u64 + dropped, 50 + 100);
 }
 
 #[test]
@@ -659,7 +717,7 @@ fn stopping_does_not_dispatch_what_is_not_due() {
 #[test]
 fn an_impossible_backlog_is_counted_without_dispatching_it() {
     let start = Instant::now();
-    let commands = vec![TimerCommand::UpdateRate(1e9), TimerCommand::Stop];
+    let commands = vec![rate_now(1e9), TimerCommand::Stop];
     let (dispatched, dropped) = run_overdue(1e9, Duration::from_secs(100), commands, 10);
     assert_eq!(dispatched, 10);
     let error = (dropped as f64 - 1e11).abs() / 1e11;
@@ -669,12 +727,11 @@ fn an_impossible_backlog_is_counted_without_dispatching_it() {
 
 #[test]
 fn a_rate_change_neither_forgets_nor_multiplies_overdue_requests() {
-    let commands = vec![
-        TimerCommand::UpdateRate(1.0),
-        TimerCommand::UpdateRate(100_000.0),
-        TimerCommand::Stop,
-    ];
-    let (dispatched, dropped) = run_overdue(1000.0, Duration::from_secs(1), commands, 1000);
+    let second = Duration::from_secs(1);
+    // Its end is before the changes.
+    let overdue = ConstantRateScheduler::new(1000.0, Instant::now() - second, Some(second));
+    let commands = vec![rate_now(1.0), rate_now(100_000.0), TimerCommand::Stop];
+    let (dispatched, dropped) = run_scheduler(overdue, commands, 1000);
     // Drops only if the machine is very busy.
     assert_eq!(dispatched as u64 + dropped, 1000);
 }
@@ -682,9 +739,7 @@ fn a_rate_change_neither_forgets_nor_multiplies_overdue_requests() {
 #[test]
 fn rate_changes_do_not_keep_an_overloaded_timer_from_other_commands() {
     let start = Instant::now();
-    let mut commands: Vec<_> = (1..=50)
-        .map(|i| TimerCommand::UpdateRate(1e9 - i as f64))
-        .collect();
+    let mut commands: Vec<_> = (1..=50).map(|i| rate_now(1e9 - i as f64)).collect();
     commands.push(TimerCommand::Abort);
     let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
     run_scheduler(scheduler, commands, 10);
@@ -703,9 +758,7 @@ fn requests_after_the_end_of_the_schedule_are_not_counted_as_dropped() {
 #[test]
 fn queued_rate_changes_do_not_delay_the_stop() {
     let start = Instant::now();
-    let mut commands: Vec<_> = (1..=200)
-        .map(|i| TimerCommand::UpdateRate(1e9 - i as f64))
-        .collect();
+    let mut commands: Vec<_> = (1..=200).map(|i| rate_now(1e9 - i as f64)).collect();
     commands.push(TimerCommand::Abort);
     let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
     run_scheduler(scheduler, commands, 10);
@@ -807,11 +860,7 @@ fn a_full_channel_does_not_use_up_the_permit() {
 fn overdue_requests_are_not_sent_without_permission() {
     let second = Duration::from_secs(1);
     let overdue = || ConstantRateScheduler::new(100.0, Instant::now() - second, Some(second));
-    for commands in [
-        vec![],
-        vec![TimerCommand::UpdateRate(5.0)],
-        vec![TimerCommand::Stop],
-    ] {
+    for commands in [vec![], vec![rate_now(5.0)], vec![TimerCommand::Stop]] {
         let expired = SendPermit::until(Instant::now());
         let (sent, dropped) = run_with_permit(overdue(), commands.clone(), 1000, Some(expired));
         assert_eq!((sent, dropped), (0, 100));
@@ -834,4 +883,75 @@ fn sending_ends_when_the_permit_does() {
     let (sent, _) = run_with_permit(scheduler, vec![], 1000, Some(permit));
     assert!((28..=31).contains(&sent), "{sent}");
     assert!(start.elapsed() >= Duration::from_millis(290));
+}
+
+/// CPU time the calling thread has used.
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is valid for writing.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(result, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// The kernel stops a real-time thread that is awake for more than its share.
+/// A busy machine can only make the share smaller.
+#[test]
+fn breaks_limit_the_time_awake_at_every_rate() {
+    for (rate, workers, share) in [
+        (15_000.0, 1, 0.9),
+        (20_000.0, 1, 0.9),
+        (20_000.0, 4, 0.9),
+        (100_000.0, 1, 0.9),
+        (100_000.0, 4, 0.9),
+        // More than any thread can send.
+        (10_000_000.0, 2, 0.9),
+        (100_000.0, 1, 0.55),
+        // The least there is. It takes more than one break per request.
+        (15_000.0, 1, 0.45),
+        (20_000.0, 1, 0.45),
+    ] {
+        let length = Duration::from_millis(400);
+        let start = Instant::now();
+        let mut schedulers: Vec<Box<dyn RequestScheduler>> = Vec::new();
+        let (mut links, mut kept) = (Vec::new(), Vec::new());
+        for _ in 0..workers {
+            let rate = rate / workers as f64;
+            schedulers.push(Box::new(ConstantRateScheduler::new(rate, start, None)));
+            let (fire_tx, fire_rx) = flume::bounded(1);
+            // Somebody has to be there, or the worker counts as gone.
+            kept.push(fire_rx);
+            links.push(WorkerLink {
+                fire_tx,
+                control_tx: flume::unbounded().0,
+            });
+        }
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        // Unlike other ways to end, this does not count what is overdue.
+        let abort = std::thread::spawn(move || {
+            std::thread::sleep(length);
+            cmd_tx.send(TimerCommand::Abort).unwrap();
+        });
+        // If permitted, because breaks are longer for others, which hides
+        // that the thread takes too few. This thread ends with the test.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let param = libc::sched_param { sched_priority: 50 };
+            // SAFETY: `param` is valid.
+            libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+        }
+        let breaks = Breaks::with_awake_share(share);
+        let stats = TimerStats::new();
+        let cpu = cpu_time();
+        timer_thread::timer_loop_with_permit(schedulers, links, cmd_rx, stats, None, breaks);
+        let awake = (cpu_time() - cpu).as_secs_f64() / start.elapsed().as_secs_f64();
+        abort.join().unwrap();
+        assert!(
+            awake < share + 0.02,
+            "{rate}/s, {workers} workers: awake {awake:.3} of the time, allowed {share}"
+        );
+    }
 }

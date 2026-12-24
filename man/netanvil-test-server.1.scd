@@ -138,7 +138,7 @@ These options are available in all subcommands.
 	Default: _1_.
 
 *--pin-cores* _true|false_
-	Pin each worker thread to a CPU core via core_affinity. Set to _false_
+	Pin each worker thread to one of the CPUs it may use. Set to _false_
 	to let the OS scheduler decide placement. Default: _true_.
 
 *--fill-data* _PATH_

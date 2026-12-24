@@ -24,9 +24,9 @@ const MAX_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 /// longest that stopping a test can take.
 const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Threads are pinned with `cpu_set_t`, which has room for 1024 CPUs. Some are
-/// left for the timer and coordinator threads.
-const MAX_CORES: usize = 1000;
+/// More than any machine has CPUs. Whether there are enough CPUs is not checked:
+/// a leader does not know those of its agents, and tests may want to share them.
+const MAX_CORES: usize = 10_000;
 
 /// The lowest rate above zero, one request in about twelve days. With a much
 /// lower one the time between requests does not fit in a `Duration`.
@@ -114,7 +114,8 @@ impl TestConfig {
         }
         if self.num_cores > MAX_CORES {
             return fail(format!(
-                "num_cores must not exceed {MAX_CORES}, got {}",
+                "num_cores must not exceed {MAX_CORES}, got {}. Each one is a thread with its \
+                 own memory and connections, and more of them than CPUs make requests late",
                 self.num_cores
             ));
         }

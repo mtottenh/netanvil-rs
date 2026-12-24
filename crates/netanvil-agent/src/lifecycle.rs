@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_api::SharedState;
-use netanvil_core::{SendPermit, TestResult, WorkerCommand};
+use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::{Hooks, Machine};
 use netanvil_types::{
@@ -21,11 +21,6 @@ use crate::progress::Progress;
 
 /// How long metrics stay visible after a test, for the last scrapes.
 const METRICS_LINGER: Duration = Duration::from_secs(5);
-
-/// How long the threads of an ended test may go on before they count as stuck.
-/// A new test waits for them that long. A plugin that was loading on an I/O
-/// worker takes a moment to end, for example.
-const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// This node and its latest test. Shared by all handlers.
 #[derive(Clone)]
@@ -130,7 +125,7 @@ impl Node {
 
     /// Whether the node cannot take a test although it has none.
     pub fn is_blocked(&self) -> bool {
-        self.active_test().is_none() && self.stuck_threads(EXIT_TIMEOUT) > 0
+        self.active_test().is_none() && self.stuck_threads(THREAD_EXIT_TIMEOUT) > 0
     }
 
     /// The test that occupies this node.
@@ -354,9 +349,10 @@ impl Agent {
         Ok(())
     }
 
-    /// Give the threads of earlier tests a chance to end.
+    /// Give the threads of earlier tests a chance to end. A test that starts after
+    /// that does not wait again for their CPUs: it is refused if any are left.
     pub async fn wait_until_free(&self) {
-        let deadline = Instant::now() + EXIT_TIMEOUT;
+        let deadline = Instant::now() + THREAD_EXIT_TIMEOUT;
         let in_the_way = || {
             let node = self.lock();
             node.active_test().is_none() && node.stuck_threads(Duration::ZERO) > 0

@@ -9,6 +9,7 @@ description = "Turns a TestConfig into a running netanvil-rs load test"
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
+netanvil-topology = { workspace = true }
 netanvil-net = { workspace = true }
 netanvil-http = { workspace = true }
 netanvil-tcp = { workspace = true }
@@ -38,6 +39,7 @@ arrow-array = "58"
 arrow-ipc = "58"
 libc = { workspace = true }
 netanvil-test-servers = { workspace = true }
+netanvil-topology = { workspace = true, features = ["testing"] }
 postcard = { version = "1", features = ["use-std"] }
 serde_json = { workspace = true }
 tempfile = "3"

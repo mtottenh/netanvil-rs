@@ -29,8 +29,9 @@ impl Drop for IoWorkerHandle {
 /// Life signs of the engine's threads, sent to the coordinating thread.
 #[derive(Debug)]
 pub enum ThreadEvent {
-    /// A worker has built its request pipeline and accepts requests.
-    WorkerReady,
+    /// A worker has built its request pipeline and accepts requests, or a timer
+    /// thread has its CPU and priority and waits for its schedule.
+    Ready,
     /// A worker or the timer thread has ended.
     Exited(ThreadExit),
 }

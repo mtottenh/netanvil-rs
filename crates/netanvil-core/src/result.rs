@@ -9,7 +9,7 @@ use serde::Serialize;
 ///
 /// Serializable to JSON for machine-readable output (`--output json`).
 /// Duration fields are serialized as fractional seconds for easy consumption.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TestResult {
     pub total_requests: u64,
     pub total_errors: u64,

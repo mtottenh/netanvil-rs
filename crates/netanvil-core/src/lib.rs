@@ -1,5 +1,6 @@
 //! Load test engine: worker, coordinator, schedulers, rate controllers.
 
+mod breaks;
 pub mod command;
 pub mod control_loop;
 pub mod controller;
@@ -11,6 +12,7 @@ pub mod io_worker;
 pub mod isolation;
 mod leftover;
 pub mod limits;
+pub mod placement;
 pub mod progress;
 pub mod report;
 mod request_tasks;
@@ -44,6 +46,7 @@ pub type EventRecorderFactory =
 pub type GenericTransformerFactory<S> =
     Box<dyn Fn(usize) -> Box<dyn netanvil_types::RequestTransformer<Spec = S>> + Send + Sync>;
 
+pub use breaks::Breaks;
 pub use command::{ScheduledRequest, TimerCommand, WorkerCommand, WorkerControl};
 pub use control_loop::ControlLoop;
 pub use controller::builder::{build_rate_controller, ControlTiming};
@@ -54,7 +57,7 @@ pub use coordinator::{Coordinator, ProgressUpdate};
 pub use engine::{GenericTestBuilder, LayoutCallback, TestOptions};
 pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
-pub use leftover::leftover_threads;
+pub use leftover::{leftover_threads, THREAD_EXIT_TIMEOUT};
 pub use limits::Limits;
 pub use netanvil_metrics::{AggregateMetrics, HealthCounters, LatencyHistograms};
 pub use report::{ProgressLine, Report};

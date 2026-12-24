@@ -249,7 +249,7 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
 fn unusable_rates_are_rejected_before_the_test_is_looked_up() {
     let (addr, _) = start_server();
     for path in ["/tests/none/rate", "/tests/none/hold"] {
-        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 409), ("500", 409)] {
+        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 404), ("500", 404)] {
             let body = format!(r#"{{"rps": {rps}}}"#);
             let (status, reply) = http_request(&addr, "PUT", path, Some(&body));
             assert_eq!(status, expected, "{path} {rps}: {reply}");
@@ -396,6 +396,48 @@ fn put_rate_on_non_running_test_returns_409() {
     let resp: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
     assert_eq!(status, 409);
     assert_eq!(resp["ok"], false);
+}
+
+#[test]
+fn a_change_with_a_field_missing_is_refused_like_everything_else() {
+    let (addr, _) = start_server();
+    for (path, field) in [
+        ("rate", "rps"),
+        ("hold", "rps"),
+        ("controller", "action"),
+        ("signal", "name"),
+    ] {
+        let path = format!("/tests/x/{path}");
+        let (status, answer) = http_request(&addr, "PUT", &path, Some("{}"));
+        assert_eq!(status, 400, "{path}: {answer}");
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["ok"], false);
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!("missing field `{field}`")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_test_is_not_found_whatever_is_wanted_of_it() {
+    let (addr, _) = start_server();
+    for (method, what, body) in [
+        ("GET", "", None),
+        ("DELETE", "", None),
+        ("GET", "/result", None),
+        ("GET", "/metrics", None),
+        ("GET", "/controller", None),
+        ("PUT", "/controller", Some(r#"{"action": "none"}"#)),
+        ("PUT", "/rate", Some(r#"{"rps": 5}"#)),
+        ("PUT", "/hold", Some(r#"{"rps": 5}"#)),
+        ("DELETE", "/hold", None),
+        ("PUT", "/signal", Some(r#"{"name": "load", "value": 1}"#)),
+    ] {
+        let (status, answer) = http_request(&addr, method, &format!("/tests/no{what}"), body);
+        assert_eq!(status, 404, "{method} {what}: {answer}");
+    }
 }
 
 #[test]

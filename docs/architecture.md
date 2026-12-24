@@ -662,8 +662,8 @@ during a local test. Exposes live metrics, mid-test rate changes, target/header 
 injection.
 
 **Agent server** (`netanvil-agent`) — started with `netanvil-cli agent`. A long-lived process
-that accepts tests from a distributed leader or a manual operator. Same
-endpoints, plus `POST /test/start` and `POST /stop` for operators and
+that accepts tests from a distributed leader or a manual operator. The same
+endpoints, plus `GET /info`, `POST /test/start` and `GET /test/result` for operators and
 `POST /cluster/...` for leaders (see [Distributed testing](#distributed-testing)).
 `POST /test/start` answers once the test is running: 400 with the reason if the
 configuration cannot run on this node or its plugin asks for more than the
@@ -674,10 +674,33 @@ abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
 
-Key endpoints: `GET /metrics`, `GET /metrics/prometheus`, `PUT /rate`,
-`PUT /targets`, `PUT /headers`, `PUT /signal`, `GET /info`, `GET /status`.
-Rates sent to `PUT /rate` and `PUT /hold` must be 0, which pauses the load, or
-within the limits that apply to a test configuration.
+The endpoints for a running test are written once, in `netanvil_api::control`. Each
+server only says which test they are about (`trait Controls`), so they behave the
+same in both:
+
+| Endpoint | Effect |
+|----------|--------|
+| `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running`, `draining` while it waits for its last requests, then `completed` |
+| `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
+| `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
+| `PUT /targets`, `PUT /headers` | Replace all of them |
+| `PUT /signal` | Give the controller an external signal |
+| `POST /stop` | End the test |
+
+- 400: the body is wrong. Rates, targets and headers have to be ones that the test
+  could have started with.
+- 409: there is no test, or it sends no more requests. That includes the time in which
+  it waits for its last ones: a change would have no effect. An agent also refuses to
+  change the test of a leader; it can still be looked at and stopped.
+- `POST /stop` lets the test wait for its requests in flight. If it is waiting for them
+  already, because it was stopped or has come to its end, it ends at once.
+
+The endpoints of a leader daemon are about one of many tests and have an ID in their
+path, so they have handlers of their own: 404 if there is no such test, 409 if it is
+not running. The bodies are the same, and so is the form of a refusal in all services:
+`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
+with 413, if possible after the client has sent it, because many clients only look at
+the answer then.
 Who may use them, and from where, is described under [Security](#security).
 
 The API and test engine communicate through `Arc<Mutex<SharedState>>`. The
@@ -1146,8 +1169,8 @@ which may be long, and so does one whose leader is gone. `POST /stop` during tha
 ends the test at once; the requests count as abandoned. A thread in a plugin call that
 does not return gets another 5 seconds and the time limits of the plugin; then the test
 ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
-test` does the same when it is called for the second time. A leader only repeats a stop
-because it got no answer, so that never shortens the wait.
+test` does the same. A leader only repeats a stop because it got no answer, so that
+never shortens the wait.
 
 ## Test options
 

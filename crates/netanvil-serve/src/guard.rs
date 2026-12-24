@@ -1,24 +1,35 @@
 //! What happens to a request before its handler sees it.
 
-use std::error::Error;
+use std::future::poll_fn;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::uri::Authority;
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 
+use crate::answer::Refused;
 use crate::identity::San;
 use crate::limits::{Limits, Place};
 use crate::{Access, Role};
 
 /// Largest accepted body. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// How much is received of a larger body, only to say that it is too large.
+const MAX_DISCARDED_BYTES: usize = 4 * MAX_BODY_BYTES;
+
+/// How long a client may pause while that is received.
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+
+/// Memory that is taken for a body before any of it is there.
+const FIRST_BYTES: usize = 64 * 1024;
 
 /// What is known about a connection. Part of each of its requests.
 #[derive(Clone, Default)]
@@ -74,17 +85,17 @@ impl Guard {
     }
 
     /// Refuse what a page from another web site can make a browser send.
-    fn check_browser(&self, request: &Request) -> Result<(), Refusal> {
+    fn check_browser(&self, request: &Request) -> Result<(), Refused> {
         let headers = request.headers();
         let host = host(request).ok_or_else(|| {
-            refusal(
+            Refused::new(
                 StatusCode::BAD_REQUEST,
                 "exactly one valid Host is required",
             )
         })?;
         if !self.access.is_protected() && !self.only_metrics && !self.knows(&host) {
             let host = host.host();
-            return Err(refusal(
+            return Err(Refused::new(
                 StatusCode::FORBIDDEN,
                 format!("unknown host name {host:?}: use the IP address, or --allowed-host {host}"),
             ));
@@ -92,7 +103,7 @@ impl Guard {
         if self.is_open_only_here() {
             // Everybody who can reach the proxy would seem to be on this machine.
             if let Some(name) = headers.keys().find(|name| is_from_proxy(name)) {
-                return Err(refusal(
+                return Err(Refused::new(
                     StatusCode::FORBIDDEN,
                     format!(
                         "the header {name} says that this request came through a proxy, but \
@@ -107,14 +118,14 @@ impl Guard {
             let origin = origin.and_then(|(_, o)| o.parse::<Authority>().ok());
             let own = origin.is_some_and(|o| o == host || self.is_allowed(o.host()));
             if !own {
-                return Err(refusal(
+                return Err(Refused::new(
                     StatusCode::FORBIDDEN,
                     "requests from other web sites are refused",
                 ));
             }
         }
         if has_body(request) && !is_json(headers) {
-            return Err(refusal(
+            return Err(Refused::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "the body has to be JSON, with \"Content-Type: application/json\"",
             ));
@@ -134,15 +145,9 @@ impl Guard {
     }
 }
 
-type Refusal = (StatusCode, String);
-
-fn refusal(status: StatusCode, message: impl Into<String>) -> Refusal {
-    (status, message.into())
-}
-
-fn refuse((status, message): Refusal) -> Response {
-    let body = Json(serde_json::json!({ "ok": false, "error": message }));
-    let mut response = (status, body).into_response();
+fn refuse(refused: Refused) -> Response {
+    let status = refused.status;
+    let mut response = refused.into_response();
     // The rest of the request has not been read.
     let headers = response.headers_mut();
     headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -221,20 +226,31 @@ pub(crate) async fn identify(
     if role > Role::Nobody && !is_stranger {
         let place = peer.place.as_ref();
         if place.is_some_and(|place| !place.prove(role, &guard.limits)) {
-            return refuse(refusal(
+            return refuse(Refused::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too many connections: close some that are not used, or try again later",
             ));
         }
     }
     request.extensions_mut().insert(role);
-    let mut response = next.run(request).await;
+    let mut response = in_our_form(next.run(request).await);
     if is_stranger {
         // They get no time to spare.
         let close = HeaderValue::from_static("close");
         response.headers_mut().insert(header::CONNECTION, close);
     }
     response
+}
+
+/// The router itself refuses a method that a path does not have, without a body.
+/// It adds the methods that there are, in the header `Allow`.
+fn in_our_form(response: Response) -> Response {
+    let has_body = response.headers().contains_key(header::CONTENT_TYPE);
+    if response.status() != StatusCode::METHOD_NOT_ALLOWED || has_body {
+        return response;
+    }
+    let error = "this path does not have this method";
+    Refused::new(StatusCode::METHOD_NOT_ALLOWED, error).into_response()
 }
 
 /// Let only clients pass that have the role.
@@ -260,55 +276,105 @@ pub(crate) async fn require(
     }
 }
 
-fn not_read_only() -> Refusal {
+fn not_read_only() -> Refused {
     let message = "metrics can only be read, with GET or HEAD";
-    refusal(StatusCode::METHOD_NOT_ALLOWED, message)
+    Refused::new(StatusCode::METHOD_NOT_ALLOWED, message)
 }
 
 /// Why a client has no higher role.
-fn missing(guard: &Guard, role: Role, request: &Request) -> Refusal {
+fn missing(guard: &Guard, role: Role, request: &Request) -> Refused {
     let access = &guard.access;
     let has_token = bearer(request.headers())
         .is_some_and(|given| access.token.as_ref().is_some_and(|t| t.matches(given)));
     tracing::debug!(path = request.uri().path(), "request without permission");
     if role == Role::Metrics {
-        return refusal(StatusCode::FORBIDDEN, "this token is only for metrics");
+        return Refused::new(StatusCode::FORBIDDEN, "this token is only for metrics");
     }
     if access.token.is_some() && !has_token {
-        return refusal(StatusCode::UNAUTHORIZED, "a valid token is required");
+        return Refused::new(StatusCode::UNAUTHORIZED, "a valid token is required");
     }
-    refusal(
+    Refused::new(
         StatusCode::FORBIDDEN,
         "the names in the client certificate are not trusted",
     )
 }
 
 /// Receive the whole body, so that handlers never wait for a client.
-async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refusal> {
+async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refused> {
     let too_large = || {
         let message = format!("the body is larger than {MAX_BODY_BYTES} bytes");
-        refusal(StatusCode::PAYLOAD_TOO_LARGE, message)
+        Refused::new(StatusCode::PAYLOAD_TOO_LARGE, message)
     };
-    let (parts, body) = request.into_parts();
+    let (parts, mut body) = request.into_parts();
     let length = parts.headers.get(header::CONTENT_LENGTH);
     let length = length.and_then(|l| l.to_str().ok()?.parse::<usize>().ok());
     if length.is_some_and(|length| length > MAX_BODY_BYTES) {
+        // A client that asks first has sent nothing yet.
+        if !parts.headers.get(header::EXPECT).is_some_and(is_continue) {
+            discard(body, limits.body).await;
+        }
         return Err(too_large());
     }
-    match tokio::time::timeout(limits.body, to_bytes(body, MAX_BODY_BYTES)).await {
-        Ok(Ok(bytes)) => Ok(Request::from_parts(parts, Body::from(bytes))),
-        Ok(Err(e)) => Err(match e.source() {
-            Some(cause) if cause.to_string().contains("length limit") => too_large(),
-            _ => refusal(
-                StatusCode::BAD_REQUEST,
-                format!("the body is incomplete: {e}"),
-            ),
-        }),
-        Err(_) => Err(refusal(
+    let receive = async {
+        let mut received = Vec::with_capacity(length.unwrap_or(0).min(FIRST_BYTES));
+        while let Some(data) = next_data(&mut body).await {
+            let data = data.map_err(|e| {
+                let message = format!("the body is incomplete: {e}");
+                Some(Refused::new(StatusCode::BAD_REQUEST, message))
+            })?;
+            if received.len() + data.len() > MAX_BODY_BYTES {
+                return Err(None);
+            }
+            received.extend_from_slice(&data);
+        }
+        Ok(received)
+    };
+    match tokio::time::timeout(limits.body, receive).await {
+        Ok(Ok(received)) => Ok(Request::from_parts(parts, Body::from(received))),
+        Ok(Err(Some(refused))) => Err(refused),
+        Ok(Err(None)) => {
+            discard(body, limits.body).await;
+            Err(too_large())
+        }
+        Err(_) => Err(Refused::new(
             StatusCode::REQUEST_TIMEOUT,
             "the body took too long",
         )),
     }
+}
+
+fn is_continue(expect: &HeaderValue) -> bool {
+    expect.as_bytes().eq_ignore_ascii_case(b"100-continue")
+}
+
+async fn next_data(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
+    loop {
+        let frame = poll_fn(|cx| HttpBody::poll_frame(Pin::new(&mut *body), cx)).await?;
+        match frame.map(|frame| frame.into_data()) {
+            Ok(Ok(data)) => return Some(Ok(data)),
+            // Trailers.
+            Ok(Err(_)) => {}
+            Err(e) => return Some(Err(e)),
+        }
+    }
+}
+
+/// Receive the rest of a body that is refused. Many clients only look at the
+/// answer when they have sent everything, and if the connection is closed before,
+/// they lose it. Gives up on one that takes too long, sends too much or pauses.
+async fn discard(mut body: Body, patience: Duration) {
+    let all = async {
+        let mut left = MAX_DISCARDED_BYTES;
+        while let Ok(Some(Ok(data))) =
+            tokio::time::timeout(LONGEST_PAUSE, next_data(&mut body)).await
+        {
+            left = left.saturating_sub(data.len());
+            if left == 0 {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(patience, all).await;
 }
 
 /// Keep the scripts of a page away from the service that it describes.

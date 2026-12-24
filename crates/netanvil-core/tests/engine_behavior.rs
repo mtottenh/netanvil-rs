@@ -615,7 +615,8 @@ fn a_test_nobody_waits_for_is_not_started() {
 #[test]
 fn commands_sent_during_setup_take_effect() {
     let (tx, rx) = flume::unbounded();
-    tx.send(WorkerCommand::UpdateRate(0.0)).unwrap();
+    tx.send(WorkerCommand::Hold(HoldCommand::Hold(0.0)))
+        .unwrap();
     let result = http_test(one_second_at(100.0), |_| MockExecutor::instant())
         .external_commands(rx)
         .on_progress(|progress| assert_eq!(progress.target_rps, 0.0))

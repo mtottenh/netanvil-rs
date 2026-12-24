@@ -400,10 +400,17 @@ fn late_rate_commands_are_refused() {
         ("DELETE", "/hold", json!({})),
         ("PUT", "/targets", targets),
         ("PUT", "/headers", json!({ "headers": [["x-load", "1"]] })),
+        ("PUT", "/signal", json!({ "name": "load", "value": 1.0 })),
+        ("PUT", "/controller", json!({ "action": "none" })),
     ] {
         let (status, body) = agent.send(method, path, &body);
         assert_eq!(status, 409, "{method} {path}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("only the leader"), "{error}");
     }
+    // Looking is allowed.
+    let (status, controller) = agent.send("GET", "/controller", &json!({}));
+    assert_eq!((status, &controller["held_rps"]), (200, &json!(30.0)));
     std::thread::sleep(Duration::from_millis(300));
     assert!(other.requests().is_empty());
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
@@ -493,8 +500,49 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     stop();
     std::thread::sleep(Duration::from_secs(1));
     assert!(!agent.is_idle(), "does not wait for its requests");
+    refuses_changes(&agent, "ending");
+    let state = || agent.send("GET", "/status", &json!({})).1["state"].clone();
+    assert_eq!(state(), "draining");
     stop();
     await_idle();
+
+    // One that has come to its end. The first stop is after that.
+    test.duration = Duration::from_millis(500);
+    let (status, body) = agent.send("POST", "/test/start", &test);
+    assert_eq!(status, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while agent.send("PUT", "/hold", &json!({ "rps": 1.0 })).0 == 200 {
+        assert!(Instant::now() < deadline, "still sending");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!agent.is_idle(), "does not wait for its requests");
+    stop();
+    await_idle();
+    refuses_changes(&agent, "no test running");
+    assert_ne!(state(), "draining");
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 409);
+}
+
+fn refuses_changes(agent: &Agent, why: &str) {
+    for (method, path, body) in [
+        ("PUT", "/rate", json!({ "rps": 9.0 })),
+        ("PUT", "/hold", json!({ "rps": 9.0 })),
+        ("DELETE", "/hold", json!({})),
+        (
+            "PUT",
+            "/targets",
+            json!({ "targets": ["http://localhost/"] }),
+        ),
+        ("PUT", "/headers", json!({ "headers": [] })),
+        ("PUT", "/signal", json!({ "name": "load", "value": 1.0 })),
+        ("PUT", "/controller", json!({ "action": "none" })),
+        ("GET", "/controller", json!({})),
+    ] {
+        let (status, body) = agent.send(method, path, &body);
+        assert_eq!(status, 409, "{method} {path}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(why), "{method} {path}: {error}");
+    }
 }
 
 #[test]

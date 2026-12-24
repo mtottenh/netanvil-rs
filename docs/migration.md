@@ -194,6 +194,25 @@ they are, and `get` is not `GET` for a server.
     any number is accepted.
 - Leader and agents have to be of the same release.
 
+### Control APIs
+
+The API of an agent, of `test --api-port` and of the leader daemon now agree in what
+they accept and refuse, see [Control API](architecture.md#control-api).
+
+| Request | Before | Now |
+|---|---|---|
+| A change of a test that waits for its last requests: `PUT /hold`, `PUT /rate`, `DELETE /hold`, `PUT /targets`, `PUT /headers`, `PUT /signal` | 200, without effect | 409 |
+| `GET` and `PUT /controller` during that time | 500 after a moment | 409 |
+| `GET /status` during that time | `running` | `draining` |
+| The first `POST /stop` during that time, with `test --api-port` | No effect, the second one ended the test | Ends the test at once |
+| `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
+| `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
+| A method that a path does not have | 405 without a body | 405 with the reason as JSON |
+
+A script that waits for the end of a test with `GET /status` should wait until the
+state is neither `running` nor `draining`. An agent shows `completed` for only 5
+seconds. Messages about missing fields of a body have other words.
+
 ### Programs that use the Rust crates
 
 **Configured headers are no longer in `HttpRequestSpec::headers`.** This compiles
@@ -215,3 +234,6 @@ These no longer compile:
 - How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.
+- `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
+  is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
+  `netanvil_api::control`.

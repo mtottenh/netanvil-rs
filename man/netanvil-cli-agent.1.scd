@@ -25,6 +25,10 @@ it still waits for requests in flight until the drain timeout of the test, and i
 before that. *POST /stop* during that time ends the test at once, unless a call of its
 plugin does not return: then it waits for the time limits of the plugin.
 
+A test that was started by hand, with *POST /test/start*, can be changed while it
+sends requests. The endpoints are those of the control API of *netanvil-cli-test*(1).
+Without such a test, they are refused with status 409.
+
 Whoever controls an agent can run code and generate load on its machine. An
 agent without credentials therefore only accepts connections from its own
 machine. To accept a leader elsewhere, give both of them a token or certificates,
@@ -203,4 +207,4 @@ Under a typical systemd unit, _ExecStart_ would be:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-cli-leader-server*(1),
-*netanvil-cli-certs*(1)
+*netanvil-cli-certs*(1), *netanvil-cli-test*(1)

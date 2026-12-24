@@ -341,7 +341,7 @@ fn latency(ms: Option<f64>) -> String {
 }
 
 fn saturation(result: &StoredTestResult) -> String {
-    let client = || ClientSignal::describe_all(&result.client_signals);
+    let client = || ClientSignal::describe_all(&result.client_signals, false);
     match result.saturation {
         None => "unknown".into(),
         Some(SaturationAssessment::Healthy) => "none".into(),

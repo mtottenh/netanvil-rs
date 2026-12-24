@@ -393,6 +393,18 @@ pub struct WorkerDrops {
     pub backpressure_drops: u64,
 }
 
+impl WorkerDrops {
+    /// The `worst` of so many workers in one line, `None` if there are none.
+    pub fn describe_worst(worst: &[Self], count: u64) -> Option<String> {
+        let more = count.saturating_sub(worst.len() as u64);
+        let worst: Vec<_> = worst.iter().map(|w| w.to_string()).collect();
+        (!worst.is_empty()).then(|| match more {
+            0 => worst.join(", "),
+            _ => format!("{}, and {more} more", worst.join(", ")),
+        })
+    }
+}
+
 impl std::fmt::Display for WorkerDrops {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "worker {}", self.worker)?;
@@ -411,12 +423,7 @@ impl std::fmt::Display for WorkerDrops {
 impl SaturationInfo {
     /// The workers that are behind in one line, `None` if there are none.
     pub fn describe_workers_behind(&self) -> Option<String> {
-        let worst: Vec<_> = self.worst_workers.iter().map(|w| w.to_string()).collect();
-        let more = self.workers_behind.saturating_sub(worst.len() as u64);
-        (!worst.is_empty()).then(|| match more {
-            0 => worst.join(", "),
-            _ => format!("{}, and {more} more", worst.join(", ")),
-        })
+        WorkerDrops::describe_worst(&self.worst_workers, self.workers_behind)
     }
 
     /// Whether the in-flight limit is all that speaks against the server. It may
@@ -474,8 +481,9 @@ impl ClientSignal {
         }
     }
 
-    /// Say why the client is saturated, and what helps if that is known.
-    pub fn describe_all(signals: &[Self]) -> String {
+    /// Say why the client is saturated, and what helps if that is known. More
+    /// CPUs do not help if only some workers are behind.
+    pub fn describe_all(signals: &[Self], only_some_workers: bool) -> String {
         // Lateness and drops follow from the other reasons.
         let other: Vec<_> = signals
             .iter()
@@ -483,6 +491,9 @@ impl ClientSignal {
             .map(|signal| signal.describe())
             .collect();
         match other.is_empty() {
+            true if only_some_workers && signals.contains(&Self::Backpressure) => {
+                "only some workers were behind: check what else runs on their CPUs".into()
+            }
             true => "add more cores or nodes".into(),
             false => other.join(", "),
         }

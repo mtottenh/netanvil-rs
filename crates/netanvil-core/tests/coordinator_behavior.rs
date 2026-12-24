@@ -614,3 +614,77 @@ fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
     assert!(summary.contains("SERVER SATURATED"), "{summary}");
     assert!(summary.contains("unfinished at the end"), "{summary}");
 }
+
+/// One of two workers takes none of its requests, or both take only half.
+#[test]
+fn the_summary_names_a_worker_only_if_it_is_worse_than_the_others() {
+    let summary_with = |drops: [u64; 2]| {
+        let stats = TimerStats::new(2);
+        let mut coordinator = Coordinator::new(
+            Box::new(JumpingRate(100.0)),
+            [None, Some(12)].map(worker_without_thread).into(),
+            TimerThreadHandle {
+                command_tx: flume::unbounded().0,
+                thread: None,
+                stats: stats.clone(),
+            },
+            {
+                let (events_tx, events_rx) = flume::unbounded();
+                for _ in 0..3 {
+                    let exit = ThreadExit {
+                        thread: "fake".into(),
+                        error: None,
+                    };
+                    events_tx.send(ThreadEvent::Exited(exit)).unwrap();
+                }
+                events_rx
+            },
+            Instant::now(),
+            Duration::from_millis(10),
+            Duration::from_millis(200),
+        );
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let seen = lines.clone();
+        coordinator.on_progress(move |update| {
+            let line = netanvil_core::ProgressLine::new(update).to_string();
+            seen.borrow_mut().push(line);
+        });
+        for (worker, dropped) in drops.into_iter().enumerate() {
+            stats.count_dispatched(worker, 1000 - dropped, Instant::now());
+            stats.count_drops(worker, dropped, Instant::now());
+        }
+        let result = coordinator.run().unwrap();
+        let line = lines.borrow().join("");
+        assert_eq!(result.saturation.backpressure_drops, drops[0] + drops[1]);
+        (netanvil_core::Report::new(&result).to_string(), line)
+    };
+    let expected = "worker 1 (CPU 12) dropped 900 of its 1000 requests (90.0%)";
+    let (summary, line) = summary_with([0, 900]);
+    assert!(
+        summary.contains(&format!("Behind others: {expected}\n")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("check what else runs on their CPUs"),
+        "{summary}"
+    );
+    assert!(!summary.contains("add more cores"), "{summary}");
+    assert!(line.ends_with(&format!("[{expected}]")), "{line}");
+
+    let (summary, line) = summary_with([450, 450]);
+    assert!(!summary.contains("Behind others"), "{summary}");
+    assert!(summary.contains("add more cores"), "{summary}");
+    assert!(!line.contains("worker"), "{line}");
+}
+
+fn worker_without_thread(cpu: Option<usize>) -> IoWorkerHandle {
+    IoWorkerHandle {
+        metrics_rx: flume::unbounded().1,
+        counts_rx: flume::unbounded().1,
+        recycle_tx: flume::unbounded().0,
+        control_tx: flume::unbounded().0,
+        thread: None,
+        core_id: 0,
+        cpu: cpu.map(netanvil_topology::CpuId),
+    }
+}

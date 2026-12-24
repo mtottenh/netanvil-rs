@@ -47,6 +47,17 @@ impl Recording {
         requests.iter().map(|(time, _)| *time).collect()
     }
 
+    /// All requests seen, as text, sorted.
+    pub fn sorted(&self) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .requests()
+            .iter()
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect();
+        all.sort();
+        all
+    }
+
     /// How many TCP connections were accepted.
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::Relaxed)
@@ -54,12 +65,7 @@ impl Recording {
 
     /// The different requests seen, as text, sorted.
     pub fn distinct(&self) -> Vec<String> {
-        let mut all: Vec<String> = self
-            .requests()
-            .iter()
-            .map(|r| String::from_utf8_lossy(r).into_owned())
-            .collect();
-        all.sort();
+        let mut all = self.sorted();
         all.dedup();
         all
     }
@@ -107,16 +113,23 @@ pub fn tcp_echo() -> Recording {
 /// Answers every request with an empty 200 and records
 /// `METHOD /path HTTP/1.1` followed by a space and the body, if any.
 pub fn http() -> Recording {
-    http_server(false)
+    http_server(false, "")
 }
 
 /// Like [`http`], but records the headers too, except for `host`, as sorted
 /// `name: value` lines in lower case after the request line.
 pub fn http_with_headers() -> Recording {
-    http_server(true)
+    http_server(true, "")
 }
 
-fn http_server(keep_headers: bool) -> Recording {
+/// Like [`http_with_headers`], and every answer carries the header line
+/// `header`, for example `x-session-token: abc`.
+pub fn http_issuing(header: &str) -> Recording {
+    http_server(true, &format!("{header}\r\n"))
+}
+
+fn http_server(keep_headers: bool, answer_headers: &str) -> Recording {
+    let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n{answer_headers}\r\n");
     serve_tcp(loopback(), move |recording, stream| {
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::new(stream);
@@ -151,7 +164,7 @@ fn http_server(keep_headers: bool) -> Recording {
                 line.extend(body);
             }
             recording.record(line);
-            writer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")?;
+            writer.write_all(answer.as_bytes())?;
         }
     })
 }

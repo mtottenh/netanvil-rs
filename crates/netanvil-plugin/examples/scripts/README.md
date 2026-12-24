@@ -11,7 +11,7 @@ netanvil-rs supports these plugin execution modes:
 | **Hybrid** | Lua, once at startup | Static URL patterns, weighted routing |
 | **Lua** | Lua per request | Dynamic logic, conditional paths, state |
 | **Rhai** | Rhai per request | Like Lua, with a syntax like Rust |
-| **WASM** | Rust/C/etc | Maximum performance with full flexibility |
+| **WASM** | Rust, C | Maximum performance with full flexibility |
 | **JavaScript** | V8, in builds with `--features v8` | Like Lua |
 
 See [docs/plugins.md](../../../../docs/plugins.md) for their limits and
@@ -33,6 +33,9 @@ Hybrid mode is HTTP-only. All other plugins work with all protocols.
 
 ## Examples
 
+To write your own first plugin step by step, in Lua or in WASM, follow
+[Write Your First Plugin](../../../../docs/plugins.md#write-your-first-plugin).
+
 ### Getting Started
 
 - **[generator.lua](generator.lua)** — Minimal Lua generator: round-robin URLs with JSON body. Start here to understand the plugin API contract.
@@ -52,7 +55,7 @@ Hybrid mode is HTTP-only. All other plugins work with all protocols.
 
 ### WASM
 
-See [`examples/wasm-plugin/`](../../../../examples/wasm-plugin/) for a Rust-based WASM guest module implementing the binary RequestGenerator protocol.
+See [`examples/wasm-plugin/`](../../../../examples/wasm-plugin/) for a WASM plugin written in Rust.
 
 ## Plugin API
 

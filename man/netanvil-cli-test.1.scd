@@ -32,6 +32,9 @@ For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 	also select the protocol. Without *--url*, the plugin has to return
 	complete HTTP URLs of its own.
 
+	To write a first plugin, in Lua or in WASM, see _docs/plugins.md_ in the
+	source of the program.
+
 *--plugin-type* _TYPE_
 	_hybrid_ (Lua config -> native hot path), _lua_ (Lua per-request,
 	compiled by LuaJIT), _rhai_ (Rhai per-request), _wasm_ (WASM per-request), _js_ (V8 JavaScript; requires *v8* feature),

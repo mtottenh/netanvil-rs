@@ -205,6 +205,7 @@ share of the load, and the test is reported as failed together with its result.
 - [Architecture](docs/architecture.md) — system design, crate structure, and
   extension points
 - [Plugins](docs/plugins.md) — Lua, Rhai, WASM and JavaScript plugin system
+- [Write your first plugin](docs/plugins.md#write-your-first-plugin) — step by step, in Lua and in WASM
 
 ## License
 

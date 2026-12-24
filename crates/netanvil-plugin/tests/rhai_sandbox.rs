@@ -294,18 +294,19 @@ fn normal_use_never_runs_out_of_memory() {
 /// Dropping, copying and comparing nested values must not overflow the stack.
 #[test]
 fn nesting_is_harmless() {
-    // Far more than fits on the stack of a thread.
+    // More than fits on the stack of a thread. Rhai copies the value each time, so
+    // the time grows with the square of the depth.
     for wrap in ["[a]", "#{ a: a }"] {
         let script = format!(
             "let a = #{{}};
-            for i in 0..4000 {{ a = {wrap}; }}
+            for i in 0..3000 {{ a = {wrap}; }}
             let b = a;
             let same = a == b && [a].contains(b);
             print(a);
             debug(a);
             switch a {{ 1 => 1 }}
             #{{ a: a }}.to_json();
-            #{{ url: `${{same}} ${{a.to_string().len() > 8000}}` }}"
+            #{{ url: `${{same}} ${{a.to_string().len() > 6000}}` }}"
         );
         assert_eq!(run(&script).unwrap(), "true true");
     }

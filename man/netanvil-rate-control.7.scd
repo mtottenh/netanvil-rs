@@ -236,7 +236,7 @@ Requests that the target turned down, with an error or by refusing the
 connection, are not counted as long as they are at most half of all requests. How
 many of them are acceptable is up to an error rate constraint, so add one if the
 target sheds load that way. If more than half of all requests fail, every latency
-limit is exceeded.
+limit is exceeded. With few requests per window, it takes several to tell.
 
 ## Setpoint constraints
 

@@ -90,12 +90,8 @@ mod tests {
         let budgets = || (connection_budget(4), socket_budget(4, None));
         let before = budgets();
         let pinned = std::thread::spawn(move || {
-            // SAFETY: a zeroed set is valid, and the pointer is to it.
-            unsafe {
-                let mut one: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_SET(libc::sched_getcpu() as usize, &mut one);
-                assert_eq!(libc::sched_setaffinity(0, size_of_val(&one), &one), 0);
-            }
+            let cpu = netanvil_topology::current_cpu().unwrap();
+            netanvil_topology::pin_current_thread(cpu).unwrap();
             budgets()
         });
         assert_eq!(pinned.join().unwrap(), before);

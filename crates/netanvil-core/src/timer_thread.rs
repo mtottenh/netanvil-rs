@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::breaks::Breaks;
 use crate::command::{ScheduledRequest, TimerCommand, WorkerControl};
 use crate::scheduler::is_valid_rate;
 use netanvil_types::{NextRequest, RequestScheduler};
@@ -236,18 +237,22 @@ pub fn timer_loop(
     cmd_rx: flume::Receiver<TimerCommand>,
     stats: TimerStats,
 ) {
-    timer_loop_with_permit(schedulers, workers, cmd_rx, stats, None);
+    timer_loop_with_permit(schedulers, workers, cmd_rx, stats, None, Breaks::none());
 }
 
 /// Like [`timer_loop`], but only sends what the permit allows, and ends when it
 /// has expired. Requests that are overdue by then count as dropped. Those that
 /// are due while the allowed number is used up do not.
+///
+/// A thread with real-time priority needs `breaks`, or the kernel stops it now
+/// and then for much longer.
 pub fn timer_loop_with_permit(
     schedulers: Vec<Box<dyn RequestScheduler>>,
     workers: Vec<WorkerLink>,
     cmd_rx: flume::Receiver<TimerCommand>,
     stats: TimerStats,
     permit: Option<SendPermit>,
+    breaks: Breaks,
 ) {
     assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
     tracing::info!(num_workers = workers.len(), "timer thread starting");
@@ -259,6 +264,7 @@ pub fn timer_loop_with_permit(
         rate_per_worker: None,
         stats,
         permit,
+        breaks,
     };
     let end = timer.run(&cmd_rx);
 
@@ -303,6 +309,7 @@ struct Timer {
     rate_per_worker: Option<f64>,
     stats: TimerStats,
     permit: Option<SendPermit>,
+    breaks: Breaks,
 }
 
 impl Timer {
@@ -396,47 +403,40 @@ impl Timer {
         }
     }
 
-    /// Carry out all commands that are waiting. Of several rates, only the last
-    /// one ever applies: catching up for each of them would delay the others.
+    /// Carry out all commands that are waiting, in their order: a rate that was
+    /// set before the stop has scheduled requests. Together, rate changes get as
+    /// much time to catch up as one of them, or they would delay the others.
     fn handle_commands(&mut self, commands: impl Iterator<Item = TimerCommand>) -> Option<End> {
-        let mut rate = None;
+        let mut rate_deadline = None;
         for command in commands {
-            match command {
-                TimerCommand::UpdateRate(rps) => rate = Some(rps),
-                command => {
-                    if let Some(end) = self.handle_command(command) {
-                        return Some(end);
-                    }
-                }
+            let rate_deadline =
+                *rate_deadline.get_or_insert_with(|| Instant::now() + RATE_FLUSH_TIMEOUT);
+            if let Some(end) = self.handle_command(command, rate_deadline) {
+                return Some(end);
             }
-        }
-        if let Some(rps) = rate {
-            self.update_rate(rps);
         }
         None
     }
 
-    fn update_rate(&mut self, rps: f64) {
+    /// Change the rate as of `at`. What was due before follows from the old one.
+    fn update_rate(&mut self, rps: f64, at: Instant, deadline: Instant) {
         let per_worker = rps / self.schedulers.len() as f64;
         tracing::debug!(total_rps = rps, per_worker, "rate update received");
-        let now = Instant::now();
         if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
-            // What is overdue was scheduled at the old rate. Computed at the new
-            // one, its number would be different.
-            self.flush_overdue(now, RATE_FLUSH_TIMEOUT);
+            self.flush_overdue(at, deadline);
             self.rate_per_worker = Some(per_worker);
         }
         for s in &mut self.schedulers {
-            s.update_rate(per_worker, now);
+            s.update_rate(per_worker, at);
         }
         // Pending events have moved.
         self.rebuild_heap();
     }
 
-    fn handle_command(&mut self, cmd: TimerCommand) -> Option<End> {
+    fn handle_command(&mut self, cmd: TimerCommand, rate_deadline: Instant) -> Option<End> {
         match cmd {
-            TimerCommand::UpdateRate(rps) => {
-                self.update_rate(rps);
+            TimerCommand::UpdateRate { rps, at } => {
+                self.update_rate(rps, at, rate_deadline);
                 None
             }
             TimerCommand::UpdateTargets(targets) => {
@@ -453,19 +453,19 @@ impl Timer {
                 None
             }
             TimerCommand::Stop => {
-                self.flush_overdue(Instant::now(), STOP_FLUSH_TIMEOUT);
+                let now = Instant::now();
+                self.flush_overdue(now, now + STOP_FLUSH_TIMEOUT);
                 Some(End::Stopped)
             }
             TimerCommand::Abort => Some(End::Aborted),
         }
     }
 
-    /// Dispatch everything that was due before `now`. What cannot be dispatched
-    /// within `timeout` is counted as dropped.
-    fn flush_overdue(&mut self, now: Instant, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+    /// Dispatch everything that was due before `until`. What cannot be dispatched
+    /// before the deadline is counted as dropped.
+    fn flush_overdue(&mut self, until: Instant, deadline: Instant) {
         while let Some(&Reverse((t, _))) = self.heap.peek() {
-            if t >= now {
+            if t >= until {
                 return;
             }
             if Instant::now() >= deadline || self.has_expired() {
@@ -473,7 +473,7 @@ impl Timer {
             }
             self.dispatch_next();
         }
-        self.drop_overdue(now);
+        self.drop_overdue(until);
     }
 
     fn drop_overdue(&mut self, now: Instant) {
@@ -503,6 +503,12 @@ impl Timer {
 
     /// Send the event at the top of the heap and schedule its successor.
     fn dispatch_next(&mut self) {
+        self.dispatch_top();
+        // Now, because this is when the next one is furthest away.
+        self.breaks.take_if_due();
+    }
+
+    fn dispatch_top(&mut self) {
         let Some(Reverse((_, id))) = self.heap.pop() else {
             return;
         };

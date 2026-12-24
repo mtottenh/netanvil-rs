@@ -179,6 +179,7 @@ fn warmup_reaches_the_controller_but_not_the_results() {
     fake.coordinator.warmup_duration(Duration::from_millis(50));
     let mut warmup = snapshot(7);
     warmup.warmup = true;
+    warmup.last_start = Some(Instant::now() + Duration::from_secs(1));
     fake.metrics_tx.send(warmup.clone()).unwrap();
     fake.metrics_tx.send(snapshot(5)).unwrap();
     fake.coordinator.tick();
@@ -245,7 +246,7 @@ fn invalid_external_rates_are_ignored() {
     assert_eq!(fake.coordinator.tick().target_rps, 1000.0);
     let rates: Vec<_> = fake.command_rx.drain().collect();
     assert!(
-        matches!(rates[..], [TimerCommand::UpdateRate(1000.0)]),
+        matches!(rates[..], [TimerCommand::UpdateRate { rps, .. }] if rps == 1000.0),
         "{rates:?}"
     );
 
@@ -303,6 +304,32 @@ fn drops_during_the_warmup_are_not_in_the_result() {
     let result = fake.coordinator.run().unwrap();
     later.join().unwrap();
     assert_eq!(result.saturation.backpressure_drops, 3);
+}
+
+/// A backlog that is sent after the end belongs to the test. The usual delay of
+/// a request does not make a test longer, or no rate would ever be reached.
+#[test]
+fn the_time_of_a_test_includes_requests_that_were_sent_late() {
+    let planned = Duration::from_millis(100);
+    let duration_with = |last_start: Instant, fake: &mut Fake| {
+        let mut report = snapshot(5);
+        report.last_start = Some(last_start);
+        fake.metrics_tx.send(report).unwrap();
+        // One that was not late.
+        fake.metrics_tx.send(snapshot(5)).unwrap();
+        fake.thread_exits(None);
+        fake.thread_exits(None);
+        fake.coordinator.run().unwrap().duration
+    };
+    let before = Instant::now();
+    let mut on_time = fake(planned);
+    let last = before + planned + Duration::from_micros(50);
+    assert_eq!(duration_with(last, &mut on_time), planned);
+
+    let mut late = fake(planned);
+    let delay = Duration::from_millis(150);
+    let duration = duration_with(Instant::now() + delay, &mut late);
+    assert!((delay..2 * delay).contains(&duration), "{duration:?}");
 }
 
 #[test]

@@ -308,7 +308,8 @@ pub struct TestOutcome {
 /// Exact totals of a test on one agent, without the warmup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeResult {
-    /// How long requests were being sent.
+    /// How long requests were being sent. If the agent had used up all that it
+    /// was allowed to send, until the next one would have been due.
     pub duration_secs: f64,
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.

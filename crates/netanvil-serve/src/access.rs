@@ -63,14 +63,14 @@ pub struct Credentials {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Rules {
     pub port: Port,
-    /// Nothing but this, whoever they are.
-    pub only_metrics: bool,
+    /// If this is there, nobody can do anything else.
+    pub only: Option<Permission>,
 }
 
 impl Rules {
     fn permissions(self, kind: Kind) -> impl Iterator<Item = Permission> {
         let all = self.port.permissions(kind).iter().copied();
-        all.filter(move |p| !self.only_metrics || *p == Permission::ReadMetrics)
+        all.filter(move |p| self.only.is_none_or(|only| *p == only))
     }
 
     /// Who a client with this certificate is. A CA that the service trusts has
@@ -106,8 +106,12 @@ impl Rules {
             [one] => format!("To ask for one: netanvil-cli certs request --as {one}"),
             _ => "To ask for one: netanvil-cli certs request --as KIND".into(),
         };
+        let what = match needed {
+            Some(needed) => format!("to {} you need", needed.what_for()),
+            None => "this needs".into(),
+        };
         format!(
-            "this needs a certificate of kind {}, and yours is of kind {} ({}). {advice}",
+            "{what} a certificate of kind {}, and yours is of kind {} ({}). {advice}",
             kinds.join(" or "),
             mark.kind,
             mark.name
@@ -200,10 +204,7 @@ mod tests {
         let mark = format!("netanvil:{kind}:x");
         let certificate = ca.client(&[&mark]).0;
         PORTS.map(|port| {
-            let rules = Rules {
-                port,
-                only_metrics: false,
-            };
+            let rules = Rules { port, only: None };
             rules.caller(Some(certificate.as_ref())).permissions
         })
     }
@@ -243,7 +244,7 @@ mod tests {
             for kind in Kind::ALL {
                 let rules = Rules {
                     port,
-                    only_metrics: true,
+                    only: Some(Permission::ReadMetrics),
                 };
                 let certificate = ca.client(&[&format!("netanvil:{kind}:x")]).0;
                 let caller = rules.caller(Some(certificate.as_ref()));
@@ -263,45 +264,45 @@ mod tests {
     #[test]
     fn a_refusal_says_whose_certificate_would_do() {
         let ca = Ca::new();
-        let refusal = |port, only_metrics, mark: &str, needed| {
-            let rules = Rules { port, only_metrics };
+        let refusal = |port, only, mark: &str, needed| {
+            let rules = Rules { port, only };
             let certificate = ca.client(&[mark]).0;
             rules.refusal(&rules.caller(Some(certificate.as_ref())), needed)
         };
         let see = Some(Permission::ReadMetrics);
         for (said, expected) in [
             (
-                refusal(Port::Agent, false, "netanvil:operator:ann", None),
-                "kind leader or metrics, and yours is of kind operator (ann). People use agents \
-                 through a leader",
+                refusal(Port::Agent, None, "netanvil:operator:ann", None),
+                "this needs a certificate of kind leader or metrics, and yours is of kind operator \
+                 (ann). People use agents through a leader",
             ),
             (
-                refusal(Port::Agent, false, "netanvil:leader:l1", see),
-                "kind metrics, and yours is of kind leader (l1). To ask for one: netanvil-cli \
-                 certs request --as metrics",
+                refusal(Port::Agent, None, "netanvil:leader:l1", see),
+                "to read metrics you need a certificate of kind metrics, and yours is of kind \
+                 leader (l1). To ask for one: netanvil-cli certs request --as metrics",
             ),
             (
-                refusal(Port::Agent, true, "netanvil:leader:l1", None),
-                "kind metrics, and yours is of kind leader (l1). To ask for one: netanvil-cli \
-                 certs request --as metrics",
+                refusal(Port::Agent, see, "netanvil:leader:l1", None),
+                "this needs a certificate of kind metrics, and yours is of kind leader (l1). To \
+                 ask for one: netanvil-cli certs request --as metrics",
             ),
             (
-                refusal(Port::Test, false, "netanvil:leader:l1", None),
-                "kind metrics or signal or operator, and yours is of kind leader (l1). To ask for \
-                 one: netanvil-cli certs request --as KIND",
+                refusal(Port::Test, None, "netanvil:leader:l1", None),
+                "this needs a certificate of kind metrics or signal or operator, and yours is of \
+                 kind leader (l1). To ask for one: netanvil-cli certs request --as KIND",
             ),
             (
                 refusal(
                     Port::LeaderServer,
-                    false,
+                    None,
                     "netanvil:metrics:p1",
                     Some(Permission::SubmitTest),
                 ),
-                "kind operator, and yours is of kind metrics (p1). To ask for one: netanvil-cli \
-                 certs request --as operator",
+                "to submit tests and plugins you need a certificate of kind operator, and yours is \
+                 of kind metrics (p1). To ask for one: netanvil-cli certs request --as operator",
             ),
         ] {
-            assert_eq!(said, format!("this needs a certificate of {expected}"));
+            assert_eq!(said, expected);
         }
     }
 }

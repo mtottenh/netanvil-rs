@@ -597,17 +597,35 @@ const METRICS_ROUTES: &Table = &[
     ("GET", "/metrics/prometheus", "ReadMetrics"),
 ];
 
-/// Who has which permission, where such a certificate counts.
-const PERMISSIONS: &[(&str, &[&str])] = &[
+/// Who has which permission, where such a certificate counts, and with which words all
+/// others are refused.
+const PERMISSIONS: &[(&str, &[&str], &str)] = &[
     (
         "ReadMetrics",
         &["metrics", "viewer", "submitter", "operator"],
+        "to read metrics you need",
     ),
-    ("ReadTests", &["viewer", "submitter", "operator"]),
-    ("PushSignal", &["signal", "operator"]),
-    ("SubmitTest", &["submitter", "operator"]),
-    ("ControlAnyTest", &["operator"]),
-    ("DriveAgent", &["leader"]),
+    (
+        "ReadTests",
+        &["viewer", "submitter", "operator"],
+        "to see all tests and everything in them you need",
+    ),
+    (
+        "PushSignal",
+        &["signal", "operator"],
+        "to send signals that change the rate of a test you need",
+    ),
+    (
+        "SubmitTest",
+        &["submitter", "operator"],
+        "to submit tests and plugins you need",
+    ),
+    (
+        "ControlAnyTest",
+        &["operator"],
+        "to change and stop all tests you need",
+    ),
+    ("DriveAgent", &["leader"], "to control every agent you need"),
 ];
 
 /// Whose certificates count at an agent, at a test, and at a leader with an API.
@@ -617,8 +635,13 @@ const AT_A_TEST: &[&str] = &["metrics", "signal", "operator"];
 const AT_A_LEADER: &[&str] = &["metrics", "signal", "operator"];
 
 fn has(kind: &str, permission: &str) -> bool {
-    let who = PERMISSIONS.iter().find(|(p, _)| *p == permission);
-    who.unwrap().1.contains(&kind)
+    let entry = PERMISSIONS.iter().find(|(p, _, _)| *p == permission);
+    entry.unwrap().1.contains(&kind)
+}
+
+fn refusal(permission: &str) -> &'static str {
+    let entry = PERMISSIONS.iter().find(|(p, _, _)| *p == permission);
+    entry.unwrap().2
 }
 
 #[test]
@@ -631,8 +654,8 @@ fn every_kind_of_client_has_its_permissions() {
             .collect();
         let mut expected: Vec<_> = PERMISSIONS
             .iter()
-            .filter(|(permission, _)| has(kind.as_str(), permission))
-            .map(|(permission, _)| permission.to_string())
+            .filter(|(permission, _, _)| has(kind.as_str(), permission))
+            .map(|(permission, _, _)| permission.to_string())
             .collect();
         known.sort();
         expected.sort();
@@ -734,15 +757,15 @@ fn all_ports() -> (Vec<Port>, impl Sized) {
     (ports, (dir, agent, daemon, test, other, leader))
 }
 
-/// The status of the answer to an empty object, or to nothing.
-fn ask(client: &Client, addr: &str, method: &str, path: &str) -> u16 {
-    let method: reqwest::Method = method.parse().unwrap();
-    let has_body = method != "GET" && method != "DELETE";
-    let mut request = client.request(method, url(addr, path));
+/// The status and the text of the answer to an empty object, or to nothing.
+fn ask(client: &Client, addr: &str, method: &str, path: &str) -> (u16, String) {
+    let has_body = !["GET", "HEAD", "DELETE"].contains(&method);
+    let mut request = client.request(method.parse().unwrap(), url(addr, path));
     if has_body {
         request = request.json(&json!({}));
     }
-    request.send().unwrap().status().as_u16()
+    let answer = request.send().unwrap();
+    (answer.status().as_u16(), answer.text().unwrap())
 }
 
 #[test]
@@ -770,11 +793,14 @@ fn every_route_needs_its_permission() {
             for (method, path, status) in absent {
                 let expected = if is_somebody { status } else { 403 };
                 let what = format!("{}: {method} {path} as {kind}", port.name);
-                assert_eq!(ask(method, path), expected, "{what}");
+                assert_eq!(ask(method, path).0, expected, "{what}");
             }
             for &(method, path, needed) in port.routes {
-                let status = ask(method, path);
-                let what = format!("{}: {method} {path} as {kind}: {status}", port.name);
+                let (status, text) = ask(method, path);
+                let what = format!("{}: {method} {path} as {kind}: {status} {text}", port.name);
+                if method == "GET" {
+                    assert_eq!(ask("HEAD", path), (status, String::new()), "HEAD, {what}");
+                }
                 match may(needed) {
                     // The route itself has answered.
                     true => {
@@ -782,7 +808,10 @@ fn every_route_needs_its_permission() {
                         assert!(!matches!(status, 401 | 403 | 405), "{what}");
                         assert!(status != 404 || has_no_test, "{what}");
                     }
-                    false => assert_eq!(status, 403, "{what}"),
+                    false => {
+                        assert_eq!(status, 403, "{what}");
+                        assert!(text.contains(refusal(needed)), "{what}");
+                    }
                 }
             }
             // Nor does a port for metrics have anything else.
@@ -790,7 +819,7 @@ fn every_route_needs_its_permission() {
                 let all = [AGENT_ROUTES, LEADER_ROUTES, TEST_ROUTES].concat();
                 for (method, path, _) in all {
                     if !path.starts_with("/metrics") {
-                        let status = ask(method, path);
+                        let (status, _) = ask(method, path);
                         assert_eq!(status, 404, "{}: {method} {path}", port.name);
                     }
                 }

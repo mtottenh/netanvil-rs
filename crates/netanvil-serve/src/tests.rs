@@ -1,7 +1,8 @@
 //! Whole services, reached over the network by clients with certificates.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,9 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, Stream
 use tower::ServiceExt;
 
 use crate::access::Rules;
-use crate::guard::{require, Guard};
-use crate::limits::Limits;
-use crate::{Access, Permission, Port, Routes, Service, MAX_BODY_BYTES};
+use crate::guard::{require, Guard, Peer};
+use crate::limits::{Connections, Limits};
+use crate::{Access, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES};
 
 const JSON: &str = "Content-Type: application/json\r\n";
 
@@ -247,6 +248,80 @@ fn everything_needs_its_permission() {
         assert_eq!(status(METRICS), metrics, "{request}");
         assert_eq!(status(SIGNAL), signal, "{request}");
         assert_eq!(status(OPERATOR), operator, "{request}");
+    }
+}
+
+/// An operator has nearly all permissions. So this is about clients with just one.
+#[test]
+fn a_route_needs_the_permission_that_it_names_and_no_other() {
+    let guard = Arc::new(bind(Port::LeaderServer).guard);
+    let router = routes().into_router(guard.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let connections = Connections::default();
+    let slot = connections.admit(IpAddr::V4(Ipv4Addr::LOCALHOST), &guard.limits);
+    let list = routes().list();
+    let mut tried = HashSet::new();
+    for (port, kind) in [
+        (Port::LeaderServer, Kind::Operator),
+        (Port::Agent, Kind::Leader),
+    ] {
+        let certificate = CA.client(&[&format!("netanvil:{kind}:x")]).0;
+        for &permission in kind.permissions() {
+            tried.insert(permission);
+            let only = Some(permission);
+            let caller = Rules { port, only }.caller(Some(certificate.as_ref()));
+            let peer = Peer {
+                caller: caller.into(),
+                place: slot.place.clone(),
+            };
+            for route in &list {
+                let request = Request::builder()
+                    .method(&route.method)
+                    .uri(route.path)
+                    .header("Host", "x")
+                    .extension(peer.clone())
+                    .body(Body::empty());
+                let answer = router.clone().oneshot(request.unwrap());
+                let status = runtime.block_on(answer).unwrap().status();
+                let expected = match permission == route.permission {
+                    true => 200,
+                    false => 403,
+                };
+                assert_eq!(status, expected, "{route:?} with {permission:?}");
+            }
+        }
+    }
+    let all = Kind::ALL.iter().flat_map(|kind| kind.permissions());
+    assert_eq!(tried, all.copied().collect());
+    assert_eq!(tried, list.iter().map(|route| route.permission).collect());
+}
+
+/// Which permissions that are is written down beside `Port`.
+#[test]
+fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
+    for port in [Port::Agent, Port::Test, Port::LeaderServer] {
+        let addr = start(bind(port), |_| ());
+        for kind in Kind::ALL {
+            for route in routes().list() {
+                if route.path == "/metrics/long" {
+                    continue;
+                }
+                let request = format!("{} {}", route.method, route.path);
+                let head = format!("{request} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+                let answer = exchange(addr, kind.as_str(), &head);
+                let what = format!("{port:?}: {request} as {kind}: {answer}");
+                if port.permissions(*kind).contains(&route.permission) {
+                    assert!(answer.starts_with("HTTP/1.1 200 "), "{what}");
+                } else {
+                    assert!(answer.starts_with("HTTP/1.1 403 "), "{what}");
+                    let needed = format!("to {} you need", route.permission.what_for());
+                    assert!(answer.contains(&needed), "{what}");
+                }
+            }
+        }
     }
 }
 
@@ -597,8 +672,8 @@ fn nobody_can_occupy_a_service_without_a_certificate_that_counts() {
 }
 
 /// A service with only a few places for connections.
-fn small_service() -> SocketAddr {
-    start(bind(Port::LeaderServer), |s| {
+fn small_service(port: Port) -> SocketAddr {
+    start(bind(port), |s| {
         s.guard.limits.unproven_connections = 8;
         s.guard.limits.connections = 2;
     })
@@ -619,7 +694,7 @@ fn is_closed(stream: &TcpStream) -> bool {
 fn unfinished_handshakes_do_not_keep_others_out() {
     let see = "GET /see HTTP/1.1\r\nHost: x\r\n\r\n";
     for (kind, stays) in [(OPERATOR, true), (LEADER, false)] {
-        let addr = small_service();
+        let addr = small_service(Port::LeaderServer);
         let mut first = connect(addr, Some(kind));
         while first.conn.is_handshaking() {
             first.conn.complete_io(&mut first.sock).unwrap();
@@ -653,7 +728,7 @@ fn unfinished_handshakes_do_not_keep_others_out() {
 
 #[test]
 fn whoever_finds_no_place_is_told_so() {
-    let addr = small_service();
+    let addr = small_service(Port::LeaderServer);
     let see = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
     let mut metrics = connect(addr, Some(METRICS));
     let mut first = connect(addr, Some(OPERATOR));
@@ -675,6 +750,32 @@ fn whoever_finds_no_place_is_told_so() {
         assert!(started.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The same certificate may be worth a lot elsewhere.
+#[test]
+fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
+    let addr = small_service(Port::Agent);
+    let see = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut metrics = [METRICS; 2].map(|kind| connect(addr, Some(kind)));
+    let mut answers = |expected: usize| {
+        let answers = metrics.iter_mut().filter_map(|stream| ask(stream, see));
+        let answers: Vec<_> = answers.collect();
+        assert_eq!(answers.len(), expected);
+        assert!(answers.iter().all(|answer| answer.contains(" 200 ")));
+    };
+    answers(2);
+    // There is no other place, and an operator would get one of these if it counted
+    // here: it can do more than look.
+    for kind in [OPERATOR, SIGNAL, "submitter", "viewer", NOBODY] {
+        let answer = ask(&mut connect(addr, Some(kind)), see).unwrap();
+        assert!(answer.contains(" 403 "), "{kind}: {answer}");
+    }
+    answers(2);
+    let drive = "POST /drive HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut leader = connect(addr, Some(LEADER));
+    assert!(ask(&mut leader, drive).unwrap().contains(" 200 "));
+    answers(1);
 }
 
 /// It is told so before its request is complete, so that nothing has to be kept.
@@ -718,7 +819,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
     let guard = Guard {
         rules: Rules {
             port: Port::LeaderServer,
-            only_metrics: false,
+            only: None,
         },
         allowed_hosts: Vec::new(),
         limits: Limits::default(),

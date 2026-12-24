@@ -129,10 +129,9 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.0.iter().map(|(route, _)| route.clone()).collect()
     }
 
-    /// Without everything that needs more than the permission to read metrics.
-    fn only_metrics(mut self) -> Self {
-        self.0
-            .retain(|(route, _)| route.permission == Permission::ReadMetrics);
+    /// Without everything that needs another permission.
+    fn only(mut self, permission: Permission) -> Self {
+        self.0.retain(|(route, _)| route.permission == permission);
         self
     }
 
@@ -146,7 +145,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 }
 
 impl Routes {
-    fn into_router(self, guard: Arc<Guard>) -> Router {
+    pub(crate) fn into_router(self, guard: Arc<Guard>) -> Router {
         let mut router = Router::new();
         for (route, handler) in self.0 {
             let needed = (guard.clone(), route.permission);
@@ -180,18 +179,14 @@ impl Service {
     /// Listen on an address, given as `port` or `address:port`. A port alone means
     /// all interfaces.
     pub fn bind(port: Port, address: &str, access: Access) -> io::Result<Self> {
-        let rules = Rules {
-            port,
-            only_metrics: false,
-        };
-        Self::with_rules(rules, address, access)
+        Self::with_rules(Rules { port, only: None }, address, access)
     }
 
     /// The same for a service that has nothing but metrics.
     pub fn bind_metrics(port: Port, address: &str, access: Access) -> io::Result<Self> {
         let rules = Rules {
             port,
-            only_metrics: true,
+            only: Some(Permission::ReadMetrics),
         };
         Self::with_rules(rules, address, access)
     }
@@ -215,9 +210,9 @@ impl Service {
     /// Answer requests. Has to be called in a tokio runtime, and only returns if
     /// it cannot start. A service for metrics has only those among `routes`.
     pub async fn serve(self, routes: Routes) -> io::Result<()> {
-        let routes = match self.guard.rules.only_metrics {
-            true => routes.only_metrics(),
-            false => routes,
+        let routes = match self.guard.rules.only {
+            Some(permission) => routes.only(permission),
+            None => routes,
         };
         let listener = TcpListener::from_std(self.listener)?;
         let guard = Arc::new(self.guard);

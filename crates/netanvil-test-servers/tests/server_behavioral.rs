@@ -959,7 +959,15 @@ fn test_udp_connected_throughput() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(OVERLOAD_TIMEOUT),
+        // A client that is out of sockets gives up on replies that are slow to
+        // come. Here each request waits for its reply as long as it takes.
+        |_| {
+            UdpExecutor::with_config(netanvil_udp::UdpConfig {
+                request_timeout: OVERLOAD_TIMEOUT,
+                loss_timeout: OVERLOAD_TIMEOUT,
+                ..Default::default()
+            })
+        },
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),

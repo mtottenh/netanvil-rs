@@ -16,7 +16,8 @@
 //!
 //! let anchor = TimeAnchor::now();
 //! // Creates a file for each of 4 cores.
-//! let factory = schema.into_factory("/tmp/events".into(), anchor, 4)?;
+//! let (factory, files) = schema.into_factory("/tmp/events".into(), anchor, 4)?;
+//! files.keep(); // once the test starts
 //!
 //! // Per core:
 //! let recorder = factory(0); // core 0
@@ -29,5 +30,5 @@ pub mod writer;
 
 pub use anchor::TimeAnchor;
 pub use recorder::{existing_log, ArrowEventRecorder};
-pub use schema::{EventRecorderFactory, EventSchema, EventSchemaBuilder};
+pub use schema::{EventRecorderFactory, EventSchema, EventSchemaBuilder, LogFiles};
 pub use writer::EventWriter;

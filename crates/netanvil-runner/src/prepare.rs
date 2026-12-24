@@ -8,7 +8,7 @@ use http::HeaderName;
 use netanvil_core::placement::CoreLayout;
 use netanvil_core::{
     EventRecorderFactory, GenericGeneratorFactory, GenericTestBuilder, GenericTransformerFactory,
-    HealthCounters, LayoutCallback, TestResult,
+    HealthCounters, KeepEventRecords, LayoutCallback, TestResult,
 };
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
 use netanvil_plugin::PluginSpec;
@@ -440,7 +440,7 @@ fn event_log(
     protocol: Protocol,
     error_status_threshold: u16,
     cores: usize,
-) -> Result<EventRecorderFactory> {
+) -> Result<(EventRecorderFactory, KeepEventRecords)> {
     netanvil_events::EventSchemaBuilder::new(protocol.name())
         .with_errors(error_status_threshold)
         .with_all()
@@ -451,6 +451,10 @@ fn event_log(
             netanvil_events::TimeAnchor::now(),
             cores,
         )
+        .map(|(factory, files)| {
+            let keep: KeepEventRecords = Box::new(move || files.keep());
+            (factory, keep)
+        })
         .map_err(|e| {
             // Another test may have been faster.
             let has_a_log = prepare_log_dir(&log.output_dir).err();

@@ -6,7 +6,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::{DataType, Field, Schema};
 
@@ -66,59 +66,58 @@ impl EventSchema {
     /// thread.
     ///
     /// All files are created here, so that a test that cannot have them all
-    /// ends before it starts and leaves none behind.
+    /// ends before it starts and leaves none behind. The same holds for one
+    /// that does not start for another reason: the files are removed again
+    /// unless [`LogFiles::keep`] is called.
     pub fn into_factory(
         self,
         output_dir: String,
         anchor: TimeAnchor,
         cores: usize,
-    ) -> std::io::Result<EventRecorderFactory> {
+    ) -> std::io::Result<(EventRecorderFactory, LogFiles)> {
         let schema = Arc::new(self);
-        let files = LogFiles::create(Path::new(&output_dir), cores)?;
-        // Not in the workers, whose CPU and priority it would inherit.
-        let writer = EventWriter::spawn()?;
-        Ok(Box::new(move |core_id| {
-            let file = files.take(core_id);
-            Box::new(
-                ArrowEventRecorder::with_disk(core_id, &schema, Box::new(file), anchor, &writer)
-                    .unwrap_or_else(|e| panic!("create event recorder for core {core_id}: {e}")),
-            ) as Box<dyn netanvil_types::EventRecorder>
-        }))
-    }
-}
-
-/// The files of the workers, until their recorders take them. Those that none
-/// has taken are removed again.
-struct LogFiles(Mutex<Vec<(PathBuf, Option<File>)>>);
-
-impl LogFiles {
-    fn create(dir: &Path, cores: usize) -> std::io::Result<Self> {
+        let dir = Path::new(&output_dir);
         std::fs::create_dir_all(dir)?;
-        let files = Self(Mutex::default());
+        let mut created = LogFiles(Vec::new());
+        let mut files = Vec::new();
         for core_id in 0..cores {
             let path = dir.join(file_name(core_id));
             let file = File::create_new(&path)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-            files.0.lock().unwrap().push((path, Some(file)));
+            created.0.push(path);
+            files.push(Some(file));
         }
-        Ok(files)
+        // Not in the workers, whose CPU and priority it would inherit.
+        let writer = EventWriter::spawn()?;
+        let files = Mutex::new(files);
+        let factory = Box::new(move |core_id: usize| {
+            let file = files.lock().unwrap()[core_id].take();
+            let file = file.expect("one recorder for each core");
+            Box::new(
+                ArrowEventRecorder::with_disk(core_id, &schema, Box::new(file), anchor, &writer)
+                    .unwrap_or_else(|e| panic!("create event recorder for core {core_id}: {e}")),
+            ) as Box<dyn netanvil_types::EventRecorder>
+        });
+        Ok((factory, created))
     }
+}
 
-    fn take(&self, core_id: usize) -> File {
-        let file = self.0.lock().unwrap()[core_id].1.take();
-        file.expect("one recorder for each core")
+/// The files that were created for a log. Dropping this removes them.
+#[must_use = "the files are removed when this is dropped"]
+pub struct LogFiles(Vec<PathBuf>);
+
+impl LogFiles {
+    /// The test has started: the files stay, whatever becomes of it.
+    pub fn keep(mut self) {
+        self.0.clear();
     }
 }
 
 impl Drop for LogFiles {
     fn drop(&mut self) {
-        // Also after a panic while the lock was held.
-        let files = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for (path, file) in files {
-            if file.is_some() {
-                if let Err(e) = std::fs::remove_file(&*path) {
-                    tracing::warn!("cannot remove the unused {}: {e}", path.display());
-                }
+        for path in &self.0 {
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!("cannot remove the unused {}: {e}", path.display());
             }
         }
     }

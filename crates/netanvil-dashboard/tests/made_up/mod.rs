@@ -135,21 +135,8 @@ fn blend(parts: &[(Quantiles, f64)], share: f64) -> Option<f64> {
 
 /// The figures of a whole from those of its parts.
 fn combine(parts: &[&Figures], asked: Option<f64>) -> Figures {
-    let known: Vec<_> = parts.iter().filter(|f| f.done.is_some()).collect();
-    if known.is_empty() {
-        return Figures {
-            asked,
-            ..Default::default()
-        };
-    }
-    let sum = |of: fn(&Figures) -> Option<f64>| known.iter().map(|f| of(f)).sum::<Option<f64>>();
-    let done = sum(|f| f.done).unwrap_or(0.0);
-    let mean = |of: &dyn Fn(&Figures) -> Option<f64>| {
-        let sum: f64 = known.iter().filter_map(|f| Some(of(f)? * f.done?)).sum();
-        (done > 0.0).then(|| rounded(sum / done))
-    };
-    let quantiles = |of: &dyn Fn(&Figures) -> Quantiles| {
-        let points = known.iter().map(|f| (of(f), f.done.unwrap_or(0.0)));
+    let quantiles = |of: fn(&Figures) -> Quantiles| {
+        let points = parts.iter().filter_map(|f| Some((of(f), f.done?)));
         let points: Vec<_> = points.collect();
         Quantiles {
             p50: blend(&points, 0.5),
@@ -157,32 +144,10 @@ fn combine(parts: &[&Figures], asked: Option<f64>) -> Figures {
             p99: blend(&points, 0.99),
         }
     };
-    let delay = |of: fn(&Delays) -> f64| mean(&|f| Some(of(&f.delays?))).unwrap_or(0.0);
-    let longest = known.iter().filter_map(|f| Some(f.delays?.longest));
-    let failed = Kind::ALL.into_iter().map(|kind| {
-        let of = |f: &Figures| f.failed(kind).unwrap_or_default();
-        let failed = Failed {
-            per_sec: rounded(known.iter().map(|f| of(f).per_sec).sum()),
-            total: parts.iter().map(|f| of(f).total).sum(),
-        };
-        (kind, failed)
-    });
+    let (response, service) = (quantiles(|f| f.response), quantiles(|f| f.service));
     Figures {
         asked: asked.map(rounded),
-        sent: sum(|f| f.sent).map(rounded),
-        done: Some(rounded(done)),
-        response: quantiles(&|f| f.response),
-        service: quantiles(&|f| f.service),
-        late: mean(&|f| f.late),
-        delays: (done > 0.0).then(|| Delays {
-            timer: delay(|d| d.timer),
-            worker: delay(|d| d.worker),
-            tasks: delay(|d| d.tasks),
-            longest: longest.fold(0.0, f64::max),
-        }),
-        in_flight: known.iter().map(|f| f.in_flight).sum(),
-        in_flight_limit: known.iter().map(|f| f.in_flight_limit).sum(),
-        failed: Some(failed.collect()),
+        ..Figures::sum(parts, response, service)
     }
 }
 

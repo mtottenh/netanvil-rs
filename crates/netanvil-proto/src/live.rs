@@ -439,8 +439,8 @@ pub struct Measured<'a> {
 /// How many requests were sent: those with an outcome that were, and those that
 /// are in flight now but were not before.
 fn sent(counts: &Counts, before: Option<u64>, now: Option<u64>) -> Option<u64> {
-    let started = counts.requests - counts.not_issued.min(counts.requests);
-    Some((started + now?).saturating_sub(before?))
+    let started = counts.requests.saturating_sub(counts.not_issued);
+    Some(started.saturating_add(now?).saturating_sub(before?))
 }
 
 fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u64)>) -> Failures {
@@ -465,6 +465,22 @@ fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u
         .collect()
 }
 
+/// Response and service times.
+pub fn latencies(window: &MetricsSummary) -> [Quantiles; 2] {
+    [
+        Quantiles {
+            p50: window.latency_p50_ns.map(ms),
+            p90: window.latency_p90_ns.map(ms),
+            p99: window.latency_p99_ns.map(ms),
+        },
+        Quantiles {
+            p50: window.service_time_p50_ns.map(ms),
+            p90: window.service_time_p90_ns.map(ms),
+            p99: window.service_time_p99_ns.map(ms),
+        },
+    ]
+}
+
 impl Figures {
     pub fn new(measured: &Measured) -> Self {
         let (window, saturation) = (measured.window, measured.saturation);
@@ -475,22 +491,15 @@ impl Figures {
             measured.in_flight_before,
             window.in_flight,
         );
+        let [response, service] = latencies(window);
         // Without requests, the engine says zero.
         let had_requests = window.total_requests > 0;
         Self {
             asked: measured.due.and_then(per_sec),
             sent: sent.and_then(|sent| per_sec(sent as f64)),
             done: per_sec(measured.counts.requests as f64),
-            response: Quantiles {
-                p50: window.latency_p50_ns.map(ms),
-                p90: window.latency_p90_ns.map(ms),
-                p99: window.latency_p99_ns.map(ms),
-            },
-            service: Quantiles {
-                p50: window.service_time_p50_ns.map(ms),
-                p90: window.service_time_p90_ns.map(ms),
-                p99: window.service_time_p99_ns.map(ms),
-            },
+            response,
+            service,
             late: had_requests
                 .then_some(saturation.delayed_request_ratio)
                 .and_then(known),
@@ -545,6 +554,84 @@ impl Figures {
             in_flight: window.in_flight,
             in_flight_limit: limit(window.in_flight_capacity),
             failed: Some(failures(secs, counts, window.dropped, None)),
+        }
+    }
+
+    /// The figures of a whole from those of its parts, such as of a test from those of
+    /// its agents. Latencies cannot be added up, so they are given.
+    ///
+    /// A part of which only the totals are known does not send any more.
+    pub fn sum(parts: &[&Self], response: Quantiles, service: Quantiles) -> Self {
+        let known: Vec<_> = parts.iter().filter(|part| part.done.is_some()).collect();
+        let failed = Kind::ALL.into_iter().map(|kind| {
+            let parts = parts.iter().filter_map(|part| part.failed(kind));
+            let failed = parts.fold(Failed::default(), |sum, part| Failed {
+                per_sec: sum.per_sec + part.per_sec,
+                total: sum.total.saturating_add(part.total),
+            });
+            let per_sec = rounded(failed.per_sec);
+            (kind, Failed { per_sec, ..failed })
+        });
+        let failed = failed.filter(|(_, failed)| *failed != Failed::default());
+        let failed = parts
+            .iter()
+            .any(|part| part.failed.is_some())
+            .then(|| failed.collect());
+        if known.is_empty() {
+            return Self {
+                failed,
+                ..Default::default()
+            };
+        }
+        let sum = |of: fn(&Self) -> Option<f64>| {
+            let sum = known.iter().map(|part| of(part)).sum::<Option<f64>>();
+            sum.map(rounded)
+        };
+        let count = |of: fn(&Self) -> Option<u64>| {
+            let mut parts = known.iter().map(|part| of(part));
+            parts.try_fold(0_u64, |sum, part| Some(sum.saturating_add(part?)))
+        };
+        // Each request counts the same, wherever it was sent.
+        let mean = |of: &dyn Fn(&Self) -> Option<f64>| {
+            let parts = known
+                .iter()
+                .filter_map(|part| Some((of(part)?, part.done?)));
+            let (sum, all) = parts.fold((0.0, 0.0), |(sum, all), (value, requests)| {
+                (sum + value * requests, all + requests)
+            });
+            (all > 0.0).then(|| rounded(sum / all))
+        };
+        let delay = |of: fn(&Delays) -> f64| mean(&|part| part.delays.as_ref().map(of));
+        let longest = known.iter().filter_map(|part| Some(part.delays?.longest));
+        Self {
+            asked: sum(|part| part.asked),
+            sent: sum(|part| part.sent),
+            done: sum(|part| part.done),
+            response,
+            service,
+            late: mean(&|part| part.late),
+            delays: longest.reduce(f64::max).map(|longest| Delays {
+                timer: delay(|delays| delays.timer).unwrap_or_default(),
+                worker: delay(|delays| delays.worker).unwrap_or_default(),
+                tasks: delay(|delays| delays.tasks).unwrap_or_default(),
+                longest,
+            }),
+            in_flight: count(|part| part.in_flight),
+            in_flight_limit: count(|part| part.in_flight_limit),
+            failed,
+        }
+    }
+
+    /// What is left to say about something that sends nothing any more.
+    pub fn only_totals(&self) -> Self {
+        let total = |(kind, failed): &(Kind, Failed)| {
+            let per_sec = 0.0;
+            (*kind, Failed { per_sec, ..*failed })
+        };
+        let failed = self.failed.as_ref();
+        Self {
+            failed: failed.map(|failed| failed.0.iter().map(total).collect()),
+            ..Default::default()
         }
     }
 
@@ -1030,6 +1117,65 @@ mod tests {
             (silent.late, silent.sent, silent.done),
             (None, None, Some(0.0))
         );
+    }
+
+    #[test]
+    fn a_whole_has_the_figures_of_its_parts() {
+        let part = |done: f64, late: f64, rejected: Failed| Figures {
+            asked: Some(done + 10.0),
+            sent: Some(done + 5.0),
+            done: Some(done),
+            late: Some(late),
+            delays: Some(Delays {
+                timer: late,
+                longest: 100.0 * late,
+                ..Default::default()
+            }),
+            in_flight: Some(3),
+            in_flight_limit: Some(64),
+            failed: Some([(Kind::Rejected, rejected)].into_iter().collect()),
+            ..Default::default()
+        };
+        let failed = |per_sec, total| Failed { per_sec, total };
+        let (busy, idle) = (
+            part(300.0, 0.1, failed(2.0, 9)),
+            part(100.0, 0.5, failed(1.0, 1)),
+        );
+        let p99 = |p99| Quantiles {
+            p99: Some(p99),
+            ..Default::default()
+        };
+        let whole = Figures::sum(&[&busy, &idle], p99(9.0), p99(8.0));
+        assert_eq!(
+            (whole.asked, whole.sent, whole.done),
+            (Some(420.0), Some(410.0), Some(400.0))
+        );
+        // Three of four requests were sent by the first one.
+        assert_eq!(whole.late, Some(0.2));
+        let delays = whole.delays.unwrap();
+        assert_eq!((delays.timer, delays.longest), (0.2, 50.0));
+        assert_eq!(
+            (whole.in_flight, whole.in_flight_limit),
+            (Some(6), Some(128))
+        );
+        assert_eq!(
+            (whole.response.p99, whole.service.p99),
+            (Some(9.0), Some(8.0))
+        );
+        assert_eq!(whole.failed(Kind::Rejected), Some(failed(3.0, 10)));
+
+        // One is lost, and of another one nothing is known yet.
+        let parts = [&busy, &idle.only_totals(), &Figures::default()];
+        let whole = Figures::sum(&parts, p99(9.0), p99(8.0));
+        assert_eq!((whole.done, whole.in_flight), (Some(300.0), Some(3)));
+        assert_eq!(whole.failed(Kind::Rejected), Some(failed(2.0, 10)));
+        // What one does not know, nobody knows of all.
+        let mut odd = idle.clone();
+        odd.asked = None;
+        assert_eq!(Figures::sum(&[&busy, &odd], p99(1.0), p99(1.0)).asked, None);
+        let nothing = Figures::sum(&[&idle.only_totals()], p99(1.0), p99(1.0));
+        assert_eq!(nothing, idle.only_totals());
+        assert_eq!(Figures::sum(&[], p99(1.0), p99(1.0)), Figures::default());
     }
 
     #[test]

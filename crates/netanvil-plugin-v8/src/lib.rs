@@ -25,7 +25,7 @@ mod engine;
 use netanvil_plugin::callbacks::Callbacks;
 use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::spec::{
-    wrong_type, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
+    wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
 use netanvil_plugin::types::ResponseConfig;
 use netanvil_types::PluginLimits;
@@ -130,10 +130,12 @@ fn read_response_config<'s>(
         return Ok(Some(ResponseConfig::on_response_default()));
     }
     let mut fields = V8Fields::new(scope, config, Budget::new(1000), "response_config()")?;
-    Ok(Some(ResponseConfig {
+    let config = ResponseConfig {
         headers: fields.boolean("headers")?.unwrap_or(false),
         body: fields.boolean("body")?.unwrap_or(false),
-    }))
+    };
+    fields.finish()?;
+    Ok(Some(config))
 }
 
 impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
@@ -155,7 +157,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
                 },
             ];
             let value = call(scope, &functions.generate, &args, "generate()")?;
-            S::read(&mut V8Fields::new(
+            specs.read(&mut V8Fields::new(
                 scope,
                 value,
                 specs.budget(),
@@ -250,6 +252,7 @@ struct V8Fields<'a, 's, 'i> {
     scope: &'a mut Scope<'s, 'i>,
     object: v8::Local<'s, v8::Object>,
     budget: Budget,
+    asked: Asked,
 }
 
 impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
@@ -266,6 +269,7 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
             scope,
             object,
             budget,
+            asked: Asked::default(),
         })
     }
 
@@ -301,6 +305,10 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
         let Ok(array) = v8::Local::<v8::Array>::try_from(value) else {
             return Ok(None);
         };
+        // Named properties would be left out.
+        if self.names(array.into())?.length() != array.length() {
+            return Ok(None);
+        }
         let mut elements = Vec::new();
         for i in 0..array.length() {
             self.budget.take(0)?;
@@ -315,13 +323,61 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
         Ok(Some(elements))
     }
 
+    /// The names of an object's own enumerable properties, symbols included.
+    fn names(&mut self, object: v8::Local<'s, v8::Object>) -> Result<v8::Local<'s, v8::Array>> {
+        let args = v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE,
+            index_filter: v8::IndexFilter::IncludeIndices,
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+        };
+        object
+            .get_own_property_names(self.scope, args)
+            .ok_or_else(|| PluginError::InvalidResponse("reading an object threw".into()))
+    }
+
+    /// The names and values of an object such as `{ "X-User": "1" }`, sorted
+    /// by name. `None` for other kinds of objects, whose entries are not their
+    /// properties, such as a `Map`.
+    fn map(&mut self, value: v8::Local<'s, v8::Value>) -> Result<Option<Vec<(String, String)>>> {
+        let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+            return Ok(None);
+        };
+        let plain = v8::Object::new(self.scope).get_prototype(self.scope);
+        let is_plain = object.get_prototype(self.scope).is_some_and(|prototype| {
+            prototype.is_null() || plain.is_some_and(|plain| prototype.strict_equals(plain))
+        });
+        if !is_plain {
+            return Ok(None);
+        }
+        let names = self.names(object)?;
+        let mut pairs = Vec::new();
+        for i in 0..names.length() {
+            self.budget.take(0)?;
+            let Some(name) = names.get_index(self.scope, i) else {
+                return Ok(None);
+            };
+            let value = object.get(self.scope, name);
+            let (Some(name), Some(value)) = (self.text(name)?, value) else {
+                return Ok(None);
+            };
+            let Some(value) = self.text(value)? else {
+                return Ok(None);
+            };
+            pairs.push((name, value));
+        }
+        pairs.sort_unstable();
+        Ok(Some(pairs))
+    }
+
     /// Read a field with `read`, which returns `None` for a wrong type.
     fn field<T>(
         &mut self,
-        key: &str,
+        key: &'static str,
         expected: &str,
         read: impl FnOnce(&mut Self, v8::Local<'s, v8::Value>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
+        self.asked.ask(key);
         let Some(value) = self.value(key)? else {
             return Ok(None);
         };
@@ -333,28 +389,32 @@ impl<'a, 's, 'i> V8Fields<'a, 's, 'i> {
 }
 
 impl OutputFields for V8Fields<'_, '_, '_> {
-    fn string(&mut self, key: &str) -> Result<Option<String>> {
+    fn string(&mut self, key: &'static str) -> Result<Option<String>> {
         self.field(key, "a string", Self::text)
     }
 
-    fn bytes(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn bytes(&mut self, key: &'static str) -> Result<Option<Vec<u8>>> {
         Ok(self.string(key)?.map(String::into_bytes))
     }
 
-    fn boolean(&mut self, key: &str) -> Result<Option<bool>> {
+    fn boolean(&mut self, key: &'static str) -> Result<Option<bool>> {
         self.field(key, "a boolean", |_, value| {
             Ok(value.is_boolean().then(|| value.is_true()))
         })
     }
 
-    fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>> {
+    fn strings(&mut self, key: &'static str) -> Result<Option<Vec<String>>> {
         self.field(key, "an array of strings", |fields, value| {
             fields.list(value, Self::text)
         })
     }
 
-    fn pairs(&mut self, key: &str) -> Result<Option<Vec<(String, String)>>> {
-        self.field(key, "an array of [name, value] arrays", |fields, value| {
+    fn pairs(&mut self, key: &'static str) -> Result<Option<Vec<(String, String)>>> {
+        let expected = "an array of [name, value] arrays, or an object of names and values";
+        self.field(key, expected, |fields, value| {
+            if !value.is_array() {
+                return fields.map(value);
+            }
             fields.list(value, |fields, pair| {
                 let pair = fields.list(pair, Self::text)?;
                 Ok(pair
@@ -362,6 +422,17 @@ impl OutputFields for V8Fields<'_, '_, '_> {
                     .map(Into::into))
             })
         })
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let names = self.names(self.object)?;
+        for i in 0..names.length() {
+            self.budget.take(0)?;
+            let name = names.get_index(self.scope, i);
+            let name = name.map(|name| name.to_rust_string_lossy(self.scope));
+            self.asked.check(&name.unwrap_or_default())?;
+        }
+        Ok(())
     }
 }
 

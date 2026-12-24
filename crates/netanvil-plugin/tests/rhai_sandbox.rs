@@ -34,9 +34,9 @@ fn load_with(script: &str, limits: PluginLimits) -> Result<Generator, PluginErro
     RhaiGenerator::with_setup(script, setup)
 }
 
-fn url(generator: &mut Generator) -> Result<String, String> {
+fn context() -> RequestContext {
     let now = Instant::now();
-    let context = RequestContext {
+    RequestContext {
         request_id: 7,
         intended_time: now,
         actual_time: now,
@@ -45,10 +45,20 @@ fn url(generator: &mut Generator) -> Result<String, String> {
         core_id: 1,
         is_sampled: false,
         session_id: None,
-    };
-    let result = generator.generate(&context);
+    }
+}
+
+fn url(generator: &mut Generator) -> Result<String, String> {
+    let now = Instant::now();
+    let result = generator.generate(&context());
     assert!(now.elapsed() < SOON, "took {:?}", now.elapsed());
-    result.map(|spec| spec.url).map_err(|e| e.0)
+    // Scripts pass other values in it, behind this.
+    result
+        .map(|spec| match spec.url.strip_prefix("http://t/") {
+            Some(value) => value.to_string(),
+            None => spec.url,
+        })
+        .map_err(|e| e.0)
 }
 
 /// The result of running statements in `generate()`.
@@ -133,7 +143,7 @@ fn a_stopped_call_leaves_no_variables_behind() {
             let local = 1;
             counter += 1;
             if counter % 2 == 1 { loop {} }
-            #{ url: \"x\" }
+            #{ url: \"http://t/x\" }
         }";
     let mut generator = load_with(script, LIMITS).unwrap();
     for _ in 0..2 {
@@ -186,7 +196,10 @@ const LONG: &str = "let s = \"a\"; s.pad(250000, \"a\");";
 #[test]
 fn replacing_text_cannot_exceed_the_maximum_size() {
     for replace in ["\"a\", s", "'a', s", "\"\", s"] {
-        let error = run(&format!("{LONG} s.replace({replace}); #{{ url: \"\" }}")).unwrap_err();
+        let error = run(&format!(
+            "{LONG} s.replace({replace}); #{{ url: \"http://t/\" }}"
+        ))
+        .unwrap_err();
         assert!(error.contains("too large"), "{replace}: {error}");
     }
     for (replace, expected) in [
@@ -197,7 +210,8 @@ fn replacing_text_cannot_exceed_the_maximum_size() {
         ("\"\", \"-\"", "-a-b-c-a-b-c-"),
         ("\"x\", \"y\"", "abcabc"),
     ] {
-        let script = format!("let s = \"abcabc\"; s.replace({replace}); #{{ url: s }}");
+        let script =
+            format!("let s = \"abcabc\"; s.replace({replace}); #{{ url: \"http://t/\" + s }}");
         assert_eq!(run(&script).unwrap(), expected, "{replace}");
     }
 }
@@ -223,7 +237,7 @@ fn the_memory_of_a_script_is_limited() {
             fn generate(ctx) {{
                 calls += 1;
                 if calls % 2 == 0 {{ {LONG} {hoard} }}
-                #{{ url: \"\" + calls }}
+                #{{ url: \"http://t/\" + calls }}
             }}"
         );
         let mut generator =
@@ -258,7 +272,7 @@ fn a_script_that_keeps_too_much_starts_again() {
         fn generate(ctx) {{
             calls += 1;
             kept[s + calls] = 1;
-            #{{ url: \"\" + calls }}
+            #{{ url: \"http://t/\" + calls }}
         }}"
     );
     let mut generator = load_with(&script, PATIENT).unwrap();
@@ -280,7 +294,7 @@ fn normal_use_never_runs_out_of_memory() {
         fn on_response(r) { counter += r.body.len(); }
         fn generate(ctx) {
             if counter % 2 == 1 { counter += 1; throw s + counter; }
-            #{ url: \"x\", body: s + counter, headers: [[\"a\", s]] }
+            #{ url: \"http://t/x\", body: s + counter, headers: [[\"a\", s]] }
         }";
     let mut generator = load_with(script, PATIENT).unwrap();
     for i in 0..500 {
@@ -306,7 +320,7 @@ fn nesting_is_harmless() {
             debug(a);
             switch a {{ 1 => 1 }}
             #{{ a: a }}.to_json();
-            #{{ url: `${{same}} ${{a.to_string().len() > 6000}}` }}"
+            #{{ url: `http://t/${{same}} ${{a.to_string().len() > 6000}}` }}"
         );
         assert_eq!(run(&script).unwrap(), "true true");
     }
@@ -349,7 +363,7 @@ fn run_in(place: &str, statement: &str) -> Result<String, String> {
         fn update_targets(targets) {{ {} }}
         fn response_config() {{ {} #{{ headers: true, body: true }} }}
         fn on_response(r) {{ {} }}
-        fn generate(ctx) {{ {} #{{ url: "x" }} }}"#,
+        fn generate(ctx) {{ {} #{{ url: "http://t/x" }} }}"#,
         at("load"),
         at("init"),
         at("update_targets"),
@@ -414,7 +428,7 @@ fn state_is_kept_and_functions_are_called() {
             counter += 1;
             let text = `${calls}${counter} ${ctx.request_id} ${ctx.core_id} ${ctx.session_id == ()} ${targets[0]}`;
             for s in seen { text += "|" + s; }
-            #{ url: text }
+            #{ url: "http://t/" + text }
         }"#;
     let mut generator = load_with(script, PATIENT).unwrap();
     assert!(generator.wants_responses());
@@ -435,7 +449,7 @@ fn state_is_kept_and_functions_are_called() {
 fn a_failed_callback_is_reported_once_by_the_next_generate() {
     let script = "
         fn update_targets(targets) { throw \"no\"; }
-        fn generate(ctx) { #{ url: \"x\" } }";
+        fn generate(ctx) { #{ url: \"http://t/x\" } }";
     let mut generator = load_with(script, PATIENT).unwrap();
     let targets = Targets::resolve(vec!["http://127.0.0.1:1/".into()], Protocol::Http).unwrap();
     generator.update_targets(targets);
@@ -448,7 +462,7 @@ fn requests_have_a_size_limit() {
     // An eighth of the memory, in pieces that are allowed.
     let error = run(
         "let s = \"\"; s.pad(65000, \"a\"); let h = []; for i in 0..30 { h.push([\"a\", s]); }
-        #{ url: \"x\", headers: h }",
+        #{ url: \"http://t/x\", headers: h }",
     )
     .unwrap_err();
     assert!(
@@ -467,4 +481,43 @@ fn the_example_runs() {
             format!("http://target/?seq={i}&core=1")
         );
     }
+}
+
+/// The headers of a request with the given `headers` field, or the error.
+fn headers_of(headers: &str) -> Result<Vec<(String, String)>, String> {
+    let script = format!("fn generate(ctx) {{ #{{ url: \"http://a/\", headers: {headers} }} }}");
+    let result = load_with(&script, PATIENT).unwrap().generate(&context());
+    result.map(|spec| spec.headers).map_err(|e| e.0)
+}
+
+#[test]
+fn headers_can_be_a_map() {
+    let owned = |name: &str, value: &str| (name.to_string(), value.to_string());
+    // Sorted by name, so that every request is the same.
+    assert_eq!(
+        headers_of(r#"#{ "X-B": "2", "X-A": "1" }"#).unwrap(),
+        [owned("X-A", "1"), owned("X-B", "2")]
+    );
+    assert_eq!(
+        headers_of(r#"[["b", "2"], ["a", "1"]]"#).unwrap(),
+        [owned("b", "2"), owned("a", "1")]
+    );
+    // Numbers are no strings in either form.
+    for headers in [
+        "#{ a: 1 }",
+        r#"#{ a: ["1"] }"#,
+        r#"[["a", "1"], #{ b: "2" }]"#,
+        r#""a: 1""#,
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        assert!(error.contains("'headers' must be"), "{headers}: {error}");
+    }
+}
+
+#[test]
+fn a_field_that_nothing_reads_is_an_error() {
+    let error = run(r#"#{ url: "http://a/", header: #{} }"#).unwrap_err();
+    assert!(error.contains("unknown field 'header'"), "{error}");
+    // `()` is how to leave a field out.
+    run(r#"#{ url: "http://a/", body: () }"#).unwrap();
 }

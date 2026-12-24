@@ -32,7 +32,7 @@ use netanvil_types::PluginLimits;
 use crate::allocated::allocated;
 use crate::callbacks::Callbacks;
 use crate::error::{shorten, PluginError, Result};
-use crate::spec::{wrong_type, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder};
+use crate::spec::{wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder};
 use crate::stack::with_large_stack;
 use crate::types::ResponseConfig;
 use crate::watchdog::Watch;
@@ -263,10 +263,12 @@ impl Script {
         let config = |script: &mut Self| script.call_function("response_config", ());
         self.run(LOADING, limit, config, |config| {
             let mut fields = RhaiFields::new(config, Budget::new(1000), "response_config()")?;
-            Ok(Some(ResponseConfig {
+            let config = ResponseConfig {
                 headers: fields.boolean("headers")?.unwrap_or(false),
                 body: fields.boolean("body")?.unwrap_or(false),
-            }))
+            };
+            fields.finish()?;
+            Ok(Some(config))
         })
     }
 
@@ -398,7 +400,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
         context: &netanvil_types::RequestContext,
     ) -> std::result::Result<S, netanvil_types::GenerateError> {
         self.callbacks.check()?;
-        let budget = self.specs.budget();
+        let specs = &self.specs;
         let call = |script: &mut Script| {
             let ctx = Map::from([
                 ("request_id".into(), number(context.request_id)),
@@ -409,7 +411,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
             script.call_function("generate", (ctx,))
         };
         let output = self.script.call("generate()", call, |value| {
-            S::read(&mut RhaiFields::new(value, budget, "generate()")?)
+            specs.read(&mut RhaiFields::new(value, specs.budget(), "generate()")?)
         })?;
         Ok(self.specs.build(output)?)
     }
@@ -481,6 +483,7 @@ struct RhaiFields<'a> {
     /// An object map.
     map: &'a Dynamic,
     budget: Budget,
+    asked: Asked,
 }
 
 impl<'a> RhaiFields<'a> {
@@ -490,23 +493,31 @@ impl<'a> RhaiFields<'a> {
                 "{name} must return an object map"
             )));
         }
-        Ok(Self { map, budget })
+        Ok(Self {
+            map,
+            budget,
+            asked: Asked::default(),
+        })
     }
 
     /// Read a field with `read`, which returns `None` for a wrong type.
     /// `()` means absent.
     fn field<T>(
         &mut self,
-        key: &str,
+        key: &'static str,
         expected: &str,
         read: impl FnOnce(&mut Budget, &Dynamic) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let map = self.map.as_map_ref().expect("checked in new()");
+        self.asked.ask(key);
         match map.get(key) {
             None => Ok(None),
             Some(value) if value.is_unit() => Ok(None),
             Some(value) => match read(&mut self.budget, value)? {
-                Some(value) => Ok(Some(value)),
+                Some(value) => {
+                    self.asked.found += 1;
+                    Ok(Some(value))
+                }
                 None => Err(wrong_type(key, expected)),
             },
         }
@@ -538,11 +549,11 @@ fn list<T>(
 }
 
 impl OutputFields for RhaiFields<'_> {
-    fn string(&mut self, key: &str) -> Result<Option<String>> {
+    fn string(&mut self, key: &'static str) -> Result<Option<String>> {
         self.field(key, "a string", text)
     }
 
-    fn bytes(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn bytes(&mut self, key: &'static str) -> Result<Option<Vec<u8>>> {
         self.field(key, "a string or blob", |budget, value| {
             let Ok(blob) = value.as_blob_ref() else {
                 return Ok(text(budget, value)?.map(String::into_bytes));
@@ -552,18 +563,28 @@ impl OutputFields for RhaiFields<'_> {
         })
     }
 
-    fn boolean(&mut self, key: &str) -> Result<Option<bool>> {
+    fn boolean(&mut self, key: &'static str) -> Result<Option<bool>> {
         self.field(key, "a boolean", |_, value| Ok(value.as_bool().ok()))
     }
 
-    fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>> {
+    fn strings(&mut self, key: &'static str) -> Result<Option<Vec<String>>> {
         self.field(key, "an array of strings", |budget, value| {
             list(budget, value, text)
         })
     }
 
-    fn pairs(&mut self, key: &str) -> Result<Option<Vec<(String, String)>>> {
-        self.field(key, "an array of [name, value] arrays", |budget, value| {
+    fn pairs(&mut self, key: &'static str) -> Result<Option<Vec<(String, String)>>> {
+        let expected = "an array of [name, value] arrays, or a map of names to strings";
+        self.field(key, expected, |budget, value| {
+            // The keys of a map are sorted.
+            if let Ok(map) = value.as_map_ref() {
+                let entries = map.iter().map(|(name, value)| {
+                    budget.take(0)?;
+                    budget.take(name.len())?;
+                    Ok(text(budget, value)?.map(|value| (name.to_string(), value)))
+                });
+                return entries.collect();
+            }
             list(budget, value, |budget, pair| {
                 let pair = list(budget, pair, text)?;
                 Ok(pair
@@ -571,5 +592,13 @@ impl OutputFields for RhaiFields<'_> {
                     .map(Into::into))
             })
         })
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let map = self.map.as_map_ref().expect("checked in new()");
+        if map.len() == self.asked.found {
+            return Ok(());
+        }
+        map.keys().try_for_each(|name| self.asked.check(name))
     }
 }

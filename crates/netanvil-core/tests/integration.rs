@@ -50,13 +50,25 @@ impl TestServer {
 /// Listen on any free port. Load tests elsewhere on the machine can have all of
 /// them in use or waiting, for a minute after a connection closes.
 async fn bind_loopback() -> tokio::net::TcpListener {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(120);
+    let mut waiting = false;
     loop {
         match tokio::net::TcpListener::bind("127.0.0.1:0").await {
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                if !waiting {
+                    eprintln!("test server: no port is free, waiting for one");
+                    waiting = true;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            listener => return listener.expect("bind the test server"),
+            listener => {
+                let listener = listener.expect("bind the test server");
+                if waiting {
+                    eprintln!("test server: got a port after {:?}", started.elapsed());
+                }
+                return listener;
+            }
         }
     }
 }

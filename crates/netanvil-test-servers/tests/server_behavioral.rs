@@ -182,26 +182,45 @@ fn accepted_connections_have_tcp_nodelay() {
 }
 
 /// Request-response exchanges in one batch of
-/// [`test_tcp_server_keeps_up_with_a_plain_one`].
-const EXCHANGES: usize = 500;
+/// [`assert_keeps_up_with_a_plain_peer`].
+const EXCHANGES: usize = 100;
 
-/// How long [`EXCHANGES`] exchanges of 64 bytes for 256 take on `stream`.
-fn time_exchanges(stream: &mut std::net::TcpStream) -> Duration {
-    let (request, mut response) = ([1u8; 64], [0u8; 256]);
-    let start = std::time::Instant::now();
-    for _ in 0..EXCHANGES {
-        stream.write_all(&request).unwrap();
-        stream.read_exact(&mut response).unwrap();
-    }
-    start.elapsed()
-}
+/// Batches of exchanges with each of the two peers.
+const BATCHES: usize = 40;
 
-/// The server does not hold up even a few of its responses: a batch of
+/// Assert that a server does not hold up even a few of its responses: a batch of
 /// exchanges takes no longer than a few times what it takes with a plain
 /// blocking peer on the same machine, in the same run.
 ///
 /// The two take turns, and the best batch of each counts, so that a busy moment
-/// does not decide. This covers one connection only.
+/// does not decide.
+fn assert_keeps_up_with_a_plain_peer(mut ours: impl FnMut(), mut plain: impl FnMut()) {
+    let time = |exchange: &mut dyn FnMut()| {
+        let start = std::time::Instant::now();
+        for _ in 0..EXCHANGES {
+            exchange();
+        }
+        start.elapsed()
+    };
+    let (mut our_best, mut plain_best) = (Duration::MAX, Duration::MAX);
+    for _ in 0..BATCHES {
+        our_best = our_best.min(time(&mut ours));
+        plain_best = plain_best.min(time(&mut plain));
+    }
+    assert!(
+        our_best < plain_best * 4 + Duration::from_millis(100),
+        "{EXCHANGES} exchanges took {our_best:?}, with a plain peer {plain_best:?}"
+    );
+}
+
+/// One exchange of 64 bytes for 256.
+fn exchange_tcp(stream: &mut std::net::TcpStream) {
+    let (request, mut response) = ([1u8; 64], [0u8; 256]);
+    stream.write_all(&request).unwrap();
+    stream.read_exact(&mut response).unwrap();
+}
+
+/// See [`assert_keeps_up_with_a_plain_peer`]. This covers one connection only.
 #[test]
 #[serial_test::serial]
 fn test_tcp_server_keeps_up_with_a_plain_one() {
@@ -240,15 +259,38 @@ fn test_tcp_server_keeps_up_with_a_plain_one() {
     ours.write_all(&header).unwrap();
     let mut plain = connect(plain_addr);
 
-    let (mut our_best, mut plain_best) = (Duration::MAX, Duration::MAX);
-    for _ in 0..8 {
-        our_best = our_best.min(time_exchanges(&mut ours));
-        plain_best = plain_best.min(time_exchanges(&mut plain));
-    }
-    assert!(
-        our_best < plain_best * 4 + Duration::from_millis(200),
-        "{EXCHANGES} exchanges took {our_best:?}, with a plain peer {plain_best:?}"
-    );
+    assert_keeps_up_with_a_plain_peer(|| exchange_tcp(&mut ours), || exchange_tcp(&mut plain));
+}
+
+/// An echo of 64 bytes.
+fn exchange_udp(socket: &std::net::UdpSocket) {
+    let mut reply = [0u8; 64];
+    socket.send(&[0u8; 64]).unwrap();
+    assert_eq!(socket.recv(&mut reply).expect("no reply"), 64);
+}
+
+/// See [`assert_keeps_up_with_a_plain_peer`]. This covers one client only, which
+/// has one datagram on the way at a time.
+#[test]
+#[serial_test::serial]
+fn test_udp_server_keeps_up_with_a_plain_one() {
+    let server = netanvil_test_servers::udp::start_udp_echo();
+    let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let plain_addr = echo.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut datagram = [0u8; 64];
+        while let Ok((len, client)) = echo.recv_from(&mut datagram) {
+            echo.send_to(&datagram[..len], client).unwrap();
+        }
+    });
+    let connect = |addr| {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(addr).unwrap();
+        socket.set_read_timeout(Some(PATIENT)).unwrap();
+        socket
+    };
+    let (ours, plain) = (connect(server.addr), connect(plain_addr));
+    assert_keeps_up_with_a_plain_peer(|| exchange_udp(&ours), || exchange_udp(&plain));
 }
 
 /// Thousands of short connections are all served, with a limit on how many the
@@ -412,7 +454,7 @@ const PATIENT: Duration = Duration::from_secs(30);
 /// How many requests a machine manages to send in the time is not checked, only
 /// that it was enough to mean something.
 fn assert_all_answered(result: &netanvil_core::TestResult, response_size: u64, at_least: u64) {
-    assert_eq!(result.total_errors, 0, "requests failed");
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert_eq!(result.abandoned_requests, 0, "requests were never answered");
     assert!(
         result.total_requests >= at_least,

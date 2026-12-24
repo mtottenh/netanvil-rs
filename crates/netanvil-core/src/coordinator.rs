@@ -68,8 +68,8 @@ pub struct Coordinator {
     /// Commands from outside (API server, distributed leader), carried out each
     /// tick.
     external_command_rx: Option<flume::Receiver<WorkerCommand>>,
-    /// Set to true when an external Stop command is received.
-    stopped: bool,
+    /// When an external Stop command was carried out.
+    stopped: Option<Instant>,
 }
 
 /// Give a consumed snapshot back to its worker. Clearing the histograms here
@@ -121,7 +121,7 @@ impl Coordinator {
             on_window: None,
             on_drain: None,
             external_command_rx: None,
-            stopped: false,
+            stopped: None,
         }
     }
 
@@ -253,16 +253,17 @@ impl Coordinator {
                 || self.limits.reached(&self.total_aggregate.counts())
             {
                 // Too late to have cut anything off.
-                self.stopped = false;
+                self.stopped = None;
                 break;
             }
-            if self.stopped {
+            if self.stopped.is_some() {
                 break;
             }
         }
 
         // Rates refer to the time during which measured requests were sent.
-        let stopped_at = Instant::now();
+        // After a stop command, the timer has not sent any since it was handled.
+        let stopped_at = self.stopped.unwrap_or_else(Instant::now);
         tracing::info!(
             elapsed_secs = format!("{:.1}", self.sending_time(stopped_at).as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
@@ -318,7 +319,7 @@ impl Coordinator {
 
     fn what_is_missing(&mut self) -> Option<String> {
         let mut missing = Vec::new();
-        if self.stopped {
+        if self.stopped.is_some() {
             missing.push("the test was stopped before its end".into());
         }
         let lost = self.total_aggregate.counts().event_log_drops;
@@ -477,8 +478,8 @@ impl Coordinator {
             WorkerCommand::UpdateTargets(targets) => TimerCommand::UpdateTargets(targets),
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
-                self.stopped = true;
-                TimerCommand::Stop { at: Instant::now() }
+                let at = *self.stopped.get_or_insert_with(Instant::now);
+                TimerCommand::Stop { at }
             }
         };
         let _ = self.timer_handle.command_tx.send(forward);

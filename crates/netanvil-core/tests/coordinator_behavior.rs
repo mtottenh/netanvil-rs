@@ -344,6 +344,34 @@ fn a_test_stopped_during_the_warmup_has_no_drops() {
 }
 
 #[test]
+fn the_time_of_a_stopped_test_ends_with_the_stop() {
+    let before = Instant::now();
+    let mut fake = fake(Duration::from_secs(3600));
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    // Something that takes long, after the timer has been told to stop.
+    fake.coordinator
+        .on_progress(|_| std::thread::sleep(Duration::from_millis(300)));
+    fake.metrics_tx.send(snapshot(5)).unwrap();
+    tx.send(WorkerCommand::Stop).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    let stops: Vec<_> = fake
+        .command_rx
+        .drain()
+        .filter_map(|command| match command {
+            TimerCommand::Stop { at } => Some(at),
+            _ => None,
+        })
+        .collect();
+    assert!(!stops.is_empty());
+    for at in stops {
+        assert!(result.duration <= at - before, "{:?}", result.duration);
+    }
+}
+
+#[test]
 fn a_test_that_was_stopped_does_not_pass() {
     let mut fake = fake(Duration::from_secs(3600));
     let (tx, rx) = flume::unbounded();

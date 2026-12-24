@@ -44,6 +44,7 @@ pub fn run(
         NetAnvilError::Config(_) => Failure::usage(e),
         _ => anyhow::Error::from(e).into(),
     })?;
+    state.set_target_changes(test.target_changes());
 
     let (hooks, commands) = match api {
         Some((port, access)) => serve(port, access, state.clone(), &interrupts)?,

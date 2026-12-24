@@ -44,6 +44,8 @@ pub struct LuaJitGenerator<S: PluginSpec> {
     sandbox: Sandbox,
     /// What response data the plugin needs. `None` without `on_response`.
     responses: Option<ResponseConfig>,
+    /// The script defines `update_targets`.
+    takes_targets: bool,
     callbacks: Callbacks,
     specs: SpecBuilder<S>,
     keys: Keys,
@@ -57,18 +59,20 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
 
     /// Create a new LuaJitGenerator from Lua source code.
     pub fn with_setup(script: &str, setup: PluginSetup<S>) -> Result<Self> {
-        let (sandbox, responses) = Sandbox::load(script, setup.limits(), |lua| {
+        let (sandbox, (responses, takes_targets)) = Sandbox::load(script, setup.limits(), |lua| {
             if function(lua, "generate")?.is_none() {
                 return Err(PluginError::Lua("script must define generate(ctx)".into()));
             }
             if let Some(init) = function(lua, "init")? {
                 call_with_targets(lua, &init, setup.targets()).map_err(lua_error("init()"))?;
             }
-            read_response_config(lua)
+            let takes_targets = function(lua, "update_targets")?.is_some();
+            Ok((read_response_config(lua)?, takes_targets))
         })?;
         Ok(Self {
             sandbox,
             responses,
+            takes_targets,
             callbacks: Callbacks::default(),
             specs: SpecBuilder::new(setup),
             keys: Keys::default(),
@@ -180,6 +184,10 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
             call_with_targets(lua, &update, targets.names()).map_err(lua_error("update_targets()"))
         });
         self.callbacks.record(update);
+    }
+
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        self.specs.target_changes(self.takes_targets)
     }
 }
 

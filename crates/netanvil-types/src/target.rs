@@ -1,6 +1,8 @@
 //! Target address syntax and resolution for the socket protocols.
 
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::error::{NetAnvilError, Result};
 use crate::kinds::{Protocol, TargetForm};
@@ -64,6 +66,64 @@ impl From<Vec<String>> for Targets {
             names,
             addrs: Vec::new(),
         }
+    }
+}
+
+/// Whether new targets have an effect on the requests of a running test. Whoever
+/// asks for them is told if not.
+#[derive(Debug, Clone)]
+pub enum TargetChanges {
+    /// The generators take new targets.
+    Taken,
+    /// They would have no effect, for this reason.
+    Refused(&'static str),
+    /// They are for the requests that a plugin does not give a target.
+    ForRequestsWithout(Arc<OwnTargets>),
+}
+
+impl TargetChanges {
+    /// Why new targets would have no effect now, or are not known to have one.
+    pub fn check(&self) -> std::result::Result<(), &'static str> {
+        match self {
+            Self::Taken => Ok(()),
+            Self::Refused(why) => Err(why),
+            Self::ForRequestsWithout(own) => own.check(),
+        }
+    }
+}
+
+/// Whether the requests of a plugin had targets of their own. Shared by the
+/// generators of all cores.
+#[derive(Debug, Default)]
+pub struct OwnTargets {
+    with: AtomicBool,
+    without: AtomicBool,
+}
+
+impl OwnTargets {
+    /// Called for every request.
+    pub fn note(&self, has_own: bool) {
+        let seen = if has_own { &self.with } else { &self.without };
+        // Only the first write is needed, and others would slow all cores down.
+        if !seen.load(Ordering::Relaxed) {
+            seen.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn check(&self) -> std::result::Result<(), &'static str> {
+        if self.without.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        Err(match self.with.load(Ordering::Relaxed) {
+            true => {
+                "new targets would have no effect: the plugin has given every request a target \
+                 of its own and has no update_targets(targets)"
+            }
+            false => {
+                "it is not known yet whether new targets have an effect: the plugin has not \
+                 made a request and has no update_targets(targets); try again later"
+            }
+        })
     }
 }
 

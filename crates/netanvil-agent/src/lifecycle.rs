@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
-use netanvil_runner::{Hooks, Machine};
+use netanvil_runner::{Hooks, Machine, PreparedTest};
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -527,6 +527,7 @@ impl Agent {
             .map_or(Duration::ZERO, |plugin| plugin.limits.load_timeout());
         let agent = self.clone();
         let run = move || {
+            let prepared = shared_state.clone();
             let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
             let (windows, updates) = (recorder.clone(), shared_state.clone());
             let draining = agent.clone();
@@ -551,11 +552,12 @@ impl Agent {
                 hooks = hooks.start_gate(gate);
             }
             // False if the test was abandoned while it was loading.
-            let begin_run = |warnings: &[String]| match agent.lock().unfinished(number) {
+            let begin_run = |ready: &PreparedTest| match agent.lock().unfinished(number) {
                 Some(test) => {
+                    prepared.set_target_changes(ready.target_changes());
                     test.loading = false;
                     test.thread = None;
-                    test.warnings = warnings.to_vec();
+                    test.warnings = ready.warnings().to_vec();
                     true
                 }
                 None => false,
@@ -679,8 +681,7 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
-/// Prepare and run a test. `begin_run` is asked in between and gets the warnings
-/// about this machine; `None` means that it said no.
+/// Prepare and run a test. `begin_run` is asked in between; `None` means that it said no.
 ///
 /// A panic becomes an error: an agent has to survive whatever a configuration
 /// provokes and be ready for the next test.
@@ -689,11 +690,11 @@ fn run_unless_abandoned(
     config: TestConfig,
     load: PlannedLoad,
     hooks: Hooks,
-    begin_run: impl FnOnce(&[String]) -> bool,
+    begin_run: impl FnOnce(&PreparedTest) -> bool,
 ) -> Option<netanvil_types::Result<TestResult>> {
     let run = || match netanvil_runner::prepare_on(machine, config, load) {
         Err(e) => Some(Err(e)),
-        Ok(test) => begin_run(test.warnings()).then(|| test.run(hooks)),
+        Ok(test) => begin_run(&test).then(|| test.run(hooks)),
     };
     // Unwind safety: the closure and its hooks share the node and the live
     // metrics with the server. Both are behind mutexes that are only held to
@@ -721,7 +722,7 @@ mod tests {
             targets: vec!["http://127.0.0.1:9".into()],
             ..Default::default()
         };
-        let run = |begin_run: fn(&[String]) -> bool| {
+        let run = |begin_run: fn(&PreparedTest) -> bool| {
             let hooks = Hooks::new();
             let load = config.planned_load();
             run_unless_abandoned(&Machine::this(), config.clone(), load, hooks, begin_run)

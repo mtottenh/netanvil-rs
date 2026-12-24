@@ -445,6 +445,44 @@ fn state_is_kept_and_functions_are_called() {
     );
 }
 
+/// `targets` is replaced, but not what was made from it.
+#[test]
+fn new_targets_are_taken_if_the_script_can_see_them() {
+    const FIXED: &str = r#"fn generate(ctx) { #{ url: "http://t/x" } }"#;
+    for (script, taken) in [
+        (FIXED.to_string(), false),
+        (format!("{FIXED} fn update_targets(targets) {{}}"), true),
+        ("fn generate(ctx) { #{ url: targets[0] } }".into(), true),
+        (
+            "fn generate(ctx) { #{ url: `${targets[0]}?a` } }".into(),
+            true,
+        ),
+        // Not a variable.
+        (
+            r#"fn generate(ctx) { #{ url: "targets" } } // targets"#.into(),
+            false,
+        ),
+        // Not in a function that is called while the test runs.
+        (format!("let base = targets[0]; {FIXED}"), false),
+        (
+            format!("let base; {FIXED} fn init(targets) {{ base = targets[0]; }}"),
+            false,
+        ),
+        // Another variable.
+        (
+            r#"fn generate(ctx) { let targets = ["http://t/x"]; #{ url: targets[0] } }"#.into(),
+            false,
+        ),
+        (
+            format!("let url; {FIXED} fn on_response(r) {{ url = targets[0]; }}"),
+            true,
+        ),
+    ] {
+        let changes = load_with(&script, PATIENT).unwrap().target_changes();
+        assert_eq!(changes.check().is_ok(), taken, "{script}");
+    }
+}
+
 #[test]
 fn a_failed_callback_is_reported_once_by_the_next_generate() {
     let script = "

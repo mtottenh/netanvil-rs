@@ -580,6 +580,20 @@ configured, for example `udp://localhost:9000`.
 
 HTTP plugins always return the full `url`.
 
+### New targets while a test runs
+
+`PUT /targets` is answered with 409 and the reason if it would have no effect:
+
+- for a plugin with `update_targets`, it always has one. What the function does is up
+  to the plugin. If it fails, that counts as a [generator error](#errors);
+- a Rhai script also gets new targets without that function if `generate` or
+  `on_response` read the variable `targets`. What was made from it before stays;
+- other HTTP plugins make their URLs without the new targets, and hybrid plugins always
+  do;
+- for the other protocols, new targets are used by the requests without a `target`. If
+  the plugin gave all requests so far one of its own, there is no effect. Before the
+  first request, that is not known yet, and the answer is 409 as well.
+
 ### Errors
 
 A test does not start if the plugin cannot be loaded, has no `generate`
@@ -656,7 +670,7 @@ differently there:
 | `--plugin-call-timeout` | Up to 10 s | Up to 5 s, or `--max-plugin-call-timeout` |
 | `--plugin-memory`       | Up to 2048 MiB | Up to a share of the memory, or `--max-plugin-memory` |
 | Time to load the plugin [twice](#limits-and-access) | 30 s for the second time | 30 s for both |
-| `update_targets`        | Called after `PUT /targets` | Only called after `PUT /targets` on the agent itself. A leader cannot change the targets of a running test |
+| `update_targets`        | Called after `PUT /targets` | The same if the test was started at the agent itself. The targets of a leader's test cannot be changed while it runs |
 
 If an agent refuses the plugin, the test does not start on the others either, and the
 leader shows which agent it was and why.

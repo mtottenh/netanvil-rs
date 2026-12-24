@@ -287,6 +287,7 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `GET /status` during that time | `running` | `draining` |
 | `GET /status` before the first control interval is over | An empty state | `running`, or `starting` while an agent prepares the test |
 | The first `POST /stop` to an agent during that time | Ended the test at once, without waiting | No effect, only a second one ends the test at once. That is also so with `test --api-port` |
+| `PUT /targets` if a plugin would ignore new targets, for example a hybrid one | 200, without effect | 409, see [plugins](plugins.md#new-targets-while-a-test-runs) |
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
@@ -310,6 +311,13 @@ configuration and of `PUT /headers` into the new field `shared_headers`. An exec
 or transformer of your own that only reads `headers` does not see them.
 `HttpRequestSpec::all_headers()` yields those of both fields. Names in
 `shared_headers` are in lower case.
+
+**`RequestGenerator::target_changes` says whether a generator takes new targets.** One of
+your own with `update_targets` also needs this method, which returns
+`TargetChanges::Taken`. Without it, `netanvil-runner` reports that new targets would be
+ignored. Whoever runs a test for `SharedState` has to pass
+`PreparedTest::target_changes()` to `SharedState::set_target_changes`, or `PUT /targets` is
+refused.
 
 These no longer compile:
 

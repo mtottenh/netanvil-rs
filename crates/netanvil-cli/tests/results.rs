@@ -1657,3 +1657,43 @@ fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
         assert!(!ended.stderr.contains("c2VjcmV0"), "{}", ended.stderr);
     }
 }
+
+/// The URLs of a hybrid plugin are in its script.
+#[test]
+fn new_targets_without_an_effect_are_refused_by_a_test_on_this_machine() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    let dir = tempfile::tempdir().unwrap();
+    let hybrid = dir.path().join("hybrid.lua");
+    let script = format!(
+        "function configure() return {{ method = 'GET', url_patterns = {{
+            {{ pattern = '{url}', weight = 1 }} }} }} end"
+    );
+    std::fs::write(&hybrid, script).unwrap();
+    let plugin = format!("--plugin {} --plugin-type hybrid", hybrid.display());
+    for (options, code) in [(plugin.as_str(), 409), ("", 200)] {
+        let mut child = long_test(server.addr, &format!("--api-port 0 {options}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+        let api = url_of_api(&mut log);
+        let log = std::thread::spawn(move || log.map_while(Result::ok).count());
+        let client = https(&machine().dir().files(Kind::Operator));
+        let request = client.put(format!("{api}/targets"));
+        let request = request.header("content-type", "application/json");
+        let answer = request.body(format!(r#"{{"targets": ["{url}"]}}"#)).send();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        log.join().unwrap();
+        let answer = answer.unwrap();
+        assert_eq!(answer.status(), code, "{options}");
+        if code == 409 {
+            let said = answer.text().unwrap();
+            assert!(said.contains("hybrid plugin"), "{said}");
+        }
+    }
+}

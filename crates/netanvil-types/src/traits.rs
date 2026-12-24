@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::controller::{ControllerInfo, ControllerType};
 use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
-use crate::target::Targets;
+use crate::target::{TargetChanges, Targets};
 
 // ---------------------------------------------------------------------------
 // Hot-path traits: per-core, !Send, called at high frequency.
@@ -90,7 +90,16 @@ pub trait RequestGenerator {
     }
 
     /// Replace the targets mid-test. Default: no-op.
+    ///
+    /// A generator that implements this has to say so in
+    /// [`target_changes`](Self::target_changes), or it is never called.
     fn update_targets(&mut self, _targets: Targets) {}
+
+    /// Whether [`update_targets`](Self::update_targets) has an effect. One
+    /// generator is asked before the test starts, for all of them.
+    fn target_changes(&self) -> TargetChanges {
+        TargetChanges::Refused("the generator of this test does not take new targets")
+    }
 }
 
 /// Modifies requests before execution.
@@ -246,6 +255,9 @@ impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     }
     fn update_targets(&mut self, targets: Targets) {
         (**self).update_targets(targets)
+    }
+    fn target_changes(&self) -> TargetChanges {
+        (**self).target_changes()
     }
 }
 

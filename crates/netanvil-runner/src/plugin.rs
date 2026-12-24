@@ -13,13 +13,28 @@ use netanvil_plugin::{
 use netanvil_plugin_lua54::{config_from_lua, Lua54Generator as LuaGenerator};
 #[cfg(not(feature = "lua54"))]
 use netanvil_plugin_luajit::{config_from_lua, LuaJitGenerator as LuaGenerator};
-use netanvil_types::{NetAnvilError, PluginConfig, PluginType, RequestGenerator, Result};
+use netanvil_types::target::TargetChanges;
+use netanvil_types::{
+    NetAnvilError, PluginConfig, PluginType, ProtocolSpec, RequestGenerator, Result,
+};
 
 /// The generators of a plugin.
 pub(crate) struct Generators<F> {
     pub(crate) factory: F,
     /// The plugin handles responses, so it needs their headers and bodies.
     pub(crate) wants_responses: bool,
+    pub(crate) target_changes: TargetChanges,
+}
+
+impl<S: ProtocolSpec + 'static> Generators<GenericGeneratorFactory<S>> {
+    /// Those that are not of a plugin.
+    pub(crate) fn native(factory: GenericGeneratorFactory<S>) -> Self {
+        Self {
+            target_changes: factory(0).target_changes(),
+            wants_responses: false,
+            factory,
+        }
+    }
 }
 
 /// Whether JavaScript plugins may run in this process.
@@ -120,7 +135,9 @@ fn load_error(plugin_type: PluginType, e: PluginError) -> NetAnvilError {
 fn per_core<G: RequestGenerator + 'static>(
     create: impl Fn() -> netanvil_plugin::Result<G> + Send + Sync + 'static,
 ) -> netanvil_plugin::Result<Generators<GenericGeneratorFactory<G::Spec>>> {
-    let wants_responses = create()?.wants_responses();
+    let first = create()?;
+    let (wants_responses, target_changes) = (first.wants_responses(), first.target_changes());
+    drop(first);
     let factory: GenericGeneratorFactory<G::Spec> = Box::new(move |core_id| match create() {
         Ok(generator) => Box::new(generator),
         // The same code just loaded successfully, so only a script whose
@@ -131,5 +148,6 @@ fn per_core<G: RequestGenerator + 'static>(
     Ok(Generators {
         factory,
         wants_responses,
+        target_changes,
     })
 }

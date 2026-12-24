@@ -244,6 +244,9 @@ protocol than that of the target, unless it is given with its default value.
 	test has already come to its end by itself, the first one has no effect.
 	While the test waits, all changes are refused with status 409.
 
+	*PUT /targets* is refused with status 409 as well if a plugin would ignore
+	new targets. The guide to plugins says when.
+
 *--certs* _DIR_
 	Directory with the certificates for the control API. The default is the one
 	in the variable _NETANVIL_CERTS_, or else the first of these that exists:

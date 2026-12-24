@@ -764,7 +764,7 @@ same in both:
 | `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running` from the start, `draining` while it waits for its last requests, then `completed`. An agent that prepares a test shows `starting`, and one without a test an empty state |
 | `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
 | `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
-| `PUT /targets`, `PUT /headers` | Replace all of them |
+| `PUT /targets`, `PUT /headers` | Replace all of them. 409 if the generators of the test would ignore new targets, which `RequestGenerator::target_changes` says before the test starts; 400 for headers if the protocol has none |
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
 

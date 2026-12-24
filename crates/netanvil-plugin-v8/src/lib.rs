@@ -43,6 +43,7 @@ pub struct V8Generator<S: PluginSpec> {
     broken: Option<String>,
     /// What response data the plugin needs. `None` without `on_response`.
     responses: Option<ResponseConfig>,
+    takes_targets: bool,
     callbacks: Callbacks,
     specs: SpecBuilder<S>,
 }
@@ -62,6 +63,7 @@ impl<S: PluginSpec> V8Generator<S> {
             engine: None,
             broken: None,
             responses: None,
+            takes_targets: false,
             callbacks: Callbacks::default(),
             specs: SpecBuilder::new(setup),
         };
@@ -71,13 +73,19 @@ impl<S: PluginSpec> V8Generator<S> {
 
     fn load(&mut self) -> Result<()> {
         let targets = &self.targets;
-        let (engine, responses) = Engine::load(&self.script, self.limits, |scope, functions| {
-            let targets = string_array(scope, targets)?;
-            let config = call(scope, &functions.load, &[targets], "script load")?;
-            read_response_config(scope, config)
-        })?;
+        let (engine, (responses, takes_targets)) =
+            Engine::load(&self.script, self.limits, |scope, functions| {
+                let targets = string_array(scope, targets)?;
+                let config = call(scope, &functions.load, &[targets], "script load")?;
+                let takes_targets = call(scope, &functions.takes_targets, &[], "script load")?;
+                Ok((
+                    read_response_config(scope, config)?,
+                    takes_targets.is_true(),
+                ))
+            })?;
         self.engine = Some(engine);
         self.responses = responses;
+        self.takes_targets = takes_targets;
         Ok(())
     }
 
@@ -200,6 +208,10 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
             Ok(())
         });
         self.callbacks.record(update);
+    }
+
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        self.specs.target_changes(self.takes_targets)
     }
 }
 
@@ -663,8 +675,17 @@ mod tests {
             session_id: None,
         };
         assert_eq!(gen.generate(&ctx).unwrap().url, "http://old.com");
+        assert!(gen.target_changes().check().is_ok());
         gen.update_targets(vec!["http://new.com".to_string()].into());
         assert_eq!(gen.generate(&ctx).unwrap().url, "http://new.com");
+    }
+
+    #[test]
+    fn a_script_without_update_targets_does_not_take_them() {
+        let script = "function generate(ctx) { return { url: 'http://a/' }; }";
+        let gen = V8Generator::<netanvil_types::HttpRequestSpec>::new(script, &[]).unwrap();
+        let reason = gen.target_changes().check().unwrap_err();
+        assert!(reason.contains("has no update_targets"), "{reason}");
     }
 
     #[test]

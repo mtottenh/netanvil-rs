@@ -11,13 +11,14 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use netanvil_sampling::Sampler;
 use netanvil_types::{
-    target::{check_target, resolve_target, Targets},
+    kinds::TargetForm,
+    target::{check_target, resolve_target, OwnTargets, TargetChanges, Targets},
     DnsProtocolConfig, DnsQueryType, DnsRequestSpec, HttpRequestSpec, PluginLimits, Protocol,
     ProtocolSpec, RedisProtocolConfig, RedisRequestSpec, TcpProtocolConfig, TcpRequestSpec,
     UdpProtocolConfig, UdpRequestSpec, ValueDistribution,
@@ -190,6 +191,7 @@ pub struct PluginSetup<S: PluginSpec> {
     targets: Targets,
     config: S::Config,
     limits: PluginLimits,
+    own_targets: Arc<OwnTargets>,
 }
 
 impl<S: PluginSpec> Clone for PluginSetup<S> {
@@ -198,6 +200,7 @@ impl<S: PluginSpec> Clone for PluginSetup<S> {
             targets: self.targets.clone(),
             config: self.config.clone(),
             limits: self.limits,
+            own_targets: self.own_targets.clone(),
         }
     }
 }
@@ -210,6 +213,7 @@ impl<S: PluginSpec> PluginSetup<S> {
                 .map_err(|e| PluginError::Init(e.to_string()))?,
             config,
             limits: PluginLimits::default(),
+            own_targets: Arc::default(),
         })
     }
 
@@ -236,6 +240,7 @@ impl<S: PluginSpec> PluginSetup<S> {
 pub struct SpecBuilder<S: PluginSpec> {
     defaults: S::Defaults,
     request_bytes: usize,
+    own_targets: Arc<OwnTargets>,
 }
 
 impl<S: PluginSpec> SpecBuilder<S> {
@@ -245,10 +250,12 @@ impl<S: PluginSpec> SpecBuilder<S> {
             S::PROTOCOL,
             setup.targets.addrs().to_vec(),
             limits.call_timeout(),
+            setup.own_targets.clone(),
         );
         Self {
             defaults: S::defaults(setup.config, targets),
             request_bytes: limits.request_bytes(),
+            own_targets: setup.own_targets,
         }
     }
 
@@ -286,6 +293,21 @@ impl<S: PluginSpec> SpecBuilder<S> {
         Ok(output)
     }
 
+    /// Whether new targets have an effect. `plugin_takes_them` is whether the
+    /// plugin can learn about them.
+    pub fn target_changes(&self, plugin_takes_them: bool) -> TargetChanges {
+        if plugin_takes_them {
+            return TargetChanges::Taken;
+        }
+        match S::PROTOCOL.facts().target_form {
+            TargetForm::Url => TargetChanges::Refused(
+                "new targets would have no effect: the plugin makes the URLs itself and has no \
+                 update_targets(targets)",
+            ),
+            TargetForm::Address => TargetChanges::ForRequestsWithout(self.own_targets.clone()),
+        }
+    }
+
     /// Switch to new targets. An empty list changes nothing.
     pub fn update_targets(&mut self, targets: &[SocketAddr]) {
         if !targets.is_empty() {
@@ -300,14 +322,21 @@ pub struct TargetPicker {
     targets: Vec<SocketAddr>,
     next: usize,
     names: NameCache,
+    own_targets: Arc<OwnTargets>,
 }
 
 impl TargetPicker {
-    fn new(protocol: Protocol, targets: Vec<SocketAddr>, lookup_timeout: Duration) -> Self {
+    fn new(
+        protocol: Protocol,
+        targets: Vec<SocketAddr>,
+        lookup_timeout: Duration,
+        own_targets: Arc<OwnTargets>,
+    ) -> Self {
         Self {
             targets,
             next: 0,
             names: NameCache::new(protocol, lookup_timeout, resolve_target),
+            own_targets,
         }
     }
 
@@ -317,6 +346,7 @@ impl TargetPicker {
     }
 
     fn pick(&mut self, own: Option<String>) -> Result<SocketAddr> {
+        self.own_targets.note(own.is_some());
         if let Some(own) = own {
             return match SocketAddr::from_str(&own) {
                 Ok(addr) if addr.port() != 0 => Ok(addr),
@@ -841,6 +871,22 @@ mod tests {
         assert_eq!(next(), "127.0.0.1:1");
         assert_eq!(next(), "127.0.0.2:2");
         assert_eq!(next(), "127.0.0.1:1");
+    }
+
+    #[test]
+    fn new_targets_have_an_effect_if_a_request_had_none_of_its_own() {
+        let check = |b: &SpecBuilder<UdpRequestSpec>| b.target_changes(false).check();
+        let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
+        assert!(check(&b).unwrap_err().contains("not known yet"));
+        let own = encode(&(udp(b"x", None), Some("127.0.0.9:9")));
+        b.postcard(&own).unwrap();
+        assert!(check(&b).unwrap_err().contains("a target of its own"));
+        b.postcard(&encode(&udp(b"x", None))).unwrap();
+        assert!(check(&b).is_ok());
+
+        // It can change its own.
+        let b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
+        assert!(b.target_changes(true).check().is_ok());
     }
 
     #[test]

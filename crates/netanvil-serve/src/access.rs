@@ -32,9 +32,15 @@ impl Port {
         match self {
             // Everybody else goes through a leader.
             Self::Agent => &[Kind::Leader, Kind::Metrics],
-            // A viewer would see the credentials in a test, and a submitter could
-            // stop the tests of others. So neither of them counts.
-            Self::Test | Self::LeaderServer => &[Kind::Metrics, Kind::Signal, Kind::Operator],
+            // Nobody can submit anything here.
+            Self::Test => &[Kind::Metrics, Kind::Viewer, Kind::Signal, Kind::Operator],
+            Self::LeaderServer => &[
+                Kind::Metrics,
+                Kind::Viewer,
+                Kind::Signal,
+                Kind::Submitter,
+                Kind::Operator,
+            ],
         }
     }
 
@@ -309,9 +315,13 @@ mod tests {
                 ReadTests,
                 PushSignal,
                 SubmitTest,
+                SubmitPlugin,
+                ControlOwnTests,
                 ControlAnyTest,
             ]
         };
+        let look = || vec![ReadMetrics, ReadTests];
+        let own = vec![ReadMetrics, ReadTests, SubmitTest, ControlOwnTests];
         for (kind, expected) in [
             ("agent", [vec![], vec![], vec![]]),
             ("server", [vec![], vec![], vec![]]),
@@ -319,9 +329,8 @@ mod tests {
             ("metrics", PORTS.map(|_| vec![ReadMetrics])),
             ("signal", [vec![], vec![PushSignal], vec![PushSignal]]),
             ("operator", [vec![], everything(), everything()]),
-            // Not yet.
-            ("viewer", [vec![], vec![], vec![]]),
-            ("submitter", [vec![], vec![], vec![]]),
+            ("viewer", [vec![], look(), look()]),
+            ("submitter", [vec![], vec![], own]),
         ] {
             assert_eq!(at_each_port(kind), expected, "{kind}");
         }
@@ -343,7 +352,8 @@ mod tests {
                 assert!(!client.can_change() && !client.comes_first());
                 let expected = match kind {
                     Kind::Metrics => true,
-                    Kind::Operator => port != Port::Agent,
+                    Kind::Viewer | Kind::Operator => port != Port::Agent,
+                    Kind::Submitter => port == Port::LeaderServer,
                     _ => false,
                 };
                 assert_eq!(reads, expected, "{port:?} {kind}");
@@ -378,8 +388,19 @@ mod tests {
             ),
             (
                 refusal(Port::Test, None, "netanvil:leader:l1", None),
-                "this needs a certificate of kind metrics or signal or operator, and yours is of \
-                 kind leader (l1). To ask for one: netanvil-cli certs request --as KIND",
+                "this needs a certificate of kind metrics or viewer or signal or operator, and \
+                 yours is of kind leader (l1). To ask for one: netanvil-cli certs request --as KIND",
+            ),
+            (
+                refusal(
+                    Port::LeaderServer,
+                    None,
+                    "netanvil:submitter:ci",
+                    Some(Permission::SubmitPlugin),
+                ),
+                "to submit plugins that all agents then run you need a certificate of kind \
+                 operator, and yours is of kind submitter (ci). To ask for one: netanvil-cli \
+                 certs request --as operator",
             ),
             (
                 refusal(
@@ -388,8 +409,8 @@ mod tests {
                     "netanvil:metrics:p1",
                     Some(Permission::SubmitTest),
                 ),
-                "to submit tests and plugins you need a certificate of kind operator, and yours is \
-                 of kind metrics (p1). To ask for one: netanvil-cli certs request --as operator",
+                "to submit tests you need a certificate of kind submitter or operator, and yours \
+                 is of kind metrics (p1). To ask for one: netanvil-cli certs request --as KIND",
             ),
         ] {
             assert_eq!(said, expected);

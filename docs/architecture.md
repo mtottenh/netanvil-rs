@@ -807,7 +807,9 @@ build without it.
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
-| Somebody who may submit tests | Generate any load, run plugins | Trusted with that. But a test cannot name files on the leader or an agent, and agents only obey leaders |
+| Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
+| Somebody who may submit tests (`submitter`) | Generate any load | Trusted with that. But they can neither submit a plugin nor control the tests of others. A test cannot name files on the leader or an agent, and agents only obey leaders |
+| Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that |
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
 | An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody |
 | Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
@@ -827,11 +829,13 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `metrics` |
-| `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator` |
+| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `submitter`, `viewer`, `metrics` |
+| `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator`, `submitter`, `viewer` |
 | `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
-| `SubmitTest` | `POST /tests` | `operator` |
-| `ControlAnyTest` | All other changes there, up to ending a test | `operator` |
+| `SubmitTest` | `POST /tests` | `operator`, `submitter` |
+| `SubmitPlugin` | The same, if the test has a plugin | `operator` |
+| `ControlOwnTests` | All other changes of a test in the list of a leader, up to cancelling it, if the same name has submitted it | `operator`, `submitter` |
+| `ControlAnyTest` | The same for all other tests, and all changes of `test --api-port` | `operator` |
 | `DriveAgent` | Everything on an agent except its metrics | `leader` |
 
 The last column has the kinds of certificates. On top of that, each service only
@@ -840,17 +844,16 @@ knows some of them, and refuses the others even if the same CA has signed them:
 | Service | Its own certificate | Its clients |
 |---------|---------------------|-------------|
 | `agent` | `agent.crt` | `leader`, `metrics` |
-| `leader-server` | `server.crt` | `operator`, `signal`, `metrics` |
-| `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `signal`, `metrics` |
+| `leader-server` | `server.crt` | `operator`, `submitter`, `viewer`, `signal`, `metrics` |
+| `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `viewer`, `signal`, `metrics` |
 
-So an operator can only use agents through a leader, and the certificate of a leader
-is no use at the API of a leader. `Kind::permissions` in `netanvil-serve` has the only
-list of who may do what, and no other code asks who a client is. The code also has
-`viewer` and `submitter`, which no service knows yet and which nobody can get. Each
-service can list its routes. Tests compare all this with tables that are written by
-hand, and try every route of every port with every kind of certificate. On a path that
-does not exist, or with a method that it does not have, whoever may do nothing is
-refused like everywhere else, and all others are told so.
+So an operator can only use agents through a leader, and the
+certificate of a leader is no use at the API of a leader. `Kind::permissions` in
+`netanvil-serve` has the only list of who may do what, and no other code asks who a
+client is. Each service can list its routes. Tests compare all this with
+tables that are written by hand, and try every route of every port with every kind of
+certificate. On a path that does not exist, or with a method that it does not have,
+whoever may do nothing is refused like everywhere else, and all others are told so.
 
 **What a certificate says.** Kind and name are in a mark, a URI like
 `netanvil:leader:leader1` among the alternative names. `Mark` in `netanvil-serve` is
@@ -859,6 +862,24 @@ if there are several, if it is not exactly in this form, or if the certificate d
 not state that it is for a client. A name has only small letters, digits, `.`, `_` and
 `-`, so it can be used in logs and paths as it is. Everything else in the certificate
 is only for people.
+
+**Whose test it is.** A leader daemon keeps with each test who has submitted it: the
+name in the certificate and its serial number. The test belongs to the name, so a new
+certificate for the same person makes no difference. What somebody can do with their
+own tests still depends on the kind of their certificate. A route only knows what is
+needed at least. So `TestQueue` takes the `Caller` for everything that changes a test,
+and asks for what this test needs. The same goes for a plugin. No handler can forget
+that. Tests that older releases have stored belong to nobody, which means that they
+need `ControlAnyTest`. Signals are for every test, because the program that watches a
+target does not know whose test that is.
+
+**What is hidden.** Whoever cannot control a test sees that it is there, how it goes and
+how it has ended. What it sends is `[hidden]`: the values of headers, bodies, payloads
+and arguments, the code of a plugin, and what a URL asks for after a `?`. A new option
+stays hidden until somebody adds it to the list of those that are open, in
+`netanvil_types::spec`. The errors of a test with a plugin are hidden, too, because they
+can quote its code. For all others there is `plugin_sha256`, which only says whether two
+tests have the same one.
 
 **Both directions.** A leader only sends a test to an address if the certificate there
 is valid for this address and has the mark of an agent, so nobody can pose as an agent
@@ -1443,7 +1464,8 @@ by a single crate: a second one that wants it has to add a row.
 | `reqwest` | `distributed` |
 | `rustls` | `http`, `serve`, `certs`, `distributed`, `cli` |
 | `x509-parser` | `serve`, `certs` |
-| `ring`, `time` | `certs`, `login` |
+| `ring` | `certs`, `login`, `distributed` |
+| `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 

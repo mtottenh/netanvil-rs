@@ -2,7 +2,9 @@
 
 use std::time::SystemTime;
 
+use netanvil_serve::{Permission, Who};
 pub use netanvil_types::spec::*;
+use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -129,6 +131,22 @@ pub struct TestInfo {
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
     pub config_summary: String,
+    /// Whose test it is. Those of older releases belong to nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_by: Option<Who>,
+    /// Who has cancelled it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<Who>,
+    /// What was changed while it was running. Of the signals with the same name
+    /// from the same client only the first. Not in the list of all tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<Change>,
+    /// How many more changes there were. The audit log has them all.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub changes_left_out: u64,
+    /// Which plugin generates its requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_sha256: Option<String>,
     /// Why the test failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -140,6 +158,83 @@ pub struct TestInfo {
     /// They are only known until the leader ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_stored: Option<String>,
+}
+
+/// Something that somebody has done to a running test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Change {
+    pub at: String,
+    pub by: Who,
+    /// For people to read.
+    pub what: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Which plugin a test has. The same as `sha256sum` says about its file.
+pub(crate) fn plugin_sha256(spec: &TestSpec) -> Option<String> {
+    let hash = digest(&SHA256, &spec.plugin.as_ref()?.source);
+    Some(hash.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// So much of what a client has sent shows what it was.
+const LONGEST_CHANGE: usize = 200;
+
+impl TestInfo {
+    /// How many changes are kept with a test. It may run for days, with a program that
+    /// changes it every second. The documentation gives this, and is tested with it.
+    pub const KEPT_CHANGES: usize = 100;
+
+    /// A new test, which waits for its turn.
+    pub(crate) fn queued(id: TestId, config_summary: String) -> Self {
+        Self {
+            id,
+            status: TestStatus::Queued,
+            created_at: format_timestamp(SystemTime::now()),
+            started_at: None,
+            completed_at: None,
+            config_summary,
+            submitted_by: None,
+            stopped_by: None,
+            changes: Vec::new(),
+            changes_left_out: 0,
+            plugin_sha256: None,
+            error: None,
+            invalid: false,
+            not_stored: None,
+        }
+    }
+
+    /// What somebody needs to control this test, and to see everything in it.
+    pub fn needs(&self, who: &Who) -> Permission {
+        match &self.submitted_by {
+            Some(owner) if owner.is(who) => Permission::ControlOwnTests,
+            _ => Permission::ControlAnyTest,
+        }
+    }
+
+    pub(crate) fn changed(&mut self, by: &Who, what: &str) {
+        if self.changes.len() < Self::KEPT_CHANGES {
+            self.changes.push(Change {
+                at: format_timestamp(SystemTime::now()),
+                by: by.clone(),
+                what: what.chars().take(LONGEST_CHANGE).collect(),
+            });
+        } else {
+            self.changes_left_out += 1;
+        }
+    }
+
+    /// Same, for something that a program does every few seconds.
+    pub(crate) fn keeps_changing(&mut self, by: &Who, what: &str) {
+        let same = |c: &Change| c.by == *by && what.chars().take(LONGEST_CHANGE).eq(c.what.chars());
+        let is_known = self.changes.iter().any(same);
+        if !is_known && self.changes.len() < Self::KEPT_CHANGES {
+            self.changed(by, what);
+        }
+    }
 }
 
 /// ISO 8601 timestamp from SystemTime (no chrono dependency).

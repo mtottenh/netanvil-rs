@@ -25,8 +25,10 @@ const JSON: &str = "Content-Type: application/json\r\n";
 /// Kinds of clients, and somebody whose certificate says nothing about him.
 const LEADER: &str = "leader";
 const METRICS: &str = "metrics";
-const OPERATOR: &str = "operator";
+const VIEWER: &str = "viewer";
 const SIGNAL: &str = "signal";
+const SUBMITTER: &str = "submitter";
+const OPERATOR: &str = "operator";
 const NOBODY: &str = "";
 
 /// Signs the certificates of services and clients.
@@ -149,7 +151,8 @@ fn routes() -> Routes {
         .add(ReadTests, Method::GET, "/see", ok)
         .add(PushSignal, Method::PUT, "/signal", ok)
         .add(SubmitTest, Method::POST, "/do", length)
-        .add(SubmitTest, Method::PUT, "/own", name)
+        .add(SubmitPlugin, Method::POST, "/plugin", ok)
+        .add(ControlOwnTests, Method::PUT, "/own", name)
         // The same path for others.
         .add(ControlAnyTest, Method::PUT, "/metrics", ok)
         // Only an agent has such a route.
@@ -225,31 +228,32 @@ fn status(addr: SocketAddr, kind: &str, request: &str, headers: &str, body: &str
 #[test]
 fn everything_needs_its_permission() {
     let addr = service();
-    for (request, metrics, signal, operator) in [
-        ("GET /health", 200, 403, 200),
-        ("GET /docs", 403, 403, 200),
-        ("GET /metrics", 200, 403, 200),
-        ("HEAD /metrics", 200, 403, 200),
-        ("GET /see", 403, 403, 200),
-        ("PUT /signal", 403, 200, 200),
-        ("POST /do", 403, 403, 200),
-        ("PUT /metrics", 403, 403, 200),
-        ("POST /drive", 403, 403, 403),
+    let kinds = [METRICS, VIEWER, SIGNAL, SUBMITTER, OPERATOR];
+    for (request, expected) in [
+        ("GET /health", [200, 200, 403, 200, 200]),
+        ("GET /docs", [403, 200, 403, 200, 200]),
+        ("GET /metrics", [200, 200, 403, 200, 200]),
+        ("HEAD /metrics", [200, 200, 403, 200, 200]),
+        ("GET /see", [403, 200, 403, 200, 200]),
+        ("PUT /signal", [403, 403, 200, 403, 200]),
+        ("POST /do", [403, 403, 403, 200, 200]),
+        ("POST /plugin", [403, 403, 403, 403, 200]),
+        ("PUT /own", [403, 403, 403, 200, 200]),
+        ("PUT /metrics", [403, 403, 403, 403, 200]),
+        ("POST /drive", [403; 5]),
         // Nothing is there, but whoever may do nothing is refused all the same.
-        ("GET /unknown", 404, 404, 404),
-        ("GET /metrics/", 404, 404, 404),
-        ("GET //metrics", 404, 404, 404),
-        ("POST /unknown", 404, 404, 404),
-        ("DELETE /see", 405, 405, 405),
-        ("DELETE /health", 405, 405, 405),
+        ("GET /unknown", [404; 5]),
+        ("GET /metrics/", [404; 5]),
+        ("GET //metrics", [404; 5]),
+        ("POST /unknown", [404; 5]),
+        ("DELETE /see", [405; 5]),
+        ("DELETE /health", [405; 5]),
     ] {
         let status = |kind| status(addr, kind, request, "", "");
-        for nobody in [NOBODY, LEADER, "server", "viewer"] {
+        for nobody in [NOBODY, LEADER, "agent", "server"] {
             assert_eq!(status(nobody), 403, "{nobody}: {request}");
         }
-        assert_eq!(status(METRICS), metrics, "{request}");
-        assert_eq!(status(SIGNAL), signal, "{request}");
-        assert_eq!(status(OPERATOR), operator, "{request}");
+        assert_eq!(kinds.map(status), expected, "{request}");
     }
 }
 
@@ -329,7 +333,7 @@ fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
 
 #[test]
 fn a_handler_can_ask_who_that_is() {
-    let answer = exchange(service(), OPERATOR, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
+    let answer = exchange(service(), SUBMITTER, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
     assert!(
         answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
         "{answer}"
@@ -445,9 +449,12 @@ fn a_refusal_says_what_is_missing() {
         (NOBODY, "does not say who has it"),
         (
             METRICS,
-            "of kind operator, and yours is of kind metrics (x)",
+            "of kind submitter or operator, and yours is of kind metrics (x)",
         ),
-        (LEADER, "of kind operator, and yours is of kind leader (x)"),
+        (
+            LEADER,
+            "of kind submitter or operator, and yours is of kind leader (x)",
+        ),
     ] {
         let answer = exchange(addr, kind, "POST /do HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
@@ -782,7 +789,7 @@ fn there_is_always_a_place_for_whoever_controls_everything() {
         let line = match kind {
             METRICS => "GET /metrics",
             SIGNAL => "PUT /signal",
-            OPERATOR => "GET /see",
+            VIEWER | SUBMITTER | OPERATOR => "GET /see",
             LEADER => "POST /drive",
             _ => panic!("what does a {kind} do?"),
         };
@@ -919,7 +926,8 @@ fn a_list_has_every_route() {
         ("GET", "/see", ReadTests),
         ("PUT", "/signal", PushSignal),
         ("POST", "/do", SubmitTest),
-        ("PUT", "/own", SubmitTest),
+        ("POST", "/plugin", SubmitPlugin),
+        ("PUT", "/own", ControlOwnTests),
         ("PUT", "/metrics", ControlAnyTest),
         ("POST", "/drive", DriveAgent),
     ];

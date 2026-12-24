@@ -2514,6 +2514,7 @@ dependencies = [
  "netanvil-test-servers",
  "netanvil-types",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

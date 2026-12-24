@@ -82,11 +82,20 @@ without them:
 A client of the API needs a certificate of the CA in _ca.crt_ as well. What it can do
 depends on what this says:
 
-- An _operator_ can do everything. That includes plugins and any load on all agents.
+- An _operator_ can do everything. That includes plugins, any load on all agents, and
+  the tests of others.
+- A _submitter_ can submit tests without a plugin, and change and stop those that
+  were submitted with the same name. That also means any load on all agents.
+- A _viewer_ can see all tests and results, but change nothing.
 - With one for a _signal_, a program can use *PUT /tests/{id}/signal*, and nothing
   else.
 - With one for _metrics_, a program can read _/metrics/prometheus_ and _/health_, and
   nothing else.
+
+What a test sends is only shown to operators and to the one who has submitted it. In
+place of values of headers, bodies, payloads, the code of a plugin and what a URL asks
+for after a _?_, all others see _[hidden]_. The same goes for the errors of a test with a
+plugin, which can quote its code.
 
 Everybody else is refused, also with a certificate of the same CA. The files are read
 at the start. Restart the daemon for new ones.
@@ -118,7 +127,7 @@ the same.
 	Another port for Prometheus, on all interfaces. Exposes the same aggregated
 	metrics as one-shot mode, so Prometheus scrape configuration is
 	identical regardless of which leader variant is running. Clients need a
-	certificate for _metrics_ or an _operator_ here as well. Omit to disable.
+	certificate here as well, for example one for _metrics_. Omit to disable.
 
 # HEALTH OPTIONS
 
@@ -155,6 +164,9 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   the test to its end.
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
+  _submitted_by_ says whose test it is, _stopped_by_ who has cancelled it, and
+  _changes_ what was done to it while it ran, each with the name and the serial number
+  of a certificate. _plugin_sha256_ says which plugin it has.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
   waits for its requests in flight. A second one ends that wait. Agents
   that do not confirm it within 4 seconds count as lost. If the load has already ended by itself, or the test has
@@ -241,9 +253,9 @@ With a port of its own for Prometheus:
 
 	netanvil-cli leader-server --workers agent1:9090,agent2:9090 --certs /etc/netanvil --results-dir /var/lib/netanvil/results --max-results 500 --metrics-port 9500
 
-Submit a test via curl, with the certificate of an operator:
+Submit a test via curl, with the certificate of a submitter:
 
-	curl --cacert ca.crt --cert operator.crt --key operator.key -X POST https://leader:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
+	curl --cacert ca.crt --cert submitter.crt --key submitter.key -X POST https://leader:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
 
 # SEE ALSO
 

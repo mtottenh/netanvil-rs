@@ -566,11 +566,12 @@ const LEADER_ROUTES: &Table = &[
     ("GET", "/agents", "ReadTests"),
     ("PUT", "/tests/x/signal", "PushSignal"),
     ("POST", "/tests", "SubmitTest"),
-    ("DELETE", "/tests/x", "ControlAnyTest"),
-    ("PUT", "/tests/x/rate", "ControlAnyTest"),
-    ("PUT", "/tests/x/hold", "ControlAnyTest"),
-    ("DELETE", "/tests/x/hold", "ControlAnyTest"),
-    ("PUT", "/tests/x/controller", "ControlAnyTest"),
+    // For a test of somebody else, `ControlAnyTest`.
+    ("DELETE", "/tests/x", "ControlOwnTests"),
+    ("PUT", "/tests/x/rate", "ControlOwnTests"),
+    ("PUT", "/tests/x/hold", "ControlOwnTests"),
+    ("DELETE", "/tests/x/hold", "ControlOwnTests"),
+    ("PUT", "/tests/x/controller", "ControlOwnTests"),
 ];
 
 /// Of a single test.
@@ -608,7 +609,7 @@ const PERMISSIONS: &[(&str, &[&str], &str)] = &[
     (
         "ReadTests",
         &["viewer", "submitter", "operator"],
-        "to see all tests and everything in them you need",
+        "to see all tests and their results you need",
     ),
     (
         "PushSignal",
@@ -618,12 +619,22 @@ const PERMISSIONS: &[(&str, &[&str], &str)] = &[
     (
         "SubmitTest",
         &["submitter", "operator"],
-        "to submit tests and plugins you need",
+        "to submit tests you need",
+    ),
+    (
+        "SubmitPlugin",
+        &["operator"],
+        "to submit plugins that all agents then run you need",
+    ),
+    (
+        "ControlOwnTests",
+        &["submitter", "operator"],
+        "to change and stop own tests you need",
     ),
     (
         "ControlAnyTest",
         &["operator"],
-        "to change and stop all tests you need",
+        "to change and stop all tests and see everything in them you need",
     ),
     ("DriveAgent", &["leader"], "to control every agent you need"),
 ];
@@ -631,8 +642,8 @@ const PERMISSIONS: &[(&str, &[&str], &str)] = &[
 /// Whose certificates count at an agent, at a test, and at a leader with an API.
 /// All others may do nothing there, whatever the table above says.
 const AT_AN_AGENT: &[&str] = &["leader", "metrics"];
-const AT_A_TEST: &[&str] = &["metrics", "signal", "operator"];
-const AT_A_LEADER: &[&str] = &["metrics", "signal", "operator"];
+const AT_A_TEST: &[&str] = &["metrics", "viewer", "signal", "operator"];
+const AT_A_LEADER: &[&str] = &["metrics", "viewer", "signal", "submitter", "operator"];
 
 fn has(kind: &str, permission: &str) -> bool {
     let entry = PERMISSIONS.iter().find(|(p, _, _)| *p == permission);

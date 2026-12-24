@@ -22,7 +22,7 @@ use netanvil_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
-use crate::test_info::{TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +347,11 @@ impl ResultStore {
         self.index.iter().map(|(_, info)| info.clone()).collect()
     }
 
+    pub fn info(&self, id: &TestId) -> Option<&TestInfo> {
+        let mut all = self.index.iter().map(|(_, info)| info);
+        all.find(|i| i.id == *id)
+    }
+
     /// A number for the next test.
     pub fn next_number(&self) -> u64 {
         self.index.iter().map(|(n, _)| n + 1).max().unwrap_or(1)
@@ -384,7 +389,7 @@ impl ResultStore {
     /// Load a single test entry by ID.
     pub fn load_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         // An ID comes from a client. Only a known one may become a path.
-        self.index.iter().find(|(_, i)| i.id == *id)?;
+        self.info(id)?;
         read_entry(&self.entry_path(id))
             .map_err(|e| tracing::error!("cannot read the stored test {id}: {e}"))
             .ok()
@@ -486,7 +491,12 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
             constraint.remove("tracking_gain");
         }
     }
-    Ok(serde_json::from_value(entry)?)
+    let mut entry: StoredTestEntry = serde_json::from_value(entry)?;
+    // They did not store this one.
+    if entry.info.plugin_sha256.is_none() {
+        entry.info.plugin_sha256 = plugin_sha256(&entry.spec);
+    }
+    Ok(entry)
 }
 
 fn write_entry(path: &Path, entry: &StoredTestEntry) -> std::io::Result<()> {
@@ -523,21 +533,15 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn make_info(id: &str, status: TestStatus) -> TestInfo {
         TestInfo {
-            id: TestId(id.into()),
             status,
             // For all from the same second.
             created_at: "2026-01-02T03:04:05Z".into(),
-            started_at: None,
-            completed_at: None,
-            config_summary: "test".into(),
-            error: None,
-            invalid: false,
-            not_stored: None,
+            ..TestInfo::queued(TestId(id.into()), "test".into())
         }
     }
 
@@ -598,7 +602,8 @@ mod tests {
         }
     }
 
-    fn distributed() -> DistributedTestResult {
+    /// Some result of a test.
+    pub fn distributed() -> DistributedTestResult {
         let mut histograms = netanvil_metrics::LatencyHistograms::default();
         let (response, service) = (&mut histograms.response_time, &mut histograms.service_time);
         response.record_n(20_000_000, 90).unwrap();

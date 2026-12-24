@@ -40,7 +40,6 @@ use netanvil_types::{
 
 use super::{Cli, Commands};
 use crate::access::Certificates;
-use crate::commands::certs::KINDS;
 
 /// Examples that are expected to fail: those that are wrong on purpose, for
 /// instance to show an error, and those that are ahead of the program. Each has
@@ -1695,9 +1694,8 @@ fn limits_of_services() -> Vec<Place> {
 fn limits_of_certificates() -> Vec<Place> {
     let page = "man/netanvil-cli-certs.1.scd";
     let longest = Lifetime::longest;
-    let mut lifetimes: Vec<_> = KINDS
-        .map(|kind| format!("- *{kind}*: at most {}, ", longest(kind)))
-        .into();
+    let of_kind = |kind: &Kind| format!("- *{kind}*: at most {}, ", longest(*kind));
+    let mut lifetimes: Vec<_> = Kind::ALL.iter().map(of_kind).collect();
     lifetimes.extend([
         format!("are valid for {} ", Lifetime::CA),
         format!("begin {} in the past", Lifetime::HEAD_START),

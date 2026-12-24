@@ -5,11 +5,11 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
-use netanvil_serve::Credentials;
+use netanvil_serve::{Caller, Credentials, Permission, Refused, Who};
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
@@ -22,10 +22,13 @@ use crate::coordinator::{
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
 use crate::signal::HttpSignalPoller;
-use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{format_timestamp, plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the test queue, accessible from the HTTP server
 /// and the scheduler.
+///
+/// Whatever changes a test needs to know the [`Caller`] who wants that, and checks
+/// what they may do. A route only checks what somebody needs at least.
 #[derive(Clone)]
 pub struct TestQueue {
     inner: Arc<Mutex<QueueInner>>,
@@ -90,10 +93,18 @@ struct RunningTest {
 }
 
 /// Why a command was not passed on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotSent {
     NotRunning,
     Ending,
+    /// Not for this client.
+    NotAllowed(Refused),
+}
+
+impl From<Refused> for NotSent {
+    fn from(refused: Refused) -> Self {
+        Self::NotAllowed(refused)
+    }
 }
 
 /// Configuration for the test queue scheduler.
@@ -117,6 +128,15 @@ pub enum EnqueueError {
     Invalid(String),
     #[error("cannot store the test: {0}")]
     Storage(#[from] std::io::Error),
+    /// Not from this client.
+    #[error("{}", .0.error)]
+    NotAllowed(Refused),
+}
+
+impl From<Refused> for EnqueueError {
+    fn from(refused: Refused) -> Self {
+        Self::NotAllowed(refused)
+    }
 }
 
 /// How a test ended.
@@ -185,18 +205,29 @@ impl TestQueue {
         queue
     }
 
-    /// Enqueue a test from a `TestSpec` (API path). Fails without queueing
-    /// anything when the spec is not a valid test or cannot be stored.
-    pub fn enqueue(&self, mut spec: TestSpec) -> Result<TestId, EnqueueError> {
+    /// The state of all tests.
+    fn lock(&self) -> MutexGuard<'_, QueueInner> {
+        self.inner.lock().unwrap()
+    }
+
+    /// Enqueue a test from a `TestSpec` (API path), which then belongs to whoever
+    /// has submitted it. Fails without queueing anything when they may not do that,
+    /// or when the spec is not a valid test or cannot be stored.
+    pub fn enqueue(&self, mut spec: TestSpec, by: &Caller) -> Result<TestId, EnqueueError> {
+        by.require(Permission::SubmitTest)?;
+        if spec.plugin.is_some() {
+            by.require(Permission::SubmitPlugin)?;
+        }
         let config = checked_config(spec.clone(), &self.policy).map_err(EnqueueError::Invalid)?;
         // From here on, only the configuration in memory has them.
         spec.withhold_secrets();
         let summary = spec.summary();
-        self.enqueue_inner(config, Some(spec), summary)
+        self.enqueue_inner(config, summary, Some((spec, by)))
     }
 
-    /// Enqueue a test from a pre-built `TestConfig` (one-shot CLI path).
-    /// Fails without queueing anything when the configuration is not valid.
+    /// Enqueue a test from a pre-built `TestConfig` (one-shot CLI path). It belongs
+    /// to nobody but this process. Fails without queueing anything when the
+    /// configuration is not valid.
     pub fn enqueue_config(
         &self,
         config: TestConfig,
@@ -205,30 +236,25 @@ impl TestQueue {
         config
             .validate()
             .map_err(|e| EnqueueError::Invalid(e.to_string()))?;
-        self.enqueue_inner(config, None, summary)
+        self.enqueue_inner(config, summary, None)
     }
 
     fn enqueue_inner(
         &self,
         config: TestConfig,
-        spec: Option<TestSpec>,
-        config_summary: String,
+        summary: String,
+        submitted: Option<(TestSpec, &Caller)>,
     ) -> Result<TestId, EnqueueError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let id = std::iter::repeat_with(TestId::generate)
             .find(|id| inner.info(id).is_none())
             .expect("endless");
+        let (spec, by) = submitted.unzip();
         let entry = QueueEntry {
             info: TestInfo {
-                id: id.clone(),
-                status: TestStatus::Queued,
-                created_at: format_timestamp(SystemTime::now()),
-                started_at: None,
-                completed_at: None,
-                config_summary,
-                error: None,
-                invalid: false,
-                not_stored: None,
+                submitted_by: by.map(|by| by.who().clone()),
+                plugin_sha256: spec.as_ref().and_then(plugin_sha256),
+                ..TestInfo::queued(id.clone(), summary)
             },
             config,
             spec,
@@ -246,12 +272,12 @@ impl TestQueue {
 
     /// List all tests (finished, running, queued).
     pub fn list(&self) -> Vec<TestInfo> {
-        self.inner.lock().unwrap().list()
+        self.lock().list()
     }
 
     /// Get info for a specific test.
     pub fn get_info(&self, id: &TestId) -> Option<TestInfo> {
-        self.inner.lock().unwrap().info(id)
+        self.lock().info(id).cloned()
     }
 
     /// Get a finished test, whether it could be stored or not. `None` as long as
@@ -264,7 +290,7 @@ impl TestQueue {
     /// Get everything that is stored about a test, or would be if that had not
     /// failed.
     pub fn get_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         match inner.unstored(id) {
             Some(test) => Some(StoredTestEntry {
                 info: test.info.clone(),
@@ -278,7 +304,7 @@ impl TestQueue {
 
     /// Get the result of a finished test.
     pub fn get_result(&self, id: &TestId) -> Option<StoredTestResult> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         match inner.unstored(id) {
             Some(test) => test.result.clone(),
             None => inner.store.load_entry(id)?.result,
@@ -287,33 +313,51 @@ impl TestQueue {
 
     /// Get live progress for the currently running test.
     pub fn get_progress(&self, id: &TestId) -> Option<DistributedProgressUpdate> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let progress = inner.running(id)?.progress.lock().unwrap().clone();
         progress
     }
 
-    fn send(&self, id: &TestId, command: LeaderCommand) -> Result<(), NotSent> {
-        let inner = self.inner.lock().unwrap();
-        let test = inner.running(id).ok_or(NotSent::NotRunning)?;
-        if test.is_ending.load(Ordering::Relaxed) {
-            return Err(NotSent::Ending);
-        }
-        test.commands.send(command).map_err(|_| NotSent::Ending)
+    /// Pass a change to the running test, for somebody who may control it.
+    fn change(
+        &self,
+        id: &TestId,
+        by: &Caller,
+        command: LeaderCommand,
+        what: &str,
+    ) -> Result<(), NotSent> {
+        let mut inner = self.lock();
+        inner.check_control(id, by)?;
+        inner.send(id, command)?.changed(by.who(), what);
+        Ok(())
     }
 
     /// Send a hold command to the currently running test.
-    pub fn send_hold(&self, id: &TestId, rps: f64) -> Result<(), NotSent> {
-        self.send(id, LeaderCommand::Hold(HoldCommand::Hold(rps)))
+    pub fn send_hold(&self, id: &TestId, rps: f64, by: &Caller) -> Result<(), NotSent> {
+        let command = LeaderCommand::Hold(HoldCommand::Hold(rps));
+        self.change(id, by, command, &format!("hold at {rps} requests/s"))
     }
 
     /// Send a release command to the currently running test.
-    pub fn send_release(&self, id: &TestId) -> Result<(), NotSent> {
-        self.send(id, LeaderCommand::Hold(HoldCommand::Release))
+    pub fn send_release(&self, id: &TestId, by: &Caller) -> Result<(), NotSent> {
+        let command = LeaderCommand::Hold(HoldCommand::Release);
+        self.change(id, by, command, "release")
     }
 
-    /// Push an external signal to the currently running test.
-    pub fn send_signal(&self, id: &TestId, name: String, value: f64) -> Result<(), NotSent> {
-        self.send(id, LeaderCommand::Signal { name, value })
+    /// Push an external signal to the currently running test, whosever that is.
+    pub fn send_signal(
+        &self,
+        id: &TestId,
+        name: String,
+        value: f64,
+        by: &Caller,
+    ) -> Result<(), NotSent> {
+        by.require(Permission::PushSignal)?;
+        let what = format!("signal {name}");
+        let mut inner = self.lock();
+        let test = inner.send(id, LeaderCommand::Signal { name, value })?;
+        test.keeps_changing(by.who(), &what);
+        Ok(())
     }
 
     /// Send a controller parameter update and wait for the response.
@@ -322,13 +366,23 @@ impl TestQueue {
         id: &TestId,
         action: String,
         params: serde_json::Value,
+        by: &Caller,
     ) -> Result<Result<serde_json::Value, String>, NotSent> {
-        self.request(id, |reply| LeaderCommand::UpdateController {
+        self.lock().check_control(id, by)?;
+        let what = format!("controller: {action} {params}");
+        let command = |reply| LeaderCommand::UpdateController {
             action,
             params,
             reply,
-        })
-        .await
+        };
+        let answer = self.request(id, command).await?;
+        if answer.is_ok() {
+            let mut inner = self.lock();
+            if let Some(test) = inner.running_mut(id) {
+                test.entry.info.changed(by.who(), &what);
+            }
+        }
+        Ok(answer)
     }
 
     /// Request controller introspection info.
@@ -346,49 +400,35 @@ impl TestQueue {
         command: impl FnOnce(flume::Sender<Result<T, String>>) -> LeaderCommand,
     ) -> Result<Result<T, String>, NotSent> {
         let (reply, answer) = flume::bounded(1);
-        self.send(id, command(reply))?;
+        self.lock().send(id, command(reply))?;
         // The coordinator answers at once, unless the test has just ended.
         answer.recv_async().await.map_err(|_| NotSent::Ending)
     }
 
-    /// Cancel a queued or running test. One whose load has ended by itself is not
-    /// cancelled by the first call, as the client could not know that. The second
-    /// call ends the wait for requests in flight.
-    pub fn cancel(&self, id: &TestId) -> CancelResult {
-        let inner = &mut *self.inner.lock().unwrap();
-        let position = inner.pending.iter().position(|e| e.info.id == *id);
-        if let Some(entry) = position.and_then(|p| inner.pending.remove(p)) {
-            return match inner.finish(entry, TestStatus::Cancelled, None, None) {
-                Err(e) if e.can_run_again => CancelResult::NotForGood(e.why),
-                _ => CancelResult::Cancelled,
-            };
-        }
-        let running = inner.running.as_mut();
-        if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
-            let is_second = std::mem::replace(&mut running.was_cancelled, true);
-            if is_second && !inner.unwanted.contains(&id.0) {
-                inner.unwanted.push(id.0.clone());
-            }
-            let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
-            let _ = running.commands.send(match is_second {
-                true => LeaderCommand::CancelNow,
-                false => LeaderCommand::Cancel,
-            });
-            return match was_ending && !is_second {
-                true => CancelResult::OnlyWaiting,
-                false => CancelResult::Stopping,
-            };
-        }
-        match inner.info(id) {
-            Some(info) => CancelResult::AlreadyDone(info.status),
-            None => CancelResult::NotFound,
+    /// Cancel a queued or running test, for somebody who may control it. One whose load
+    /// has ended by itself is not cancelled by the first call, as the client could not
+    /// know that. The second call ends the wait for requests in flight.
+    pub fn cancel(&self, id: &TestId, by: &Caller) -> Result<CancelResult, Refused> {
+        let mut inner = self.lock();
+        inner.check_control(id, by)?;
+        Ok(inner.cancel(id, Some(by.who())))
+    }
+
+    /// Cancel a test of this process, from [`enqueue_config`](Self::enqueue_config).
+    pub fn cancel_own(&self, id: &TestId) -> CancelResult {
+        let mut inner = self.lock();
+        let waiting = inner.pending.iter();
+        let mut open = waiting.chain(inner.running.iter().map(|r| &r.entry));
+        match open.any(|e| e.info.id == *id && e.spec.is_none()) {
+            true => inner.cancel(id, None),
+            false => CancelResult::NotFound,
         }
     }
 
     /// Let the scheduler end: the running test is cancelled, unless it only waits
     /// for its last requests, and those in the queue remain for the next leader.
     pub fn shut_down(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.closing = true;
         if let Some(running) = &inner.running {
             let _ = running.commands.send(LeaderCommand::Cancel);
@@ -402,10 +442,10 @@ impl TestQueue {
     pub async fn run_scheduler(&self, config: QueueConfig) {
         // The same after a restart, so that agents which are still busy with a
         // test of this leader can be freed.
-        let leader_id = self.inner.lock().unwrap().store.leader_id().to_string();
+        let leader_id = self.lock().store.leader_id().to_string();
         loop {
             let next = {
-                let inner = self.inner.lock().unwrap();
+                let inner = self.lock();
                 if inner.closing {
                     return;
                 }
@@ -430,7 +470,7 @@ impl TestQueue {
 
     /// The first test in the queue cannot be run.
     fn fail_first(&self, id: &TestId, error: String) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if let Some(entry) = inner.take_first(id) {
             let _ = inner.finish(entry, TestStatus::Failed, None, Some(error));
         }
@@ -455,7 +495,7 @@ impl TestQueue {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
         coordinator.set_agents(config.agents.clone());
-        coordinator.set_unwanted(self.inner.lock().unwrap().unwanted.clone());
+        coordinator.set_unwanted(self.lock().unwanted.clone());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
         coordinator.on_progress(move |update| {
@@ -468,7 +508,7 @@ impl TestQueue {
 
         {
             // In one step, so that everybody always finds the test in one state.
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             if inner.closing {
                 return;
             }
@@ -500,7 +540,7 @@ impl TestQueue {
 
     /// Record how the running test ended.
     fn record_outcome(&self, outcome: Outcome) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let Some(mut running) = inner.running.take() else {
             return;
         };
@@ -535,6 +575,10 @@ impl TestQueue {
             }
             error => error,
         };
+        if status == TestStatus::Completed {
+            // Whoever wanted to stop it was too late.
+            running.entry.info.stopped_by = None;
+        }
         let _ = inner.finish(running.entry, status, result, error);
     }
 }
@@ -548,6 +592,69 @@ impl QueueInner {
 
     fn running(&self, id: &TestId) -> Option<&RunningTest> {
         self.running.as_ref().filter(|r| r.entry.info.id == *id)
+    }
+
+    fn running_mut(&mut self, id: &TestId) -> Option<&mut RunningTest> {
+        self.running.as_mut().filter(|r| r.entry.info.id == *id)
+    }
+
+    /// Whether somebody may control this test, if there is one.
+    fn check_control(&self, id: &TestId, by: &Caller) -> Result<(), Refused> {
+        let Some(info) = self.info(id) else {
+            return Ok(());
+        };
+        by.require(info.needs(by.who())).map_err(|refused| {
+            let whose = match &info.submitted_by {
+                Some(who) => format!("{} has submitted this test", who.name),
+                None => "this test belongs to nobody".into(),
+            };
+            Refused::new(refused.status, format!("{whose}: {}", refused.error))
+        })
+    }
+
+    /// Pass something to the running test.
+    fn send(&mut self, id: &TestId, command: LeaderCommand) -> Result<&mut TestInfo, NotSent> {
+        let test = self.running_mut(id).ok_or(NotSent::NotRunning)?;
+        if test.is_ending.load(Ordering::Relaxed) {
+            return Err(NotSent::Ending);
+        }
+        let sent = test.commands.send(command);
+        sent.map_err(|_| NotSent::Ending)?;
+        Ok(&mut test.entry.info)
+    }
+
+    /// See [`TestQueue::cancel`].
+    fn cancel(&mut self, id: &TestId, by: Option<&Who>) -> CancelResult {
+        let position = self.pending.iter().position(|e| e.info.id == *id);
+        if let Some(mut entry) = position.and_then(|p| self.pending.remove(p)) {
+            entry.info.stopped_by = by.cloned();
+            return match self.finish(entry, TestStatus::Cancelled, None, None) {
+                Err(e) if e.can_run_again => CancelResult::NotForGood(e.why),
+                _ => CancelResult::Cancelled,
+            };
+        }
+        let running = self.running.as_mut();
+        if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
+            let is_second = std::mem::replace(&mut running.was_cancelled, true);
+            if is_second && !self.unwanted.contains(&id.0) {
+                self.unwanted.push(id.0.clone());
+            }
+            let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
+            let _ = running.commands.send(match is_second {
+                true => LeaderCommand::CancelNow,
+                false => LeaderCommand::Cancel,
+            });
+            if was_ending && !is_second {
+                return CancelResult::OnlyWaiting;
+            }
+            let stopped_by = &mut running.entry.info.stopped_by;
+            *stopped_by = stopped_by.take().or(by.cloned());
+            return CancelResult::Stopping;
+        }
+        match self.info(id) {
+            Some(info) => CancelResult::AlreadyDone(info.status),
+            None => CancelResult::NotFound,
+        }
     }
 
     fn unstored(&self, id: &TestId) -> Option<&Finished> {
@@ -572,8 +679,15 @@ impl QueueInner {
         all
     }
 
-    fn info(&self, id: &TestId) -> Option<TestInfo> {
-        self.list().into_iter().find(|i| i.id == *id)
+    fn info(&self, id: &TestId) -> Option<&TestInfo> {
+        // As in `list`, the state in memory comes first.
+        let running = self.running.iter().map(|r| &r.entry.info);
+        let mut in_memory = running
+            .chain(self.pending.iter().map(|e| &e.info))
+            .chain(self.unstored.iter().map(|t| &t.info));
+        in_memory
+            .find(|i| i.id == *id)
+            .or_else(|| self.store.info(id))
     }
 
     /// The test is over, whether that could be stored or not. What could not be
@@ -679,4 +793,79 @@ pub enum CancelResult {
     AlreadyDone(TestStatus),
     /// No test with this ID.
     NotFound,
+}
+
+#[cfg(test)]
+mod tests {
+    use netanvil_certs::testing::machine;
+    use netanvil_serve::{Kind, Port};
+
+    use super::*;
+    use crate::result_store::tests::distributed;
+
+    fn config() -> TestConfig {
+        TestConfig {
+            targets: vec!["http://127.0.0.1:1/".into()],
+            ..Default::default()
+        }
+    }
+
+    /// A queue with a test that is running. Its load may be over already.
+    fn with_running(is_ending: bool) -> (TestQueue, TestId) {
+        let dir = tempfile::tempdir().unwrap();
+        // This test has no spec, so nothing of it is stored.
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let id = queue.enqueue_config(config(), String::new()).unwrap();
+        let mut inner = queue.lock();
+        inner.running = Some(RunningTest {
+            entry: inner.take_first(&id).unwrap(),
+            progress: Arc::default(),
+            commands: flume::unbounded().0,
+            is_ending: Arc::new(is_ending.into()),
+            was_cancelled: false,
+        });
+        drop(inner);
+        (queue, id)
+    }
+
+    fn operator(name: &str) -> Caller {
+        machine().caller(Port::LeaderServer, Kind::Operator, name)
+    }
+
+    /// Somebody may want to stop a test at the moment when it ends by itself.
+    #[test]
+    fn whoever_is_too_late_has_not_stopped_a_test() {
+        for (cancelled, status) in [
+            (false, TestStatus::Completed),
+            (true, TestStatus::Cancelled),
+        ] {
+            let (queue, id) = with_running(false);
+            let cancel = queue.cancel(&id, &operator("olga"));
+            assert_eq!(cancel, Ok(CancelResult::Stopping));
+            queue.record_outcome(Ok(DistributedTestResult {
+                cancelled,
+                ..distributed()
+            }));
+            let info = queue.get_info(&id).unwrap();
+            assert_eq!(info.status, status);
+            assert_eq!(info.stopped_by.is_some(), cancelled);
+        }
+    }
+
+    /// The first one after the end of the load has not stopped anything, but the second
+    /// one has ended the wait for the last requests.
+    #[test]
+    fn whoever_ends_the_wait_has_stopped_a_test() {
+        let [ann, bob] = ["ann", "bob"].map(operator);
+        let (queue, id) = with_running(true);
+        for (by, result, stopped_by) in [
+            (&ann, CancelResult::OnlyWaiting, None),
+            (&bob, CancelResult::Stopping, Some(&bob)),
+            (&ann, CancelResult::Stopping, Some(&bob)),
+        ] {
+            assert_eq!(queue.cancel(&id, by), Ok(result));
+            let info = queue.get_info(&id).unwrap();
+            assert_eq!(info.stopped_by.as_ref(), stopped_by.map(Caller::who));
+        }
+    }
 }

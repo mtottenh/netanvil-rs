@@ -1,20 +1,28 @@
 //! What clients may do.
 
+use serde::Serialize;
+
 use crate::Kind;
 
 /// What a client needs for a route. Everything asks for permissions, and only the
 /// table in [`Kind::permissions`] knows who has them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Permission {
     /// Read metrics: how fast a test is and how it goes, but not what it does.
     ReadMetrics,
-    /// See tests with everything that is in them, their results, and the agents.
+    /// See tests, their results, and the agents. What a test sends is only for
+    /// those who may control it.
     ReadTests,
     /// Report the value of a signal by which the rate of a test is controlled.
     PushSignal,
-    /// Submit tests, also with plugins.
+    /// Submit tests without a plugin.
     SubmitTest,
-    /// Change, stop and cancel tests, whoever has submitted them.
+    /// Submit tests with a plugin, which is a program that the agents run.
+    SubmitPlugin,
+    /// Change, stop and cancel the tests that one has submitted.
+    ControlOwnTests,
+    /// The same with those of others.
     ControlAnyTest,
     /// Use an agent.
     DriveAgent,
@@ -25,10 +33,12 @@ impl Permission {
     pub const fn what_for(self) -> &'static str {
         match self {
             Self::ReadMetrics => "read metrics",
-            Self::ReadTests => "see all tests and everything in them",
+            Self::ReadTests => "see all tests and their results",
             Self::PushSignal => "send signals that change the rate of a test",
-            Self::SubmitTest => "submit tests and plugins",
-            Self::ControlAnyTest => "change and stop all tests",
+            Self::SubmitTest => "submit tests",
+            Self::SubmitPlugin => "submit plugins that all agents then run",
+            Self::ControlOwnTests => "change and stop own tests",
+            Self::ControlAnyTest => "change and stop all tests and see everything in them",
             Self::DriveAgent => "control every agent",
         }
     }
@@ -37,7 +47,12 @@ impl Permission {
     pub(crate) const fn only_reads(self) -> bool {
         match self {
             Self::ReadMetrics | Self::ReadTests => true,
-            Self::PushSignal | Self::SubmitTest | Self::ControlAnyTest | Self::DriveAgent => false,
+            Self::PushSignal
+            | Self::SubmitTest
+            | Self::SubmitPlugin
+            | Self::ControlOwnTests
+            | Self::ControlAnyTest
+            | Self::DriveAgent => false,
         }
     }
 
@@ -46,7 +61,12 @@ impl Permission {
     pub(crate) const fn controls_everything(self) -> bool {
         match self {
             Self::ControlAnyTest | Self::DriveAgent => true,
-            Self::ReadMetrics | Self::ReadTests | Self::PushSignal | Self::SubmitTest => false,
+            Self::ReadMetrics
+            | Self::ReadTests
+            | Self::PushSignal
+            | Self::SubmitTest
+            | Self::SubmitPlugin
+            | Self::ControlOwnTests => false,
         }
     }
 }
@@ -64,13 +84,16 @@ impl Kind {
             Self::Metrics => &[ReadMetrics],
             Self::Viewer => &[ReadMetrics, ReadTests],
             Self::Signal => &[PushSignal],
-            Self::Submitter => &[ReadMetrics, ReadTests, SubmitTest],
-            // Not `DriveAgent`: people use agents through a leader.
+            // Not plugins: the secrets of a CI job leak most easily.
+            Self::Submitter => &[ReadMetrics, ReadTests, SubmitTest, ControlOwnTests],
+            // Not `DriveAgent`: behind the back of a leader nothing would be recorded.
             Self::Operator => &[
                 ReadMetrics,
                 ReadTests,
                 PushSignal,
                 SubmitTest,
+                SubmitPlugin,
+                ControlOwnTests,
                 ControlAnyTest,
             ],
         }

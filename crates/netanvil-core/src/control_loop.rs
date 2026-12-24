@@ -47,7 +47,10 @@ impl ControlLoop {
         let controller = self.controller.as_ref()?;
         let scheduled = match self.hold {
             HoldState::Held { .. } => None,
-            HoldState::Released => controller.next_change(),
+            // `None` also if it is too far away to be represented.
+            HoldState::Released => controller
+                .until_next_change()
+                .and_then(|time| Instant::now().checked_add(time)),
         };
         self.commanded.into_iter().chain(scheduled).min()
     }
@@ -184,6 +187,8 @@ pub fn override_signals(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use netanvil_types::RateDecision;
 
@@ -230,7 +235,7 @@ mod tests {
     }
 
     /// Changes to 7 at its time.
-    struct Scheduled(Option<Instant>);
+    struct Scheduled(Option<Duration>);
 
     impl RateController for Scheduled {
         fn update(&mut self, _: &MetricsSummary) -> RateDecision {
@@ -239,7 +244,7 @@ mod tests {
         fn current_rate(&self) -> f64 {
             1.0
         }
-        fn next_change(&self) -> Option<Instant> {
+        fn until_next_change(&self) -> Option<Duration> {
             self.0
         }
         fn take_change(&mut self) -> Option<f64> {
@@ -249,18 +254,36 @@ mod tests {
 
     #[test]
     fn a_scheduled_change_needs_no_measurements_but_waits_for_the_end_of_a_hold() {
-        let time = Some(Instant::now());
         let mut control = ControlLoop::default();
         assert_eq!(control.next_change(), None);
-        control.start(Box::new(Scheduled(time)));
+        control.start(Box::new(Scheduled(Some(Duration::ZERO))));
         control.hold(HoldCommand::Hold(5.0));
         assert_eq!(control.update(None), 5.0);
         assert_eq!(control.next_change(), None);
         control.hold(HoldCommand::Release);
-        assert_eq!(control.next_change(), time);
+        assert!(control.next_change().unwrap() <= Instant::now());
         assert_eq!(control.update(None), 7.0);
         assert_eq!(control.next_change(), None);
         assert_eq!(control.update(None), 7.0);
+    }
+
+    /// The clock of a controller stands still until the test starts, however long
+    /// the setup takes.
+    #[test]
+    fn a_change_is_due_when_the_clock_of_the_controller_says_so() {
+        use crate::{Clock, StepRateController, TestClock};
+        let clock = std::sync::Arc::new(TestClock::new());
+        let secs = Duration::from_secs;
+        let steps = vec![(secs(0), 1.0), (secs(5), 2.0)];
+        let controller = StepRateController::new(steps, clock.now(), clock.clone()).unwrap();
+        let mut control = ControlLoop::default();
+        control.start(Box::new(controller));
+        std::thread::sleep(Duration::from_millis(5));
+        let now = Instant::now();
+        assert!(control.next_change().unwrap() >= now + secs(5));
+        clock.advance(secs(4));
+        let change = control.next_change().unwrap();
+        assert!(change >= now + secs(1) && change < now + secs(5));
     }
 
     /// All that change the rate without a look at measurements.

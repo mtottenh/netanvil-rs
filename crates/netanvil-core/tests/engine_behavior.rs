@@ -1071,3 +1071,46 @@ fn request_ids_are_unique_across_the_workers_of_a_test() {
     let ids: HashSet<u64> = seen.iter().map(|&(_, id)| id).collect();
     assert_eq!(ids.len(), seen.len(), "request IDs were reused");
 }
+
+/// CPU time a thread of this process has used, and whether it has real-time
+/// priority.
+fn timer_thread_usage() -> Option<(Duration, bool)> {
+    std::fs::read_dir("/proc/self/task").ok()?.find_map(|task| {
+        let task = task.ok()?.path();
+        let read = |file| std::fs::read_to_string(task.join(file)).ok();
+        if read("comm")?.trim() != "netanvil-timer" {
+            return None;
+        }
+        // The first field is the time on the CPU in nanoseconds.
+        let used = read("schedstat")?.split(' ').next()?.parse().ok()?;
+        let id = task.file_name()?.to_str()?.parse().ok()?;
+        // SAFETY: only reads the policy of a thread.
+        let policy = unsafe { libc::sched_getscheduler(id) };
+        Some((Duration::from_nanos(used), policy == libc::SCHED_FIFO))
+    })
+}
+
+/// Otherwise the kernel stops it for 50 ms in every second. Runs without other
+/// tests in this process, which have timer threads of the same name.
+#[test]
+#[ignore = "needs CAP_SYS_NICE and a process of its own"]
+fn a_real_time_timer_thread_takes_breaks() {
+    let config = TestConfig {
+        targets: vec!["http://localhost/".into()],
+        duration: Duration::from_secs(3),
+        rate: RateConfig::Static { rps: 50_000.0 },
+        num_cores: 1,
+        ..Default::default()
+    };
+    let test = std::thread::spawn(|| run_test(config, |_| MockExecutor::instant()));
+    std::thread::sleep(Duration::from_secs(1));
+    let start = Instant::now();
+    let (before, is_real_time) = timer_thread_usage().expect("the timer runs");
+    assert!(is_real_time, "no right to use real-time priority");
+    std::thread::sleep(Duration::from_millis(1500));
+    let elapsed = start.elapsed();
+    let (after, _) = timer_thread_usage().expect("the timer still runs");
+    test.join().unwrap().unwrap();
+    let awake = (after - before).as_secs_f64() / elapsed.as_secs_f64();
+    assert!(awake < 0.93, "awake {awake:.3} of the time");
+}

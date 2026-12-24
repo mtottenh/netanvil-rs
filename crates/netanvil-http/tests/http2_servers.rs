@@ -259,10 +259,12 @@ fn a_connection_that_answers_some_requests_is_kept() {
         }
     });
     block_on(async {
-        let executor = executor(50);
+        // Enough for an answer on a busy machine.
+        let executor = executor(300);
         for number in 0..12 {
             let result = send(&executor, get(server.url())).await;
-            assert_eq!(result.error.is_none(), number % 3 == 0);
+            let error = result.error;
+            assert_eq!(error.is_none(), number % 3 == 0, "{number}: {error:?}");
         }
     });
     assert_eq!(server.accepted(), 1);

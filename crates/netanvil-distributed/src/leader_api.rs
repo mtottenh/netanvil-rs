@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -17,6 +17,7 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{ApiResponse, JsonBody, Permission, Refused, Route, Routes, Service};
+use netanvil_types::old_format::explain_test;
 use netanvil_types::{ControllerView, TestConfig};
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
@@ -110,10 +111,8 @@ async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl In
     leader_server::handle_prometheus(State(state.leader_metrics.clone())).await
 }
 
-async fn create_test(
-    State(state): State<Arc<LeaderApiState>>,
-    JsonBody(config): JsonBody<TestConfig>,
-) -> Answer<Value> {
+async fn create_test(State(state): State<Arc<LeaderApiState>>, request: Request) -> Answer<Value> {
+    let config: TestConfig = JsonBody::read(request, explain_test).await?;
     let id = state.queue.enqueue(config).map_err(|e| match e {
         EnqueueError::Invalid(e) => Refused::invalid(format!("invalid test: {e}")),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

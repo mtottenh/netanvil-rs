@@ -13,10 +13,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::Json;
 use netanvil_core::TestResult;
+use netanvil_types::old_format::explain_test;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
@@ -247,8 +248,9 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
 
 async fn post_test_start(
     State(state): State<Agent>,
-    JsonBody(config): JsonBody<TestConfig>,
+    request: Request,
 ) -> Result<Json<ApiResponse>, Refused> {
+    let config: TestConfig = JsonBody::read(request, explain_test).await?;
     let started = state.start(config).await;
     let refused = started.map_err(|e| match e {
         StartError::Busy(with) => Refused::conflict(format!("test already running: {with}")),

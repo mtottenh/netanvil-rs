@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 
 use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
+use netanvil_types::old_format::explain_rate;
 use netanvil_types::parse::format_duration;
 use netanvil_types::{
     check_rps, BaselineMultiplier, BoundsConfig, ConstraintClassConfig, ConstraintConfig,
@@ -432,8 +433,14 @@ impl RateArgs {
 fn read(path: &Path) -> Result<RateConfig> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read --rate-config {}", path.display()))?;
-    let rate = serde_json::from_str(&text)
-        .with_context(|| format!("invalid --rate-config {}", path.display()))?;
+    let rate = serde_json::from_str(&text).map_err(|e| {
+        let old = serde_json::from_str(&text).ok();
+        match old.and_then(|old| explain_rate(&old)) {
+            Some(explanation) => anyhow::Error::msg(explanation),
+            None => e.into(),
+        }
+    });
+    let rate = rate.with_context(|| format!("invalid --rate-config {}", path.display()))?;
     ensure!(
         matches!(rate, RateConfig::Adaptive { .. }),
         "--rate-config {}: this is no configuration for adaptive mode",

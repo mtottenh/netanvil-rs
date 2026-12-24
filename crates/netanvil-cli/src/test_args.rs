@@ -1911,6 +1911,25 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_in_the_format_of_an_older_release_is_shown_in_the_new_one() {
+        let files = Files::new();
+        let read = |text: &str| {
+            std::fs::write(files.0.path().join("own.json"), text).unwrap();
+            parse(&files.line("--url http://a --rate-mode adaptive --rate-config @own.json"))
+        };
+        let old = r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 77.0},
+            "warmup": {"rps": 5.0, "duration": {"secs": 4, "nanos": 0}}, "constraints": []}}"#;
+        let error = format!("{:#}", read(old).err().unwrap());
+        assert!(error.contains("own.json"), "{error}");
+        let (_, new) = error.split_once("current format: ").unwrap();
+        let rate = serde_json::to_value(read(new).unwrap().0.rate).unwrap();
+        assert_eq!(rate["bounds"]["max_rps"], 77.0);
+        assert_eq!(rate["warmup"]["duration"], "4s");
+        let error = format!("{:#}", read(r#"{"Adaptive": 5}"#).err().unwrap());
+        assert!(error.contains("missing field `type`"), "{error}");
+    }
+
+    #[test]
     fn options_without_the_one_they_belong_to_are_errors() {
         for (args, expected) in [
             (

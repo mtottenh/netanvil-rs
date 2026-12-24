@@ -255,6 +255,22 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
 }
 
 #[test]
+fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let old = json!({
+        "targets": [format!("http://{}/", target.addr)], "num_cores": 1,
+        "duration": {"secs": 1, "nanos": 0}, "rate": {"Static": {"rps": 20.0}},
+    });
+    let (status, error) = agent.send("POST", "/test/start", &old);
+    assert_eq!(status, 400, "{error}");
+    let (_, new) = error.split_once("current format: ").expect(&error);
+    let new: Value = serde_json::from_str(new).unwrap();
+    assert_eq!(agent.send("POST", "/test/start", &new), (200, "".into()));
+    assert_eq!(agent.finish()["total_requests"], 20);
+}
+
+#[test]
 fn the_operator_limits_what_plugins_may_use() {
     let mut server = new_server(2);
     let default = server.max_plugin_limits();

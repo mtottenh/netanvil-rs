@@ -217,6 +217,40 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
     }
 }
 
+/// Whoever upgrades gets their own test in the new format, but nothing that may be
+/// secret, since errors end up in logs.
+#[test]
+fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
+    let (addr, state) = start_server();
+    let old = serde_json::json!({
+        "targets": ["http://localhost:9999"], "duration": "10s", "num_cores": 3,
+        "headers": [["Authorization", "c2VjcmV0"]], "error_status_threshold": 500,
+        "rate": {"type": "Static", "rps": 100},
+    });
+    let (status, answer) = post(&addr, "/tests", &old.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(!error.contains("c2VjcmV0"), "{error}");
+    let (reason, new) = error.split_once("current format: ").unwrap();
+    assert!(reason.contains("release 0.1.36 and older"), "{error}");
+    let new: serde_json::Value = serde_json::from_str(new).unwrap();
+    assert_eq!(
+        (&new["cores"], &new["error_threshold"]),
+        (&3.into(), &500.into())
+    );
+    assert!(state.queue.list().is_empty());
+    let (status, answer) = post(&addr, "/tests", &new.to_string());
+    assert_eq!(status, 200, "{answer}");
+
+    // With a mistake, it is not known what was meant.
+    let mut wrong = old;
+    wrong["num_core"] = 3.into();
+    let (status, answer) = post(&addr, "/tests", &wrong.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("unknown field"), "{error}");
+}
+
 #[test]
 fn create_test_with_invalid_duration_returns_400() {
     let (addr, _) = start_server();

@@ -10,7 +10,10 @@ use std::process::Command;
 use common::*;
 use netanvil_certs::{Ca, Error, Scope};
 use netanvil_serve::Kind;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SignatureAlgorithm,
+    PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateRevocationListDer;
 
@@ -299,18 +302,24 @@ fn a_ca_of_ours_is_only_moved_as_a_whole() {
 /// `webpki` would take it for a CA like any other, but not `openssl`.
 #[test]
 fn a_ca_below_another_one_is_not_taken_over() {
-    let authority = |name: &str| {
+    let authority = |name: &str, key: &'static SignatureAlgorithm| {
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.use_authority_key_identifier_extension = true;
-        (params, KeyPair::generate().unwrap())
+        (params, KeyPair::generate_for(key).unwrap())
     };
-    let (root, root_key) = authority("the first");
+    let ec = &PKCS_ECDSA_P256_SHA256;
+    let (root, root_key) = authority("the first", ec);
     let root = root.self_signed(&root_key).unwrap();
-    // The second can also be the first with a new key.
-    for name in ["below it", "the first"] {
-        let (below, key) = authority(name);
+    for (name, kind) in [
+        ("below it", ec),
+        // The first with a new key.
+        ("the first", ec),
+        // No signature by the first fits such a key, so only the names say it.
+        ("below it", &PKCS_ED25519),
+    ] {
+        let (below, key) = authority(name, kind);
         let below = below.signed_by(&key, &root, &root_key).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);

@@ -13,7 +13,9 @@ use rcgen::{
 use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use x509_parser::der_parser::oid;
-use x509_parser::prelude::{AlgorithmIdentifier, FromDer, X509Certificate, X509Error};
+use x509_parser::prelude::{
+    AlgorithmIdentifier, FromDer, ParsedExtension, X509Certificate, X509Error,
+};
 
 use crate::certificate::{check_addresses, utc, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
@@ -297,11 +299,12 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
     let by_another_key = match ca.verify_signature(None) {
         Ok(()) => false,
         Err(X509Error::SignatureVerificationError) => true,
-        // It cannot be checked here. But a key only makes signatures of its type.
+        // It cannot be checked here. But a key only makes signatures of its type, and
+        // the certificate can say which key it was.
         Err(_) => {
             let used = type_of_key(&ca.signature_algorithm);
             let own = type_of_key(&ca.public_key().algorithm);
-            used.zip(own).is_some_and(|(used, own)| used != own)
+            used.zip(own).is_some_and(|(used, own)| used != own) || names_another_key(&ca)
         }
     };
     if ca.issuer().as_raw() != ca.subject().as_raw() || by_another_key {
@@ -326,6 +329,19 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
         );
     }
     Ok(())
+}
+
+/// Whether a certificate says that it was signed with another key than its own.
+fn names_another_key(ca: &X509Certificate) -> bool {
+    let (mut own, mut used) = (None, None);
+    for extension in ca.extensions() {
+        match extension.parsed_extension() {
+            ParsedExtension::SubjectKeyIdentifier(id) => own = Some(id),
+            ParsedExtension::AuthorityKeyIdentifier(id) => used = id.key_identifier.as_ref(),
+            _ => {}
+        }
+    }
+    used.is_some() && used != own
 }
 
 /// RSA, an elliptic curve or Ed25519, whatever is done with such a key. The numbers

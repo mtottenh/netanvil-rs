@@ -70,7 +70,10 @@ pub use traits::{
     RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
-pub use validation::{check_headers, check_not_too_long, check_rps, MAX_HEADERS, MAX_RPS, MIN_RPS};
+pub use validation::{
+    check_headers, check_not_too_long, check_rps, CONTROL_INTERVALS, MAX_DURATION, MAX_HEADERS,
+    MAX_RPS, MIN_RPS,
+};
 
 #[cfg(test)]
 mod tests {

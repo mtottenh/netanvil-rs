@@ -43,11 +43,17 @@ kinds! {
 pub struct ProtocolFacts {
     /// In lower case.
     pub name: &'static str,
+    /// As in a sentence.
+    pub title: &'static str,
     /// The schemes of its targets, which no other protocol has.
     pub schemes: &'static [Scheme],
     pub target_form: TargetForm,
-    /// Whether requests use connections, which can be kept and limited.
-    pub has_connections: bool,
+    /// The limit on connections per core and target if the user does not choose
+    /// one, with 0 for no limit. `None` if there are no connections, which could
+    /// be kept or limited.
+    ///
+    /// HTTP has no limit, so that a slow target cannot hold back the load.
+    pub default_max_connections: Option<usize>,
     /// The request timeout if the user does not choose one.
     ///
     /// Datagrams get lost, and nothing but the timeout tells: a request whose
@@ -57,6 +63,12 @@ pub struct ProtocolFacts {
     /// What to do instead of putting credentials into a target, if they have
     /// another place.
     pub credentials: Option<&'static str>,
+}
+
+impl ProtocolFacts {
+    pub fn has_connections(&self) -> bool {
+        self.default_max_connections.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -91,9 +103,10 @@ const fn encrypted(name: &'static str) -> Scheme {
 impl Protocol {
     const HTTP: ProtocolFacts = ProtocolFacts {
         name: "http",
+        title: "HTTP",
         schemes: &[plain("http"), encrypted("https")],
         target_form: TargetForm::Url,
-        has_connections: true,
+        default_max_connections: Some(0),
         default_request_timeout: Duration::from_secs(30),
         credentials: Some(
             "send them in a header, for example with --header/-H or `headers`: \
@@ -102,33 +115,37 @@ impl Protocol {
     };
     const TCP: ProtocolFacts = ProtocolFacts {
         name: "tcp",
+        title: "TCP",
         schemes: &[plain("tcp")],
         target_form: TargetForm::Address,
-        has_connections: true,
+        default_max_connections: Some(100),
         default_request_timeout: Duration::from_secs(30),
         credentials: None,
     };
     const UDP: ProtocolFacts = ProtocolFacts {
         name: "udp",
+        title: "UDP",
         schemes: &[plain("udp")],
         target_form: TargetForm::Address,
-        has_connections: false,
+        default_max_connections: None,
         default_request_timeout: Duration::from_secs(5),
         credentials: None,
     };
     const DNS: ProtocolFacts = ProtocolFacts {
         name: "dns",
+        title: "DNS",
         schemes: &[plain("dns")],
         target_form: TargetForm::Address,
-        has_connections: false,
+        default_max_connections: None,
         default_request_timeout: Duration::from_secs(5),
         credentials: None,
     };
     const REDIS: ProtocolFacts = ProtocolFacts {
         name: "redis",
+        title: "Redis",
         schemes: &[plain("redis")],
         target_form: TargetForm::Address,
-        has_connections: true,
+        default_max_connections: Some(100),
         default_request_timeout: Duration::from_secs(30),
         credentials: Some(
             "give the password with --redis-password-file, NETANVIL_REDIS_PASSWORD or \
@@ -179,7 +196,7 @@ impl Protocol {
 
     pub fn with_connections() -> Vec<Self> {
         let all = Self::ALL.iter().copied();
-        all.filter(|p| p.facts().has_connections).collect()
+        all.filter(|p| p.facts().has_connections()).collect()
     }
 }
 
@@ -330,8 +347,8 @@ impl std::fmt::Display for PluginType {
     }
 }
 
-/// `a, b and c`
-fn enumerate(names: &[String], last: &str) -> String {
+/// For messages: `a, b and c`.
+pub fn enumerate(names: &[String], last: &str) -> String {
     match names {
         [] => String::new(),
         [name] => name.clone(),

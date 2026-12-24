@@ -11,7 +11,7 @@ use compio::net::TcpStream;
 use futures::future::{select, Either};
 use netanvil_net::{
     classify_io, close_socket, connect, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
-    Lease, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS,
+    Lease, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
 };
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
@@ -20,10 +20,6 @@ use netanvil_types::RequestExecutor;
 
 use crate::counter::{DnsPacketSource, QueryCounter};
 use crate::wire::{self, Response, NXDOMAIN};
-
-/// Largest datagram UDP can carry. Servers are only asked for up to 4096
-/// bytes, but one that sends more must not have its response cut silently.
-const MAX_DATAGRAM: usize = 65535;
 
 /// Configuration of a [`DnsExecutor`].
 #[derive(Debug, Clone)]
@@ -108,6 +104,8 @@ impl DnsExecutor {
             sockets: UdpSockets::new(connect.clone(), config.max_sockets, config.loss_timeout),
             connect,
             counter: Rc::default(),
+            // Servers are only asked for up to 4096 bytes, but one that sends more
+            // must not have its response cut silently.
             receive_buffers: BufferCache::new(MAX_DATAGRAM),
             config,
         }

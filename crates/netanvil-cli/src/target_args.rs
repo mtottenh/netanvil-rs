@@ -2,14 +2,60 @@
 
 use anyhow::Result;
 
+use netanvil_types::parse::format_duration;
 use netanvil_types::{
-    ConnectionPolicy, CountDistribution, DnsMode, HttpVersion, InFlightCap, TestSpec,
-    TlsClientConfig,
+    ConnectionConfig, ConnectionPolicy, CountDistribution, DnsMode, HttpVersion, InFlightCap,
+    TestSpec, TlsClientConfig,
 };
 
 use crate::parsing::{
     distribution, duration, parse_bandwidth, parse_http_version, ConnectionPolicyName,
 };
+use crate::test_args::default_by_protocol;
+
+const PERSISTENT_RATIO: f64 = 0.7;
+
+fn help_for_timeout() -> String {
+    let default = default_by_protocol(|p| Some(format_duration(p.default_request_timeout)));
+    format!("Limit on a whole request [default: {default}]")
+}
+
+fn help_for_connect_timeout() -> String {
+    let default = format_duration(ConnectionConfig::default().connect_timeout);
+    format!(
+        "Limit on opening an HTTP connection: name resolution, TCP connect and TLS handshake \
+         together [default: {default}]"
+    )
+}
+
+fn help_for_max_connections() -> String {
+    let default = default_by_protocol(|p| {
+        p.default_max_connections.map(|n| match n {
+            0 => "unlimited".into(),
+            n => n.to_string(),
+        })
+    });
+    format!(
+        "Connections per core and target. Further requests wait for one, and the wait counts as \
+         latency. 0 = unlimited [default: {default}]"
+    )
+}
+
+fn help_for_max_in_flight() -> String {
+    let (least, most) = InFlightCap::AUTO.into_inner();
+    format!(
+        "Maximum concurrent requests per core: \"auto\", \"unlimited\" or a number. Requests \
+         beyond the limit are dropped and counted. Auto allows for the rate and timeout, between \
+         {least} and {most}"
+    )
+}
+
+fn help_for_persistent_ratio() -> String {
+    format!(
+        "For the mixed policy: fraction of requests that reuse connections (0.0-1.0) [default: \
+         {PERSISTENT_RATIO}]"
+    )
+}
 
 #[derive(clap::Args)]
 #[command(next_help_heading = "Connections to the target")]
@@ -19,25 +65,16 @@ pub struct TargetArgs {
     #[arg(long, default_value = "1.1", value_parser = parse_http_version)]
     http_version: HttpVersion,
 
-    /// Limit on a whole request [default: 5s for UDP and DNS, otherwise 30s]
-    #[arg(long, value_parser = duration)]
+    #[arg(long, value_parser = duration, help = help_for_timeout())]
     timeout: Option<String>,
 
-    /// Limit on opening an HTTP connection: name resolution, TCP connect and
-    /// TLS handshake together [default: 5s]
-    #[arg(long, value_parser = duration)]
+    #[arg(long, value_parser = duration, help = help_for_connect_timeout())]
     connect_timeout: Option<String>,
 
-    /// Connections per core and target. Further requests wait for one, and the
-    /// wait counts as latency. 0 = unlimited [default: unlimited for HTTP, 100
-    /// for TCP and Redis]
-    #[arg(long)]
+    #[arg(long, help = help_for_max_connections())]
     max_connections: Option<usize>,
 
-    /// Maximum concurrent requests per core: "auto", "unlimited" or a number.
-    /// Requests beyond the limit are dropped and counted. Auto allows for the
-    /// rate and timeout, between 1024 and 4096.
-    #[arg(long, default_value = "auto")]
+    #[arg(long, default_value = "auto", help = help_for_max_in_flight())]
     max_in_flight: InFlightCap,
 
     /// When connections are used again: "keepalive" (always), "always-new" (a
@@ -46,9 +83,7 @@ pub struct TargetArgs {
     #[arg(long, default_value = "keepalive")]
     connection_policy: ConnectionPolicyName,
 
-    /// For the mixed policy: fraction of requests that reuse connections
-    /// (0.0-1.0) [default: 0.7]
-    #[arg(long)]
+    #[arg(long, help = help_for_persistent_ratio())]
     persistent_ratio: Option<f64>,
 
     /// For the mixed policy: how many requests a connection is used for.
@@ -113,7 +148,7 @@ impl TargetArgs {
             ConnectionPolicyName::AlwaysNew => Some(ConnectionPolicy::AlwaysNew),
             ConnectionPolicyName::NoReuse => Some(ConnectionPolicy::NoReuse),
             ConnectionPolicyName::Mixed => Some(ConnectionPolicy::Mixed {
-                persistent_ratio: self.persistent_ratio.unwrap_or(0.7),
+                persistent_ratio: self.persistent_ratio.unwrap_or(PERSISTENT_RATIO),
                 connection_lifetime: self.conn_lifetime,
             }),
         };

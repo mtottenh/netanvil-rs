@@ -13,14 +13,14 @@ use compio::net::UdpSocket;
 use futures::future::{select, Either};
 use netanvil_net::{
     classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
-    UdpSockets, DEFAULT_MAX_SOCKETS,
+    UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ClientError, ExecutionError, ExecutionResult, RequestContext, RequestExecutor, UdpMatching,
 };
 
-use crate::channel::{Channel, Reply, MAX_DATAGRAM, SEQ_LEN};
+use crate::channel::{Channel, Reply, SEQ_LEN};
 use crate::loss_tracker::{LossTracker, UdpPacketSource};
 use crate::spec::UdpRequestSpec;
 

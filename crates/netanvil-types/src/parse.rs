@@ -59,6 +59,18 @@ pub fn parse_duration(s: &str) -> Result<Duration, ParseError> {
         .map_err(|_| ParseError(format!("invalid duration '{s}': value is too large")))
 }
 
+/// A duration as [`parse_duration`] reads it: seconds, with as many digits after
+/// the point as it takes.
+pub fn format_duration(d: Duration) -> String {
+    match d.subsec_nanos() {
+        0 => format!("{}s", d.as_secs()),
+        nanos => {
+            let nanos = format!("{nanos:09}");
+            format!("{}.{}s", d.as_secs(), nanos.trim_end_matches('0'))
+        }
+    }
+}
+
 /// Parse a distribution. Accepts a bare integer (same as `fixed:N`),
 /// `fixed:N`, `uniform:min,max`, `normal:mean,stddev`,
 /// `weighted:value@weight,...`, `exponential:mean`, `lognormal:mu,sigma`,
@@ -346,6 +358,20 @@ mod tests {
             ("0s", Duration::ZERO),
         ] {
             assert_eq!(parse_duration(input), Ok(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn durations_are_written_as_they_are_read() {
+        for (duration, text) in [
+            (Duration::ZERO, "0s"),
+            (Duration::from_secs(90), "90s"),
+            (Duration::from_millis(1500), "1.5s"),
+            (Duration::from_millis(50), "0.05s"),
+            (Duration::from_nanos(1), "0.000000001s"),
+        ] {
+            assert_eq!(format_duration(duration), text);
+            assert_eq!(parse_duration(text).unwrap(), duration);
         }
     }
 

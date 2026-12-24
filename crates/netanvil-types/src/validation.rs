@@ -25,7 +25,7 @@ pub const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 /// second, so a leader would find nothing new more often than that. The upper
 /// limit is there because the progress and metrics of a running test are only
 /// updated once per interval.
-const CONTROL_INTERVALS: RangeInclusive<Duration> =
+pub const CONTROL_INTERVALS: RangeInclusive<Duration> =
     Duration::from_secs(1)..=Duration::from_secs(60);
 
 /// More than any machine has CPUs. Whether there are enough CPUs is not checked:
@@ -58,10 +58,16 @@ fn check_duration(name: &str, d: Duration) -> Result<()> {
 pub fn check_not_too_long(name: &str, d: Duration) -> Result<()> {
     if d > MAX_DURATION {
         return fail(format!(
-            "{name} must not be longer than 365 days, got {d:?}"
+            "{name} must not be longer than {}, got {d:?}",
+            max_duration()
         ));
     }
     Ok(())
+}
+
+/// [`MAX_DURATION`] in messages.
+pub(crate) fn max_duration() -> String {
+    format!("{} days", MAX_DURATION.as_secs() / (24 * 3600))
 }
 
 /// Check a requested rate: 0, which pauses the load, or a rate that the
@@ -84,9 +90,8 @@ fn check_fraction(name: &str, v: f64) -> Result<()> {
     }
 }
 
-/// The upper bounds matter because an agent runs whatever is submitted to it.
 fn check_plugin_limits(limits: &PluginLimits) -> Result<()> {
-    let check = |name, value: u64, allowed: std::ops::RangeInclusive<u64>| {
+    let check = |name, value: u64, allowed: RangeInclusive<u64>| {
         if allowed.contains(&value) {
             Ok(())
         } else {
@@ -97,9 +102,12 @@ fn check_plugin_limits(limits: &PluginLimits) -> Result<()> {
             ))
         }
     };
-    check("load_timeout_ms", limits.load_timeout_ms, 1..=60_000)?;
-    check("call_timeout_ms", limits.call_timeout_ms, 1..=10_000)?;
-    check("memory_mb", limits.memory_mb.into(), 16..=2048)
+    let memory = PluginLimits::MEMORY_MB;
+    let memory = u64::from(*memory.start())..=u64::from(*memory.end());
+    let (load, call) = (limits.load_timeout_ms, limits.call_timeout_ms);
+    check("load_timeout_ms", load, PluginLimits::LOAD_TIMEOUT_MS)?;
+    check("call_timeout_ms", call, PluginLimits::CALL_TIMEOUT_MS)?;
+    check("memory_mb", limits.memory_mb.into(), memory)
 }
 
 impl TestConfig {
@@ -394,7 +402,7 @@ impl TestConfig {
         }
         let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
         let protocol = options.kind();
-        if !protocol.facts().has_connections {
+        if !protocol.facts().has_connections() {
             let unused = [
                 ("connection_policy", !keeps_alive),
                 (

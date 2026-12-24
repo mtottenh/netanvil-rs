@@ -25,9 +25,6 @@ use crate::servers::Destinations;
 use crate::watch::Watch;
 use crate::Hooks;
 
-/// Limit per core and target for TCP and Redis when none is configured.
-const DEFAULT_MAX_CONNECTIONS: usize = 100;
-
 type Start = Box<dyn FnOnce(Hooks, LayoutCallback) -> Result<TestResult> + Send>;
 
 /// A test that is ready to run.
@@ -236,9 +233,8 @@ fn workers(config: &TestConfig) -> usize {
 
 /// Connections per core: to each target, and in total.
 pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
-    let per_target = config.connections.max_connections_per_core;
     (
-        per_target.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+        config.max_connections(),
         netanvil_net::connection_budget(workers(config)),
     )
 }
@@ -312,7 +308,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
     let executors = HttpExecutorFactory::new(HttpConfig {
         request_timeout: config.request_timeout(),
         connect_timeout: connections.connect_timeout,
-        max_connections: connections.max_connections_per_core.unwrap_or(0),
+        max_connections: config.max_connections(),
         connection_policy: connections.connection_policy.clone(),
         dns_mode: connections.dns_mode.clone(),
         http_version: config.http_version,

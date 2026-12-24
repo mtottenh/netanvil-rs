@@ -20,6 +20,9 @@ use crate::reclaim::{Reclaimer, Waiting};
 /// Fits the usual limit of 1024 file descriptors on machines with a few cores.
 pub const DEFAULT_MAX_SOCKETS: usize = 128;
 
+/// Largest datagram UDP can carry.
+pub const MAX_DATAGRAM: usize = 65535;
+
 /// A connected UDP socket for one request at a time.
 pub struct ExclusiveSocket {
     pub socket: UdpSocket,

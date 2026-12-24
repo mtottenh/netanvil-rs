@@ -420,15 +420,20 @@ pub struct NetAnvilClient {
 
 ## Phased Implementation Plan
 
+> **Status.** The plan was not followed crate by crate. A checked item is there, often in
+> another crate than planned; the note says where or how. An item that is not checked does
+> not exist, and "replaced" means that it is not needed any more. See
+> [the status of the designs](../README.md) and the [roadmap](../../roadmap.md).
+
 ### Phase 1: Foundation (Weeks 1-3)
 **Goal**: Establish core types, timer system, and Glommio runtime.
 
 **Deliverables**:
-1. `netanvil-types` crate with all trait definitions
-2. `netanvil-timer` with platform-specific implementations
-3. `netanvil-runtime` with Glommio thread-per-core setup
-4. `netanvil-metrics` with lock-free collectors
-5. `netanvil-wire` with protocol definitions
+- [x] `netanvil-types` crate with all trait definitions
+- [x] `netanvil-timer` with platform-specific implementations — *the timer thread in `netanvil-core`, on Linux only*
+- [x] `netanvil-runtime` with Glommio thread-per-core setup — *`netanvil-core`, with compio*
+- [x] `netanvil-metrics` with lock-free collectors — *one collector per worker*
+- [x] `netanvil-wire` with protocol definitions — *`netanvil-proto`, JSON over HTTP*
 
 **Testing**:
 - Unit tests for all types
@@ -440,10 +445,10 @@ pub struct NetAnvilClient {
 **Goal**: Implement single-node load testing capabilities.
 
 **Deliverables**:
-1. `netanvil-http` with connection pooling
-2. `netanvil-control` with basic controllers
-3. `netanvil-session` with client models
-4. `netanvil-core` orchestration
+- [x] `netanvil-http` with connection pooling
+- [x] `netanvil-control` with basic controllers — *in `netanvil-core`*
+- [ ] `netanvil-session` with client models
+- [x] `netanvil-core` orchestration
 
 **Testing**:
 - Integration tests for HTTP client
@@ -455,9 +460,9 @@ pub struct NetAnvilClient {
 **Goal**: Implement CRDT state and gossip protocol.
 
 **Deliverables**:
-1. `netanvil-crdt` with state management
-2. `netanvil-gossip` with push-pull protocol
-3. `netanvil-discovery` with static discovery
+- [ ] `netanvil-crdt` with state management — *replaced: the leader merges reports*
+- [ ] `netanvil-gossip` with push-pull protocol — *replaced: agents only talk to the leader*
+- [x] `netanvil-discovery` with static discovery — *a list of agents, `--workers`*
 
 **Testing**:
 - CRDT property tests
@@ -469,9 +474,9 @@ pub struct NetAnvilClient {
 **Goal**: Complete distributed system implementation.
 
 **Deliverables**:
-1. `netanvil-election` with leader election
-2. `netanvil-distributed` coordinator
-3. Integration with local components
+- [ ] `netanvil-election` with leader election — *replaced: one leader, and leases for its agents*
+- [x] `netanvil-distributed` coordinator
+- [x] Integration with local components — *one control loop for both*
 
 **Testing**:
 - Leader election scenarios
@@ -483,10 +488,10 @@ pub struct NetAnvilClient {
 **Goal**: Implement external interfaces and job management.
 
 **Deliverables**:
-1. `netanvil-api` with gRPC and REST services
-2. `netanvil-scheduler` with job queue management
-3. `netanvil-client` Rust SDK
-4. Basic CLI using client SDK
+- [x] `netanvil-api` with gRPC and REST services — *HTTP with JSON; gRPC is not there*
+- [x] `netanvil-scheduler` with job queue management — *the queue of `leader-server`, in order of arrival*
+- [ ] `netanvil-client` Rust SDK
+- [x] Basic CLI using client SDK — *without an SDK*
 
 **Testing**:
 - API integration tests
@@ -498,11 +503,11 @@ pub struct NetAnvilClient {
 **Goal**: Add profiling and advanced capabilities.
 
 **Deliverables**:
-1. `netanvil-profile` with eBPF support
-2. Advanced schedulers in `netanvil-control`
-3. Cloud discovery in `netanvil-discovery`
-4. Enhanced CLI features with TUI dashboard
-5. Multi-language SDK bindings (Python, Go, TypeScript)
+- [ ] `netanvil-profile` with eBPF support
+- [x] Advanced schedulers in `netanvil-control` — *Poisson, and adaptive rates*
+- [ ] Cloud discovery in `netanvil-discovery`
+- [ ] Enhanced CLI features with TUI dashboard
+- [ ] Multi-language SDK bindings (Python, Go, TypeScript)
 
 **Testing**:
 - Profiling accuracy tests
@@ -514,12 +519,12 @@ pub struct NetAnvilClient {
 **Goal**: Performance optimization and production readiness.
 
 **Activities**:
-1. Performance profiling and optimization
-2. Documentation completion
-3. Example scenarios
-4. Release preparation
-5. Docker/Kubernetes deployment manifests
-6. CI/CD pipeline setup
+- [x] Performance profiling and optimization
+- [x] Documentation completion
+- [x] Example scenarios — *in the README and `examples/`*
+- [x] Release preparation — *packages for Debian and Ubuntu*
+- [x] Docker/Kubernetes deployment manifests — *an example for Kubernetes; there is no container image*
+- [x] CI/CD pipeline setup
 
 ## Key Design Decisions
 
@@ -630,6 +635,8 @@ pub async fn run_precision_scheduler(
 5. Deprecate legacy once feature parity achieved
 
 ## Success Metrics
+
+None of these has been measured in this form.
 
 1. **Performance**: 1M+ RPS from single node
 2. **Accuracy**: <1μs scheduling jitter

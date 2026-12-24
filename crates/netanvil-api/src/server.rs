@@ -76,7 +76,7 @@ pub struct ControlServer {
 
 impl ControlServer {
     /// Listen on a port, or an address and a port, for clients that `access`
-    /// lets in. See [`Access::listen`].
+    /// lets in. See [`Service::bind`].
     ///
     /// Requests are answered once the server is spawned.
     pub fn new(
@@ -84,7 +84,7 @@ impl ControlServer {
         access: Access,
         shared_state: SharedState,
     ) -> std::io::Result<(Self, TestSide)> {
-        let service = Service::bind(Port::Api, bind_addr, access)?;
+        let service = Service::bind(Port::Test, bind_addr, access)?;
         let (command_tx, commands) = flume::unbounded();
         let (ending, signals) = (shared_state.clone(), shared_state.clone());
         let test = TestSide {

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
@@ -5,12 +6,10 @@ use anyhow::{anyhow, Context, Result};
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
-use netanvil_serve::{Port, Service};
+use netanvil_serve::{HealthPort, Port, Service};
 use netanvil_types::{MetricsSource, SubmissionPolicy};
 
-use crate::access::{
-    announce, explain, AgentCredentials, ApiAccess, Exposure, Kind, MetricsAccess,
-};
+use crate::access::{self, ApiFiles, Certificates, ClusterFiles, Exposure};
 use crate::commands::signals::Signals;
 
 #[allow(clippy::too_many_arguments)]
@@ -20,17 +19,22 @@ pub fn run(
     results_dir: String,
     max_results: usize,
     metrics_port: Option<u16>,
-    metrics_access: MetricsAccess,
-    agents: AgentCredentials,
-    access: ApiAccess,
+    certs: Option<PathBuf>,
+    files: ClusterFiles,
+    api_files: ApiFiles,
     exposure: Exposure,
     no_submitted_metrics_url: bool,
     external_metrics: Option<MetricsSource>,
 ) -> Result<()> {
-    let artifact_dir = exposure.artifact_dir()?;
-    let metrics_token = metrics_access.load()?;
-    let access = access.load(exposure, metrics_token.clone())?;
-    let (tls, token) = agents.load(&workers, metrics_token.as_ref())?;
+    let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
+    access::refuse_tokens(&[
+        access::AGENT_TOKEN,
+        access::API_TOKEN,
+        access::METRICS_TOKEN,
+    ])?;
+    let certificates = Certificates::new(certs)?;
+    let access = certificates.leader_api(api_files, exposure)?;
+    let credentials = certificates.leader(files)?;
 
     tracing::info!(
         listen = %listen,
@@ -38,19 +42,26 @@ pub fn run(
         results_dir = %results_dir,
         max_results,
         metrics_port = metrics_port.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
-        mtls = tls.is_some(),
-        token = token.is_some(),
         version = crate::VERSION,
         "starting leader daemon"
     );
 
-    // Nothing else is touched if somebody else could use the leader.
-    let api = Service::bind(Port::Api, &listen, access.clone())
-        .map_err(|e| explain(Kind::LeaderApi, &listen, e))?;
+    // Nothing else is touched if another one is running already.
+    let api = Service::bind(Port::LeaderServer, &listen, access.clone())
+        .with_context(|| format!("cannot listen on {listen}"))?;
     let metrics = metrics_port
-        .map(|port| MetricsAccess::listen(port, metrics_token))
+        .map(|port| super::listen_for_metrics(Port::LeaderServer, port, access))
         .transpose()?;
-    announce(Kind::LeaderApi, &listen, api.local_addr()?, &access);
+    let health = health_listen
+        .map(|addr| {
+            let port = HealthPort::bind(addr);
+            port.with_context(|| format!("cannot listen on --health-listen {addr}"))
+        })
+        .transpose()?;
+    tracing::info!(addr = %api.local_addr()?, "leader API listening");
+    if let Some(port) = &health {
+        tracing::info!(addr = %port.local_addr()?, "health listening");
+    }
 
     // Open result store.
     let store = ResultStore::open(&results_dir, max_results)
@@ -76,9 +87,7 @@ pub fn run(
 
     let queue_config = QueueConfig {
         workers: workers.clone(),
-        tls,
-        token,
-        allow_unencrypted_target_key: false,
+        credentials,
         external_metrics,
         agents: state.agents.clone(),
         leader_metrics: leader_metrics.clone(),
@@ -105,6 +114,14 @@ pub fn run(
                 None => std::future::pending().await,
             }
         };
+        let health = async {
+            match health {
+                // If it hangs, there is no answer. A restart would not help against
+                // anything else, such as agents that cannot be reached.
+                Some(port) => port.serve(|| true).await,
+                None => std::future::pending().await,
+            }
+        };
         let interrupted = async {
             signals.next().await;
             tracing::warn!(
@@ -119,6 +136,7 @@ pub fn run(
             _ = scheduler => Ok(()),
             result = api => result.context("leader API server failed"),
             result = metrics => result.context("metrics server failed"),
+            result = health => result.context("health port failed"),
             _ = interrupted => Err(anyhow!("interrupted; the agents may still be busy for a while")),
         }
     })

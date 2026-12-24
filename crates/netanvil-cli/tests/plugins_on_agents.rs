@@ -1,5 +1,6 @@
 //! Runs the real binary: a leader sends plugins of every type to two agents.
 
+mod clients;
 mod common;
 
 use std::net::{TcpListener, TcpStream};
@@ -8,7 +9,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use clients::https;
 use common::OutputInTime;
+use netanvil_certs::testing::machine;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{PluginConfig, PluginType};
 use serde_json::Value;
@@ -45,6 +49,7 @@ impl Service {
         let process = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
             .args([command, "--listen", &addr])
             .args(options)
+            .env("NETANVIL_CERTS", machine().dir().path())
             .env("RUST_LOG", "off")
             .stdin(Stdio::null())
             .spawn()
@@ -60,8 +65,7 @@ impl Service {
 
     /// Submit a test to this leader daemon, and return why it failed.
     fn failure_of(&self, plugin: &Plugin, plugin_type: PluginType, url: &str) -> String {
-        let client = reqwest::blocking::Client::builder().no_proxy();
-        let client = client.timeout(Duration::from_secs(30)).build().unwrap();
+        let client = https(&machine().dir().files(Kind::Operator));
         let plugin = PluginConfig {
             plugin_type,
             source: plugin.content.clone(),
@@ -73,7 +77,7 @@ impl Service {
             "rate": { "type": "Static", "rps": 10 },
             "plugin": plugin,
         });
-        let tests = format!("http://{}/tests", self.addr);
+        let tests = format!("https://{}/tests", self.addr);
         let reply = client.post(&tests).json(&test).send().unwrap();
         let submitted: Value = reply.json().unwrap();
         let id = submitted["test"]["id"]
@@ -135,6 +139,7 @@ impl Cluster {
             .args(plugin.options)
             .args(["--rps", "40", "--duration", "1s", "--output", "json"])
             .args(more)
+            .env("NETANVIL_CERTS", machine().dir().path())
             .env("RUST_LOG", "off")
             .output_in_time()
             .unwrap()

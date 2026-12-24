@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Wire types and TLS setup shared by the netanvil-rs leader and agents"
+description = "Wire types shared by the netanvil-rs leader and agents"
 
 [dependencies]
 netanvil-types = { workspace = true, features = ["openapi"] }
@@ -12,7 +12,5 @@ netanvil-metrics = { workspace = true }
 serde = { workspace = true }
 utoipa = { workspace = true }
 serde_json = { workspace = true }
-rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
 
 [dev-dependencies]

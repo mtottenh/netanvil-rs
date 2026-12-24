@@ -1,0 +1,154 @@
+# Two agents and a leader, with certificates from secrets, and probes that need none.
+#
+# Make the certificates on a machine that keeps the CA. All agents share one, which is
+# for every name below that of their service:
+#
+#   netanvil-cli certs init --cluster --certs cluster
+#   netanvil-cli certs request '*.agents.default.svc.cluster.local' --certs agents
+#   netanvil-cli certs sign agents/agent.csr --as agent --name agents --certs cluster
+#   netanvil-cli certs request --as leader --certs leader
+#   netanvil-cli certs sign leader/leader.csr --as leader --name leader --certs cluster
+#   netanvil-cli certs request leader.default.svc.cluster.local --as server --certs leader
+#   netanvil-cli certs sign leader/server.csr --as server --name leader --certs cluster
+#
+#   kubectl create secret generic netanvil-agents --from-file cluster/ca.crt \
+#     --from-file agents/agent.crt --from-file agents/agent.key
+#   kubectl create secret generic netanvil-leader --from-file cluster/ca.crt \
+#     --from-file leader/leader.crt --from-file leader/leader.key \
+#     --from-file leader/server.crt --from-file leader/server.key
+#
+# Whoever uses the leader needs a certificate as well, for example for an operator.
+# There is no public image: build one with netanvil-cli in it. It needs io_uring, which
+# the seccomp profile RuntimeDefault may forbid.
+#
+# The certificate that the leader shows its agents ends after 90 days, and those of the
+# agents and of the API after 365 days. Get the next one before that, and replace the
+# secret. It is read when a program starts, so do this between two tests:
+#
+#   netanvil-cli certs renew leader --certs leader
+#   netanvil-cli certs sign leader/leader.new.csr --as leader --name leader --certs cluster
+#   netanvil-cli certs install leader/leader.new.crt cluster/ca.crt --certs leader
+#   kubectl create secret generic netanvil-leader --from-file cluster/ca.crt \
+#     --from-file leader/leader.crt --from-file leader/leader.key \
+#     --from-file leader/server.crt --from-file leader/server.key \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl rollout restart deployment/leader
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: agents
+spec:
+  # Each agent has a name of its own, such as agent-0.agents.default.svc.cluster.local.
+  clusterIP: None
+  selector:
+    app: netanvil-agent
+  ports:
+    - port: 9090
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agent
+spec:
+  serviceName: agents
+  replicas: 2
+  selector:
+    matchLabels:
+      app: netanvil-agent
+  template:
+    metadata:
+      labels:
+        app: netanvil-agent
+    spec:
+      securityContext:
+        runAsUser: 1000
+        # So that this user can read the files of the secret.
+        fsGroup: 1000
+      containers:
+        - name: agent
+          image: registry.example.com/netanvil
+          command: ["netanvil-cli"]
+          args: ["agent", "--certs", "/certs", "--health-listen", "0.0.0.0:8081"]
+          ports:
+            - containerPort: 9090
+          readinessProbe: &probe
+            httpGet:
+              path: /health
+              port: 8081
+            timeoutSeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe: *probe
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+      volumes:
+        - name: certs
+          secret:
+            secretName: netanvil-agents
+            # A key that others can read is refused.
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: leader
+spec:
+  selector:
+    app: netanvil-leader
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leader
+spec:
+  replicas: 1
+  # Two of them would compete for the agents.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: netanvil-leader
+  template:
+    metadata:
+      labels:
+        app: netanvil-leader
+    spec:
+      securityContext:
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: leader
+          image: registry.example.com/netanvil
+          command: ["netanvil-cli"]
+          args: ["leader-server", "--certs", "/certs", "--health-listen", "0.0.0.0:8081",
+            "--results-dir", "/results", "--workers",
+            "agent-0.agents.default.svc.cluster.local:9090,agent-1.agents.default.svc.cluster.local:9090"]
+          ports:
+            - containerPort: 8080
+          readinessProbe: &probe
+            httpGet:
+              path: /health
+              port: 8081
+            timeoutSeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe: *probe
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: results
+              mountPath: /results
+      volumes:
+        - name: certs
+          secret:
+            secretName: netanvil-leader
+            defaultMode: 0400
+        # Use a persistent volume to keep results and waiting tests.
+        - name: results
+          emptyDir: {}

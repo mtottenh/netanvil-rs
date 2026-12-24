@@ -1,5 +1,8 @@
 # netanvil-types Implementation Status
 
+> **Outdated.** This describes a code base that has been replaced as a whole. It is not a
+> list of open work; see [the status of the designs](../README.md).
+
 ## ✅ Completed Components
 
 ### Core Traits (with ProfilingCapability inheritance)

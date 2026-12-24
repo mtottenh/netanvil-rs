@@ -232,23 +232,23 @@ protocol than that of the target, unless it is given with its default value.
 	*netanvil-cli*(1).
 
 *--api-port* _PORT_
-	Enable the HTTP control API on this port. Allows mid-test rate changes,
-	target updates, and live metrics polling via curl. See _/docs_ on that
-	port for the endpoints. Only programs on this machine can use it unless
-	there is a token.
+	Enable the HTTP control API on this port, on all interfaces. Allows
+	mid-test rate changes, target updates, and live metrics polling via curl.
+	See _/docs_ on that port for the endpoints.
+	It needs a certificate, _server.crt_ with the key _server.key_, and so do its
+	clients: an _operator_ can do everything, others can only send a _signal_ or
+	read _metrics_. The command *netanvil-cli certs init* makes all that is
+	needed to use it on this machine, see *netanvil-cli-certs*(1).
 
 	*POST /stop* ends the test, which then waits for its requests in flight
 	until the drain timeout. A second *POST /stop* ends it at once. If the
 	test has already come to its end by itself, the first one has no effect.
 	While the test waits, all changes are refused with status 409.
 
-*--api-token-file* _PATH_
-	File with a token of at least 16 characters. The control API is then
-	available on all interfaces, to clients that send
-	_Authorization: Bearer <token>_. Without this option, the environment
-	variable _NETANVIL_API_TOKEN_ is used if it is set. The token is sent
-	unencrypted. On networks with strangers, use an SSH tunnel to this machine
-	instead.
+*--certs* _DIR_
+	Directory with the certificates for the control API. The default is the one
+	in the variable _NETANVIL_CERTS_, or else the first of these that exists:
+	_~/.config/netanvil_ and _/etc/netanvil_.
 
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
@@ -313,9 +313,10 @@ Plugin-driven request generation with Lua:
 Live control API on port 8080 -- start the test in the background then poll:
 
 	```
+	cd ~/.config/netanvil
 	netanvil-cli test --url http://target:8080/ --api-port 8080 --duration 1h &
-	curl http://localhost:8080/metrics
-	curl -X PUT http://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
+	curl --cacert ca.crt --cert operator.crt --key operator.key https://localhost:8080/metrics
+	curl --cacert ca.crt --cert operator.crt --key operator.key -X PUT https://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
 	```
 
 The new rate applies at once, but _/metrics_ only shows it after the next control

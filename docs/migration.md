@@ -5,12 +5,39 @@ something are not listed.
 
 ## Unreleased
 
-**Agents, leader daemons and control APIs need a token or certificates to listen on
-a network.** Without either, they only accept connections from the same machine, so
-a cluster that was started without these does not find its agents any more. Give
-agents and leader the same `--agent-token-file`, or use mTLS. The leader daemon
-and control API have `--api-token-file`. To go on without either, start agents with
-`--allow-unauthenticated-remote-control`.
+**Every service needs a certificate, and so does each of its clients.** These are
+agents, leaders, the API of `leader-server`, `test --api-port` and all ports for
+metrics. Without certificates, none of them starts any more. A `test` without
+`--api-port` needs none.
+
+- *Everything on one machine*: `netanvil-cli certs init` makes what is needed there.
+- *A cluster without certificates*: make a CA with `netanvil-cli certs init --cluster`,
+  and a certificate for each agent and leader. The [README](../README.md) has the
+  steps, and netanvil-cli-certs(1) the details.
+- *A `leader-server`* needs two certificates: one of the kind `leader` for its agents,
+  and one of the kind `server` for its API. So do `leader` and `leader-server` with
+  `--metrics-port`. A `test` with `--api-port` only needs the one for a `server`.
+- *A cluster with certificates of `scripts/gen-certs.sh`*: `netanvil-cli certs init --ca
+  DIR` goes on with its CA. Agents keep their files, and leaders warn about them. Each
+  leader needs a new certificate, which says that it is for a leader. The script is
+  gone.
+- *Tokens* of a program that was built from source in between are gone. Their options
+  and variables are errors now, which say what to do.
+- *Programs that use the API of a leader or a test*, such as `curl`, have to use
+  `https` and need a certificate for an `operator`. Those that only send signals need
+  one for `signal`.
+- *Prometheus* needs `scheme: https`, and a certificate for `metrics` in its
+  `tls_config`. This also goes for `--metrics-port`.
+  [examples/prometheus.yml](../examples/prometheus.yml) is complete.
+- *Direct use of an agent*, without a leader, needs the certificate of a leader.
+- *Probes* of Kubernetes and load balancers, which have no certificate, cannot use
+  `/health` of a leader any more. There is a port for them, if you want it:
+  `--health-listen 0.0.0.0:8081`, also for agents.
+  [examples/kubernetes.yaml](../examples/kubernetes.yaml) has the probes, and
+  certificates from secrets.
+
+Files that are in `~/.config/netanvil` or `/etc/netanvil` do not need the options
+`--tls-*` any more. If these are used, it has to be all three.
 
 **Threads run on other CPUs than before**, except on machines with one L3 cache,
 one NUMA domain and one kind of core with one thread each. CPUs used to be taken in
@@ -114,6 +141,7 @@ these three, and so are the means, but not the maxima.
 | `--url ' tcp://host:port'`, with a space before the scheme, also in the targets of a test as JSON and in `PUT /targets` | An error. Leave out the space |
 | `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. The name and password were not sent, without a message. Redis takes `--redis-password-file` |
 | `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
+| `--trusted-san` | Nothing. Agents only obey clients whose certificate says that they are a leader |
 
 These were ignored and are errors now:
 
@@ -139,8 +167,6 @@ These were ignored and are errors now:
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
   `maerts`, and `--error-rate` other than with `rr` and `crr`.
 - `--target-*` without an `https://` target or a plugin.
-- `--api-token-file` without `--api-port`, and `--metrics-token-file` of `leader`
-  without `--metrics-port`.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
 - A limit or setpoint for an `external:` signal that nothing provides. If the

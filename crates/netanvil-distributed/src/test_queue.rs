@@ -9,10 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
-use netanvil_serve::Token;
+use netanvil_serve::Credentials;
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
-    TlsConfig,
 };
 
 use crate::client::HttpNodeClient;
@@ -22,7 +21,6 @@ use crate::coordinator::{
 };
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
-use crate::secrets::check_secrets;
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 
@@ -102,12 +100,8 @@ pub enum NotSent {
 pub struct QueueConfig {
     /// Agent addresses for the distributed coordinator.
     pub workers: Vec<String>,
-    /// Optional mTLS configuration for agent communication.
-    pub tls: Option<TlsConfig>,
-    /// Sent to the agents, which may require it.
-    pub token: Option<Token>,
-    /// Send private keys for targets to the agents even without TLS.
-    pub allow_unencrypted_target_key: bool,
+    /// For connections to the agents, with certificates on both sides.
+    pub credentials: Credentials,
     /// External metrics for tests that do not have their own.
     pub external_metrics: Option<MetricsSource>,
     /// Shared agent list, updated while tests run.
@@ -445,14 +439,7 @@ impl TestQueue {
     /// Run the first test in the queue.
     async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
         tracing::info!(test_id = %id, "starting queued test");
-        if !config.allow_unencrypted_target_key {
-            // A token for the agents does not encrypt anything.
-            if let Err(e) = check_secrets(&own, config.tls.is_some()) {
-                return self.fail_first(&id, e);
-            }
-        }
-        let mut coordinator = match HttpNodeClient::new(config.tls.as_ref(), config.token.as_ref())
-        {
+        let mut coordinator = match HttpNodeClient::new(config.credentials.clone()) {
             Ok(client) => {
                 let test = TestRef {
                     test_id: id.0.clone(),

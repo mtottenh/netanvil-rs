@@ -278,8 +278,8 @@ again and end in "too few connections". With more sockets than wait for a reply 
 any time (*--udp-max-sockets*), nothing queues up, and no request is refused.
 
 With fewer than 20 sockets, a test near the limit of the server may not get back
-to its rate after an outage of two seconds or more, and with about 4 not even
-after a shorter one. More sockets help.
+to its rate after an outage that is clearly longer than *--udp-loss-timeout*, and
+with six or fewer not even after a shorter one. More sockets help.
 
 After the load generator was held up for a second or more, _raw_ matching and DNS
 may not get back to the full rate, although the server answers. This happens if

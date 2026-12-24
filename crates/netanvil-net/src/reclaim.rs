@@ -79,7 +79,10 @@ const USUAL_LOSS_OF: f64 = 256.0;
 /// requests at random seems to have an outage.
 ///
 /// With fewer than 20 sockets and any of these values, a target near its limit may
-/// not recover from an outage of two seconds or more.
+/// not recover from an outage that is clearly longer than the loss timeout. In the
+/// silence, 16 requests give up in that time, one by one, and others are sent. So
+/// all that hold a socket at the end were sent lately, and the first reply does not
+/// show that they are lost.
 const ASSUMED_ANSWERED: f64 = 128.0;
 
 /// Something else than the usual losses has to be this much more likely as the

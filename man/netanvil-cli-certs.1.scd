@@ -53,9 +53,12 @@ for programs that collect metrics.
 	Sign a request with the CA of this machine. Shows what the certificate will
 	say and asks first. Only the key and the addresses come from the request.
 	What else it asks for is left out. The certificate is written beside the
-	request, with _.crt_ at the end of its name.
+	request, with _.crt_ at the end of its name. The requests of all agents are
+	called the same, so give each copy the name of its agent.
 	Compare the key with the one that *request* has shown on the other machine.
-	If they are the same, nobody has exchanged the request on its way.
+	If they are the same, nobody has exchanged the request on its way. If this
+	agent or leader already has a certificate, it is shown as well. One for
+	another key can mean that somebody else uses the same name.
 
 *list*
 	Show the certificates that the CA of this machine has signed with *sign* and
@@ -122,6 +125,24 @@ that, _crl.pem_, but it is empty, and agents and leaders do not read it. Use
 *--for* to give a leader a certificate for a day or a week. If the key of a leader
 got into wrong hands, make a new CA and new certificates for all machines.
 
+# RENEWAL
+
+A certificate that has ended is refused, so get the next one before that. *list*
+shows when each of them ends. The key can stay the same, and so can the request.
+On the machine with the CA, sign a copy of it that has another name, because the
+certificate gets the name of the request and nothing is replaced:
+
+	cp leader1.csr leader1-2.csr
+
+	netanvil-cli certs sign leader1-2.csr --as leader --name leader1
+
+Then replace _leader.crt_ on the machine of the leader, or _agent.crt_ on that of an
+agent. Agents and *netanvil-cli-leader-server*(1) read it when they start, so
+restart them.
+
+For a new key, move the old key, its request and its certificate away and begin
+with *request*.
+
 # FILES
 
 All of these are in the directory of *--certs*:
@@ -136,7 +157,8 @@ _leader.key_, _leader.crt_
 	The same for the leader.
 
 _agent.csr_, _leader.csr_
-	Requests made with *request*. They are not needed afterwards.
+	Requests made with *request*. Keep them for the next certificate, see
+	*RENEWAL*. They are not secret.
 
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its
@@ -146,6 +168,11 @@ _ca/_
 
 _crl.pem_
 	The list of the CA, see *LIFETIMES*.
+
+_.netanvil-new-\*_
+	What is not finished yet. It can be left over if a command was killed: here,
+	beside this directory, or beside a request. Delete it, as it can contain the
+	key of a CA.
 
 New files are only for the user who runs the command, so do this as the user of
 the agent or the leader. The key of a CA is refused if others can read it, and so

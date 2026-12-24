@@ -234,36 +234,43 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
     said += "\nOn each agent, with the names and addresses by which leaders reach it:\n  \
              netanvil-cli certs request ADDRESS...\n\
              On each machine with a leader:\n  netanvil-cli certs request --as leader\n\
-             Here, with the file that this makes:\n";
+             Here, with a copy of the file that this makes, named after the agent or the leader:\n";
     for kind in KINDS {
-        writeln!(said, "  {}{directory}", command_to_sign(kind))?;
+        writeln!(said, "  {}{directory}", command_to_sign(kind, None))?;
     }
     Ok(said)
 }
 
 fn request(dir: &Dir, kind: Kind, addresses: &[Address]) -> Result<String> {
     let fingerprint = dir.new_request(kind, addresses)?;
+    let name = name_after(addresses).ok();
+    let copy = match &name {
+        Some(name) => format!("{name}.csr"),
+        None => format!("NAME.csr, with a name for this {kind},"),
+    };
     Ok(format!(
         "The key is {}. It has to stay on this machine.\n\n\
-         Copy {} to the machine with the CA, and sign it there:\n  {}\n\
+         Copy {} to the machine with the CA as {copy} and sign it there:\n  {}\n\
          This has to show the same key:\n  {fingerprint}\n\n\
          Then copy the certificate here as {}, and that of the CA as {}.\n\
          Options for the {kind}:\n  {}\n",
         dir.key(kind).display(),
         dir.request(kind).display(),
-        command_to_sign(kind),
+        command_to_sign(kind, name.as_ref()),
         dir.certificate(kind).display(),
         dir.trusted().display(),
         options(dir, kind),
     ))
 }
 
-fn command_to_sign(kind: Kind) -> String {
-    let name = match kind.usage() {
-        Usage::Server => "",
-        Usage::Client => " --name NAME",
-    };
-    format!("netanvil-cli certs sign FILE --as {kind}{name}")
+/// For a copy of the request with a name of its own, as the requests of all
+/// agents are called the same.
+fn command_to_sign(kind: Kind, name: Option<&Name>) -> String {
+    match name {
+        // It gets this name anyway, see `name_after`.
+        Some(name) => format!("netanvil-cli certs sign {name}.csr --as {kind}"),
+        None => format!("netanvil-cli certs sign NAME.csr --as {kind} --name NAME"),
+    }
 }
 
 /// How an agent or a leader is told where its certificates are.
@@ -303,6 +310,7 @@ fn sign(
     now: SystemTime,
 ) -> Result<String> {
     let ca = dir.ca()?;
+    let others = others(dir, &mark, now)?;
     // Nobody has it before it was confirmed. So what is shown is what it says,
     // and not what was asked for.
     let certificate = ca.sign(mark, &request.addresses, &request.key, lifetime, now)?;
@@ -310,7 +318,7 @@ fn sign(
     let kind = details.mark.kind;
     note(format_args!(
         "{}",
-        describe(details, &ca, &request.left_out)
+        describe(details, &ca, &request.left_out, &others)
     ));
     if !yes {
         ensure!(
@@ -330,8 +338,15 @@ fn sign(
     ))
 }
 
+/// The certificates that an agent or a leader with this name can use already.
+fn others(dir: &Dir, mark: &Mark, now: SystemTime) -> Result<Vec<Details>> {
+    let mut others = dir.issued()?;
+    others.retain(|other| other.mark == *mark && other.until > now);
+    Ok(others)
+}
+
 /// What somebody has to look at before signing.
-fn describe(details: &Details, ca: &Ca, left_out: &[&str]) -> String {
+fn describe(details: &Details, ca: &Ca, left_out: &[&str], others: &[Details]) -> String {
     let Mark { kind, name } = &details.mark;
     let mut said = format!("Certificate for the {kind} {name}\n");
     let mut line = |what: &str, value: &str| said += &format!("  {what:<13}{value}\n");
@@ -350,6 +365,18 @@ fn describe(details: &Details, ca: &Ca, left_out: &[&str]) -> String {
     if !left_out.is_empty() {
         let left_out = left_out.join(", ");
         said += &format!("  The request asks for more, which is left out: {left_out}.\n");
+    }
+    if !others.is_empty() {
+        said += &format!("  The {kind} {name} already has:\n");
+    }
+    for other in others {
+        // With another key it could be somebody else, by mistake or not.
+        let key = match other.key == details.key {
+            true => "the same key".into(),
+            false => format!("the key {}", other.key),
+        };
+        let (until, serial) = (utc(other.until), &other.serial);
+        said += &format!("    a certificate until {until} for {key}, serial number {serial}\n");
     }
     said
 }
@@ -398,6 +425,10 @@ fn list(dir: &Dir, now: SystemTime) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use netanvil_certs::PublicKey;
+
     use super::*;
 
     #[test]
@@ -412,6 +443,73 @@ mod tests {
         ] {
             assert_eq!(quoted(Path::new(path)), expected);
         }
+    }
+
+    #[test]
+    fn whoever_signs_sees_what_it_means() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine = |name: &str| {
+            let places = Places::new(Some(tmp.path().join(name))).unwrap();
+            places.for_new_files().unwrap()
+        };
+        let key = |name: &str| {
+            let machine = machine(name);
+            machine.new_request(Kind::Leader, &[]).unwrap();
+            let request = Request::read(&machine.request(Kind::Leader));
+            request.unwrap().key
+        };
+        let start = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let days = |days: u32| Duration::from_secs(24 * 60 * 60) * days;
+        let ca = Ca::new(Scope::Cluster, start).unwrap();
+        let dir = machine("cluster");
+        dir.init(&ca, &[], start).unwrap();
+        // What is shown for this owner, and the certificate afterwards.
+        let sign = |mark: &str, addresses: &[Address], key: &PublicKey, now| {
+            let mark: Mark = mark.parse().unwrap();
+            let others = others(&dir, &mark, now).unwrap();
+            let certificate = ca.sign(mark, addresses, key, None, now).unwrap();
+            let details = certificate.details().clone();
+            let to = tmp.path().join(details.serial.to_string());
+            dir.issue(certificate, &to).unwrap();
+            (describe(&details, &ca, &[], &others), details)
+        };
+
+        let [first_key, second_key] = ["first", "second"].map(key);
+        let ann = "netanvil:leader:ann";
+        let power = "controls every agent";
+        let (said, first) = sign(ann, &[], &first_key, start);
+        assert!(said.contains(power), "{said}");
+        assert!(!said.contains("already has"), "{said}");
+        let agent = ["ann".parse().unwrap()];
+        let (said, _) = sign("netanvil:agent:ann", &agent, &second_key, start);
+        assert!(!said.contains(power), "{said}");
+        assert!(!said.contains("already has"), "{said}");
+        assert!(!said.contains("when the CA ends"), "{said}");
+
+        // For the same leader again: with the same key, or that of somebody else.
+        let (said, second) = sign(ann, &[], &second_key, start + days(1));
+        for part in [
+            "already has",
+            &utc(first.until),
+            &first.key.to_string(),
+            &first.serial.to_string(),
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        let (said, _) = sign(ann, &[], &second_key, start + days(2));
+        let lines: Vec<_> = said.lines().filter(|l| l.contains("serial")).collect();
+        assert_eq!(lines.len(), 2, "{said}");
+        assert!(lines[0].contains(&first.key.to_string()), "{said}");
+        assert!(lines[1].contains("the same key"), "{said}");
+        assert!(lines[1].contains(&second.serial.to_string()), "{said}");
+        let (said, _) = sign("netanvil:leader:bob", &[], &first_key, start + days(2));
+        assert!(!said.contains("already has"), "{said}");
+
+        // All of these have ended by then.
+        let last_days = ca.until() - days(10);
+        let (said, _) = sign(ann, &[], &first_key, last_days);
+        assert!(!said.contains("already has"), "{said}");
+        assert!(said.contains("when the CA ends"), "{said}");
     }
 
     /// That is written by hand.

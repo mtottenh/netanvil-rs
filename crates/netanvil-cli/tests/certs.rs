@@ -243,46 +243,42 @@ fn a_cluster_works_with_signed_requests() {
         shown,
         "netanvil-cli certs request ADDRESS...\n\
          netanvil-cli certs request --as leader\n\
-         netanvil-cli certs sign FILE --as agent --certs cluster\n\
-         netanvil-cli certs sign FILE --as leader --name NAME --certs cluster"
+         netanvil-cli certs sign NAME.csr --as agent --name NAME --certs cluster\n\
+         netanvil-cli certs sign NAME.csr --as leader --name NAME --certs cluster"
     );
-    for (machine, request, kind, sign) in [
+    for (machine, request, kind, name, sign) in [
         (
             &agent_machine,
             "request agent.example localhost",
             "agent",
-            "sign new.csr --as agent",
+            "agent.example",
+            "netanvil-cli certs sign agent.example.csr --as agent",
         ),
         (
             &leader_machine,
             "request --as leader",
             "leader",
-            "sign new.csr --as leader --name leader1",
+            "leader1",
+            "netanvil-cli certs sign NAME.csr --as leader --name NAME",
         ),
     ] {
         let said = machine.succeed(&format!("{request} --certs certs"));
         let key = said.lines().find(|line| line.contains("sha256:")).unwrap();
-        assert_eq!(
-            commands(&said),
-            [sign
-                .replace("new.csr", "FILE")
-                .replace("leader1", "NAME")
-                .replace("sign", "netanvil-cli certs sign")]
-        );
+        assert_eq!(commands(&said), [sign]);
         carry(
             machine.path(&format!("certs/{kind}.csr")),
-            admin.path("new.csr"),
+            admin.path(&format!("{name}.csr")),
         );
-        let (code, stdout, stderr) = admin.certs(&format!("{sign} --yes --certs cluster"));
+        let sign = sign.replace("NAME", name) + " --yes --certs cluster";
+        let (code, stdout, stderr) = finish(&mut admin.shell(&sign));
         assert_eq!(code, 0, "{stderr}");
         assert!(stderr.contains(key.trim()), "{stderr}");
         assert!(stdout.contains(&format!("as {kind}.crt")), "{stdout}");
         carry(
-            admin.path("new.crt"),
+            admin.path(&format!("{name}.crt")),
             machine.path(&format!("certs/{kind}.crt")),
         );
         carry(admin.path("cluster/ca.crt"), machine.path("certs/ca.crt"));
-        fs::remove_file(admin.path("new.crt")).unwrap();
     }
     let list = admin.succeed("list --certs cluster");
     let lines: Vec<_> = list.lines().collect();
@@ -296,6 +292,23 @@ fn a_cluster_works_with_signed_requests() {
         lines[1].starts_with("leader  leader1        until "),
         "{list}"
     );
+
+    // Before it ends, the leader gets another one in the same way.
+    carry(admin.path("leader1.csr"), admin.path("leader1-2.csr"));
+    let sign = "sign leader1-2.csr --as leader --name leader1 --yes --certs cluster";
+    let (code, _, stderr) = admin.certs(sign);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("The leader leader1 already has:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("for the same key"), "{stderr}");
+    let next = leader_machine.path("certs/leader.crt");
+    assert_ne!(
+        fs::read(admin.path("leader1-2.crt")).unwrap(),
+        fs::read(&next).unwrap()
+    );
+    carry(admin.path("leader1-2.crt"), next);
 
     let running = agent(&agent_machine, "certs", "agent");
     let target = recording::http();
@@ -646,6 +659,48 @@ fn a_mistake_changes_nothing() {
         assert!(error.contains(expected), "{args}: {error}");
         assert!(!error.contains("PRIVATE KEY"), "{args}");
         assert_eq!(user.contents(), before, "{args}");
+    }
+}
+
+/// A key without its request would be in the way of the next attempt.
+#[test]
+fn a_request_that_cannot_be_written_leaves_no_key() {
+    let user = User::new();
+    let before = user.contents();
+    let names: String = (0..60).map(|i| format!(" agent{i}.example")).collect();
+    let mut command = user.command(&format!("certs request{names}"));
+    // SAFETY: it only calls functions that are safe after a fork.
+    unsafe {
+        command.pre_exec(|| {
+            // More than a key has, and less than this request.
+            let limit = libc::rlimit {
+                rlim_cur: 1024,
+                rlim_max: 1024,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        })
+    };
+    let (code, _, stderr) = finish(&mut command);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("agent.csr"), "{stderr}");
+    assert_eq!(user.contents(), before);
+    user.succeed(&format!("request{names}"));
+}
+
+/// Then it needs one when it is signed, or `sign` would fail.
+#[test]
+fn an_agent_whose_address_is_no_name_gets_one() {
+    let user = User::new();
+    for address in ["fd00::1", "*.agents.example"] {
+        let dir = address.replace(['*', ':'], "x");
+        let said = user.succeed(&format!("request {address} agent.example --certs {dir}"));
+        let sign = "netanvil-cli certs sign NAME.csr --as agent --name NAME";
+        assert_eq!(commands(&said), [sign], "{said}");
+        assert!(said.contains("with a name for this agent"), "{said}");
     }
 }
 

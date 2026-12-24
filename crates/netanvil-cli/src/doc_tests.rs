@@ -612,6 +612,7 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
         }
         "openssl" if args == ["rand", "-hex", "32"] => Ok(()),
         "ln" if matches!(args[..], ["-s" | "-sf", _, _]) => Ok(()),
+        "cp" if args.len() == 2 => Ok(()),
         "cd" if args.len() == 1 => Ok(()),
         "umask" if args == ["077"] => Ok(()),
         "rustup" if args.starts_with(&["target", "add"]) => Ok(()),

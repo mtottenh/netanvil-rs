@@ -193,9 +193,7 @@ fn nothing_is_valid_for_longer_than_its_ca() {
     assert_eq!(ca.until(), start + Lifetime::CA.as_duration());
     let machine = Machine::empty();
     machine.dir.init(&ca, &[], start).unwrap();
-    let path = machine.tmp.path().join("request");
-    std::fs::write(&path, request(&[])).unwrap();
-    let key = Request::read(&path).unwrap().key;
+    let key = some_key();
     let sign = |now| ca.sign(mark(Kind::Leader), &[], &key, None, now);
 
     let until = |now| sign(now).unwrap().details().until;
@@ -220,7 +218,7 @@ fn every_certificate_has_a_number_of_its_own() {
     let machine = Machine::new(Scope::Cluster, &[]);
     let request = request(&[]);
     // For the same key.
-    for name in ["a", "b", "c"] {
+    for name in ["c", "a", "b"] {
         let mark = format!("netanvil:leader:{name}");
         machine.sign(&request, &mark, None).unwrap();
     }
@@ -231,6 +229,23 @@ fn every_certificate_has_a_number_of_its_own() {
         assert!(one.serial.to_string().len() > 16, "{}", one.serial);
         assert!(issued[..i].iter().all(|other| other.serial != one.serial));
     }
+}
+
+#[test]
+fn the_oldest_certificate_comes_first() {
+    let machine = Machine::new(Scope::Cluster, &[]);
+    let (ca, key) = (machine.dir.ca().unwrap(), some_key());
+    // Two of them are of the same second, whose names decide then.
+    for (name, seconds) in [("b", 2), ("a", 2), ("0", 3), ("c", 1)] {
+        let mark = format!("netanvil:leader:{name}").parse().unwrap();
+        let then = now() + Duration::from_secs(seconds);
+        let certificate = ca.sign(mark, &[], &key, None, then).unwrap();
+        let to = machine.tmp.path().join(name);
+        machine.dir.issue(certificate, &to).unwrap();
+    }
+    let issued = machine.issued().into_iter();
+    let names: Vec<_> = issued.map(|one| one.mark.name.to_string()).collect();
+    assert_eq!(names, ["c", "a", "b", "0"]);
 }
 
 #[test]

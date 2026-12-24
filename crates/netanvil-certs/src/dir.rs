@@ -246,7 +246,7 @@ impl Dir {
     }
 
     /// The certificates that the CA in this directory has signed, the oldest
-    /// first.
+    /// first. Those of the same second are sorted by kind and name.
     pub fn issued(&self) -> Result<Vec<Details>, Error> {
         let dir = self.issued_dir();
         for dir in [&self.0, &self.of_ca(), &dir] {
@@ -262,7 +262,10 @@ impl Dir {
                 issued.push(Details::from_pem(&pem).map_err(Error::file(&path))?);
             }
         }
-        issued.sort_by_key(|details| (details.from, details.serial.to_string()));
+        issued.sort_by_cached_key(|details| {
+            let (mark, serial) = (details.mark.to_string(), details.serial.to_string());
+            (details.from, mark, serial)
+        });
         Ok(issued)
     }
 

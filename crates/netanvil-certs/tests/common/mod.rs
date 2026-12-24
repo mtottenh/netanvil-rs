@@ -8,7 +8,9 @@ use std::process::{Command, Output};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use netanvil_certs::{Address, Ca, Details, Dir, Error, Lifetime, Places, Request, Scope};
+use netanvil_certs::{
+    Address, Ca, Details, Dir, Error, Lifetime, Places, PublicKey, Request, Scope,
+};
 use netanvil_serve::{Kind, Mark};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
@@ -126,6 +128,13 @@ pub fn request(addresses: &[&str]) -> String {
     let addresses: Vec<Address> = addresses.iter().map(|a| a.parse().unwrap()).collect();
     machine.dir.new_request(kind, &addresses).unwrap();
     std::fs::read_to_string(machine.dir.request(kind)).unwrap()
+}
+
+/// The key of somebody who has made a request.
+pub fn some_key() -> PublicKey {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(&file, request(&[])).unwrap();
+    Request::read(file.path()).unwrap().key
 }
 
 /// What a client that trusts this CA thinks of a server at this address.

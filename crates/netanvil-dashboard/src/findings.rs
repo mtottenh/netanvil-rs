@@ -280,7 +280,8 @@ pub fn of_thread(node: &str, thread: &Thread) -> Option<Problem> {
 
 /// What an agent is in trouble with that has most of its workers in the same.
 fn common(node: &Node, here: &Place, on_agents: bool) -> Option<Problem> {
-    let all = workers(node).count();
+    // Of an agent that nobody looks at, there are only the threads in trouble.
+    let all = workers(node).count().max(node.busy.len());
     let causes: Vec<_> = workers(node).filter_map(|t| Some((t, t.cause?))).collect();
     let kind = std::mem::discriminant::<Cause>;
     let same = |one: &Cause| causes.iter().filter(|(_, c)| kind(c) == kind(one)).count();
@@ -775,6 +776,23 @@ mod tests {
                 "c/worker 1 LATE waits 52% of the time for CPU 3",
             ]
         );
+    }
+
+    /// The same if nobody looks at the agent, and only the threads in trouble are known.
+    #[test]
+    fn threads_that_are_not_shown_count_as_well() {
+        let mut one = node("a", &[None, TAKEN, None, None]);
+        one.threads.retain(|thread| thread.cause.is_some());
+        one.busy = vec![Some(41); 4];
+        let expected = ["a/worker 1 LATE waits 52% of the time for CPU 3"];
+        assert_eq!(found(&snapshot(vec![one.clone()])).0, expected);
+        one.busy.truncate(1);
+        assert_eq!(found(&snapshot(vec![one])).0, expected);
+        let mut most = node("b", &[FULL, FULL, None, FULL]);
+        most.threads.retain(|thread| thread.cause.is_some());
+        most.busy = vec![Some(100); 4];
+        let expected = ["b LATE 3 of 4 workers have no time left"];
+        assert_eq!(found(&snapshot(vec![most])).0, expected);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdat
 use netanvil_dashboard::model::THIS_MACHINE;
 use netanvil_dashboard::{App, Command, Source};
 use netanvil_proto::live::{
-    About, Figures, Measured, Node, Phase, Role, Signals, Snapshot, State, Thread,
+    About, Control, Figures, Measured, Node, Phase, Role, Signals, Snapshot, State, Thread,
 };
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
@@ -246,7 +246,8 @@ impl Source for Local {
         let mut is_new = self.take_news(app);
         if let Some(answer) = self.controller.as_ref().map(|c| c.try_recv()) {
             if let Ok(view) = &answer {
-                app.model.set_control(view, &self.rate);
+                let (control, held) = Control::of(view, &self.rate);
+                app.model.set_control(Some(control), held);
                 is_new = true;
             }
             if !matches!(answer, Err(flume::TryRecvError::Empty)) {

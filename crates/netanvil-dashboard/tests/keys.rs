@@ -2,13 +2,13 @@
 
 mod made_up;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use made_up::MadeUp;
 use netanvil_dashboard::app::{matches, Item, Question, Screen};
 use netanvil_dashboard::model::Place;
 use netanvil_dashboard::{Action, App, Command, Key};
-use netanvil_proto::live::{Kind, Phase, Role};
+use netanvil_proto::live::{About, Kind, Phase, Role};
 use netanvil_proto::log::Level;
 
 fn app(which: &str) -> App {
@@ -371,6 +371,24 @@ fn a_test_that_ends_takes_only_the_last_command() {
     );
     (0..4).for_each(|_| test.step(&mut app));
     assert_eq!(press(&mut app, "S y"), []);
+}
+
+/// Agents can take long to get ready, or never do. Without a snapshot, not even they are
+/// known.
+#[test]
+fn a_test_that_has_not_begun_can_only_be_stopped() {
+    let now = Instant::now();
+    let mut nothing = App::new(About::default(), now);
+    for app in [&mut MadeUp::new("start", now).app(4), &mut nothing] {
+        for key in ["p", "h", "r"] {
+            assert_eq!(press(app, key), []);
+            assert_eq!(app.question, None);
+            assert_eq!(app.notice.as_deref(), Some("The test has not started yet."));
+        }
+        let stop = |command| [Action::Tell(vec![command])];
+        assert_eq!(press(app, "s y"), stop(Command::Stop));
+        assert_eq!(press(app, "S y"), stop(Command::StopNow));
+    }
 }
 
 #[test]

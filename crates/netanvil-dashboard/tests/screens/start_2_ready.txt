@@ -21,4 +21,4 @@
   lg-05      ready          –      –      –        –       – ········
 
 
- ↑↓ choose  Enter open  l log  Space look back  o order  ? help  q leave
+ ↑↓ choose  Enter open  l log  s stop  Space look back  ? help  q leave

@@ -35,6 +35,10 @@ pub struct Snapshot {
     pub at: Secs,
     /// The time that the figures are about.
     pub interval: Secs,
+    /// How long before `at` that time was over. Agents only report whole seconds, and an
+    /// answer can be missing.
+    #[serde(default, skip_serializing_if = "is_no_time")]
+    pub lag: Secs,
     pub phase: Phase,
     /// The rate at which somebody holds the test, whatever its controller wants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +49,10 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Control>,
     pub nodes: Vec<Node>,
+}
+
+fn is_no_time(secs: &Secs) -> bool {
+    *secs == 0.0
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,21 +744,12 @@ impl Snapshot {
         self.nodes.iter().find(|node| node.name == name)
     }
 
-    /// Take in what the controller says about itself. `rate` is the configuration of
-    /// the test: the controller does not say what its limits are about.
-    pub fn set_control(&mut self, view: &ControllerView, rate: &RateConfig) {
-        self.held = match view.held {
-            true => Some(rounded(view.held_rps.unwrap_or(view.info.current_rps))),
-            false => None,
-        };
-        self.control = Some(Control::new(view, rate));
-    }
-
     /// Names, messages and numbers come from other machines. Make them fit for a
     /// screen, whatever they are.
     pub fn make_harmless(&mut self) {
         bound(&mut self.at, LONGEST);
         bound(&mut self.interval, LONGEST);
+        bound(&mut self.lag, LONGEST);
         self.held.iter_mut().for_each(|rate| bound(rate, MOST));
         self.figures.make_harmless();
         self.nodes.iter_mut().for_each(Node::make_harmless);
@@ -923,6 +922,15 @@ impl Control {
             bound(at, LONGEST);
             bound(rate, MOST);
         }
+    }
+
+    /// What the controller says about itself, and the rate that somebody holds. `rate`
+    /// is the configuration of the test: the controller does not say what its limits are
+    /// about.
+    pub fn of(view: &ControllerView, rate: &RateConfig) -> (Self, Option<f64>) {
+        let held = view.held.then(|| view.held_rps);
+        let held = held.map(|rate| rounded(rate.unwrap_or(view.info.current_rps)));
+        (Self::new(view, rate), held)
     }
 
     fn new(view: &ControllerView, rate: &RateConfig) -> Self {
@@ -1256,9 +1264,7 @@ mod tests {
             ],
             "binding": "latency", "in_cooldown": true, "cooldown_remaining_secs": 4.5,
         });
-        let mut snapshot = Snapshot::default();
-        snapshot.set_control(&view(ControllerType::Arbiter, params), &rate);
-        let control = snapshot.control.unwrap();
+        let (control, _) = Control::of(&view(ControllerType::Arbiter, params), &rate);
         assert_eq!((control.least, control.most), (Some(10.0), Some(5000.0)));
         assert_eq!(control.held_back_by.as_deref(), Some("latency"));
         assert_eq!(control.no_increase_for, Some(4.5));
@@ -1285,13 +1291,10 @@ mod tests {
         let mut view = view(ControllerType::Static, json!({"rps": 1000.0}));
         view.held = true;
         view.held_rps = Some(0.0);
-        let mut snapshot = Snapshot::default();
-        snapshot.set_control(&view, &fixed);
-        assert_eq!(snapshot.held, Some(0.0));
-        assert_eq!(snapshot.control.as_ref().unwrap().wants, 1000.0);
+        let (control, held) = Control::of(&view, &fixed);
+        assert_eq!((control.wants, held), (1000.0, Some(0.0)));
         view.held = false;
-        snapshot.set_control(&view, &fixed);
-        assert_eq!(snapshot.held, None);
+        assert_eq!(Control::of(&view, &fixed), (control, None));
     }
 
     #[test]

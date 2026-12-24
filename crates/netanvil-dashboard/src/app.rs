@@ -672,15 +672,14 @@ impl App {
             self.notice = Some("Your certificate may look at tests, but not change them.".into());
             return;
         }
-        let Some(now) = self.latest() else {
-            self.notice = Some("The test has not started yet.".into());
-            return;
-        };
-        let (sends, held, phase) = (self.sends(), now.held, now.phase);
+        let (sends, now) = (self.sends(), self.latest());
+        let held = now.and_then(|now| now.held);
+        let phase = now.map_or(Phase::Preparing, |now| now.phase);
         self.asked = self.clock;
         self.question = match key {
             // Also while it waits for the last requests.
             'S' if phase != Phase::Finished => Some(Question::StopNow),
+            's' if phase == Phase::Preparing => Some(Question::Stop),
             _ if !sends => None,
             'p' if held == Some(0.0) => Some(Question::GoOn),
             'p' => Some(Question::Pause),
@@ -692,6 +691,7 @@ impl App {
         if self.question.is_none() {
             self.notice = Some(match key {
                 'r' if sends => "Nobody holds the rate, so there is nothing to release.".into(),
+                _ if phase == Phase::Preparing => "The test has not started yet.".into(),
                 _ => "Nothing is sent any more.".into(),
             });
         }

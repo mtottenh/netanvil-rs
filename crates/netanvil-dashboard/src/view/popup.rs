@@ -1,5 +1,6 @@
 //! Questions before something changes, and the help.
 
+use netanvil_proto::live::Phase;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -41,7 +42,9 @@ fn popup(look: Look, area: Rect, buf: &mut Buffer, title: &str, lines: Vec<Line<
 }
 
 pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mut Buffer) {
-    let nodes = app.latest().map_or(0, |now| now.nodes.len());
+    let now = app.latest();
+    let nodes = now.map_or(0, |now| now.nodes.len());
+    let has_begun = now.is_some_and(|now| now.phase != Phase::Preparing);
     let who = match app.model.about.on_agents {
         true => format!("of the whole test, on all {nodes} agents"),
         false => "of the whole test".into(),
@@ -72,6 +75,9 @@ pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mu
             "Release the rate?",
             format!("The rate {who} is again what the test asks for."),
         ),
+        Question::Stop | Question::StopNow if !has_begun => {
+            ("Stop the test?", "It has not sent anything yet.".into())
+        }
         Question::Stop => (
             "Stop the test?",
             "It waits for the last requests and writes the result.".into(),

@@ -21,4 +21,4 @@
 
 
 
- l log  o order  z zoom out  ? help  q leave
+ l log  s stop  o order  z zoom out  ? help  q leave

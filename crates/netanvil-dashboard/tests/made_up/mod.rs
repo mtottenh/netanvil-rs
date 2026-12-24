@@ -413,6 +413,7 @@ impl MadeUp {
             number: tick.into(),
             at: self.sends_for().into(),
             interval: 1.0,
+            lag: 0.0,
             phase,
             held: self.held,
             signals: signals(&figures),

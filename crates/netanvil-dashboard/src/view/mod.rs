@@ -498,7 +498,7 @@ impl Page<'_> {
         if !app.is_top() {
             keys.push(("[ ]", "next"));
         }
-        let phase = app.latest().map(|now| now.phase);
+        let phase = app.latest().map_or(Phase::Preparing, |now| now.phase);
         if app.may_change && app.sends() {
             match app.latest().and_then(|now| now.held) {
                 Some(0.0) => keys.push(("p", "go on")),
@@ -506,7 +506,9 @@ impl Page<'_> {
                 None => keys.push(("p", "pause")),
             }
             keys.extend([("s", "stop"), ("h", "hold")]);
-        } else if app.may_change && phase == Some(Phase::Draining) {
+        } else if app.may_change && phase == Phase::Preparing {
+            keys.push(("s", "stop"));
+        } else if app.may_change && phase == Phase::Draining {
             keys.push(("S", "stop at once"));
         }
         if app.back.is_none() && app.beginning().is_some() {

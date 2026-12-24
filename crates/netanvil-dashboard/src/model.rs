@@ -4,14 +4,14 @@
 //! The types of a snapshot are those of [`netanvil_proto::live`], for a test on this
 //! machine, one on many agents, and one that is watched from elsewhere.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use netanvil_proto::history::History;
-use netanvil_proto::live::{About, Figures, Node, Phase, Role, Secs, Snapshot, Thread};
+use netanvil_proto::live::{About, Control, Figures, Node, Phase, Role, Secs, Snapshot, Thread};
 use netanvil_proto::log::{Level, Line};
 use netanvil_types::text::printable;
-use netanvil_types::{ControllerView, RateConfig};
 
 use crate::findings::{self, Problem, Word};
 use crate::fmt;
@@ -212,10 +212,10 @@ impl Model {
         self.has_begun.then(|| seconds(self.zero, now))
     }
 
-    /// How old the latest snapshot is.
+    /// How old the latest figures are.
     pub fn age(&self, now: Instant) -> Option<Secs> {
-        let _ = self.history.back()?;
-        Some(seconds(self.taken, now).max(0.0))
+        let last = self.history.back()?;
+        Some(seconds(self.taken, now).max(0.0) + last.now.lag)
     }
 
     /// The most that this test was asked for so far, or is planned.
@@ -227,13 +227,21 @@ impl Model {
         Some(rates.fold(0.0, f64::max))
     }
 
+    /// Take in what is new. The latest snapshot can come again with the threads of an
+    /// agent that somebody has just opened.
     pub fn push(&mut self, mut now: Snapshot, arrived: Instant) {
         now.make_harmless();
         let last = self.history.back().map(|moment| &moment.now);
-        if last.is_some_and(|last| last.number >= now.number) {
-            return;
+        match last.map(|last| now.number.cmp(&last.number)) {
+            Some(Ordering::Less) => return,
+            Some(Ordering::Equal) => return self.add_threads(now),
+            _ => {}
         }
-        let was_preparing = last.is_some_and(|last| last.phase == Phase::Preparing);
+        // Nothing in these is worth to be looked at again.
+        let is_replaced = last.is_some_and(|last| match last.phase {
+            Phase::Draining => now.phase == Phase::Draining,
+            phase => phase == Phase::Preparing,
+        });
         let at = self.note_time(&now, arrived);
         let (mut problems, words) = findings::find(&self.about, &now, &self.history);
         for problem in &mut problems {
@@ -243,8 +251,7 @@ impl Model {
             problem.since = known.map_or(at, |earlier| earlier.since);
         }
         self.tell(at, &problems);
-        if was_preparing {
-            // Nothing in it is worth to be looked at again.
+        if is_replaced {
             self.history.pop();
         }
         let moment = Moment {
@@ -260,11 +267,25 @@ impl Model {
         self.forget_threads();
     }
 
-    /// Take in what the controller says about itself, which can be later than the
-    /// latest snapshot. `rate` is the configuration of the test.
-    pub fn set_control(&mut self, view: &ControllerView, rate: &RateConfig) {
+    /// Only those in trouble are known of the other agents.
+    fn add_threads(&mut self, now: Snapshot) {
+        let Some(last) = self.history.iter_mut().next_back() else {
+            return;
+        };
+        for node in now.nodes {
+            let mut known = last.now.nodes.iter_mut();
+            let known = known.find(|known| known.name == node.name);
+            if let Some(known) = known.filter(|k| k.threads.len() < node.threads.len()) {
+                known.threads = node.threads;
+            }
+        }
+    }
+
+    /// Take in what the controller does, and the rate that somebody holds. That can be
+    /// later than the latest snapshot.
+    pub fn set_control(&mut self, control: Option<Control>, held: Option<f64>) {
         if let Some(moment) = self.history.iter_mut().next_back() {
-            moment.now.set_control(view, rate);
+            (moment.now.control, moment.now.held) = (control, held);
             moment.now.make_harmless();
         }
     }

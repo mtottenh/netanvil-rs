@@ -93,12 +93,74 @@ fn the_time_of_a_line_fits_to_the_figures() {
     assert_eq!(times, [-3.5, -1.25, 1.5]);
     assert_eq!(model.time(after(7.0)), Some(3.0));
     assert_eq!(model.age(after(7.0)), Some(1.0));
+    // The latest that agents say can be about an earlier time.
+    let mut late = model.history.back().unwrap().now.clone();
+    (late.number, late.lag) = (5, 0.75);
+    let mut other = Model::new(About::default(), start);
+    other.push(late, after(6.0));
+    assert_eq!(other.age(after(7.0)), Some(1.75));
     // Only one that was there before the test, and nothing from then to look at.
     let phases = model.history.iter().map(|moment| moment.now.phase);
     assert!(phases.eq([Phase::Running, Phase::Running]));
     // The same ones again change nothing.
     model.push(snapshot(3, 1.0, Phase::Running), after(9.0));
     assert_eq!(model.history.len(), 2);
+}
+
+/// There is only one end to look back at, however long the last requests take.
+#[test]
+fn only_the_latest_moment_of_the_end_is_kept() {
+    let now = Instant::now();
+    let mut model = Model::new(About::default(), now);
+    for (number, phase) in (1..).zip([
+        Phase::Preparing,
+        Phase::Preparing,
+        Phase::Running,
+        Phase::Running,
+        Phase::Draining,
+        Phase::Draining,
+        Phase::Draining,
+    ]) {
+        model.push(snapshot(number, 0.0, phase), now);
+    }
+    let numbers = model.history.iter().map(|moment| moment.now.number);
+    assert_eq!(numbers.collect::<Vec<_>>(), [3, 4, 7]);
+}
+
+/// Whoever opens an agent wants to see its threads now, not after the next interval.
+#[test]
+fn the_latest_snapshot_can_come_again_with_more_threads() {
+    let (_, mut app) = MadeUp::at_its_point("agents");
+    let threads = |app: &App, name: &str| {
+        let node = app.latest().unwrap().node(name).unwrap();
+        node.threads
+            .iter()
+            .map(|thread| thread.role)
+            .collect::<Vec<_>>()
+    };
+    let whole = app.latest().unwrap().clone();
+    let all = threads(&app, "lg-01");
+    assert!(all.len() > 2);
+    let reduced = |except: &str| {
+        let mut now = whole.clone();
+        for node in now.nodes.iter_mut().filter(|node| node.name != except) {
+            node.threads.retain(|thread| thread.cause.is_some());
+        }
+        now
+    };
+    let mut next = reduced("lg-02");
+    next.number += 1;
+    app.model.push(next, app.clock);
+    assert_eq!(threads(&app, "lg-01"), []);
+    let words = |app: &App| app.moment().unwrap().words.clone();
+    let (length, before) = (app.model.history.len(), words(&app));
+    let mut again = reduced("lg-01");
+    again.number += 1;
+    app.model.push(again, app.clock);
+    assert_eq!(threads(&app, "lg-01"), all);
+    // Those of the other one are not forgotten, and nothing else is different.
+    assert_eq!(threads(&app, "lg-02"), all);
+    assert_eq!((app.model.history.len(), words(&app)), (length, before));
 }
 
 #[test]

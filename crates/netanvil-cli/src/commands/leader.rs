@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -9,12 +9,21 @@ use anyhow::{anyhow, Context};
 use netanvil_distributed::{
     CancelResult, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
+use netanvil_proto::live::About;
+use netanvil_proto::log::Log;
 use netanvil_serve::{Access, Credentials, Port};
 use netanvil_types::{TestConfig, TestSpec};
 
 use crate::access::{self, Certificates, ClusterFiles};
 use crate::commands::signals::Signals;
+use crate::dashboard::remote::{self, Here};
+use crate::dashboard::View;
 use crate::output::{self, Failure, OutputArgs, Progress};
+
+/// Signals that end a leader at once, with and without the view.
+const ENDS: [i32; 2] = [libc::SIGHUP, libc::SIGQUIT];
+/// How often to look for something new.
+const POLL: Duration = Duration::from_millis(250);
 
 pub fn run(
     workers: Vec<String>,
@@ -23,6 +32,8 @@ pub fn run(
     certs: Option<PathBuf>,
     files: ClusterFiles,
     metrics_port: Option<u16>,
+    // Only for the dashboard, which is wanted if this is there.
+    log: Option<Arc<Log>>,
 ) -> Result<ExitCode, Failure> {
     let summary = spec.summary();
     let Checked {
@@ -58,7 +69,11 @@ pub fn run(
     let tmp_dir = tempfile::tempdir().context("failed to create temp dir for results")?;
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
 
-    let queue = TestQueue::new(store);
+    let mut queue = TestQueue::new(store);
+    if let Some(log) = &log {
+        queue = queue.for_watchers(log.clone());
+    }
+    let about = About::new(&config, None, true);
     let test_id = queue
         .enqueue_config(config, summary)
         .map_err(anyhow::Error::from)?;
@@ -78,6 +93,11 @@ pub fn run(
     // Clone for use after the async block.
     let result_queue = queue.clone();
     let result_test_id = test_id.clone();
+
+    let shown = log.and_then(|log| remote::show(about, &ENDS, log));
+    let (view, teller) = shown.unzip();
+    let view = RefCell::new(view);
+    let is_covered = || view.borrow().as_ref().is_some_and(View::is_open);
 
     let was_interrupted = Cell::new(false);
     let interrupted_once = &was_interrupted;
@@ -99,12 +119,12 @@ pub fn run(
         let mut shown = Progress::new();
         let progress_poll = async {
             loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(POLL).await;
 
                 let info = queue.get_info(&test_id);
                 let status = info.as_ref().map(|i| i.status);
 
-                if let Some(progress) = queue.get_progress(&test_id) {
+                if let Some(progress) = queue.get_progress(&test_id).filter(|_| !is_covered()) {
                     let line = format!(
                         "  [{:.1}s] {:.0} RPS target | {} requests | {} errors | {} nodes",
                         progress.elapsed.as_secs_f64(),
@@ -122,9 +142,24 @@ pub fn run(
             }
         };
 
-        // The test then ends like any other, with a result.
+        let watched = async {
+            let leader = Here {
+                queue: queue.clone(),
+                id: test_id.clone(),
+            };
+            match teller {
+                Some(teller) => teller.serve(&leader, POLL).await,
+                None => std::future::pending().await,
+            }
+        };
+
+        // The test then ends like any other, with a result. With the view, Ctrl-C is not
+        // among these signals.
         let interrupted = async {
             signals.next().await;
+            // Whoever sends one may not wait for long before the next, which nobody can
+            // handle.
+            drop(view.take());
             match cancelled_queue.cancel(&cancelled_id) {
                 CancelResult::OnlyWaiting => tracing::warn!(
                     "the test is over, waiting for its last requests; to leave at once without a \
@@ -146,9 +181,14 @@ pub fn run(
             _ = &mut scheduler => false,
             _ = &mut metrics_future => false,
             _ = progress_poll => false,
+            _ = watched => true,
             _ = interrupted => true,
         };
-        shown.end();
+        let has_line = !is_covered();
+        drop(view.take());
+        if has_line {
+            shown.end();
+        }
         abandoned
     });
     let info = result_queue.get_info(&result_test_id);
@@ -168,9 +208,10 @@ pub fn run(
         Some(error) if was_interrupted.get() => {
             Some(anyhow!("the test was stopped by a signal; {error}"))
         }
-        None if info.status == TestStatus::Cancelled => {
-            Some(anyhow!("the test was stopped by a signal"))
-        }
+        None if info.status == TestStatus::Cancelled => Some(match was_interrupted.get() {
+            true => anyhow!("the test was stopped by a signal"),
+            false => anyhow!("the test was stopped before its end"),
+        }),
         error => error,
     };
     let error = match error {

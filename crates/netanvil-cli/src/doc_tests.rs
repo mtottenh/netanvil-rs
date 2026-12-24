@@ -702,6 +702,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             files,
             metrics_port,
+            dashboard: _,
         } => {
             let spec = test.into_spec(given).map_err(failed)?;
             crate::commands::leader::check(spec, certs, files, metrics_port)

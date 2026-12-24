@@ -97,8 +97,9 @@ _error_. A signal while it writes the result ends it without another word. If th
 has already ended by itself, the first signal cuts nothing off: *leader* says that it
 is waiting for the last requests, and the result and the exit status are those of a test
 that was not interrupted. The second one ends the wait. *test* ends at once and writes
-nothing. With *--dashboard* it does what *leader* does, but only for Ctrl-C, see
-*netanvil-dashboard*(7).
+nothing. With *--dashboard*, Ctrl-C does the same for both: the first one stops the
+test, the second one does so at once, and both leave a result. Only the third one ends
+without. See *netanvil-dashboard*(7).
 
 # EXIT STATUS
 
@@ -223,7 +224,7 @@ Distributed test across three agents:
 # SEE ALSO
 
 *netanvil-cli-test*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1),
+*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1), *netanvil-dashboard*(7),
 *netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)
 
 Project: https://github.com/mtottenh/netanvil-rs

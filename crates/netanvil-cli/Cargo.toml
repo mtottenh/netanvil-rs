@@ -56,6 +56,7 @@ netanvil-topology = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 ring = "0.17"
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.deb]
 maintainer = "NetAnvil-RS Contributors"

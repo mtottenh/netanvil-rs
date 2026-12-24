@@ -2,6 +2,7 @@
 
 mod clients;
 mod common;
+mod running;
 
 use std::fs::File;
 use std::os::unix::process::CommandExt;
@@ -18,6 +19,7 @@ use netanvil_dashboard::testing::Terminal;
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_topology::{affinity, Thread};
+use running::Running;
 use serde_json::{json, Value};
 
 /// Every test has a spinning timer thread, so tests that ran at the same time
@@ -465,4 +467,143 @@ fn the_view_stays_away_from_the_threads_that_measure() {
     }
     terminal.signal(libc::SIGTERM);
     terminal.end();
+}
+
+/// Agents with these names, and where each of them is.
+fn agents(names: &[&str]) -> (Vec<Running>, String) {
+    let agents = names.iter().map(|name| {
+        let args = format!("agent --listen 127.0.0.1:0 --cores 1 --node-id {name}");
+        Running::start(&mut cli(&args))
+    });
+    let agents: Vec<_> = agents.collect();
+    let places: Vec<_> = agents.iter().map(|agent| agent.addr("agent")).collect();
+    (agents, places.join(","))
+}
+
+/// A test of this server by way of these agents, with the view of their leader.
+fn view_of_leader(server: &Recording, agents: &str, more: &str) -> Command {
+    let addr = server.addr;
+    let args = "--dashboard --cores 1 --control-interval 1s";
+    cli(&format!(
+        "leader --workers {agents} --url http://{addr}/cart {args} {more}"
+    ))
+}
+
+#[test]
+fn a_leader_shows_its_agents_and_what_their_threads_do() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let (_agents, places) = agents(&["lg-one", "lg-two"]);
+    let more = "--rps 100 --duration 10m --output json";
+    let mut command = view_of_leader(&server, &places, more);
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 100 requests/s");
+    // The test is called like its target, because nobody knows its ID.
+    terminal.wait_for_text(&format!("http://{}/...  GET", server.addr));
+    terminal.send("2");
+    terminal.wait_for("both agents", |screen| {
+        let text = screen.text();
+        text.contains("lg-one") && text.contains("lg-two")
+    });
+    terminal.send("\x1b[B\r");
+    terminal.wait_for_text("› lg-two");
+    terminal.send("2");
+    terminal.wait_for_text("worker 0");
+    terminal.send("\x1b[B\r");
+    terminal.wait_for_text("Who else is on CPU");
+    // That is what the agent has said, not the leader.
+    terminal.send("\x1b\x1b");
+    std::thread::sleep(Duration::from_millis(100));
+    terminal.send("l");
+    terminal.wait_for_text("test started initial_rps=");
+    answer(&mut terminal, "s", "Stop the test?");
+    assert_eq!(terminal.end().code(), Some(1));
+    assert!(terminal.is_restored());
+    assert_in_order(
+        &terminal.screen.normal(),
+        &["starting distributed test", "stopped before its end"],
+    );
+    let result = result.json();
+    assert_eq!(result["error"], "the test was stopped before its end");
+    assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
+}
+
+#[test]
+fn a_leader_obeys_keys() {
+    let _alone = alone();
+    let server = recording::http();
+    let (_agents, places) = agents(&["lg-one"]);
+    let mut command = view_of_leader(&server, &places, "--rps 100 --duration 10m");
+    let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    answer(&mut terminal, "p", "Pause the test?");
+    terminal.wait_for_text("PAUSED");
+    terminal.wait_for_text("of 0 requests/s");
+    let sent = server.requests().len();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(server.requests().len(), sent, "it is paused");
+    answer(&mut terminal, "p", "Go on?");
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.send("h40\r");
+    terminal.wait_for_text("HELD at 40/s");
+    answer(&mut terminal, "r", "Release the rate?");
+    terminal.wait_for_text("RUNNING");
+    // After that, it is an ordinary test again.
+    terminal.send("q");
+    terminal.wait_for("the usual output", |screen| {
+        !screen.is_other() && screen.text().contains("100 RPS target")
+    });
+    terminal.send("\x03");
+    assert_eq!(terminal.end().code(), Some(1));
+    assert_in_order(
+        &terminal.screen.normal(),
+        &["goes on without the view", "stopping the test"],
+    );
+}
+
+/// An agent that does not even answer is waited for, but not against the will of
+/// whoever asks three times.
+#[test]
+fn a_leader_ends_after_the_third_interrupt() {
+    let _alone = alone();
+    let server = recording::http_after(Duration::from_secs(50));
+    let (agents, places) = agents(&["lg-one"]);
+    let more = "--rps 20 --duration 10m --timeout 60s";
+    let mut command = view_of_leader(&server, &places, more);
+    let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+    wait_until("a request", || !server.requests().is_empty());
+    terminal.send(CTRL_C);
+    terminal.wait_for_text("STOPPING");
+    let agent = agents[0].process.id() as i32;
+    // SAFETY: this only sends a signal to a process that is still there.
+    unsafe { libc::kill(agent, libc::SIGSTOP) };
+    std::thread::sleep(Duration::from_millis(400));
+    terminal.send(CTRL_C);
+    terminal.wait_for_text("Stopping at once");
+    std::thread::sleep(Duration::from_millis(400));
+    let begin = Instant::now();
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().code(), Some(1));
+    assert!(begin.elapsed() < Duration::from_secs(3), "it waits");
+    assert!(terminal.is_restored());
+    let text = terminal.screen.normal();
+    assert!(text.contains("may still be busy"), "{text}");
+    // SAFETY: as above.
+    unsafe { libc::kill(agent, libc::SIGCONT) };
+}
+
+#[test]
+fn sigterm_lets_a_leader_write_its_result() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let (_agents, places) = agents(&["lg-one"]);
+    let more = "--rps 100 --duration 10m --output json";
+    let mut command = view_of_leader(&server, &places, more);
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.signal(libc::SIGTERM);
+    assert_eq!(terminal.end().code(), Some(1));
+    assert!(terminal.is_restored());
+    let error = &result.json()["error"];
+    assert_eq!(error, "the test was stopped by a signal");
 }

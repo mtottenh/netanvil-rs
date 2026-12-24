@@ -163,6 +163,12 @@ enum Commands {
         /// scraping, to clients with a certificate.
         #[arg(long)]
         metrics_port: Option<u16>,
+
+        /// Show the test on the whole terminal while it runs: what is wrong, which
+        /// agent and which of its threads has the trouble, and their logs. Ctrl-C
+        /// stops the test, and the usual output comes afterwards.
+        #[arg(long)]
+        dashboard: bool,
     },
 
     /// Run as a persistent leader daemon with HTTP API and test queue
@@ -364,6 +370,8 @@ impl Commands {
         let is_agent = matches!(self, Self::Agent { .. });
         let lines = match self {
             Self::Test { dashboard, .. } => dashboard.then_some(dashboard::LINES),
+            // Also of the agents.
+            Self::Leader { dashboard, .. } => dashboard.then_some(5 * dashboard::LINES),
             // For their leader, whenever somebody asks it.
             Self::Agent { .. } => Some(dashboard::LINES),
             _ => None,
@@ -439,6 +447,7 @@ fn run(
             certs,
             files,
             metrics_port,
+            dashboard: _,
         } => commands::leader::run(
             workers,
             test.into_spec(given).map_err(Failure::usage)?,
@@ -446,6 +455,7 @@ fn run(
             certs,
             files,
             metrics_port,
+            log,
         ),
 
         Commands::LeaderServer {
@@ -558,7 +568,7 @@ mod tests {
             ("leader", &["cpu_layout"]),
             ("leader", &["output"]),
             ("leader", &["workers", "tls_ca", "tls_cert", "tls_key"]),
-            ("leader", &["metrics_port", "certs"]),
+            ("leader", &["metrics_port", "certs", "dashboard"]),
         ] {
             let command = cli.find_subcommand(name).unwrap();
             let all = options(command);
@@ -570,7 +580,7 @@ mod tests {
         let count = |name| options(cli.find_subcommand(name).unwrap()).len() - shared.len();
         assert_eq!(
             (count("test"), count("leader")),
-            (5, 8),
+            (5, 9),
             "a new option of its own?"
         );
     }

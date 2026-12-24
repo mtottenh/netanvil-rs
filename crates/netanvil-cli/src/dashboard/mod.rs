@@ -4,6 +4,7 @@
 //! what is new and passes on what somebody wants. A test never waits for it.
 
 pub mod local;
+pub mod remote;
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;

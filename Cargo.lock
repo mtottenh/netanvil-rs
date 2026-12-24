@@ -2622,8 +2622,10 @@ dependencies = [
 name = "netanvil-net"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "libc",
+ "memchr",
  "netanvil-sampling",
  "netanvil-topology",
  "netanvil-types",

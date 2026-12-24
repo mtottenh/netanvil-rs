@@ -164,8 +164,8 @@ fn too_long(max: usize) -> io::Error {
 }
 
 /// Position of the first occurrence of a non-empty `needle`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    memchr::memmem::find(haystack, needle)
 }
 
 #[cfg(test)]

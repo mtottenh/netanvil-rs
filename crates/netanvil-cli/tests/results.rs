@@ -1443,6 +1443,52 @@ fn agents_write_event_logs_for_the_leader() {
     assert!(ended.stderr.contains("--artifact-dir"), "{}", ended.stderr);
 }
 
+/// Errors end up in logs.
+#[test]
+fn a_wrong_value_is_only_repeated_if_it_cannot_be_secret() {
+    let secret = "c2VjcmV0";
+    let test = "test --url http://127.0.0.1:1/";
+    for (command, expected) in [
+        (format!("{test} --header X={secret}"), "'...' for '--header"),
+        (format!("{test} --header=X={secret}"), "'...' for '--header"),
+        (format!("{test} -H X={secret}"), "'...' for '--header"),
+        (
+            format!("leader --url http://a/ --workers a:1,me:{secret}@a:1"),
+            "'...' for '--workers",
+        ),
+        (
+            format!("leader-server --workers me:{secret}@a:1"),
+            "'...' for '--workers",
+        ),
+        (format!("{test} --payload-hex {secret}"), "invalid hex"),
+        (
+            format!("test --url htps://a/?key={secret}"),
+            "invalid target: ",
+        ),
+        (
+            format!("test --url http://a:x/?key={secret}"),
+            "invalid http target: ",
+        ),
+        (format!("{test} --header X:{secret}:\u{1}"), "header 'x'"),
+        (format!("{test} --header X\u{1}{secret}:1"), "(header 1)"),
+        (format!("{test} --rps abc"), "'abc' for '--rps"),
+        (format!("{test} --duration abc"), "'abc' for '--duration"),
+    ] {
+        let is_test = !command.starts_with("leader-server");
+        let output = if is_test { " --output json" } else { "" };
+        let ended = run(&format!("{command}{output}"));
+        assert_eq!(ended.code, 2, "{command}: {}", ended.stderr);
+        assert!(
+            ended.stderr.contains(expected),
+            "{command}: {}",
+            ended.stderr
+        );
+        assert!(!ended.stderr.contains(secret), "{}", ended.stderr);
+        assert!(!ended.stdout.contains(secret), "{}", ended.stdout);
+        assert_eq!(ended.stdout.contains(expected), is_test, "{}", ended.stdout);
+    }
+}
+
 #[test]
 fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
     let dir = tempfile::tempdir().unwrap();

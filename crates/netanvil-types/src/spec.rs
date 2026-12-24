@@ -862,8 +862,7 @@ mod tests {
         ] {
             let error = parse(field, value).unwrap_err();
             let expected = match field {
-                // The error of an untagged enum does not say more.
-                "body" => "did not match",
+                "body" => "expected a string, or an object with only `base64`",
                 _ => "unknown field",
             };
             assert!(error.contains(expected), "{field}: {error}");

@@ -271,10 +271,11 @@ fn main() -> ExitCode {
     let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
-            let e = match access::about_old_option(&e) {
+            let mut e = match access::about_old_option(&e) {
                 Some(text) => Cli::command().error(e.kind(), text),
                 None => e,
             };
+            hide_secret(&mut e);
             // Includes --help and --version, which are no errors.
             let _ = e.print();
             if !e.use_stderr() {
@@ -304,6 +305,32 @@ fn main() -> ExitCode {
             }
             failure.code.into()
         }
+    }
+}
+
+/// Options whose value can have a password or a key in it.
+const SECRET_OPTIONS: [&str; 8] = [
+    "--header",
+    "--workers",
+    "--url",
+    "--external-metrics-url",
+    "--payload",
+    "--payload-hex",
+    "--redis-command",
+    "--redis-arg",
+];
+
+/// clap repeats a value that is wrong, and errors end up in logs.
+fn hide_secret(error: &mut clap::Error) {
+    use clap::error::{ContextKind, ContextValue};
+    let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
+        return;
+    };
+    // For example `--header <HEADER>`.
+    let name = option.split([' ', '=']).next().unwrap_or_default();
+    if SECRET_OPTIONS.contains(&name) && error.get(ContextKind::InvalidValue).is_some() {
+        let hidden = ContextValue::String("...".into());
+        error.insert(ContextKind::InvalidValue, hidden);
     }
 }
 

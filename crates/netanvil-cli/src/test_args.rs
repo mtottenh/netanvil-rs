@@ -1792,7 +1792,7 @@ mod tests {
     fn a_target_needs_a_known_scheme() {
         for target in ["a:1", "ftp://a", "tpc://a:1"] {
             let error = error(&format!("--url {target} --mode echo"));
-            assert!(error.contains(&format!("'{target}'")), "{error}");
+            assert!(error.contains("invalid target"), "{error}");
             assert!(error.contains("https://, tcp://"), "{error}");
         }
         assert_eq!(

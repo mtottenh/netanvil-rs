@@ -191,6 +191,12 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
             serde_json::json!(["Authorization: \"c2VjcmV0\""]),
         ),
         ("external_metrics_url", serde_json::json!([url])),
+        ("body", serde_json::json!({"base46": "c2VjcmV0"})),
+        (
+            "headers",
+            serde_json::json!([["Authorization: c2VjcmV0", ""]]),
+        ),
+        ("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
         ("response_signal_headers", url.into()),
         ("external_metrics", serde_json::json!({"url": url})),
         ("external_metrics_url", "file:/me:c2VjcmV0@a/".into()),
@@ -203,7 +209,7 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
         let (status, answer) = post(&addr, "/tests", &spec.to_string());
         assert_eq!(status, 400, "{answer}");
         let error = answer["error"].as_str().unwrap();
-        let named = field.trim_end_matches("_url");
+        let named = field.trim_end_matches("_url").trim_end_matches('s');
         assert!(error.replace(' ', "_").contains(named), "{error}");
         assert!(
             !error.contains("c2VjcmV0") && !error.contains("--"),
@@ -234,7 +240,7 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
         ),
         (
             r#"{"targets": ["ftp://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
-            "ftp://x",
+            "has to begin with http://",
         ),
         (
             r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": -1}}"#,

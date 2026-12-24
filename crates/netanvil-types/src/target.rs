@@ -1,6 +1,5 @@
 //! Target address syntax and resolution for the socket protocols.
 
-use std::borrow::Cow;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use crate::error::{NetAnvilError, Result};
@@ -99,19 +98,17 @@ fn choose_address(found: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr>
 }
 
 fn invalid(target: &str, protocol: Protocol, why: impl std::fmt::Display) -> NetAnvilError {
-    let target = without_credentials(target);
-    NetAnvilError::Config(format!("invalid {protocol} target '{target}': {why}"))
+    let target = quoted(target);
+    NetAnvilError::Config(format!("invalid {protocol} target{target}: {why}"))
 }
 
-/// A target or another URL for messages. A password may contain characters that
-/// it must not, so everything up to the last `@` counts as credentials.
-pub fn without_credentials(url: &str) -> Cow<'_, str> {
-    let Some((credentials, rest)) = url.rsplit_once('@') else {
-        return url.into();
-    };
-    match credentials.split_once("://") {
-        Some((scheme, _)) => format!("{scheme}://...@{rest}").into(),
-        None => format!("...@{rest}").into(),
+/// A target for messages, in quotes and after a space: only the host, since the rest
+/// can have a password or a key. Empty if it is not certain where the host is.
+pub(crate) fn quoted(target: &str) -> String {
+    match public_part(target) {
+        Some((all, true)) => format!(" '{all}'"),
+        Some((host, false)) => format!(" '{host}/...'"),
+        None => String::new(),
     }
 }
 
@@ -172,12 +169,9 @@ fn has_scheme(protocol: Protocol, given: &str) -> bool {
 fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
     let addr = match target.split_once("://") {
         Some((scheme, rest)) if has_scheme(protocol, scheme) => rest,
-        Some((scheme, _)) => {
-            return Err(invalid(
-                target,
-                protocol,
-                format!("scheme is '{scheme}', expected '{protocol}'"),
-            ))
+        Some(_) => {
+            let why = format!("wrong scheme, expected '{protocol}'");
+            return Err(invalid(target, protocol, why));
         }
         None => target,
     };
@@ -196,12 +190,12 @@ fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
         !host.is_empty() && !host.contains([':', '/', '[', ']', '?', '#', ' '])
     };
     if !host_ok {
-        return Err(invalid(target, protocol, format!("bad host '{host}'")));
+        return Err(invalid(target, protocol, "bad host"));
     }
     match port.parse::<u16>() {
         Ok(0) => Err(invalid(target, protocol, "port must not be 0")),
         Ok(_) => Ok(addr),
-        Err(_) => Err(invalid(target, protocol, format!("bad port '{port}'"))),
+        Err(_) => Err(invalid(target, protocol, "bad port")),
     }
 }
 
@@ -303,6 +297,27 @@ mod tests {
                 assert!(!error.contains(part), "{target}: {error}");
             }
         }
+        // The rest of a URL can be as secret as a password.
+        for (target, shown) in [
+            ("htps://a/?key=hunter2", ""),
+            ("http://a:x/?key=hunter2", ""),
+            ("http://a:0/?key=hunter2", " 'http://a:0/...'"),
+            ("http://a b/hunter2", ""),
+            ("tcp://a:1/hunter2", " 'tcp://a:1/...'"),
+            ("hunter2://a:1", ""),
+            ("a/hunter2:1", " 'a/...'"),
+            ("a:hunter2", ""),
+        ] {
+            for protocol in Protocol::ALL {
+                let Err(error) = check_target(target, *protocol) else {
+                    panic!("{target}");
+                };
+                let error = error.to_string();
+                assert!(!error.contains("hunter2"), "{error}");
+                let expected = format!("invalid {protocol} target{shown}: ");
+                assert!(error.contains(&expected), "{target}: {error}");
+            }
+        }
         for target in ["http://a/@me", "http://a?to=me@b", "http://a#@"] {
             check_target(target, Protocol::Http).unwrap();
         }
@@ -324,7 +339,7 @@ mod tests {
             "http://host:80",
         ] {
             let err = check_target(target, Protocol::Tcp).unwrap_err().to_string();
-            assert!(err.contains(&format!("'{target}'")), "{err}");
+            assert!(err.contains("invalid tcp target"), "{err}");
         }
     }
 

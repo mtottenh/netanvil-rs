@@ -14,7 +14,7 @@ use crate::config::{
 };
 use crate::error::{NetAnvilError, Result};
 use crate::kinds::{is_encrypted, Protocol};
-use crate::target::{check_target, without_credentials};
+use crate::target::{check_target, quoted};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 /// Upper bound on configured durations. Far beyond any real test, and small
@@ -286,8 +286,8 @@ impl TestConfig {
                 let implied = Protocol::from_target(target)?;
                 if implied != protocol {
                     return fail(format!(
-                        "target '{}' needs a '{implied}' protocol section, but none is configured",
-                        without_credentials(target)
+                        "target{} needs a '{implied}' protocol section, but none is configured",
+                        quoted(target)
                     ));
                 }
             }
@@ -334,7 +334,7 @@ impl TestConfig {
         let signals = self.response_signal_headers.iter().map(|s| &s.header);
         for name in self.tracked_response_headers.iter().chain(signals) {
             if name.parse::<http::HeaderName>().is_err() {
-                return fail(format!("invalid response header name '{name}'"));
+                return fail("invalid response header name");
             }
         }
         check_headers(Protocol::Http, &self.headers, self.body_length())?;
@@ -488,16 +488,17 @@ pub fn check_headers(
         ));
     }
     let mut lengths = 0;
-    for (name, value) in headers {
+    for (number, (name, value)) in (1..).zip(headers) {
         let Ok(name) = name.parse::<http::HeaderName>() else {
-            return fail(format!("invalid header name '{name}'"));
+            // It may be a whole header, with a password in it.
+            return fail(format!("invalid header name (header {number})"));
         };
         if value.parse::<http::HeaderValue>().is_err() {
             return fail(format!("invalid value for header '{name}'"));
         }
         // With HTTP/2, the host becomes part of the address.
         if name == http::header::HOST && value.parse::<http::uri::Authority>().is_err() {
-            return fail(format!("invalid value for header 'host': '{value}'"));
+            return fail(format!("invalid value for header '{name}'"));
         }
         if name == http::header::CONTENT_LENGTH {
             lengths += 1;
@@ -515,9 +516,7 @@ pub fn check_headers(
 fn check_content_length(value: &str, body_length: Option<usize>) -> Result<()> {
     let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
     let Some(length) = digits.then(|| value.parse::<usize>().ok()).flatten() else {
-        return fail(format!(
-            "invalid value for header 'content-length': '{value}'"
-        ));
+        return fail("invalid value for header 'content-length'");
     };
     match body_length {
         Some(body) if body != length => fail(format!(
@@ -844,7 +843,7 @@ mod tests {
     fn response_header_names_are_checked() {
         let track = |name: &str| with(|c| c.tracked_response_headers = vec![name.into()]);
         track("X-Cache").unwrap();
-        rejects(track("X Cache"), "'X Cache'");
+        rejects(track("X Cache"), "invalid response header name");
         let signal = |header: &str| {
             with(|c| {
                 c.response_signal_headers = vec![ResponseSignalConfig {
@@ -957,7 +956,7 @@ mod tests {
         rejects(with(|c| c.method = "GE T".into()), "GE T");
         rejects(
             with(|c| c.headers = vec![("bad name".into(), "x".into())]),
-            "bad name",
+            "invalid header name (header 1)",
         );
         rejects(
             with(|c| c.headers = vec![("x".into(), "a\nb".into())]),

@@ -53,7 +53,7 @@ I/O Worker (per-core, compio runtime, !Send)
 ### Crate Structure
 
 - `netanvil-types` — Traits, data types, `TestSpec` and `TestConfig` with their parsing and validation, pass/fail criteria, the facts about protocols and plugin types (`kinds`). No async runtime or channels.
-- `netanvil-proto` — Messages between leader, agents and API clients, and mTLS setup. Depends on types and metrics.
+- `netanvil-proto` — Messages between leader, agents and API clients. Depends on types and metrics.
 - `netanvil-topology` — CPUs, cores and their kinds, last-level caches, NUMA domains, sockets, affinity. Facts only, no placement policy. Depends on no other crate of the workspace.
 - `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector and aggregation. Depends on types and hdrhistogram.

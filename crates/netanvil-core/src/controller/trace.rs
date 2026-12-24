@@ -17,8 +17,12 @@
 //! constructible from serializable config (a path string in `TestConfig`)
 //! because tests can arrive via HTTP API in distributed daemon mode.
 
+use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
+use netanvil_types::RateConfig;
 use serde::{Deserialize, Serialize};
 
 use super::constraint::ConstraintClass;
@@ -122,6 +126,86 @@ pub struct TickRecord {
 }
 
 // ---------------------------------------------------------------------------
+// The file of a test that has not started
+// ---------------------------------------------------------------------------
+
+/// The trace file of a test, which is left as it was until the test starts.
+/// Dropping this removes the file again if it did not exist before.
+///
+/// Open it before the controller, and call [`start`](Self::start) once the test
+/// starts.
+#[must_use = "a new file is removed when this is dropped"]
+pub struct TraceFile(Option<OpenTrace>);
+
+struct OpenTrace {
+    path: PathBuf,
+    file: File,
+    created: bool,
+}
+
+impl TraceFile {
+    /// Nothing is held if this rate is not traced, or if the path is not one of
+    /// a file that can be written: the recorder says why.
+    pub fn open(rate: &RateConfig, path: Option<&str>) -> Self {
+        // Only this controller writes one.
+        match (rate, path) {
+            (RateConfig::Adaptive { .. }, Some(path)) => Self(OpenTrace::new(Path::new(path))),
+            _ => Self(None),
+        }
+    }
+
+    /// The test starts: the file stays, and has only what is written from now
+    /// on.
+    pub fn start(mut self) {
+        let Some(open) = self.0.take() else { return };
+        if let Err(e) = open.file.set_len(0) {
+            let path = open.path.display();
+            tracing::warn!("cannot empty the control trace '{path}': {e}");
+        }
+    }
+}
+
+impl OpenTrace {
+    fn new(path: &Path) -> Option<Self> {
+        // A pipe or a device has nothing to keep, and opening it can block.
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+            return None;
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let (file, created) = match File::create_new(path) {
+            Ok(file) => (file, true),
+            Err(_) => (File::options().write(true).open(path).ok()?, false),
+        };
+        Some(Self {
+            path: path.into(),
+            file,
+            created,
+        })
+    }
+}
+
+impl Drop for TraceFile {
+    fn drop(&mut self) {
+        let Some(open) = self.0.take().filter(|open| open.created) else {
+            return;
+        };
+        // Not whatever has taken its place meanwhile.
+        let same = open.file.metadata().and_then(|ours| {
+            let there = std::fs::symlink_metadata(&open.path)?;
+            Ok((ours.dev(), ours.ino()) == (there.dev(), there.ino()))
+        });
+        if same.unwrap_or(false) {
+            if let Err(e) = std::fs::remove_file(&open.path) {
+                let path = open.path.display();
+                tracing::warn!("cannot remove the unused {path}: {e}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TraceRecorder enum
 // ---------------------------------------------------------------------------
 
@@ -187,15 +271,21 @@ pub struct JsonlTraceRecorder {
 }
 
 impl JsonlTraceRecorder {
-    /// Create a new recorder writing to the given path.
-    /// Creates parent directories if needed.
+    /// Create a new recorder writing to the given path, from its beginning.
+    /// Creates parent directories if needed. What an existing file has is left
+    /// until [`TraceFile::start`] empties it.
     pub fn new(path: &str) -> std::io::Result<Self> {
         if let Some(parent) = std::path::Path::new(path).parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let file = std::fs::File::create(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        let file = options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
         Ok(Self {
             path: path.into(),
             writer: BufWriter::with_capacity(64 * 1024, file),

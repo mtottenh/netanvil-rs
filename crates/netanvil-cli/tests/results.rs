@@ -1498,6 +1498,21 @@ fn a_directory_with_an_event_log_is_not_used_again() {
     assert_eq!(log(), kept);
 }
 
+/// Not even root can create a file there.
+#[test]
+fn an_event_log_that_cannot_be_created_is_a_wrong_configuration() {
+    let _alone = alone();
+    let server = recording::http();
+    let ended = run(&format!(
+        "test --url http://{}/ --rps 50 --duration 1s --cores 1 --event-log-dir /proc/self",
+        server.addr
+    ));
+    assert_eq!(ended.code, 2, "{}", ended.stderr);
+    let expected = "cannot create the event log: /proc/self/events_core_0.arrow";
+    assert!(ended.stderr.contains(expected), "{}", ended.stderr);
+    assert!(server.requests().is_empty());
+}
+
 /// Each agent has its own log.
 #[test]
 fn agents_write_event_logs_for_the_leader() {

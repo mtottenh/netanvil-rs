@@ -23,6 +23,9 @@ use std::sync::Once;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
+
 use crate::oneshot::{oneshot, Receiver, Sender};
 
 /// Requests that may give up for each reply that overtook them.
@@ -47,14 +50,24 @@ const MAX_EVIDENCE: usize = 8;
 const PERIOD_REPLIES: usize = 256;
 const PERIOD: Duration = Duration::from_secs(10);
 
-/// After this many requests got no reply, one that has to queue gets more time.
-/// Few enough to notice slow replies soon, but a request that is really lost then
+/// For so many requests without a reply, one gets more time, on average. Few
+/// enough to notice slow replies soon, but a request that is really lost then
 /// holds its socket for the whole timeout.
-const DOUBTS_PER_SAMPLE: u32 = 4;
+const UNANSWERED_PER_SAMPLE: f64 = 4.0;
+
+/// Over how many of the next requests that chance is spread. If this were short,
+/// it would always be the same ones after a request without a reply.
+const SAMPLES_SPREAD: f64 = 64.0;
 
 /// After a slow reply, this many more get more time, to see whether others are
-/// that slow.
+/// that slow. Until then, it is this share of all: with every request, the ones
+/// that have waited would never get a socket.
 const SAMPLES_AFTER_SLOW_REPLY: u32 = 64;
+const SAMPLED_AFTER_SLOW_REPLY: f64 = 0.5;
+
+/// While a target is silent and no request with more time is on its way, each
+/// that is sent leads to one with this probability.
+const SAMPLED_IN_SILENCE: f64 = 0.25;
 
 /// Requests over UDP that wait for their reply.
 pub struct Reclaimer {
@@ -90,12 +103,11 @@ pub struct Waiting {
     usual_wait: Cell<Option<Duration>>,
     /// The slowest replies of this period and the one before.
     slowest: RefCell<[Slowest; 2]>,
-    /// Requests without a reply since the last one that was given more time.
-    doubts: Cell<u32>,
+    /// Requests without a reply that have not led to a sample yet.
+    unanswered: Cell<f64>,
     /// How many requests are still to be given more time because of a slow reply.
     samples: Cell<u32>,
-    /// Whether the last one that had to queue was one of these.
-    was_sample: Cell<bool>,
+    dice: Dice,
     /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
     /// No longer a target of the test.
@@ -111,6 +123,25 @@ struct Slowest {
     replies: usize,
     longest: Duration,
     second_longest: Duration,
+}
+
+/// Selects requests at random.
+struct Dice(RefCell<SmallRng>);
+
+impl Default for Dice {
+    /// Different for each target and core, but in unit tests always the same.
+    fn default() -> Self {
+        Self(RefCell::new(match cfg!(test) {
+            true => SmallRng::seed_from_u64(0),
+            false => SmallRng::from_entropy(),
+        }))
+    }
+}
+
+impl Dice {
+    fn hits(&self, probability: f64) -> bool {
+        self.0.borrow_mut().gen_bool(probability)
+    }
 }
 
 /// A reply to a request that was sent much later than others that still wait.
@@ -314,8 +345,7 @@ impl Waiting {
 
     /// The reply to a request sent at `since` arrived. Returns whether earlier
     /// ones may give up because of that.
-    fn answered(&self, since: Instant, margin: Duration) -> bool {
-        let now = Instant::now();
+    fn answered(&self, since: Instant, margin: Duration, now: Instant) -> bool {
         let is_slow = |longest| now - since > longest + longest / 4;
         if self.longest_wait().is_some_and(is_slow) {
             self.samples.set(SAMPLES_AFTER_SLOW_REPLY);
@@ -340,6 +370,13 @@ impl Waiting {
             });
         }
         has_overtaken
+    }
+
+    /// A request ended without a reply, but was not told to give up.
+    fn not_answered(&self) {
+        // There can be any number before the first one has to queue.
+        let unanswered = self.unanswered.get() + 1.0;
+        self.unanswered.set(unanswered.min(SAMPLES_SPREAD));
     }
 
     pub(crate) fn answered_one_sent_at(&self, since: Instant, now: Instant) {
@@ -389,6 +426,15 @@ impl Waiting {
         }
     }
 
+    /// How much of its `timeout` a request has to have left to be sent.
+    pub(crate) fn time_to_reply(&self, timeout: Duration) -> Duration {
+        self.longest_wait().map_or(timeout / 2, |longest| {
+            // Some may take a little longer. But never ask for all of the
+            // timeout, or nothing would be sent to a target that is that slow.
+            longest + (longest / 4).min(timeout.saturating_sub(longest) / 2)
+        })
+    }
+
     /// How long the slowest of the latest replies took, even if it was the only
     /// one. As long as that is possible, a reply is not certain to be lost.
     fn slowest_reply(&self) -> Duration {
@@ -402,8 +448,9 @@ impl Waiting {
         now.saturating_duration_since(since)
     }
 
-    /// Decides whether the next request that waits for a socket gets it before
-    /// all others, so that it has nearly all of its `timeout` left for the reply.
+    /// Decides whether the next request to be sent is the newest of those that
+    /// wait for a socket. It has nearly all of its `timeout` left for the reply.
+    /// Asked whenever one is sent that had to wait.
     ///
     /// If a target suddenly becomes much slower, requests that had to wait time
     /// out before it replies. If all do, nothing would show that they need more
@@ -412,33 +459,47 @@ impl Waiting {
     /// If it becomes slower for some requests only, it is not silent, but these
     /// get no reply in time either. So some requests find out whenever others get
     /// no reply. This costs nothing while all are answered.
-    pub(crate) fn gets_more_time(&self, timeout: Duration, now: Instant) -> bool {
-        let Some(longest) = self.longest_wait() else {
-            return false;
-        };
-        if self.silence(now) < 2 * longest {
-            return self.is_sample();
-        }
-        if self.tried_until.get().is_some_and(|end| now < end) {
-            return false;
-        }
-        self.tried_until.set(now.checked_add(timeout));
-        true
-    }
-
-    fn is_sample(&self) -> bool {
-        if self.doubts.get() >= DOUBTS_PER_SAMPLE {
-            self.doubts.set(0);
+    ///
+    /// They are selected at random. A target can be slow at regular intervals, for
+    /// example one of five servers behind the same address. If requests were also
+    /// selected at intervals, all of them might get to the other four. For the
+    /// same reason this is not decided when a request gets no reply, which is
+    /// always as long after a slow one, nor when one starts to wait: replies
+    /// arrive in bursts, and it would always be the first to be sent after one.
+    pub(crate) fn selects_sample(&self, timeout: Duration, now: Instant) -> bool {
+        let samples = self.samples.get();
+        if samples > 0 && self.dice.hits(SAMPLED_AFTER_SLOW_REPLY) {
+            self.samples.set(samples - 1);
             return true;
         }
-        // Every other one, or the rest would never get a socket.
-        let samples = self.samples.get();
-        let is_sample = samples > 0 && !self.was_sample.get();
-        if is_sample {
-            self.samples.set(samples - 1);
+        if self.has_fallen_silent(now) {
+            let is_tried = self.tried_until.get().is_some_and(|end| now < end);
+            let is_sample = !is_tried && self.dice.hits(SAMPLED_IN_SILENCE);
+            if is_sample {
+                self.tried_until.set(now.checked_add(timeout));
+            }
+            return is_sample;
         }
-        self.was_sample.set(is_sample);
-        is_sample
+        let part = self.unanswered.get() / SAMPLES_SPREAD;
+        self.unanswered.set(self.unanswered.get() - part);
+        self.dice.hits(part / UNANSWERED_PER_SAMPLE)
+    }
+
+    /// The same when a request starts to wait: whether it is the first to try since
+    /// the target fell silent. There may be only one socket, so do not leave that
+    /// to chance. If it finds out nothing, later ones are selected at random.
+    pub(crate) fn is_first_try(&self, timeout: Duration, now: Instant) -> bool {
+        let is_first = self.tried_until.get().is_none() && self.has_fallen_silent(now);
+        if is_first {
+            self.tried_until.set(now.checked_add(timeout));
+        }
+        is_first
+    }
+
+    /// Whether replies fail to come although the target was so fast before.
+    fn has_fallen_silent(&self, now: Instant) -> bool {
+        let longest = self.longest_wait();
+        longest.is_some_and(|longest| self.silence(now) >= 2 * longest)
     }
 
     /// Whether a request that was sent at `sent` and got no reply until `now`
@@ -447,7 +508,7 @@ impl Waiting {
     /// It has to have waited as long as others. If that is less than half of the
     /// timeout, the target may also just have paused, or become slower. Then it
     /// must have answered later requests when this one was overdue, or be silent
-    /// for so long that one with [more time](Self::gets_more_time) would have
+    /// for so long that one with [more time](Self::selects_sample) would have
     /// been answered.
     ///
     /// A single answer is not enough. It can be the reply to a request that gave
@@ -543,7 +604,8 @@ impl GiveUp<'_> {
     /// The reply arrived.
     pub fn answered(mut self) {
         self.is_answered = true;
-        if self.waiting.answered(self.since, self.owner.loss_timeout) {
+        let margin = self.owner.loss_timeout;
+        if self.waiting.answered(self.since, margin, Instant::now()) {
             self.owner.add_candidate(self.waiting);
         }
     }
@@ -564,13 +626,20 @@ impl Drop for GiveUp<'_> {
         if !self.told.is_pending() {
             self.owner.giving_up.set(self.owner.giving_up.get() - 1);
         } else if !self.is_answered {
-            self.waiting.doubts.set(self.waiting.doubts.get() + 1);
+            self.waiting.not_answered();
         }
     }
 }
 
 #[cfg(test)]
+#[path = "reclaim_simulation.rs"]
+mod simulation;
+
+#[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::ops::Range;
+
     use super::*;
 
     const MARGIN: Duration = Duration::from_millis(20);
@@ -968,19 +1037,22 @@ mod tests {
         assert!(waiting.has_lost(at(0), timeout, at(500)));
         assert!(!waiting.has_lost(at(900), timeout, at(999)));
         assert!(waiting.has_lost(at(900), timeout, at(1000)));
-        assert!(!waiting.gets_more_time(timeout, at(1000)));
+        assert!((0..100).all(|_| !waiting.selects_sample(timeout, at(1000))));
     }
 
     #[test]
     fn a_silent_target_gets_a_request_with_more_time_now_and_then() {
         let timeout = Duration::from_secs(1);
         let (waiting, at) = answered_once();
-        let gets_more_time = |now| waiting.gets_more_time(timeout, at(now));
+        // They are selected at random, but one of so many certainly is.
+        let gets_more_time = |now| (0..100).any(|_| waiting.selects_sample(timeout, at(now)));
         assert!(!gets_more_time(309));
         assert!(gets_more_time(310));
         // One at a time.
         assert!(!gets_more_time(311));
         assert!(!gets_more_time(1309));
+        // The first one is certain, all others are left to chance.
+        assert!(!waiting.is_first_try(timeout, at(1310)));
         assert!(gets_more_time(1310));
         // It has answered, so there is no question any more.
         waiting.answered_one_sent_at(at(1310), at(1400));
@@ -992,38 +1064,52 @@ mod tests {
             give_up: oneshot().0,
         });
         assert!(!gets_more_time(1609));
-        assert!(gets_more_time(1610));
-    }
-
-    /// How many of the next 1000 requests that have to queue get more time.
-    fn samples(waiting: &Waiting) -> usize {
-        let now = Instant::now();
-        let gets_more_time = |_: &i32| waiting.gets_more_time(MARGIN * 10, now);
-        (0..1000).filter(gets_more_time).count()
+        assert!(!waiting.is_first_try(timeout, at(1609)));
+        assert!(waiting.is_first_try(timeout, at(1610)));
+        assert!(!gets_more_time(1610));
+        // Not the same one each time.
+        let selected = (0..100).map(|i| {
+            let now = at(2610 + 1000 * i);
+            (0..100).position(|_| waiting.selects_sample(timeout, now))
+        });
+        let selected: HashSet<_> = selected.collect();
+        assert!(selected.len() > 5, "{selected:?}");
     }
 
     #[test]
     fn some_requests_get_more_time_if_others_get_no_reply() {
-        let (reclaimer, waiting) = setup();
-        assert_eq!(samples(&waiting), 0);
-        for _ in 0..2 {
-            waiting.reply_took(MARGIN * 100, Instant::now());
+        let waiting = Waiting::default();
+        let start = Instant::now();
+        // One request per ms that had to wait. Returns which of them led to one
+        // with more time.
+        let selected = |requests: Range<u32>, is_lost: fn(u32) -> bool| {
+            let is_selected = |i: &u32| {
+                let sent = start + Duration::from_millis(1) * *i;
+                let now = sent + MARGIN;
+                waiting.push(Entry {
+                    since: sent,
+                    give_up: oneshot().0,
+                });
+                match is_lost(*i) {
+                    true => waiting.not_answered(),
+                    false => _ = waiting.answered(sent, MARGIN, now),
+                }
+                waiting.selects_sample(MARGIN * 10, now)
+            };
+            requests.filter(is_selected).collect::<Vec<_>>()
+        };
+        assert!(selected(0..1000, |_| false).is_empty());
+        // One for four that got no reply.
+        let some = selected(1000..21_000, |i| i % 5 == 0);
+        assert!((900..1100).contains(&some.len()), "{}", some.len());
+        // At any time, wherever the last one without a reply was.
+        for rest in 0..5 {
+            let n = some.iter().filter(|i| **i % 5 == rest).count();
+            assert!((150..250).contains(&n), "{rest}: {n}");
         }
-        for _ in 0..100 {
-            reclaimer.sent(&waiting).answered();
-        }
-        assert_eq!(samples(&waiting), 0);
-        for _ in 1..DOUBTS_PER_SAMPLE {
-            drop(reclaimer.sent(&waiting));
-        }
-        assert_eq!(samples(&waiting), 0);
-        for _ in 0..2 {
-            drop(reclaimer.sent(&waiting));
-            assert_eq!(samples(&waiting), 1);
-            for _ in 1..DOUBTS_PER_SAMPLE {
-                drop(reclaimer.sent(&waiting));
-            }
-        }
+        // And no more some time after all are answered again.
+        selected(21_000..22_000, |_| false);
+        assert!(selected(22_000..30_000, |_| false).is_empty());
     }
 
     #[test]
@@ -1035,13 +1121,15 @@ mod tests {
         let request = reclaimer.sent(&waiting);
         std::thread::sleep(MARGIN * 5 / 4);
         request.answered();
-        // Every other one.
         let now = Instant::now();
-        let first: Vec<_> = (0..4)
-            .map(|_| waiting.gets_more_time(MARGIN * 10, now))
-            .collect();
-        assert_eq!(first, [true, false, true, false]);
-        assert_eq!(samples(&waiting), SAMPLES_AFTER_SLOW_REPLY as usize - 2);
+        let is_sample = || waiting.selects_sample(MARGIN * 10, now);
+        let first: Vec<_> = (0..64).map(|_| is_sample()).collect();
+        // Half of them, but not every other one.
+        assert!(first.windows(2).any(|w| w == [true, true]), "{first:?}");
+        let first = first.iter().filter(|is_sample| **is_sample).count();
+        assert!((20..45).contains(&first), "{first}");
+        let all = first + (0..1000).filter(|_| is_sample()).count();
+        assert_eq!(all, SAMPLES_AFTER_SLOW_REPLY as usize);
     }
 
     #[test]
@@ -1069,9 +1157,10 @@ mod tests {
                 give_up: oneshot().0,
             });
             if is_tried {
-                assert!(waiting.gets_more_time(ms(1000), sent + ms(10)));
+                let is_selected = |_| waiting.selects_sample(ms(1000), sent + ms(10));
+                assert!((0..100).any(is_selected));
             }
-            waiting.answered(sent, MARGIN);
+            waiting.answered(sent, MARGIN, Instant::now());
             let longest = waiting.longest_wait().unwrap();
             assert_eq!(longest >= ms(50), is_tried, "{longest:?}");
         }

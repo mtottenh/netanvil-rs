@@ -28,7 +28,7 @@ pub fn run(
 
     let criteria = config.criteria.clone();
     let state = SharedState::new();
-    state.set_protocol(config.protocol_kind());
+    state.set_test(&config);
     if matches!(&config.plugin, Some(plugin) if plugin.plugin_type == PluginType::Js) {
         // The script belongs to the user of this process.
         netanvil_runner::allow_js_plugins().map_err(Failure::usage)?;

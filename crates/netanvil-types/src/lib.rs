@@ -58,7 +58,7 @@ pub use request::{
     ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence, Outcome,
     ProtocolSpec, RequestContext, TimingBreakdown,
 };
-pub use signal::{SignalStore, SIGNAL_LIFETIME};
+pub use signal::{read_answer, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
 pub use spec::{RateSpecConfig, SpecError, TestSpec};
 pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
@@ -68,7 +68,9 @@ pub use traits::{
     RequestGenerator, RequestScheduler, RequestTransformer,
 };
 pub use udp_spec::UdpRequestSpec;
-pub use validation::{check_metrics_url, check_not_too_long, check_rps, MAX_RPS, MIN_RPS};
+pub use validation::{
+    check_headers, check_metrics_url, check_not_too_long, check_rps, MAX_HEADERS, MAX_RPS, MIN_RPS,
+};
 
 #[cfg(test)]
 mod tests {

@@ -327,6 +327,7 @@ impl Coordinator {
         let mut result = TestResult::new(total, measured_time, saturation, stuck, incomplete);
         let last_sent = total.last_start().unwrap_or(self.measure_from);
         result.last_sent = last_sent.saturating_duration_since(self.measure_from);
+        result.rate_warnings = self.control.warnings();
         // A stuck thread has not reported everything.
         if result.generated_nothing() && stuck == 0 {
             return Err(NetAnvilError::Engine(format!(

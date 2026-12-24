@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use netanvil_core::{progress, ProgressUpdate, TestResult};
 use netanvil_proto::{MetricsView, TestStatus};
-use netanvil_types::Protocol;
+use netanvil_types::{Protocol, TestConfig};
 
 /// Shared state between the coordinator and HTTP server.
 /// Written by the coordinator's on_progress callback, read by GET endpoints.
@@ -24,6 +24,8 @@ struct SharedStateInner {
     pub node_id: Option<String>,
     /// Protocol of the running test, which decides what a target looks like.
     pub protocol: Option<Protocol>,
+    /// How long the body of each of its requests is, if that is fixed.
+    pub body_length: Option<usize>,
 }
 
 impl Default for SharedState {
@@ -44,9 +46,17 @@ impl SharedState {
         self.inner.lock().unwrap().node_id = Some(id);
     }
 
-    /// Set the protocol of the test that is about to run.
-    pub fn set_protocol(&self, protocol: Protocol) {
-        self.inner.lock().unwrap().protocol = Some(protocol);
+    /// Set what changes to the test that is about to run are checked against.
+    pub fn set_test(&self, config: &TestConfig) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.protocol = Some(config.protocol_kind());
+        inner.body_length = config.body_length();
+    }
+
+    /// The length of the body of each request of the running test, or `None` if
+    /// that is not fixed or not known.
+    pub fn body_length(&self) -> Option<usize> {
+        self.inner.lock().unwrap().body_length
     }
 
     /// The protocol of the running test. HTTP unless set.

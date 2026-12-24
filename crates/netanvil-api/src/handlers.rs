@@ -1,5 +1,5 @@
 use netanvil_proto::{ApiResponse, UpdateRateRequest};
-use netanvil_types::Protocol;
+use netanvil_types::{check_headers, Protocol};
 use netanvil_types::{check_rps, target::Targets};
 
 use crate::state::SharedState;
@@ -18,12 +18,28 @@ pub async fn accept_targets(protocol: Protocol, targets: Vec<String>) -> Result<
         .map_err(|e| e.to_string())
 }
 
+/// Why the body of a request cannot be used.
+pub type Refusal = (axum::http::StatusCode, axum::Json<ApiResponse>);
+
 /// Check the body of a rate or hold request: 0 pauses the load.
-pub fn accept_rate(
-    request: &UpdateRateRequest,
-) -> Result<f64, (axum::http::StatusCode, axum::Json<ApiResponse>)> {
+pub fn accept_rate(request: &UpdateRateRequest) -> Result<f64, Refusal> {
     match check_rps("rps", request.rps) {
         Ok(()) => Ok(request.rps),
+        Err(e) => Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(ApiResponse::error(e.to_string())),
+        )),
+    }
+}
+
+/// Check new headers for the running test.
+pub fn accept_headers(
+    protocol: Protocol,
+    body_length: Option<usize>,
+    headers: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, Refusal> {
+    match check_headers(protocol, &headers, body_length) {
+        Ok(()) => Ok(headers),
         Err(e) => Err((
             axum::http::StatusCode::BAD_REQUEST,
             axum::Json(ApiResponse::error(e.to_string())),

@@ -117,7 +117,10 @@ These were ignored and are errors now:
   without `--metrics-port`.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
-- A limit or setpoint for an `external:` signal that nothing provides.
+- A limit or setpoint for an `external:` signal that nothing provides. If the
+  signal stops during the test, the rate no longer rises, and the result has a note.
+  It used to rise as if there were no such limit. `"on_missing": "Ignore"` in
+  `--rate-config` brings that back.
 - More than one of `--payload`, `--payload-hex` and `--payload-file`.
 
 These were ignored and have an effect now:
@@ -180,6 +183,15 @@ they are, and `get` is not `GET` for a server.
   releases have stored.
 - Queued tests that contain a password or a private key fail if the leader daemon
   is restarted, as those are no longer stored.
+- Headers that would fail every request are refused, at the start of a test and by
+  `PUT /headers`, which answers 400:
+  - an invalid name or value, and any header for a protocol other than HTTP;
+  - a `Host` that is no valid authority, such as `a b`;
+  - more than 1,000 headers;
+  - a `Content-Length` that is not a number, is given twice, or differs from the
+    length of the configured body (0 without one). The right one is sent where one is
+    needed, so the header can be left out. With a plugin, which generates the bodies,
+    any number is accepted.
 - Leader and agents have to be of the same release.
 
 ### Programs that use the Rust crates

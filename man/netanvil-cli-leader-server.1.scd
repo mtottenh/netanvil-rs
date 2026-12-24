@@ -255,4 +255,4 @@ Submit a test via curl:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-cli-agent*(1),
-*netanvil-rate-control*(7), *netanvil-protocols*(7)
+*netanvil-cli-certs*(1), *netanvil-rate-control*(7), *netanvil-protocols*(7)

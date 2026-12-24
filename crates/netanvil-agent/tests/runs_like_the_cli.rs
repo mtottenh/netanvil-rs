@@ -11,8 +11,8 @@ use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
     BoundsConfig, ConstraintConfig, DnsProtocolConfig, EventLogOutput, ExternalMetricRef,
     GainsConfig, MetricRef, PluginConfig, PluginLimits, PluginType, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig, TestConfig,
-    UdpProtocolConfig,
+    RedisProtocolConfig, RequestBody, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig,
+    TestConfig, UdpProtocolConfig,
 };
 use serde_json::{json, Value};
 
@@ -444,14 +444,35 @@ fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
     }
 }
 
+/// A test whose plugin takes `seconds` of wall clock time to load, or up to one
+/// second less, however busy the machine is.
+fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
+    let script = format!(
+        "local start = os.time()
+        while os.time() - start < {seconds} do end
+        function generate(ctx) return {{ url = 'http://{}/' }} end",
+        server.addr
+    );
+    let mut plugin = lua(&script).unwrap();
+    // The longest that an agent allows.
+    plugin.limits.load_timeout_ms = 30_000;
+    TestConfig {
+        plugin: Some(plugin),
+        ..config("http", server, None)
+    }
+}
+
 #[test]
 fn a_test_that_takes_too_long_to_start_is_abandoned() {
     let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    server.set_start_timeout(Duration::from_millis(200));
+    // Also the limit for the second test, which needs a fraction of a second on
+    // an idle machine. The first one takes far longer to load.
+    server.set_start_timeout(Duration::from_secs(15));
     let agent = Agent::serve(server);
     let target = recording::http();
 
-    let (status, error) = agent.start_test(&slow_plugin(&target, 1.0));
+    let started = Instant::now();
+    let (status, error) = agent.start_test(&slow_to_load(&target, 25));
     assert_eq!(status, 500);
     assert!(error.contains("timed out"), "{error}");
     // The plugin is still loading, but the node is free.
@@ -462,52 +483,42 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     // Neither the end of the loading nor the next test revives it.
     let next = recording::http();
     assert_eq!(agent.start_test(&config("http", &next, None)).0, 200);
-    std::thread::sleep(Duration::from_secs(1));
     agent.finish();
+    std::thread::sleep(Duration::from_secs(27).saturating_sub(started.elapsed()));
     assert!(!next.requests().is_empty());
     assert!(target.requests().is_empty());
 }
 
-/// The configuration has been loaded once, and now each I/O worker loads it.
+/// One thread that is still loading for an abandoned test is tolerated. With
+/// two, the next test of a leader waits until one has ended.
 #[test]
-fn a_test_abandoned_while_its_workers_load_is_stopped() {
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    server.set_start_timeout(Duration::from_millis(2300));
-    let agent = Agent::serve(server);
+fn a_new_test_waits_for_the_threads_of_abandoned_ones() {
+    let agent = Agent::start();
     let target = recording::http();
-    let abandon = || {
-        let (status, error) = agent.start_test(&slow_plugin(&target, 2.0));
-        assert_eq!(status, 500);
-        assert!(error.contains("timed out"), "{error}");
-        // The worker needs almost two seconds more.
-        let failed = Instant::now();
-        wait_until("the node is free", || agent.is_idle());
-        assert!(failed.elapsed() < Duration::from_secs(1), "not stopped");
-    };
-    abandon();
-    let result = agent.get("/test/result");
-    assert!(result["error"].as_str().unwrap().contains("timed out"));
-
-    // The next test waits until the worker has ended.
+    let slow = slow_to_load(&target, 4);
     let next = recording::http();
     let next = config("http", &next, None);
-    assert_eq!(agent.start_test(&next), (200, "".into()));
-    agent.finish();
-    abandon();
-    let test = TestRef {
-        test_id: "test".into(),
-        leader_id: "leader".into(),
-    };
     let request = PrepareRequest {
         protocol_version: PROTOCOL_VERSION,
         release: RELEASE.into(),
-        test,
+        test: TestRef {
+            test_id: "test".into(),
+            leader_id: "leader".into(),
+        },
         lease_ms: 5000,
         planned_load: next.planned_load(),
         config: next,
     };
-    let reply = agent.send("POST", "/cluster/prepare", &request);
-    assert_eq!(reply, (200, "".into()));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            // Answered only when the loading is over.
+            scope.spawn(|| agent.start_test(&slow));
+            wait_until("the test is loading", || !agent.is_idle());
+            assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+        }
+        let reply = agent.send("POST", "/cluster/prepare", &request);
+        assert_eq!(reply, (200, "".into()));
+    });
     assert!(target.requests().is_empty());
 }
 
@@ -527,6 +538,55 @@ fn a_test_whose_client_went_away_never_runs() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(agent.is_idle());
     assert!(target.requests().is_empty());
+}
+
+#[test]
+fn unusable_headers_are_refused() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let udp = recording::udp_echo();
+    let headers = |name: &str| json!({ "headers": [[name, "1"]] });
+    let long = Duration::from_secs(300);
+    let http_test = TestConfig {
+        duration: long,
+        ..config("http", &server, None)
+    };
+    let udp_test = TestConfig {
+        duration: long,
+        ..config("udp", &udp, Some(ProtocolConfig::Udp(Default::default())))
+    };
+    for (test, name, expected) in [
+        (http_test, "bad name", "bad name"),
+        (udp_test, "x-fine", "only supported for HTTP"),
+    ] {
+        assert_eq!(agent.start_test(&test).0, 200);
+        let (status, error) = agent.send("PUT", "/headers", &headers(name));
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+        agent.finish();
+    }
+}
+
+/// What a header is checked against is that of the test that runs.
+#[test]
+fn a_content_length_is_checked_against_the_body_of_the_running_test() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let test = TestConfig {
+        duration: Duration::from_secs(300),
+        method: "POST".into(),
+        body: Some(RequestBody(b"abc".to_vec())),
+        ..config("http", &server, None)
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    for (length, expected) in [("5", 400), ("3", 200)] {
+        let headers = json!({ "headers": [["content-length", length]] });
+        let (status, error) = agent.send("PUT", "/headers", &headers);
+        assert_eq!(status, expected, "{length}: {error}");
+    }
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    agent.finish();
 }
 
 #[test]

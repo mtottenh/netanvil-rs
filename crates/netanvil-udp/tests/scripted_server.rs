@@ -1073,10 +1073,11 @@ async fn a_request_that_had_less_time_than_others_needed_is_not_lost() {
 #[compio::test]
 async fn a_request_is_lost_if_later_ones_are_answered_when_it_is_overdue() {
     let test = |start, lost| async move {
-        let server = delayed_server(|index| match index {
-            0..3 => Some(200),
-            3..7 => None,
-            _ => Some(0),
+        // Which of the waiting ones is sent first is left to chance.
+        let server = serve(|s, peer, data, _| match data {
+            b"slow" => reply_after(200, s, peer, data),
+            b"fast" => reply_after(0, s, peer, data),
+            _ => {}
         });
         let executor = UdpExecutor::with_config(UdpConfig {
             request_timeout: Duration::from_secs(2),
@@ -1084,12 +1085,15 @@ async fn a_request_is_lost_if_later_ones_are_answered_when_it_is_overdue() {
             max_sockets: 3,
             ..Default::default()
         });
-        let spec = spec(server.addr, b"ping");
-        for result in join_all((0..3).map(|_| run(&executor, &spec))).await {
+        let [slow, silent, fast] =
+            [b"slow", b"lost", b"fast"].map(|payload| spec(server.addr, payload));
+        for result in join_all((0..3).map(|_| run(&executor, &slow))).await {
             assert!(result.error.is_none(), "{result:?}");
         }
-        let results = join_all([0, 0, 0, 600, start, start].map(|start| {
-            let (executor, spec) = (&executor, &spec);
+        let requests = [0, 0, 0, 600].map(|start| (start, &silent));
+        let later = [(start, &fast); 2];
+        let results = join_all(requests.into_iter().chain(later).map(|(start, spec)| {
+            let executor = &executor;
             async move {
                 compio::time::sleep(Duration::from_millis(start)).await;
                 run(executor, spec).await
@@ -1216,23 +1220,30 @@ async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
             ..Default::default()
         });
         let spec = spec(server.addr, b"ping");
-        let requests = join_all((0..9000).map(|i| {
+        let requests = join_all((0..15_000).map(|i| {
             let (executor, spec) = (&executor, &spec);
             async move {
                 compio::time::sleep(Duration::from_micros(667) * i).await;
                 run(executor, spec).await
             }
         }));
-        requests.await;
         let packets = executor.packet_counter_source().unwrap();
+        // Requests that show how long it takes are selected at random. In more
+        // than 100,000 simulated runs, one of them was slow within 2.4 s. The
+        // simulation in netanvil-net also tests that rule itself.
+        let judge = async {
+            compio::time::sleep(Duration::from_secs(6)).await;
+            packets.take_packet_deltas();
+            special.store(0, SeqCst);
+        };
+        futures::future::join(requests, judge).await;
         let packets = packets.take_packet_deltas();
         let special = special.load(SeqCst) as u64;
         assert!(special > 20, "{special}, {packets:?}");
         if is_lost {
-            assert!(packets.lost > special / 2, "{special}, {packets:?}");
+            assert!(packets.lost > special / 4, "{special}, {packets:?}");
         } else {
-            // Until the first of them shows how long it can take.
-            assert!(packets.lost < special / 2, "{special}, {packets:?}");
+            assert!(packets.lost < special / 10, "{special}, {packets:?}");
         }
     }
 }

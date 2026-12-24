@@ -45,10 +45,10 @@ const RESPONSE_CHANNEL_CAPACITY: usize = 1024;
 /// How long cancelled requests get to release what they hold.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Turns of the event loop, 2ms apart, for ending what the executor has left:
-/// connections and background tasks. The runtime does not tell when they are
-/// gone, and leaks all its file descriptors if an operation is still pending
-/// when it is dropped. One or two turns are enough unless the machine is busy.
+/// Turns of the event loop, 2ms apart, for the kernel to confirm that the
+/// operations of dropped tasks have ended. An operation that is still pending
+/// when the runtime is dropped leaks its file descriptor. One turn is enough for
+/// those that merely wait; others may be carried out by a thread of the kernel.
 const CLOSE_TURNS: u32 = 10;
 const CLOSE_TURN: Duration = Duration::from_millis(2);
 
@@ -153,12 +153,26 @@ pub async fn io_worker_loop<G, T, E, M>(
     if cancelled.await.is_err() {
         tracing::warn!(core_id, "cancelled requests did not end in time");
     }
-    for _ in 0..CLOSE_TURNS {
-        compio::time::sleep(CLOSE_TURN).await;
-    }
+    end_background_tasks().await;
 
     if let Err(payload) = outcome {
         resume_unwind(payload);
+    }
+}
+
+/// Wait until the tasks that the executor has cancelled or told to end are gone,
+/// along with their operations: those that read in the background, or close a
+/// connection.
+async fn end_background_tasks() {
+    for _ in 0..CLOSE_TURNS {
+        // The runtime runs a few tasks per turn, in the order in which they were
+        // woken, and drops cancelled ones when it is their turn. So once this one
+        // has run, all of them are gone, be it thousands. That takes as long as it
+        // takes: giving up would leave their sockets open, and nothing in the
+        // queue can keep this one waiting forever.
+        let _ = compio::runtime::spawn(async {}).await;
+        // Tasks that were cancelled by the end of those are next.
+        compio::time::sleep(CLOSE_TURN).await;
     }
 }
 
@@ -706,4 +720,42 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("panic without message")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Takes as long to drop as a socket does on a busy machine.
+    struct Slow(#[allow(dead_code)] Rc<()>);
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(50) {}
+        }
+    }
+
+    /// A task that waits forever, and owns `held` until it is dropped.
+    fn waiting(held: impl Sized + 'static) -> compio::runtime::JoinHandle<()> {
+        compio::runtime::spawn(async move {
+            let _held = held;
+            std::future::pending().await
+        })
+    }
+
+    #[compio::test]
+    async fn waits_for_every_cancelled_task_to_be_dropped() {
+        let alive = Rc::new(());
+        let slow = || Slow(alive.clone());
+        let tasks: Vec<_> = (0..2000).map(|_| waiting(slow())).collect();
+        // One that ends another when it ends.
+        let nested = waiting(waiting(slow()));
+        compio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(Rc::strong_count(&alive), 2002);
+
+        drop((tasks, nested));
+        end_background_tasks().await;
+        assert_eq!(Rc::strong_count(&alive), 1);
+    }
 }

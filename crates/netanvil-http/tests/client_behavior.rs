@@ -776,6 +776,37 @@ fn timing_covers_every_phase_of_a_new_connection_and_none_of_a_reused_one() {
     });
 }
 
+/// compio's driver can miss that one of its threads has finished, and then sleeps
+/// although a request could go on. So nothing a request does may need them. Here
+/// there are none, and compio panics when it wants one.
+#[test]
+fn nothing_needs_the_threads_of_compio() {
+    let certs = Certs::new();
+    let plain = hello_server(None);
+    let tls = hello_server(Some(certs.server(&["http/1.1"])));
+    let mut options = compio::driver::ProactorBuilder::new();
+    options.thread_pool_limit(0);
+    let runtime = compio::runtime::RuntimeBuilder::new()
+        .with_proactor(options)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for policy in [ConnectionPolicy::KeepAlive, ConnectionPolicy::AlwaysNew] {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                connection_policy: policy,
+                tls: certs.client(),
+                ..Default::default()
+            });
+            for (scheme, server) in [("http", &plain), ("https", &tls)] {
+                let url = format!("{scheme}://localhost:{}/", server.addr.port());
+                for _ in 0..3 {
+                    assert_ok(&send(&executor, get(&url)).await);
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn failures_to_connect_say_what_failed() {
     let certs = Certs::new();

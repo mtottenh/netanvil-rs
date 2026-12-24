@@ -308,6 +308,14 @@ impl TestConfig {
         Ok(())
     }
 
+    /// How long the body of every request is, or `None` if a plugin decides.
+    pub fn body_length(&self) -> Option<usize> {
+        match self.plugin {
+            Some(_) => None,
+            None => Some(self.body.as_ref().map_or(0, |body| body.0.len())),
+        }
+    }
+
     fn validate_http(&self) -> Result<()> {
         check_method(&self.method)?;
         if self.plugin.is_some() && self.method != TestConfig::default().method {
@@ -322,14 +330,7 @@ impl TestConfig {
                 return fail(format!("invalid response header name '{name}'"));
             }
         }
-        for (name, value) in &self.headers {
-            if name.parse::<http::HeaderName>().is_err() {
-                return fail(format!("invalid header name '{name}'"));
-            }
-            if value.parse::<http::HeaderValue>().is_err() {
-                return fail(format!("invalid value for header '{name}'"));
-            }
-        }
+        check_headers(Protocol::Http, &self.headers, self.body_length())?;
         if self.bandwidth_limit_bps == Some(0) {
             return fail("bandwidth_limit_bps must be greater than zero");
         }
@@ -393,7 +394,7 @@ impl TestConfig {
             ),
         ];
         if let Some((name, _)) = http_only.iter().find(|(_, is_set)| *is_set) {
-            return fail(format!("{name} is only supported for HTTP"));
+            return only_http(name);
         }
         let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
         let connectionless = matches!(options.kind(), Protocol::Udp | Protocol::Dns);
@@ -459,6 +460,72 @@ pub fn check_metrics_url(url: &str) -> std::result::Result<(), String> {
 
 /// Methods are case-sensitive, so `get` is not GET but a method that hardly any
 /// server knows.
+fn only_http<T>(name: &str) -> Result<T> {
+    fail(format!("{name} is only supported for HTTP"))
+}
+
+/// The most headers that can be configured. A request holds a few more at most,
+/// far below what the client can store.
+pub const MAX_HEADERS: usize = 1000;
+
+/// Check headers to be added to every request of a test, whether it is about to
+/// start or already running. `body_length` is that of every request, or `None`
+/// if a plugin decides it.
+pub fn check_headers(
+    protocol: Protocol,
+    headers: &[(String, String)],
+    body_length: Option<usize>,
+) -> Result<()> {
+    if protocol != Protocol::Http && !headers.is_empty() {
+        return only_http("headers");
+    }
+    if headers.len() > MAX_HEADERS {
+        return fail(format!(
+            "{} headers are more than the {MAX_HEADERS} that are supported",
+            headers.len()
+        ));
+    }
+    let mut lengths = 0;
+    for (name, value) in headers {
+        let Ok(name) = name.parse::<http::HeaderName>() else {
+            return fail(format!("invalid header name '{name}'"));
+        };
+        if value.parse::<http::HeaderValue>().is_err() {
+            return fail(format!("invalid value for header '{name}'"));
+        }
+        // With HTTP/2, the host becomes part of the address.
+        if name == http::header::HOST && value.parse::<http::uri::Authority>().is_err() {
+            return fail(format!("invalid value for header 'host': '{value}'"));
+        }
+        if name == http::header::CONTENT_LENGTH {
+            lengths += 1;
+            check_content_length(value, body_length)?;
+        }
+    }
+    if lengths > 1 {
+        return fail("header 'content-length' is given more than once");
+    }
+    Ok(())
+}
+
+/// A length that does not fit the body fails every request with HTTP/2, and
+/// with HTTP/1 leaves the server waiting or cuts the body short.
+fn check_content_length(value: &str, body_length: Option<usize>) -> Result<()> {
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let Some(length) = digits.then(|| value.parse::<usize>().ok()).flatten() else {
+        return fail(format!(
+            "invalid value for header 'content-length': '{value}'"
+        ));
+    };
+    match body_length {
+        Some(body) if body != length => fail(format!(
+            "header 'content-length' is {length}, but the body of each request has {body} bytes; \
+             without the header, the right one is sent where one is needed"
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn check_method(method: &str) -> Result<()> {
     const COMMON: [&str; 9] = [
         "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
@@ -601,6 +668,47 @@ mod tests {
             c.targets = vec!["tcp://127.0.0.1:9".into()];
             c.protocol = Some(ProtocolConfig::Tcp(options));
         })
+    }
+
+    #[test]
+    fn headers_that_would_fail_every_request_are_refused() {
+        let check = |headers: &[(&str, &str)], body| {
+            let owned = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+            let headers: Vec<_> = headers.iter().map(owned).collect();
+            check_headers(Protocol::Http, &headers, body)
+        };
+        for host in ["example.org", "example.org:81", "[::1]:80"] {
+            check(&[("Host", host)], Some(0)).unwrap();
+        }
+        for host in ["a b", "", "a/b"] {
+            check(&[("host", host)], Some(0)).unwrap_err();
+        }
+        check(&[("Content-Length", "0")], Some(0)).unwrap();
+        check(&[("content-length", "3")], Some(3)).unwrap();
+        check(&[("content-length", "3")], None).unwrap();
+        for value in ["5", "abc", "+3", "", "99999999999999999999999"] {
+            check(&[("content-length", value)], Some(3)).unwrap_err();
+        }
+        check(&[("content-length", "abc")], None).unwrap_err();
+        check(&[("content-length", "3"), ("Content-Length", "3")], Some(3)).unwrap_err();
+        check(&vec![("x", "1"); MAX_HEADERS], Some(0)).unwrap();
+        check(&vec![("x", "1"); MAX_HEADERS + 1], Some(0)).unwrap_err();
+    }
+
+    /// The start of a test checks against its own body.
+    #[test]
+    fn a_configured_content_length_has_to_fit_the_configured_body() {
+        let length = |body: Option<&str>, length: &str| {
+            with(|c| {
+                c.method = "POST".into();
+                c.body = body.map(|body| RequestBody(body.into()));
+                c.headers = vec![("content-length".into(), length.into())];
+            })
+        };
+        length(Some("abc"), "3").unwrap();
+        length(None, "0").unwrap();
+        length(Some("abc"), "5").unwrap_err();
+        length(None, "5").unwrap_err();
     }
 
     #[track_caller]

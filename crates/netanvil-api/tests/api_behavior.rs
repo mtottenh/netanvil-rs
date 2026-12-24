@@ -208,9 +208,12 @@ fn put_rate_changes_target_rps() {
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["ok"], true);
 
-        // The coordinator takes up the change and publishes it at its next
-        // control interval, which a busy machine delays.
+        // The coordinator takes up the change at its next control interval and
+        // publishes it with that interval's status. A busy machine delays the
+        // interval, but the change does not need more of them: one status may
+        // still have been in the making.
         let deadline = Instant::now() + Duration::from_secs(60);
+        let mut outdated = std::collections::BTreeSet::new();
         loop {
             let (_, body) = http_get(api_addr, "/status");
             let json: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -218,9 +221,15 @@ fn put_rate_changes_target_rps() {
             if target_rps > 100.0 {
                 break;
             }
-            if Instant::now() > deadline {
+            // Each status has a time of its own.
+            outdated.insert(json["elapsed_secs"].as_f64().unwrap().to_bits());
+            // The first may be from before the request.
+            if outdated.len() > 2 || Instant::now() > deadline {
                 http_post(api_addr, "/stop");
-                panic!("target RPS should reflect the API rate change, got {target_rps}");
+                panic!(
+                    "target RPS is still {target_rps} after {} status updates",
+                    outdated.len()
+                );
             }
             std::thread::sleep(Duration::from_millis(100));
         }

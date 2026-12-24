@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_runner::Hooks;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
@@ -285,7 +286,10 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     };
     let (release, loaded) = (marker("release"), marker("loaded"));
 
+    let started = Instant::now();
     let (status, error) = agent.start_test(&stuck_plugin(&target, &release, &loaded));
+    // The timeout that was set, not the longer one an agent has by default.
+    assert!(started.elapsed() < AGENT_START_TIMEOUT, "timeout ignored");
     assert_eq!(status, 500);
     assert!(error.contains("timed out"), "{error}");
     // The plugin is still loading, but the node is free.

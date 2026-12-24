@@ -17,7 +17,7 @@ use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
 use netanvil_types::{
     ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
-    SaturationAssessment, Verdict,
+    SaturationAssessment, Verdict, WorkerDrops,
 };
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +145,13 @@ pub struct StoredNodeResult {
     pub saturation: Option<SaturationAssessment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_signals: Vec<ClientSignal>,
+    /// How many of its I/O workers dropped much more of their requests than the
+    /// others.
+    #[serde(default)]
+    pub workers_behind: Option<u64>,
+    /// Up to three of them, starting with the one that dropped the most.
+    #[serde(default)]
+    pub worst_workers: Vec<WorkerDrops>,
     /// Limits of its machine that may have influenced the test, and what can be
     /// done about them. For people to read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -249,6 +256,8 @@ impl StoredNodeResult {
             latency_p99_ms: response(0.99),
             saturation: Some(r.saturation.assessment),
             client_signals: r.saturation.client_signals.clone(),
+            workers_behind: Some(r.saturation.workers_behind),
+            worst_workers: r.saturation.worst_workers.clone(),
             warnings: node.warnings.clone(),
         }
     }
@@ -626,6 +635,26 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_has_its_own_worst_workers() {
+        let mut result = distributed();
+        let worst = netanvil_types::WorkerDrops {
+            worker: 5,
+            cpu: None,
+            requests_due: 9,
+            backpressure_drops: 3,
+        };
+        let saturation = &mut result.nodes[1].result.saturation;
+        saturation.workers_behind = 1;
+        saturation.worst_workers = vec![worst.clone()];
+        let stored = StoredTestResult::from_distributed(&result, &[]);
+        let nodes = stored.nodes.iter();
+        let workers: Vec<_> = nodes
+            .map(|n| (n.workers_behind, n.worst_workers.clone()))
+            .collect();
+        assert_eq!(workers, [(Some(0), vec![]), (Some(1), vec![worst])]);
+    }
+
+    #[test]
     fn warnings_about_the_rate_are_notes_of_the_verdict() {
         let mut result = distributed();
         let notes = |r: &DistributedTestResult| {
@@ -903,6 +932,7 @@ mod tests {
             assert!(shown[name].is_null(), "{name}: {}", shown[name]);
         }
         assert!(shown["nodes"][0]["in_flight_drops"].is_null());
+        assert!(shown["nodes"][0]["workers_behind"].is_null());
     }
 
     #[test]

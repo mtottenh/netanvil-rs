@@ -21,7 +21,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -404,6 +404,9 @@ pub struct NodeResult {
     pub duration_secs: f64,
     /// When the last request was sent, in the same time.
     pub last_sent_secs: f64,
+    /// How many I/O workers sent them.
+    #[serde(default)]
+    pub workers: usize,
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,

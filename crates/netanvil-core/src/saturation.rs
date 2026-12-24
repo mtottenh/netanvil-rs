@@ -122,8 +122,6 @@ pub(crate) struct SaturationDetector {
     /// Counters of the timer thread at the last tick.
     dispatched: u64,
     dropped: u64,
-    /// Timer drops at the end of the warmup.
-    warmup_dropped: Option<u64>,
     last_assessment: SaturationAssessment,
     in_flight_limit_warned: bool,
 }
@@ -158,7 +156,6 @@ impl SaturationDetector {
             expected: 0.0,
             dispatched: 0,
             dropped: 0,
-            warmup_dropped: None,
             last_assessment: SaturationAssessment::Healthy,
             in_flight_limit_warned: false,
         }
@@ -173,8 +170,7 @@ impl SaturationDetector {
         self.paused_since = since;
     }
 
-    pub fn end_warmup(&mut self, timer: &TimerStats) {
-        self.warmup_dropped = Some(timer.dropped.load(Ordering::Relaxed));
+    pub fn end_warmup(&mut self) {
         self.responsiveness.failed = false;
     }
 
@@ -194,9 +190,7 @@ impl SaturationDetector {
     /// Requests that the timer thread has dropped so far, not counting those of
     /// the warmup.
     pub fn dropped(&self, timer: &TimerStats) -> u64 {
-        // As long as it is not known how many there were, it is not over.
-        let dropped = timer.dropped.load(Ordering::Relaxed);
-        self.warmup_dropped.map_or(0, |warmup| dropped - warmup)
+        timer.dropped_measured.load(Ordering::Relaxed)
     }
 
     /// Completed requests per second during the last few ticks.
@@ -469,15 +463,17 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
     let mut info = SaturationInfo {
         backpressure_drops: load.dropped,
         backpressure_ratio: ratio(load.dropped, load.dispatched + load.dropped),
-        timer_lag_mean_ns: mean(metrics.timer_lag_sum_ns()),
-        timer_lag_max_ns: metrics.timer_lag_max_ns(),
-        channel_transit_mean_ns: mean(metrics.channel_transit_sum_ns()),
-        channel_transit_max_ns: metrics.channel_transit_max_ns(),
-        dispatch_gap_mean_ns: mean(metrics.dispatch_gap_sum_ns()),
-        dispatch_gap_max_ns: metrics.dispatch_gap_max_ns(),
+        timer_delay_mean_ns: mean(metrics.timer_delay_sum_ns()),
+        timer_delay_max_ns: metrics.timer_delay_max_ns(),
+        worker_delay_mean_ns: mean(metrics.worker_delay_sum_ns()),
+        worker_delay_max_ns: metrics.worker_delay_max_ns(),
+        task_delay_mean_ns: mean(metrics.task_delay_sum_ns()),
+        task_delay_max_ns: metrics.task_delay_max_ns(),
         scheduling_delay_mean_ns: mean(metrics.total_delay_sum_ns()),
         scheduling_delay_max_ns: metrics.total_delay_max_ns(),
         delayed_request_ratio: ratio(metrics.total_delay_count_over_1ms(), requests),
+        handout_lead_mean_ns: metrics.handout_lead_sum_ns().checked_div(requests),
+        spin_ratio: metrics.spin_ratio(),
         rate_achievement: 1.0,
         cpu_affinity_ratio: metrics.cpu_affinity_ratio(),
         tcp_rtt_mean_ms: metrics.tcp_rtt_mean_us() / 1000.0,

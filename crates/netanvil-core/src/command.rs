@@ -1,6 +1,8 @@
 //! Messages exchanged between the control API, the coordinator, the timer
 //! thread and the I/O workers.
 
+use std::time::Instant;
+
 use netanvil_types::target::Targets;
 use netanvil_types::{ControllerView, HoldCommand};
 
@@ -42,15 +44,22 @@ pub enum TimerCommand {
     UpdateRate {
         rps: f64,
         /// When it was decided. However late the timer gets to it, the schedule
-        /// changes at this time, so that no request goes missing.
+        /// changes at this time, so that no request goes missing. Only what was
+        /// sent already stays as it is: if a request was due later, the rate
+        /// changes from there on.
         at: std::time::Instant,
     },
     /// Forward target URL updates to I/O workers.
     UpdateTargets(Targets),
     /// Forward header updates to I/O workers.
     UpdateMetadata(Vec<(String, String)>),
-    /// Dispatch what is due, then exit. Workers finish what is in flight.
-    Stop,
+    /// Dispatch what was due before `at`, then exit. Workers finish what is in
+    /// flight.
+    Stop {
+        /// When it was decided. A timer that is late does not send what would
+        /// have been due since.
+        at: std::time::Instant,
+    },
     /// Stop dispatching and exit. Workers exit without waiting for anything.
     Abort,
 }
@@ -83,12 +92,15 @@ pub enum WorkerControl {
     UpdateTargets(Targets),
     /// Replace the header list.
     UpdateMetadata(Vec<(String, String)>),
-    /// Somebody wants the test to end now: abandon all requests that have not
-    /// been started, including those that still arrive. [`Self::Stop`] follows.
-    AbandonQueued,
+    /// Somebody wants the test to end now: from here on, abandon requests that
+    /// would start late by more than the time by which they are handed out early.
+    /// A worker that is on time still sends what it has been given, and one that
+    /// is behind does not work off its queue. [`Self::Stop`] follows.
+    AbandonLate,
     /// No more requests will be dispatched: finish the outstanding ones
-    /// within the drain timeout, then exit.
-    Stop,
+    /// within the drain timeout, then exit. `at` is the current time of the sender.
+    /// A worker may only get to this much later.
+    Stop { at: Instant },
     /// Exit now, abandoning outstanding requests.
     Abort,
 }

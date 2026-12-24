@@ -101,14 +101,20 @@ fn url(generator: &mut Generator) -> Result<String, String> {
     let start = Instant::now();
     let result = generator.generate(&context());
     assert!(start.elapsed() < SOON, "took {:?}", start.elapsed());
-    result.map(|spec| spec.url).map_err(|e| e.to_string())
+    // Scripts pass other values in it, behind this.
+    result
+        .map(|spec| match spec.url.strip_prefix("http://t/") {
+            Some(value) => value.to_string(),
+            None => spec.url,
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// The value of a Lua expression, converted with `tostring`.
 #[track_caller]
 fn eval(expression: &str) -> String {
     let script = format!(
-        "function generate() return {{ method = 'GET', url = tostring({expression}) }} end"
+        "function generate() return {{ method = 'GET', url = 'http://t/' .. tostring({expression}) }} end"
     );
     url(&mut load_with(&script, PATIENT).unwrap()).unwrap_or_else(|e| panic!("{expression}: {e}"))
 }
@@ -338,7 +344,7 @@ fn reading_the_result_is_part_of_the_call() {
     for script in [
         format!("return setmetatable({{}}, {{ __index = function() {endless} end }})"),
         format!(
-            "return setmetatable({{ method = 'GET', url = 'x' }},
+            "return setmetatable({{ method = 'GET', url = 'http://a/' }},
                 {{ __index = function(_, k) if k == 'body' then {endless} end end }})"
         ),
     ] {
@@ -710,7 +716,7 @@ fn no_entry_point_and_no_value_leads_outside() {
         function generate(ctx)
             note('generate', ctx)
             coroutine.wrap(function() note('coroutine', coroutine.running()) end)()
-            return {{ method = 'GET', url = table.concat(seen, '; ') }}
+            return {{ method = 'GET', url = 'http://t/' .. table.concat(seen, '; ') }}
         end"
     );
     let mut generator = load_with(&script, PATIENT).unwrap();
@@ -754,7 +760,7 @@ fn bytecode_is_refused() {
 fn every_instance_has_its_own_random_numbers() {
     let numbers = || {
         let script = "function generate()
-            return { method = 'GET', url = tostring(math.random(2^30)) }
+            return { method = 'GET', url = 'http://t/' .. math.random(2^30) }
         end";
         let mut generator = load(script).unwrap();
         [(); 3].map(|()| url(&mut generator).unwrap())
@@ -773,7 +779,7 @@ fn responses_arrive_as_the_script_asked() {
         function on_response(r)
             seen = r.status .. r.headers.a .. r.body .. r.response_size .. tostring(r.error)
         end
-        function generate() return { method = 'GET', url = seen } end";
+        function generate() return { method = 'GET', url = 'http://t/' .. seen } end";
     let mut generator = load(script).unwrap();
     generator.on_response(&response());
     assert_eq!(url(&mut generator).unwrap(), "200bok2nil");
@@ -938,14 +944,14 @@ fn no_library_function_takes_long() {
         -- In small parts, as only a single call of a function has to be quick.
         local done = 0
         function generate()
-            if done == #calls then return { url = slowest .. " " .. name } end
+            if done == #calls then return { url = "http://t/" .. slowest .. " " .. name } end
             done = done + 1
             local f, call, a = unpack(calls[done])
             for _, b in ipairs(values) do
                 try(f, call, a, b)
                 for _, c in ipairs(numbers) do try(f, call, a, b, c) end
             end
-            return { url = "more" }
+            return { url = "http://t/more" }
         end"#;
     let limits = PluginLimits {
         load_timeout_ms: 60_000,
@@ -982,7 +988,7 @@ fn scripts_are_compiled() {
         function generate()
             local x = 0
             for i = 1, 3e6 do x = step(x) end
-            return { url = x .. ' ' .. tostring(jit) }
+            return { url = 'http://t/' .. x .. ' ' .. tostring(jit) }
         end";
     let fastest = |run: &mut dyn FnMut()| {
         let mut time = || {
@@ -1062,7 +1068,7 @@ fn insertion_works_for_all_positions() {
                 assert(#t == n + 1 and (n < 3000 or t[3001] == 3000))
                 return table.concat(t, ' ', 1, keep)
             end
-            function generate() return {{ url = {expression} }} end"
+            function generate() return {{ url = 'http://t/' .. ({expression}) }} end"
         );
         let mut generator = load_with(&script, PATIENT).unwrap();
         assert_eq!(url(&mut generator).as_deref(), Ok(expected), "{expression}");
@@ -1153,7 +1159,7 @@ mod lua54 {
             for i = 1, 1000 do setmetatable({}, mt) end
             mt.__gc = function() while true do end end
             collectgarbage()
-            function generate() return { url = 'x' } end";
+            function generate() return { url = 'http://t/x' } end";
         assert_eq!(url(&mut load(late).unwrap()).unwrap(), "x");
         assert_eq!(eval("coroutine.close"), "nil");
     }
@@ -1208,4 +1214,198 @@ mod lua54 {
             assert_eq!(eval(&script), expected, "{expression}");
         }
     }
+}
+
+/// The headers of a request with the given `headers` field, or the error.
+fn headers_of(headers: &str) -> Result<Vec<(String, String)>, String> {
+    let script =
+        format!("function generate() return {{ url = 'http://a/', headers = {headers} }} end");
+    let result = load(&script).unwrap().generate(&context());
+    result.map(|spec| spec.headers).map_err(|e| e.to_string())
+}
+
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+#[test]
+fn headers_can_be_a_table_of_names_and_values() {
+    // Sorted by name, so that every request is the same.
+    assert_eq!(
+        headers_of("{ ['X-B'] = 'two', ['X-A'] = 1, c = 1.5, b = 'x', a = 'y' }").unwrap(),
+        pairs(&[
+            ("X-A", "1"),
+            ("X-B", "two"),
+            ("a", "y"),
+            ("b", "x"),
+            ("c", "1.5")
+        ])
+    );
+    assert_eq!(
+        headers_of("{ { 'b', 2 }, { 'a', 'x' } }").unwrap(),
+        pairs(&[("b", "2"), ("a", "x")])
+    );
+    // A list that was not filled in order is still a list.
+    assert_eq!(
+        headers_of(
+            "(function() local t = {} t[2] = { 'b', '' } t[1] = { 'a', '' } return t end)()"
+        )
+        .unwrap(),
+        pairs(&[("a", ""), ("b", "")])
+    );
+    assert_eq!(headers_of("{}").unwrap(), pairs(&[]));
+}
+
+#[test]
+fn headers_of_the_wrong_shape_are_an_error() {
+    for headers in [
+        // Both forms.
+        "{ { 'a', '1' }, b = '2' }",
+        "{ b = '2', { 'a', '1' } }",
+        // Not a list.
+        "{ { 'a' } }",
+        "{ { 'a', '1', '2' } }",
+        "{ { 'a', '1', q = 2 } }",
+        "{ { 'a', true } }",
+        "{ { name = 'a', value = '1' } }",
+        "{ 'a', '1' }",
+        // Not a value.
+        "{ a = { '1' } }",
+        "{ a = true }",
+        "{ a = '1', [true] = '2' }",
+        "'a: 1'",
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        assert!(error.contains("'headers' must be"), "{headers}: {error}");
+    }
+}
+
+#[test]
+fn a_field_that_nothing_reads_is_an_error() {
+    for (table, name) in [
+        ("{ url = 'http://a/', header = { a = '1' } }", "header"),
+        ("{ url = 'http://a/', Body = 'x' }", "Body"),
+        ("{ url = 'http://a/', 'x' }", "[1]"),
+        (
+            "setmetatable({ bdy = 'x' }, { __index = { url = 'http://a/' } })",
+            "bdy",
+        ),
+    ] {
+        let script = format!("function generate() return {table} end");
+        let error = load(&script).unwrap().generate(&context()).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains(&format!("unknown field '{name}'")),
+            "{table}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_url_without_a_scheme_is_an_error() {
+    for url in ["/items/1", "a:80/items", ""] {
+        let script = format!("function generate() return {{ url = '{url}' }} end");
+        let error = load(&script).unwrap().generate(&context()).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("'url' has to begin with http://"),
+            "{url}: {error}"
+        );
+    }
+    let script = "function generate() return { url = 'HTTPS://a/' } end";
+    load(script).unwrap().generate(&context()).unwrap();
+}
+
+#[test]
+fn a_map_counts_towards_the_limits() {
+    let small = PluginLimits {
+        memory_mb: 16,
+        ..LIMITS
+    };
+    let script = "local many = {} for i = 1, 70000 do many['h' .. i] = '' end
+        function generate() return { url = 'http://a/', headers = many } end";
+    let mut generator = load_with(script, small).unwrap();
+    let error = generator.generate(&context()).unwrap_err().to_string();
+    assert!(error.contains("the request is too large"), "{error}");
+}
+
+#[test]
+fn the_hybrid_configuration_takes_a_table_of_headers() {
+    let configure = |fields: &str| {
+        let script = format!(
+            "function configure() return {{ url_patterns = {{ {{ pattern = 'http://a/' }} }}, {fields} }} end"
+        );
+        netanvil_plugin_luajit::config_from_lua(&script, LIMITS)
+    };
+    let config = configure("headers = { ['X-B'] = 2, ['X-A'] = '1' }").unwrap();
+    assert_eq!(config.headers, pairs(&[("X-A", "1"), ("X-B", "2")]));
+    let error = configure("body_tempalte = 'x'").unwrap_err().to_string();
+    assert!(error.contains("unknown field 'body_tempalte'"), "{error}");
+    let script = "function configure()
+        return { url_patterns = { { pattern = 'http://a/', weigth = 3 } } } end";
+    let error = netanvil_plugin_luajit::config_from_lua(script, LIMITS)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown field 'weigth'"), "{error}");
+}
+
+#[test]
+fn a_list_with_a_gap_is_an_error_that_says_where() {
+    for (headers, position) in [
+        ("{ { 'a', '1' }, nil, { 'c', '1' } }", 2),
+        (
+            "{ { 'a', '1' }, { 'b', '1' }, false and { 'x', '' } or nil, { 'd', '1' } }",
+            3,
+        ),
+        ("{ nil, { 'b', '1' } }", 1),
+        ("{ [1] = { 'a', '1' }, [3] = { 'b', '2' } }", 2),
+        ("{ [2] = { 'a', '1' } }", 1),
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        let expected = format!("'headers' has a gap (nil) at position {position}");
+        assert!(error.contains(&expected), "{headers}: {error}");
+    }
+    // Nothing is missing before a nil at the end.
+    assert_eq!(
+        headers_of("{ { 'a', '1' }, nil }").unwrap(),
+        pairs(&[("a", "1")])
+    );
+}
+
+#[test]
+fn the_message_says_which_header_is_wrong() {
+    for (headers, part) in [
+        ("{ a = '1', ['X-B'] = true }", "the value of 'X-B'"),
+        ("{ { 'a', '1' }, { 'b' } }", "entry 2"),
+        ("{ { 'a', '1' }, 'b: 1' }", "entry 2"),
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        let expected = format!("; {part} is something else");
+        assert!(error.contains(&expected), "{headers}: {error}");
+    }
+}
+
+#[test]
+fn a_redis_request_is_read() {
+    let generate = |table: &str| {
+        let script = format!("function generate() return {table} end");
+        let targets = ["127.0.0.1:6379".to_string()];
+        let mut generator =
+            LuaJitGenerator::<netanvil_types::RedisRequestSpec>::new(&script, &targets).unwrap();
+        generator.generate(&context()).map_err(|e| e.to_string())
+    };
+    let spec =
+        generate("{ command = 'SET', args = { 'k', 1 }, target = '127.0.0.1:6380' }").unwrap();
+    assert_eq!(spec.command, "SET");
+    assert_eq!(spec.args, ["k", "1"]);
+    let error = generate("{ command = 'SET', args = { 'k', nil, 'v' } }").unwrap_err();
+    assert!(
+        error.contains("'args' has a gap (nil) at position 2"),
+        "{error}"
+    );
+    let error = generate("{ command = 'GET', key = 'k' }").unwrap_err();
+    assert!(error.contains("unknown field 'key'"), "{error}");
 }

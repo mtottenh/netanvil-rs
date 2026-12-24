@@ -77,7 +77,7 @@ function generate(ctx)
     return {
         method = "GET",
         url = "http://example.com/path",
-        headers = {{"Content-Type", "application/json"}},
+        headers = { ["Content-Type"] = "application/json" },
         body = nil,
     }
 end

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::OutputInTime;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
-use netanvil_serve::Role;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
 use netanvil_types::config::TlsClientConfig;
 use netanvil_types::{EventLogOutput, TestConfig, TlsConfig};
@@ -604,74 +604,114 @@ fn everybody_can_ask_whether_a_leader_is_there() {
     assert_eq!(get(&addr, "/agents", None), 401);
 }
 
-/// Everything the services answer to, with who may ask for it. `x` stands for
-/// the ID of a test.
-const AGENT_ROUTES: &[(&str, &str, Role)] = &[
-    ("GET", "/metrics", Role::Metrics),
-    ("GET", "/metrics/prometheus", Role::Metrics),
-    ("GET", "/info", Role::Control),
-    ("GET", "/status", Role::Control),
-    ("PUT", "/rate", Role::Control),
-    ("PUT", "/hold", Role::Control),
-    ("DELETE", "/hold", Role::Control),
-    ("GET", "/controller", Role::Control),
-    ("PUT", "/controller", Role::Control),
-    ("PUT", "/targets", Role::Control),
-    ("PUT", "/headers", Role::Control),
-    ("GET", "/test/result", Role::Control),
-    ("POST", "/test/start", Role::Control),
-    ("PUT", "/signal", Role::Control),
-    ("POST", "/cluster/prepare", Role::Control),
-    ("POST", "/cluster/start", Role::Control),
-    ("POST", "/cluster/rate", Role::Control),
-    ("POST", "/cluster/report", Role::Control),
-    ("POST", "/cluster/stop", Role::Control),
-    ("POST", "/cluster/result", Role::Control),
-    ("POST", "/stop", Role::Control),
-    ("GET", "/no-such-path", Role::Control),
+/// Everything the services answer to, with the permission that a client needs, or
+/// `-` if it is for everybody. `x` stands for the ID of a test.
+///
+/// Written by hand: a route that is missing here, or needs something else than it
+/// says here, is an error.
+type Table = [(&'static str, &'static str, &'static str)];
+
+const AGENT_ROUTES: &Table = &[
+    ("GET", "/metrics", "ReadMetrics"),
+    ("GET", "/metrics/prometheus", "ReadMetrics"),
+    ("GET", "/info", "DriveAgent"),
+    ("GET", "/status", "DriveAgent"),
+    ("PUT", "/rate", "DriveAgent"),
+    ("PUT", "/hold", "DriveAgent"),
+    ("DELETE", "/hold", "DriveAgent"),
+    ("GET", "/controller", "DriveAgent"),
+    ("PUT", "/controller", "DriveAgent"),
+    ("PUT", "/targets", "DriveAgent"),
+    ("PUT", "/headers", "DriveAgent"),
+    ("PUT", "/signal", "DriveAgent"),
+    ("GET", "/test/result", "DriveAgent"),
+    ("POST", "/test/start", "DriveAgent"),
+    ("POST", "/cluster/prepare", "DriveAgent"),
+    ("POST", "/cluster/start", "DriveAgent"),
+    ("POST", "/cluster/rate", "DriveAgent"),
+    ("POST", "/cluster/report", "DriveAgent"),
+    ("POST", "/cluster/stop", "DriveAgent"),
+    ("POST", "/cluster/result", "DriveAgent"),
+    ("POST", "/stop", "DriveAgent"),
 ];
 
-const LEADER_ROUTES: &[(&str, &str, Role)] = &[
-    ("GET", "/health", Role::Nobody),
-    ("GET", "/docs", Role::Nobody),
-    ("GET", "/metrics/prometheus", Role::Metrics),
-    ("GET", "/tests", Role::Control),
-    ("POST", "/tests", Role::Control),
-    ("GET", "/tests/x", Role::Control),
-    ("DELETE", "/tests/x", Role::Control),
-    ("GET", "/tests/x/result", Role::Control),
-    ("GET", "/tests/x/metrics", Role::Control),
-    ("PUT", "/tests/x/rate", Role::Control),
-    ("PUT", "/tests/x/signal", Role::Control),
-    ("PUT", "/tests/x/hold", Role::Control),
-    ("DELETE", "/tests/x/hold", Role::Control),
-    ("GET", "/tests/x/controller", Role::Control),
-    ("PUT", "/tests/x/controller", Role::Control),
-    ("GET", "/agents", Role::Control),
-    ("GET", "/no-such-path", Role::Control),
+const LEADER_ROUTES: &Table = &[
+    ("GET", "/health", "-"),
+    ("GET", "/docs", "-"),
+    ("GET", "/metrics/prometheus", "ReadMetrics"),
+    ("GET", "/tests", "ReadTests"),
+    ("GET", "/tests/x", "ReadTests"),
+    ("GET", "/tests/x/result", "ReadTests"),
+    ("GET", "/tests/x/metrics", "ReadTests"),
+    ("GET", "/tests/x/controller", "ReadTests"),
+    ("GET", "/agents", "ReadTests"),
+    ("PUT", "/tests/x/signal", "PushSignal"),
+    ("POST", "/tests", "SubmitTest"),
+    ("DELETE", "/tests/x", "ControlAnyTest"),
+    ("PUT", "/tests/x/rate", "ControlAnyTest"),
+    ("PUT", "/tests/x/hold", "ControlAnyTest"),
+    ("DELETE", "/tests/x/hold", "ControlAnyTest"),
+    ("PUT", "/tests/x/controller", "ControlAnyTest"),
 ];
 
-/// Of a single test. There is no token for metrics alone.
-const TEST_ROUTES: &[(&str, &str, Role)] = &[
-    ("GET", "/docs", Role::Nobody),
-    ("GET", "/metrics", Role::Metrics),
-    ("GET", "/metrics/prometheus", Role::Metrics),
-    ("GET", "/status", Role::Control),
-    ("PUT", "/rate", Role::Control),
-    ("PUT", "/hold", Role::Control),
-    ("DELETE", "/hold", Role::Control),
-    ("GET", "/controller", Role::Control),
-    ("PUT", "/controller", Role::Control),
-    ("PUT", "/targets", Role::Control),
-    ("PUT", "/headers", Role::Control),
-    ("PUT", "/signal", Role::Control),
-    ("GET", "/no-such-path", Role::Control),
-    // Ends the process.
-    ("POST", "/stop", Role::Control),
+/// Of a single test.
+const TEST_ROUTES: &Table = &[
+    ("GET", "/docs", "-"),
+    ("GET", "/metrics", "ReadMetrics"),
+    ("GET", "/metrics/prometheus", "ReadMetrics"),
+    ("GET", "/status", "ReadTests"),
+    ("GET", "/controller", "ReadTests"),
+    ("PUT", "/signal", "PushSignal"),
+    ("PUT", "/rate", "ControlAnyTest"),
+    ("PUT", "/hold", "ControlAnyTest"),
+    ("DELETE", "/hold", "ControlAnyTest"),
+    ("PUT", "/controller", "ControlAnyTest"),
+    ("PUT", "/targets", "ControlAnyTest"),
+    ("PUT", "/headers", "ControlAnyTest"),
+    // Ends the process, so it is the last one.
+    ("POST", "/stop", "ControlAnyTest"),
 ];
+
+/// Who has which permission.
+const PERMISSIONS: &[(&str, &[&str])] = &[
+    (
+        "ReadMetrics",
+        &["metrics", "viewer", "submitter", "operator"],
+    ),
+    ("ReadTests", &["viewer", "submitter", "operator"]),
+    ("PushSignal", &["signal", "operator"]),
+    ("SubmitTest", &["submitter", "operator"]),
+    ("ControlAnyTest", &["operator"]),
+    ("DriveAgent", &["leader"]),
+];
+
+/// Whether somebody who is all of `kinds` may do what needs this.
+fn may(kinds: &[&str], needed: &str) -> bool {
+    let who = PERMISSIONS.iter().find(|(p, _)| *p == needed);
+    needed == "-" || kinds.iter().any(|kind| who.unwrap().1.contains(kind))
+}
 
 #[test]
-fn every_route_is_only_for_its_role() {
+fn every_kind_of_client_has_its_permissions() {
+    for kind in Kind::ALL {
+        let mut has: Vec<_> = kind
+            .permissions()
+            .iter()
+            .map(|p| format!("{p:?}"))
+            .collect();
+        let mut expected: Vec<_> = PERMISSIONS
+            .iter()
+            .filter(|(_, kinds)| kinds.contains(&kind.as_str()))
+            .map(|(permission, _)| permission.to_string())
+            .collect();
+        has.sort();
+        expected.sort();
+        assert_eq!(has, expected, "{kind}");
+    }
+}
+
+#[test]
+fn every_route_needs_its_permission() {
     for (table, routes) in [
         (AGENT_ROUTES, netanvil_agent::route_list()),
         (
@@ -682,12 +722,16 @@ fn every_route_is_only_for_its_role() {
     ] {
         let mut known: Vec<_> = table
             .iter()
-            .filter(|(_, path, _)| *path != "/no-such-path")
-            .map(|(method, path, role)| format!("{method} {path} {role:?}"))
+            .map(|(method, path, needed)| format!("{method} {path} {needed}"))
             .collect();
         let mut added: Vec<_> = routes
             .iter()
-            .map(|r| format!("{} {} {:?}", r.method, r.path.replace("{id}", "x"), r.role))
+            .map(|route| {
+                let needed = route.permission.map(|p| format!("{p:?}"));
+                let needed = needed.unwrap_or("-".into());
+                let path = route.path.replace("{id}", "x");
+                format!("{} {path} {needed}", route.method)
+            })
             .collect();
         known.sort();
         added.sort();
@@ -713,36 +757,46 @@ fn every_route_is_only_for_its_role() {
             .args(["--duration", "300s", "--cores", "1", "--api-port", "0"])
             .args(["--api-token-file", &control]),
     );
-    for (service, name, routes) in [
-        (&agent, "agent", AGENT_ROUTES),
-        (&leader, "leader API", LEADER_ROUTES),
-        (&test, "control API", TEST_ROUTES),
+    // For whom the two tokens stand. Nobody has given the one for metrics to a
+    // single test.
+    let (leads, operates, reads) = (
+        &["leader", "metrics"][..],
+        &["operator"][..],
+        &["metrics"][..],
+    );
+    for (service, name, routes, control, metrics) in [
+        (&agent, "agent", AGENT_ROUTES, leads, reads),
+        (&leader, "leader API", LEADER_ROUTES, operates, reads),
+        (&test, "control API", TEST_ROUTES, operates, &[]),
     ] {
         let addr = service.addr(name);
-        for &(method, path, needed) in routes {
-            for (role, token) in [
-                (Role::Nobody, None),
-                (Role::Metrics, Some(METRICS)),
-                (Role::Control, Some(EXAMPLE)),
-            ] {
-                // Nobody has given the token for metrics to a single test.
-                let role = match name {
-                    "control API" if role == Role::Metrics => Role::Nobody,
-                    _ => role,
-                };
-                let status = ask(&addr, method, path, token);
-                let refused = matches!(status, 401 | 403);
+        for (kinds, token) in [
+            (&[][..], None),
+            (metrics, Some(METRICS)),
+            (control, Some(EXAMPLE)),
+        ] {
+            let ask = |method, path| ask(&addr, method, path, token);
+            let is_somebody = !kinds.is_empty();
+            // Whoever may do nothing is refused, whatever there is.
+            let absent = [("PATCH", "/metrics/prometheus", 405), ("GET", "/no", 404)];
+            for (method, path, status) in absent {
+                let expected = if is_somebody { status } else { 401 };
+                let what = format!("{name}: {method} {path} with {token:?}");
+                assert_eq!(ask(method, path), expected, "{what}");
+            }
+            for &(method, path, needed) in routes {
+                let status = ask(method, path);
                 let what = format!("{name}: {method} {path} with {token:?}: {status}");
-                assert_eq!(refused, role < needed, "{what}");
-                // A role that is allowed gets an answer from the route.
-                assert!(status != 405, "{what}");
-                assert!(
-                    refused
-                        || (status == 404) == (path == "/no-such-path")
-                        || path.starts_with("/tests/x")
-                        || path == "/test/result",
-                    "{what}"
-                );
+                match may(kinds, needed) {
+                    // The route itself has answered.
+                    true => {
+                        let has_no_test = path.contains("/x") || path == "/test/result";
+                        assert!(!matches!(status, 401 | 403 | 405), "{what}");
+                        assert!(status != 404 || has_no_test, "{what}");
+                    }
+                    false if is_somebody => assert_eq!(status, 403, "{what}"),
+                    false => assert_eq!(status, 401, "{what}"),
+                }
             }
         }
     }

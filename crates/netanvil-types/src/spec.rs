@@ -144,6 +144,11 @@ pub struct TestSpec {
     #[serde(default = "default_true")]
     pub graceful_shutdown: bool,
 
+    /// Whether workers may poll shortly before a request is due, so that it
+    /// starts on time. Default: true.
+    #[serde(default = "default_true")]
+    pub spin: bool,
+
     /// Connections per core and target. 0: unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<usize>,
@@ -224,6 +229,7 @@ impl Default for TestSpec {
             refusestop_threshold: None,
             target_bytes: None,
             graceful_shutdown: true,
+            spin: true,
             max_connections: None,
             connect_timeout: None,
             dns_mode: None,
@@ -475,6 +481,7 @@ impl TestSpec {
             refusestop_threshold,
             target_bytes,
             graceful_shutdown,
+            spin,
             max_connections,
             connect_timeout,
             dns_mode,
@@ -523,6 +530,7 @@ impl TestSpec {
             autostop_threshold,
             refusestop_threshold,
             graceful_shutdown,
+            spin,
             drain_timeout: optional("drain_timeout", drain_timeout)?,
             plugin,
             protocol,

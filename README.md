@@ -8,8 +8,8 @@ NetAnvil uses a thread-per-core architecture where each CPU core runs an
 independent I/O worker with its own scheduler, connection pool, and metrics
 collector. Workers share no mutable state and require no locks on the request
 path. On Linux, I/O is completion-based via io_uring. A dedicated timer thread
-with a spin-loop scheduler dispatches requests at microsecond precision,
-preventing coordinated omission — every request records its intended send time
+hands out requests shortly before they are due, and each worker starts them
+within microseconds of that time, preventing coordinated omission — every request records its intended send time
 alongside its actual send time, so latency percentiles reflect queuing delays
 rather than hiding them.
 

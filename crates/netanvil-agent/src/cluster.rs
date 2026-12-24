@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{Role, Routes};
+use netanvil_serve::{Permission, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -20,13 +20,14 @@ use crate::lifecycle::{Agent, Node, StartError, Test};
 const MAX_LEASE: Duration = Duration::from_secs(3600);
 
 pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
+    let drive = Permission::DriveAgent;
     routes
-        .add(Role::Control, Method::POST, "/cluster/prepare", prepare)
-        .add(Role::Control, Method::POST, "/cluster/start", start)
-        .add(Role::Control, Method::POST, "/cluster/rate", rate)
-        .add(Role::Control, Method::POST, "/cluster/report", report)
-        .add(Role::Control, Method::POST, "/cluster/stop", stop)
-        .add(Role::Control, Method::POST, "/cluster/result", result)
+        .add(drive, Method::POST, "/cluster/prepare", prepare)
+        .add(drive, Method::POST, "/cluster/start", start)
+        .add(drive, Method::POST, "/cluster/rate", rate)
+        .add(drive, Method::POST, "/cluster/report", report)
+        .add(drive, Method::POST, "/cluster/stop", stop)
+        .add(drive, Method::POST, "/cluster/result", result)
 }
 
 struct Refused(RefusalCode, String);
@@ -225,6 +226,7 @@ async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> 
 fn node_result(r: &TestResult) -> NodeResult {
     NodeResult {
         duration_secs: r.duration.as_secs_f64(),
+        workers: r.workers,
         last_sent_secs: r.last_sent.as_secs_f64(),
         counts: r.counts,
         abandoned_requests: r.abandoned_requests,

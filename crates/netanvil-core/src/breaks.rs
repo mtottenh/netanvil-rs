@@ -1,4 +1,4 @@
-//! Breaks for a thread that would otherwise spin all the time.
+//! Breaks for a real-time thread that can be busy all the time.
 //!
 //! Linux does not let real-time threads have a CPU to themselves. By default,
 //! they may use 950 ms of each second (`sched_rt_runtime_us` of
@@ -17,8 +17,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Length of a break. Requests that are due in it are late, so it should be
-/// short; but falling asleep and waking up cost a few microseconds of it.
+/// Length of a break. It has to be short compared to the time for which the timer
+/// hands out requests in advance (`HANDOUT_LEAD`), so that it delays none; but
+/// falling asleep and waking up cost a few microseconds of it.
 const BREAK: Duration = Duration::from_micros(100);
 
 /// What the kernel leaves to real-time threads by default. Never use more, even
@@ -35,7 +36,7 @@ const RESERVE: f64 = 0.05;
 const LEAST_LIMIT: f64 = 0.5;
 
 /// Makes a thread sleep for a certain share of the time. Sleep that it gets
-/// anyway counts, so there are no breaks at low rates.
+/// anyway counts, so there are none unless the thread is close to its limit.
 #[derive(Debug)]
 pub struct Breaks {
     /// Sleep owed per time awake. 0 = no breaks.

@@ -16,13 +16,13 @@ function generate(ctx)
     local user = ctx.request_id % 1000
     local item = ctx.request_id % 50
 
-    local headers = { { "X-User", "user-" .. user } }
+    local headers = { ["X-User"] = "user-" .. user }
     if token then
-        table.insert(headers, { "Authorization", "Bearer " .. token })
+        headers["Authorization"] = "Bearer " .. token
     end
 
     if ctx.request_id % 10 == 9 then
-        table.insert(headers, { "Content-Type", "application/json" })
+        headers["Content-Type"] = "application/json"
         return {
             method = "POST",
             url = base .. "/orders",

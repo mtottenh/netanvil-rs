@@ -100,6 +100,7 @@ impl SubmissionPolicy {
             refusestop_threshold: _,
             graceful_shutdown: _,
             drain_timeout: _,
+            spin: _,
             http_version: _,
             target_bytes: _,
             md5_check_enabled: _,

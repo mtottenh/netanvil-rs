@@ -262,9 +262,6 @@ pub struct Thread {
     /// The CPUs that it may use, such as `5` or `0-3,8`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<String>,
-    /// Whether that is only one, and nobody else in this test has it.
-    #[serde(default)]
-    pub is_pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<Time>,
     /// Who else used its CPUs.
@@ -1143,7 +1140,6 @@ mod tests {
                 threads: vec![Thread {
                     role: Role::Worker(1),
                     cpus: Some(bad()),
-                    is_pinned: true,
                     time: Some(Time::default()),
                     others: Some(Others {
                         users: vec![User {

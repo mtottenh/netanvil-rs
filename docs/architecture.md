@@ -1392,7 +1392,8 @@ netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
                         requests, lifetimes, files, and the settings of TLS.
 netanvil-login          Login at a leader: list of users, proofs of identity behind
                         a trait, certificates for a short time. Not used yet.
-netanvil-api            Control API of a running test (axum).
+netanvil-api            Control API of a running test (axum), and a look at what its
+                        threads do.
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits).
 netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
@@ -1423,7 +1424,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
 | `test-servers` | `topology` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
-| `api` | `types`, `core`, `proto`, `serve` |
+| `api` | `types`, `topology`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `cli` | `types`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |

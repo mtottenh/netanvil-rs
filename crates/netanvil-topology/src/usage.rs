@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::CpuId;
+use crate::{CpuId, CpuSet};
 
 /// Where to find the files of the kernel.
 #[derive(Debug, Clone)]
@@ -104,6 +104,17 @@ impl Kernel {
         }
     }
 
+    /// The CPUs that a thread of this process may use, as [`affinity`](crate::affinity)
+    /// says for this machine.
+    pub fn allowed_cpus(&self, id: i32) -> io::Result<CpuSet> {
+        let path = self.root.join(format!("self/task/{id}/status"));
+        let text = std::fs::read_to_string(path)?;
+        let mut lines = text.lines();
+        let list = lines.find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+        let cpus = list.and_then(|list| list.trim().parse().ok());
+        cpus.ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
     /// The times of every CPU that is online.
     pub fn cpu_times(&self) -> io::Result<BTreeMap<CpuId, CpuTimes>> {
         let text = std::fs::read_to_string(self.root.join("stat"))?;
@@ -181,7 +192,11 @@ impl Programs {
     /// The threads of a process are looked at when it runs. If it has many, they
     /// are missing in the first answer after that.
     pub fn since_last(&mut self) -> io::Result<Option<Uses>> {
-        let now = Instant::now();
+        self.since_last_at(Instant::now())
+    }
+
+    /// The same, if it is known what time it is.
+    pub fn since_last_at(&mut self, now: Instant) -> io::Result<Option<Uses>> {
         let is_first = self.looked.is_none();
         let ids = numbers_in(&self.kernel.root)?;
         let mut known = std::mem::take(&mut self.processes);
@@ -391,6 +406,18 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_may_use_what_the_kernel_lists() {
+        let files = Files::new();
+        let status = "Name:\tx\nCpus_allowed:\t0f1\nCpus_allowed_list:\t0,4-7\nMems_allowed:\t1\n";
+        files.write("self/task/12/status", status);
+        files.write("self/task/13/status", "Name:\tx\n");
+        let kernel = files.kernel();
+        let cpus = kernel.allowed_cpus(12).unwrap();
+        assert_eq!(cpus.to_string(), "0,4-7");
+        assert!(kernel.allowed_cpus(13).is_err() && kernel.allowed_cpus(14).is_err());
+    }
+
+    #[test]
     fn a_name_can_be_anything() {
         let files = Files::new();
         files.stat("self/task/12", "a) R (b 1 2", 10, 1, 77, 3);
@@ -499,6 +526,8 @@ mod tests {
         let known = threads.iter().find(|t| t.id == used.thread).unwrap();
         assert_eq!(known.name, "usage-test-busy");
         assert!(kernel.cpu_times().unwrap().contains_key(&known.cpu));
+        let allowed = crate::affinity(crate::Thread::Id(known.id)).unwrap();
+        assert_eq!(kernel.allowed_cpus(known.id).unwrap(), allowed);
         if let Ok(times) = kernel.thread_times(known.id) {
             assert!(times.ran >= used.time, "{times:?} {used:?}");
         }

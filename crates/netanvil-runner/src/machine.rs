@@ -273,6 +273,14 @@ impl Machine {
         stats.collect()
     }
 
+    /// How often this process was stopped so far because it had used up the CPU time
+    /// that it may use. `None` if that is not limited, or not known.
+    pub fn quota_used_up(&self) -> Option<u64> {
+        let throttling = self.throttling();
+        let counts = throttling.values().map(|quota| quota.throttled);
+        (!throttling.is_empty()).then(|| counts.sum())
+    }
+
     /// Whether this process can give a thread real-time priority. A CPU quota
     /// does not apply to such a thread.
     pub(crate) fn allows_real_time(&self) -> Option<bool> {
@@ -484,6 +492,7 @@ mod tests {
         assert_eq!(machine.most_resting_ports(), None);
         assert_eq!(machine.cpu_quota(), None);
         assert!(machine.throttling().is_empty());
+        assert_eq!(machine.quota_used_up(), None);
         assert_eq!(machine.allows_real_time(), None);
         assert_eq!(machine.nic_towards(ip("192.0.2.1")), None);
         assert_eq!(machine.interrupts_on(0), None);
@@ -638,6 +647,7 @@ mod tests {
             "sys/fs/cgroup/pods/one/cpu.stat",
             "usage_usec 9\nnr_periods 7\nnr_throttled 3\n",
         );
+        assert_eq!(fixture.machine().quota_used_up(), Some(3));
         let throttling: Vec<_> = fixture.machine().throttling().into_values().collect();
         assert_eq!(
             throttling,

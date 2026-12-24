@@ -11,6 +11,7 @@ netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
+netanvil-topology = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 utoipa = { workspace = true }
@@ -25,6 +26,8 @@ netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
 netanvil-metrics = { workspace = true }
 netanvil-test-servers = { workspace = true }
+netanvil-topology = { workspace = true, features = ["testing"] }
+tempfile = "3"
 tokio = { workspace = true }
 axum = { workspace = true }
 compio = { workspace = true }

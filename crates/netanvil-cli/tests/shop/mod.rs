@@ -57,7 +57,7 @@ fn shop_requests(count: usize) -> Vec<String> {
                     body.len()
                 )
             } else {
-                format!("GET /items/{item} HTTP/1.1\ncontent-length: 0\nx-user: user-{user}")
+                format!("GET /items/{item} HTTP/1.1\nx-user: user-{user}")
             }
         })
         .collect();

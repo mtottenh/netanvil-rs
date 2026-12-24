@@ -25,7 +25,8 @@ in the [archive](archive/README.md).
   - [ ] Login at a leader with an SSH key, for a certificate that lasts hours
 - [ ] One place for every rule and list
   - [x] Crates and their dependencies, protocols, plugin languages, control handlers, limits and defaults
-  - [ ] One form of a test for the command line, the leader and agents, with HTTP options in a section of their own
+  - [x] One form of a test for the command line, the leader and agents
+  - [ ] HTTP options in a section of their own, like those of the other protocols
   - [ ] API documentation from the routes
 - [ ] One format of results for `test` and `leader`, in JSON and Prometheus
 - [ ] Bodies of HTTP requests that are shared, not copied

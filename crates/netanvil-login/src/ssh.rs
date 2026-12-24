@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use base64::prelude::{Engine, BASE64_STANDARD};
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,14 +47,12 @@ impl SshKey {
     /// shows.
     pub fn owner(public: &str) -> Result<Subject, String> {
         let key = PublicKey::from_openssh(public.trim())
-            .map_err(|e| format!("this is not the public part of an SSH key: {e}"))?;
+            .map_err(|e| quoted("this is not the public part of an SSH key", e))?;
         Key::new(key.key_data()).map(|key| key.owner())
     }
 
     fn verify(message: Value, to: &Binding) -> Result<Subject, String> {
-        // These errors can repeat something from the client, so they are quoted.
-        let damaged =
-            |e: ssh_key::Error| format!("the SSH signature is damaged ({:?})", e.to_string());
+        let damaged = |e| quoted("the SSH signature is damaged", e);
         let message: Message = serde_json::from_value(message)
             .map_err(|_| format!("the message for {ID} is not an SSH signature"))?;
         let signature = SshSig::from_pem(&message.signature).map_err(damaged)?;
@@ -65,13 +64,23 @@ impl SshKey {
         if signature.namespace() != NAMESPACE {
             return Err("the SSH signature was made for something else".into());
         }
-        // What was signed. Everything else that a signature can say has to be as
-        // it always is, because it is not taken from the client.
+        // The library passes over some mistakes, such as a wrong length of a part
+        // whose end is clear anyway. Here every byte counts.
+        let lines = message.signature.lines();
+        let sent: String = lines.filter(|line| !line.starts_with('-')).collect();
+        if sent != BASE64_STANDARD.encode(key.written(&signature).map_err(damaged)?) {
+            return Err("the SSH signature has an unknown form".into());
+        }
         let signed = SshSig::signed_data(NAMESPACE, signature.hash_alg(), &to.statement())
             .map_err(damaged)?;
         key.check(&signed, &signature)?;
         Ok(key.owner())
     }
+}
+
+/// These errors can repeat what they are about, and that is from somebody else.
+fn quoted(what: &str, error: ssh_key::Error) -> String {
+    format!("{what} ({:?})", error.to_string())
 }
 
 impl Method for SshKey {
@@ -137,25 +146,51 @@ impl<'a> Key<'a> {
         Subject(self.data.fingerprint(HashAlg::Sha256).to_string())
     }
 
+    /// The signature itself, and what a security key says beside it: a byte of flags
+    /// and a counter.
+    fn parts<'s>(&self, signature: &'s SshSig) -> (&'s [u8], &'s [u8]) {
+        let bytes = signature.signature_bytes();
+        match self.application {
+            None => (bytes, &[]),
+            Some(_) => bytes.split_at(bytes.len().saturating_sub(5)),
+        }
+    }
+
+    /// How OpenSSH writes a signature by this key. Only the name of the hash and the
+    /// signature itself can differ from one to the next.
+    fn written(&self, signature: &SshSig) -> Result<Vec<u8>, ssh_key::Error> {
+        // Everything has its length in front.
+        let string = |part: &[u8]| [&(part.len() as u32).to_be_bytes()[..], part].concat();
+        let (bytes, own) = self.parts(signature);
+        let kind = string(self.data.algorithm().as_str().as_bytes());
+        let parts = [
+            &PublicKey::from(self.data.clone()).to_bytes()?,
+            NAMESPACE.as_bytes(),
+            // Reserved for something that does not exist yet.
+            b"",
+            signature.hash_alg().as_str().as_bytes(),
+            &[&kind, &string(bytes), own].concat(),
+        ];
+        let head = [&b"SSHSIG"[..], &SshSig::VERSION.to_be_bytes()].concat();
+        Ok([head, parts.map(string).concat()].concat())
+    }
+
     /// Whether the owner has signed this.
     fn check(&self, signed: &[u8], signature: &SshSig) -> Result<(), &'static str> {
-        const WRONG: &str = "the SSH signature is wrong";
-        let bytes = signature.signature_bytes();
-        let is_right = signature.algorithm() == self.data.algorithm()
-            && match self.application {
-                None => self.verify(signed, bytes),
-                Some(application) => {
-                    // A security key signs less, but also what it says itself, which
-                    // follows after the signature: a byte of flags and a counter.
-                    let (bytes, own) = bytes.split_last_chunk::<5>().ok_or(WRONG)?;
-                    if own[0] & SOMEBODY_IS_THERE == 0 {
-                        return Err("nobody has touched the security key");
-                    }
-                    let signed = [&sha256(application.as_bytes()), &own[..], &sha256(signed)];
-                    self.verify(&signed.concat(), bytes)
+        let (bytes, own) = self.parts(signature);
+        let is_right = match self.application {
+            None => self.verify(signed, bytes),
+            Some(application) => {
+                let flags = own.first().copied().unwrap_or_default();
+                if flags & SOMEBODY_IS_THERE == 0 {
+                    return Err("nobody has touched the security key");
                 }
-            };
-        is_right.then_some(()).ok_or(WRONG)
+                // It signs less, but also what it says itself.
+                let signed = [&sha256(application.as_bytes()), own, &sha256(signed)];
+                self.verify(&signed.concat(), bytes)
+            }
+        };
+        is_right.then_some(()).ok_or("the SSH signature is wrong")
     }
 
     fn verify(&self, signed: &[u8], signature: &[u8]) -> bool {

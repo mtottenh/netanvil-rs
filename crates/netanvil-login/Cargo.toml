@@ -9,6 +9,7 @@ description = "Login at a netanvil-rs leader: who can log in, how they prove who
 [dependencies]
 netanvil-certs = { workspace = true }
 netanvil-serve = { workspace = true }
+base64 = "0.22"
 ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -18,7 +19,6 @@ tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "std"] }
 
 [dev-dependencies]
-base64 = "0.22"
 libc = { workspace = true }
 rcgen = "0.13"
 tokio = { workspace = true }

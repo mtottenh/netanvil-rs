@@ -5,6 +5,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use base64::prelude::{Engine, BASE64_STANDARD};
 use common::*;
 use netanvil_login::{Binding, Method, Prover, SshKey, SshKeygen, Step, Subject, Unproven};
 use serde_json::{json, Value};
@@ -40,7 +41,7 @@ fn all_kinds() -> [SshKeyPair; 4] {
         SshKeyPair::ed25519(),
         SshKeyPair::p256(),
         SshKeyPair::ed25519().in_hardware("ssh:"),
-        SshKeyPair::p256().in_hardware("ssh:"),
+        SshKeyPair::p256().in_hardware("ssh:work"),
     ]
 }
 
@@ -119,9 +120,11 @@ async fn other_types_of_keys_are_refused() {
 #[tokio::test]
 async fn whoever_can_sign_with_a_key_is_its_owner() {
     for key in all_kinds() {
+        let Subject(owner) = SshKey::owner(&key.public_file()).unwrap();
+        assert_eq!(owner, key.proof().subject);
         for hash in ["sha512", "sha256"] {
             let signed = signed(&key, &with(|parts| parts.hash = hash)).await;
-            assert_eq!(signed, Ok(key.proof().subject));
+            assert_eq!(signed.as_ref(), Ok(&owner));
         }
     }
 }
@@ -137,7 +140,7 @@ async fn every_part_of_a_signature_counts() {
             (with(|p| p.namespace = ""), "damaged"),
             (with(|p| p.version = 2), "version unsupported: 2"),
             (with(|p| p.version = 0), "version unsupported: 0"),
-            (with(|p| p.reserved = "something new"), "wrong"),
+            (with(|p| p.reserved = "something new"), "unknown form"),
             (with(|p| p.hash = "sha1"), "damaged"),
         ] {
             let refused = signed(&key, &parts).await.unwrap_err();
@@ -176,31 +179,75 @@ async fn nobody_can_sign_for_somebody_else() {
         }
         // The right key, but called something else.
         let refused = signed(ann, &with(|p| p.kind = Some("other@example.com"))).await;
-        assert!(refused.unwrap_err().contains("wrong"), "{}", ann.kind());
+        assert!(refused.is_err(), "{}", ann.kind());
     }
 }
 
-/// Everything that can be read in it counts.
 #[tokio::test]
 async fn a_signature_with_one_wrong_bit_is_refused() {
-    let read = |signature: &[u8]| ssh_key::SshSig::from_pem(in_lines(signature));
     for key in all_kinds() {
         let good = key.sign(&RECORDED.statement(), &Parts::default());
         assert!(is_proof(&good).await.is_ok());
-        let content = read(&good).unwrap();
         for bit in 0..8 * good.len() {
             let mut bad = good.clone();
             bad[bit / 8] ^= 1 << (bit % 8);
-            // A length that is too large does not matter if what it is of has an
-            // end of its own. Then the content is the same.
-            if !read(&bad).is_ok_and(|same| same == content) {
-                assert!(is_proof(&bad).await.is_err(), "{} {bit}", key.kind());
-            }
+            assert!(is_proof(&bad).await.is_err(), "{} {bit}", key.kind());
         }
         for length in [0, 1, good.len() / 2, good.len() - 1] {
             assert!(is_proof(&good[..length]).await.is_err());
         }
         assert!(is_proof(&[&good[..], &[0]].concat()).await.is_err());
+    }
+}
+
+/// Change one part of a signature, and nothing else: its key, namespace, reserved
+/// part, hash or signature.
+fn change_part(signature: &[u8], part: usize, change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let (head, mut rest) = signature.split_at(b"SSHSIG".len() + 4);
+    let mut parts = Vec::new();
+    while let Some((length, more)) = rest.split_first_chunk() {
+        let (part, more) = more.split_at(u32::from_be_bytes(*length) as usize);
+        parts.push(part.to_vec());
+        rest = more;
+    }
+    assert_eq!(parts.len(), 5);
+    change(&mut parts[part]);
+    let parts: Vec<_> = parts.iter().map(string).collect();
+    [head, &parts.concat()].concat()
+}
+
+/// It says nothing that its owner has not signed.
+#[tokio::test]
+async fn nothing_can_be_added_to_a_signature() {
+    for key in all_kinds() {
+        let good = key.sign(&RECORDED.statement(), &Parts::default());
+        for part in 0..5 {
+            let longer = change_part(&good, part, |part| part.push(0));
+            assert!(is_proof(&longer).await.is_err(), "{} {part}", key.kind());
+        }
+        // One for a commit does not become one for a login.
+        let commit = key.sign(&RECORDED.statement(), &with(|p| p.namespace = "git"));
+        let other = change_part(&commit, 1, |part| *part = b"netanvil-login".into());
+        let refused = is_proof(&other).await.unwrap_err();
+        assert!(refused.contains("wrong"), "{refused}");
+    }
+}
+
+/// Nobody writes a line of his own into the log, or onto the terminal of somebody
+/// who adds his key.
+#[tokio::test]
+async fn a_refusal_stays_in_its_line() {
+    let key = SshKeyPair::ed25519();
+    let other_type = [string("a\nb@example.com"), string("")].concat();
+    let file = format!("ssh-ed25519 {}", BASE64_STANDARD.encode(string("a\nb")));
+    for refused in [
+        signed(&key, &with(|p| p.hash = "a\nb")).await,
+        signed(&key, &with(|p| p.public = Some(other_type.clone()))).await,
+        SshKey::owner(&file).map(|Subject(owner)| owner),
+    ] {
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(r"a\nb"), "{refused}");
+        assert!(!refused.contains('\n'), "{refused}");
     }
 }
 

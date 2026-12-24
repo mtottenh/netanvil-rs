@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::prelude::{Engine, BASE64_STANDARD};
+use base64::prelude::{Engine, BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
 use netanvil_certs::{Details, UserCa};
 use netanvil_login::{
-    Binding, Failure, Granted, Issuer, Method, Outcome, Proof, Prover, SshKey, Start, Subject,
-    Unfinished, User, Users,
+    Binding, Failure, Granted, Issuer, Method, Outcome, Proof, Prover, SshKey, Start, Unfinished,
+    User, Users,
 };
 use netanvil_serve::Kind;
 use rcgen::{CertificateParams, KeyPair};
@@ -282,11 +282,12 @@ impl SshKeyPair {
         format!("{} {public} ann@laptop\n", self.kind())
     }
 
+    /// With the fingerprint of the key.
     pub fn proof(&self) -> Proof {
-        let Subject(subject) = SshKey::owner(&self.public_file()).unwrap();
+        let hash = digest(&SHA256, &self.public());
         Proof {
             method: "ssh-key".into(),
-            subject,
+            subject: format!("SHA256:{}", BASE64_STANDARD_NO_PAD.encode(hash)),
         }
     }
 

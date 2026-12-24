@@ -733,8 +733,10 @@ result.
 
 A directory holds the log of one test, as files of an earlier one could not be
 told apart from its own. The runner refuses a test whose directory already has
-such files, and no file is ever opened that exists, also if another test creates
-it in the meantime.
+such files. The files of all workers are created before any of them starts, and
+no file is ever opened that exists. So if another test creates one in the
+meantime, or one cannot be created, the test ends before it sends anything and
+leaves no file behind.
 
 A batch is written as a whole. If that fails, for example because the disk is
 full, the file is cut off after the last complete batch, and nothing more is

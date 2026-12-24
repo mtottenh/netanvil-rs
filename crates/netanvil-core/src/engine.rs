@@ -46,6 +46,9 @@ const START_LEAD: Duration = Duration::from_millis(5);
 /// Told which CPUs the threads of a test get.
 pub type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
 
+/// Creates the event recorders of a test with this many I/O workers.
+pub type OpenEventRecorders = Box<dyn FnOnce(usize) -> Result<crate::EventRecorderFactory>>;
+
 /// Optional connections between a test run and its surroundings.
 #[derive(Default)]
 pub struct TestOptions {
@@ -58,6 +61,9 @@ pub struct TestOptions {
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
     /// Creates a per-request event recorder for each I/O worker.
     pub event_recorder_factory: Option<crate::EventRecorderFactory>,
+    /// Makes that factory once the number of workers is known, and before any
+    /// is started. Used instead of the one above.
+    pub open_event_recorders: Option<OpenEventRecorders>,
     /// Notified once all threads are ready. If nobody listens any more by then,
     /// the test is not started.
     pub ready_tx: Option<flume::Sender<()>>,
@@ -171,6 +177,14 @@ where
         self
     }
 
+    /// Like [`event_recorder_factory`](Self::event_recorder_factory), for
+    /// recorders whose outputs are created together. An error ends the test
+    /// before any thread is started.
+    pub fn open_event_recorders(mut self, open: OpenEventRecorders) -> Self {
+        self.options.open_event_recorders = Some(open);
+        self
+    }
+
     /// Set a readiness signal. Fired once all threads are ready. If the receiver
     /// is gone by then, the test fails instead of sending unsupervised load.
     pub fn ready_signal(mut self, tx: flume::Sender<()>) -> Self {
@@ -223,6 +237,7 @@ where
             external_commands,
             pushed_signal_source,
             event_recorder_factory,
+            open_event_recorders,
             ready_tx,
             start_gate,
             send_permit,
@@ -253,6 +268,12 @@ where
         )?;
         let signals = config.external_metrics.as_ref();
         let signals = signals.map(HttpSignalPoller::new).transpose()?;
+
+        // Before the pinning: this may start a thread for writing.
+        let event_recorder_factory = match open_event_recorders {
+            Some(open) => Some(open(plan.num_workers())?),
+            None => event_recorder_factory,
+        };
 
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.

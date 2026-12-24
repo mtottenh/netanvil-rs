@@ -29,6 +29,7 @@ in the [archive](archive/README.md).
   - [ ] API documentation from the routes
 - [ ] One format of results for `test` and `leader`, in JSON and Prometheus
 - [ ] Bodies of HTTP requests that are shared, not copied
+- [ ] Many workers: cheaper merging of histograms, and dropped requests shown for each worker
 
 ## Open
 
@@ -36,7 +37,6 @@ Nobody works on these. Those with a question need a decision first.
 
 - [ ] Measurements on a machine with many cores, chiplets and sockets. So far, larger
   machines are only simulated.
-- [ ] Merging of histograms that costs less with many workers
 - [ ] One timer thread per last-level cache, if the measurements show that one is not enough
 - [ ] Load tests of Rust functions. The design and prototypes are on the branch
   `claude/balter-api-design`. Open: tokio as an optional dependency, and whether it is published.

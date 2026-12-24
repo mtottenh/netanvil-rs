@@ -13,10 +13,9 @@ No state is shared between cores during a test. The only cross-core
 communication is periodic metrics snapshots sent to a coordinator via channels.
 
 **Separated timing and I/O.** A dedicated timer thread owns all per-worker
-request schedulers and dispatches fire events through bounded channels. The
-timer runs a synchronous spin-loop for microsecond-precision scheduling. I/O
-workers receive fire events and execute requests — they have no scheduling
-logic. This separation means an I/O worker stalling on a slow response does
+request schedulers and hands requests out through bounded channels, shortly
+before they are due. I/O workers start each request by their own clock at the
+time it is due — they have no other scheduling logic. This separation means an I/O worker stalling on a slow response does
 not affect the timing accuracy of other workers.
 
 **Coordinated omission prevention.** Every request carries an `intended_time`
@@ -41,6 +40,12 @@ for development, but production performance requires Linux).
 compio is thread-per-core: each I/O worker runs its own event loop on a pinned
 core. Tasks are `!Send`, so per-core state uses `Rc<RefCell<...>>` instead of
 `Arc<Mutex<...>>`. Cross-core communication goes through `flume` channels.
+A worker must not use compio's own pool of blocking threads (`spawn_blocking`,
+files, `ToSocketAddrsAsync`): its driver can miss that such a call has finished,
+and then sleeps until something else happens. A channel always wakes the worker.
+In a debug build the workers have no such threads, and compio panics when it wants
+one, so the tests find any use. A release build keeps them for old kernels, on
+which compio needs them for operations that io_uring does not have there.
 
 For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
 on compio sockets. It opens and pools the connections itself: that way each
@@ -49,7 +54,9 @@ took and which of them failed, and connection limits and policies are exact. TLS
 is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
 nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
 certificates and trusted roots are loaded once, when the test is prepared.
-Requests that need the same host name at the same time share one lookup. HTTP/1.1 connections carry one request at a time and are reused most
+Requests that need the same host name at the same time share one lookup, which
+runs on a thread of the executor's own and reports back through a `flume`
+channel. HTTP/1.1 connections carry one request at a time and are reused most
 recently used first. All HTTP/2 requests of a core to one target share one
 connection.
 
@@ -87,7 +94,7 @@ graph TB
         SD["SaturationDetector"]
     end
 
-    subgraph timer["Timer Thread (own core, spin-loop)"]
+    subgraph timer["Timer Thread (own core)"]
         HEAP["Min-heap of<br/>per-worker schedulers"]
     end
 
@@ -115,31 +122,87 @@ a `Box<dyn RateController>`, selected at startup based on CLI flags or config.
 
 The **timer thread** runs without an async runtime. It owns one
 `RequestScheduler` per I/O worker and keeps a min-heap of the next request time
-of each. It sleeps on its command channel until shortly before the next request
-is due and spins for the rest, so dispatch is precise and commands still take
-effect immediately at low rates. All commands that are waiting are taken
-together, and of several rates only the last one counts.
+of each. It works in rounds, at most one every 250 us: in each, it hands out all
+requests that are due within the next millisecond, as `ScheduledRequest`s through
+a bounded channel per worker, and then sleeps on its command channel. So it can
+wake up late without making requests late, and rarely needs much CPU time. All
+commands that are waiting are carried out before the next round, in their order.
+Each new rate comes with the time at which it was decided. So if several are
+waiting, each applies to its part of the schedule.
 
-From about 20,000 requests/s in total, the time between two requests is too short
-to sleep, and the thread would spin without pause. If it has real-time priority
-(`SCHED_FIFO`, which needs `CAP_SYS_NICE`), Linux does not allow that: per CPU,
-such threads get 95% of each second by default, and then nothing for the
-remaining 50 ms. So the timer thread takes breaks of 100 us, for a share of 10%
-of the time (twice what the kernel wants; `Breaks` in `breaks.rs`). Requests that
-become due during a break are sent up to about 120 us late, or twice that if the
-break before was overdue. This is part of their latency, like every delay between
-the intended and the actual time. The share
+A request that was handed out counts, and is not taken back. A new rate therefore
+applies from the last request that was handed out, up to a millisecond later than
+decided, and a stop does not prevent the requests of the last millisecond. All
+counts, and `max_requests`, stay exact. Only an abort drops what has not started,
+and it counts that.
+
+If the channel is full (capacity 1024, roughly 10 ms of buffering at 100K RPS),
+the worker has time until the request is due. Then the request is dropped and an
+atomic counter is incremented. The coordinator reads this counter each tick for
+backpressure detection. Target updates, header updates and stop messages use a
+separate unbounded channel per worker, so an overloaded worker cannot block the
+timer thread.
+
+With more requests than the timer thread can hand out, it does not sleep any more.
+If it has real-time priority (`SCHED_FIFO`, which needs `CAP_SYS_NICE`), Linux does
+not allow that: per CPU, such threads get 95% of each second by default, and then
+nothing for the remaining 50 ms. So the timer thread takes breaks of 100 us, for a
+share of 10% of the time (twice what the kernel wants; `Breaks` in `breaks.rs`).
+Sleep between the rounds counts as well, so there are none at usual rates. The share
 follows a lower `sched_rt_runtime_us` or control group limit. Below 50%, and
 without the right to real-time priority, the thread uses nice -20 and takes no
-breaks. Each timer thread keeps its own account.
+breaks. Each timer thread keeps its own account. A break delays no request as long as
+it is short compared to the millisecond by which requests are handed out early.
 
-When a request is due, the timer thread sends a
-`ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
-buffering at 100K RPS). If the channel is full, the request is dropped and an
-atomic counter is incremented — the coordinator reads this counter each tick
-for backpressure detection. Target updates, header updates and stop messages use
-a separate unbounded channel per worker, so an overloaded worker cannot block
-the timer thread.
+Workers never have real-time priority. They give up one that the process was started
+with (`chrt`) and use nice -10 instead: a worker that is busy all the time would be
+stopped by the kernel as well, and it could not take breaks without delaying requests.
+
+**Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
+request by its own clock, never before it is due. To sleep until exactly then would
+make it late by the time that waking up takes, 10 to 50 us. So it wakes up
+earlier, by as much as nearly all of its recent wake-ups took, between 5 and
+100 us, and polls for the rest of the time. Responses are handled meanwhile. It only
+does this when there is nothing else to do, and tries not to take CPU time that is
+needed elsewhere:
+
+- not if the worker has no CPU of its own, or if a CPU quota is not enough for all
+  workers and the timer thread, because the kernel would stop them all;
+- not for a while if threads wait for a CPU. The kernel counts for how long a
+  thread was ready to run without getting one (`/proc/thread-self/schedstat`). If
+  that is more than 5% of 10 ms, the worker sleeps until requests are due for the
+  next 0.1 s, and for up to 10 s if it is still like that afterwards. Without this
+  count, workers never poll;
+- not with `--no-spin` (`spin` in the configuration).
+
+A worker only notices when it has to wait itself, not when it makes others wait. With
+its nice value of -10 it gets more CPU time than a target on the same CPU, and may
+take some from it unnoticed. It does not know either that polling slows down the
+other hyperthread of its core, or uses power that other cores need to run faster.
+`--no-spin` is the right choice in these cases.
+
+**One timer thread for all workers** hands requests out through `flume` channels, which
+use a mutex. A lock-free ring per worker could be faster, but the channel is not what
+sets the limit at usual sizes. Handing out to 64 workers at 40,000 requests/s each was
+measured to take 0.31 of a CPU, or 123 ns per request. With 256 workers and 10 million
+requests/s in total it would take 1.81 CPUs, so a single timer thread is not enough
+for that. One per group of 16 workers is, with the same channel. Not measured so far:
+the cost of waking workers that are really asleep, and of the traffic between chiplets
+and between sockets.
+
+**Delays.** What makes a request late is reported in parts that add up to
+`scheduling_delay`, for each request and for the means, but not for the maxima:
+
+| Part | From | To | If it is high |
+|---|---|---|---|
+| `timer_delay` | due | handed out, if that is later | the timer thread does not get its CPU, or has too much to do |
+| `worker_delay` | due and handed out | taken by the worker | the worker was asleep or busy |
+| `task_delay` | taken | the request task runs | generator, transformer or other tasks are slow |
+
+That a request waits in the channel until it is due is not a delay. How long it
+does is `handout_lead`, the reserve of the timer thread. `spin_ratio` is the part
+of the time in which workers polled for a due time. That is spare time, so it does
+not count as load and plays no part in the saturation assessment.
 
 Each **I/O worker** runs a compio event loop. On receiving a request, it calls
 the generator, applies the transformer, then gives the request to a compio task,
@@ -288,13 +351,15 @@ when the test ends.
    after 30 seconds, if it is stopped before that, or if whoever asked for a
    ready signal is gone.
 3. The timer thread dispatches requests until the test ends or is stopped. If it
-   is behind then, it first dispatches everything that is already due. Every
-   change of the rate has the time at which it was decided, and the schedule
-   changes at that time, however late the timer thread gets to it.
+   is behind then, it first dispatches everything that was due before the end.
+   Every change of the rate has the time at which it was decided, and the schedule
+   changes at that time, unless later requests have been handed out already.
 4. Workers complete what was dispatched. After the drain timeout (default:
    slightly more than the request timeout, at most 10 seconds), unfinished
    requests are cancelled and reported as abandoned, and connections are closed.
-   UDP and DNS datagrams without a reply by then count as lost.
+   UDP and DNS datagrams without a reply by then count as lost. If somebody stops
+   the test, a worker that is behind does not work off its queue: requests that it
+   would start more than a millisecond late are abandoned as well.
 
 Every scheduled request is either dispatched or counted as dropped, unless a
 limit on the number of requests forbids it. Every dispatched request ends up in
@@ -352,9 +417,9 @@ connection, or if there is no local port. All else is a **warning**:
 - *Ports and files, with a limit on connections.* The limit is what a slow target
   would lead to. A connection is only opened when it is needed.
 - *A CPU quota.* It delays requests but does not prevent them. The preflight check
-  only compares it with the timer thread, which spins shortly before each
-  request and sleeps otherwise (`timer_cpu_share`), and only if that has no real-time priority, as the
-  quota does not apply then. After the test, the number of throttled periods tells
+  only compares it with what the timer thread needs at the planned rate
+  (`timer_cpu_share`), and only if that has no real-time priority, as the quota
+  does not apply then. After the test, the number of throttled periods tells
   what really happened.
 - *Interrupts and queues of the network device.* These need a high rate to
   matter, so there is a threshold for each, and nothing is said about targets that
@@ -675,8 +740,8 @@ during a local test. Exposes live metrics, mid-test rate changes, target/header 
 injection.
 
 **Agent server** (`netanvil-agent`) — started with `netanvil-cli agent`. A long-lived process
-that accepts tests from a distributed leader or a manual operator. Same
-endpoints, plus `POST /test/start` and `POST /stop` for operators and
+that accepts tests from a distributed leader or a manual operator. The same
+endpoints, plus `GET /info`, `POST /test/start` and `GET /test/result` for operators and
 `POST /cluster/...` for leaders (see [Distributed testing](#distributed-testing)).
 `POST /test/start` answers once the test is running: 400 with the reason if the
 configuration cannot run on this node or its plugin asks for more than the
@@ -687,10 +752,35 @@ abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
 
-Key endpoints: `GET /metrics`, `GET /metrics/prometheus`, `PUT /rate`,
-`PUT /targets`, `PUT /headers`, `PUT /signal`, `GET /info`, `GET /status`.
-Rates sent to `PUT /rate` and `PUT /hold` must be 0, which pauses the load, or
-within the limits that apply to a test configuration.
+The endpoints for a running test are written once, in `netanvil_api::control`. Each
+server only says which test they are about (`trait Controls`), so they behave the
+same in both:
+
+| Endpoint | Effect |
+|----------|--------|
+| `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running` from the start, `draining` while it waits for its last requests, then `completed`. An agent that prepares a test shows `starting`, and one without a test an empty state |
+| `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
+| `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
+| `PUT /targets`, `PUT /headers` | Replace all of them |
+| `PUT /signal` | Give the controller an external signal |
+| `POST /stop` | End the test |
+
+- 400: the body is wrong. Rates, targets and headers have to be ones that the test
+  could have started with.
+- 409: there is no test, or it sends no more requests. That includes the time in which
+  it waits for its last ones: a change would have no effect. An agent also refuses to
+  change the test of a leader; it can still be looked at and stopped.
+- `POST /stop` lets the test wait for its requests in flight. A second one ends it at
+  once. It takes two even if the test has come to its end by itself: a client does not
+  know whether its first one arrives just before the end or just after, and in both
+  cases the test has to have the same result.
+
+The endpoints of a leader daemon are about one of many tests and have an ID in their
+path, so they have handlers of their own: 404 if there is no such test, 409 if it is
+not running or generates no more load. The bodies are the same, and so is the form of a refusal in all services:
+`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
+with 413, if possible after the client has sent it, because many clients only look at
+the answer then.
 Who may use them, and from where, is described under [Security](#security).
 
 The API and test engine communicate through `Arc<Mutex<SharedState>>`. The
@@ -721,23 +811,34 @@ has no token. What a plugin may do within an agent is described in
 [plugins.md](plugins.md). Somebody with valid credentials can exhaust the
 resources of an agent or a leader; that is close to what the program is for.
 
-### Services and roles
+### Services and permissions
 
 All services are run by `netanvil-serve`, so the rules are the same everywhere
-and there is one place to check them.
+and there is one place to check them. A route can only be added together with the
+permission that a client needs for it:
 
-| Role | May | Obtained by |
-|------|-----|-------------|
-| none | `GET /health` and `/docs` | |
-| metrics | also `GET /metrics` and `/metrics/prometheus` | metrics token |
-| control | everything | client certificate, token, or both if both are configured |
+| Permission | For | Who has it |
+|------------|-----|------------|
+| none | `GET /health` and `/docs` | Everybody |
+| `ReadMetrics` | `GET /metrics` and `/metrics/prometheus` of every service | Whoever knows the metrics token, or controls the service |
+| `ReadTests` | Everything else that can be read in the API of a leader or a test | Whoever controls that API |
+| `PushSignal` | `PUT .../signal` there | The same |
+| `SubmitTest` | `POST /tests` | The same |
+| `ControlAnyTest` | All other changes there, up to ending a test | The same |
+| `DriveAgent` | Everything on an agent except its metrics | Whoever controls that agent |
 
-A route can only be added together with its method and role, and each service can
-list its routes. A test compares these lists with a table and tries every route
-with every role. Unknown paths need the control role.
+Control of a service is obtained by a client certificate, a token, or both if both
+are configured. There are no credentials for only a part of an API yet. Control of
+an agent gives no permission in an API, and the other way round.
 
-| Service | Token of the control role | Certificates |
-|---------|---------------------------|--------------|
+`Kind::permissions` in `netanvil-serve` has the only list of who may do what, and
+no other code asks who a client is. Each service can list its routes. Tests compare
+all this with tables that are written by hand, and try every route with every
+token. On a path that does not exist, or with a method that it does not have,
+whoever may do nothing is refused like everywhere else, and all others are told so.
+
+| Service | Token for control | Certificates |
+|---------|-------------------|--------------|
 | `agent` | `--agent-token-file` | `--tls-*`, `--trusted-san` |
 | `leader`, `leader-server` towards agents | the same `--agent-token-file` | `--tls-*` |
 | API of `leader-server` | `--api-token-file` | `--api-tls-*`, `--api-trusted-san` |
@@ -762,13 +863,46 @@ not trust each other.
 and the leader that of the agent, including its name. Without `--trusted-san`
 every certificate of the CA gives control, so an agent that was taken over could
 control the others, unless its certificate is for servers only (extended key
-usage), like those of `scripts/gen-certs.sh`. The agent warns about that. The API
-of the leader is new in this respect and requires `--api-trusted-san`.
+usage), like those of `netanvil-cli certs` and `scripts/gen-certs.sh`. The agent
+warns about that. The API of the leader is new in this respect and requires
+`--api-trusted-san`.
 
 A trusted name is compared with the host names (without regard to case) and IP
 addresses among the subject alternative names of the certificate. There are no
 wildcards. Names of other kinds, like e-mail addresses and URIs, do not count,
 because a CA may check them less strictly.
+
+**Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
+one machine. Every other machine makes its own key and sends a request, so that no
+key has to be copied. Only the public key and the addresses come from the request,
+and whoever signs it is shown both. What the certificate is good for, and for how
+long, follows from its kind, `agent` or `leader`, which has to be given then. This
+life can be shortened but not extended, because a certificate cannot be taken back.
+The CA of a try-out can only vouch for servers on its own machine: its certificate
+has name constraints, and as they are critical, a client that does not know them has
+to refuse it. New files are for their owner only and never replace others. The key
+of a CA is refused if others can read it. Each certificate also has a mark with its
+kind and name, such as `netanvil:leader:NAME`. The services do not look at it: what
+counts for them is described above.
+
+`init --ca` goes on with a CA from elsewhere. What that has signed before stays
+valid, and nothing here knows about it: agents without `--trusted-san` obey
+everybody who has a certificate of this CA that is not for servers only. The command
+says so, and recommends a new CA unless the old one has only signed for leaders and
+for agents, and the certificates of the agents say that they are for servers.
+`openssl x509 -noout -ext extendedKeyUsage -in agent.crt` shows it. `init --ca`
+refuses a CA that `init` has made, because its list of revoked certificates and the
+copies of all signed ones would be missing in the new directory.
+
+**Login.** With the crate `netanvil-login`, people and programs prove who they are
+and get a certificate for a short time. No service uses it yet. A `Method` only
+finds out who somebody is, such as the owner of an SSH key, and its types have no
+words for what they may do. The `Issuer` does the rest in the same way for all
+methods: it looks for the proof in the list of users and takes name, role and end
+date from there. If a login cannot be recorded, there is no certificate. A method can
+need several messages, but every login ends after 15 minutes. The CA for these
+certificates is not that of the cluster, and agents do not trust it. So its key can be
+on a machine that many people reach.
 
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what
@@ -817,11 +951,11 @@ script is not of the same origin as the API.
 
 | What | Limit |
 |------|-------|
-| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client with the control role takes the place of one that can only read metrics, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
+| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client that can change something takes the place of one that can only read, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
-| Body | Not read before authentication; then 64 MB within 60 seconds. Never read for metrics |
+| Body | Not read before authentication; then 64 MB within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
@@ -883,7 +1017,7 @@ command line can still name any path, since that is the user's own.
 agents cannot reach. Whoever submits a test can make it send `GET` requests there.
 They cannot choose the method, headers or body, redirects are not followed, at
 most 1 MB is read, and all they learn is one number from a JSON object. This is
-accepted for somebody with the control role. An operator who does not want it can
+accepted for somebody who may submit tests. An operator who does not want it can
 turn it off with `--no-submitted-metrics-url`; the URL from the leader's own
 command line works regardless.
 
@@ -1122,12 +1256,12 @@ rate, and its result would not tell that an agent had other targets or headers.
 `POST /stop` always works.
 
 A test that was stopped waits for its requests in flight until the drain timeout,
-which may be long, and so does one whose leader is gone. `POST /stop` during that time
-ends the test at once; the requests count as abandoned. A thread in a plugin call that
+which may be long, and so does one whose leader is gone. The second `POST /stop` ends
+the test at once; the requests count as abandoned. A thread in a plugin call that
 does not return gets another 5 seconds and the time limits of the plugin; then the test
 ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
-test` does the same when it is called for the second time. A leader only repeats a stop
-because it got no answer, so that never shortens the wait.
+test` does the same. A leader only repeats a stop because it got no answer, so that
+never shortens the wait.
 
 ## Test options
 
@@ -1245,6 +1379,10 @@ netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, authenticate and limit clients.
+netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
+                        requests, lifetimes, files.
+netanvil-login          Login at a leader: list of users, proofs of identity behind
+                        a trait, certificates for a short time. Not used yet.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits).
@@ -1266,6 +1404,8 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `types`, `topology`, `serve` | nothing |
 | `sampling`, `metrics`, `events` | `types` |
 | `proto` | `types`, `metrics` |
+| `certs` | `serve` |
+| `login` | `certs`, `serve` |
 | `net` | `types`, `sampling` |
 | `core` | `types`, `metrics`, `topology` |
 | `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
@@ -1277,7 +1417,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `api` | `types`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `proto`, `serve`, `api`, `runner`, `agent`, `distributed` |
+| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used
@@ -1287,12 +1427,14 @@ by a single crate: a second one that wants it has to add a row.
 |---|---|
 | `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
-| `flume` | `core`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
-| `rustls` | `http`, `serve`, `proto`, `cli` |
+| `rustls` | `http`, `serve`, `certs`, `proto`, `cli` |
+| `x509-parser` | `serve`, `certs` |
+| `ring`, `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 
@@ -1330,13 +1472,15 @@ layer:
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`
 - New transport between leader and agents → `impl NodeClient`
+- Another proof of identity at login → `impl Method` for the leader and
+  `impl Prover` for the client. It says who somebody is, never what they may do
 
 ## Design decisions
 
 | Decision | Choice | Why |
 |----------|--------|-----|
 | Async runtime | compio | Thread-per-core, io_uring |
-| Timer thread model | Dedicated spin-loop thread | Timing precision independent of I/O load |
+| Timer thread model | Dedicated thread that hands out requests up to 1 ms early; workers start them by their own clock | Requests are on time although both sleep in between |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
 | Control plane | Synchronous main-thread loop | A tick at most once a second does not need async |
 | Rate controller dispatch | `Box<dyn RateController>` | Runtime-selected; one virtual call per tick costs nothing |

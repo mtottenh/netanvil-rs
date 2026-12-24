@@ -1,0 +1,421 @@
+//! What a running test answers to, wherever it runs.
+
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::{header, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use netanvil_core::WorkerCommand;
+use netanvil_proto::*;
+use netanvil_serve::{ApiResponse, JsonBody, Permission, Refused, Routes};
+use netanvil_types::target::Targets;
+use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
+use serde_json::Value;
+use utoipa::OpenApi;
+
+use crate::prometheus;
+use crate::state::SharedState;
+
+/// The coordinator answers at once, unless its machine is overloaded.
+const COORDINATOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often whoever waits for it looks whether there still is a coordinator.
+const COORDINATOR_CHECK: Duration = Duration::from_millis(100);
+
+/// What a client wants with the running test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Ask its coordinator something.
+    Look,
+    Change,
+}
+
+/// The test that is sending requests.
+#[derive(Clone)]
+pub struct RunningTest {
+    pub shown: SharedState,
+    pub commands: flume::Sender<WorkerCommand>,
+}
+
+impl RunningTest {
+    /// Refused if nobody listens any more.
+    pub(crate) fn send(&self, command: WorkerCommand) -> Result<(), Refused> {
+        let sent = self.commands.send(command);
+        sent.map_err(|_| Refused::conflict("the test has ended"))
+    }
+}
+
+/// Where the control API finds its test. The state of the handlers.
+pub trait Controls: Clone + Send + Sync + 'static {
+    /// The test, or why it is not available for that. One that sends no more
+    /// requests, or was told to stop, never is: see [`is_ending`].
+    fn test(&self, purpose: Purpose) -> Result<RunningTest, Refused>;
+
+    /// The numbers to show, also before and after a test.
+    fn shown(&self) -> SharedState;
+
+    fn status(&self) -> TestStatus {
+        self.shown().get_status()
+    }
+
+    /// End the test. If somebody has asked for that before, do not wait for its
+    /// requests in flight any longer.
+    ///
+    /// That the test is waiting for them is not enough: a client cannot know
+    /// whether its first request arrives just before the end or just after, and
+    /// must not spoil the result in one of the cases.
+    fn stop(&self) -> Result<(), Refused>;
+}
+
+/// Why a test in this state can neither be changed nor asked.
+pub fn is_ending() -> Refused {
+    Refused::conflict("the test is ending and sends no more requests")
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        get_status, get_metrics, get_metrics_prometheus,
+        put_rate, put_hold, delete_hold,
+        get_controller, put_controller,
+        put_targets, put_headers, put_signal, post_stop,
+    ),
+    components(schemas(
+        TestStatus, MetricsView, ApiResponse, HoldResponse, ReleaseResponse,
+        UpdateRateRequest, UpdateControllerRequest, UpdateTargetsRequest,
+        UpdateMetadataRequest, PushSignalRequest,
+    )),
+    tags((name = "control", description = "Mid-test control endpoints"))
+)]
+pub struct ControlApiDoc;
+
+/// What a client needs for the control API of a test. Metrics need
+/// [`Permission::ReadMetrics`] everywhere.
+#[derive(Debug, Clone, Copy)]
+pub struct Needed {
+    /// For everything else that only looks at the test.
+    pub look: Permission,
+    pub signal: Permission,
+    /// For all other changes, and to end the test.
+    pub change: Permission,
+}
+
+/// The routes of the control API.
+#[allow(deprecated)] // `PUT /rate` still works.
+pub fn routes<C: Controls>(needed: Needed) -> Routes<C> {
+    let metrics = Permission::ReadMetrics;
+    let prometheus = get_metrics_prometheus::<C>;
+    let Needed {
+        look,
+        signal,
+        change,
+    } = needed;
+    Routes::default()
+        .add(metrics, Method::GET, "/metrics", get_metrics::<C>)
+        .add(metrics, Method::GET, "/metrics/prometheus", prometheus)
+        .add(look, Method::GET, "/status", get_status::<C>)
+        .add(look, Method::GET, "/controller", get_controller::<C>)
+        .add(signal, Method::PUT, "/signal", put_signal::<C>)
+        .add(change, Method::PUT, "/rate", put_rate::<C>)
+        .add(change, Method::PUT, "/hold", put_hold::<C>)
+        .add(change, Method::DELETE, "/hold", delete_hold::<C>)
+        .add(change, Method::PUT, "/controller", put_controller::<C>)
+        .add(change, Method::PUT, "/targets", put_targets::<C>)
+        .add(change, Method::PUT, "/headers", put_headers::<C>)
+        .add(change, Method::POST, "/stop", post_stop::<C>)
+}
+
+type Answer<T> = Result<Json<T>, Refused>;
+
+fn success() -> Answer<ApiResponse> {
+    Ok(Json(ApiResponse::success()))
+}
+
+#[utoipa::path(get, path = "/status",
+    responses((status = 200, body = TestStatus)),
+    tag = "control")]
+async fn get_status<C: Controls>(State(controls): State<C>) -> Json<TestStatus> {
+    Json(controls.status())
+}
+
+#[utoipa::path(get, path = "/metrics",
+    responses(
+        (status = 200, body = MetricsView),
+        (status = 200, body = ApiResponse, description = "No metrics yet"),
+    ),
+    tag = "control")]
+async fn get_metrics<C: Controls>(State(controls): State<C>) -> Response {
+    match controls.shown().get_metrics() {
+        Some(metrics) => Json(metrics).into_response(),
+        None => Json(ApiResponse::error("no metrics yet")).into_response(),
+    }
+}
+
+#[utoipa::path(get, path = "/metrics/prometheus",
+    responses((status = 200, description = "Prometheus text exposition format")),
+    tag = "control")]
+async fn get_metrics_prometheus<C: Controls>(State(controls): State<C>) -> impl IntoResponse {
+    let format = "text/plain; version=0.0.4; charset=utf-8";
+    let body = prometheus::exposition(&controls.shown());
+    ([(header::CONTENT_TYPE, format)], body)
+}
+
+/// The older name of `PUT /hold`.
+#[utoipa::path(put, path = "/rate",
+    request_body = UpdateRateRequest,
+    responses(
+        (status = 200, body = ApiResponse),
+        (status = 400, body = ApiResponse),
+        (status = 409, body = ApiResponse),
+    ),
+    tag = "control")]
+#[deprecated]
+async fn put_rate<C: Controls>(
+    State(controls): State<C>,
+    JsonBody(request): JsonBody<UpdateRateRequest>,
+) -> Answer<ApiResponse> {
+    let rps = request.checked().map_err(Refused::invalid)?;
+    tracing::warn!(rps, "PUT /rate is deprecated, use PUT /hold instead");
+    let test = controls.test(Purpose::Change)?;
+    test.send(WorkerCommand::Hold(HoldCommand::Hold(rps)))?;
+    success()
+}
+
+#[utoipa::path(put, path = "/hold",
+    request_body = UpdateRateRequest,
+    responses(
+        (status = 200, body = HoldResponse),
+        (status = 400, body = ApiResponse),
+        (status = 409, body = ApiResponse),
+    ),
+    tag = "control")]
+async fn put_hold<C: Controls>(
+    State(controls): State<C>,
+    JsonBody(request): JsonBody<UpdateRateRequest>,
+) -> Answer<HoldResponse> {
+    let rps = request.checked().map_err(Refused::invalid)?;
+    let test = controls.test(Purpose::Change)?;
+    test.send(WorkerCommand::Hold(HoldCommand::Hold(rps)))?;
+    Ok(Json(HoldResponse::held_at(rps)))
+}
+
+#[utoipa::path(delete, path = "/hold",
+    responses((status = 200, body = ReleaseResponse), (status = 409, body = ApiResponse)),
+    tag = "control")]
+async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseResponse> {
+    let test = controls.test(Purpose::Change)?;
+    test.send(WorkerCommand::Hold(HoldCommand::Release))?;
+    Ok(Json(ReleaseResponse::resumed()))
+}
+
+#[utoipa::path(get, path = "/controller",
+    responses(
+        (status = 200, description = "Controller state"),
+        (status = 409, body = ApiResponse),
+        (status = 500, body = ApiResponse),
+    ),
+    tag = "control")]
+async fn get_controller<C: Controls>(State(controls): State<C>) -> Answer<ControllerView> {
+    let command = |response_tx| WorkerCommand::ControllerInfo { response_tx };
+    ask(&controls, Purpose::Look, command).await.map(Json)
+}
+
+#[utoipa::path(put, path = "/controller",
+    request_body = UpdateControllerRequest,
+    responses(
+        (status = 200, description = "Controller update response"),
+        (status = 400, body = ApiResponse),
+        (status = 409, body = ApiResponse),
+        (status = 500, body = ApiResponse),
+    ),
+    tag = "control")]
+async fn put_controller<C: Controls>(
+    State(controls): State<C>,
+    JsonBody(request): JsonBody<UpdateControllerRequest>,
+) -> Answer<Value> {
+    let command = |response_tx| WorkerCommand::ControllerUpdate {
+        action: request.action,
+        params: Value::Object(request.params),
+        response_tx,
+    };
+    let answer = ask(&controls, Purpose::Change, command).await?;
+    answer.map(Json).map_err(Refused::invalid)
+}
+
+/// Send the coordinator a command that it answers.
+async fn ask<T>(
+    controls: &impl Controls,
+    purpose: Purpose,
+    command: impl FnOnce(flume::Sender<T>) -> WorkerCommand,
+) -> Result<T, Refused> {
+    let (response_tx, response_rx) = flume::bounded(1);
+    // Not kept: the question would stay in the queue of a test that is gone.
+    controls.test(purpose)?.send(command(response_tx))?;
+    let deadline = Instant::now() + COORDINATOR_TIMEOUT;
+    while Instant::now() < deadline {
+        let answer = tokio::time::timeout(COORDINATOR_CHECK, response_rx.recv_async()).await;
+        if let Ok(Ok(answer)) = answer {
+            return Ok(answer);
+        }
+        // The most likely reason is that the test has ended in the meantime.
+        // Then nobody may ever read the question.
+        let test = controls.test(purpose);
+        // It may have been answered just before that.
+        if let Ok(answer) = response_rx.try_recv() {
+            return Ok(answer);
+        }
+        test?;
+        if answer.is_ok() {
+            return Err(Refused::conflict("the test has not started yet"));
+        }
+    }
+    Err(Refused::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "timeout waiting for coordinator",
+    ))
+}
+
+#[utoipa::path(put, path = "/targets",
+    request_body = UpdateTargetsRequest,
+    responses(
+        (status = 200, body = ApiResponse),
+        (status = 400, body = ApiResponse),
+        (status = 409, body = ApiResponse),
+    ),
+    tag = "control")]
+async fn put_targets<C: Controls>(
+    State(controls): State<C>,
+    JsonBody(request): JsonBody<UpdateTargetsRequest>,
+) -> Answer<ApiResponse> {
+    let test = controls.test(Purpose::Change)?;
+    let targets = resolve(test.shown.protocol(), request.targets).await?;
+    // The lookup may have taken longer than the test.
+    controls.test(Purpose::Change)?;
+    test.send(WorkerCommand::UpdateTargets(targets))?;
+    success()
+}
+
+/// Check new targets for the running protocol.
+///
+/// Host names of the socket protocols are resolved here, off the request
+/// path, because a lookup would stall an I/O worker.
+async fn resolve(protocol: Protocol, targets: Vec<String>) -> Result<Targets, Refused> {
+    if targets.is_empty() {
+        return Err(Refused::invalid("targets must not be empty"));
+    }
+    tokio::task::spawn_blocking(move || Targets::resolve(targets, protocol))
+        .await
+        .map_err(|e| Refused::invalid(format!("target lookup failed: {e}")))?
+        .map_err(Refused::invalid)
+}
+
+#[utoipa::path(put, path = "/headers",
+    request_body = UpdateMetadataRequest,
+    responses(
+        (status = 200, body = ApiResponse),
+        (status = 400, body = ApiResponse),
+        (status = 409, body = ApiResponse),
+    ),
+    tag = "control")]
+async fn put_headers<C: Controls>(
+    State(controls): State<C>,
+    JsonBody(UpdateMetadataRequest { headers }): JsonBody<UpdateMetadataRequest>,
+) -> Answer<ApiResponse> {
+    let test = controls.test(Purpose::Change)?;
+    let (protocol, body_length) = (test.shown.protocol(), test.shown.body_length());
+    check_headers(protocol, &headers, body_length).map_err(Refused::invalid)?;
+    test.send(WorkerCommand::UpdateMetadata(headers))?;
+    success()
+}
+
+#[utoipa::path(put, path = "/signal",
+    request_body = PushSignalRequest,
+    responses(
+        (status = 200, body = ApiResponse),
+        (status = 400, body = ApiResponse),
+        (status = 409, body = ApiResponse),
+    ),
+    tag = "control")]
+async fn put_signal<C: Controls>(
+    State(controls): State<C>,
+    JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
+) -> Answer<ApiResponse> {
+    tracing::debug!(%name, value, "received pushed signal");
+    let test = controls.test(Purpose::Change)?;
+    test.shown.push_signal(name, value);
+    success()
+}
+
+/// Ends the test, which then waits for its last requests. The second time, it
+/// does not wait for them any longer.
+#[utoipa::path(post, path = "/stop",
+    responses((status = 200, body = ApiResponse), (status = 409, body = ApiResponse)),
+    tag = "control")]
+async fn post_stop<C: Controls>(State(controls): State<C>) -> Answer<ApiResponse> {
+    controls.stop()?;
+    success()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn targets_are_checked_for_the_running_protocol() {
+        let accept = |protocol, target: &str| resolve(protocol, vec![target.into()]);
+
+        let http = accept(Protocol::Http, "http://example.com/a").await;
+        assert_eq!(http.unwrap().names(), ["http://example.com/a"]);
+        let udp = accept(Protocol::Udp, "udp://localhost:80").await.unwrap();
+        assert_eq!(udp.names(), ["udp://localhost:80"]);
+        assert!(udp.addrs()[0].ip().is_loopback());
+
+        assert!(accept(Protocol::Http, "tcp://127.0.0.1:80").await.is_err());
+        assert!(accept(Protocol::Tcp, "127.0.0.1").await.is_err());
+        assert!(resolve(Protocol::Http, vec![]).await.is_err());
+    }
+
+    /// A test that ends after it was looked at for the first time.
+    #[derive(Clone)]
+    struct EndsSoon {
+        test: RunningTest,
+        was_looked_at: Arc<AtomicBool>,
+    }
+
+    impl Controls for EndsSoon {
+        fn test(&self, _: Purpose) -> Result<RunningTest, Refused> {
+            match self.was_looked_at.swap(true, Ordering::SeqCst) {
+                false => Ok(self.test.clone()),
+                true => Err(is_ending()),
+            }
+        }
+
+        fn shown(&self) -> SharedState {
+            self.test.shown.clone()
+        }
+
+        fn stop(&self) -> Result<(), Refused> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn new_targets_are_not_for_a_test_that_ends_during_the_lookup() {
+        let (commands, received) = flume::unbounded();
+        let shown = SharedState::new();
+        shown.set_test(&Default::default());
+        let controls = EndsSoon {
+            test: RunningTest { shown, commands },
+            was_looked_at: Arc::default(),
+        };
+        let targets = vec!["http://localhost/".into()];
+        let request = JsonBody(UpdateTargetsRequest { targets });
+        let refused = put_targets(State(controls), request).await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(received.is_empty());
+    }
+}

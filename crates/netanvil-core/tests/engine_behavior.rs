@@ -615,7 +615,8 @@ fn a_test_nobody_waits_for_is_not_started() {
 #[test]
 fn commands_sent_during_setup_take_effect() {
     let (tx, rx) = flume::unbounded();
-    tx.send(WorkerCommand::UpdateRate(0.0)).unwrap();
+    tx.send(WorkerCommand::Hold(HoldCommand::Hold(0.0)))
+        .unwrap();
     let result = http_test(one_second_at(100.0), |_| MockExecutor::instant())
         .external_commands(rx)
         .on_progress(|progress| assert_eq!(progress.target_rps, 0.0))
@@ -1214,7 +1215,8 @@ fn timer_thread_usage() -> Option<(Duration, bool)> {
     })
 }
 
-/// Otherwise the kernel stops it for 50 ms in every second. Runs without other
+/// Otherwise the kernel stops it for 50 ms in every second, if it has more to do
+/// than it can, as here. Runs without other
 /// tests in this process, which have timer threads of the same name.
 #[test]
 #[ignore = "needs CAP_SYS_NICE and a process of its own"]
@@ -1222,7 +1224,7 @@ fn a_real_time_timer_thread_takes_breaks() {
     let config = TestConfig {
         targets: vec!["http://localhost/".into()],
         duration: Duration::from_secs(3),
-        rate: RateConfig::Static { rps: 50_000.0 },
+        rate: RateConfig::Static { rps: 5_000_000.0 },
         num_cores: 1,
         ..Default::default()
     };

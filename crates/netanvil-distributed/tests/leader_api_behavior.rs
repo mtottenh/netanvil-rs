@@ -11,7 +11,7 @@ use std::time::Duration;
 use netanvil_agent::AgentServer;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
-use netanvil_serve::{Access, Service};
+use netanvil_serve::{Access, Port, Service};
 use netanvil_test_servers::recording;
 
 /// A leader that accepts tests but does not run them.
@@ -54,7 +54,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         leader_metrics: LeaderMetricsState::new(),
     });
 
-    let service = Service::bind("127.0.0.1:0", Access::default()).unwrap();
+    let service = Service::bind(Port::Api, "127.0.0.1:0", Access::default()).unwrap();
     let addr = service.local_addr().unwrap().to_string();
     let server_state = state.clone();
     std::thread::spawn(move || {
@@ -249,7 +249,7 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
 fn unusable_rates_are_rejected_before_the_test_is_looked_up() {
     let (addr, _) = start_server();
     for path in ["/tests/none/rate", "/tests/none/hold"] {
-        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 409), ("500", 409)] {
+        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 404), ("500", 404)] {
             let body = format!(r#"{{"rps": {rps}}}"#);
             let (status, reply) = http_request(&addr, "PUT", path, Some(&body));
             assert_eq!(status, expected, "{path} {rps}: {reply}");
@@ -399,6 +399,48 @@ fn put_rate_on_non_running_test_returns_409() {
 }
 
 #[test]
+fn a_change_with_a_field_missing_is_refused_like_everything_else() {
+    let (addr, _) = start_server();
+    for (path, field) in [
+        ("rate", "rps"),
+        ("hold", "rps"),
+        ("controller", "action"),
+        ("signal", "name"),
+    ] {
+        let path = format!("/tests/x/{path}");
+        let (status, answer) = http_request(&addr, "PUT", &path, Some("{}"));
+        assert_eq!(status, 400, "{path}: {answer}");
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["ok"], false);
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!("missing field `{field}`")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_test_is_not_found_whatever_is_wanted_of_it() {
+    let (addr, _) = start_server();
+    for (method, what, body) in [
+        ("GET", "", None),
+        ("DELETE", "", None),
+        ("GET", "/result", None),
+        ("GET", "/metrics", None),
+        ("GET", "/controller", None),
+        ("PUT", "/controller", Some(r#"{"action": "none"}"#)),
+        ("PUT", "/rate", Some(r#"{"rps": 5}"#)),
+        ("PUT", "/hold", Some(r#"{"rps": 5}"#)),
+        ("DELETE", "/hold", None),
+        ("PUT", "/signal", Some(r#"{"name": "load", "value": 1}"#)),
+    ] {
+        let (status, answer) = http_request(&addr, method, &format!("/tests/no{what}"), body);
+        assert_eq!(status, 404, "{method} {what}: {answer}");
+    }
+}
+
+#[test]
 fn put_signal_on_non_running_test_returns_409() {
     let (addr, _) = start_server();
     let (_, create_resp) = post(&addr, "/tests", &valid_spec_json());
@@ -479,6 +521,62 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
     assert!(result["result"]["total_requests"].as_u64().unwrap() > 0);
     assert_eq!(get(&addr, "/agents").1["agents"][0]["state"], "Idle");
     assert_eq!(delete(&addr, &path).0, 409);
+}
+
+/// As for a test on one node. The load ends by itself, or because the test is
+/// cancelled, and then the agent waits for the last requests.
+#[test]
+fn a_test_that_is_ending_takes_no_more_commands() {
+    let addr = start_leader_and_agent();
+    let server = recording::http_after(Duration::from_secs(3));
+    for (duration, is_cancelled) in [("1s", false), ("300s", true)] {
+        let spec = format!(
+            r#"{{"targets": ["http://{}/"], "duration": "{duration}", "num_cores": 1,
+                "rate": {{"type": "Static", "rps": 20}}}}"#,
+            server.addr
+        );
+        let before = server.requests().len();
+        let (_, created) = post(&addr, "/tests", &spec);
+        let id = created["test"]["id"].as_str().unwrap().to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        while server.requests().len() == before {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hold = format!("/tests/{id}/hold");
+        let put_hold = || http_request(&addr, "PUT", &hold, Some(r#"{"rps": 20}"#));
+        if is_cancelled {
+            assert_eq!(put_hold().0, 200);
+            assert_eq!(delete(&addr, &format!("/tests/{id}")).0, 200);
+        } else {
+            while put_hold().0 == 200 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for (method, path, body) in [
+            ("PUT", "rate", r#"{"rps": 5}"#),
+            ("PUT", "hold", r#"{"rps": 5}"#),
+            ("DELETE", "hold", ""),
+            ("PUT", "signal", r#"{"name": "load", "value": 1}"#),
+            ("GET", "controller", ""),
+            ("PUT", "controller", r#"{"action": "a"}"#),
+        ] {
+            let body = Some(body).filter(|body| !body.is_empty());
+            let path = format!("/tests/{id}/{path}");
+            let (status, reply) = http_request(&addr, method, &path, body);
+            assert_eq!(status, 409, "{method} {path}: {reply}");
+            assert!(reply.contains("ending"), "{method} {path}: {reply}");
+        }
+        let (_, test) = get(&addr, &format!("/tests/{id}"));
+        assert_eq!(test["status"], "running", "it has to wait for its requests");
+        let expected = if is_cancelled {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        wait_for_status(&addr, &id, expected);
+    }
 }
 
 /// As a list of numbers, this plugin would need more than 8 MB.

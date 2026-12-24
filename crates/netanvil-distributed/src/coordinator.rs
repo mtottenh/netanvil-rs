@@ -287,6 +287,7 @@ pub struct DistributedCoordinator<C> {
     commands: (flume::Sender<LeaderCommand>, flume::Receiver<LeaderCommand>),
     cancelled: bool,
     on_progress: Option<ProgressCallback>,
+    on_load_ended: Option<Box<dyn FnOnce()>>,
 }
 
 impl<C: NodeClient + 'static> DistributedCoordinator<C> {
@@ -320,6 +321,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             commands: flume::unbounded(),
             cancelled: false,
             on_progress: None,
+            on_load_ended: None,
             config,
         }
     }
@@ -340,6 +342,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     pub fn on_progress(&mut self, f: impl FnMut(&DistributedProgressUpdate) + 'static) {
         self.on_progress = Some(Box::new(f));
+    }
+
+    /// Call `f` when no more load is generated. After that, a command other than
+    /// to cancel the test has no effect.
+    pub fn on_load_ended(&mut self, f: impl FnOnce() + 'static) {
+        self.on_load_ended = Some(Box::new(f));
     }
 
     /// Where to keep the state of the agents up to date.
@@ -993,6 +1001,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     /// Wait until no agent is occupied by the test any more.
     async fn wind_down(&mut self, end: End) {
+        if let Some(callback) = self.on_load_ended.take() {
+            callback();
+        }
         let now = Instant::now();
         let mut stop_at = match end {
             End::Stop => now,
@@ -1454,6 +1465,8 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
     };
     let duration_secs = (report.elapsed_secs - warmup.as_secs_f64()).max(0.0);
     NodeResult {
+        // Not known, and only needed for figures that are missing as well.
+        workers: 0,
         duration_secs,
         // It was sending until then.
         last_sent_secs: duration_secs,

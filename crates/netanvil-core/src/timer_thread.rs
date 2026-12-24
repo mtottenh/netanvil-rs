@@ -1,8 +1,13 @@
-//! Dedicated timer thread for high-precision request scheduling.
+//! Dedicated timer thread for request scheduling.
 //!
-//! The timer thread owns all per-worker schedulers and dispatches fire events
-//! to I/O workers via bounded channels. It runs as a plain `std::thread` with
-//! no async runtime, allowing synchronous spin-loop precision (~1μs).
+//! The timer thread owns all per-worker schedulers and hands requests to the I/O
+//! workers via bounded channels. It does so in rounds, a little before the
+//! requests are due, and each worker starts them by its own clock. So it does not
+//! matter if this thread wakes up late, as long as that is less than
+//! [`HANDOUT_LEAD`], and it can sleep between the rounds at any rate.
+//!
+//! A request that was handed out counts and is not taken back. The rate and the
+//! end of the test therefore change up to that much later than requested.
 //!
 //! See `docs/architecture.md` for how it fits into the engine.
 
@@ -28,6 +33,10 @@ pub struct TimerStats {
     pub dispatched: Arc<AtomicU64>,
     /// Total fire events dropped due to backpressure (channel full).
     pub dropped: Arc<AtomicU64>,
+    /// Those of them that belong to the measured part of the test.
+    pub dropped_measured: Arc<AtomicU64>,
+    /// Requests due before this time are warmup. Not set = none are.
+    measure_from: Arc<OnceLock<Instant>>,
 }
 
 impl Default for TimerStats {
@@ -41,7 +50,30 @@ impl TimerStats {
         Self {
             dispatched: Arc::new(AtomicU64::new(0)),
             dropped: Arc::new(AtomicU64::new(0)),
+            dropped_measured: Arc::new(AtomicU64::new(0)),
+            measure_from: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Requests that are due before `time` are warmup. To be called once, before
+    /// the timer thread starts.
+    pub fn measure_from(&self, time: Instant) {
+        let _ = self.measure_from.set(time);
+    }
+
+    /// Whether a request belongs to the warmup. As for the requests that a worker
+    /// gets, that depends on when it was due and not on when that was decided.
+    fn is_warmup(&self, due: Instant) -> bool {
+        self.measure_from.get().is_some_and(|&from| due < from)
+    }
+
+    /// Count requests that were due at this time but not sent. Returns how many
+    /// there were in total.
+    pub fn count_drops(&self, count: u64, due: Instant) -> u64 {
+        if !self.is_warmup(due) {
+            self.dropped_measured.fetch_add(count, Ordering::Relaxed);
+        }
+        self.dropped.fetch_add(count, Ordering::Relaxed) + count
     }
 }
 
@@ -194,13 +226,23 @@ impl Drop for TimerThreadHandle {
 /// absorb I/O jitter without masking real backpressure.
 pub const FIRE_CHANNEL_CAPACITY: usize = 1024;
 
-/// Final part of every wait that is spent spinning instead of sleeping.
-const SPIN_THRESHOLD: Duration = Duration::from_micros(50);
+/// How long before they are due requests are handed to their worker, at most.
+pub const HANDOUT_LEAD: Duration = Duration::from_millis(1);
 
-/// The part of a CPU that the timer thread uses at this total rate, at least: it
-/// spins before each request, and never sleeps if they are close together.
+/// Time between two rounds. More of them would cost CPU time. With less, more of
+/// the lead would be used up before a round has begun.
+const ROUND: Duration = Duration::from_micros(250);
+
+/// What a round costs the timer thread, and each request in it. That was about 10
+/// us and 150 ns with one worker. A request costs more here because other machines
+/// are slower, and because more workers have to be woken up more often.
+const ROUND_COST: Duration = Duration::from_micros(10);
+const REQUEST_COST: Duration = Duration::from_nanos(500);
+
+/// The part of a CPU that the timer thread uses at this total rate, roughly.
 pub fn timer_cpu_share(rps: f64) -> f64 {
-    (rps * SPIN_THRESHOLD.as_secs_f64()).min(1.0)
+    let rounds = rps.min(1.0 / ROUND.as_secs_f64());
+    (rounds * ROUND_COST.as_secs_f64() + rps * REQUEST_COST.as_secs_f64()).min(1.0)
 }
 
 /// How long the timer may spend on catching up with overdue requests when it is
@@ -265,6 +307,9 @@ pub fn timer_loop_with_permit(
         workers: workers.into_iter().map(Some).collect(),
         heap: BinaryHeap::new(),
         rate_per_worker: None,
+        settled_until: None,
+        next_round: Instant::now(),
+        held_back: Vec::new(),
         stats,
         permit,
         breaks,
@@ -278,7 +323,9 @@ pub fn timer_loop_with_permit(
         "timer loop finished, stopping workers"
     );
     timer.broadcast(|| match end {
-        End::ScheduleComplete | End::Stopped | End::Expired => WorkerControl::Stop,
+        End::ScheduleComplete | End::Stopped | End::Expired => {
+            WorkerControl::Stop { at: Instant::now() }
+        }
         End::Aborted => WorkerControl::Abort,
     });
 }
@@ -310,6 +357,14 @@ struct Timer {
     heap: BinaryHeap<Reverse<(Instant, usize)>>,
     /// As of the last rate update.
     rate_per_worker: Option<f64>,
+    /// The schedule cannot change before this time any more: the last request
+    /// that was sent was due then, or an earlier change took effect.
+    settled_until: Option<Instant>,
+    /// When to look for requests again. In the past if some are left.
+    next_round: Instant,
+    /// Events that wait for the next round, because the channel is full. Always
+    /// empty between rounds.
+    held_back: Vec<(Instant, usize)>,
     stats: TimerStats,
     permit: Option<SendPermit>,
     breaks: Breaks,
@@ -328,7 +383,10 @@ impl Timer {
             let wait = self.next_wait(Instant::now());
             let sleep_until = match wait {
                 Wait::Complete => return End::ScheduleComplete,
-                Wait::Event(t) => Some(t.checked_sub(SPIN_THRESHOLD).unwrap_or(t)),
+                Wait::Event(t) => {
+                    let earliest = t.checked_sub(HANDOUT_LEAD).unwrap_or(t);
+                    Some(earliest.max(self.next_round))
+                }
                 Wait::Idle(until) => until,
             };
 
@@ -345,16 +403,35 @@ impl Timer {
                 Waited::Elapsed => {}
             }
 
-            if let Wait::Event(t) = wait {
-                while Instant::now() < t {
-                    std::hint::spin_loop();
-                }
+            if let Wait::Event(_) = wait {
                 if self.has_expired() {
                     return self.expire();
                 }
-                self.dispatch_next();
+                self.hand_out();
             }
         }
+    }
+
+    /// One round: hand out everything that is due within the lead. Gives up
+    /// after a while, so that commands get their turn even if the schedule asks
+    /// for more than this thread can do.
+    fn hand_out(&mut self) {
+        let start = Instant::now();
+        self.next_round = start + ROUND;
+        let expires = self.permit.as_ref().map(SendPermit::expires);
+        let horizon = expires.map_or(start + HANDOUT_LEAD, |end| end.min(start + HANDOUT_LEAD));
+        while let Some(&Reverse((t, _))) = self.heap.peek() {
+            if t >= horizon {
+                break;
+            }
+            let now = Instant::now();
+            if now >= self.next_round || expires.is_some_and(|end| now >= end) {
+                self.next_round = now;
+                break;
+            }
+            self.dispatch_next(now, false);
+        }
+        self.heap.extend(self.held_back.drain(..).map(Reverse));
     }
 
     fn has_expired(&self) -> bool {
@@ -362,7 +439,10 @@ impl Timer {
     }
 
     fn expire(&mut self) -> End {
-        self.drop_overdue(Instant::now());
+        // Not what would have been due since.
+        let end = self.permit.as_ref().map(SendPermit::expires);
+        let now = Instant::now();
+        self.drop_overdue(end.map_or(now, |end| end.min(now)));
         End::Expired
     }
 
@@ -421,16 +501,33 @@ impl Timer {
         None
     }
 
-    /// Change the rate as of `at`. What was due before follows from the old one.
+    /// Change the rate as of `at`. What was due before follows from the old one,
+    /// and so does what was sent before the timer heard of the change. To make up
+    /// for that would mean silence for many of the new intervals after a large
+    /// cut. All workers continue from the same time, so they still take turns.
     fn update_rate(&mut self, rps: f64, at: Instant, deadline: Instant) {
         let per_worker = rps / self.schedulers.len() as f64;
         tracing::debug!(total_rps = rps, per_worker, "rate update received");
-        if is_valid_rate(per_worker) && self.rate_per_worker != Some(per_worker) {
-            self.flush_overdue(at, deadline);
-            self.rate_per_worker = Some(per_worker);
+        if !is_valid_rate(per_worker) {
+            tracing::warn!(rps, "ignoring invalid request rate");
+            return;
         }
+        if self.rate_per_worker == Some(per_worker) {
+            return;
+        }
+        // Other workers have got theirs up to `settled`. One whose channel is
+        // full has not, and must not get other requests for the same time now.
+        let now = Instant::now();
+        let handed_out = self.settled_until.map(|t| t.min(now + HANDOUT_LEAD));
+        self.flush_overdue(
+            handed_out.map_or(at.min(now), |t| t.max(at.min(now))),
+            deadline,
+        );
+        self.rate_per_worker = Some(per_worker);
+        let from = self.settled_until.map_or(at, |settled| settled.max(at));
+        self.settled_until = Some(from);
         for s in &mut self.schedulers {
-            s.update_rate(per_worker, at);
+            s.update_rate(per_worker, from);
         }
         // Pending events have moved.
         self.rebuild_heap();
@@ -455,9 +552,9 @@ impl Timer {
                 self.broadcast(|| WorkerControl::UpdateMetadata(headers.clone()));
                 None
             }
-            TimerCommand::Stop => {
+            TimerCommand::Stop { at } => {
                 let now = Instant::now();
-                self.flush_overdue(now, now + STOP_FLUSH_TIMEOUT);
+                self.flush_overdue(at.min(now), now + STOP_FLUSH_TIMEOUT);
                 Some(End::Stopped)
             }
             TimerCommand::Abort => Some(End::Aborted),
@@ -471,29 +568,42 @@ impl Timer {
             if t >= until {
                 return;
             }
-            if Instant::now() >= deadline || self.has_expired() {
+            let now = Instant::now();
+            if now >= deadline || self.has_expired() {
                 break;
             }
-            self.dispatch_next();
+            self.dispatch_next(now, true);
         }
         self.drop_overdue(until);
     }
 
     fn drop_overdue(&mut self, now: Instant) {
-        let skipped: u64 = self
-            .schedulers
-            .iter_mut()
-            .zip(&self.workers)
-            .filter(|(_, worker)| worker.is_some())
-            .map(|(scheduler, _)| scheduler.skip_overdue(now))
-            .sum();
+        let mut skip_until = |time| -> u64 {
+            self.schedulers
+                .iter_mut()
+                .zip(&self.workers)
+                .filter(|(_, worker)| worker.is_some())
+                .map(|(scheduler, _)| scheduler.skip_overdue(time))
+                .sum()
+        };
+        let warmup_end = self.stats.measure_from.get().copied();
+        let warmup = warmup_end.map_or(0, |end| skip_until(end.min(now)));
+        let measured = skip_until(now);
         self.rebuild_heap();
         if self.permit.as_ref().is_some_and(SendPermit::is_used_up) {
             return;
         }
-        if skipped > 0 {
-            tracing::warn!(skipped, "too many overdue requests, dropping the rest");
-            self.stats.dropped.fetch_add(skipped, Ordering::Relaxed);
+        if warmup + measured > 0 {
+            tracing::warn!(
+                skipped = warmup + measured,
+                "too many overdue requests, dropping the rest"
+            );
+            self.stats
+                .dropped
+                .fetch_add(warmup + measured, Ordering::Relaxed);
+            self.stats
+                .dropped_measured
+                .fetch_add(measured, Ordering::Relaxed);
         }
     }
 
@@ -504,28 +614,28 @@ impl Timer {
         }
     }
 
-    /// Send the event at the top of the heap and schedule its successor.
-    fn dispatch_next(&mut self) {
-        self.dispatch_top();
-        // Now, because this is when the next one is furthest away.
+    /// Send the event at the top of the heap and schedule its successor. If the
+    /// channel is full, the worker has time until the request is due, unless this
+    /// is the `last_chance`.
+    fn dispatch_next(&mut self, now: Instant, last_chance: bool) {
+        self.dispatch_top(now, last_chance);
         self.breaks.take_if_due();
     }
 
-    fn dispatch_top(&mut self) {
-        let Some(Reverse((_, id))) = self.heap.pop() else {
+    fn dispatch_top(&mut self, now: Instant, last_chance: bool) {
+        let Some(Reverse((intended_time, id))) = self.heap.pop() else {
             return;
         };
-        let (Some(worker), Some(intended_time)) =
-            (&self.workers[id], self.schedulers[id].next_request_time())
-        else {
+        let Some(worker) = &self.workers[id] else {
             return;
         };
 
         let counting = self.permit.as_ref().filter(|p| p.counts(intended_time));
         if let Some(permit) = counting.filter(|permit| !permit.take()) {
-            // Not when it was due: a timer that is behind was still sending then.
-            permit.exceeded(Instant::now());
-            self.push_next(id);
+            // Not when it was due if that is over: a timer that is behind was
+            // still sending then.
+            permit.exceeded(intended_time.max(now));
+            self.advance(id);
             return;
         }
         let give_back = || {
@@ -536,14 +646,18 @@ impl Timer {
 
         match worker.fire_tx.try_send(ScheduledRequest {
             intended_time,
-            sent_time: Instant::now(),
+            sent_time: now,
         }) {
             Ok(()) => {
                 self.stats.dispatched.fetch_add(1, Ordering::Relaxed);
             }
             Err(flume::TrySendError::Full(_)) => {
                 give_back();
-                let dropped = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if intended_time > now && !last_chance {
+                    self.held_back.push((intended_time, id));
+                    return;
+                }
+                let dropped = self.stats.count_drops(1, intended_time);
                 // Log at power-of-two intervals to avoid spamming the log
                 // under sustained backpressure.
                 if dropped.is_power_of_two() {
@@ -560,8 +674,15 @@ impl Timer {
                 self.workers[id] = None;
             }
         }
-        self.push_next(id);
+        self.advance(id);
         self.note_end_of_permit();
+    }
+
+    /// The next event of this worker has been dealt with.
+    fn advance(&mut self, worker: usize) {
+        let due = self.schedulers[worker].next_request_time();
+        self.settled_until = self.settled_until.max(due);
+        self.push_next(worker);
     }
 
     /// If that was the last request that is allowed, tell when the next one

@@ -208,6 +208,8 @@ of options:
 :  *--require*, *--warmup*
 |  _max_requests_, _autostop_threshold_, _refusestop_threshold_, _target_bytes_
 :  *--max-requests*, *--max-errors*, *--max-refused*, *--max-bytes*
+|  _spin_
+:  _false_ is the same as *--no-spin*
 |  _drain_timeout_, _graceful_shutdown_
 :  *--drain-timeout*. _false_ is the same as _"0s"_
 |  _external_metrics_url_, _external_metrics_field_, _response_signal_headers_
@@ -255,4 +257,4 @@ Submit a test via curl:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-cli-agent*(1),
-*netanvil-rate-control*(7), *netanvil-protocols*(7)
+*netanvil-cli-certs*(1), *netanvil-rate-control*(7), *netanvil-protocols*(7)

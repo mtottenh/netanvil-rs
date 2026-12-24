@@ -41,6 +41,9 @@ Four operational modes are exposed as subcommands:
 	Run a persistent HTTP-API-driven leader daemon.
 	See *netanvil-cli-leader-server*(1).
 
+*certs*
+	Make certificates for agents and leaders. See *netanvil-cli-certs*(1).
+
 # GLOBAL OPTIONS
 
 *--debug*
@@ -144,17 +147,18 @@ mentioned. *netanvil-cli* never changes any of these settings.
 	second (*sysctl -w net.ipv4.tcp_tw_reuse=1*).
 
 *Open files*
-	Every connection is an open file, and each worker needs two more. The
+	Every connection is an open file, and each worker needs four more. The
 	soft limit is raised to the hard limit at startup. Raise that one with
 	_LimitNOFILE=_ for a systemd service, the ulimit _nofile_ of a
 	container, or in _/etc/security/limits.conf_.
 
 *CPU quota*
 	A container with a CPU limit is stopped for the rest of each period, of
-	usually 100 ms, in which it has used up its share. The timer thread alone
-	uses a full CPU at high rates; there is a warning if that is the whole
-	quota. Do not limit the CPU of a load generator; reserve whole CPUs for it
-	instead.
+	usually 100 ms, in which it has used up its share. There is a warning if
+	the timer thread alone would do that. Workers do not poll while they wait
+	(see *--no-spin* of *netanvil-cli-test*(1)) if the quota is not more CPUs
+	than there are workers. Do not limit the CPU of a load generator; reserve
+	whole CPUs for it instead.
 
 *Network card*
 	This is only about high rates, and targets that are reached through a
@@ -215,8 +219,8 @@ Distributed test across three agents:
 # SEE ALSO
 
 *netanvil-cli-test*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-rate-control*(7),
-*netanvil-protocols*(7), *netanvil-test-server*(1)
+*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1),
+*netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)
 
 Project: https://github.com/mtottenh/netanvil-rs
 

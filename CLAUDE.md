@@ -39,7 +39,7 @@ Coordinator (main thread, synchronous loop, one tick per control interval: at le
   ├── AggregateMetrics (merged from per-core snapshots)
   └── TimerThreadHandle + IoWorkerHandles
 
-Timer Thread (a physical core of its own, synchronous spin-loop, ~1us precision)
+Timer Thread (a physical core of its own, synchronous, hands requests out up to 1 ms before they are due, in rounds of 250 us)
   ├── Scheduler[0..N] (one per I/O worker, min-heap dispatch)
   └── Bounded fire channels → I/O workers
 
@@ -63,6 +63,8 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-tcp`, `netanvil-udp`, `netanvil-dns`, `netanvil-redis` — One protocol each.
 - `netanvil-events` — Per-request event log (Arrow IPC).
 - `netanvil-serve` — How the network services listen, authenticate and limit their clients (axum, rustls). Depends on no other crate of the workspace. Every service has to be run by it.
+- `netanvil-certs` — Certificates of a cluster: CA, requests, lifetimes, files that only their owner can read (rcgen, rustls, x509-parser). Depends on serve.
+- `netanvil-login` — Login at a leader: list of users, proofs of identity behind a trait (SSH keys), issuer of short-lived certificates. Depends on certs and serve.
 - `netanvil-api` — Control API of a running test (axum). Depends on core, proto and serve.
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
 - `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
@@ -89,7 +91,7 @@ Control-plane trait:
 ### Key Design Principles
 
 1. **Shared-nothing workers.** All hot-path state is duplicated per core.
-2. **N:M timer thread model.** Dedicated timer thread (spin-loop) owns schedulers; I/O workers are pure executors.
+2. **N:M timer thread model.** Dedicated timer thread owns schedulers and hands requests out early; I/O workers start them on time.
 3. **No `Send + Sync` on hot-path traits** (except `RequestScheduler` for timer thread). Thread-per-core means `Rc`, not `Arc`.
 4. **Coordinated omission prevention.** Every `RequestContext` has `intended_time` and `actual_time`.
 5. **Composable metrics.** `AggregateMetrics::merge()` is associative+commutative — works for both local core aggregation and distributed node aggregation.

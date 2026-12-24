@@ -367,6 +367,38 @@ mod tests {
         assert_eq!(p99(10_000, 0, None), Reading::Value(f64::INFINITY));
     }
 
+    /// What the target did at the old rate says nothing about the new one.
+    #[test]
+    fn failures_before_a_cut_are_forgotten() {
+        let now = Instant::now();
+        let metric = MetricRef::Internal(InternalMetric::LatencyP99);
+        let mut source = MetricSource::new(metric, now);
+        let turned_down = |source: &mut MetricSource, total_errors, total_requests| {
+            let summary = MetricsSummary {
+                total_requests,
+                total_errors,
+                latency_p99_ns: Some(1_000_000),
+                ..Default::default()
+            };
+            let ctx = EvalContext {
+                summary: &summary,
+                now,
+                dt: 1.0,
+                rate: 100.0,
+                history: &RateHistory::default(),
+                delay: POLICY_TICK,
+                last_increase: None,
+            };
+            source.read(&ctx, Some(200.0))
+        };
+        let outage = Reading::Value(f64::INFINITY);
+        assert_eq!(turned_down(&mut source, 20, 20), outage);
+        // Not enough to tell, but together with those before.
+        assert_eq!(turned_down(&mut source, 6, 10), outage);
+        source.rate_was_cut();
+        assert_eq!(turned_down(&mut source, 6, 10), Reading::Value(1.0));
+    }
+
     #[test]
     fn a_cut_forgets_all_failures() {
         let now = Instant::now();

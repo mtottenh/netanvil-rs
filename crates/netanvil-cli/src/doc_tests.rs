@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, FromArgMatches};
+use netanvil_serve::Permission;
 use netanvil_types::{RateConfig, SubmissionPolicy, TestConfig, TestSpec};
 
 use super::{Cli, Commands};
@@ -608,7 +609,12 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
             }
         }
         "openssl" if args == ["rand", "-hex", "32"] => Ok(()),
+        // What a certificate is for.
+        "openssl" if matches!(args[..], ["x509", "-noout", "-ext", "extendedKeyUsage", "-in", file] if file.ends_with(".crt")) => {
+            Ok(())
+        }
         "ln" if matches!(args[..], ["-s" | "-sf", _, _]) => Ok(()),
+        "cp" if args.len() == 2 => Ok(()),
         "cd" if args.len() == 1 => Ok(()),
         "umask" if args == ["077"] => Ok(()),
         "rustup" if args.starts_with(&["target", "add"]) => Ok(()),
@@ -738,6 +744,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             check_listen(&access, &listen)?;
             check_workers(&workers, tls.is_some() || token.is_some())?;
         }
+        Commands::Certs(args) => args.check().map_err(failed)?,
     }
     Ok(())
 }
@@ -779,9 +786,10 @@ enum Api {
     Leader,
 }
 
-/// The services that have a route. A segment in braces stands for anything, and
-/// so does one that the documentation leaves open with `...` or `<...>`.
-fn services(method: &str, path: &str) -> Vec<(Api, netanvil_serve::Role)> {
+/// The services that have a route, and what it needs. A segment in braces stands
+/// for anything, and so does one that the documentation leaves open with `...` or
+/// `<...>`.
+fn services(method: &str, path: &str) -> Vec<(Api, Option<Permission>)> {
     let routes = [
         (Api::Control, netanvil_api::server::route_list()),
         (Api::Agent, netanvil_agent::server::route_list()),
@@ -801,7 +809,7 @@ fn services(method: &str, path: &str) -> Vec<(Api, netanvil_serve::Role)> {
         .iter()
         .flat_map(|(api, routes)| routes.iter().map(move |route| (*api, route)))
         .filter(|(_, route)| route.method.as_str() == method && same(route.path))
-        .map(|(api, route)| (api, route.role))
+        .map(|(api, route)| (api, route.permission))
         .collect()
 }
 
@@ -835,9 +843,9 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
     if services.is_empty() {
         return Err(format!("no API has {method} {path}"));
     }
-    let needs_credentials = services
-        .iter()
-        .all(|(_, role)| *role == netanvil_serve::Role::Control);
+    // Metrics can be for everybody, on a port of their own.
+    let is_open = |needed: &_| matches!(needed, None | Some(Permission::ReadMetrics));
+    let needs_credentials = !services.iter().any(|(_, needed)| is_open(needed));
     if needs_credentials && !is_local(host) && !has_token && !has_certificate {
         return Err(format!(
             "{host} is another machine, where {path} needs a token or a certificate"
@@ -859,27 +867,21 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
 
 fn check_body(api: Api, path: &str, body: &str) -> Result<(), String> {
     use netanvil_proto::messages::{
-        PushSignalRequest, UpdateMetadataRequest, UpdateTargetsRequest,
+        PushSignalRequest, UpdateControllerRequest, UpdateMetadataRequest, UpdateRateRequest,
+        UpdateTargetsRequest,
     };
     let last = path.rsplit('/').next().unwrap_or_default();
     match (api, last) {
         (Api::Leader, "tests") => check_json("TestSpec", body),
         (Api::Agent, "start") => check_json("TestConfig", body),
         (_, "rate" | "hold") => {
-            let value = parse::<serde_json::Value>(body)?;
-            let rps = value["rps"].as_f64().ok_or("missing 'rps' field")?;
-            netanvil_types::check_rps("rps", rps).map_err(|e| e.to_string())
+            let request = parse::<UpdateRateRequest>(body)?;
+            request.checked().map(drop).map_err(|e| e.to_string())
         }
         (_, "signal") => parse::<PushSignalRequest>(body).map(drop),
         (_, "targets") => parse::<UpdateTargetsRequest>(body).map(drop),
         (_, "headers") => parse::<UpdateMetadataRequest>(body).map(drop),
-        (_, "controller") => {
-            let value = parse::<serde_json::Value>(body)?;
-            value["action"]
-                .as_str()
-                .map(drop)
-                .ok_or("missing 'action' field".into())
-        }
+        (_, "controller") => parse::<UpdateControllerRequest>(body).map(drop),
         _ => Err(format!("the test does not know the body of {path}")),
     }
 }
@@ -1164,6 +1166,12 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader.1.scd", "--artifact-dir", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--cpu-layout", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--tls-ca", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--tls-cert", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--tls-key", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--trusted-san", "agent"),
+    // Of an agent that is started in the examples.
+    ("man/netanvil-cli-certs.1.scd", "--listen", "agent"),
 ];
 
 fn options(command: &clap::Command) -> BTreeSet<String> {
@@ -1171,6 +1179,13 @@ fn options(command: &clap::Command) -> BTreeSet<String> {
     args.filter_map(|arg| arg.get_long())
         .map(|long| format!("--{long}"))
         .collect()
+}
+
+/// Those of its subcommands, too.
+fn all_options(command: &clap::Command) -> BTreeSet<String> {
+    let mut all = options(command);
+    all.extend(command.get_subcommands().flat_map(all_options));
+    all
 }
 
 /// The options that a page names, and whether it names a group like `--ramp-*`.
@@ -1228,23 +1243,16 @@ fn manual_pages_name_all_options_and_no_others() {
     let mut cli = Cli::command();
     cli.build();
     let server = netanvil_test_servers::cli::command();
-    let all_of = |command: &clap::Command| {
-        let mut all = options(command);
-        for sub in command.get_subcommands() {
-            all.extend(options(sub));
-        }
-        all
-    };
-    let of = |name: &str| options(cli.find_subcommand(name).unwrap());
+    let of = |name: &str| all_options(cli.find_subcommand(name).unwrap());
     let test_and_leader: BTreeSet<_> = of("test").union(&of("leader")).cloned().collect();
 
     // Page, what has to be in it, and what may be.
     let mut pages = vec![
-        ("man/netanvil-cli.1.scd", options(&cli), all_of(&cli)),
+        ("man/netanvil-cli.1.scd", options(&cli), all_options(&cli)),
         (
             "man/netanvil-test-server.1.scd",
-            all_of(&server),
-            all_of(&server),
+            all_options(&server),
+            all_options(&server),
         ),
         (
             "man/netanvil-protocols.7.scd",
@@ -1257,7 +1265,7 @@ fn manual_pages_name_all_options_and_no_others() {
             test_and_leader,
         ),
     ];
-    let commands = ["test", "agent", "leader", "leader-server"];
+    let commands = ["test", "agent", "leader", "leader-server", "certs"];
     let names: Vec<_> = commands
         .iter()
         .map(|name| format!("man/netanvil-cli-{name}.1.scd"))

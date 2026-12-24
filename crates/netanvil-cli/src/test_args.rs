@@ -44,6 +44,11 @@ pub struct TestArgs {
     #[arg(long, default_value = "0")]
     cores: usize,
 
+    /// Never poll while waiting for the next request. That saves CPU time, but
+    /// requests start later, by the time it takes to wake up
+    #[arg(long)]
+    no_spin: bool,
+
     /// Intervals between requests: "constant", "poisson", or "poisson:SEED" for
     /// the same intervals in every test
     #[arg(long, default_value = "constant", value_parser = parse_scheduler)]
@@ -713,6 +718,7 @@ impl TestArgs {
             targets: self.url,
             duration: self.duration,
             num_cores: self.cores,
+            spin: !self.no_spin,
             scheduler: self.scheduler,
             rate: self.rate.build()?.into(),
             method: self.http.method,
@@ -952,6 +958,7 @@ mod tests {
         ("", "http://a", "http://a --url http://b"),
         ("", "http://a", "http://a --duration 5s"),
         ("", "http://a", "http://a --cores 3"),
+        ("", "http://a", "http://a --no-spin"),
         ("", "http://a", "http://a --scheduler poisson:7"),
         ("", "http://a", "http://a --plugin @plugin.lua"),
         (
@@ -1397,6 +1404,7 @@ mod tests {
     const EFFECTS: &[Case] = &[
         ("--duration 5s", "", "http tcp udp dns redis"),
         ("--cores 3", "", "http tcp udp dns redis"),
+        ("--no-spin", "", "http tcp udp dns redis"),
         ("--scheduler poisson", "", "http tcp udp dns redis"),
         ("--timeout 5s", "", "http tcp udp dns redis"),
         ("--max-in-flight 5", "", "http tcp udp dns redis"),

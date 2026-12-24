@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use netanvil_types::{HttpRequestSpec, RequestContext, RequestGenerator};
 
 use crate::error::{PluginError, Result};
+use crate::types::has_http_scheme;
 
 /// Configuration produced by a plugin at setup time.
 ///
@@ -67,6 +68,17 @@ impl HybridGenerator {
             return Err(PluginError::Init(format!(
                 "weight of '{}' must be greater than zero, got {}",
                 p.pattern, p.weight
+            )));
+        }
+
+        if let Some(p) = config
+            .url_patterns
+            .iter()
+            .find(|p| !has_http_scheme(&p.pattern))
+        {
+            return Err(PluginError::Init(format!(
+                "URL pattern '{}' has to begin with http:// or https://",
+                p.pattern
             )));
         }
 
@@ -161,6 +173,10 @@ mod tests {
         assert!(HybridGenerator::new(config("GET", &[1.0, 0.0])).is_err());
         assert!(HybridGenerator::new(config("GET", &[f64::NAN])).is_err());
         assert!(HybridGenerator::new(config("GET", &[f64::MAX, f64::MAX])).is_err());
+        let mut relative = config("GET", &[1.0]);
+        relative.url_patterns[0].pattern = "/items/{seq}".into();
+        let error = HybridGenerator::new(relative).err().unwrap().to_string();
+        assert!(error.contains("has to begin with http://"), "{error}");
     }
 
     /// The patterns a generator uses for its first `n` requests.
@@ -170,7 +186,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &weight)| WeightedPattern {
-                    pattern: i.to_string(),
+                    pattern: format!("http://a/{i}"),
                     weight,
                 })
                 .collect(),
@@ -191,7 +207,10 @@ mod tests {
             session_id: None,
         };
         (0..n)
-            .map(|_| generator.generate(&context).unwrap().url.parse().unwrap())
+            .map(|_| {
+                let url = generator.generate(&context).unwrap().url;
+                url.strip_prefix("http://a/").unwrap().parse().unwrap()
+            })
             .collect()
     }
 

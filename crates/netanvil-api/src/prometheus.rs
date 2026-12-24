@@ -1,54 +1,9 @@
-use netanvil_proto::{ApiResponse, UpdateRateRequest};
-use netanvil_types::{check_headers, Protocol};
-use netanvil_types::{check_rps, target::Targets};
+//! The metrics of a test as Prometheus reads them.
 
 use crate::state::SharedState;
 
-/// Check the targets of an update request for the running protocol.
-///
-/// Host names of the socket protocols are resolved here, off the request
-/// path, because a lookup would stall an I/O worker.
-pub async fn accept_targets(protocol: Protocol, targets: Vec<String>) -> Result<Targets, String> {
-    if targets.is_empty() {
-        return Err("targets must not be empty".into());
-    }
-    tokio::task::spawn_blocking(move || Targets::resolve(targets, protocol))
-        .await
-        .map_err(|e| format!("target lookup failed: {e}"))?
-        .map_err(|e| e.to_string())
-}
-
-/// Why the body of a request cannot be used.
-pub type Refusal = (axum::http::StatusCode, axum::Json<ApiResponse>);
-
-/// Check the body of a rate or hold request: 0 pauses the load.
-pub fn accept_rate(request: &UpdateRateRequest) -> Result<f64, Refusal> {
-    match check_rps("rps", request.rps) {
-        Ok(()) => Ok(request.rps),
-        Err(e) => Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(ApiResponse::error(e.to_string())),
-        )),
-    }
-}
-
-/// Check new headers for the running test.
-pub fn accept_headers(
-    protocol: Protocol,
-    body_length: Option<usize>,
-    headers: Vec<(String, String)>,
-) -> Result<Vec<(String, String)>, Refusal> {
-    match check_headers(protocol, &headers, body_length) {
-        Ok(()) => Ok(headers),
-        Err(e) => Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(ApiResponse::error(e.to_string())),
-        )),
-    }
-}
-
-/// Build Prometheus text exposition body from shared state.
-pub fn build_prometheus_body(state: &SharedState) -> String {
+/// In the text exposition format.
+pub(crate) fn exposition(state: &SharedState) -> String {
     let node_id = state.get_node_id();
     let label = match &node_id {
         Some(id) => format!("{{node_id=\"{id}\"}}"),
@@ -223,50 +178,50 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
 
     // Decomposed scheduling delay components
     out.push_str(
-        "# HELP netanvil_timer_lag_mean_nanoseconds Mean timer thread lag (intended to sent).\n",
+        "# HELP netanvil_timer_delay_mean_nanoseconds Mean time that requests were handed out after they were due.\n",
     );
-    out.push_str("# TYPE netanvil_timer_lag_mean_nanoseconds gauge\n");
+    out.push_str("# TYPE netanvil_timer_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_timer_lag_mean_nanoseconds{label} {}\n",
-        s.timer_lag_mean_ns
+        "netanvil_timer_delay_mean_nanoseconds{label} {}\n",
+        s.timer_delay_mean_ns
     ));
 
-    out.push_str("# HELP netanvil_timer_lag_max_nanoseconds Max timer thread lag this window.\n");
-    out.push_str("# TYPE netanvil_timer_lag_max_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_timer_delay_max_nanoseconds Max time that a request was handed out after it was due, this window.\n");
+    out.push_str("# TYPE netanvil_timer_delay_max_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_timer_lag_max_nanoseconds{label} {}\n",
-        s.timer_lag_max_ns
+        "netanvil_timer_delay_max_nanoseconds{label} {}\n",
+        s.timer_delay_max_ns
     ));
 
-    out.push_str("# HELP netanvil_channel_transit_mean_nanoseconds Mean fire channel transit time (sent to dequeue).\n");
-    out.push_str("# TYPE netanvil_channel_transit_mean_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_worker_delay_mean_nanoseconds Mean time that requests, due and handed out, waited for their worker.\n");
+    out.push_str("# TYPE netanvil_worker_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_channel_transit_mean_nanoseconds{label} {}\n",
-        s.channel_transit_mean_ns
+        "netanvil_worker_delay_mean_nanoseconds{label} {}\n",
+        s.worker_delay_mean_ns
     ));
 
-    out.push_str("# HELP netanvil_channel_transit_max_nanoseconds Max fire channel transit time this window.\n");
-    out.push_str("# TYPE netanvil_channel_transit_max_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_worker_delay_max_nanoseconds Max time that a request, due and handed out, waited for its worker, this window.\n");
+    out.push_str("# TYPE netanvil_worker_delay_max_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_channel_transit_max_nanoseconds{label} {}\n",
-        s.channel_transit_max_ns
+        "netanvil_worker_delay_max_nanoseconds{label} {}\n",
+        s.worker_delay_max_ns
     ));
 
-    out.push_str("# HELP netanvil_dispatch_gap_mean_nanoseconds Mean dispatch gap (dequeue to exec start).\n");
-    out.push_str("# TYPE netanvil_dispatch_gap_mean_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_task_delay_mean_nanoseconds Mean time from when the worker took a request until its task ran.\n");
+    out.push_str("# TYPE netanvil_task_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_dispatch_gap_mean_nanoseconds{label} {}\n",
-        s.dispatch_gap_mean_ns
+        "netanvil_task_delay_mean_nanoseconds{label} {}\n",
+        s.task_delay_mean_ns
     ));
 
-    out.push_str("# HELP netanvil_dispatch_gap_max_nanoseconds Max dispatch gap this window.\n");
-    out.push_str("# TYPE netanvil_dispatch_gap_max_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_task_delay_max_nanoseconds Max time from when the worker took a request until its task ran, this window.\n");
+    out.push_str("# TYPE netanvil_task_delay_max_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_dispatch_gap_max_nanoseconds{label} {}\n",
-        s.dispatch_gap_max_ns
+        "netanvil_task_delay_max_nanoseconds{label} {}\n",
+        s.task_delay_max_ns
     ));
 
-    out.push_str("# HELP netanvil_scheduling_delay_mean_nanoseconds Mean total scheduling delay (intended to dispatch).\n");
+    out.push_str("# HELP netanvil_scheduling_delay_mean_nanoseconds Mean total scheduling delay (due to started).\n");
     out.push_str("# TYPE netanvil_scheduling_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
         "netanvil_scheduling_delay_mean_nanoseconds{label} {}\n",
@@ -280,8 +235,22 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
         s.scheduling_delay_max_ns
     ));
 
+    if let Some(lead) = s.handout_lead_mean_ns {
+        out.push_str("# HELP netanvil_handout_lead_mean_nanoseconds Mean time that requests were handed out before they were due (reserve of the timer thread, not a delay).\n");
+        out.push_str("# TYPE netanvil_handout_lead_mean_nanoseconds gauge\n");
+        out.push_str(&format!(
+            "netanvil_handout_lead_mean_nanoseconds{label} {lead}\n"
+        ));
+    }
+
     out.push_str(
-        "# HELP netanvil_rate_achievement Ratio of achieved to target RPS (1.0 = on target).\n",
+        "# HELP netanvil_spin_ratio Part of the workers' time spent polling for a due time (0-1). Spare time, not load.\n",
+    );
+    out.push_str("# TYPE netanvil_spin_ratio gauge\n");
+    out.push_str(&format!("netanvil_spin_ratio{label} {:.4}\n", s.spin_ratio));
+
+    out.push_str(
+        "# HELP netanvil_rate_achievement Completed requests relative to those that were due (1.0 = all, even if late).\n",
     );
     out.push_str("# TYPE netanvil_rate_achievement gauge\n");
     out.push_str(&format!(
@@ -378,24 +347,4 @@ pub fn build_prometheus_body(state: &SharedState) -> String {
     }
 
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn targets_are_checked_for_the_running_protocol() {
-        let accept = |protocol, target: &str| accept_targets(protocol, vec![target.into()]);
-
-        let http = accept(Protocol::Http, "http://example.com/a").await;
-        assert_eq!(http.unwrap().names(), ["http://example.com/a"]);
-        let udp = accept(Protocol::Udp, "udp://localhost:80").await.unwrap();
-        assert_eq!(udp.names(), ["udp://localhost:80"]);
-        assert!(udp.addrs()[0].ip().is_loopback());
-
-        assert!(accept(Protocol::Http, "tcp://127.0.0.1:80").await.is_err());
-        assert!(accept(Protocol::Tcp, "127.0.0.1").await.is_err());
-        assert!(accept_targets(Protocol::Http, vec![]).await.is_err());
-    }
 }

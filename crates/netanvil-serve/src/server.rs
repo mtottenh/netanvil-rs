@@ -8,134 +8,165 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::handler::Handler;
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::Html;
-use axum::routing::{get, on, MethodFilter};
-use axum::Router;
+use axum::routing::{get, on, MethodFilter, MethodRouter};
+use axum::{Json, Router};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tower::ServiceExt;
 
-use crate::guard::{identify, require, sandbox, Guard, Peer};
+use crate::answer::{ApiResponse, Refused};
+use crate::guard::{absent, identify, require, sandbox, Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
-use crate::{identity, listen_for_metrics, Access, Role, Token};
+use crate::{identity, listen_for_metrics, Access, Permission, Port, Token};
 
-/// What a service answers to, and which role a client needs for it.
+/// What a service answers to, and which permission a client needs for it. `S` is
+/// the state of the handlers.
 ///
-/// Routes can only be added with their role, which makes [`list`](Self::list)
-/// complete. `S` is the state of the handlers.
-pub struct Routes<S = ()> {
-    /// For everybody.
-    public: Router<S>,
-    /// Documentation, also for everybody. Its scripts come from elsewhere, so
-    /// they cannot use the service.
-    pages: Router<S>,
-    metrics: Router<S>,
-    /// For everything else, including the fallback.
-    control: Router<S>,
-    list: Vec<Route>,
-}
+/// A route can only be added with a permission, except for [`health`](Self::health)
+/// and [`docs`](Self::docs), which are for everybody:
+///
+/// ```
+/// use axum::http::Method;
+/// use netanvil_serve::{Permission, Routes};
+///
+/// async fn see() -> &'static str {
+///     "a test"
+/// }
+///
+/// Routes::<()>::default().add(Permission::ReadTests, Method::GET, "/see", see);
+/// ```
+///
+/// Without the permission, the same does not compile:
+///
+/// ```compile_fail,E0061
+/// use axum::http::Method;
+/// use netanvil_serve::{Permission, Routes};
+///
+/// async fn see() -> &'static str {
+///     "a test"
+/// }
+///
+/// Routes::<()>::default().add(Method::GET, "/see", see);
+/// ```
+pub struct Routes<S = ()>(Vec<(Route, MethodRouter<S>)>);
 
 /// One entry of [`Routes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub method: Method,
     pub path: &'static str,
-    pub role: Role,
+    /// `None` if it is for everybody.
+    pub permission: Option<Permission>,
 }
 
-impl<S: Clone + Send + Sync + 'static> Default for Routes<S> {
+impl<S> Default for Routes<S> {
     fn default() -> Self {
-        Self {
-            public: Router::new(),
-            pages: Router::new(),
-            metrics: Router::new(),
-            control: Router::new(),
-            list: Vec::new(),
-        }
+        Self(Vec::new())
     }
 }
 
 impl<S: Clone + Send + Sync + 'static> Routes<S> {
-    /// Let clients with `role` use `method` on `path`. `HEAD` comes with `GET`.
+    /// Let clients with this permission use `method` on `path`. `HEAD` comes with
+    /// `GET`.
     ///
-    /// Panics if there is such a route, or if axum does not know the method.
+    /// Panics if there is such a route, if axum does not know the method, and if a
+    /// permission that is only for looking at something would change something.
     pub fn add<T: 'static>(
-        mut self,
-        role: Role,
+        self,
+        permission: Permission,
         method: Method,
         path: &'static str,
         handler: impl Handler<T, S>,
     ) -> Self {
+        assert!(
+            method == Method::GET || !permission.only_reads(),
+            "{permission:?} is not enough for {method} {path}"
+        );
         let filter = MethodFilter::try_from(method.clone()).expect("a usual method");
-        let router = match role {
-            Role::Nobody => &mut self.public,
-            Role::Metrics => &mut self.metrics,
-            Role::Control => &mut self.control,
-        };
-        *router = std::mem::take(router).route(path, on(filter, handler));
-        self.list.push(Route { method, path, role });
-        self
+        self.push(method, path, Some(permission), on(filter, handler))
     }
 
-    /// An HTML page for everybody.
-    pub fn page(mut self, path: &'static str, html: String) -> Self {
+    /// `GET /health`, for everybody. It says that somebody answers, and no more.
+    pub fn health(self) -> Self {
+        let healthy = || std::future::ready(Json(ApiResponse::success()));
+        self.push(Method::GET, "/health", None, get(healthy))
+    }
+
+    /// `GET /docs`, an HTML page for everybody. Its scripts come from elsewhere, so
+    /// they cannot use the service.
+    pub fn docs(self, html: String) -> Self {
         let show = move || std::future::ready(Html(html.clone()));
-        self.pages = self.pages.route(path, get(show));
-        self.list.push(Route {
-            method: Method::GET,
-            path,
-            role: Role::Nobody,
-        });
-        self
+        let page = get(show).layer(from_fn(sandbox));
+        self.push(Method::GET, "/docs", None, page)
     }
 
-    /// The answer to everything else, for clients with the control role.
-    pub fn fallback<T: 'static>(mut self, handler: impl Handler<T, S>) -> Self {
-        self.control = self.control.fallback(handler);
+    fn push(
+        mut self,
+        method: Method,
+        path: &'static str,
+        permission: Option<Permission>,
+        handler: MethodRouter<S>,
+    ) -> Self {
+        let is_same = |(r, _): &(Route, _)| r.method == method && r.path == path;
+        assert!(!self.0.iter().any(is_same), "{method} {path} exists");
+        let route = Route {
+            method,
+            path,
+            permission,
+        };
+        self.0.push((route, handler));
         self
     }
 
     /// Everything that was added.
-    pub fn list(&self) -> &[Route] {
-        &self.list
+    pub fn list(&self) -> Vec<Route> {
+        self.0.iter().map(|(route, _)| route.clone()).collect()
     }
 
-    /// Without what needs another role than that for metrics.
-    fn only_metrics(self) -> Self {
-        let mut list = self.list;
-        list.retain(|route| route.role == Role::Metrics);
-        Self {
-            metrics: self.metrics,
-            list,
-            ..Default::default()
-        }
+    /// Without everything that needs more than the permission to read metrics, and
+    /// without what is for everybody.
+    fn only_metrics(mut self) -> Self {
+        self.0
+            .retain(|(route, _)| route.permission == Some(Permission::ReadMetrics));
+        self
     }
 
     pub fn with_state(self, state: S) -> Routes {
-        Routes {
-            public: self.public.with_state(state.clone()),
-            pages: self.pages.with_state(state.clone()),
-            metrics: self.metrics.with_state(state.clone()),
-            control: self.control.with_state(state),
-            list: self.list,
-        }
+        let with_state = |(route, handler): (_, MethodRouter<S>)| {
+            let handler = handler.with_state(state.clone());
+            (route, handler)
+        };
+        Routes(self.0.into_iter().map(with_state).collect())
     }
 }
 
 impl Routes {
     fn into_router(self, guard: Arc<Guard>) -> Router {
-        let needs = |role| from_fn_with_state((guard.clone(), role), require);
-        self.control
+        let mut router = Router::new();
+        for (route, mut handler) in self.0 {
+            if let Some(needed) = route.permission {
+                let needed = (guard.clone(), needed);
+                handler = handler.route_layer(from_fn_with_state(needed, require));
+            }
+            router = router.route(route.path, handler);
+        }
+        let absent = |status, error: &'static str| {
+            let guard = guard.clone();
+            move |request| absent(guard.clone(), request, Refused::new(status, error))
+        };
+        router
+            .method_not_allowed_fallback(absent(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "this path does not have this method",
+            ))
+            .fallback(absent(StatusCode::NOT_FOUND, "not found"))
             // The guard has its own limit.
             .layer(DefaultBodyLimit::disable())
-            .layer(needs(Role::Control))
-            .merge(self.metrics.layer(needs(Role::Metrics)))
-            .merge(self.pages.layer(from_fn(sandbox)))
-            .merge(self.public)
             .layer(from_fn_with_state(guard.clone(), identify))
     }
 }
@@ -148,10 +179,10 @@ pub struct Service {
 
 impl Service {
     /// See [`Access::listen`].
-    pub fn bind(address: &str, access: Access) -> io::Result<Self> {
+    pub fn bind(port: Port, address: &str, access: Access) -> io::Result<Self> {
         Ok(Self {
             listener: access.listen(address)?,
-            guard: Guard::new(access, Limits::default(), false),
+            guard: Guard::new(port, access, Limits::default()),
         })
     }
 
@@ -165,7 +196,7 @@ impl Service {
         };
         Ok(Self {
             listener: listen_for_metrics(address)?,
-            guard: Guard::new(access, Limits::default(), true),
+            guard: Guard::new(Port::Metrics, access, Limits::default()),
         })
     }
 
@@ -176,7 +207,7 @@ impl Service {
     /// Answer requests. Has to be called in a tokio runtime, and only returns if
     /// it cannot start. A service for metrics has only those among `routes`.
     pub async fn serve(self, routes: Routes) -> io::Result<()> {
-        let routes = match self.guard.only_metrics {
+        let routes = match self.guard.only_metrics() {
             true => routes.only_metrics(),
             false => routes,
         };
@@ -235,10 +266,10 @@ async fn converse(
                 let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
                 let stream = acceptor.accept(stream).await?;
                 peer.sans = Arc::new(identity::sans(stream.get_ref().1));
-                let role = guard.access.role(&peer.sans, None);
-                if role > Role::Nobody {
+                let caller = guard.caller(&peer.sans, None);
+                if !caller.is_nobody() {
                     // If there is no room, the answer to the request says so.
-                    slot.place.prove(role, &guard.limits);
+                    slot.place.prove(caller, &guard.limits);
                 }
                 answer(stream, router, peer, &guard.limits).await
             }
@@ -272,7 +303,7 @@ async fn ask_for_tls(mut stream: tokio::net::TcpStream) -> Ended {
     const PATIENCE: Duration = Duration::from_secs(5);
     let error = "this service only accepts TLS connections: use https and a client certificate \
                  (a leader needs --tls-ca, --tls-cert and --tls-key)";
-    let body = serde_json::json!({"ok": false, "error": error}).to_string();
+    let body = serde_json::to_string(&ApiResponse::error(error))?;
     let answer = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",

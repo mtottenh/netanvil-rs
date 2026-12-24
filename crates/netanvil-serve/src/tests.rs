@@ -5,9 +5,16 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::http::Method;
+use axum::body::Body;
+use axum::http::{Method, Request};
+use axum::middleware::from_fn_with_state;
+use axum::routing::get;
+use axum::Router;
+use tower::ServiceExt;
 
-use crate::{Access, Role, Routes, Service, Token, MAX_BODY_BYTES};
+use crate::guard::{require, Guard};
+use crate::limits::Limits;
+use crate::{Access, Permission, Port, Routes, Service, Token, MAX_BODY_BYTES};
 
 const CONTROL: &str = "Authorization: Bearer example-for-control\r\n";
 const METRICS: &str = "authorization: bearer example-for-metrics\r\n";
@@ -30,23 +37,20 @@ const LONG: usize = 64 << 20;
 
 fn routes() -> Routes {
     let ok = || async { "ok" };
+    let long = || async { "x".repeat(LONG) };
+    let length = |body: String| async move { body.len().to_string() };
+    use Permission::{ControlAnyTest, DriveAgent, ReadMetrics, ReadTests, SubmitTest};
     Routes::default()
-        .add(Role::Nobody, Method::GET, "/health", ok)
-        .page("/docs", "ok".into())
-        .add(Role::Metrics, Method::GET, "/metrics", ok)
-        .add(Role::Metrics, Method::GET, "/metrics/long", || async {
-            "x".repeat(LONG)
-        })
-        .add(
-            Role::Control,
-            Method::POST,
-            "/do",
-            |body: String| async move { body.len().to_string() },
-        )
-        .add(Role::Control, Method::GET, "/see", ok)
+        .health()
+        .docs("ok".into())
+        .add(ReadMetrics, Method::GET, "/metrics", ok)
+        .add(ReadMetrics, Method::GET, "/metrics/long", long)
+        .add(ReadTests, Method::GET, "/see", ok)
+        .add(SubmitTest, Method::POST, "/do", length)
         // The same path for others.
-        .add(Role::Control, Method::PUT, "/metrics", ok)
-        .fallback(|| async { "fallback" })
+        .add(ControlAnyTest, Method::PUT, "/metrics", ok)
+        // Only an agent has such a route.
+        .add(DriveAgent, Method::POST, "/drive", ok)
 }
 
 fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr {
@@ -61,8 +65,12 @@ fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr 
     addr
 }
 
+fn api(access: Access) -> Service {
+    Service::bind(Port::Api, "127.0.0.1:0", access).unwrap()
+}
+
 fn service(access: Access) -> SocketAddr {
-    start(Service::bind("127.0.0.1:0", access).unwrap(), |_| ())
+    start(api(access), |_| ())
 }
 
 /// Send this and return everything that comes back.
@@ -97,20 +105,24 @@ fn status(addr: SocketAddr, request: &str, headers: &str, body: &str) -> u16 {
 }
 
 #[test]
-fn everything_needs_the_role_that_is_not_said_to_need_less() {
+fn everything_needs_its_permission() {
     let addr = service(protected());
     let wrong = "Authorization: Bearer example-for-nothing\r\n";
     let basic = "Authorization: Basic example-for-control\r\n";
-    for (request, nobody, metrics) in [
-        ("GET /health", 200, 200),
-        ("GET /docs", 200, 200),
-        ("GET /metrics", 401, 200),
-        ("HEAD /metrics", 401, 200),
-        ("GET /see", 401, 403),
-        ("POST /do", 401, 403),
-        ("GET /unknown", 401, 403),
-        ("GET /metrics/", 401, 403),
-        ("GET //metrics", 401, 403),
+    for (request, nobody, metrics, control) in [
+        ("GET /health", 200, 200, 200),
+        ("GET /docs", 200, 200, 200),
+        ("GET /metrics", 401, 200, 200),
+        ("HEAD /metrics", 401, 200, 200),
+        ("GET /see", 401, 403, 200),
+        ("POST /do", 401, 403, 200),
+        // Nothing is there, but whoever may do nothing is refused all the same.
+        ("GET /unknown", 401, 404, 404),
+        ("GET /metrics/", 401, 404, 404),
+        ("GET //metrics", 401, 404, 404),
+        ("POST /unknown", 401, 404, 404),
+        ("DELETE /see", 401, 405, 405),
+        ("DELETE /health", 401, 405, 405),
     ] {
         for header in ["", wrong, basic] {
             assert_eq!(
@@ -120,7 +132,7 @@ fn everything_needs_the_role_that_is_not_said_to_need_less() {
             );
         }
         assert_eq!(status(addr, request, METRICS, ""), metrics, "{request}");
-        assert_eq!(status(addr, request, CONTROL, ""), 200, "{request}");
+        assert_eq!(status(addr, request, CONTROL, ""), control, "{request}");
     }
 }
 
@@ -155,14 +167,48 @@ fn a_metrics_service_reads_no_bodies() {
         let started = Instant::now();
         let answer = exchange(addr, &head(headers));
         assert!(answer.contains(" 405 "), "{answer}");
+        assert!(answer.contains("allow: GET, HEAD"), "{answer}");
         let other = head(headers).replace("/metrics", "/other");
         assert!(exchange(addr, &other).contains(" 405 "));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
     // The same for those who can only read metrics of another service.
     let addr = service(protected());
-    let answer = exchange(addr, &head(METRICS));
-    assert!(answer.contains(" 405 "), "{answer}");
+    for (path, status) in [("/metrics", "405"), ("/do", "403"), ("/other", "404")] {
+        let answer = exchange(addr, &head(METRICS).replace("/metrics", path));
+        assert!(answer.contains(&format!(" {status} ")), "{answer}");
+    }
+}
+
+#[test]
+fn a_refusal_says_what_is_missing() {
+    let addr = service(protected());
+    for (headers, reason) in [
+        ("", "a valid token is required"),
+        (METRICS, "this token is only for metrics"),
+    ] {
+        let sent = format!("POST /do HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+        let answer = exchange(addr, &sent);
+        assert!(answer.contains(reason), "{answer}");
+    }
+}
+
+/// A client that is allowed to send something has sent it before it reads the
+/// answer.
+#[test]
+fn a_connection_can_be_used_after_a_wrong_path() {
+    let addr = service(protected());
+    let stream = TcpStream::connect(addr).unwrap();
+    let body = format!("{CONTROL}{JSON}Content-Length: 2\r\n\r\n{{}}");
+    for (request, rest, status) in [
+        ("POST /other", &body, " 404 "),
+        ("DELETE /do", &body, " 405 "),
+        ("GET /see", &format!("{CONTROL}\r\n"), " 200 "),
+    ] {
+        let sent = format!("{request} HTTP/1.1\r\nHost: x\r\n{rest}");
+        let answer = ask(&stream, &sent).unwrap();
+        assert!(answer.contains(status), "{request}: {answer}");
+    }
 }
 
 #[test]
@@ -353,13 +399,75 @@ fn a_chunked_body_is_limited_too() {
     answers.read_exact(&mut answer).unwrap();
     let answer = String::from_utf8_lossy(&answer);
     assert!(answer.contains(" 413 "), "{answer}");
-    drop(writer);
+    // It could send everything.
+    assert!(writer.join().unwrap());
+}
+
+/// Otherwise it would see a broken connection instead.
+#[test]
+fn whoever_sends_too_much_gets_to_know_it() {
+    let addr = service(protected());
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let length = MAX_BODY_BYTES + (1 << 20);
+    let head =
+        format!("POST /do HTTP/1.1\r\nHost: x\r\n{CONTROL}{JSON}Content-Length: {length}\r\n\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    for _ in 0..length >> 20 {
+        stream.write_all(&vec![b' '; 1 << 20]).unwrap();
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains(" 413 "), "{answer}");
+    assert!(answer.contains(r#""ok":false"#), "{answer}");
+}
+
+#[test]
+fn whoever_asks_before_sending_too_much_need_not_send_it() {
+    let addr = service(protected());
+    let post = |length: usize| {
+        let expect = "Expect: 100-continue\r\nConnection: close\r\n";
+        format!(
+            "POST /do HTTP/1.1\r\nHost: x\r\n{CONTROL}{JSON}{expect}Content-Length: {length}\r\n\r\n"
+        )
+    };
+    let refused = exchange(addr, &post(MAX_BODY_BYTES + 1));
+    assert!(refused.starts_with("HTTP/1.1 413 "), "{refused}");
+    // One that is not too large is welcome.
+    let accepted = exchange(addr, &(post(2) + "{}"));
+    assert!(accepted.starts_with("HTTP/1.1 100 "), "{accepted}");
+    assert!(accepted.contains(" 200 "), "{accepted}");
+}
+
+#[test]
+fn a_method_that_a_path_does_not_have_is_refused_like_everything_else() {
+    let addr = service(protected());
+    for (request, allowed) in [
+        ("DELETE /do", "POST"),
+        ("POST /see", "GET,HEAD"),
+        ("POST /health", "GET,HEAD"),
+    ] {
+        let sent = format!("{request} HTTP/1.1\r\nHost: x\r\n{CONTROL}Connection: close\r\n\r\n");
+        let answer = exchange(addr, &sent);
+        assert!(answer.contains(" 405 "), "{answer}");
+        let head = answer.to_lowercase();
+        let allow = format!("\r\nallow: {}\r\n", allowed.to_lowercase());
+        assert!(head.contains(&allow), "{answer}");
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().unwrap().contains("method"), "{body}");
+    }
+    // Whoever may do nothing is refused as anywhere else.
+    assert_eq!(status(addr, "DELETE /do", "", ""), 401);
 }
 
 #[test]
 fn nobody_can_occupy_a_service_without_credentials() {
     let patience = Duration::from_millis(1000);
-    let addr = start(Service::bind("127.0.0.1:0", protected()).unwrap(), |s| {
+    let addr = start(api(protected()), |s| {
         s.guard.limits.unproven = patience;
         s.guard.limits.body = patience;
     });
@@ -426,7 +534,7 @@ fn ask(mut stream: impl Read + Write, request: &str) -> Option<String> {
 
 /// A service with only a few places for connections.
 fn small_service(access: Access) -> SocketAddr {
-    start(Service::bind("127.0.0.1:0", access).unwrap(), |s| {
+    start(api(access), |s| {
         s.guard.limits.unproven_connections = 8;
         s.guard.limits.connections = 2;
     })
@@ -610,10 +718,77 @@ fn unfinished_handshakes_do_not_keep_others_out() {
 }
 
 #[test]
-fn methods_of_a_path_can_need_different_roles() {
+fn methods_of_a_path_can_need_different_permissions() {
     let addr = service(protected());
     let put = |token: &str| status(addr, "PUT /metrics", &format!("{token}{JSON}"), "{}");
     assert_eq!(status(addr, "GET /metrics", METRICS, ""), 200);
     assert_eq!((put(METRICS), put(CONTROL)), (403, 200));
-    assert_eq!(routes().list().len(), 7);
+}
+
+/// The same credentials stand for somebody else there.
+#[test]
+fn control_of_an_agent_is_not_control_of_an_api() {
+    for (port, see, drive) in [(Port::Api, 200, 403), (Port::Agent, 403, 200)] {
+        let service = Service::bind(port, "127.0.0.1:0", protected()).unwrap();
+        let addr = start(service, |_| ());
+        for (request, expected) in [
+            ("GET /see", see),
+            ("POST /do", see),
+            ("POST /drive", drive),
+            ("GET /metrics", 200),
+        ] {
+            let status = status(addr, request, CONTROL, "");
+            assert_eq!(status, expected, "{port:?}: {request}");
+        }
+        assert_eq!(status(addr, "GET /see", METRICS, ""), 403);
+        assert_eq!(status(addr, "POST /drive", METRICS, ""), 403);
+    }
+}
+
+/// Even on a service that everybody may control.
+#[test]
+fn a_request_that_nobody_has_identified_is_refused() {
+    let guard = Guard::new(Port::Api, Access::default(), Limits::default());
+    let needed = (Arc::new(guard), Permission::ReadMetrics);
+    let router = Router::new()
+        .route("/metrics", get(|| async { "ok" }))
+        .route_layer(from_fn_with_state(needed, require));
+    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    let answer = runtime.unwrap().block_on(router.oneshot(request)).unwrap();
+    assert_eq!(answer.status(), 403);
+}
+
+#[test]
+fn a_list_has_every_route() {
+    let list = routes().list();
+    let list: Vec<_> = list
+        .iter()
+        .map(|r| (r.method.as_str(), r.path, r.permission))
+        .collect();
+    use Permission::*;
+    let expected = [
+        ("GET", "/health", None),
+        ("GET", "/docs", None),
+        ("GET", "/metrics", Some(ReadMetrics)),
+        ("GET", "/metrics/long", Some(ReadMetrics)),
+        ("GET", "/see", Some(ReadTests)),
+        ("POST", "/do", Some(SubmitTest)),
+        ("PUT", "/metrics", Some(ControlAnyTest)),
+        ("POST", "/drive", Some(DriveAgent)),
+    ];
+    assert_eq!(list, expected);
+}
+
+#[test]
+#[should_panic(expected = "GET /see exists")]
+fn a_route_can_only_be_added_once() {
+    routes().add(Permission::DriveAgent, Method::GET, "/see", || async {});
+}
+
+/// Whoever may only look must not find a route that does something.
+#[test]
+#[should_panic(expected = "ReadTests is not enough for POST /stop")]
+fn looking_changes_nothing() {
+    routes().add(Permission::ReadTests, Method::POST, "/stop", || async {});
 }

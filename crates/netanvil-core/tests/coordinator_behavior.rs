@@ -525,17 +525,25 @@ fn summary_of(report: MetricsSnapshot) -> String {
 #[test]
 fn the_summary_says_how_many_requests_the_latencies_do_not_include() {
     let mut report = snapshot(1000);
-    let not_included = |summary: &str| {
-        let line = summary.lines().find(|line| line.contains("not included:"));
-        line.map(|line| line.split_whitespace().nth(2).unwrap().to_string())
+    let not_included = |summary: &str| -> Vec<u64> {
+        let lines = summary
+            .lines()
+            .filter(|line| line.contains("not included:"));
+        lines
+            .map(|line| line.split_whitespace().nth(2).unwrap().parse().unwrap())
+            .collect()
     };
-    assert_eq!(not_included(&summary_of(report.clone())), None);
+    assert_eq!(not_included(&summary_of(report.clone())), [0; 0]);
     report.counts.errors = 40;
     report.counts.client_errors = 30;
     report.counts.unanswered = 25;
     report.counts.in_flight_drops = 3;
-    let summary = summary_of(report);
-    assert_eq!(not_included(&summary).unwrap(), "28", "{summary}");
+    report.abandoned_requests = 2;
+    let summary = summary_of(report.clone());
+    // Neither do the service times.
+    assert_eq!(not_included(&summary), [30, 30], "{summary}");
+    let json = serde_json::to_value(result_of(report)).unwrap();
+    assert_eq!(json["unanswered"], 30, "{json}");
 }
 
 #[test]

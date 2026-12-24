@@ -23,21 +23,34 @@ const STOPS_AFTER: Duration = Duration::from_secs(1);
 
 /// Answers each request after 5 ms, but none during the stall.
 fn server(reply: &'static [u8], stall: Duration) -> SocketAddr {
+    server_with(reply, move |since| {
+        let now = since + Duration::from_millis(5);
+        let is_stalled = (STOPS_AFTER..STOPS_AFTER + stall).contains(&now);
+        if is_stalled {
+            STOPS_AFTER + stall - since
+        } else {
+            now - since
+        }
+    })
+}
+
+/// Answers each request after the time that `takes` says for when it arrived, since
+/// the first connection.
+fn server_with(
+    reply: &'static [u8],
+    takes: impl Fn(Duration) -> Duration + Copy + Send + 'static,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut start = None;
         for mut stream in listener.incoming().flatten() {
             stream.set_nodelay(true).unwrap();
-            let stops = *start.get_or_insert_with(Instant::now) + STOPS_AFTER;
+            let start: Instant = *start.get_or_insert_with(Instant::now);
             std::thread::spawn(move || {
                 // Requests are small and arrive in one piece.
                 while let Ok(1..) = stream.read(&mut [0; 4096]) {
-                    std::thread::sleep(Duration::from_millis(5));
-                    let now = Instant::now();
-                    if (stops..stops + stall).contains(&now) {
-                        std::thread::sleep(stops + stall - now);
-                    }
+                    std::thread::sleep(takes(start.elapsed()));
                     if stream.write_all(reply).is_err() {
                         return;
                     }
@@ -189,6 +202,33 @@ fn a_longer_stall_does_not_look_better_over_udp() {
         assert!(result.total_errors <= 20, "{stall:?}: {:?}", result.counts);
         let p99 = result.latency_p99.unwrap();
         assert!(p99 >= stall * 8 / 10, "{stall:?}: {p99:?}");
+    }
+}
+
+/// The first requests take so long that others time out while they wait. They are
+/// too few to leave a percentile without a value, but it is one of the slow ones.
+#[test]
+fn a_slow_start_is_not_hidden_by_requests_that_it_made_time_out() {
+    for protocol in PROTOCOLS {
+        let server = |reply| {
+            let slow = |since: Duration| since < Duration::from_millis(1500);
+            server_with(reply, move |since| {
+                Duration::from_millis(if slow(since) { 700 } else { 5 })
+            })
+        };
+        let result = test_server(protocol, server, Duration::from_secs(1), 10);
+        let counts = result.counts;
+        // As many as this machine made it, and a tenth more would be allowed.
+        let unanswered = result.unanswered as f64 / result.total_requests as f64;
+        let percentile = 100.0 - unanswered * 110.0;
+        let judge = |criterion: String| {
+            let verdict = result.judge(&[criterion.parse().unwrap()]);
+            verdict.criteria[1].clone()
+        };
+        let judged = judge(format!("latency-p{percentile:.2} < 100"));
+        assert!(!judged.met, "{protocol} {judged}: {counts:?}");
+        assert!(judged.actual.is_some(), "{protocol} {judged}: {counts:?}");
+        assert_eq!(judged.unanswered, Some(result.unanswered), "{protocol}");
     }
 }
 

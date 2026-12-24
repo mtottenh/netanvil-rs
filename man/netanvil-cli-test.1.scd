@@ -163,6 +163,9 @@ The following rate-mode flags are documented in full in
 	- requests not sent at the limit of *--max-in-flight*
 	  (_dropped-requests_)
 
+	The report has their number as _not included_ in the latencies, JSON as
+	_unanswered_.
+
 	These have failed, but do not count as slow, nor for the percentages above:
 
 	- requests that the target turned down, with an error or by refusing the

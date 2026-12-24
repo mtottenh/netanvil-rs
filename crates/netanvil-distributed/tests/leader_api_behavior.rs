@@ -342,6 +342,9 @@ fn cancel_queued_test() {
     // Verify status updated.
     let (_, info) = get(&addr, &format!("/tests/{test_id}"));
     assert_eq!(info["status"], "cancelled");
+    let (status, resp) = delete(&addr, &format!("/tests/{test_id}"));
+    assert_eq!(status, 409);
+    assert_eq!(resp["error"], "test already cancelled");
 }
 
 #[test]

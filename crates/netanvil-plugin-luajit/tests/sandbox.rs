@@ -1159,7 +1159,7 @@ mod lua54 {
             for i = 1, 1000 do setmetatable({}, mt) end
             mt.__gc = function() while true do end end
             collectgarbage()
-            function generate() return { url = 'http://a/' } end";
+            function generate() return { url = 'http://t/x' } end";
         assert_eq!(url(&mut load(late).unwrap()).unwrap(), "x");
         assert_eq!(eval("coroutine.close"), "nil");
     }

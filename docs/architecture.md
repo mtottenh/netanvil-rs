@@ -817,14 +817,14 @@ knows some of them, and refuses the others even if the same CA has signed them:
 | `leader-server` | `server.crt` | `operator`, `signal`, `metrics` |
 | `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `signal`, `metrics` |
 
-So an operator cannot use agents directly, where nothing would record it, and the
-certificate of a leader is no use at the API of a leader. `Kind::permissions` in
-`netanvil-serve` has the only list of who may do what, and no other code asks who a
-client is. The code also has `viewer` and `submitter`, which no service knows yet and
-which nobody can get. Each service can list its routes. Tests compare all this with
-tables that are written by hand, and try every route of every port with every kind of
-certificate. On a path that does not exist, or with a method that it does not have,
-whoever may do nothing is refused like everywhere else, and all others are told so.
+So an operator can only use agents through a leader, and the certificate of a leader
+is no use at the API of a leader. `Kind::permissions` in `netanvil-serve` has the only
+list of who may do what, and no other code asks who a client is. The code also has
+`viewer` and `submitter`, which no service knows yet and which nobody can get. Each
+service can list its routes. Tests compare all this with tables that are written by
+hand, and try every route of every port with every kind of certificate. On a path that
+does not exist, or with a method that it does not have, whoever may do nothing is
+refused like everywhere else, and all others are told so.
 
 **What a certificate says.** Kind and name are in a mark, a URI like
 `netanvil:leader:leader1` among the alternative names. `Mark` in `netanvil-serve` is

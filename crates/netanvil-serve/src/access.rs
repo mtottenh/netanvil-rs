@@ -23,7 +23,7 @@ impl Port {
     /// CA has signed them.
     const fn kinds(self) -> &'static [Kind] {
         match self {
-            // Everybody else goes through a leader, which records it.
+            // Everybody else goes through a leader.
             Self::Agent => &[Kind::Leader, Kind::Metrics],
             // A viewer would see the credentials in a test, and a submitter could
             // stop the tests of others. So neither of them counts.
@@ -99,7 +99,7 @@ impl Rules {
         let kinds = self.port.kinds().iter().filter(may);
         let kinds: Vec<_> = kinds.map(|kind| kind.as_str()).collect();
         let advice = match kinds[..] {
-            // That records what they do.
+            // Nobody should ask for the certificate of a leader to do its work by hand.
             _ if kinds.contains(&Kind::Leader.as_str()) => {
                 "People use agents through a leader".into()
             }

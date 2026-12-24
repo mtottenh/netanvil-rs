@@ -56,7 +56,7 @@ impl Kind {
             Self::Viewer => &[ReadMetrics, ReadTests],
             Self::Signal => &[PushSignal],
             Self::Submitter => &[ReadMetrics, ReadTests, SubmitTest],
-            // Not `DriveAgent`: behind the back of a leader nothing would be recorded.
+            // Not `DriveAgent`: people use agents through a leader.
             Self::Operator => &[
                 ReadMetrics,
                 ReadTests,

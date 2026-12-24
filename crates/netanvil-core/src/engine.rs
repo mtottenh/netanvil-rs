@@ -406,6 +406,8 @@ struct Plan {
     warmup: Duration,
     /// Per worker, `None` = unlimited.
     in_flight_limit: Option<usize>,
+    /// Whether workers that have a CPU of their own may spin.
+    spin: bool,
 }
 
 impl Drop for Plan {
@@ -440,6 +442,9 @@ impl Plan {
             drain_timeout: config.effective_drain_timeout(),
             warmup: planned_warmup(config)?,
             in_flight_limit,
+            // The kernel stops all threads if they use more than the quota.
+            spin: config.spin
+                && crate::isolation::cpu_quota().is_none_or(|cpus| cpus > num_workers),
         })
     }
 
@@ -622,18 +627,19 @@ where
             metrics_interval: plan.metrics_interval,
             drain_timeout: plan.drain_timeout,
             permit: permit.cloned(),
+            spin: plan.spin && cpu.is_some(),
+            ready_tx: Some(events_tx.clone()),
         };
         let pipeline = pipeline.clone();
         let cpus = plan.cpus.clone();
         let in_flight_limit = plan.in_flight_limit;
-        let ready_tx = events_tx.clone();
         let thread = spawn_reporting(
             format!("netanvil-io-{core_id}"),
             events_tx.clone(),
             move || {
                 let _cpus = cpus;
                 prepare_worker_thread(core_id, cpu);
-                run_worker(&pipeline, worker, in_flight_limit, ready_tx)
+                run_worker(&pipeline, worker, in_flight_limit)
             },
         )
         // Workers started earlier exit by themselves: dropping `links` closes
@@ -664,11 +670,40 @@ fn prepare_worker_thread(core_id: usize, cpu: Option<CpuId>) {
         None => tracing::warn!(core_id, "not enough free CPUs, not pinning I/O worker"),
     }
 
+    #[cfg(target_os = "linux")]
+    if leave_real_time() {
+        tracing::info!(
+            core_id,
+            "I/O worker: not using the real-time priority that this process was started with"
+        );
+    }
     // Elevate I/O worker priority (nice -10)
     #[cfg(target_os = "linux")]
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) } != 0 {
         tracing::debug!(core_id, "I/O worker: nice -10 failed (not privileged)");
     }
+}
+
+/// Give up a real-time priority that this thread has inherited, for example from
+/// `chrt`. Returns whether it had one.
+///
+/// A thread that is busy all the time must not have one: the kernel stops it for
+/// about 50 ms of each second, all at once. A worker at its limit is, and it cannot
+/// take [`Breaks`] without delaying all its requests and responses.
+#[cfg(target_os = "linux")]
+fn leave_real_time() -> bool {
+    // SAFETY: only reads the policy of this thread.
+    let policy = unsafe { libc::sched_getscheduler(0) } & !libc::SCHED_RESET_ON_FORK;
+    if policy != libc::SCHED_FIFO && policy != libc::SCHED_RR {
+        return false;
+    }
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: `param` is valid. No privilege is needed for less priority.
+    if unsafe { libc::sched_setscheduler(0, libc::SCHED_OTHER, &param) } != 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::warn!("cannot give up real-time priority: {e}");
+    }
+    true
 }
 
 /// Create a runtime with these options, or without them if the kernel does not
@@ -702,7 +737,6 @@ fn run_worker<E, F>(
     pipeline: &Pipeline<E, F>,
     worker: IoWorkerConfig,
     in_flight_limit: Option<usize>,
-    ready_tx: flume::Sender<ThreadEvent>,
 ) -> std::result::Result<(), String>
 where
     E: RequestExecutor + 'static,
@@ -752,9 +786,6 @@ where
             Some(factory) => Rc::from(factory(core_id)),
             None => Rc::new(NoopEventRecorder),
         };
-
-        let _ = ready_tx.send(ThreadEvent::Ready);
-        drop(ready_tx);
 
         io_worker_loop(
             worker,
@@ -917,6 +948,8 @@ fn prioritize_timer(share: Option<f64>, set_real_time: impl FnOnce() -> bool) ->
         tracing::info!(share, "timer thread: SCHED_FIFO priority 50");
         return Breaks::with_awake_share(share);
     }
+    // Without breaks, an inherited one is no good either.
+    leave_real_time();
     // SAFETY: only sets the priority of this thread.
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) } == 0 {
         tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
@@ -963,6 +996,42 @@ mod tests {
         };
         let (is_real_time, takes_breaks) = std::thread::spawn(run).join().unwrap();
         assert_eq!(is_real_time, takes_breaks);
+    }
+
+    /// Such as from `chrt`. The kernel would stop them when they are busy.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn threads_without_breaks_do_not_inherit_real_time_priority() {
+        // SAFETY: `param` is valid, and only this thread is affected.
+        let set = |policy, sched_priority| unsafe {
+            let param = libc::sched_param { sched_priority };
+            libc::sched_setscheduler(0, policy, &param) == 0
+        };
+        // SAFETY: only asks for the policy of this thread.
+        let policy = || unsafe { libc::sched_getscheduler(0) };
+        let prepare: [fn(); 2] = [
+            || prepare_worker_thread(0, None),
+            || {
+                prioritize_timer(None, || true);
+            },
+        ];
+        for prepare in prepare {
+            for inherited in [libc::SCHED_FIFO, libc::SCHED_RR] {
+                let run = move || {
+                    if !set(inherited, 1) {
+                        eprintln!("no right to use real-time priority, not tested");
+                        return;
+                    }
+                    let inner = std::thread::spawn(move || {
+                        assert_eq!(policy(), inherited);
+                        prepare();
+                        assert_eq!(policy(), libc::SCHED_OTHER);
+                    });
+                    inner.join().unwrap();
+                };
+                std::thread::spawn(run).join().unwrap();
+            }
+        }
     }
 
     #[test]

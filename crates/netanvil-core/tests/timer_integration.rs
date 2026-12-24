@@ -239,7 +239,7 @@ fn timer_plus_workers_stop_command() {
     // Stop after 500ms
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
-        let _ = cmd_tx.send(TimerCommand::Stop);
+        let _ = cmd_tx.send(TimerCommand::Stop { at: Instant::now() });
     });
 
     let before = Instant::now();

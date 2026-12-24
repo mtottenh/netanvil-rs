@@ -11,7 +11,7 @@ use std::time::Duration;
 use netanvil_agent::AgentServer;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
-use netanvil_serve::{Access, Service};
+use netanvil_serve::{Access, Port, Service};
 use netanvil_test_servers::recording;
 
 /// A leader that accepts tests but does not run them.
@@ -54,7 +54,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         leader_metrics: LeaderMetricsState::new(),
     });
 
-    let service = Service::bind("127.0.0.1:0", Access::default()).unwrap();
+    let service = Service::bind(Port::Api, "127.0.0.1:0", Access::default()).unwrap();
     let addr = service.local_addr().unwrap().to_string();
     let server_state = state.clone();
     std::thread::spawn(move || {

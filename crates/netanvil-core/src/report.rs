@@ -191,21 +191,21 @@ impl fmt::Display for Report<'_> {
             }
             writeln!(
                 f,
-                "    Timer lag:     {:>10} mean, {} max",
-                format_ns(s.timer_lag_mean_ns),
-                format_ns(s.timer_lag_max_ns)
+                "    Timer delay:   {:>10} mean, {} max",
+                format_ns(s.timer_delay_mean_ns),
+                format_ns(s.timer_delay_max_ns)
             )?;
             writeln!(
                 f,
-                "    Chan transit:  {:>10} mean, {} max",
-                format_ns(s.channel_transit_mean_ns),
-                format_ns(s.channel_transit_max_ns)
+                "    Worker delay:  {:>10} mean, {} max",
+                format_ns(s.worker_delay_mean_ns),
+                format_ns(s.worker_delay_max_ns)
             )?;
             writeln!(
                 f,
-                "    Dispatch gap:  {:>10} mean, {} max",
-                format_ns(s.dispatch_gap_mean_ns),
-                format_ns(s.dispatch_gap_max_ns)
+                "    Task delay:    {:>10} mean, {} max",
+                format_ns(s.task_delay_mean_ns),
+                format_ns(s.task_delay_max_ns)
             )?;
             writeln!(
                 f,

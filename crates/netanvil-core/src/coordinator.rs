@@ -72,8 +72,8 @@ pub struct Coordinator {
     /// Commands from outside (API server, distributed leader), carried out each
     /// tick.
     external_command_rx: Option<flume::Receiver<WorkerCommand>>,
-    /// Set to true when an external Stop command is received.
-    stopped: bool,
+    /// When an external Stop command was carried out.
+    stopped: Option<Instant>,
 }
 
 /// The number of dispatched requests whose outcome a snapshot reports.
@@ -132,7 +132,7 @@ impl Coordinator {
             on_window: None,
             on_drain: None,
             external_command_rx: None,
-            stopped: false,
+            stopped: None,
         }
     }
 
@@ -160,10 +160,11 @@ impl Coordinator {
     }
 
     /// Exclude requests scheduled during the first `d` from the results.
-    /// Must match what the workers were told.
+    /// Must match what the workers were told, and come before the timer starts.
     pub fn warmup_duration(&mut self, d: Duration) {
         self.measure_from = self.start_time + d;
         self.saturation.measure_from(self.measure_from);
+        self.timer_handle.stats.measure_from(self.measure_from);
     }
 
     /// Set a callback that receives live progress updates each tick.
@@ -269,16 +270,17 @@ impl Coordinator {
                 || self.limits.reached(&self.total_aggregate.counts())
             {
                 // Too late to have cut anything off.
-                self.stopped = false;
+                self.stopped = None;
                 break;
             }
-            if self.stopped {
+            if self.stopped.is_some() {
                 break;
             }
         }
 
         // Rates refer to the time during which measured requests were sent.
-        let stopped_at = Instant::now();
+        // After a stop command, the timer has not sent any since it was handled.
+        let stopped_at = self.stopped.unwrap_or_else(Instant::now);
         tracing::info!(
             elapsed_secs = format!("{:.1}", self.sending_time(stopped_at).as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
@@ -287,7 +289,10 @@ impl Coordinator {
             "test completed, waiting for outstanding requests"
         );
 
-        let _ = self.timer_handle.command_tx.send(TimerCommand::Stop);
+        let _ = self
+            .timer_handle
+            .command_tx
+            .send(TimerCommand::Stop { at: stopped_at });
         if let Some(callback) = self.on_drain.take() {
             callback();
         }
@@ -324,7 +329,14 @@ impl Coordinator {
         let measured_time = self.sending_time(stopped_at).saturating_sub(warmup);
         let incomplete = self.what_is_missing();
         let total = &self.total_aggregate;
-        let mut result = TestResult::new(total, measured_time, saturation, stuck, incomplete);
+        let mut result = TestResult::new(
+            total,
+            measured_time,
+            self.io_workers.len(),
+            saturation,
+            stuck,
+            incomplete,
+        );
         let last_sent = total.last_start().unwrap_or(self.measure_from);
         result.last_sent = last_sent.saturating_duration_since(self.measure_from);
         result.rate_warnings = self.control.warnings();
@@ -353,7 +365,7 @@ impl Coordinator {
 
     fn what_is_missing(&mut self) -> Option<String> {
         let mut missing = Vec::new();
-        if self.stopped {
+        if self.stopped.is_some() {
             missing.push("the test was stopped before its end".into());
         }
         let stuck = self.threads.running();
@@ -391,7 +403,7 @@ impl Coordinator {
             match self.threads.sleep_until(wake_at, commands)? {
                 Some(Ok(command)) => {
                     self.handle_external_command(command);
-                    if self.stopped {
+                    if self.stopped.is_some() {
                         return Ok(false);
                     }
                 }
@@ -402,7 +414,7 @@ impl Coordinator {
             let now = Instant::now();
             if !self.warmup_ended && self.measure_from <= now {
                 self.warmup_ended = true;
-                self.saturation.end_warmup(&self.timer_handle.stats);
+                self.saturation.end_warmup();
             }
             if now >= deadline {
                 return Ok(false);
@@ -529,14 +541,14 @@ impl Coordinator {
             WorkerCommand::UpdateTargets(targets) => TimerCommand::UpdateTargets(targets),
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
-                self.stopped = true;
+                let at = *self.stopped.get_or_insert_with(Instant::now);
                 for worker in &self.io_workers {
-                    let _ = worker.control_tx.send(WorkerControl::AbandonQueued);
+                    let _ = worker.control_tx.send(WorkerControl::AbandonLate);
                 }
-                TimerCommand::Stop
+                TimerCommand::Stop { at }
             }
             WorkerCommand::StopNow => {
-                self.stopped = true;
+                self.stopped.get_or_insert_with(Instant::now);
                 self.drain_timeout = Duration::ZERO;
                 abort(&self.timer_handle, &self.io_workers);
                 return;

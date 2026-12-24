@@ -100,6 +100,11 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	agent. Default: _0_. Which CPUs they are is up to each agent, see
 	*--cpu-layout* in *netanvil-cli-agent*(1).
 
+*--no-spin*
+	Workers never poll while waiting for the next request. Saves CPU time, but
+	requests start later, by the time it takes a worker to wake up. When to use
+	it: see *netanvil-cli-test*(1).
+
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 

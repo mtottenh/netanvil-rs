@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::WorkerCommand;
 use netanvil_proto::*;
-use netanvil_serve::{ApiResponse, JsonBody, Refused, Role, Routes};
+use netanvil_serve::{ApiResponse, JsonBody, Permission, Refused, Routes};
 use netanvil_types::target::Targets;
 use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
 use serde_json::Value;
@@ -90,28 +90,40 @@ pub fn is_ending() -> Refused {
 )]
 pub struct ControlApiDoc;
 
+/// What a client needs for the control API of a test. Metrics need
+/// [`Permission::ReadMetrics`] everywhere.
+#[derive(Debug, Clone, Copy)]
+pub struct Needed {
+    /// For everything else that only looks at the test.
+    pub look: Permission,
+    pub signal: Permission,
+    /// For all other changes, and to end the test.
+    pub change: Permission,
+}
+
 /// The routes of the control API.
 #[allow(deprecated)] // `PUT /rate` still works.
-pub fn routes<C: Controls>() -> Routes<C> {
-    use Role::{Control, Metrics};
+pub fn routes<C: Controls>(needed: Needed) -> Routes<C> {
+    let metrics = Permission::ReadMetrics;
     let prometheus = get_metrics_prometheus::<C>;
+    let Needed {
+        look,
+        signal,
+        change,
+    } = needed;
     Routes::default()
-        // Reading metrics.
-        .add(Metrics, Method::GET, "/metrics", get_metrics::<C>)
-        .add(Metrics, Method::GET, "/metrics/prometheus", prometheus)
-        // Reading everything else.
-        .add(Control, Method::GET, "/status", get_status::<C>)
-        .add(Control, Method::GET, "/controller", get_controller::<C>)
-        // Signals.
-        .add(Control, Method::PUT, "/signal", put_signal::<C>)
-        // Changing the test.
-        .add(Control, Method::PUT, "/rate", put_rate::<C>)
-        .add(Control, Method::PUT, "/hold", put_hold::<C>)
-        .add(Control, Method::DELETE, "/hold", delete_hold::<C>)
-        .add(Control, Method::PUT, "/controller", put_controller::<C>)
-        .add(Control, Method::PUT, "/targets", put_targets::<C>)
-        .add(Control, Method::PUT, "/headers", put_headers::<C>)
-        .add(Control, Method::POST, "/stop", post_stop::<C>)
+        .add(metrics, Method::GET, "/metrics", get_metrics::<C>)
+        .add(metrics, Method::GET, "/metrics/prometheus", prometheus)
+        .add(look, Method::GET, "/status", get_status::<C>)
+        .add(look, Method::GET, "/controller", get_controller::<C>)
+        .add(signal, Method::PUT, "/signal", put_signal::<C>)
+        .add(change, Method::PUT, "/rate", put_rate::<C>)
+        .add(change, Method::PUT, "/hold", put_hold::<C>)
+        .add(change, Method::DELETE, "/hold", delete_hold::<C>)
+        .add(change, Method::PUT, "/controller", put_controller::<C>)
+        .add(change, Method::PUT, "/targets", put_targets::<C>)
+        .add(change, Method::PUT, "/headers", put_headers::<C>)
+        .add(change, Method::POST, "/stop", post_stop::<C>)
 }
 
 type Answer<T> = Result<Json<T>, Refused>;

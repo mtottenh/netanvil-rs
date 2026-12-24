@@ -81,7 +81,3 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
         }
     }
 }
-
-pub(crate) async fn not_found() -> Refused {
-    Refused::not_found("not found")
-}

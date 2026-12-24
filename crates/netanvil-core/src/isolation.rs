@@ -31,6 +31,14 @@ pub(crate) fn is_shielded() -> bool {
     !SHIELDED.lock().unwrap().is_empty()
 }
 
+/// How many CPUs this process may use at the same time because of a control
+/// group, rounded down. `None` if that is not fewer than the calling thread's
+/// affinity allows.
+pub(crate) fn cpu_quota() -> Option<usize> {
+    let usable = std::thread::available_parallelism().ok()?.get();
+    (usable < affinity(Thread::Current).ok()?.len()).then_some(usable)
+}
+
 /// Restores the calling thread's CPU affinity when dropped.
 ///
 /// The engine runs its coordinator on the thread that called it, which must

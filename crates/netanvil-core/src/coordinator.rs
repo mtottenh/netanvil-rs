@@ -316,12 +316,11 @@ impl Coordinator {
         }
         self.collect();
         let stats = &self.timer_handle.stats;
-        if stuck > 0 {
-            // They do not report what they abandon.
-            let dispatched = stats.dispatched.load(Ordering::Relaxed);
-            let unreported = dispatched.saturating_sub(self.reported_requests);
-            self.total_aggregate.add_abandoned(unreported);
-        }
+        // Threads that are stuck do not report what they abandon. After an immediate
+        // stop, a worker can also end before the timer thread sends its last requests.
+        let dispatched = stats.dispatched.load(Ordering::Relaxed);
+        let unreported = dispatched.saturating_sub(self.reported_requests);
+        self.total_aggregate.add_abandoned(unreported);
         let total = &self.total_aggregate;
         let saturation = self.saturation.finish(total, stats, stuck > 0);
         // Only now have the workers reported all starts.

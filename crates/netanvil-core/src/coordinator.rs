@@ -500,21 +500,13 @@ impl Coordinator {
     }
 
     pub(crate) fn handle_external_command(&mut self, command: WorkerCommand) {
-        if let WorkerCommand::UpdateRate(rps) | WorkerCommand::Hold(HoldCommand::Hold(rps)) =
-            command
-        {
+        if let WorkerCommand::Hold(HoldCommand::Hold(rps)) = command {
             if !is_valid_rate(rps) {
                 tracing::warn!(rps, "ignoring command with invalid request rate");
                 return;
             }
         }
         let forward = match command {
-            WorkerCommand::UpdateRate(rps) => {
-                // Deprecated: translate to hold semantics.
-                tracing::warn!(rps, "UpdateRate is deprecated, use Hold instead");
-                self.control.hold(HoldCommand::Hold(rps));
-                return;
-            }
             WorkerCommand::Hold(command) => {
                 self.control.hold(command);
                 return;

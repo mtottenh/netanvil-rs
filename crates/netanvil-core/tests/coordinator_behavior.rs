@@ -269,7 +269,6 @@ fn invalid_external_rates_are_ignored() {
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
     for rps in [f64::NAN, f64::INFINITY, -1.0] {
-        tx.send(WorkerCommand::UpdateRate(rps)).unwrap();
         tx.send(WorkerCommand::Hold(HoldCommand::Hold(rps)))
             .unwrap();
     }

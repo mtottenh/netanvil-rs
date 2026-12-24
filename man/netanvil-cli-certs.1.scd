@@ -248,7 +248,11 @@ A certificate for a leader that is only needed today:
 
 	netanvil-cli certs sign ann.csr --as leader --name ann --for 12h
 
-Go on with a CA of _scripts/gen-certs.sh_ that has signed nothing else:
+Go on with a CA of _scripts/gen-certs.sh_. The first command has to say "TLS Web
+Server Authentication" for each certificate of an agent, and nothing else.
+Otherwise, create a new CA:
+
+	openssl x509 -noout -ext extendedKeyUsage -in certs/agent-10.0.0.2.crt
 
 	netanvil-cli certs init --ca certs
 

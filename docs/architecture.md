@@ -677,10 +677,11 @@ counts for them is described above.
 `init --ca` goes on with a CA from elsewhere. What that has signed before stays
 valid, and nothing here knows about it: agents without `--trusted-san` obey
 everybody who has a certificate of this CA that is not for servers only. The command
-says so, and recommends a new CA unless the old one has only signed for agents and
-leaders. It refuses a CA that `init` has made, because its list of revoked
-certificates and the copies of all signed ones would be missing in the new
-directory.
+says so, and recommends a new CA unless the old one has only signed for leaders and
+for agents, and the certificates of the agents say that they are for servers.
+`openssl x509 -noout -ext extendedKeyUsage -in agent.crt` shows it. `init --ca`
+refuses a CA that `init` has made, because its list of revoked certificates and the
+copies of all signed ones would be missing in the new directory.
 
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what

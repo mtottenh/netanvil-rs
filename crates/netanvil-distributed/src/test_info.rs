@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use netanvil_serve::{Permission, Who};
+use netanvil_serve::{timestamp, Permission, Who};
 pub use netanvil_types::spec::*;
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
@@ -21,19 +21,10 @@ impl TestId {
     /// Generate a new test ID from the current wall-clock time. Two IDs from the
     /// same second can be equal.
     pub fn generate() -> Self {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = now.as_secs();
-
-        // Convert to UTC date/time components (no chrono dependency).
-        let (y, m, d, hh, mm, ss) = secs_to_utc(secs);
+        let now = timestamp(SystemTime::now());
+        let now = now.replace(['-', ':', 'Z'], "").replace('T', "-");
         let random = netanvil_proto::cluster::random_id();
-
-        Self(format!(
-            "t-{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{}",
-            &random[..4]
-        ))
+        Self(format!("t-{now}-{}", &random[..4]))
     }
 }
 
@@ -41,49 +32,6 @@ impl std::fmt::Display for TestId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
-}
-
-/// Convert unix timestamp to (year, month, day, hour, minute, second) in UTC.
-fn secs_to_utc(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
-    let ss = secs % 60;
-    let total_mins = secs / 60;
-    let mm = total_mins % 60;
-    let total_hours = total_mins / 60;
-    let hh = total_hours % 24;
-    let mut days = total_hours / 24;
-
-    // Compute year from days since epoch (1970-01-01).
-    let mut year = 1970u64;
-    loop {
-        let days_in_year = if is_leap(year) { 366 } else { 365 };
-        if days < days_in_year {
-            break;
-        }
-        days -= days_in_year;
-        year += 1;
-    }
-
-    // Compute month and day.
-    let leap = is_leap(year);
-    let month_days: [u64; 12] = if leap {
-        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    } else {
-        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    };
-    let mut month = 1u64;
-    for &md in &month_days {
-        if days < md {
-            break;
-        }
-        days -= md;
-        month += 1;
-    }
-
-    (year, month, days + 1, hh, mm, ss)
-}
-
-fn is_leap(y: u64) -> bool {
-    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +140,7 @@ impl TestInfo {
         Self {
             id,
             status: TestStatus::Queued,
-            created_at: format_timestamp(SystemTime::now()),
+            created_at: timestamp(SystemTime::now()),
             started_at: None,
             completed_at: None,
             config_summary,
@@ -218,7 +166,7 @@ impl TestInfo {
     pub(crate) fn changed(&mut self, by: &Who, what: &str) {
         if self.changes.len() < Self::KEPT_CHANGES {
             self.changes.push(Change {
-                at: format_timestamp(SystemTime::now()),
+                at: timestamp(SystemTime::now()),
                 by: by.clone(),
                 what: what.chars().take(LONGEST_CHANGE).collect(),
             });
@@ -237,45 +185,22 @@ impl TestInfo {
     }
 }
 
-/// ISO 8601 timestamp from SystemTime (no chrono dependency).
-pub fn format_timestamp(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let (y, mo, d, h, mi, s) = secs_to_utc(secs);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
     fn test_id_format() {
-        let id = TestId::generate();
-        assert!(id.0.starts_with("t-"), "got: {}", id.0);
-        assert_eq!(id.0.len(), 22, "got: {}", id.0); // t-YYYYMMDD-HHMMSS-XXXX
-    }
-
-    #[test]
-    fn test_format_timestamp() {
-        // 2026-01-01T00:00:00Z = 1767225600
-        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1767225600);
-        assert_eq!(format_timestamp(t), "2026-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn test_secs_to_utc_epoch() {
-        assert_eq!(secs_to_utc(0), (1970, 1, 1, 0, 0, 0));
-    }
-
-    #[test]
-    fn test_secs_to_utc_known_date() {
-        // 2024-02-29T12:30:45Z (leap year) = 1709209845
-        let (y, m, d, h, mi, s) = secs_to_utc(1709209845);
-        assert_eq!((y, m, d, h, mi, s), (2024, 2, 29, 12, 30, 45));
+        let TestId(id) = TestId::generate();
+        let form: String = id
+            .chars()
+            .take(18)
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(
+            (form.as_str(), id.len()),
+            ("t-00000000-000000-", 22),
+            "{id}"
+        );
     }
 }

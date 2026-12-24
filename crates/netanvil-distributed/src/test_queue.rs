@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
-use netanvil_serve::{Caller, Credentials, Permission, Refused, Who};
+use netanvil_serve::{timestamp, Caller, Credentials, Permission, Refused, Who};
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
@@ -22,7 +22,7 @@ use crate::coordinator::{
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
 use crate::signal::HttpSignalPoller;
-use crate::test_info::{format_timestamp, plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
 
 /// Shared state for the test queue, accessible from the HTTP server
 /// and the scheduler.
@@ -176,7 +176,7 @@ impl TestQueue {
             };
             tracing::warn!(test_id = %info.id, "the test has failed: {error}");
             entry.info.status = TestStatus::Failed;
-            entry.info.completed_at = Some(format_timestamp(SystemTime::now()));
+            entry.info.completed_at = Some(timestamp(SystemTime::now()));
             entry.info.error = Some(error);
             entry.info.not_stored = save_final(&mut store, &entry).err().map(|e| e.why);
             if entry.info.not_stored.is_some() {
@@ -517,7 +517,7 @@ impl TestQueue {
                 return;
             };
             entry.info.status = TestStatus::Running;
-            entry.info.started_at = Some(format_timestamp(SystemTime::now()));
+            entry.info.started_at = Some(timestamp(SystemTime::now()));
             // Before anything happens: after a crash, this test must not be
             // mistaken for one that can still be run.
             if let Some(Err(e)) = entry.stored(None).map(|s| inner.store.save(&s)) {
@@ -712,7 +712,7 @@ impl QueueInner {
             (None, None) => tracing::info!(test_id = %info.id, %status, "test ended"),
         }
         info.status = status;
-        info.completed_at = Some(format_timestamp(SystemTime::now()));
+        info.completed_at = Some(timestamp(SystemTime::now()));
         info.error = error;
         let stored = match entry.stored(result.clone()) {
             Some(stored) => match save_final(&mut self.store, &stored) {

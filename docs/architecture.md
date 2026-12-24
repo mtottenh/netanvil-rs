@@ -1465,7 +1465,7 @@ by a single crate: a second one that wants it has to add a row.
 | `rustls` | `http`, `serve`, `certs`, `distributed`, `cli` |
 | `x509-parser` | `serve`, `certs` |
 | `ring` | `certs`, `login`, `distributed` |
-| `time` | `certs`, `login` |
+| `time` | `serve`, `certs`, `login` |
 | `tokio-rustls` | `serve` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 

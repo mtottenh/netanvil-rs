@@ -14,6 +14,7 @@
 //!   cannot be added.
 //! - [`Kind::permissions`] is the only list of who may do what.
 //! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
+//! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits.
 //! - [`Credentials`] is the counterpart of [`Access`] for those who use a service.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
@@ -23,6 +24,7 @@
 
 mod access;
 mod answer;
+mod audit;
 mod guard;
 mod health;
 mod limits;
@@ -34,6 +36,7 @@ mod tests;
 
 pub use access::{is_loopback, Access, Caller, Credentials, Port, Who};
 pub use answer::{ApiResponse, JsonBody, Refused};
+pub use audit::{timestamp, AboutTest, Audit};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;
 pub use mark::{Kind, Mark, Name, Serial, Usage};

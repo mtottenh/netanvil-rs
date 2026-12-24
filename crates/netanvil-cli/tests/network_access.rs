@@ -72,6 +72,16 @@ impl Running {
         self.log.lock().unwrap().clone()
     }
 
+    /// Wait until the log contains this.
+    fn says(&self, expected: &str) {
+        let started = Instant::now();
+        while !self.log().contains(expected) {
+            let log = self.log();
+            assert!(started.elapsed() < Duration::from_secs(30), "{log}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Where a service listens, once the log says so.
     fn addr(&self, service: &str) -> String {
         let started = Instant::now();
@@ -912,6 +922,31 @@ fn nobody_else_can_talk_to_any_port() {
     }
 }
 
+/// With or without the certificate of somebody who is known elsewhere.
+#[test]
+fn the_log_of_an_agent_says_whom_it_has_refused() {
+    let agent = Running::start(&mut command(&AGENT));
+    let info = url(&agent.addr("agent"), "/info");
+    let answer = client(Kind::Operator).get(&info).send().unwrap();
+    assert_eq!(answer.status().as_u16(), 403);
+    let ca = std::fs::read(machine().dir().trusted()).unwrap();
+    let ca = reqwest::Certificate::from_pem(&ca).unwrap();
+    let nobody = Client::builder().no_proxy().add_root_certificate(ca);
+    nobody.build().unwrap().get(&info).send().unwrap_err();
+    agent.says("there was no certificate");
+    let log = agent.log();
+    let lines = log.lines().filter_map(|line| line.split_once(" audit: "));
+    let lines: Vec<Value> = lines
+        .map(|(_, line)| serde_json::from_str(line).unwrap())
+        .collect();
+    let seen = lines.iter().map(|line| (&line["kind"], &line["status"]));
+    let expected = [(json!("operator"), json!(403)), (json!(null), json!(null))];
+    assert!(
+        seen.eq(expected.iter().map(|(kind, status)| (kind, status))),
+        "{log}"
+    );
+}
+
 /// Everybody can ask it, so there must not be anything else.
 #[test]
 fn a_health_port_only_says_whether_a_service_works() {
@@ -932,15 +967,7 @@ fn a_health_port_only_says_whether_a_service_works() {
         assert_eq!(post(&operator, &api, "/tests", &test).0, 200);
     }
     let leader = client(Kind::Leader);
-    let started = Instant::now();
-    while !agent.log().contains("test started") {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "{}",
-            agent.log()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    agent.says("test started");
 
     let anybody = Client::builder().no_proxy().build().unwrap();
     for service in [&agent, &daemon] {

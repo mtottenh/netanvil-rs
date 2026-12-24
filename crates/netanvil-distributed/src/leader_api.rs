@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -17,7 +17,8 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes, Service, Who,
+    timestamp, AboutTest, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes,
+    Service, Who,
 };
 use netanvil_types::ControllerView;
 use utoipa::OpenApi;
@@ -26,7 +27,7 @@ use utoipa_scalar::Scalar;
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
 use crate::result_store::StoredTestResult;
-use crate::test_info::{format_timestamp, Change, TestId, TestInfo, TestSpec, TestStatus, HIDDEN};
+use crate::test_info::{Change, TestId, TestInfo, TestSpec, TestStatus, HIDDEN};
 use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
@@ -136,14 +137,15 @@ async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
     JsonBody(spec): JsonBody<TestSpec>,
-) -> Answer<Value> {
+) -> Result<(Extension<AboutTest>, Json<Value>), Refused> {
     let id = state.queue.enqueue(spec, &caller).map_err(|e| match e {
         EnqueueError::NotAllowed(refused) => refused,
         EnqueueError::Invalid(e) => Refused::invalid(format!("invalid spec: {e}")),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
     let info = state.queue.get_info(&id);
-    Ok(Json(json!({ "ok": true, "test": info })))
+    let body = Json(json!({ "ok": true, "test": info }));
+    Ok((Extension(AboutTest(id.0)), body))
 }
 
 async fn list_tests(
@@ -378,7 +380,7 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
                     Some(state) => format!("{state:?}"),
                     None => "Unreachable".into(),
                 },
-                "last_seen": a.last_seen.map(format_timestamp),
+                "last_seen": a.last_seen.map(timestamp),
             })
         })
         .collect();

@@ -9,15 +9,13 @@ use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
     StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
 };
-use netanvil_serve::{Credentials, MAX_BODY_BYTES};
+use netanvil_serve::{timestamp, Credentials, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
 use reqwest::header::CONTENT_TYPE;
 use rustls::pki_types::UnixTime;
 use rustls::{AlertDescription, CertificateError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-
-use crate::test_info::format_timestamp;
 
 /// Largest accepted answer. The longest are reports, usually with less than
 /// 100 KB.
@@ -255,7 +253,7 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
                            On each of the two machines, 'netanvil-cli certs list' shows which CA \
                            that is, and names what it has not signed";
     const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
-    let utc = |time: UnixTime| format_timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let utc = |time: UnixTime| timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     Some(match error {
         InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
             "it does not use TLS, so it is something else, or an agent of an older release".into()
@@ -282,13 +280,13 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         // Whatever is wrong with the dates.
         AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
             "the certificate of this leader was valid until {}: {RENEW} leader",
-            format_timestamp(until)
+            timestamp(until)
         ),
         AlertReceived(AlertDescription::CertificateExpired) => format!(
             "by its clock, the certificate of this leader is not valid now. Here it is {}, and \
              the certificate is valid until {}: check the clock of that machine",
-            format_timestamp(now),
-            format_timestamp(until)
+            timestamp(now),
+            timestamp(until)
         ),
         // From `netanvil-certs`, about the address and the kind.
         Other(why) => why.to_string(),

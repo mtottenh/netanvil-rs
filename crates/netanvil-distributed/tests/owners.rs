@@ -13,7 +13,7 @@ use netanvil_distributed::{
     CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId,
     TestQueue, TestSpec, TestStatus,
 };
-use netanvil_serve::{Caller, Kind, Permission, Port, Service};
+use netanvil_serve::{Audit, Caller, Kind, Permission, Port, Service, Who};
 use netanvil_test_servers::recording;
 use netanvil_types::{PluginConfig, PluginType};
 use serde_json::{json, Value};
@@ -369,16 +369,18 @@ fn a_restarted_leader_knows_whose_tests_are_waiting() {
 /// Somebody who uses the API.
 struct Client {
     http: reqwest::Client,
+    who: Who,
 }
 
 impl Client {
     fn new(kind: Kind, name: &str) -> Self {
-        let (credentials, _) = machine().somebody(Port::LeaderServer, kind, name);
+        let (credentials, caller) = machine().somebody(Port::LeaderServer, kind, name);
         let http = reqwest::Client::builder()
             .use_preconfigured_tls((*credentials.tls).clone())
             .no_proxy();
         Self {
             http: http.build().unwrap(),
+            who: caller.who().clone(),
         }
     }
 
@@ -402,9 +404,10 @@ impl Client {
 }
 
 /// The API of a leader until the test ends.
-fn serve(queue: &TestQueue) -> String {
+fn serve(queue: &TestQueue, audit: Audit) -> String {
     let access = machine().access(Kind::Server);
-    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    service.set_audit(audit);
     let addr = service.local_addr().unwrap().to_string();
     let state = Arc::new(LeaderApiState {
         queue: queue.clone(),
@@ -422,7 +425,7 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
         let dir = tempfile::tempdir().unwrap();
         let queue = open(dir.path());
         run(&queue, &agent());
-        let addr = serve(&queue);
+        let addr = serve(&queue, Audit::default());
 
         let [ann, bob] = ["ann", "bob"].map(|name| Client::new(Kind::Submitter, name));
         let viewer = Client::new(Kind::Viewer, "ann");
@@ -500,6 +503,105 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
                     assert!(answers.contains(word), "{who}: {word}");
                 }
             }
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// With the name of whoever makes it and the number of their certificate.
+#[tokio::test]
+async fn each_change_is_in_the_audit_log_once() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(&dir.path().join("results"));
+        let log = dir.path().join("audit");
+        let addr = serve(&queue, Audit::to(log.clone()).unwrap());
+        let (agent, _listener) = silent_agent();
+        run(&queue, &agent);
+
+        let ann = Client::new(Kind::Submitter, "ann");
+        let bob = Client::new(Kind::Submitter, "bob");
+        let olga = Client::new(Kind::Operator, "olga");
+        let program = Client::new(Kind::Signal, "monitoring");
+        let viewer = Client::new(Kind::Viewer, "v");
+        let id = ann.submit(&addr, json!(spec())).await;
+        until(&queue, &id, |s| s == TestStatus::Running).await;
+        let of_test = |what: &str| format!("/tests/{id}{what}");
+        let own = "control_own_tests";
+        let any = "control_any_test";
+        let mut expected = vec![(&ann, "submit_test", "POST", "/tests".to_string(), 200)];
+        let rate = json!({ "rps": 5 });
+        let update = json!({ "action": "x" });
+        let signal = json!({ "name": "load", "value": 1 });
+        for (client, method, path, body, status, permission) in [
+            (&ann, "PUT", of_test("/hold"), rate.clone(), 200, Some(own)),
+            (&olga, "PUT", of_test("/hold"), rate.clone(), 200, Some(any)),
+            (
+                &olga,
+                "DELETE",
+                of_test("/hold"),
+                json!(null),
+                200,
+                Some(any),
+            ),
+            (&ann, "PUT", of_test("/rate"), rate.clone(), 200, Some(own)),
+            (
+                &program,
+                "PUT",
+                of_test("/signal"),
+                signal.clone(),
+                200,
+                Some("push_signal"),
+            ),
+            // No more than once per minute from the same program.
+            (&program, "PUT", of_test("/signal"), signal, 200, None),
+            // Nothing changes.
+            (&ann, "PUT", of_test("/controller"), update, 400, None),
+            (&ann, "PUT", of_test("/hold"), json!({}), 400, None),
+            (&ann, "GET", of_test(""), json!(null), 200, None),
+            (&viewer, "GET", "/tests".into(), json!(null), 200, None),
+            // Refused: by the queue, and by the route.
+            (&bob, "DELETE", of_test(""), json!(null), 403, Some(any)),
+            (&bob, "DELETE", of_test(""), json!(null), 403, None),
+            (&viewer, "DELETE", of_test(""), json!(null), 403, Some(own)),
+            (&ann, "DELETE", of_test(""), json!(null), 200, Some(own)),
+        ] {
+            let (answer, text) = client.ask(&addr, method, &path, body).await;
+            assert_eq!(answer, status, "{method} {path}: {text}");
+            expected.extend(permission.map(|p| (client, p, method, path, status)));
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen = lines.iter().map(|line| {
+            json!([
+                line["name"],
+                line["serial"],
+                line["permission"],
+                line["method"],
+                line["path"],
+                line["status"],
+                line["test"],
+            ])
+        });
+        let expected = expected
+            .iter()
+            .map(|(client, permission, method, path, status)| {
+                json!([
+                    client.who.name,
+                    client.who.serial,
+                    permission,
+                    method,
+                    path,
+                    status,
+                    id
+                ])
+            });
+        assert_eq!(seen.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        for line in &lines {
+            assert_eq!(line["error"].is_null(), line["status"] == 200, "{line}");
         }
     };
     LocalSet::new().run_until(test).await;

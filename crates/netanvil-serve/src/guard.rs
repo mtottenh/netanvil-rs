@@ -15,8 +15,9 @@ use axum::response::{IntoResponse, Response};
 
 use crate::access::{Client, Rules};
 use crate::answer::Refused;
+use crate::audit::{is_recorded, Asked};
 use crate::limits::{Limits, Place};
-use crate::Permission;
+use crate::{Audit, Permission};
 
 /// Largest accepted body. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -50,6 +51,7 @@ pub(crate) struct Guard {
     /// Host names of web sites whose pages may use the service.
     pub allowed_hosts: Vec<String>,
     pub limits: Limits,
+    pub audit: Audit,
 }
 
 impl Guard {
@@ -87,14 +89,18 @@ impl Guard {
         let allowed = &self.allowed_hosts;
         allowed.iter().any(|name| name.eq_ignore_ascii_case(host))
     }
-}
 
-/// The answer to somebody without the permission. What it `needed` is unknown
-/// if nothing is there.
-fn deny(request: &Request, client: &Client, needed: Option<Permission>) -> Response {
-    let why = client.refusal(needed);
-    tracing::debug!(path = request.uri().path(), "refused: {why}");
-    refuse(Refused::new(StatusCode::FORBIDDEN, why))
+    /// The answer to somebody without the permission.
+    fn deny(&self, asked: &Asked) -> Response {
+        let why = asked.client.refusal(asked.needed.get());
+        self.refuse(asked, Refused::new(StatusCode::FORBIDDEN, why))
+    }
+
+    fn refuse(&self, asked: &Asked, why: Refused) -> Response {
+        let response = refuse(why);
+        self.audit.record(asked, &response);
+        response
+    }
 }
 
 fn refuse(refused: Refused) -> Response {
@@ -136,11 +142,14 @@ fn is_json(headers: &HeaderMap) -> bool {
 /// whether there is room for its connection.
 pub(crate) async fn admit(
     State(guard): State<Arc<Guard>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if let Err(e) = guard.check_browser(&request) {
-        return refuse(e);
+        return match client(&request) {
+            Ok(client) => guard.refuse(&Asked::new(client, None, &mut request).await, e),
+            Err(_) => refuse(e),
+        };
     }
     let peer = request.extensions().get::<Peer>();
     if peer.is_some_and(|peer| !peer.has_room(&guard.limits)) {
@@ -166,34 +175,53 @@ fn client(request: &Request) -> Result<Arc<Client>, Refused> {
 /// Let only those pass who have the permission.
 pub(crate) async fn require(
     State((guard, needed)): State<(Arc<Guard>, Permission)>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let client = match client(&request) {
         Ok(client) => client,
         Err(e) => return refuse(e),
     };
-    if !client.may(needed) {
-        return deny(&request, &client, Some(needed));
+    let asked = Asked::new(client, Some(needed), &mut request).await;
+    if !asked.client.may(needed) {
+        return guard.deny(&asked);
     }
-    if is_read_only(request.method()) {
-        return next.run(request).await;
+    if !is_read_only(request.method()) {
+        request = match read_body(request, &guard.limits).await {
+            Ok(request) => request,
+            Err(e) => return refuse(e),
+        };
     }
-    match read_body(request, &guard.limits).await {
-        Ok(request) => next.run(request).await,
-        Err(e) => refuse(e),
+    if !is_recorded(needed) {
+        // Ends with its client. An agent counts on that: a test whose leader has gone away
+        // never runs.
+        let response = next.run(request).await;
+        guard.audit.record(&asked, &response);
+        return response;
     }
+    // Goes on if the client hangs up, or if the handler panics, so that no change is
+    // left without a record.
+    let recorded = tokio::spawn(async move {
+        let handled = tokio::spawn(next.run(request)).await;
+        let response = handled.unwrap_or_else(|_| {
+            let error = "the service has made a mistake, which its log describes";
+            Refused::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response()
+        });
+        guard.audit.record(&asked, &response);
+        response
+    });
+    recorded.await.expect("nothing in it panics")
 }
 
 /// Say that something is not there. Whoever may do nothing is refused as anywhere
 /// else.
-pub(crate) async fn absent(guard: Arc<Guard>, request: Request, answer: Refused) -> Response {
+pub(crate) async fn absent(guard: Arc<Guard>, mut request: Request, answer: Refused) -> Response {
     let client = match client(&request) {
         Ok(client) => client,
         Err(e) => return refuse(e),
     };
     if client.is_nobody() {
-        return deny(&request, &client, None);
+        return guard.deny(&Asked::new(client, None, &mut request).await);
     }
     if is_read_only(request.method()) {
         return answer.into_response();

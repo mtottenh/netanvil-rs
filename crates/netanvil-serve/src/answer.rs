@@ -70,7 +70,11 @@ impl Refused {
 
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
-        (self.status, Json(ApiResponse::error(self.error))).into_response()
+        let body = Json(ApiResponse::error(self.error.clone()));
+        let mut response = (self.status, body).into_response();
+        // For the record.
+        response.extensions_mut().insert(self);
+        response
     }
 }
 

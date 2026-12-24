@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -13,12 +13,15 @@ use axum::routing::get;
 use axum::Router;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
+use serde_json::json;
 use tower::ServiceExt;
 
 use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
-use crate::{Access, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES};
+use crate::{
+    AboutTest, Access, Audit, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES,
+};
 
 const JSON: &str = "Content-Type: application/json\r\n";
 
@@ -161,12 +164,16 @@ fn routes() -> Routes {
 
 fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr {
     change(&mut service);
+    serve(service, routes())
+}
+
+fn serve(service: Service, routes: Routes) -> SocketAddr {
     let addr = service.local_addr().unwrap();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
-        runtime.unwrap().block_on(service.serve(routes()))
+        runtime.unwrap().block_on(service.serve(routes))
     });
     addr
 }
@@ -267,7 +274,8 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         .build()
         .unwrap();
     let connections = Connections::default();
-    let slot = connections.admit(IpAddr::V4(Ipv4Addr::LOCALHOST), &guard.limits);
+    let address: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let slot = connections.admit(address.ip(), &guard.limits);
     let list = routes().list();
     let mut tried = HashSet::new();
     for (port, kind) in [
@@ -278,7 +286,7 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         for &permission in kind.permissions() {
             tried.insert(permission);
             let only = Some(permission);
-            let client = Rules { port, only }.client(Some(certificate.as_ref()));
+            let client = Rules { port, only }.client(address, Some(certificate.as_ref()));
             let peer = Peer {
                 client: client.into(),
                 place: slot.place.clone(),
@@ -340,6 +348,135 @@ fn a_handler_can_ask_who_that_is() {
     );
 }
 
+/// The lines in a file, once there are as many.
+fn lines(path: &std::path::Path, count: usize) -> Vec<serde_json::Value> {
+    let started = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if lines.len() >= count {
+            return lines;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn changes_and_refusals_are_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let mut service = bind(Port::LeaderServer);
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let new = || async { (axum::Extension(AboutTest("t-9".into())), "ok") };
+    use Permission::*;
+    let routes = Routes::default()
+        .add(ReadTests, Method::GET, "/tests/{id}", || async { "ok" })
+        .add(SubmitTest, Method::POST, "/tests", new)
+        .add(ControlOwnTests, Method::DELETE, "/tests/{id}", || async {
+            "ok"
+        });
+    let addr = serve(service, routes);
+    for (kind, request, headers, expected) in [
+        (SUBMITTER, "GET /tests/t-9", "", 200),
+        (SUBMITTER, "POST /tests", "", 200),
+        (SUBMITTER, "DELETE /tests/t-9", "", 200),
+        (VIEWER, "DELETE /tests/t-9", "", 403),
+        (METRICS, "GET /tests/t-9", "", 403),
+        (NOBODY, "GET /unknown", "", 403),
+        (
+            OPERATOR,
+            "GET /tests/t-9",
+            "Origin: http://elsewhere.example\r\n",
+            403,
+        ),
+    ] {
+        assert_eq!(
+            status(addr, kind, request, headers, ""),
+            expected,
+            "{request}"
+        );
+    }
+    let lines: Vec<_> = lines(&path, 6)
+        .iter()
+        .map(|line| {
+            let text = |name: &str| line[name].as_str().unwrap_or("-").to_owned();
+            let who = format!("{} {}", text("kind"), text("permission"));
+            let what = format!("{} {} {}", text("method"), text("path"), text("test"));
+            (who, what, line["status"].as_u64().unwrap())
+        })
+        .collect();
+    let expected = [
+        ("submitter submit_test", "POST /tests t-9", 200),
+        ("submitter control_own_tests", "DELETE /tests/t-9 t-9", 200),
+        ("viewer control_own_tests", "DELETE /tests/t-9 t-9", 403),
+        ("metrics read_tests", "GET /tests/t-9 t-9", 403),
+        ("- -", "GET /unknown -", 403),
+        ("operator -", "GET /tests/t-9 -", 403),
+    ];
+    assert_eq!(
+        lines,
+        expected.map(|(who, what, status)| (who.into(), what.into(), status))
+    );
+}
+
+/// Not even the same connection is lost, and the record says what somebody has tried.
+#[test]
+fn a_mistake_in_a_handler_costs_one_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let mut service = bind(Port::LeaderServer);
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let mistake = |body: String| async move { assert_eq!(body, "", "a mistake") };
+    let routes = Routes::default().add(Permission::SubmitTest, Method::POST, "/do", mistake);
+    let mut client = connect(serve(service, routes), Some(OPERATOR));
+    let error = "the service has made a mistake, which its log describes";
+    let answers = [(500, json!(error)), (200, json!(null))];
+    for (body, (status, _)) in ["{}", ""].into_iter().zip(&answers) {
+        let request = format!(
+            "POST /do HTTP/1.1\r\nHost: x\r\n{JSON}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let answer = ask(&mut client, &request).unwrap();
+        assert!(answer.contains(&format!(" {status} ")), "{answer}");
+    }
+    for (line, (status, error)) in lines(&path, 2).iter().zip(answers) {
+        assert_eq!((&line["status"], &line["error"]), (&json!(status), &error));
+    }
+}
+
+#[test]
+fn a_change_is_recorded_even_if_the_client_hangs_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let mut service = bind(Port::LeaderServer);
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let (begin, begun) = std::sync::mpsc::channel();
+    let go_on = Arc::new(tokio::sync::Notify::new());
+    let wait = go_on.clone();
+    let slow = move || {
+        let (begin, wait) = (begin.clone(), wait.clone());
+        async move {
+            begin.send(()).unwrap();
+            wait.notified().await;
+        }
+    };
+    let routes = Routes::default().add(Permission::SubmitTest, Method::POST, "/slow", slow);
+    let mut client = connect(serve(service, routes), Some(OPERATOR));
+    client
+        .write_all(b"POST /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    begun.recv().unwrap();
+    drop(client);
+    // So that the service has noticed that.
+    std::thread::sleep(Duration::from_millis(300));
+    go_on.notify_one();
+    assert_eq!(lines(&path, 1)[0]["path"], "/slow");
+}
+
 /// The same certificates are worth something else there.
 #[test]
 fn an_agent_is_not_the_api_of_a_leader() {
@@ -386,7 +523,10 @@ fn a_service_for_metrics_has_nothing_else() {
 /// have sent much more by then.
 #[test]
 fn nobody_can_talk_to_a_service_without_a_certificate() {
-    let addr = service();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let audit = Audit::to(path.clone()).unwrap();
+    let addr = start(bind(Port::LeaderServer), |service| service.set_audit(audit));
     let request = format!(
         "GET /health HTTP/1.1\r\nHost: x\r\n\r\n{}",
         "x".repeat(1 << 20)
@@ -402,22 +542,45 @@ fn nobody_can_talk_to_a_service_without_a_certificate() {
         assert_eq!(answer, "");
         error.unwrap_err().to_string()
     };
-    let error = refused(CA.client_config(None));
-    assert!(error.contains("CertificateRequired"), "{error}");
-    // The one of the service has the first of these names, but another key.
-    for (other, reason) in [
-        (Ca::new(), "DecryptError"),
-        (Ca::named("another CA"), "UnknownCA"),
-    ] {
+    let with = |(certificate, key): (_, Key)| {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let (certificate, key) = other.client(&["netanvil:operator:x"]);
-        let stranger = ClientConfig::builder_with_provider(provider)
+        let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(CA.roots())
             .with_client_auth_cert(vec![certificate], key.into());
-        let error = refused(stranger.unwrap());
+        config.unwrap()
+    };
+    let mark = ["netanvil:operator:x"];
+    let of_a_service = CA.sign(vec![], rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    for (config, reason) in [
+        (CA.client_config(None), "CertificateRequired"),
+        // The CA of the service has the first of these names, but another key.
+        (with(Ca::new().client(&mark)), "DecryptError"),
+        (with(Ca::named("another CA").client(&mark)), "UnknownCA"),
+        (CA.client_config(None), "CertificateRequired"),
+        (with(of_a_service), "UnsupportedCertificate"),
+    ] {
+        let error = refused(config);
         assert!(error.contains(reason), "{error}");
+    }
+    // Two of them are like one before, so they are only counted.
+    let expected = [
+        "the certificate comes from another CA",
+        "the certificate is not for a client",
+        "there was no certificate",
+    ];
+    let mut lines = lines(&path, expected.len());
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    lines.sort_by_key(|line| line["error"].to_string());
+    for (line, expected) in lines.iter().zip(expected) {
+        assert_eq!(line["error"], expected);
+        let address: SocketAddr = line["address"].as_str().unwrap().parse().unwrap();
+        assert!(address.ip().is_loopback());
+        // Nobody has asked for anything, and nobody knows who that was.
+        for unknown in ["name", "kind", "serial", "method", "path", "test", "status"] {
+            assert!(line[unknown].is_null(), "{unknown}: {line}");
+        }
     }
 }
 
@@ -899,6 +1062,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
         },
         allowed_hosts: Vec::new(),
         limits: Limits::default(),
+        audit: Audit::default(),
     };
     let needed = (Arc::new(guard), Permission::ReadMetrics);
     let router = Router::new()

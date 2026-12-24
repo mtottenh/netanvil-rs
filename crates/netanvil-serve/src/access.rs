@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use axum::extract::FromRequestParts;
@@ -88,9 +88,11 @@ impl Rules {
 
     /// Who has opened this connection with this certificate. A CA that the service
     /// trusts has signed it.
-    pub fn client(self, certificate: Option<&[u8]>) -> Client {
+    pub fn client(self, address: SocketAddr, certificate: Option<&[u8]>) -> Client {
         let why = "a client certificate is required";
         Client {
+            address,
+            serial: certificate.and_then(|der| Serial::read(der).ok()),
             caller: certificate
                 .ok_or_else(|| why.into())
                 .and_then(|der| Caller::with(self, der)),
@@ -101,8 +103,11 @@ impl Rules {
 /// Whoever is at the other end of a connection.
 #[derive(Debug)]
 pub(crate) struct Client {
+    pub address: SocketAddr,
     /// Or why nobody knows who that is.
     pub caller: Result<Caller, String>,
+    /// That of the certificate, also if it does not say whose it is.
+    pub serial: Option<Serial>,
 }
 
 impl Client {
@@ -158,6 +163,26 @@ impl Who {
     }
 }
 
+/// Which permission a request needs. What its route needs is the least: a handler
+/// can ask for another one, which depends on the test for example. The last one is
+/// what the record of the request shows.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Needed(Arc<Mutex<Option<Permission>>>);
+
+impl Needed {
+    pub fn new(permission: Option<Permission>) -> Self {
+        Self(Arc::new(Mutex::new(permission)))
+    }
+
+    pub fn get(&self) -> Option<Permission> {
+        *self.0.lock().unwrap()
+    }
+
+    fn set(&self, permission: Permission) {
+        *self.0.lock().unwrap() = Some(permission);
+    }
+}
+
 /// Somebody who has proven who they are, and what they may do at this service. A
 /// handler that needs to know takes it as an argument. Only the service itself makes
 /// one, from the certificate of a connection.
@@ -166,6 +191,7 @@ pub struct Caller {
     who: Who,
     kind: Kind,
     rules: Rules,
+    needed: Needed,
 }
 
 impl Caller {
@@ -182,6 +208,7 @@ impl Caller {
             who: Who { name, serial },
             kind,
             rules,
+            needed: Needed::default(),
         })
     }
 
@@ -189,12 +216,18 @@ impl Caller {
         &self.who
     }
 
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
     pub fn may(&self, permission: Permission) -> bool {
         self.permissions().any(|p| p == permission)
     }
 
-    /// Whether it may do this, or the answer that says why not.
+    /// Whether it may do this, or the answer that says why not. For what this
+    /// request asks for: [`may`](Self::may) is for everything else.
     pub fn require(&self, permission: Permission) -> Result<(), Refused> {
+        self.needed.set(permission);
         match self.may(permission) {
             true => Ok(()),
             false => {
@@ -242,9 +275,17 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refused> {
         let peer = parts.extensions.get::<Peer>();
-        let peer = peer.ok_or_else(Refused::unknown_client)?;
-        let caller = peer.client.caller.clone();
-        caller.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
+        let needed = parts.extensions.get::<Needed>();
+        let (Some(peer), Some(needed)) = (peer, needed) else {
+            return Err(Refused::unknown_client());
+        };
+        match peer.client.caller.clone() {
+            Ok(caller) => Ok(Self {
+                needed: needed.clone(),
+                ..caller
+            }),
+            Err(why) => Err(Refused::new(StatusCode::FORBIDDEN, why)),
+        }
     }
 }
 
@@ -293,6 +334,8 @@ mod tests {
     }
 
     const PORTS: [Port; 3] = [Port::Agent, Port::Test, Port::LeaderServer];
+
+    const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
 
     /// What somebody may do at each of `PORTS`.
     fn at_each_port(kind: &str) -> [Vec<Permission>; 3] {
@@ -346,7 +389,7 @@ mod tests {
                     only: Some(Permission::ReadMetrics),
                 };
                 let certificate = ca.client(&[&format!("netanvil:{kind}:x")]).0;
-                let client = rules.client(Some(&certificate));
+                let client = rules.client(ADDRESS, Some(&certificate));
                 let reads = client.may(Permission::ReadMetrics);
                 assert_eq!(client.is_nobody(), !reads, "{port:?} {kind}");
                 assert!(!client.can_change() && !client.comes_first());
@@ -367,7 +410,7 @@ mod tests {
         let refusal = |port, only, mark: &str, needed| {
             let rules = Rules { port, only };
             let certificate = ca.client(&[mark]).0;
-            rules.client(Some(&certificate)).refusal(needed)
+            rules.client(ADDRESS, Some(&certificate)).refusal(needed)
         };
         let see = Some(Permission::ReadMetrics);
         for (said, expected) in [

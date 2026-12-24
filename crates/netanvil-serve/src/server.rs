@@ -25,7 +25,7 @@ use crate::access::{listen, Rules};
 use crate::answer::{ApiResponse, Refused};
 use crate::guard::{absent, admit, require, sandbox, Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
-use crate::{Access, Permission, Port};
+use crate::{Access, Audit, Permission, Port};
 
 /// What a service answers to, and which permission a client needs for it. `S` is
 /// the state of the handlers.
@@ -225,8 +225,14 @@ impl Service {
                 rules,
                 allowed_hosts: access.allowed_hosts,
                 limits: Limits::default(),
+                audit: Audit::default(),
             },
         })
+    }
+
+    /// Where to write down who changes something. By default, only in the log.
+    pub fn set_audit(&mut self, audit: Audit) {
+        self.guard.audit = audit;
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -257,7 +263,7 @@ impl Service {
             let slot = connections.admit(client.ip(), &guard.limits);
             let (tls, router, guard) = (self.tls.clone(), router.clone(), guard.clone());
             tokio::spawn(async move {
-                if let Err(e) = converse(stream, &tls, router, &guard, &slot).await {
+                if let Err(e) = converse(stream, client, &tls, router, &guard, &slot).await {
                     tracing::debug!(%client, "connection ended: {e}");
                 }
             });
@@ -273,6 +279,7 @@ type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 /// Serve one connection.
 async fn converse(
     stream: TcpStream,
+    address: SocketAddr,
     tls: &TlsAcceptor,
     router: Router,
     guard: &Guard,
@@ -286,6 +293,7 @@ async fn converse(
         let stream = match tls.accept(stream).into_fallible().await {
             Ok(stream) => stream,
             Err((why, stream)) => {
+                guard.audit.record_no_connection(address, &why);
                 // The client has been told as well.
                 let _ = hang_up(stream).await;
                 return Err(why.into());
@@ -293,8 +301,9 @@ async fn converse(
         };
         let certificates = stream.get_ref().1.peer_certificates();
         let certificate = certificates.and_then(|all| all.first());
+        let client = guard.rules.client(address, certificate.map(|c| c.as_ref()));
         let peer = Peer {
-            client: Arc::new(guard.rules.client(certificate.map(|c| c.as_ref()))),
+            client: client.into(),
             place: slot.place.clone(),
         };
         // If there is none, the answer to the request says so.

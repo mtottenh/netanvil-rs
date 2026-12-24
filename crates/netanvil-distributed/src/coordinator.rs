@@ -51,6 +51,8 @@ const EARLIER_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the other agents may take to say that they cannot run a test either.
 const MORE_FAILURES: Duration = Duration::from_secs(1);
+/// How long agents may take to confirm that they end a test at once.
+const STOP_NOW_TIMEOUT: Duration = Duration::from_secs(4);
 /// How much later than the leader an agent may consider its time to be up.
 const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// Added to the time that an agent needs to finish.
@@ -191,7 +193,7 @@ struct Node {
     /// Whether the agent has confirmed that it got the test.
     accepted: bool,
     /// Without a report for longer than its lease. By then it has stopped
-    /// sending.
+    /// sending. Or it could not be told to end the test at once.
     lost: bool,
     error: Option<String>,
     /// The error is one of the configuration.
@@ -223,6 +225,12 @@ impl Node {
 
     fn is_running(&self) -> bool {
         !self.lost && self.phase == Some(TestPhase::Running)
+    }
+
+    /// Whether it may have sent requests, also if it is lost.
+    fn has_run(&self) -> bool {
+        let is_running = |p| matches!(p, TestPhase::Running | TestPhase::Draining);
+        self.report.is_some() || self.phase.is_some_and(is_running)
     }
 
     /// `why` can be in the agent's own words.
@@ -293,6 +301,8 @@ pub struct DistributedCoordinator<C> {
     cancelled: bool,
     /// Do not wait for requests in flight.
     stop_now: bool,
+    /// IDs of earlier tests of this leader for which nobody wants to wait.
+    unwanted: Vec<String>,
     /// There was nothing left to cancel when the load ended: all of it has been
     /// generated, or as much as a limit allows, or the test has failed.
     is_decided: bool,
@@ -331,6 +341,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             commands: flume::unbounded(),
             cancelled: false,
             stop_now: false,
+            unwanted: Vec::new(),
             is_decided: false,
             on_progress: None,
             on_load_ended: None,
@@ -360,6 +371,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// to cancel the test has no effect.
     pub fn on_load_ended(&mut self, f: impl FnOnce() + 'static) {
         self.on_load_ended = Some(Box::new(f));
+    }
+
+    /// If agents are still busy with one of these earlier tests of this leader, do
+    /// not wait for its requests in flight.
+    pub fn set_unwanted(&mut self, test_ids: Vec<String>) {
+        self.unwanted = test_ids;
     }
 
     /// Where to keep the state of the agents up to date.
@@ -533,7 +550,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 let (client, addr) = (self.client.clone(), self.nodes[*i].addr.clone());
                 let request = StopRequest {
                     test: test.clone(),
-                    now: false,
+                    now: self.unwanted.contains(&test.test_id),
                 };
                 async move {
                     // Whether that helped shows in the description.
@@ -1036,8 +1053,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             + self.lease
             + plugin_step
             + FINISH_MARGIN;
+        let mut confirm_by = None;
         while self.nodes.iter().any(Node::is_open) {
             let now = Instant::now();
+            let mut unreachable = Vec::new();
             if now >= deadline {
                 for node in self.nodes.iter_mut().filter(|n| n.is_open()) {
                     node.fail("did not finish the test in time".into());
@@ -1048,16 +1067,18 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 stop_at = stop_at.min(now);
             }
             if self.stop_now {
-                let waiting = self.which(|n| n.is_open() && !n.stop_now_confirmed);
-                self.stop(&waiting, true).await;
+                let confirm_by = *confirm_by.get_or_insert(now + STOP_NOW_TIMEOUT);
+                unreachable = self.stop_at_once(confirm_by).await;
             } else if now >= stop_at {
                 // One that is draining has stopped by itself.
                 let unstopped = self.which(|n| {
                     n.is_open() && n.phase < Some(TestPhase::Draining) && !n.stop_confirmed
                 });
-                self.stop(&unstopped, false).await;
+                self.stop(&unstopped, false, self.patience()).await;
             }
-            self.ask_for_reports(self.patience(), Node::is_open).await;
+            // They would only take the time in which they can be told to stop.
+            let whom = |n: &Node| n.is_open() && !unreachable.contains(&n.id);
+            self.ask_for_reports(self.patience(), whom).await;
             self.publish_agents();
             if self.nodes.iter().any(Node::is_open) {
                 self.pause(POLL_INTERVAL).await;
@@ -1065,10 +1086,34 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         }
     }
 
-    async fn stop(&mut self, which: &[usize], now: bool) {
+    /// Tell the agents that have not confirmed it yet to end the test at once.
+    /// One that still has not at the end of `confirm_by` counts as lost. Until
+    /// then, a broken connection or a pause is no reason to do without its
+    /// result, nor to let it wait for its requests. Returns those that did not
+    /// answer.
+    async fn stop_at_once(&mut self, confirm_by: Instant) -> Vec<NodeId> {
+        let waiting = self.which(|n| n.is_open() && !n.stop_now_confirmed);
+        let left = confirm_by.saturating_duration_since(Instant::now());
+        let limit = left.clamp(POLL_INTERVAL, self.patience());
+        let unreachable = self.stop(&waiting, true, limit).await;
+        let is_over = Instant::now() >= confirm_by;
+        let ids = unreachable.into_iter().map(|(i, e)| {
+            let node = &mut self.nodes[i];
+            if is_over {
+                node.lost = true;
+                node.fail(format!("no answer when it was told to stop at once: {e}"));
+            }
+            node.id.clone()
+        });
+        ids.collect()
+    }
+
+    /// Returns the agents that did not answer, and why.
+    async fn stop(&mut self, which: &[usize], now: bool, limit: Duration) -> Vec<(usize, String)> {
+        let mut unreachable = Vec::new();
         let test = self.test.clone();
         let answers = self
-            .ask(self.patience(), which, |client, node| {
+            .ask(limit, which, |client, node| {
                 let (addr, test) = (node.addr.clone(), test.clone());
                 Box::pin(async move { client.stop(&addr, &StopRequest { test, now }).await })
             })
@@ -1079,21 +1124,22 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     self.nodes[i].stop_confirmed = true;
                     self.nodes[i].stop_now_confirmed |= now;
                 }
-                // It stops by itself, and nobody wants to wait for that.
-                Err(NodeError::NoAnswer(e)) if now && !self.nodes[i].lost => {
-                    self.nodes[i].lost = true;
-                    self.nodes[i].fail(format!("no answer when it was told to stop at once: {e}"));
+                Err(e) => {
+                    tracing::warn!(node = %self.nodes[i].id, "not stopped: {e}");
+                    if let NodeError::NoAnswer(why) = e {
+                        unreachable.push((i, why));
+                    }
                 }
-                Err(e) => tracing::warn!(node = %self.nodes[i].id, "not stopped: {e}"),
             }
         }
+        unreachable
     }
 
     async fn fetch_results(&mut self) {
         // One that was lost may be back, but takes time to ask.
         let ask_lost = !self.stop_now;
         let lost = self.which(|n| n.lost && ask_lost);
-        self.stop(&lost, false).await;
+        self.stop(&lost, false, self.patience()).await;
         for attempt in 1..=3 {
             let missing = self.which(|n| {
                 let finished = n.phase == Some(TestPhase::Finished);
@@ -1203,6 +1249,18 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             missing.push(format!(
                 "{} requests are missing in the event logs of the agents",
                 counts.event_log_drops
+            ));
+        }
+        let without_result: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| n.result.is_none() && n.has_run())
+            .map(|n| n.id.to_string())
+            .collect();
+        if !without_result.is_empty() {
+            missing.push(format!(
+                "the totals only have what these agents had reported before: {}",
+                without_result.join(", ")
             ));
         }
         missing.extend(self.control.finish().err());

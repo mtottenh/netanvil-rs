@@ -45,6 +45,9 @@ struct QueueInner {
     unstored: Vec<Finished>,
     store: ResultStore,
     next_number: u64,
+    /// Tests that somebody has cancelled twice. An agent that could not be told
+    /// may still be waiting for the last requests of one.
+    unwanted: Vec<String>,
     /// No more tests are started.
     closing: bool,
 }
@@ -177,6 +180,7 @@ impl TestQueue {
                 running: None,
                 unstored,
                 next_number: store.next_number(),
+                unwanted: Vec::new(),
                 closing: false,
                 store,
             })),
@@ -357,7 +361,7 @@ impl TestQueue {
     /// cancelled by the first call, as the client could not know that. The second
     /// call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId) -> CancelResult {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *self.inner.lock().unwrap();
         let position = inner.pending.iter().position(|e| e.info.id == *id);
         if let Some(entry) = position.and_then(|p| inner.pending.remove(p)) {
             return match inner.finish(entry, TestStatus::Cancelled, None, None) {
@@ -368,6 +372,9 @@ impl TestQueue {
         let running = inner.running.as_mut();
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
+            if is_second && !inner.unwanted.contains(&id.0) {
+                inner.unwanted.push(id.0.clone());
+            }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
             let _ = running.commands.send(match is_second {
                 true => LeaderCommand::CancelNow,
@@ -461,6 +468,7 @@ impl TestQueue {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
         coordinator.set_agents(config.agents.clone());
+        coordinator.set_unwanted(self.inner.lock().unwrap().unwanted.clone());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
         coordinator.on_progress(move |update| {

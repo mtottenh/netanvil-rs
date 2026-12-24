@@ -305,6 +305,104 @@ fn queued_tests_run_one_after_another() {
     }
 }
 
+/// Passes everything on, except that it closes connections with a command to stop
+/// at once, as long as `is_broken` says so of the time since the first.
+fn proxy(agent: &str, is_broken: fn(usize, Duration) -> bool) -> (String, Arc<Mutex<usize>>) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (agent, closed) = (agent.to_string(), Arc::new(Mutex::new(0)));
+    let (count, first) = (closed.clone(), Arc::new(Mutex::new(None)));
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, mut server) = (client.unwrap(), TcpStream::connect(&agent).unwrap());
+            let (mut answers, mut to_client) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut answers, &mut to_client);
+                let _ = to_client.shutdown(Shutdown::Both);
+            });
+            let (count, first) = (count.clone(), first.clone());
+            std::thread::spawn(move || {
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = client.read(&mut buffer) {
+                    if String::from_utf8_lossy(&buffer[..n]).contains(r#""now":true"#) {
+                        let since = *first.lock().unwrap().get_or_insert_with(Instant::now);
+                        let mut count = count.lock().unwrap();
+                        if is_broken(*count, since.elapsed()) {
+                            *count += 1;
+                            break;
+                        }
+                    }
+                    if server.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (addr, closed)
+}
+
+/// Otherwise the next test would find it busy with requests that nobody waits for.
+#[test]
+fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
+    let _alone = alone();
+    let silent = silent_server();
+    type IsBroken = fn(usize, Duration) -> bool;
+    let once: IsBroken = |closed, _| closed == 0;
+    let longer_than_the_leader_waits: IsBroken = |_, since| since < Duration::from_secs(5);
+    for (is_broken, is_lost) in [(once, false), (longer_than_the_leader_waits, true)] {
+        let (agent, closed) = proxy(&start_agent(1), is_broken);
+        let leader = start_leader(&[&agent]);
+        let server = recording::http();
+        let next = config(&server, RateConfig::Static { rps: 20.0 });
+        let first = TestConfig {
+            targets: vec![format!("http://{silent}/")],
+            duration: Duration::from_secs(600),
+            drain_timeout: Some(Duration::from_secs(90)),
+            connections: netanvil_types::ConnectionConfig {
+                request_timeout: Some(Duration::from_secs(120)),
+                ..Default::default()
+            },
+            ..next.clone()
+        };
+        let first = leader.enqueue_config(first, "first".into()).unwrap();
+        let next = leader.enqueue_config(next, "next".into()).unwrap();
+        let has_sent = |id| {
+            let progress = leader.get_progress(id);
+            progress.is_some_and(|p| p.counts.requests + p.window.in_flight.unwrap_or(0) > 0)
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !has_sent(&first) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        leader.cancel(&first);
+        leader.cancel(&first);
+        let cancelled = Instant::now();
+
+        let info = wait_for(&leader, &first);
+        assert_eq!(info.status, TestStatus::Cancelled);
+        assert!(*closed.lock().unwrap() > 0);
+        let result = leader.get_result(&first).unwrap();
+        let status = if is_lost { "lost" } else { "completed" };
+        assert_eq!(result.nodes[0].status, status, "{:?}", info.error);
+        assert_eq!(info.error.is_some(), is_lost, "{:?}", info.error);
+        if !is_lost {
+            assert!(result.abandoned_requests.unwrap() > 0, "{result:?}");
+        }
+
+        let info = wait_for(&leader, &next);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        // It is 5 seconds long.
+        let took = cancelled.elapsed();
+        assert!(took < Duration::from_secs(30), "{took:?}");
+    }
+}
+
 /// Agents show the metrics of a test for some seconds after its end.
 #[test]
 fn a_test_does_not_contain_requests_of_the_previous_one() {

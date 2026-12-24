@@ -49,6 +49,8 @@ struct Fake {
     /// So many commands to start, or to stop, are lost.
     lost_starts: usize,
     lost_stops: usize,
+    /// The connection breaks at so many commands to stop at once.
+    broken_stops: usize,
     /// The answers to the first commands to start are lost.
     lost_start_answers: usize,
     /// The same for the test itself.
@@ -114,6 +116,7 @@ fn agent(id: &str) -> Fake {
         mute: 0.0..0.0,
         lost_starts: 0,
         lost_stops: 0,
+        broken_stops: 0,
         lost_start_answers: 0,
         lost_prepare_answers: 0,
         goes_back: None,
@@ -495,10 +498,13 @@ impl NodeClient for Cluster {
         if self.loses(addr, |a| &mut a.lost_stops) {
             std::future::pending::<()>().await;
         }
+        if request.now && self.loses(addr, |a| &mut a.broken_stops) {
+            return Err(NodeError::NoAnswer("connection reset by peer".into()));
+        }
         let ended = self.0.borrow_mut().get_mut(addr).and_then(|a| {
             let (test, left) = a.busy_with.as_mut()?;
             (*test == request.test).then_some(())?;
-            *left -= 1;
+            *left -= if request.now { *left } else { 1 };
             if *left == 0 {
                 a.busy_with = None;
             }
@@ -1530,7 +1536,7 @@ async fn the_second_attempt_does_not_wait_for_agents_that_do_not_answer() {
             let before = Instant::now();
             let seen = run(&cluster, leader).await;
             let took = before.elapsed();
-            assert!(took < secs(15.0), "{took:?}");
+            assert!(took < secs(16.0), "{took:?}");
             let result = seen.result();
             assert!(result.cancelled);
             assert_eq!(result.nodes[0].status, NodeStatus::Completed);
@@ -1540,9 +1546,72 @@ async fn the_second_attempt_does_not_wait_for_agents_that_do_not_answer() {
                 error.contains("b (b:1): no answer when it was told"),
                 "{error}"
             );
+            assert!(error.contains("totals only have") && error.ends_with(": b"));
             // What is known of it still counts.
             let requests = result.nodes[1].result.counts.requests;
             assert!(requests >= 250, "{requests}");
+        })
+        .await;
+}
+
+/// It is told again, so that neither its result is lost nor its time.
+#[tokio::test(start_paused = true)]
+async fn the_second_attempt_reaches_an_agent_after_a_short_trouble() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let agent = |id| Fake {
+                drains_for: 90.0,
+                ..agent(id)
+            };
+            let broken = |times| Fake {
+                broken_stops: times,
+                ..agent("b")
+            };
+            let paused = |until| Fake {
+                silent: 9.9..until,
+                ..agent("b")
+            };
+            for (troubled, interval) in [
+                (broken(1), 1),
+                (broken(20), 3),
+                (paused(11.5), 1),
+                (paused(12.6), 3),
+                (paused(13.5), 1),
+                // A slow link leaves less time for the last attempt.
+                (
+                    Fake {
+                        delay: 0.3,
+                        silent: 8.5..13.2,
+                        ..agent("b")
+                    },
+                    3,
+                ),
+            ] {
+                let cluster = Cluster::of(&[agent("a"), troubled]);
+                let config = TestConfig {
+                    control_interval: Duration::from_secs(interval),
+                    drain_timeout: Some(Duration::from_secs(90)),
+                    ..config(3600)
+                };
+                let leader = coordinator(&cluster, config);
+                later(&leader, 10.0, |commands| {
+                    commands.send(LeaderCommand::Cancel).unwrap();
+                    commands.send(LeaderCommand::CancelNow).unwrap();
+                });
+                let before = Instant::now();
+                let seen = run(&cluster, leader).await;
+                let took = before.elapsed();
+                assert!(took < secs(17.0), "{took:?}");
+                let result = seen.result();
+                assert_eq!(result.error, None);
+                for node in &result.nodes {
+                    assert_eq!(node.status, NodeStatus::Completed);
+                    // Only its final result has them.
+                    assert_eq!(node.result.abandoned_requests, 1);
+                }
+                assert_eq!(cluster.get("b").drains_for, 0.0);
+            }
         })
         .await;
 }
@@ -1957,7 +2026,15 @@ async fn an_earlier_test_of_the_same_leader_is_ended() {
     assert_eq!(seen.result().error, None);
     assert_eq!(seen.result().counts.requests, 1000);
 
-    // It does not wait for ever.
+    // It does not wait for the last requests if nobody else does.
+    let cluster = Cluster::of(&[agent("a"), busy("l", 10_000)]);
+    let mut leader = coordinator(&cluster, config(10));
+    leader.set_unwanted(vec!["earlier".into()]);
+    let before = Instant::now();
+    assert_eq!(run(&cluster, leader).await.result().error, None);
+    assert!(before.elapsed() < secs(12.0));
+
+    // Nor for ever.
     let cluster = Cluster::of(&[agent("a"), busy("l", 10_000)]);
     let before = Instant::now();
     let seen = run(&cluster, coordinator(&cluster, config(10))).await;

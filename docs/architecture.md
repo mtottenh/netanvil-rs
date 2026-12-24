@@ -1210,7 +1210,8 @@ If an agent fails or is lost later, the others go on and take over its load, but
 the test counts as failed: `completed` means that every agent ran the test to its
 end. The result is kept and shows what became of each agent. For a lost agent it
 contains the totals of its last report, or its final result if it can be reached
-again by the end. When no agent is left the test ends at once.
+again by the end. The error says whose totals are only those of the last report.
+When no agent is left the test ends at once.
 
 A cancelled test is `cancelled`, also with the result so far. Whoever cancels it when
 the load has already ended by itself cannot know that, and there is nothing to cut

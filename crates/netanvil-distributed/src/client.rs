@@ -1,4 +1,4 @@
-//! How the leader reaches its agents.
+//! How the leader reaches its agents, and what goes wrong between two certificates.
 
 use std::error::Error;
 use std::future::Future;
@@ -9,9 +9,10 @@ use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
     StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
 };
-use netanvil_serve::{Credentials, MAX_BODY_BYTES};
+use netanvil_serve::{Credentials, Kind, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
 use reqwest::header::CONTENT_TYPE;
+use reqwest::{RequestBuilder, StatusCode};
 use rustls::pki_types::UnixTime;
 use rustls::{AlertDescription, CertificateError};
 use serde::de::DeserializeOwned;
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::test_info::format_timestamp;
 
 /// Largest accepted answer. The longest are reports, usually with less than
-/// 100 KB.
+/// 100 KB, and what somebody gets who begins to watch a test.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many connections are tried for a request, if they end before it is sent.
@@ -75,29 +76,117 @@ pub trait NodeClient {
     ) -> impl Future<Output = Result<TestOutcome, NodeError>>;
 }
 
-/// Agents reached over HTTPS, with certificates on both sides.
-pub struct HttpNodeClient {
-    client: reqwest::Client,
-    /// When the certificate of the leader ends.
+/// The two sides of a connection, as errors call them.
+pub(crate) struct Sides {
+    /// Whoever sends the requests, and with which certificate.
+    pub this: &'static str,
+    pub certificate: &'static str,
+    pub kind: Kind,
+    /// Whoever answers them.
+    pub other: &'static str,
+    pub other_kind: Kind,
+}
+
+/// Connections to services with a certificate, from somebody with another one.
+pub(crate) struct Https {
+    pub client: reqwest::Client,
+    sides: Sides,
+    /// When the certificate of this side ends.
     until: SystemTime,
 }
+
+/// Why nobody has answered.
+pub(crate) struct NoAnswer {
+    /// What it means, if that is known.
+    pub meaning: Option<String>,
+    pub error: reqwest::Error,
+}
+
+impl Https {
+    /// The `credentials` decide who may answer. `patience` is for each part of an
+    /// answer, unless whoever sends a request has a time of their own for it.
+    pub fn new(
+        credentials: Credentials,
+        sides: Sides,
+        patience: Option<Duration>,
+    ) -> Result<Self, String> {
+        let mut client = reqwest::Client::builder()
+            .use_preconfigured_tls((*credentials.tls).clone())
+            // These are not web sites: a proxy for those cannot reach them.
+            .no_proxy()
+            // Nor do they send anybody anywhere else.
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(patience) = patience {
+            client = client.read_timeout(patience);
+        }
+        let client = client.build();
+        Ok(Self {
+            client: client.map_err(|e| format!("cannot set up the HTTP client: {}", chain(&e)))?,
+            sides,
+            until: credentials.until,
+        })
+    }
+
+    /// The status and the body of the answer, however long that is.
+    pub async fn send(&self, request: RequestBuilder) -> Result<(StatusCode, Body), NoAnswer> {
+        let no_answer = |error| NoAnswer {
+            meaning: self.meaning(&error),
+            error,
+        };
+        let send = async || {
+            let request = request.try_clone().expect("its body is not a stream");
+            request.send().await
+        };
+        let mut response = until_sent(send).await.map_err(no_answer)?;
+        let status = response.status();
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(no_answer)? {
+            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+                let message = format!("the answer is longer than {MAX_ANSWER_BYTES} bytes");
+                return Ok((status, Err(message)));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, Ok(body)))
+    }
+
+    fn meaning(&self, error: &reqwest::Error) -> Option<String> {
+        let other = self.sides.other;
+        match causes::<rustls::Error>(error).next() {
+            Some(e) => meaning(e, &self.sides, self.until, SystemTime::now()),
+            None if !is_closed(error) => None,
+            None if error.is_connect() => Some(format!(
+                "it closed the connection without showing a certificate, so it is something else \
+                 than {other}, or has too many connections"
+            )),
+            None => Some(
+                "it closed the connection before all of its answer was there, and did not say \
+                 why. It may have been stopped, or have too many connections: see its log"
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// An error if there is too much of it.
+type Body = Result<Vec<u8>, String>;
+
+/// Agents reached over HTTPS, with certificates on both sides.
+pub struct HttpNodeClient(Https);
+
+const LEADER_AND_AGENT: Sides = Sides {
+    this: "this leader",
+    certificate: "the certificate of this leader",
+    kind: Kind::Leader,
+    other: "an agent",
+    other_kind: Kind::Agent,
+};
 
 impl HttpNodeClient {
     /// The `credentials` are those of the leader. They decide whom it believes to
     /// be an agent.
     pub fn new(credentials: Credentials) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls((*credentials.tls).clone())
-            // Agents are not web sites: a proxy for those cannot reach them.
-            .no_proxy()
-            // Nor do they send the leader anywhere else.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("cannot set up the client for agents: {}", chain(&e)))?;
-        Ok(Self {
-            client,
-            until: credentials.until,
-        })
+        Https::new(credentials, LEADER_AND_AGENT, None).map(Self)
     }
 
     async fn command<T: DeserializeOwned>(
@@ -107,7 +196,7 @@ impl HttpNodeClient {
         request: &impl Serialize,
     ) -> Result<T, NodeError> {
         let url = format!("https://{addr}/cluster/{command}");
-        self.answer(self.client.post(url).json(request)).await
+        self.answer(self.0.client.post(url).json(request)).await
     }
 
     async fn order(
@@ -120,30 +209,18 @@ impl HttpNodeClient {
         Ok(())
     }
 
-    async fn answer<T: DeserializeOwned>(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<T, NodeError> {
+    async fn answer<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, NodeError> {
         serde_json::from_slice(&self.body(request).await?)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
     }
 
     /// The body of a successful answer.
-    async fn body(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, NodeError> {
-        let send = async || {
-            let request = request.try_clone().expect("its body is not a stream");
-            request.send().await
-        };
-        let mut response = until_sent(send).await.map_err(|e| self.no_answer(&e))?;
-        let status = response.status();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| self.no_answer(&e))? {
-            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
-                let message = format!("the answer is longer than {MAX_ANSWER_BYTES} bytes");
-                return Err(NodeError::NoAnswer(message));
-            }
-            body.extend_from_slice(&chunk);
-        }
+    async fn body(&self, request: RequestBuilder) -> Result<Vec<u8>, NodeError> {
+        let (status, body) = self.0.send(request).await.map_err(|e| {
+            let why = e.meaning.unwrap_or_else(|| chain(&e.error));
+            NodeError::NoAnswer(why)
+        })?;
+        let body = body.map_err(NodeError::NoAnswer)?;
         if status.is_success() {
             return Ok(body);
         }
@@ -160,25 +237,6 @@ impl HttpNodeClient {
                 },
             )),
         }
-    }
-
-    fn no_answer(&self, error: &reqwest::Error) -> NodeError {
-        let about_tls = causes::<rustls::Error>(error).next();
-        let known = match about_tls {
-            Some(e) => meaning(e, self.until, SystemTime::now()),
-            None if !is_closed(error) => None,
-            None if error.is_connect() => Some(
-                "it closed the connection without showing a certificate, so it is something else \
-                 than an agent, or has too many connections"
-                    .into(),
-            ),
-            None => Some(
-                "it closed the connection before all of its answer was there, and did not say \
-                 why. It may have been stopped, or have too many connections: see its log"
-                    .into(),
-            ),
-        };
-        NodeError::NoAnswer(known.unwrap_or_else(|| chain(error)))
     }
 }
 
@@ -212,15 +270,15 @@ async fn until_sent<T, E: Error + 'static>(send: impl AsyncFn() -> Result<T, E>)
 }
 
 /// Whether a request was not sent, and nobody says why.
-fn is_too_late(error: &(dyn Error + 'static)) -> bool {
+pub(crate) fn is_too_late(error: &(dyn Error + 'static)) -> bool {
     let was_sent = !causes(error).any(hyper::Error::is_canceled);
     !was_sent && causes::<rustls::Error>(error).next().is_none()
 }
 
 /// An error that is not about a command.
 #[derive(Deserialize)]
-struct OtherError {
-    error: String,
+pub(crate) struct OtherError {
+    pub error: String,
 }
 
 /// An error with its causes. That of reqwest says what failed, not why.
@@ -246,30 +304,41 @@ fn causes<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> impl Iter
     all.filter_map(|error| error.downcast_ref())
 }
 
-/// What it means between a leader and an agent, and what helps. `until` is when
-/// the certificate of this leader ends. `None` if the error has to speak for
-/// itself.
-fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<String> {
+/// What it means between these two, and what helps. `until` is when the certificate
+/// of this side ends. `None` if the error has to speak for itself.
+fn meaning(
+    error: &rustls::Error,
+    sides: &Sides,
+    until: SystemTime,
+    now: SystemTime,
+) -> Option<String> {
     use rustls::Error::{AlertReceived, InvalidCertificate, InvalidMessage, Other};
     const SAME_CA: &str = "Both need the same ca.crt, and certificates that its CA has signed. \
                            On each of the two machines, 'netanvil-cli certs list' shows which CA \
                            that is, and names what it has not signed";
     const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
     let utc = |time: UnixTime| format_timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let Sides {
+        this,
+        certificate,
+        kind,
+        other,
+        other_kind,
+    } = sides;
     Some(match error {
         InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
-            "it does not use TLS, so it is something else, or an agent of an older release".into()
+            format!("it does not use TLS, so it is something else, or {other} of an older release")
         }
         // The names of two CAs can be the same.
         InvalidCertificate(CertificateError::UnknownIssuer | CertificateError::BadSignature) => {
-            format!("this leader does not trust the CA of its certificate. {SAME_CA}")
+            format!("{this} does not trust the CA of its certificate. {SAME_CA}")
         }
         AlertReceived(AlertDescription::UnknownCA | AlertDescription::DecryptError) => {
-            format!("it does not trust the CA of the certificate of this leader. {SAME_CA}")
+            format!("it does not trust the CA of {certificate}. {SAME_CA}")
         }
         InvalidCertificate(CertificateError::ExpiredContext { time, not_after }) => format!(
             "its certificate was valid until {}, and here it is {}. If this clock is right, \
-             {RENEW} agent",
+             {RENEW} {other_kind}",
             utc(*not_after),
             utc(*time)
         ),
@@ -281,11 +350,11 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         ),
         // Whatever is wrong with the dates.
         AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
-            "the certificate of this leader was valid until {}: {RENEW} leader",
+            "{certificate} was valid until {}: {RENEW} {kind}",
             format_timestamp(until)
         ),
         AlertReceived(AlertDescription::CertificateExpired) => format!(
-            "by its clock, the certificate of this leader is not valid now. Here it is {}, and \
+            "by its clock, {certificate} is not valid now. Here it is {}, and \
              the certificate is valid until {}: check the clock of that machine",
             format_timestamp(now),
             format_timestamp(until)
@@ -299,7 +368,7 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
 impl NodeClient for HttpNodeClient {
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("https://{addr}/info");
-        let body = self.body(self.client.get(url)).await?;
+        let body = self.body(self.0.client.get(url)).await?;
         NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
@@ -317,7 +386,7 @@ impl NodeClient for HttpNodeClient {
             });
         }
         let url = format!("https://{addr}/cluster/prepare");
-        let request = self.client.post(url);
+        let request = self.0.client.post(url);
         let request = request.header(CONTENT_TYPE, "application/json");
         let _: serde_json::Value = self.answer(request.body(body)).await?;
         Ok(())
@@ -354,7 +423,6 @@ mod tests {
     use hyper::client::conn::http1::handshake;
     use netanvil_certs::testing;
     use netanvil_proto::cluster::{TestRef, PROTOCOL_VERSION};
-    use netanvil_serve::Kind;
     use netanvil_types::TestConfig;
 
     /// It would only see that the connection breaks.
@@ -578,12 +646,13 @@ mod tests {
                 ],
             ),
         ] {
-            let said = meaning(&error, time(until), time(NOW)).unwrap();
+            let said = meaning(&error, &LEADER_AND_AGENT, time(until), time(NOW)).unwrap();
             for part in expected {
                 assert!(said.contains(part), "{error}: {said}");
             }
         }
         let other = AlertReceived(AlertDescription::InternalError);
-        assert_eq!(meaning(&other, time(NOW + HOUR), time(NOW)), None);
+        let said = meaning(&other, &LEADER_AND_AGENT, time(NOW + HOUR), time(NOW));
+        assert_eq!(said, None);
     }
 }

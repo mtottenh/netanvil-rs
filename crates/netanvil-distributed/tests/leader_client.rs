@@ -1,0 +1,289 @@
+//! Whoever reaches a leader from elsewhere, and others that are not such a leader.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use netanvil_agent::AgentServer;
+use netanvil_certs::testing::{self, Machine};
+use netanvil_distributed::leader_api;
+use netanvil_distributed::{
+    LeaderApiState, LeaderClient, LeaderError, LeaderMetricsState, Question, QueueConfig,
+    ResultStore, TestId, TestInfo, TestQueue, TestStatus,
+};
+use netanvil_proto::live::Phase;
+use netanvil_proto::log::Log;
+use netanvil_serve::{Access, Kind, Port, Service};
+use netanvil_test_servers::recording;
+use netanvil_types::{RateConfig, TestConfig};
+use rustls::{ServerConnection, StreamOwned};
+
+/// A leader with one agent. Returns its address, and what somebody there sees.
+fn start_leader() -> (String, TestQueue) {
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, testing::access(Kind::Agent)).unwrap();
+    let agents = vec![agent.local_addr().unwrap().to_string()];
+    std::thread::spawn(move || agent.run());
+    let dir = tempfile::tempdir().unwrap().keep();
+    let queue = TestQueue::new(ResultStore::open(&dir, 100).unwrap());
+    let queue = queue.for_watchers(Arc::new(Log::new(100)));
+    let state = LeaderApiState {
+        queue: queue.clone(),
+        agents: Arc::new(Mutex::new(Vec::new())),
+        leader_metrics: LeaderMetricsState::new(),
+    };
+    let config = QueueConfig {
+        workers: agents,
+        credentials: testing::client(Kind::Leader, Kind::Agent),
+        external_metrics: None,
+        agents: state.agents.clone(),
+        leader_metrics: state.leader_metrics.clone(),
+    };
+    let access = testing::access(Kind::Server);
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let addr = service.local_addr().unwrap().to_string();
+    let scheduler = queue.clone();
+    std::thread::spawn(move || {
+        runtime().block_on(async {
+            tokio::select! {
+                result = leader_api::serve(service, Arc::new(state)) => result.unwrap(),
+                _ = scheduler.run_scheduler(config) => {}
+            }
+        })
+    });
+    (addr, queue)
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap()
+}
+
+fn operator(addr: &str) -> LeaderClient {
+    let credentials = testing::client(Kind::Operator, Kind::Server);
+    LeaderClient::new(addr, Kind::Operator, credentials).unwrap()
+}
+
+fn config(target: &str) -> TestConfig {
+    TestConfig {
+        targets: vec![format!("http://{target}/")],
+        duration: Duration::from_secs(300),
+        rate: RateConfig::Static { rps: 20.0 },
+        control_interval: Duration::from_secs(1),
+        num_cores: 1,
+        ..Default::default()
+    }
+}
+
+/// Look until something is so.
+async fn see(client: &LeaderClient, id: &TestId, is_it: impl Fn(&TestInfo, Option<f64>) -> bool) {
+    let started = Instant::now();
+    loop {
+        let answer = client.look(id, &Question::default()).await.unwrap();
+        let held = answer.news.snapshots.last().and_then(|last| last.held);
+        if is_it(&answer.info, held) {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{answer:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[test]
+fn a_test_can_be_watched_and_changed_from_elsewhere() {
+    let (addr, queue) = start_leader();
+    let server = recording::http();
+    let client = operator(&addr);
+    runtime().block_on(async {
+        assert!(client.tests().await.unwrap().is_empty());
+        let id = queue.enqueue_config(config(&server.addr.to_string()), "test".into());
+        let id = id.unwrap();
+        let known: Vec<_> = client.tests().await.unwrap();
+        assert_eq!(known.iter().map(|test| &test.id).collect::<Vec<_>>(), [&id]);
+        assert_eq!(
+            client.url(&id, "result"),
+            format!("https://{addr}/tests/{id}/result")
+        );
+
+        see(&client, &id, |info, _| info.status == TestStatus::Running).await;
+        let everything = Question {
+            lines_after: Some(0),
+            agent: Some("somebody else".into()),
+            closely: true,
+            ..Default::default()
+        };
+        let answer = client.look(&id, &everything).await.unwrap();
+        assert!(answer.may_change);
+        client.hold(&id, 0.5).await.unwrap();
+        see(&client, &id, |_, held| held == Some(0.5)).await;
+        client.release(&id).await.unwrap();
+        see(&client, &id, |_, held| held.is_none()).await;
+        for now in [false, false, true] {
+            client.stop(&id, now).await.unwrap();
+        }
+        see(&client, &id, |info, _| info.status == TestStatus::Cancelled).await;
+        let news = client.look(&id, &everything).await.unwrap().news;
+        assert_eq!(news.snapshots.last().unwrap().phase, Phase::Finished);
+
+        // It says itself why something has no effect.
+        for refused in [
+            client.hold(&id, 5.0).await,
+            client.release(&id).await,
+            client.stop(&id, true).await,
+        ] {
+            let Err(LeaderError::Refused(why)) = refused else {
+                panic!("{refused:?}");
+            };
+            assert!(
+                why.contains("cancelled") || why.contains("not running"),
+                "{why}"
+            );
+        }
+        // An ID that somebody has typed is no path to anything else.
+        for id in ["t-1", "../agents", "..", "", "a/live?x", "%2e%2e"] {
+            let answer = client.look(&TestId(id.into()), &everything).await;
+            assert!(
+                matches!(answer, Err(LeaderError::NotFound)),
+                "{id}: {answer:?}"
+            );
+        }
+    });
+}
+
+/// Somebody with this certificate, who gives this answer to everything, or closes the
+/// connection if there is none. Returns the address.
+fn peer(access: Access, answer: Option<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let connection = ServerConnection::new(access.tls.clone()).unwrap();
+            let mut stream = StreamOwned::new(connection, stream);
+            let read = stream.read(&mut [0; 4096]);
+            if let (Ok(1..), Some(answer)) = (read, &answer) {
+                let _ = stream.write_all(answer.as_bytes());
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        }
+    });
+    addr
+}
+
+/// What somebody is told who wants to watch a test there.
+fn error_at(client: LeaderClient) -> LeaderError {
+    let (id, question) = (TestId("t-1".into()), Question::default());
+    runtime().block_on(client.look(&id, &question)).unwrap_err()
+}
+
+#[test]
+fn whoever_is_no_such_leader_is_recognised() {
+    let answer = |body: &str| {
+        let length = body.len();
+        let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}");
+        peer(testing::access(Kind::Server), Some(answer))
+    };
+    let status = |status: &str| {
+        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+        peer(testing::access(Kind::Server), Some(answer))
+    };
+    let another_cluster = Machine::new();
+    let access = |kind| peer(testing::access(kind), None);
+    for (addr, is_sure, expected) in [
+        (
+            answer(r#"{"release": "9.8.7", "news": 1}"#),
+            false,
+            "it is of release 9.8.7, and this program of",
+        ),
+        (
+            answer(&format!(
+                r#"{{"release": "{}"}}"#,
+                env!("CARGO_PKG_VERSION")
+            )),
+            false,
+            "cannot understand the answer: missing field",
+        ),
+        (answer("\u{1b}[2J"), false, "cannot understand the answer"),
+        (status("502 Bad Gateway"), false, "HTTP status 502"),
+        (status("503 Service Unavailable"), true, "HTTP status 503"),
+        (status("302 Found"), false, "HTTP status 302"),
+        (access(Kind::Agent), true, "is of kind agent"),
+        (
+            peer(another_cluster.access(Kind::Server), None),
+            true,
+            "this machine does not trust the CA of its certificate",
+        ),
+        (access(Kind::Server), false, "it closed the connection"),
+        ("127.0.0.1:1".into(), true, "Connection refused"),
+    ] {
+        let error = error_at(operator(&addr));
+        let said = error.to_string();
+        assert!(said.contains(expected), "{expected}: {said}");
+        assert!(!said.contains('\u{1b}'));
+        assert_eq!(matches!(error, LeaderError::Refused(_)), is_sure, "{said}");
+    }
+}
+
+/// Else, nobody would know that a view has stopped to say what happens.
+#[test]
+fn a_leader_that_says_nothing_is_not_waited_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let started = Instant::now();
+    let said = error_at(operator(&addr)).to_string();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(said, "it says nothing for 5 s");
+}
+
+#[test]
+fn a_certificate_that_does_not_count_is_explained() {
+    let (addr, _) = start_leader();
+    let metrics = testing::client(Kind::Metrics, Kind::Server);
+    let said = error_at(LeaderClient::new(&addr, Kind::Metrics, metrics).unwrap());
+    assert!(matches!(said, LeaderError::Refused(_)));
+    let said = said.to_string();
+    let expected = "to see all tests and everything in them you need";
+    assert!(
+        said.contains(expected) && said.contains("operator"),
+        "{said}"
+    );
+
+    // One that has ended meanwhile, and one of somebody else.
+    let mut ended = testing::client(Kind::Operator, Kind::Server);
+    ended.until = SystemTime::now();
+    let mut access = testing::access(Kind::Server);
+    let later = SystemTime::now() + Duration::from_secs(20 * 365 * 24 * 60 * 60);
+    Arc::make_mut(&mut access.tls).time_provider = Arc::new(Clock(later));
+    let said = error_at(LeaderClient::new(&peer(access, None), Kind::Operator, ended).unwrap());
+    let said = said.to_string();
+    assert!(
+        said.contains("your certificate was valid until 20"),
+        "{said}"
+    );
+    assert!(
+        said.ends_with("netanvil-cli certs renew operator"),
+        "{said}"
+    );
+
+    let [cluster, other] = [Machine::new(), Machine::new()];
+    let files = netanvil_certs::Files {
+        trusted: cluster.dir().trusted(),
+        ..other.dir().files(Kind::Operator)
+    };
+    let foreign = files.client(Kind::Operator, Kind::Server, SystemTime::now());
+    let leader = peer(cluster.access(Kind::Server), None);
+    let said = error_at(LeaderClient::new(&leader, Kind::Operator, foreign.unwrap()).unwrap());
+    let expected = "it does not trust the CA of your certificate";
+    assert!(said.to_string().contains(expected), "{said}");
+}
+
+/// What a clock says that stands still.
+#[derive(Debug)]
+struct Clock(SystemTime);
+
+impl rustls::time_provider::TimeProvider for Clock {
+    fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
+        let since = self.0.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        Some(rustls::pki_types::UnixTime::since_unix_epoch(since))
+    }
+}

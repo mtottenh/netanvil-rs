@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use netanvil_serve::{Access, Service, Token};
@@ -68,8 +69,13 @@ impl AgentCredentials {
         self,
         workers: &[String],
         metrics_token: Option<&Token>,
-    ) -> Result<(Option<TlsConfig>, Option<Token>)> {
+    ) -> Result<(Option<Arc<rustls::ClientConfig>>, Option<Token>)> {
         let tls = all_or_none("tls", self.tls_ca, self.tls_cert, self.tls_key)?;
+        let tls = tls.as_ref().map(netanvil_proto::build_client_config);
+        let tls = tls
+            .transpose()
+            .map_err(anyhow::Error::msg)
+            .context("cannot use the certificates")?;
         let token = token(self.agent_token_file.as_deref(), AGENT_TOKEN)?;
         if let (Some(control), Some(metrics)) = (&token, metrics_token) {
             ensure!(

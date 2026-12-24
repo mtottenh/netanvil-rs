@@ -1354,7 +1354,7 @@ by a single crate: a second one that wants it has to add a row.
 | `hyper` | `http`, `serve` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
-| `rustls` | `http`, `serve`, `certs`, `proto`, `cli` |
+| `rustls` | `http`, `serve`, `certs`, `proto`, `distributed`, `cli` |
 | `x509-parser` | `serve`, `certs` |
 | `ring`, `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |

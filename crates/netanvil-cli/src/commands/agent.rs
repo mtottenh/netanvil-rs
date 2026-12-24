@@ -65,7 +65,7 @@ pub fn run(
         version = crate::VERSION,
         "starting agent"
     );
-    let mut server = AgentServer::with_access(&listen, cores, node_id, access.clone())
+    let mut server = AgentServer::new(&listen, cores, node_id, access.clone())
         .map_err(|e| explain(Kind::Agent, &listen, e))?;
     let addr = server.local_addr().context("no address for the agent")?;
     announce(Kind::Agent, &listen, addr, &access);

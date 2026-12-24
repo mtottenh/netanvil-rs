@@ -31,8 +31,7 @@ use crate::lifecycle::{Agent, Outcome, StartError};
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
 ///
-/// It runs whatever its clients send, so by default it only listens on loopback.
-/// Use [`with_access`](Self::with_access) for others.
+/// It runs whatever its clients send.
 pub struct AgentServer {
     service: Service,
     /// Optional second listener for metrics only.
@@ -41,16 +40,11 @@ pub struct AgentServer {
 }
 
 impl AgentServer {
-    /// Create an agent that needs no authentication, on a loopback address.
-    pub fn new(bind_addr: &str, cores: usize, node_id: Option<String>) -> std::io::Result<Self> {
-        Self::with_access(bind_addr, cores, node_id, Access::default())
-    }
-
     /// Create an agent for clients that `access` lets in.
     ///
     /// `bind_addr` is a port, or an address and a port, see [`Access::listen`].
     /// `node_id` is an optional human-readable identifier for metrics/logging.
-    pub fn with_access(
+    pub fn new(
         bind_addr: &str,
         cores: usize,
         node_id: Option<String>,

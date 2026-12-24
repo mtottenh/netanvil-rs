@@ -10,9 +10,7 @@ use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::Token;
-use netanvil_types::{
-    ControllerView, HoldCommand, NetAnvilError, SubmissionPolicy, TestConfig, TlsConfig,
-};
+use netanvil_types::{ControllerView, HoldCommand, NetAnvilError, SubmissionPolicy, TestConfig};
 
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
@@ -96,8 +94,8 @@ pub enum NotSent {
 pub struct QueueConfig {
     /// Agent addresses for the distributed coordinator.
     pub workers: Vec<String>,
-    /// Optional mTLS configuration for agent communication.
-    pub tls: Option<TlsConfig>,
+    /// For connections to the agents with certificates on both sides.
+    pub tls: Option<Arc<rustls::ClientConfig>>,
     /// Sent to the agents, which may require it.
     pub token: Option<Token>,
     /// Send private keys for targets to the agents even without TLS.
@@ -433,8 +431,7 @@ impl TestQueue {
                 return self.fail_first(&id, e);
             }
         }
-        let mut coordinator = match HttpNodeClient::new(config.tls.as_ref(), config.token.as_ref())
-        {
+        let mut coordinator = match HttpNodeClient::new(config.tls.clone(), config.token.as_ref()) {
             Ok(client) => {
                 let test = TestRef {
                     test_id: id.0.clone(),

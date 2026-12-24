@@ -3,9 +3,11 @@
 //! These tests start a real load test with the API server, then make
 //! HTTP requests to verify control and metrics endpoints.
 
+use netanvil_certs::testing;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use netanvil_api::{ControlServer, SharedState, TestSide};
@@ -38,11 +40,17 @@ fn start_target_server() -> SocketAddr {
 // Simple HTTP client helpers (no extra deps)
 // ---------------------------------------------------------------------------
 
+/// A connection of an operator.
+fn connect(addr: &str, patience: Duration) -> impl Read + Write {
+    testing::connect(
+        addr,
+        testing::client(Kind::Operator, Kind::Server),
+        patience,
+    )
+}
+
 fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut stream = connect(addr, Duration::from_secs(5));
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
@@ -54,10 +62,7 @@ fn http_get(addr: &str, path: &str) -> (u16, String) {
 }
 
 fn http_put(addr: &str, path: &str, body: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut stream = connect(addr, Duration::from_secs(5));
     write!(
         stream,
         "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -70,10 +75,7 @@ fn http_put(addr: &str, path: &str, body: &str) -> (u16, String) {
 }
 
 fn http_post(addr: &str, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut stream = connect(addr, Duration::from_secs(5));
     write!(
         stream,
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -107,7 +109,7 @@ fn with_api_test(
     verify: impl FnOnce(&str) + Send + 'static,
 ) {
     let shared_state = SharedState::new();
-    let access = Default::default();
+    let access = testing::access(Kind::Server);
     let (server, test) = ControlServer::new("127.0.0.1:0", access, shared_state.clone()).unwrap();
     let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();
@@ -272,10 +274,7 @@ const FOR_RUNNING_TESTS: &[(&str, &str, &str)] = &[
 ];
 
 fn request(addr: &str, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
+    let mut stream = connect(addr, Duration::from_secs(30));
     let json = match body {
         "" => "",
         _ => "Content-Type: application/json\r\n",
@@ -295,7 +294,7 @@ fn request(addr: &str, method: &str, path: &str, body: &str) -> (u16, serde_json
 
 /// A server whose test is played by whoever holds the other side.
 fn server_alone() -> (String, TestSide) {
-    let (access, state) = (Default::default(), SharedState::new());
+    let (access, state) = (testing::access(Kind::Server), SharedState::new());
     let (server, test) = ControlServer::new("127.0.0.1:0", access, state).unwrap();
     let addr = server.local_addr().unwrap().to_string();
     let _server_handle = server.spawn();
@@ -441,7 +440,7 @@ fn the_coordinator_gets_the_parameters_of_an_action() {
 fn post_stop_terminates_test_early() {
     let target = start_target_server();
     let shared_state = SharedState::new();
-    let access = Default::default();
+    let access = testing::access(Kind::Server);
     let (server, test) = ControlServer::new("127.0.0.1:0", access, shared_state.clone()).unwrap();
     let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();

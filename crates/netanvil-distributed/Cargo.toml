@@ -19,6 +19,7 @@ tokio = { workspace = true }
 utoipa = { workspace = true }
 utoipa-scalar = { workspace = true }
 reqwest = { workspace = true }
+rustls = { version = "0.23", features = ["ring"] }
 futures = { workspace = true }
 flume = { workspace = true }
 netanvil-proto = { workspace = true }
@@ -26,6 +27,7 @@ netanvil-serve = { workspace = true }
 
 [dev-dependencies]
 netanvil-agent = { workspace = true, features = ["luajit"] }
+netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
 netanvil-dns = { workspace = true }
 netanvil-runner = { workspace = true }

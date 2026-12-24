@@ -27,7 +27,7 @@ fn alone() -> MutexGuard<'static, ()> {
 }
 
 fn start_agent() -> String {
-    let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let server = AgentServer::new("127.0.0.1:0", 1, None, Default::default()).unwrap();
     let addr = server.local_addr().unwrap().to_string();
     std::thread::spawn(move || server.run());
     addr

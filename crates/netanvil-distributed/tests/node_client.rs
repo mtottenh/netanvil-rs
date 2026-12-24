@@ -30,6 +30,7 @@ fn run(
         test_id: "test".into(),
         leader_id: "leader".into(),
     };
+    let tls = tls.map(|files| netanvil_proto::build_client_config(files).unwrap());
     let client = HttpNodeClient::new(tls, None).unwrap();
     let mut coordinator = DistributedCoordinator::new(client, vec![agent.into()], config, test);
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -83,7 +84,7 @@ fn a_test_runs_over_mutual_tls() {
         trusted_sans: vec!["leader".into()],
         ..Default::default()
     };
-    let agent = AgentServer::with_access("127.0.0.1:0", 1, None, access).unwrap();
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
     let server = recording::http();
@@ -110,7 +111,7 @@ fn a_test_runs_over_mutual_tls() {
 #[test]
 fn a_leader_with_certificates_says_that_an_agent_has_none() {
     let dir = tempfile::tempdir().unwrap();
-    let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, Access::default()).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
     let leader = Authority::new().node(dir.path(), "leader");

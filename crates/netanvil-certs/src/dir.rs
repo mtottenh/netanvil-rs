@@ -110,6 +110,12 @@ const ISSUED: &str = "issued";
 pub struct Dir(PathBuf);
 
 impl Dir {
+    /// The directory with this path, whether it exists or not.
+    #[cfg(feature = "testing")]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }

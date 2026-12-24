@@ -56,7 +56,7 @@ fn run(args: &str) -> Ended {
 }
 
 fn start_agent(artifacts: Option<&std::path::Path>) -> String {
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None, Default::default()).unwrap();
     if let Some(dir) = artifacts {
         server.set_artifact_dir(dir.into());
     }

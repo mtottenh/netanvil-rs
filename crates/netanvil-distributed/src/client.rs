@@ -1,6 +1,7 @@
 //! How the leader reaches its agents.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
@@ -8,7 +9,6 @@ use netanvil_proto::cluster::{
 };
 use netanvil_serve::{Token, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
-use netanvil_types::TlsConfig;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,10 @@ pub struct HttpNodeClient {
 
 impl HttpNodeClient {
     /// `token` is sent to every agent, also if the connection is not encrypted.
-    pub fn new(tls: Option<&TlsConfig>, token: Option<&Token>) -> Result<Self, String> {
+    pub fn new(
+        tls: Option<Arc<rustls::ClientConfig>>,
+        token: Option<&Token>,
+    ) -> Result<Self, String> {
         let mut builder = reqwest::Client::builder()
             // Agents are not web sites: a proxy for those cannot reach them.
             .no_proxy()
@@ -87,10 +90,7 @@ impl HttpNodeClient {
             builder = builder.default_headers(HeaderMap::from_iter([(AUTHORIZATION, value)]));
         }
         let (builder, scheme) = match tls {
-            Some(tls) => {
-                let config = netanvil_proto::build_client_config(tls)?;
-                (builder.use_preconfigured_tls((*config).clone()), "https")
-            }
+            Some(tls) => (builder.use_preconfigured_tls((*tls).clone()), "https"),
             None => (builder, "http"),
         };
         let client = builder

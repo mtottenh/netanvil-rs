@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_distributed::{
     CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
     TestQueue, TestSpec, TestStatus,
 };
-use netanvil_serve::Token;
+use netanvil_serve::{Kind, Token};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy, TestConfig,
@@ -26,7 +27,8 @@ fn alone() -> MutexGuard<'static, ()> {
 
 /// Start an agent that says it has `cores` cores and return its address.
 fn start_agent(cores: usize) -> String {
-    let server = AgentServer::new("127.0.0.1:0", cores, None).unwrap();
+    let access = testing::access(Kind::Agent);
+    let server = AgentServer::new("127.0.0.1:0", cores, None, access).unwrap();
     let addr = server.local_addr().unwrap().to_string();
     std::thread::spawn(move || server.run());
     addr
@@ -67,7 +69,7 @@ fn run_until_killed(
 fn queue_config(agents: &[&str]) -> QueueConfig {
     QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
-        tls: None,
+        tls: Some(testing::client(Kind::Leader, Kind::Agent)),
         token: None,
         allow_unencrypted_target_key: false,
         external_metrics_url: None,
@@ -133,11 +135,18 @@ fn steps(steps: &[(u64, f64)]) -> RateConfig {
     }
 }
 
+/// Somebody else with the certificate of a leader.
+fn another_client() -> reqwest::Client {
+    let certificate = testing::client(Kind::Leader, Kind::Agent);
+    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate).clone());
+    client.no_proxy().build().unwrap()
+}
+
 fn state_of(agent: &str) -> String {
-    let url = format!("http://{agent}/info");
+    let request = another_client().get(format!("https://{agent}/info"));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let info: serde_json::Value = rt
-        .block_on(async { reqwest::get(url).await?.json().await })
+        .block_on(async { request.send().await?.json().await })
         .unwrap();
     info["state"].as_str().unwrap().to_lowercase()
 }
@@ -217,8 +226,8 @@ fn a_test_that_one_agent_rejects_is_stopped_on_the_others() {
         ..config(&recording::http(), RateConfig::Static { rps: 1.0 })
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let start = reqwest::Client::new()
-        .post(format!("http://{busy}/test/start"))
+    let start = another_client()
+        .post(format!("https://{busy}/test/start"))
         .json(&own_test);
     assert!(rt.block_on(start.send()).unwrap().status().is_success());
 
@@ -644,6 +653,7 @@ fn a_leader_does_not_send_private_keys_unencrypted() {
     // A token does not hide anything.
     let token = Token::new("example-for-agents").unwrap();
     let queue_config = QueueConfig {
+        tls: None,
         token: Some(token),
         ..queue_config(&[&addr])
     };

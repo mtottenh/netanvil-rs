@@ -23,6 +23,8 @@ pub mod files;
 mod keys;
 mod lifetime;
 mod request;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod tls;
 mod user_ca;
 

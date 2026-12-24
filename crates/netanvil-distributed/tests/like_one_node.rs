@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue, TestStatus};
 use netanvil_runner::Hooks;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
 use netanvil_types::TestConfig;
 
@@ -115,14 +117,15 @@ fn on_one_node(config: TestConfig, load: Load, push: bool) -> Seen {
 
 fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
     let agents = (0..2).map(|_| {
-        let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+        let access = testing::access(Kind::Agent);
+        let server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
         let addr = server.local_addr().unwrap().to_string();
         std::thread::spawn(move || server.run());
         addr
     });
     let queue_config = QueueConfig {
         workers: agents.collect(),
-        tls: None,
+        tls: Some(testing::client(Kind::Leader, Kind::Agent)),
         token: None,
         allow_unencrypted_target_key: false,
         external_metrics_url: None,

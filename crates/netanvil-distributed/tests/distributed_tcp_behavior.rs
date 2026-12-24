@@ -6,8 +6,10 @@
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_distributed::{DistributedCoordinator, DistributedTestResult, HttpNodeClient};
 use netanvil_proto::cluster::TestRef;
+use netanvil_serve::Kind;
 use netanvil_types::{
     ConnectionConfig, ProtocolConfig, RateConfig, TcpProtocolConfig, TcpTestMode, TestConfig,
     UdpProtocolConfig,
@@ -16,10 +18,16 @@ use netanvil_types::{
 /// Start an agent on a free port and return its address. It serves until the
 /// process exits.
 fn start_agent() -> String {
-    let server = AgentServer::new("127.0.0.1:0", 1, None).expect("start agent");
+    let access = testing::access(Kind::Agent);
+    let server = AgentServer::new("127.0.0.1:0", 1, None, access).expect("start agent");
     let addr = server.local_addr().unwrap().to_string();
     std::thread::spawn(move || server.run());
     addr
+}
+
+/// How the leader reaches them.
+fn new_client() -> HttpNodeClient {
+    HttpNodeClient::new(Some(testing::client(Kind::Leader, Kind::Agent)), None).unwrap()
 }
 
 /// Run a test on these agents.
@@ -28,7 +36,7 @@ fn run(agents: Vec<String>, config: TestConfig) -> DistributedTestResult {
         test_id: "test".into(),
         leader_id: "leader".into(),
     };
-    let client = HttpNodeClient::new(None, None).unwrap();
+    let client = new_client();
     let mut coordinator = DistributedCoordinator::new(client, agents, config, test);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let result = rt.block_on(coordinator.run()).unwrap();

@@ -6,7 +6,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{Placement, RateConfig, TestConfig};
 use serde::Serialize;
@@ -26,10 +28,13 @@ struct Agent {
 }
 
 fn start_agent() -> Agent {
-    let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    let url = format!("http://{}", server.local_addr().unwrap());
+    let access = testing::access(Kind::Agent);
+    let server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let url = format!("https://{}", server.local_addr().unwrap());
     std::thread::spawn(move || server.run());
+    let certificate = testing::client(Kind::Leader, Kind::Agent);
     let client = reqwest::blocking::Client::builder()
+        .use_preconfigured_tls((*certificate).clone())
         .no_proxy()
         .build()
         .unwrap();

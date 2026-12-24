@@ -9,7 +9,7 @@ use netanvil_distributed::{
     LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
 use netanvil_serve::Token;
-use netanvil_types::{TestConfig, TestSpec, TlsConfig};
+use netanvil_types::{TestConfig, TestSpec};
 
 use crate::access::{AgentCredentials, MetricsAccess};
 use crate::commands::signals::Signals;
@@ -197,7 +197,7 @@ pub fn run(
 /// A test that can be handed to the agents.
 pub(crate) struct Checked {
     pub config: TestConfig,
-    pub tls: Option<TlsConfig>,
+    pub tls: Option<Arc<rustls::ClientConfig>>,
     pub token: Option<Token>,
     pub metrics_token: Option<Token>,
 }

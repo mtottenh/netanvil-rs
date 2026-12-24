@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Certificates of a netanvil-rs cluster: who signs them, what they say and where they are"
 
+[features]
+# Certificates for the tests of other crates.
+testing = []
+
 [dependencies]
 netanvil-serve = { workspace = true }
 libc = { workspace = true }

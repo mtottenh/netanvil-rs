@@ -13,7 +13,7 @@ use serde_json::Value;
 #[test]
 fn a_test_whose_plugin_does_not_stop_has_a_result_but_does_not_pass() {
     netanvil_plugin::watchdog::set_interrupting(false);
-    let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, Default::default()).unwrap();
     let workers = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
     let dir = tempfile::tempdir().unwrap();

@@ -622,7 +622,9 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
     let result = run(
         TestConfig {
             duration: Duration::from_secs(600),
-            rate: RateConfig::Static { rps: 1000.0 },
+            // The queue is full long before the stop after one second. If it was
+            // not, the result would be the error that the generator always fails.
+            rate: RateConfig::Static { rps: 5000.0 },
             // It is not this that ends the test.
             drain_timeout: Some(Duration::from_secs(60)),
             plugin,

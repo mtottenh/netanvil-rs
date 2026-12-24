@@ -286,6 +286,9 @@ fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessme
     }
 }
 
+/// The file with the IDs of [`ResultStore::unwanted`], one in each line.
+const UNWANTED: &str = "unwanted";
+
 /// Filesystem-backed store for test entries.
 pub struct ResultStore {
     dir: PathBuf,
@@ -294,6 +297,23 @@ pub struct ResultStore {
     /// files.
     index: Vec<(u64, TestInfo)>,
     leader_id: String,
+    unwanted: Vec<String>,
+}
+
+/// Without the list, an agent may be busy for a minute more when a test begins.
+/// That is no reason not to start.
+fn unwanted(path: &Path) -> Vec<String> {
+    match fs::read_to_string(path) {
+        Ok(ids) => ids.lines().map(String::from).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            tracing::warn!(
+                "cannot read {}, which tests were cancelled twice: {e}",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
 }
 
 impl ResultStore {
@@ -337,12 +357,32 @@ impl ResultStore {
             (&a.created_at, m, &a.id.0).cmp(&(&b.created_at, n, &b.id.0))
         });
         let leader_id = leader_id(&dir)?;
+        let unwanted = unwanted(&dir.join(UNWANTED));
         Ok(Self {
             dir,
             max_results,
             index,
             leader_id,
+            unwanted,
         })
+    }
+
+    /// IDs of tests that somebody has cancelled twice. An agent that could not be
+    /// told may still wait for the last requests of one, whatever has become of
+    /// this leader meanwhile.
+    pub fn unwanted(&self) -> &[String] {
+        &self.unwanted
+    }
+
+    /// If they cannot be stored, they are forgotten when the leader ends.
+    pub fn set_unwanted(&mut self, ids: Vec<String>) {
+        if ids == self.unwanted {
+            return;
+        }
+        if let Err(e) = atomic_write(&self.dir.join(UNWANTED), ids.join("\n").as_bytes()) {
+            tracing::warn!("cannot store which tests were cancelled twice: {e}");
+        }
+        self.unwanted = ids;
     }
 
     /// By which agents recognize the leader that uses this directory, also after
@@ -448,7 +488,7 @@ fn close_to_others(dir: &Path) -> std::io::Result<()> {
         let name = file.file_name();
         let name = name.to_str().unwrap_or_default();
         let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
-        let is_ours = matches!(stem, "leader-id" | "index") || stem.starts_with("t-");
+        let is_ours = matches!(stem, "leader-id" | "index" | UNWANTED) || stem.starts_with("t-");
         let is_ours = is_ours && matches!(extension, "" | "json" | "tmp");
         if is_ours && file.file_type()?.is_file() {
             restrict(&file.path(), 0o600);
@@ -893,6 +933,20 @@ mod tests {
         }
         assert_eq!(ids(&store), ["t-2"]);
         assert_eq!(ids(&ResultStore::open(dir.path(), 10).unwrap()), ["t-2"]);
+    }
+
+    #[test]
+    fn a_damaged_list_of_unwanted_tests_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ResultStore::open(dir.path(), 10).unwrap();
+        let ids = vec!["t-1".to_string(), "t-2".into()];
+        open().set_unwanted(ids.clone());
+        assert_eq!(open().unwanted(), ids);
+        std::fs::write(dir.path().join(UNWANTED), [0xff]).unwrap();
+        assert!(open().unwanted().is_empty());
+        std::fs::remove_file(dir.path().join(UNWANTED)).unwrap();
+        std::fs::create_dir(dir.path().join(UNWANTED)).unwrap();
+        assert!(open().unwanted().is_empty());
     }
 
     #[test]

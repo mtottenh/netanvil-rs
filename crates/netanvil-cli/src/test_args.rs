@@ -771,6 +771,7 @@ impl TestArgs {
             None => Protocol::Http,
         };
         check_effects(&self, given, protocol)?;
+        crate::check_metrics_url(self.records.external_metrics_url.as_ref())?;
         let plugin = self.plugin.load()?;
         let has_plugin = plugin.is_some();
         // Others may leave out the payload, and then get this one.
@@ -1791,7 +1792,7 @@ mod tests {
     fn a_target_needs_a_known_scheme() {
         for target in ["a:1", "ftp://a", "tpc://a:1"] {
             let error = error(&format!("--url {target} --mode echo"));
-            assert!(error.contains(&format!("'{target}'")), "{error}");
+            assert!(error.contains("invalid target"), "{error}");
             assert!(error.contains("https://, tcp://"), "{error}");
         }
         assert_eq!(

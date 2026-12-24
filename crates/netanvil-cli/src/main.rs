@@ -197,7 +197,7 @@ enum Commands {
         no_submitted_metrics_url: bool,
 
         /// URL to poll for external metrics, for tests without their own
-        #[arg(long, requires = "external_metrics_field", value_parser = metrics_url)]
+        #[arg(long, requires = "external_metrics_field")]
         external_metrics_url: Option<String>,
 
         /// JSON field name to extract from external metrics
@@ -221,8 +221,10 @@ fn help_for_max_plugin_memory() -> String {
     )
 }
 
-fn metrics_url(url: &str) -> Result<String, String> {
-    MetricsSource::check_url(url).map(|()| url.into())
+/// Not a `value_parser`, as clap would repeat the URL, which can have a password.
+fn check_metrics_url(url: Option<&String>) -> anyhow::Result<()> {
+    let checked = url.map_or(Ok(()), |url| MetricsSource::check_url(url));
+    checked.map_err(|e| anyhow::anyhow!("--external-metrics-url: {e}"))
 }
 
 /// One of `--workers`. A mistake would otherwise show when a test begins.
@@ -269,10 +271,11 @@ fn main() -> ExitCode {
     let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
-            let e = match access::about_old_option(&e) {
+            let mut e = match access::about_old_option(&e) {
                 Some(text) => Cli::command().error(e.kind(), text),
                 None => e,
             };
+            hide_secret(&mut e);
             // Includes --help and --version, which are no errors.
             let _ = e.print();
             if !e.use_stderr() {
@@ -302,6 +305,40 @@ fn main() -> ExitCode {
             }
             failure.code.into()
         }
+    }
+}
+
+/// Options whose value can have a password or a key in it.
+const SECRET_OPTIONS: [&str; 8] = [
+    "--header",
+    "--workers",
+    "--url",
+    "--external-metrics-url",
+    "--payload",
+    "--payload-hex",
+    "--redis-command",
+    "--redis-arg",
+];
+
+/// clap repeats a value that is wrong, and errors end up in logs.
+fn hide_secret(error: &mut clap::Error) {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
+        return;
+    };
+    // The rest of a value without quotes, as in `--header Authorization: Bearer x`.
+    if error.kind() == ErrorKind::UnknownArgument && !option.starts_with('-') {
+        error.insert(ContextKind::InvalidArg, ContextValue::String("...".into()));
+        let tip = "a value that contains a space needs quotes around it";
+        let tips = ContextValue::StyledStrs(vec![tip.into()]);
+        error.insert(ContextKind::Suggested, tips);
+        return;
+    }
+    // For example `--header <HEADER>`.
+    let name = option.split([' ', '=']).next().unwrap_or_default();
+    if SECRET_OPTIONS.contains(&name) && error.get(ContextKind::InvalidValue).is_some() {
+        let hidden = ContextValue::String("...".into());
+        error.insert(ContextKind::InvalidValue, hidden);
     }
 }
 
@@ -406,6 +443,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             external_metrics_url,
             external_metrics_field,
         } => {
+            check_metrics_url(external_metrics_url.as_ref()).map_err(Failure::usage)?;
             let external_metrics =
                 MetricsSource::from_options(external_metrics_url, external_metrics_field)
                     .map_err(Failure::usage)?;

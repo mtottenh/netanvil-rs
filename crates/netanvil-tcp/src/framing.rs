@@ -5,22 +5,57 @@
 //! see different messages from the ones being measured. The read side only
 //! determines how long a response is; its content is discarded.
 
+use std::cell::RefCell;
 use std::io;
 
+use bytes::Bytes;
 use compio::io::AsyncRead;
-use netanvil_net::{invalid_request, StreamReader};
+use netanvil_net::{find, invalid_request, Message, StreamReader};
 use netanvil_types::ExecutionError;
 
 use crate::spec::TcpFraming;
 
+/// The last large payload that was found not to contain the delimiter.
+///
+/// To search one takes a good part of the time spent on its request, and most
+/// tests always send the same.
+#[derive(Default)]
+pub struct Searched(RefCell<Option<(Bytes, Vec<u8>)>>);
+
+/// Payloads of at least this size are remembered.
+const LARGE: usize = 16 * 1024;
+
+impl Searched {
+    /// Whether a message of `payload` and `delimiter` ends where it should.
+    fn is_unambiguous(&self, payload: &Bytes, delimiter: &[u8]) -> bool {
+        if let Some((known, by)) = &*self.0.borrow() {
+            // The memory of `known` cannot have been reused for something else.
+            if known.as_ptr() == payload.as_ptr() && known.len() == payload.len() && by == delimiter
+            {
+                return true;
+            }
+        }
+        // The end of the payload can combine with the delimiter into an earlier
+        // match.
+        let tail = &payload[payload.len().saturating_sub(delimiter.len() - 1)..];
+        let unambiguous = find(payload, delimiter).is_none()
+            && find(&[tail, delimiter].concat(), delimiter) == Some(tail.len());
+        if unambiguous && payload.len() >= LARGE {
+            self.0.replace(Some((payload.clone(), delimiter.to_vec())));
+        }
+        unambiguous
+    }
+}
+
 /// Append `payload`, framed according to `framing`, to `out`.
 pub fn encode_frame(
-    out: &mut Vec<u8>,
-    payload: &[u8],
+    out: &mut Message,
+    payload: &Bytes,
     framing: &TcpFraming,
+    searched: &Searched,
 ) -> Result<(), ExecutionError> {
     match framing {
-        TcpFraming::Raw => out.extend_from_slice(payload),
+        TcpFraming::Raw => out.push(payload),
 
         TcpFraming::LengthPrefixed { width } => {
             let too_long = || {
@@ -30,37 +65,31 @@ pub fn encode_frame(
                 ))
             };
             match width {
-                1 => out.push(u8::try_from(payload.len()).map_err(|_| too_long())?),
-                2 => out.extend_from_slice(
+                1 => out.copy(&[u8::try_from(payload.len()).map_err(|_| too_long())?]),
+                2 => out.copy(
                     &u16::try_from(payload.len())
                         .map_err(|_| too_long())?
                         .to_be_bytes(),
                 ),
-                4 => out.extend_from_slice(
+                4 => out.copy(
                     &u32::try_from(payload.len())
                         .map_err(|_| too_long())?
                         .to_be_bytes(),
                 ),
                 _ => return Err(unsupported_width(*width)),
             }
-            out.extend_from_slice(payload);
+            out.push(payload);
         }
 
         TcpFraming::Delimiter(delimiter) => {
             if delimiter.is_empty() {
                 return Err(invalid_request("empty delimiter"));
             }
-            let start = out.len();
-            out.extend_from_slice(payload);
-            out.extend_from_slice(delimiter);
-            // Search payload and delimiter together: the end of the payload
-            // can combine with the delimiter into an earlier match.
-            let first = out[start..]
-                .windows(delimiter.len())
-                .position(|w| w == delimiter);
-            if first != Some(payload.len()) {
+            if !searched.is_unambiguous(payload, delimiter) {
                 return Err(invalid_request("payload contains the delimiter"));
             }
+            out.push(payload);
+            out.copy(delimiter);
         }
 
         TcpFraming::FixedSize(size) => {
@@ -70,8 +99,8 @@ pub fn encode_frame(
                     payload.len()
                 )));
             }
-            out.extend_from_slice(payload);
-            out.resize(out.len() + size - payload.len(), 0);
+            out.push(payload);
+            out.pad(size - payload.len());
         }
     }
     Ok(())
@@ -149,11 +178,22 @@ pub fn surplus_hint(framing: &TcpFraming) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compio::buf::IoVectoredBuf;
     use netanvil_types::ClientError;
 
     fn encode(payload: &[u8], framing: TcpFraming) -> Result<Vec<u8>, ExecutionError> {
-        let mut out = Vec::new();
-        encode_frame(&mut out, payload, &framing).map(|()| out)
+        let mut out = Message::default();
+        encode_frame(
+            &mut out,
+            &Bytes::copy_from_slice(payload),
+            &framing,
+            &Searched::default(),
+        )?;
+        Ok(bytes(&out))
+    }
+
+    fn bytes(message: &Message) -> Vec<u8> {
+        message.iter_slice().collect::<Vec<_>>().concat()
     }
 
     fn assert_invalid(result: Result<Vec<u8>, ExecutionError>) {
@@ -195,6 +235,7 @@ mod tests {
         let crlf = || TcpFraming::Delimiter(b"\r\n".to_vec());
         assert_eq!(encode(b"PING", crlf()).unwrap(), b"PING\r\n");
         assert_eq!(encode(b"PING\r", crlf()).unwrap(), b"PING\r\r\n");
+        assert_eq!(encode(b"", crlf()).unwrap(), b"\r\n");
     }
 
     #[test]
@@ -203,6 +244,24 @@ mod tests {
         // "ab" + "bb": the first match is one byte early.
         assert_invalid(encode(b"ab", TcpFraming::Delimiter(b"bb".to_vec())));
         assert_invalid(encode(b"ab", TcpFraming::Delimiter(vec![])));
+    }
+
+    #[test]
+    fn only_the_same_payload_is_not_searched_again() {
+        let searched = Searched::default();
+        let payload = |last| Bytes::from([&[b'a'; LARGE][..], &[last]].concat());
+        let (good, bad) = (payload(b'a'), payload(b'\n'));
+        for _ in 0..2 {
+            assert!(searched.is_unambiguous(&good, b"\n"));
+            // The payload is remembered, but not for this delimiter.
+            assert!(!searched.is_unambiguous(&good, b"a"));
+            assert!(!searched.is_unambiguous(&bad, b"\n"));
+            assert!(searched.is_unambiguous(&bad.slice(..LARGE), b"\n"));
+            assert!(!searched.is_unambiguous(&bad, b"\n"));
+        }
+        assert!(searched.is_unambiguous(&good, b"\n"));
+        let known = searched.0.borrow();
+        assert_eq!(known.as_ref().unwrap().0.as_ptr(), good.as_ptr());
     }
 
     #[test]
@@ -216,9 +275,11 @@ mod tests {
 
     #[test]
     fn frames_are_appended() {
-        let mut out = b"header".to_vec();
-        encode_frame(&mut out, b"x", &TcpFraming::Delimiter(b"\n".to_vec())).unwrap();
-        assert_eq!(out, b"headerx\n");
+        let mut out = Message::new(Vec::new());
+        out.copy(b"header");
+        let framing = TcpFraming::Delimiter(b"\n".to_vec());
+        encode_frame(&mut out, &"x".into(), &framing, &Searched::default()).unwrap();
+        assert_eq!(bytes(&out), b"headerx\n");
     }
 
     #[compio::test]

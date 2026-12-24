@@ -13,7 +13,7 @@ use super::smoothing::median;
 const DIFFERENT: f64 = 2.0;
 /// How long the rate has to stay at its bound, and the signal on the wrong side.
 /// An outage often is shorter, and noise does not last.
-const PATIENCE: Duration = POLICY_TICK.saturating_mul(10);
+pub const PATIENCE: Duration = POLICY_TICK.saturating_mul(10);
 /// Change relative to the goal that is not just noise.
 const NOTABLE: f64 = 0.1;
 /// Number of values at the lowest and at the highest rates of which the median is

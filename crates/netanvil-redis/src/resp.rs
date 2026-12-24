@@ -6,8 +6,10 @@
 use std::fmt;
 use std::io;
 
+use bytes::Bytes;
+use compio::buf::IoVectoredBuf;
 use compio::io::AsyncRead;
-use netanvil_net::StreamReader;
+use netanvil_net::{Message, StreamReader};
 
 /// Longest status, error or length line accepted.
 const MAX_LINE: usize = 64 * 1024;
@@ -28,37 +30,25 @@ const MIN_VALUE_LEN: usize = 3;
 /// The command itself is the first element; `args` follow.
 /// Example: `encode_command("SET", &["mykey".into(), "myvalue".into()])` produces
 /// `*3\r\n$3\r\nSET\r\n$5\r\nmykey\r\n$7\r\nmyvalue\r\n`.
-pub fn encode_command(command: &str, args: &[String]) -> Vec<u8> {
-    let mut buf =
-        Vec::with_capacity(64 + command.len() + args.iter().map(|a| a.len() + 16).sum::<usize>());
-    append_command(&mut buf, command, args);
-    buf
+pub fn encode_command(command: &str, args: &[Bytes]) -> Vec<u8> {
+    let mut message = Message::default();
+    append_command(&mut message, command, args);
+    message.iter_slice().collect::<Vec<_>>().concat()
 }
 
-/// Like [`encode_command`], but appends to an existing buffer.
-pub(crate) fn append_command(buf: &mut Vec<u8>, command: &str, args: &[String]) {
-    let num_elements = 1 + args.len();
-
-    // Array header
-    buf.extend_from_slice(b"*");
-    buf.extend_from_slice(num_elements.to_string().as_bytes());
-    buf.extend_from_slice(b"\r\n");
-
-    // Command as bulk string
-    write_bulk_string(buf, command.as_bytes());
-
-    // Each argument as bulk string
+/// Like [`encode_command`], but does not copy large arguments.
+pub(crate) fn append_command(message: &mut Message, command: &str, args: &[Bytes]) {
+    message.text(format_args!(
+        "*{}\r\n${}\r\n",
+        1 + args.len(),
+        command.len()
+    ));
+    message.copy(command.as_bytes());
     for arg in args {
-        write_bulk_string(buf, arg.as_bytes());
+        message.text(format_args!("\r\n${}\r\n", arg.len()));
+        message.push(arg);
     }
-}
-
-fn write_bulk_string(buf: &mut Vec<u8>, data: &[u8]) {
-    buf.extend_from_slice(b"$");
-    buf.extend_from_slice(data.len().to_string().as_bytes());
-    buf.extend_from_slice(b"\r\n");
-    buf.extend_from_slice(data);
-    buf.extend_from_slice(b"\r\n");
+    message.copy(b"\r\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +129,25 @@ pub async fn read_response<S: AsyncRead>(
     reader: &mut StreamReader,
     max_bytes: usize,
 ) -> io::Result<(RespValue, usize)> {
+    read_value(stream, reader, max_bytes, true).await
+}
+
+/// Like [`read_response`], but discards the content of bulk strings: those in
+/// the value are empty.
+pub(crate) async fn read_outcome<S: AsyncRead>(
+    stream: &mut S,
+    reader: &mut StreamReader,
+    max_bytes: usize,
+) -> io::Result<(RespValue, usize)> {
+    read_value(stream, reader, max_bytes, false).await
+}
+
+async fn read_value<S: AsyncRead>(
+    stream: &mut S,
+    reader: &mut StreamReader,
+    max_bytes: usize,
+    keep: bool,
+) -> io::Result<(RespValue, usize)> {
     let mut used = 0;
     // Arrays being read, outermost first, with the number of missing elements.
     let mut open: Vec<(usize, Vec<RespValue>)> = Vec::new();
@@ -158,8 +167,13 @@ pub async fn read_response<S: AsyncRead>(
                 if len.saturating_add(2) > left {
                     return Err(invalid(format!("reply exceeds {max_bytes} bytes")));
                 }
-                let mut data = reader.take(stream, len + 2).await?;
-                if data.split_off(len) != b"\r\n" {
+                let data = if keep {
+                    reader.take(stream, len).await?
+                } else {
+                    reader.skip(stream, len, |_| ()).await?;
+                    Vec::new()
+                };
+                if reader.take(stream, 2).await? != b"\r\n" {
                     return Err(invalid("bulk string is longer than announced"));
                 }
                 used += len + 2;

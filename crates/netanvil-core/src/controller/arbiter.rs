@@ -26,7 +26,7 @@ use super::wrong_way::Bound;
 /// Binding label while the target does not complete any requests.
 const NO_COMPLETIONS: &str = "no-completions";
 /// How long a target may go without completing anything before the rate is cut.
-const STALL_PATIENCE: Duration = POLICY_TICK.saturating_mul(3);
+pub const STALL_PATIENCE: Duration = POLICY_TICK.saturating_mul(3);
 /// Cut applied to a stalled target, once per feedback delay.
 const STALL_CUT: f64 = 0.5;
 /// Requests expected in a window from which "none completed" is suspicious when

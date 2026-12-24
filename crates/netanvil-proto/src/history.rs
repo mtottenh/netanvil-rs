@@ -64,6 +64,13 @@ impl<T> History<T> {
         (self.moments, self.positions) = (moments, positions);
     }
 
+    /// Take back the latest one.
+    pub fn pop(&mut self) -> Option<T> {
+        self.positions.pop_back()?;
+        self.added -= 1;
+        self.moments.pop_back()
+    }
+
     pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
         self.moments.iter_mut()
     }
@@ -112,5 +119,18 @@ mod tests {
         let mut history = History::new(1_000);
         (0..1_000).for_each(|n| history.push(n, |_| 0));
         assert!(history.iter().copied().eq(0..1_000));
+    }
+
+    #[test]
+    fn what_is_taken_back_leaves_no_gap() {
+        let (mut history, mut other) = (History::new(100), History::new(100));
+        for n in 0..1_000 {
+            other.push(n, |_| 0);
+            history.push(-1, |_| 0);
+            assert_eq!(history.pop(), Some(-1));
+            history.push(n, |_| 0);
+        }
+        assert_eq!(*history, *other);
+        assert_eq!(History::<u8>::new(8).pop(), None);
     }
 }

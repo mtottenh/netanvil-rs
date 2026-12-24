@@ -30,6 +30,7 @@ pub type Secs = f64;
 pub struct Snapshot {
     /// Greater than in every earlier one. There can be gaps.
     pub number: u64,
+    /// Since it began to send. 0 while it prepares.
     pub at: Secs,
     /// The time that the figures are about.
     pub interval: Secs,

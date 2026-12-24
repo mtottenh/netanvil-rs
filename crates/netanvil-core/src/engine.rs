@@ -37,7 +37,7 @@ use crate::timer_thread::{
 };
 
 /// How long workers may take to build their request pipelines.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Time between the moment all threads are ready and the start of the
 /// schedule. Leaves room to start the timer thread.

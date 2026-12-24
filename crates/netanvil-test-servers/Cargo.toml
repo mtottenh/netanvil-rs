@@ -28,6 +28,7 @@ path = "src/bin/test_server.rs"
 compio = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-types = { workspace = true }
+netanvil-redis = { workspace = true }
 netanvil-tcp = { workspace = true }
 netanvil-udp = { workspace = true }
 serde_json = { workspace = true }

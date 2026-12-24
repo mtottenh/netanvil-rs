@@ -98,7 +98,7 @@ async fn cancelled_requests_leave_no_sockets_behind() {
         });
         let spec = UdpRequestSpec {
             target: udp.1,
-            payload: b"ping".to_vec(),
+            payload: "ping".into(),
             expect_response: true,
             response_max_bytes: 100,
         };

@@ -5,6 +5,8 @@
 
 use std::net::SocketAddr;
 
+use bytes::Bytes;
+
 use crate::request::ProtocolSpec;
 
 /// A Redis command to execute.
@@ -14,8 +16,9 @@ pub struct RedisRequestSpec {
     pub target: SocketAddr,
     /// Redis command (e.g., "SET", "GET", "LPUSH").
     pub command: String,
-    /// Command arguments (e.g., ["key", "value"]).
-    pub args: Vec<String>,
+    /// Command arguments (e.g., ["key", "value"]). Requests with the same
+    /// arguments share them.
+    pub args: Vec<Bytes>,
 }
 
 impl ProtocolSpec for RedisRequestSpec {}

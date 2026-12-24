@@ -73,7 +73,7 @@ The binary supports three invocation patterns:
 	getsockopt(TCP_INFO) via io_uring linked SQEs. Records RTT, retransmits,
 	and lost segments into server metrics. Requires kernel >= 6.7 for
 	IORING_OP_URING_CMD; automatically disabled with a warning on older
-	kernels. Default: _0.0_ (disabled).
+	kernels. _0_ disables it. Default: _0.0_.
 
 # UDP OPTIONS
 

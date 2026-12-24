@@ -72,11 +72,14 @@ struct Backoff {
     /// reached the intended value, or when its violation was last found to be
     /// shrinking. The last entry is for missing completions.
     waiting_since: Vec<Instant>,
+    /// When that ends, if it does not depend on the latency any more.
+    waiting_until: Vec<Option<Instant>>,
     /// Highest momentary severity of each constraint while it waited.
     peak: Vec<f64>,
     /// How bad it was at the cut, by the worst metric. One event shows in several
-    /// of them, and not in all at the same time.
-    level: f64,
+    /// of them, and not in all at the same time. After a command, that is not
+    /// known until the next window ends.
+    level: Option<f64>,
     /// Each constraint: for how many windows it has been much worse than that.
     worse: Vec<u32>,
     /// This cut did not wait for the effect of the one before. The same news
@@ -86,6 +89,20 @@ struct Backoff {
     floored: bool,
     /// Somebody lowered the rate; no constraint asked for it.
     commanded: bool,
+}
+
+impl Backoff {
+    fn is_waiting(&self, slot: usize, delay: Duration, now: Instant) -> bool {
+        match self.waiting_until[slot] {
+            Some(end) => now < end,
+            None => now.duration_since(self.waiting_since[slot]) < delay,
+        }
+    }
+
+    fn wait_again(&mut self, slot: usize, now: Instant) {
+        self.waiting_since[slot] = now;
+        self.waiting_until[slot] = None;
+    }
 }
 
 /// A cut that rate-of-change limits spread over several ticks.
@@ -251,7 +268,7 @@ impl Arbiter {
         let Some(backoff) = &mut self.backoff else {
             return true;
         };
-        if now.duration_since(backoff.waiting_since[slot]) < delay {
+        if backoff.is_waiting(slot, delay, now) {
             // Old news: it may still get worse before the cut shows.
             backoff.peak[slot] = backoff.peak[slot].max(momentary);
             return !backoff.escalated
@@ -267,7 +284,7 @@ impl Arbiter {
         if shrinking && momentary.is_finite() {
             // The cut works. Give it another delay, and judge the next step
             // from here.
-            backoff.waiting_since[slot] = now;
+            backoff.wait_again(slot, now);
             backoff.peak[slot] = momentary;
             self.cut_severity[slot] = severity;
             return false;
@@ -278,9 +295,9 @@ impl Arbiter {
     /// Whether the metrics may still show the rate before it was lowered by a
     /// command.
     fn awaits_command(&self, slot: usize, now: Instant) -> bool {
-        self.backoff.as_ref().is_some_and(|b| {
-            b.commanded && now.duration_since(b.waiting_since[slot]) < self.delay_for(slot)
-        })
+        self.backoff
+            .as_ref()
+            .is_some_and(|b| b.commanded && b.is_waiting(slot, self.delay_for(slot), now))
     }
 
     /// Wait for the effect of a command that has lowered the rate, as after a
@@ -288,11 +305,14 @@ impl Arbiter {
     ///
     /// The wait starts when a clearly higher rate was last applied. So commands
     /// that hardly change the rate do not put off a cut again and again.
-    fn wait_for_command(&mut self) {
+    fn wait_for_command(&mut self, now: Instant) {
         let Some(since) = self.history.last_above(self.rate * CLEARLY_HIGHER) else {
             return;
         };
         let slots = self.constraints.len() + 1;
+        if (0..slots).all(|slot| now.duration_since(since) >= self.delay_for(slot)) {
+            return;
+        }
         let mut waiting_since = vec![since; slots];
         if let Some(backoff) = &self.backoff {
             if backoff.waiting_since.iter().all(|at| *at >= since) {
@@ -304,14 +324,45 @@ impl Arbiter {
         }
         self.backoff = Some(Backoff {
             waiting_since,
+            waiting_until: vec![None; slots],
             peak: vec![0.0; slots],
-            level: EXTREME_SEVERITY,
+            level: None,
             worse: vec![0; slots],
-            // How bad it gets meanwhile says nothing about the new rate.
-            escalated: true,
+            escalated: false,
             floored: false,
             commanded: true,
         });
+    }
+
+    /// Decide with the first window that ends after a command what may end the
+    /// wait for it.
+    ///
+    /// If a limit was violated already, the requests from before can get slower
+    /// for as long as the target works on their queue. So the wait follows the
+    /// latency, and it does not matter how bad it gets. If all was well, there is
+    /// no such queue: what gets bad now is news, and must neither prolong the
+    /// wait nor be ignored. In both cases, a wait that is over stays over.
+    fn see_command(&mut self, momentary: &[f64], now: Instant) {
+        let delays: Vec<_> = (0..momentary.len()).map(|i| self.delay_for(i)).collect();
+        let Some(backoff) = self.backoff.as_mut().filter(|b| b.commanded) else {
+            return;
+        };
+        let is_first = backoff.level.is_none();
+        if is_first {
+            let worst = momentary.iter().copied().fold(0.0, f64::max);
+            backoff.level = Some(worst.max(1.0));
+            backoff.escalated = worst >= 1.0;
+        }
+        for (slot, delay) in delays.into_iter().enumerate() {
+            if backoff.waiting_until[slot].is_some() {
+                continue;
+            }
+            if is_first && !backoff.escalated {
+                backoff.waiting_until[slot] = Some(backoff.waiting_since[slot] + delay);
+            } else if !backoff.is_waiting(slot, delay, now) {
+                backoff.waiting_until[slot] = Some(now);
+            }
+        }
     }
 
     /// Where a cut by `slot` leads, after the known-good floor.
@@ -353,7 +404,7 @@ impl Arbiter {
         let escalated = self
             .backoff
             .as_ref()
-            .is_some_and(|b| now.duration_since(b.waiting_since[slot]) < delay);
+            .is_some_and(|b| b.is_waiting(slot, delay, now));
         // What the cut was made for. If smoothing still hid how bad it is, the
         // cut was too gentle, and another one has to be possible.
         let worst = severities.iter().copied().fold(0.0, f64::max);
@@ -363,8 +414,9 @@ impl Arbiter {
         };
         self.backoff = Some(Backoff {
             waiting_since: vec![now; severities.len()],
+            waiting_until: vec![None; severities.len()],
             peak: momentary.to_vec(),
-            level,
+            level: Some(level),
             worse: vec![0; severities.len()],
             escalated,
             floored,
@@ -467,13 +519,15 @@ impl Arbiter {
             .collect();
         momentary.push(severities[stall_slot]);
 
-        if let Some(backoff) = &mut self.backoff {
+        let level = self.backoff.as_ref().and_then(|b| b.level);
+        self.see_command(&momentary, now);
+        if let (Some(backoff), Some(level)) = (&mut self.backoff, level) {
             for (worse, momentary) in backoff.worse.iter_mut().zip(&momentary) {
                 // Severities have no upper bound here: after a bad start it can
                 // still get much worse. What is infinitely bad counts as worse
                 // than itself, since nothing shows whether it did get worse: a
                 // target that does not answer after the first cut gets a second.
-                let is_worse = *momentary >= ESCALATING * backoff.level && *momentary > 1.0;
+                let is_worse = *momentary >= ESCALATING * level && *momentary > 1.0;
                 *worse = if is_worse { *worse + 1 } else { 0 };
             }
         }
@@ -609,7 +663,7 @@ impl Arbiter {
             .clamp(self.bounds.min_rps, self.bounds.max_rps);
         if let Some(descent) = &self.descent {
             if let Some(backoff) = &mut self.backoff {
-                backoff.waiting_since.fill(now);
+                (0..=self.constraints.len()).for_each(|slot| backoff.wait_again(slot, now));
             }
             if rate <= descent.target.max(self.bounds.min_rps) * 1.001 {
                 self.descent = None;
@@ -731,7 +785,7 @@ impl Arbiter {
             if self.descent.as_ref().is_some_and(|d| d.target >= rate) {
                 self.descent = None;
             }
-            self.wait_for_command();
+            self.wait_for_command(now);
         } else {
             self.last_increase = Some(now);
         }
@@ -765,8 +819,12 @@ impl RateController for Arbiter {
     }
 
     fn pause(&mut self, rps: f64) {
+        let now = self.clock.now();
         let applied = self.held.replace(rps).unwrap_or(self.rate);
-        self.history.record(self.clock.now(), applied);
+        // Not if it is held from the start.
+        if self.ticks > 0 || now > self.last_tick {
+            self.history.record(now, applied);
+        }
         for c in &mut self.constraints {
             c.on_pause();
         }
@@ -785,9 +843,9 @@ impl RateController for Arbiter {
         if let Some(held) = self.held.take() {
             // The rate may have been held for less than a window.
             self.history.record(now, held);
-            self.wait_for_command();
+            self.wait_for_command(now);
         }
-        self.history.clear();
+        self.history.start_over(now);
         self.cooldown_until = now;
         self.cut_severity.fill(0.0);
         self.known_good.restart_streak();

@@ -29,8 +29,11 @@ impl Default for ControlLoop {
 
 impl ControlLoop {
     /// Begin with the controller's rate, or with the one that is held already.
-    pub fn start(&mut self, controller: Box<dyn RateController>) {
+    pub fn start(&mut self, mut controller: Box<dyn RateController>) {
         self.rate = controller.current_rate();
+        if let HoldState::Held { rps } = self.hold {
+            controller.pause(rps);
+        }
         self.controller = Some(controller);
         self.commanded = false;
         self.apply_hold();
@@ -218,6 +221,8 @@ mod tests {
         control.hold(HoldCommand::Hold(5.0));
         control.start(Box::new(Counting(100.0)));
         assert_eq!(control.rate(), 5.0, "held before the start");
+        let rate = |control: &ControlLoop| control.controller.as_ref().unwrap().current_rate();
+        assert_eq!(rate(&control), -1.0, "the controller knows about it");
         assert_eq!(control.update(Some(&window)), 5.0);
 
         control.hold(HoldCommand::Release);
@@ -226,8 +231,7 @@ mod tests {
         control.hold(HoldCommand::Hold(50.0));
         assert_eq!(control.update(None), 50.0);
         assert_eq!(control.view().unwrap().held_rps, Some(50.0));
-        let rate = control.controller.as_ref().map(|c| c.current_rate());
-        assert_eq!(rate, Some(-1.0), "the controller knows about it");
+        assert_eq!(rate(&control), -1.0, "the controller knows about it");
     }
 
     /// Changes to 7 at its time.

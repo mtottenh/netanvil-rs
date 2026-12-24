@@ -1056,18 +1056,39 @@ netanvil-agent          Remotely controlled node: runs tests on request.
 netanvil-cli            CLI entry point.
 ```
 
-Dependencies flow in one direction:
+Dependencies flow in one direction. What is not in these tables is not allowed,
+also as an optional dependency. Dependencies of tests are exempt.
 
-```text
-types ── metrics ── core
-topology ── core, http, test-servers
-           └─────── proto
-core, protocol crates, plugin crates, events ── runner
-core, proto, serve ── api
-runner, api, proto, serve ── agent
-core, metrics, proto, serve ── distributed
-everything ── cli
-```
+| Crates (`netanvil-`) | May depend on (`netanvil-`) |
+|---|---|
+| `types`, `topology`, `serve` | nothing |
+| `sampling`, `metrics`, `events` | `types` |
+| `proto` | `types`, `metrics` |
+| `net` | `types`, `sampling` |
+| `core` | `types`, `metrics`, `topology` |
+| `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
+| `plugin` | `types`, `sampling` |
+| `plugin-luajit`, `plugin-lua54`, `plugin-v8` | `types`, `plugin`, `plugin-luajit` |
+| `test-servers` | `topology` |
+| `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
+| `api` | `types`, `core`, `proto`, `serve` |
+| `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
+| `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
+| `cli` | `types`, `core`, `proto`, `serve`, `api`, `runner`, `agent`, `distributed` |
+
+Few crates may use an async runtime, a network library or channels directly:
+
+| Library | Only for (`netanvil-`) |
+|---|---|
+| `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
+| `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
+| `axum` | `serve`, `api`, `agent`, `distributed` |
+| `reqwest` | `distributed` |
+| `flume` | `core`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+
+A test (`crates/netanvil-cli/tests/crates.rs`) reads the list and the tables and
+compares them with the `Cargo.toml` files. A new crate or dependency fails it until
+it is written down here.
 
 `netanvil-topology` depends on no other crate of the workspace and on no async
 runtime. It is the only place that reads the topology or changes the affinity of
@@ -1076,8 +1097,7 @@ a thread. It knows nothing about timers and workers: what runs where is decided 
 machines by enabling its feature `testing` in their dev-dependencies.
 
 `netanvil-distributed` must not depend on `runner` or on any protocol or plugin
-crate: the leader only validates and forwards a test. `cargo tree -p
-netanvil-distributed -e normal` shows whether that holds.
+crate: the leader only validates and forwards a test.
 
 ## Extension points
 

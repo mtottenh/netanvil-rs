@@ -167,8 +167,9 @@ fn against(by: By, thread: &Thread) -> String {
             fmt::part(first.part)
         ),
         (By::Interrupts, _) => format!(
-            "Interrupts of devices take it. Move them to other CPUs than {cpus} \
-             (/proc/irq/N/smp_affinity_list)."
+            "The kernel handles interrupts and packets of the network there. Those of a network \
+             card can go to other CPUs than {cpus} (/proc/irq/N/smp_affinity_list), those of a \
+             target on this machine cannot."
         ),
         (By::Hypervisor, _) => "The hypervisor gives it to other machines meanwhile. Use a \
                                 machine with CPUs of its own."

@@ -131,8 +131,11 @@ const NOISE: f64 = 0.02;
 const WAITS: f64 = 0.05;
 /// A CPU that is so busy has no time left.
 const FULL: f64 = 0.95;
-/// If interrupts take that much of it, it helps to move them.
-const MANY_INTERRUPTS: f64 = 0.25;
+/// If others take that much of the time of a CPU, they come first, whatever else is
+/// wrong.
+const MUCH: f64 = 0.25;
+/// Less than that is not worth a name.
+const LEAST: f64 = 0.005;
 /// The names of threads are cut after 15 bytes, so with more workers than this, some
 /// have the same.
 const MAX_WORKERS: usize = 1_000;
@@ -233,7 +236,8 @@ impl Threads {
             let uses = uses.filter(|_| before.is_some_and(|before| before.has_programs));
             for (role, cpus, seen) in &mut threads {
                 if let (Some(uses), Some(cpus), Some(seen)) = (&uses, cpus, seen) {
-                    seen.others.users = self.users(*role, cpus, uses);
+                    let most = seen.others.programs;
+                    seen.others.users = self.users(*role, cpus, uses, most);
                 }
             }
             self.before.as_mut().expect("set above").has_programs = true;
@@ -287,19 +291,25 @@ impl Threads {
             .collect()
     }
 
-    /// What else ran on these CPUs, the greatest first.
-    fn users(&self, role: Role, cpus: &CpuSet, uses: &Uses) -> Vec<User> {
+    /// What else ran on these CPUs, the greatest first. All of them together took `most`
+    /// of the time there.
+    fn users(&self, role: Role, cpus: &CpuSet, uses: &Uses, most: f64) -> Vec<User> {
         let own = self.ids.get(&role);
         let there = uses.uses.iter();
         let there = there.filter(|u| cpus.contains(u.cpu) && Some(&u.thread) != own);
         let mut there: Vec<_> = there.collect();
         there.sort_by_key(|u| Reverse(u.time));
         let all = uses.length.as_secs_f64().max(1e-3) * cpus.len() as f64;
+        let part = |u: &Use| u.time.as_secs_f64() / all;
+        // A thread that moves around is counted where it was seen last, also for the
+        // time that it has spent elsewhere.
+        let sum: f64 = there.iter().map(|u| part(u)).sum();
+        let here = if sum > most { most / sum } else { 1.0 };
         let users = there.into_iter().take(4).map(|u| User {
             name: self.name(u),
-            part: rounded((u.time.as_secs_f64() / all).min(1.0)),
+            part: rounded(part(u) * here),
         });
-        users.collect()
+        users.filter(|user| user.part >= LEAST).collect()
     }
 
     fn name(&self, u: &Use) -> String {
@@ -478,6 +488,12 @@ fn cause(thread: &Thread, interval: &Interval, was_throttled: bool) -> Option<Ca
     let (Some(time), Some(others)) = (thread.time, &thread.others) else {
         return Some(Cause::Unclear);
     };
+    // Also with all of its CPU, it could not do what it should.
+    let taken = time.waits + others.interrupts + others.stolen;
+    let achieved = thread.figures.achieved().unwrap_or(1.0);
+    if time.works + taken > FULL && taken < MUCH && time.works > achieved {
+        return Some(Cause::NoTimeLeft);
+    }
     if time.waits > WAITS {
         let takers = [
             (By::Programs, others.programs),
@@ -493,7 +509,7 @@ fn cause(thread: &Thread, interval: &Interval, was_throttled: bool) -> Option<Ca
         return Some(Cause::CpuTaken(By::Hypervisor));
     }
     if time.works + others.interrupts > FULL {
-        return Some(match others.interrupts > MANY_INTERRUPTS {
+        return Some(match others.interrupts > MUCH {
             true => Cause::CpuTaken(By::Interrupts),
             false => Cause::NoTimeLeft,
         });
@@ -743,6 +759,52 @@ mod tests {
         assert_eq!(causes([60, 0, 0], 40, 1, 9, 1, 0), Cause::Unclear);
         let quota = causes([60, 0, 0], 40, 1, 9, 1, 3);
         assert_eq!(quota, Cause::CpuTaken(By::Quota));
+    }
+
+    /// Whoever moves interrupts away then, or ends another program, gains nothing.
+    #[test]
+    fn others_are_not_to_blame_for_too_much_load() {
+        let cause = |part_done: f64, ran: u64, waited, cpu: [u64; 3]| {
+            let mut lab = Lab::new();
+            lab.look(&on_time());
+            lab.pass([[100, 0, 0], [100, 0, 0], [100, 0, 0], cpu]);
+            lab.thread(WORKERS[1], "netanvil-io-1", 2, 3, 1 + ran, waited);
+            let mut interval = late(9, 1);
+            interval.workers[1].counts.requests = (100.0 * part_done) as u64;
+            interval.workers[1].dropped = 100 - interval.workers[1].counts.requests;
+            let [_, _, second] = lab.look(&interval);
+            second.cause.unwrap()
+        };
+        // Also with all of its CPU, it would do a third of what it should.
+        assert_eq!(cause(0.3, 91, 6, [0, 6, 0]), Cause::NoTimeLeft);
+        // Here, what others take is what it needs.
+        let interrupts = Cause::CpuTaken(By::Interrupts);
+        assert_eq!(cause(1.0, 91, 6, [0, 6, 0]), interrupts);
+        // Half of a CPU is too little for any load.
+        let programs = Cause::CpuTaken(By::Programs);
+        assert_eq!(cause(0.3, 50, 50, [0, 0, 0]), programs);
+        // There is time left, so it is something else.
+        assert_eq!(cause(0.3, 50, 1, [49, 0, 0]), Cause::Unclear);
+    }
+
+    /// Such programs are counted where they were last, with all of their time.
+    #[test]
+    fn nobody_uses_more_of_a_cpu_than_there_is() {
+        let mut lab = Lab::new();
+        lab.program("90", "server", 3, 10);
+        lab.program("91", "helper", 3, 10);
+        lab.look(&on_time());
+        lab.pass([[100, 0, 0], [100, 0, 0], [100, 0, 0], [0, 6, 0]]);
+        lab.thread(WORKERS[1], "netanvil-io-1", 2, 3, 85, 6);
+        lab.program("90", "server", 3, 40);
+        lab.program("91", "helper", 3, 11);
+        let [_, _, second] = lab.look(&on_time());
+        let others = second.others.unwrap();
+        assert!(is_about(others.programs, 0.1), "{others:?}");
+        // 31 hundredths of a second, of which there was room for 10.
+        let users: Vec<_> = others.users.iter().map(|u| &*u.name).collect();
+        assert_eq!(users, ["server (pid 90)"]);
+        assert!(is_about(others.users[0].part, 0.097), "{others:?}");
     }
 
     #[test]

@@ -978,7 +978,7 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | `start` | the same as `rate`, and which of all workers are the agent's | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
 | `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
-| `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
+| `stop` | whether to wait for outstanding requests | Stop sending, and end after that wait or at once. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 
 **Identity.** Every request names the test and the leader that owns it. An agent
@@ -1144,7 +1144,10 @@ end. The result is kept and shows what became of each agent. For a lost agent it
 contains the totals of its last report, or its final result if it can be reached
 again by the end. When no agent is left the test ends at once.
 
-A cancelled test is `cancelled`, also with the result so far. A test in which the
+A cancelled test is `cancelled`, also with the result so far. Whoever cancels it when
+the load has already ended by itself cannot know that, and there is nothing to cut
+off. So the first `DELETE /tests/{id}` or signal then has no effect, as with `POST
+/stop`, and only the second one ends the wait for the last requests. A test in which the
 generator failed every time and nothing was sent has failed.
 
 The leader stores each change of a test's status before acting on it. After a
@@ -1174,8 +1177,8 @@ which may be long, and so does one whose leader is gone. The second `POST /stop`
 the test at once; the requests count as abandoned. A thread in a plugin call that
 does not return gets another 5 seconds and the time limits of the plugin; then the test
 ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
-test` does the same. A leader only repeats a stop because it got no answer, so that
-never shortens the wait.
+test` does the same. A leader may repeat a stop only because it got no answer, so it
+has to say if the agent is not to wait.
 
 ## Test options
 

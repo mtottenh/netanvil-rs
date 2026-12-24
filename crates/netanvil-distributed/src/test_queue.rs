@@ -83,6 +83,8 @@ struct RunningTest {
     commands: flume::Sender<LeaderCommand>,
     /// It generates no more load, or was cancelled. Changes come too late.
     is_ending: Arc<AtomicBool>,
+    /// A client has cancelled it, before the end of its load or after.
+    was_cancelled: bool,
 }
 
 /// Why a command was not passed on.
@@ -352,7 +354,9 @@ impl TestQueue {
         answer.recv_async().await.map_err(|_| NotSent::Ending)
     }
 
-    /// Cancel a queued or running test.
+    /// Cancel a queued or running test. One whose load has ended by itself is not
+    /// cancelled by the first call, as the client could not know that. The second
+    /// call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId) -> CancelResult {
         let mut inner = self.inner.lock().unwrap();
         let position = inner.pending.iter().position(|e| e.info.id == *id);
@@ -362,10 +366,18 @@ impl TestQueue {
                 _ => CancelResult::Cancelled,
             };
         }
-        if let Some(running) = inner.running(id) {
-            running.is_ending.store(true, Ordering::Relaxed);
-            let _ = running.commands.send(LeaderCommand::Cancel);
-            return CancelResult::Stopping;
+        let running = inner.running.as_mut();
+        if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
+            let is_second = std::mem::replace(&mut running.was_cancelled, true);
+            let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
+            let _ = running.commands.send(match is_second {
+                true => LeaderCommand::CancelNow,
+                false => LeaderCommand::Cancel,
+            });
+            return match was_ending && !is_second {
+                true => CancelResult::OnlyWaiting,
+                false => CancelResult::Stopping,
+            };
         }
         match inner.info(id) {
             Some(info) => CancelResult::AlreadyDone(info.status),
@@ -373,8 +385,8 @@ impl TestQueue {
         }
     }
 
-    /// Let the scheduler end: the running test is cancelled, and those in the
-    /// queue remain for the next leader.
+    /// Let the scheduler end: the running test is cancelled, unless it only waits
+    /// for its last requests, and those in the queue remain for the next leader.
     pub fn shut_down(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.closing = true;
@@ -491,6 +503,7 @@ impl TestQueue {
                 progress,
                 commands: coordinator.commands(),
                 is_ending,
+                was_cancelled: false,
             });
         }
         let outcome = coordinator.run().await;
@@ -672,6 +685,9 @@ pub enum CancelResult {
     NotForGood(String),
     /// Test is running; stop signal sent (will complete shortly).
     Stopping,
+    /// The test generates no more load and only waits for its last requests. It
+    /// ends as if nobody had tried to cancel it, unless that is repeated.
+    OnlyWaiting,
     /// Test has already ended, like this.
     AlreadyDone(TestStatus),
     /// No test with this ID.

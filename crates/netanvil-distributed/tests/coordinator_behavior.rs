@@ -490,7 +490,7 @@ impl NodeClient for Cluster {
         .await
     }
 
-    async fn stop(&self, addr: &str, request: &TestRequest) -> Result<(), NodeError> {
+    async fn stop(&self, addr: &str, request: &StopRequest) -> Result<(), NodeError> {
         if self.loses(addr, |a| &mut a.lost_stops) {
             std::future::pending::<()>().await;
         }
@@ -508,6 +508,9 @@ impl NodeClient for Cluster {
         }
         self.command(addr, &request.test, |a| {
             a.stopped.get_or_insert_with(Instant::now);
+            if request.now {
+                a.drains_for = 0.0;
+            }
             a.stops += 1;
             Ok(())
         })
@@ -1389,6 +1392,52 @@ async fn a_cancelled_test_stops_the_agents_and_keeps_its_result() {
             assert!(seen.result().cancelled);
             assert_eq!(seen.result().error, None);
             assert_eq!(seen.highest_rate(), 0.0);
+        })
+        .await;
+}
+
+/// Whoever cancels it does not know that nothing is left to cut off, unless they
+/// do it again.
+#[tokio::test(start_paused = true)]
+async fn a_test_that_only_waits_is_cancelled_by_the_second_attempt() {
+    use LeaderCommand::{Cancel, CancelNow};
+    // When the commands arrive, whether the test is cancelled, and how long it
+    // takes. The load ends after 5 seconds.
+    type Case = (f64, fn() -> Vec<LeaderCommand>, bool, std::ops::Range<f64>);
+    let cases: [Case; 5] = [
+        (3.0, || vec![Cancel], true, 40.0..50.0),
+        (3.0, || vec![Cancel, CancelNow], true, 3.0..8.0),
+        (10.0, || vec![Cancel], false, 40.0..50.0),
+        (10.0, || vec![Cancel, Cancel], false, 40.0..50.0),
+        (10.0, || vec![Cancel, CancelNow], true, 10.0..15.0),
+    ];
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for (at, commands, is_cancelled, expected) in cases {
+                let slow = Fake {
+                    drains_for: 40.0,
+                    ..agent("a")
+                };
+                let cluster = Cluster::of(&[slow]);
+                let config = TestConfig {
+                    drain_timeout: Some(Duration::from_secs(60)),
+                    ..config(5)
+                };
+                let leader = coordinator(&cluster, config);
+                later(&leader, at, move |sender| {
+                    for command in commands() {
+                        sender.send(command).unwrap();
+                    }
+                });
+                let before = Instant::now();
+                let seen = run(&cluster, leader).await;
+                let took = before.elapsed().as_secs_f64();
+                let case = format!("{:?} at {at} s", commands());
+                assert!(expected.contains(&took), "{case}: {took}");
+                assert_eq!(seen.result().cancelled, is_cancelled, "{case}");
+                assert_eq!(seen.result().error, None, "{case}");
+            }
         })
         .await;
 }

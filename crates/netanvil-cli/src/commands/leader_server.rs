@@ -108,9 +108,9 @@ pub fn run(
         let interrupted = async {
             signals.next().await;
             tracing::warn!(
-                "ending; a running test is cancelled and its result stored. To leave at once, \
-                 interrupt this again: the agents then stop when they notice that this leader \
-                 is gone"
+                "ending; a running test is cancelled, unless it only waits for its last \
+                 requests, and its result is stored. To leave at once, interrupt this \
+                 again: the agents then stop when they notice that this leader is gone"
             );
             queue.shut_down();
             signals.next().await;

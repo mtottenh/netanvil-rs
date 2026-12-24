@@ -245,7 +245,8 @@ with the state of each agent, and exits with status 1.
 
 When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
 outstanding requests until *--drain-timeout*, prints the result and exits with
-status 1. A second time, it exits at once, but the agents still wait for these
+status 1. If the load has already ended by itself, it only goes on waiting, and the
+result is as if it had not been interrupted. A second time, it exits at once, but the agents still wait for these
 requests. *POST /stop* on an agent frees it earlier, see *netanvil-cli-agent*(1).
 
 Agents stop by themselves if the leader disappears: after the same time

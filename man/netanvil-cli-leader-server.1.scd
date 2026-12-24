@@ -63,7 +63,7 @@ workload) where an external scheduler or UI drives test execution.
 # SIGNALS
 
 When it is interrupted with Ctrl-C or SIGTERM, *leader-server* cancels the running
-test, waits for outstanding requests until the test's drain timeout, stores the
+test, unless that has sent all its requests, waits for outstanding requests until the test's drain timeout, stores the
 result and exits with status 0. Queued tests run when it is started again. A second
 time, it exits at once with status 1, and the agents stop when they notice that it
 is gone.
@@ -166,8 +166,11 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   the test to its end.
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
-- *DELETE /tests/{id}* -- cancel a queued test or abort a running one. An error
-  means that a cancelled test may run when the daemon is started again.
+- *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
+  waits for its requests in flight. A second one ends that wait. If the load has
+  already ended by itself, the first one has no effect, and the _action_ in the
+  answer is _waiting_. An error means that a cancelled test may run when the daemon
+  is started again.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
   with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in

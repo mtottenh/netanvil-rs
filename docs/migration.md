@@ -210,6 +210,8 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
+| `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` and `leader-server` |
+| A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
 | `PUT /targets` and `PUT /headers` before the protocol of the test is known | Checked as if the test used HTTP | 409 |
 

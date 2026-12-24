@@ -169,7 +169,7 @@ impl NodeClient for Cluster {
         })
     }
 
-    async fn stop(&self, addr: &str, _: &TestRequest) -> Result<(), NodeError> {
+    async fn stop(&self, addr: &str, _: &StopRequest) -> Result<(), NodeError> {
         self.0.borrow_mut().agents[index(addr)].ended = true;
         Ok(())
     }

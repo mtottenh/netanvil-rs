@@ -19,8 +19,8 @@ use netanvil_core::Limits;
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
     heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
-    RefusalCode, ReportRequest, StartRequest, TestPhase, TestRef, TestReport, TestRequest,
-    WindowReport, PROTOCOL_VERSION, RELEASE,
+    RefusalCode, ReportRequest, StartRequest, StopRequest, TestPhase, TestRef, TestReport,
+    TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_types::counts::merge_header_counts;
@@ -70,9 +70,13 @@ type ControllerFactory = Box<dyn FnOnce(std::time::Instant) -> Result<Box<dyn Ra
 
 /// Something to do for a test while it runs. Carried out promptly, whatever the
 /// coordinator is waiting for.
+#[derive(Debug)]
 pub enum LeaderCommand {
-    /// End the test and keep the result so far.
+    /// End the test and keep the result so far. Has no effect if the load has
+    /// ended by itself: nothing would be missing in the result.
     Cancel,
+    /// Same, but do not wait for requests in flight, whoever ended the load.
+    CancelNow,
     Hold(HoldCommand),
     Signal {
         name: String,
@@ -203,6 +207,7 @@ struct Node {
     report: Option<WindowReport>,
     result: Option<NodeResult>,
     stop_confirmed: bool,
+    stop_now_confirmed: bool,
     rps: f64,
     /// See [`Capacity::limit`].
     limit: Option<f64>,
@@ -286,6 +291,11 @@ pub struct DistributedCoordinator<C> {
     pushed_signals: SignalStore,
     commands: (flume::Sender<LeaderCommand>, flume::Receiver<LeaderCommand>),
     cancelled: bool,
+    /// Do not wait for requests in flight.
+    stop_now: bool,
+    /// The agents had generated all of the load when they were stopped, or as
+    /// much as a limit allows.
+    is_complete: bool,
     on_progress: Option<ProgressCallback>,
     on_load_ended: Option<Box<dyn FnOnce()>>,
 }
@@ -320,6 +330,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             pushed_signals: Default::default(),
             commands: flume::unbounded(),
             cancelled: false,
+            stop_now: false,
+            is_complete: false,
             on_progress: None,
             on_load_ended: None,
             config,
@@ -387,6 +399,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             true => self.generate_load(started).await,
             false => End::Stop,
         };
+        self.is_complete = all_started && !self.cancelled;
+        if self.is_complete {
+            tracing::info!("the load has ended, waiting for outstanding requests");
+        }
         let elapsed = started.elapsed().min(self.config.duration);
         self.wind_down(end).await;
         self.fetch_results().await;
@@ -485,6 +501,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 report: None,
                 result: None,
                 stop_confirmed: false,
+                stop_now_confirmed: false,
                 rps: 0.0,
                 limit: None,
                 allowed: 0,
@@ -515,7 +532,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         while !left.is_empty() && !self.cancelled && Instant::now() < deadline {
             let stops = left.iter().map(|(i, test)| {
                 let (client, addr) = (self.client.clone(), self.nodes[*i].addr.clone());
-                let request = TestRequest { test: test.clone() };
+                let request = StopRequest {
+                    test: test.clone(),
+                    now: false,
+                };
                 async move {
                     // Whether that helped shows in the description.
                     let _ = within(REQUEST_TIMEOUT, client.stop(&addr, &request)).await;
@@ -1028,12 +1048,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             if self.cancelled {
                 stop_at = stop_at.min(now);
             }
-            if now >= stop_at {
+            if self.stop_now {
+                let waiting = self.which(|n| n.is_open() && !n.stop_now_confirmed);
+                self.stop(&waiting, true).await;
+            } else if now >= stop_at {
                 // One that is draining has stopped by itself.
                 let unstopped = self.which(|n| {
                     n.is_open() && n.phase < Some(TestPhase::Draining) && !n.stop_confirmed
                 });
-                self.stop(&unstopped).await;
+                self.stop(&unstopped, false).await;
             }
             self.ask_for_reports(self.patience(), Node::is_open).await;
             self.publish_agents();
@@ -1043,17 +1066,20 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         }
     }
 
-    async fn stop(&mut self, which: &[usize]) {
+    async fn stop(&mut self, which: &[usize], now: bool) {
         let test = self.test.clone();
         let answers = self
             .ask(self.patience(), which, |client, node| {
                 let (addr, test) = (node.addr.clone(), test.clone());
-                Box::pin(async move { client.stop(&addr, &TestRequest { test }).await })
+                Box::pin(async move { client.stop(&addr, &StopRequest { test, now }).await })
             })
             .await;
         for (i, answer) in answers {
             match answer {
-                Ok(()) => self.nodes[i].stop_confirmed = true,
+                Ok(()) => {
+                    self.nodes[i].stop_confirmed = true;
+                    self.nodes[i].stop_now_confirmed |= now;
+                }
                 Err(e) => tracing::warn!(node = %self.nodes[i].id, "not stopped: {e}"),
             }
         }
@@ -1062,7 +1088,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     async fn fetch_results(&mut self) {
         // One that was lost may be back.
         let lost = self.which(|n| n.lost);
-        self.stop(&lost).await;
+        self.stop(&lost, self.stop_now).await;
         for attempt in 1..=3 {
             let missing = self.which(|n| {
                 let finished = n.phase == Some(TestPhase::Finished);
@@ -1417,7 +1443,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     fn obey(&mut self, command: LeaderCommand) {
         match command {
+            LeaderCommand::Cancel if self.is_complete => {}
             LeaderCommand::Cancel => self.cancelled = true,
+            LeaderCommand::CancelNow => {
+                self.cancelled = true;
+                self.stop_now = true;
+            }
             LeaderCommand::Hold(command) => self.control.hold(command),
             LeaderCommand::Signal { name, value } => {
                 self.pushed_signals

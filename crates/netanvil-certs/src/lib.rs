@@ -6,8 +6,9 @@
 //!   [`Mark`](netanvil_serve::Mark). The CA decides about both. From the
 //!   [`Request`] come only the public key and the addresses.
 //! - A [`Lifetime`] can be shortened, but not extended.
-//! - A [`Dir`] has all files of a machine. Nothing in it is ever replaced, and
-//!   what others could have changed is not used.
+//! - A [`Dir`] has all files of a machine. What others could have changed is not used.
+//! - A [`Delivery`] brings a certificate back to its key, and says whom the machine
+//!   is to trust. Only this replaces something, and keeps the old one.
 //! - [`Files`] are what one side of a connection needs. Each side only talks to
 //!   the other if a CA that it trusts has signed that one's certificate.
 //! - A [`UserCa`] signs for those who log in at a leader. It has nothing to do
@@ -20,6 +21,7 @@ mod ca;
 mod certificate;
 mod dir;
 pub mod files;
+mod install;
 mod keys;
 mod lifetime;
 mod request;
@@ -34,6 +36,7 @@ pub use address::Address;
 pub use ca::{Ca, Scope};
 pub use certificate::{utc, Details, Draft};
 pub use dir::{Dir, Places};
+pub use install::Delivery;
 pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
 pub use request::Request;

@@ -8,7 +8,9 @@ use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use netanvil_certs::{utc, Address, Ca, Details, Dir, Error, Lifetime, Places, Request, Scope};
+use netanvil_certs::{
+    files, utc, Address, Ca, Delivery, Details, Dir, Error, Lifetime, Places, Request, Scope,
+};
 use netanvil_serve::{Kind, Mark, Name, Usage};
 
 use crate::access::{help_on_places, quoted};
@@ -97,7 +99,24 @@ enum Action {
         yes: bool,
     },
 
-    /// List the certificates that the CA of this machine has signed
+    /// Put a signed certificate in its place beside its key
+    ///
+    /// Takes the files that came from the machine with the CA, in any order. Checks
+    /// that they fit the key, shows what they say, and asks before this machine
+    /// trusts another CA. What was there before is kept as FILE.old.
+    Install {
+        /// The certificate that sign has made, and ca.crt if this machine does not
+        /// have it yet
+        #[arg(value_name = "FILE", required = true)]
+        files: Vec<PathBuf>,
+
+        /// Do not ask before trusting a CA. Necessary if nobody can answer because
+        /// this is not run in a terminal
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// List the certificates of this machine, and those that its CA has signed
     List,
 }
 
@@ -172,7 +191,19 @@ impl Args {
                     now,
                 )
             }
-            Action::List => list(&places.with_ca()?, now),
+            Action::Install { files, yes } => {
+                let dir = places.for_new_files()?;
+                install(&dir, &files, yes, now, &directory)
+            }
+            Action::List => {
+                let dir = places.existing()?.with_context(|| {
+                    format!(
+                        "there are no certificates in {places}. Use --certs if they are in \
+                         another directory"
+                    )
+                })?;
+                list(&dir, now)
+            }
         }
     }
 }
@@ -216,8 +247,9 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
         None => Ca::new(Scope::Cluster, now)?,
     };
     fill(dir, &ca, &[], now)?;
+    let fingerprint = ca.fingerprint();
     let mut said = format!(
-        "The CA is in {}, and valid until {}.\n\
+        "The CA is in {}, and valid until {}. Its fingerprint:\n  {fingerprint}\n\
          Whoever has its key controls every machine that trusts it. Keep it on this machine only, \
          with a backup in a safe place.\n",
         dir.of_ca().display(),
@@ -246,28 +278,38 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
     for kind in FOR_A_TRY_OUT {
         writeln!(said, "  {}{directory}", command_to_sign(kind, None))?;
     }
+    writeln!(
+        said,
+        "Where the request comes from, with a copy of the result and of {}:\n  {}\n\
+         This shows the fingerprint of the CA before that machine trusts it.",
+        dir.trusted().display(),
+        command_to_install("NAME", ""),
+    )?;
     Ok(said)
+}
+
+/// `name` is that of the copy of the request.
+fn command_to_install(name: &str, directory: &str) -> String {
+    format!("netanvil-cli certs install {name}.crt ca.crt{directory}")
 }
 
 fn request(dir: &Dir, kind: Kind, addresses: &[Address], directory: &str) -> Result<String> {
     let fingerprint = dir.new_request(kind, addresses)?;
     let name = name_after(addresses).ok();
-    let copy = match &name {
-        Some(name) => format!("{name}.csr"),
-        None => format!("NAME.csr, with a name for this {kind},"),
+    let (stem, copy) = match &name {
+        Some(name) => (name.as_str(), format!("{name}.csr")),
+        None => ("NAME", format!("NAME.csr, with a name for this {kind},")),
     };
     Ok(format!(
         "The key is {}. It has to stay on this machine.\n\n\
          Copy {} to the machine with the CA as {copy} and sign it there:\n  {}\n\
          This has to show the same key:\n  {fingerprint}\n\n\
-         Then copy the certificate here as {}, and that of the CA as {}.\n\
-         {}\n",
+         Then copy the result and ca.crt from there to this machine, and put them in their \
+         places:\n  {}\n",
         dir.key(kind).display(),
         dir.request(kind).display(),
         command_to_sign(kind, name.as_ref()),
-        dir.certificate(kind).display(),
-        dir.trusted().display(),
-        how_to_use(dir, kind, directory),
+        command_to_install(stem, directory),
     ))
 }
 
@@ -329,28 +371,63 @@ fn sign(
     // Nobody has it before it was confirmed. So what is shown is what it says,
     // and not what was asked for.
     let certificate = ca.sign(mark, &request.addresses, &request.key, lifetime, now)?;
-    let details = certificate.details();
-    let kind = details.mark.kind;
     note(format_args!(
         "{}",
-        describe(details, &ca, &request.left_out, &others)
+        describe(certificate.details(), &ca, &request.left_out, &others)
     ));
     if !yes {
-        ensure!(
-            std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
-            "nobody can confirm this here. If it is right, use --yes"
-        );
         ensure!(confirm("Sign it?")?, "not signed");
     }
     let to = file.with_extension("crt");
     dir.issue(certificate, &to)?;
-    let name = dir.certificate(kind);
     Ok(format!(
-        "The certificate is {}. Copy it to the directory of its key as {}, together with {}.\n",
+        "The certificate is {}. Copy it to the machine with the key, together with {}, and put \
+         them in their places there:\n  {}\n\
+         If that machine does not trust the CA yet, this has to show the same one:\n  {}\n",
         to.display(),
-        name.file_name().unwrap_or_default().display(),
         dir.trusted().display(),
+        command_to_install(&file.file_stem().unwrap_or_default().to_string_lossy(), ""),
+        ca.fingerprint(),
     ))
+}
+
+fn install(
+    dir: &Dir,
+    files: &[PathBuf],
+    yes: bool,
+    now: SystemTime,
+    directory: &str,
+) -> Result<String> {
+    let delivery = dir.delivery(files, now)?;
+    let kind = delivery.details().mark.kind;
+    let changes = changes_of_trust(&delivery);
+    note(format_args!("{}{changes}", summary(delivery.details(), "")));
+    if !changes.is_empty() && !yes {
+        ensure!(confirm("Is this the right CA?")?, "nothing was changed");
+    }
+    delivery.install()?;
+    Ok(format!(
+        "The certificate is {}. {}\n",
+        dir.certificate(kind).display(),
+        how_to_use(dir, kind, directory)
+    ))
+}
+
+/// Whom a machine would trust, and whom not any more. Empty if nothing changes.
+fn changes_of_trust(delivery: &Delivery) -> String {
+    let (new, lost) = (delivery.new_cas(), delivery.lost_cas());
+    let mut said = String::new();
+    for ca in &new {
+        said += &format!("  This machine would trust the CA:     {ca}\n");
+    }
+    for ca in &lost {
+        said += &format!("  It would not trust this one any more: {ca}\n");
+    }
+    if !new.is_empty() {
+        said += "  Whoever has the key of a CA controls every machine that trusts it. Compare the \
+                 fingerprint: where the CA is, 'netanvil-cli certs list' shows it.\n";
+    }
+    said
 }
 
 /// The certificates that an agent or a leader with this name can use already.
@@ -360,20 +437,26 @@ fn others(dir: &Dir, mark: &Mark, now: SystemTime) -> Result<Vec<Details>> {
     Ok(others)
 }
 
-/// What somebody has to look at before signing.
-fn describe(details: &Details, ca: &Ca, left_out: &[&str], others: &[Details]) -> String {
+/// What a certificate says. The `remark` is about its end.
+fn summary(details: &Details, remark: &str) -> String {
     let Mark { kind, name } = &details.mark;
     let mut said = format!("Certificate for the {kind} {name}\n");
     let mut line = |what: &str, value: &str| said += &format!("  {what:<13}{value}\n");
     if !details.addresses.is_empty() {
         line("addresses:", &addresses(details));
     }
-    let limit = match details.until == ca.until() {
-        true => ", when the CA ends",
-        false => "",
-    };
-    line("valid until:", &format!("{}{limit}", utc(details.until)));
+    line("valid until:", &format!("{}{remark}", utc(details.until)));
     line("key:", &details.key.to_string());
+    said
+}
+
+/// What somebody has to look at before signing.
+fn describe(details: &Details, ca: &Ca, left_out: &[&str], others: &[Details]) -> String {
+    let Mark { kind, name } = &details.mark;
+    let mut said = match details.until == ca.until() {
+        true => summary(details, ", when the CA ends"),
+        false => summary(details, ""),
+    };
     let rights = rights(*kind);
     if !rights.is_empty() {
         said += &format!("  Wherever this CA is trusted, whoever has this key can {rights}.\n");
@@ -410,6 +493,10 @@ fn addresses(details: &Details) -> String {
 
 /// Ask somebody. Everything but a clear yes means no.
 fn confirm(question: &str) -> Result<bool> {
+    ensure!(
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        "nobody can confirm this here. If it is right, use --yes"
+    );
     note(format_args!("{question} [y/N] "));
     let mut answer = String::new();
     let read = std::io::stdin().lock().read_line(&mut answer);
@@ -418,31 +505,62 @@ fn confirm(question: &str) -> Result<bool> {
 }
 
 fn list(dir: &Dir, now: SystemTime) -> Result<String> {
-    let issued = dir.issued()?;
-    let names = issued
-        .iter()
-        .map(|details| details.mark.name.as_str().len());
-    let width = names.max().unwrap_or_default();
     let mut said = String::new();
-    for details in issued {
+    let (mut own, mut problems) = (Vec::new(), Vec::new());
+    for one in dir.own()? {
+        match one {
+            Ok(details) => own.push(details),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    let path = dir.path().display();
+    if !own.is_empty() {
+        said += &format!("Certificates in {path}:\n{}", table(&own, now));
+    }
+    for problem in problems {
+        writeln!(said, "{problem}")?;
+    }
+    for (ca, until) in dir.trusted_cas()? {
+        writeln!(said, "Trusted CA, until {}: {ca}", utc(until))?;
+    }
+    if files::exists(&dir.of_ca())? {
+        let (ca, issued) = (dir.of_ca(), dir.issued()?);
+        said += &format!(
+            "Signed by the CA in {}:\n{}",
+            ca.display(),
+            table(&issued, now)
+        );
+    }
+    if said.is_empty() {
+        writeln!(said, "There is nothing in {path} yet.")?;
+    }
+    Ok(said)
+}
+
+/// One line for each certificate.
+fn table(all: &[Details], now: SystemTime) -> String {
+    let width = |text: fn(&Details) -> &str| all.iter().map(|one| text(one).len()).max();
+    let kinds = width(|one| one.mark.kind.as_str()).unwrap_or_default();
+    let names = width(|one| one.mark.name.as_str()).unwrap_or_default();
+    let mut table = String::new();
+    for details in all {
         let Mark { kind, name } = &details.mark;
         let state = match details.until > now {
             true => "until",
             false => "ended",
         };
         let line = format!(
-            "{:<8}{:<width$}  {state} {}  {}  {}",
+            "  {:<kinds$}  {:<names$}  {state} {}  {}  {}",
             kind.as_str(),
             name.as_str(),
             utc(details.until),
             details.serial,
-            addresses(&details)
+            addresses(details)
         );
-        writeln!(said, "{}", line.trim_end())?;
+        table += line.trim_end();
+        table.push('\n');
     }
-    let (ca, until) = (dir.of_ca(), utc(dir.ca()?.until()));
-    writeln!(said, "The CA in {} is valid until {until}.", ca.display())?;
-    Ok(said)
+    table
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ netanvil-cli-certs - make certificates for netanvil services and their clients
 *netanvil-cli* *certs* *request* _ADDRESS_...++
 *netanvil-cli* *certs* *request* *--as* _KIND_ [_ADDRESS_...]++
 *netanvil-cli* *certs* *sign* _FILE_ *--as* _KIND_ [*--name* _NAME_] [*--for* _LIFETIME_] [*--yes*]++
+*netanvil-cli* *certs* *install* _FILE_... [*--yes*]++
 *netanvil-cli* *certs* *list*
 
 # DESCRIPTION
@@ -79,12 +80,24 @@ another service can pose as this service at its address, but cannot use any othe
 	somebody with this kind and name already has a certificate, it is shown as
 	well. One for another key can mean that somebody else uses the same name.
 
-*list*
-	Show the certificates that the CA of this machine has signed with *sign* and
-	*init*: kind, name, last day, serial number, and addresses.
+*install* _FILE_...
+	Put a certificate that was signed for this machine in its place beside its
+	key. Name the file that *sign* has made, together with _ca.crt_ if this
+	machine does not have that yet. The certificate has to be for this key, the CA
+	must have signed it, and it must not have ended. Otherwise nothing changes.
+	_ca.crt_ decides who controls this machine. So if the one that comes along is
+	another than before, or the first, this shows its fingerprint and asks. The
+	machine with the CA shows the same one with *init*, *sign* and *list*.
+	What was there before gets the ending _.old_.
 
-Nothing is ever replaced. If a file exists already, the command fails and
-changes nothing.
+*list*
+	Show the certificates of this machine, and the fingerprints of the CAs that it
+	trusts. If a CA of its own is there, also show what this has signed with *sign*
+	and *init*. For each certificate, there are the kind, name, last day, serial
+	number, and addresses.
+
+Only *install* replaces something. If a file exists already, all other commands
+fail and change nothing.
 
 # OPTIONS
 
@@ -123,7 +136,8 @@ changes nothing.
 	or minutes, for example _30d_, _12h_ or _90m_. See *LIFETIMES*.
 
 *--yes*
-	With *sign*: do not ask. Needed if this is not run in a terminal.
+	With *sign* and *install*: do not ask. Needed if this is not run in a
+	terminal.
 
 # LIFETIMES
 
@@ -156,8 +170,11 @@ certificate gets the name of the request and nothing is replaced:
 
 	netanvil-cli certs sign leader1-2.csr --as leader --name leader1
 
-Then replace the old certificate, here _leader.crt_, on the machine with its key.
-Services read it when they start, so restart them. That includes
+Then put it in its place on the machine with the key, where it replaces the old one:
+
+	netanvil-cli certs install leader1-2.crt
+
+Services read their certificates when they start, so restart them. That includes
 *netanvil-cli-leader-server*(1) if it is about the certificate for its agents.
 
 For a new key, move the old key, its request and its certificate away and begin
@@ -198,19 +215,23 @@ _ca/_
 _crl.pem_
 	The list of the CA, see *LIFETIMES*.
 
+_ca.crt.old_, _agent.crt.old_ and so on
+	What *install* has replaced last. Nothing uses it any more.
+
 _.netanvil-new-\*_
 	What is not finished yet. It can be left over if a command was killed: here,
 	beside this directory, or beside a request. Delete it, as it can contain the
 	key of a CA.
 
-New files are only for the user who runs the command, so do this as the user of
-the service or the client. A service does not start if others can read its key, or
-change its certificate, that of the CA, or the directory. A key that belongs to root
-may be readable for a group, so that it can be shared with the user of a service.
+New files belong to the user who runs the command, so do this as the user of the
+service or the client. A service does not start if others can read its key, or change
+its certificate, that of the CA, or the directory. A key that belongs to root may be
+readable for a group, so that it can be shared with the user of a service. All can read
+the certificates that *install* writes, as they are not secret.
 
 # USE WITH OTHER PROGRAMS
 
-*init* and *request* show the options for *curl*(1). A web browser needs key and
+*init* and *install* show the options for *curl*(1). A web browser needs key and
 certificate in one file, which *openssl*(1) can make:
 
 	openssl pkcs12 -export -in operator.crt -inkey operator.key -out operator.p12
@@ -290,8 +311,18 @@ Copy the requests to the machine with the CA, and sign them there:
 
 	netanvil-cli certs sign ann.csr --as operator --name ann
 
-Copy each certificate back, for example as _agent.crt_, together with _ca.crt_. Then
-the services find what they need:
+Copy each certificate back to the machine with its key, together with _ca.crt_, and put
+them in their places. That of the agent:
+
+	netanvil-cli certs install agent1.crt ca.crt
+
+Both that of the leader and that of its API:
+
+	netanvil-cli certs install leader1.crt ca.crt
+
+	netanvil-cli certs install leader1-api.crt
+
+Then the services find what they need:
 
 	netanvil-cli agent
 

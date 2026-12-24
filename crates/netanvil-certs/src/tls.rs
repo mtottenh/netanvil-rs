@@ -167,6 +167,10 @@ impl TrustedCa {
         let validity = Validity::of(&der)?;
         Ok(Self { der, validity })
     }
+
+    pub fn until(&self) -> SystemTime {
+        self.validity.until
+    }
 }
 
 /// Whether a certificate says that its owner may sign others.

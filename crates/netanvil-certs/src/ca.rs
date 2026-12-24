@@ -18,7 +18,7 @@ use x509_parser::prelude::{AlgorithmIdentifier, FromDer, X509Certificate, X509Er
 use crate::certificate::{check_addresses, utc, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
 use crate::tls::{believe, TrustedCa};
-use crate::{Address, Error, Lifetime, Login, UserCa};
+use crate::{Address, Error, Fingerprint, Lifetime, Login, UserCa};
 
 /// Certificates are valid from a little earlier on, for machines whose clock is
 /// slow.
@@ -115,6 +115,11 @@ impl Ca {
 
     pub(crate) fn certificate(&self) -> &CertificateDer<'static> {
         &self.certificate
+    }
+
+    /// Of its certificate. Whoever is to trust the CA can compare it.
+    pub fn fingerprint(&self) -> Fingerprint {
+        Fingerprint::of(&self.certificate)
     }
 
     pub(crate) fn certificate_pem(&self) -> String {

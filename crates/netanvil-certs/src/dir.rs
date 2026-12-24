@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use netanvil_serve::{Kind, Mark, Usage};
+use rustls::pki_types::CertificateDer;
 
 use crate::certificate::{check_addresses, Details, Draft};
 use crate::files::{self, Rule};
 use crate::keys::PrivateKey;
+use crate::tls::{certificates, TrustedCa};
 use crate::{Address, Ca, Error, Files, Fingerprint, Request};
 
 /// Where the directory can be. The first one that exists is used, never several
@@ -136,6 +138,44 @@ impl Dir {
 
     pub fn key(&self, kind: Kind) -> PathBuf {
         self.0.join(format!("{kind}.key"))
+    }
+
+    /// Who this machine is: what is said by the certificate of each key in this
+    /// directory. One that is missing or cannot be read is an error.
+    pub fn own(&self) -> Result<Vec<Result<Details, Error>>, Error> {
+        files::check_dir(&self.0)?;
+        let mut own = Vec::new();
+        for kind in Kind::ALL {
+            let (certificate, key) = (self.certificate(*kind), self.key(*kind));
+            if files::exists(&certificate)? {
+                own.push(Self::read_own(&certificate));
+            } else if files::exists(&key)? {
+                let missing = "there is no certificate for it yet";
+                own.push(Err(Error::file(&key)(missing.into())));
+            }
+        }
+        Ok(own)
+    }
+
+    fn read_own(path: &Path) -> Result<Details, Error> {
+        let pem = files::read(path, Rule::Trusted)?;
+        let details = certificates(&pem).and_then(|chain| Details::read(&chain[0]));
+        details.map_err(Error::file(path))
+    }
+
+    /// The CAs that this machine trusts, and when each of them ends.
+    pub fn trusted_cas(&self) -> Result<Vec<(Fingerprint, SystemTime)>, Error> {
+        let path = self.trusted();
+        if !files::exists(&path)? {
+            return Ok(Vec::new());
+        }
+        let cas = certificates(&files::read(&path, Rule::Trusted)?);
+        let read = |der: CertificateDer<'static>| {
+            let fingerprint = Fingerprint::of(&der);
+            Ok((fingerprint, TrustedCa::read(der)?.until()))
+        };
+        cas.and_then(|cas| cas.into_iter().map(read).collect())
+            .map_err(Error::file(&path))
     }
 
     /// What a server or client of this kind needs for its connections.

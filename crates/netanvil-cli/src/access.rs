@@ -152,7 +152,8 @@ impl Certificates {
             let request = dir.request(kind);
             bail!(
                 "{what} needs certificates; there is a key, but no {missing} yet. Have {} signed \
-                 where the CA is",
+                 where the CA is, and put the result in its place with 'netanvil-cli certs \
+                 install'",
                 request.display()
             );
         }

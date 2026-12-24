@@ -806,6 +806,12 @@ to a client, as it has no mark. `init --ca` refuses a CA that `init` has made, b
 its list of revoked certificates and the copies of all signed ones would be missing
 in the new directory.
 
+Whoever is in `ca.crt` decides who controls a machine, so nobody should have to put
+that file in place unseen. `certs install` shows the fingerprint of a CA that is new
+there, and asks. It takes certificate and CA together, and only if they fit the key
+of the machine and each other: a certificate for another key, of another CA, or that
+has ended changes nothing.
+
 **Login.** With the crate `netanvil-login`, people and programs prove who they are
 and get a certificate for a short time. No service uses it yet. A `Method` only
 finds out who somebody is, such as the owner of an SSH key, and its types have no

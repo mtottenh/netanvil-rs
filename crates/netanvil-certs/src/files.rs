@@ -17,6 +17,8 @@ use crate::Error;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 const FOR_ITS_OWNER: u32 = 0o600;
+/// Others can read it.
+const PUBLIC: u32 = 0o644;
 const DIR_FOR_ITS_OWNER: u32 = 0o700;
 
 /// Begins the names of what is not complete yet.
@@ -165,7 +167,7 @@ pub(crate) fn is_missing(error: &io::Error) -> bool {
 
 /// Write a new file for this user only, whatever the umask is.
 pub(crate) fn create(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error> {
-    let file = unfinished_file(path, content.as_ref())?;
+    let file = unfinished_file(path, content.as_ref(), FOR_ITS_OWNER)?;
     let created = file.persist_noclobber(path);
     created.map_err(|e| Error::io(path)(e.error))?;
     sync_dir(above(path))
@@ -174,9 +176,23 @@ pub(crate) fn create(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error
 /// Write a file for this user only, whether it exists already or not. Whoever
 /// reads it at the same time gets all of the old content or all of the new one.
 pub fn replace(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error> {
-    let file = unfinished_file(path, content.as_ref())?;
+    let file = unfinished_file(path, content.as_ref(), FOR_ITS_OWNER)?;
     file.persist(path).map_err(|e| Error::io(path)(e.error))?;
     sync_dir(above(path))
+}
+
+/// The same for several files that are no secrets, one after the other. The first one
+/// is only replaced when all are written. Others can read them: a service can get its
+/// key by way of a group, and needs its certificate as well.
+pub(crate) fn replace_public(files: &[(PathBuf, Vec<u8>)]) -> Result<(), Error> {
+    let written = files
+        .iter()
+        .map(|(path, content)| Ok((path, unfinished_file(path, content, PUBLIC)?)));
+    for (path, file) in written.collect::<Result<Vec<_>, Error>>()? {
+        file.persist(path).map_err(|e| Error::io(path)(e.error))?;
+        sync_dir(above(path))?;
+    }
+    Ok(())
 }
 
 /// Wait until nobody else changes a file, and let others wait until the result is
@@ -197,7 +213,11 @@ pub fn lock(path: &Path) -> Result<File, Error> {
 }
 
 /// A file that is deleted again unless it gets the name for which it was made.
-fn unfinished_file(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
+fn unfinished_file(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+) -> Result<tempfile::NamedTempFile, Error> {
     if content.len() as u64 > MAX_BYTES {
         // Nobody could read it again.
         return Err(Error::file(path)("it would be too large".into()));
@@ -208,7 +228,7 @@ fn unfinished_file(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFil
         .tempfile_in(above(path))
         .map_err(&error)?;
     file.as_file()
-        .set_permissions(Permissions::from_mode(FOR_ITS_OWNER))
+        .set_permissions(Permissions::from_mode(mode))
         .and_then(|()| file.write_all(content))
         .and_then(|()| file.as_file().sync_all())
         .map_err(&error)?;

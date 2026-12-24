@@ -109,9 +109,16 @@ netanvil-cli certs sign 10.0.0.3.csr --as agent
 netanvil-cli certs sign leader1.csr --as leader --name leader1
 ```
 
-Copy each result back to the machine with its key, together with `ca.crt`. The output
-of each command says where to, and netanvil-cli-certs(1) has the details, for example
-on how to renew certificates.
+Copy each result back to the machine with its key, together with `ca.crt`, and put
+them in their places. This shows the fingerprint of the CA, which is the one that
+`certs init` has shown, and asks before the machine trusts it:
+
+```sh
+netanvil-cli certs install 10.0.0.2.crt ca.crt
+```
+
+The output of each command says how to go on. netanvil-cli-certs(1) has the details,
+for example on how to renew certificates.
 
 | Kind | Who has it | What it is good for |
 |---|---|---|

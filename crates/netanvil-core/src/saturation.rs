@@ -472,6 +472,9 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         scheduling_delay_mean_ns: mean(metrics.total_delay_sum_ns()),
         scheduling_delay_max_ns: metrics.total_delay_max_ns(),
         delayed_request_ratio: ratio(metrics.total_delay_count_over_1ms(), requests),
+        connection_wait_mean_ns: metrics.counts().connection_wait_mean_ns().unwrap_or(0),
+        connection_wait_max_ns: metrics.connection_waits().max_ns,
+        connection_wait_ratio: ratio(metrics.connection_waits().longer_than_service, requests),
         handout_lead_mean_ns: metrics.handout_lead_sum_ns().checked_div(requests),
         spin_ratio: metrics.spin_ratio(),
         rate_achievement: 1.0,
@@ -525,7 +528,7 @@ fn client_signals(
     let too_few = attempted + tolerance < 0.9 * load.expected;
 
     let requests = metrics.total_requests();
-    let late = is_late(requests, metrics.total_delay_count_over_1ms())
+    let late = are_enough(metrics.total_delay_count_over_1ms(), requests)
         && (info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10);
     let too_busy =
         info.backpressure_ratio > 0.01 || never_started(load, metrics) as f64 > 0.05 * attempted;
@@ -540,13 +543,42 @@ fn client_signals(
         (ClientSignal::Backpressure, too_busy),
         (ClientSignal::LateStarts, late),
         (ClientSignal::Errors, failed > 0.05),
-        (ClientSignal::TooFewConnections, gave_up > 0.05),
+        (
+            ClientSignal::TooFewConnections,
+            gave_up > 0.05 || waits_dominate(metrics),
+        ),
     ])
 }
 
-/// Whether enough requests started late to conclude anything. Among a few, one
-/// hiccup of the machine makes a tenth of them late.
-fn is_late(requests: u64, delayed: u64) -> bool {
+/// Whether requests spent more time waiting for a connection than the server
+/// took for them.
+///
+/// There is no fixed limit in milliseconds: a wait of one is long if replies take
+/// a tenth of that, and nothing if they take a second. A few requests with long
+/// waits do not count, nor do many whose waits do not matter for the latency.
+fn waits_dominate(metrics: &AggregateMetrics) -> bool {
+    let waits = metrics.connection_waits();
+    let (requests, longer) = (metrics.total_requests(), waits.longer_than_service);
+    are_enough(longer, requests)
+        && ratio(longer, requests) >= 0.10
+        && metrics.counts().connection_wait_ns > waits.service_sum_ns
+}
+
+/// Whether the waits for a connection are due to a pause of the server.
+///
+/// Requests that arrive during a pause wait until it ends, just as long as those
+/// that have a connection. If the server is just as fast as ever, but there are
+/// too few connections for the rate, the queue grows, and the waits become much
+/// longer than any reply takes. Their maximum is then at least twice their mean,
+/// which is more than a reply takes, so 1.5 is a limit between the two cases.
+fn waits_for_paused_server(metrics: &AggregateMetrics) -> bool {
+    let waits = metrics.connection_waits();
+    waits_dominate(metrics) && waits.max_ns <= waits.service_max_ns.saturating_mul(3) / 2
+}
+
+/// Whether so many of the requests were delayed that this says something. Among a
+/// few, one hiccup of the machine delays a tenth of them.
+fn are_enough(delayed: u64, requests: u64) -> bool {
     const MIN_DELAYED: u64 = 10;
     delayed >= MIN_DELAYED.min(requests.div_ceil(2)).max(3)
 }
@@ -572,6 +604,7 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
     present([
         (ServerSignal::Errors, ratio(errors, requests) > 0.05),
         (ServerSignal::SlowResponses, service_p99_ns > 5_000_000_000),
+        (ServerSignal::Pauses, waits_for_paused_server(metrics)),
         (ServerSignal::InFlightLimit, limit_reached),
         (ServerSignal::NoResponses, load.stalled),
         (

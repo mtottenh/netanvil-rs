@@ -128,7 +128,8 @@ impl EventSchemaBuilder {
             .with_coordinated_omission()
     }
 
-    /// Include timing breakdown columns: dns_us, tcp_us, tls_us, ttfb_us, transfer_us, total_us.
+    /// Include timing breakdown columns: dns_us, tcp_us, tls_us, ttfb_us, transfer_us,
+    /// connection_wait_us, total_us.
     pub fn with_timing(mut self) -> Self {
         self.include_timing = true;
         self
@@ -236,6 +237,7 @@ impl EventSchemaBuilder {
             fields.push(Field::new("tls_us", DataType::UInt64, false));
             fields.push(Field::new("ttfb_us", DataType::UInt64, false));
             fields.push(Field::new("transfer_us", DataType::UInt64, false));
+            fields.push(Field::new("connection_wait_us", DataType::UInt64, false));
             fields.push(Field::new("total_us", DataType::UInt64, false));
         }
 

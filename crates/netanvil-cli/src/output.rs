@@ -284,6 +284,13 @@ impl Printable for StoredTestResult {
             latency(result.service_time_p90_ms),
             latency(result.service_time_p99_ms)
         )?;
+        if let Some(wait) = result.connection_wait_mean_ms.filter(|&ms| ms > 1.0) {
+            writeln!(
+                out,
+                "  Conn. wait:     mean {}, part of the latency",
+                latency(Some(wait))
+            )?;
+        }
         if let (Some(sent), Some(received)) =
             (result.throughput_send_mbps, result.throughput_recv_mbps)
         {

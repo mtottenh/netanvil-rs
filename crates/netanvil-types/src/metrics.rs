@@ -17,8 +17,9 @@ pub struct MetricsSnapshot {
     /// Includes all client-side delay, so it is free of coordinated omission.
     /// One sample per successful request; failures are only counted.
     pub latency_histogram: Histogram<u64>,
-    /// Service times in nanoseconds: from the start of execution to completion.
-    /// Same requests as `latency_histogram`, without the client-side delay.
+    /// Service times in nanoseconds: from the start of execution to completion,
+    /// without the wait for a connection. Same requests as `latency_histogram`,
+    /// without what they waited inside the client.
     pub service_time_histogram: Histogram<u64>,
     /// Response times beyond the histogram range. They are recorded as the
     /// largest trackable value, so percentiles that reach it are lower bounds.
@@ -42,6 +43,9 @@ pub struct MetricsSnapshot {
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
     pub total_delay_count_over_1ms: u64,
+    /// How long requests waited for a connection, apart from the sum, which is
+    /// one of the `counts`.
+    pub connection_waits: ConnectionWaits,
     /// How long before they were due the requests were handed to the worker.
     pub handout_lead_sum_ns: u64,
     /// How long the worker polled while it waited for a due time.
@@ -105,6 +109,36 @@ impl MetricsSnapshot {
         self.latency_histogram.reset();
         self.service_time_histogram.reset();
         self.response_size_histogram.reset();
+    }
+}
+
+/// The waits for a connection compared to what the target took. Contains all
+/// requests, also those that failed or were given up while they waited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionWaits {
+    pub max_ns: u64,
+    /// Requests that waited for longer than the target then took.
+    pub longer_than_service: u64,
+    /// What the target took for all requests, and for the slowest.
+    pub service_sum_ns: u64,
+    pub service_max_ns: u64,
+}
+
+impl ConnectionWaits {
+    pub fn add(&mut self, wait_ns: u64, service_ns: u64) {
+        self.merge(&Self {
+            max_ns: wait_ns,
+            longer_than_service: u64::from(wait_ns > service_ns),
+            service_sum_ns: service_ns,
+            service_max_ns: service_ns,
+        });
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.max_ns = self.max_ns.max(other.max_ns);
+        self.longer_than_service += other.longer_than_service;
+        self.service_sum_ns = self.service_sum_ns.saturating_add(other.service_sum_ns);
+        self.service_max_ns = self.service_max_ns.max(other.service_max_ns);
     }
 }
 
@@ -317,6 +351,18 @@ pub struct SaturationInfo {
     pub scheduling_delay_max_ns: u64,
     /// Fraction of requests with total scheduling delay > 1ms.
     pub delayed_request_ratio: f64,
+    /// Mean time in nanoseconds that requests waited because all connections or
+    /// sockets were in use. Part of the latency, but not of the service time.
+    /// Includes requests that were given up while they waited.
+    #[serde(default)]
+    pub connection_wait_mean_ns: u64,
+    /// Longest wait for a connection in nanoseconds.
+    #[serde(default)]
+    pub connection_wait_max_ns: u64,
+    /// Fraction of requests (0.0-1.0) that waited for a connection for longer
+    /// than the server then took.
+    #[serde(default)]
+    pub connection_wait_ratio: f64,
     /// Mean time in nanoseconds that requests were handed to the worker before they
     /// were due. That is not a delay but the reserve of the timer thread. Normally
     /// close to a millisecond. `None` without requests.
@@ -388,7 +434,9 @@ pub enum ClientSignal {
     /// the target.
     Errors,
     /// More than 5% of the requests got no connection or socket, or lost it to
-    /// another request, because too many others were waiting for an answer.
+    /// another request, because too many others were waiting for an answer. Or
+    /// at least 10% waited for one for longer than the server then took, and so
+    /// did all requests together.
     TooFewConnections,
     /// A worker did not report for a while. Most likely a plugin call did not
     /// return.
@@ -444,6 +492,10 @@ pub enum ServerSignal {
     Errors,
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
+    /// Requests waited for a connection, but not much longer than the slowest
+    /// others took to be answered. So these, and not the number of connections
+    /// alone, explain the waits: the server probably paused.
+    Pauses,
     /// The in-flight limit was reached: requests were not sent, because too many
     /// others were unanswered.
     InFlightLimit,

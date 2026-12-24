@@ -50,8 +50,8 @@ pub use error::{NetAnvilError, Result};
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
-    ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
-    SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
+    ClientSignal, ConnectionWaits, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas,
+    RateDecision, SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;

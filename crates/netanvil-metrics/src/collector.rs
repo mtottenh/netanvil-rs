@@ -1,13 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::prelude::{Engine, BASE64_STANDARD as BASE64};
 use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
 use netanvil_types::{
-    Counts, ExecutionResult, GenerateError, HeaderCounts, MetricsCollector, MetricsSnapshot,
-    NoopPacketSource, Outcome, PacketCounterSource, SignalValues,
+    ConnectionWaits, Counts, ExecutionResult, GenerateError, HeaderCounts, MetricsCollector,
+    MetricsSnapshot, NoopPacketSource, Outcome, PacketCounterSource, SignalValues, TimingBreakdown,
 };
 
 use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
@@ -71,6 +71,7 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     total_delay_sum_ns: Cell<u64>,
     total_delay_max_ns: Cell<u64>,
     total_delay_count_over_1ms: Cell<u64>,
+    connection_waits: Cell<ConnectionWaits>,
     /// Response header names to track value distributions for.
     tracked_headers: Vec<String>,
     header_counts: RefCell<HeaderCounts>,
@@ -153,6 +154,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             total_delay_sum_ns: Cell::new(0),
             total_delay_max_ns: Cell::new(0),
             total_delay_count_over_1ms: Cell::new(0),
+            connection_waits: Cell::default(),
             known_header_values: RefCell::new(vec![HashSet::new(); tracked_headers.len()]),
             tracked_headers,
             header_counts: RefCell::default(),
@@ -238,12 +240,20 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
         self.counts.set(counts);
     }
 
+    fn record_connection_wait(&self, timing: &TimingBreakdown) {
+        let wait_ns = saturating_ns(timing.connection_wait);
+        let mut waits = self.connection_waits.get();
+        waits.add(wait_ns, saturating_ns(timing.service_time()));
+        self.connection_waits.set(waits);
+        self.update_counts(|counts| counts.connection_wait_ns += wait_ns);
+    }
+
     /// One sample in each histogram. The response time starts at the intended
     /// send time, so a request that had to wait in the client counts with that
-    /// wait, exactly once.
+    /// wait, exactly once. The service time contains none of its waits.
     fn record_latency(&self, result: &ExecutionResult, total_delay_ns: u64) {
-        let service_ns = result.timing.total.as_nanos().min(u64::MAX as u128) as u64;
-        let response_ns = total_delay_ns.saturating_add(service_ns);
+        let service_ns = saturating_ns(result.timing.service_time());
+        let response_ns = total_delay_ns.saturating_add(saturating_ns(result.timing.total));
         if response_ns > MAX_LATENCY_NS {
             self.latency_overflow_count
                 .set(self.latency_overflow_count.get() + 1);
@@ -303,6 +313,10 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     }
 }
 
+fn saturating_ns(time: Duration) -> u64 {
+    time.as_nanos().try_into().unwrap_or(u64::MAX)
+}
+
 fn truncate(value: &str, max: usize) -> &str {
     if value.len() <= max {
         return value;
@@ -328,6 +342,7 @@ fn md5_matches(headers: &[(String, String)], body: &[u8]) -> bool {
 impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
     fn record(&self, result: &ExecutionResult) {
         let total_delay_ns = self.record_scheduling_delay(result);
+        self.record_connection_wait(&result.timing);
         let outcome = result.outcome(self.error_status_threshold);
         self.update_counts(|counts| {
             counts.add_outcome(outcome);
@@ -425,6 +440,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             total_delay_sum_ns: self.total_delay_sum_ns.get(),
             total_delay_max_ns: self.total_delay_max_ns.get(),
             total_delay_count_over_1ms: self.total_delay_count_over_1ms.get(),
+            connection_waits: self.connection_waits.take(),
             last_start: None,
             header_counts: self.header_counts.take(),
             response_size_histogram: window.size,

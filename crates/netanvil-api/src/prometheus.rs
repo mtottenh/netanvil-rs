@@ -235,6 +235,27 @@ pub(crate) fn exposition(state: &SharedState) -> String {
         s.scheduling_delay_max_ns
     ));
 
+    out.push_str("# HELP netanvil_connection_wait_mean_nanoseconds Mean time that requests waited for a connection this window.\n");
+    out.push_str("# TYPE netanvil_connection_wait_mean_nanoseconds gauge\n");
+    out.push_str(&format!(
+        "netanvil_connection_wait_mean_nanoseconds{label} {}\n",
+        s.connection_wait_mean_ns
+    ));
+
+    out.push_str("# HELP netanvil_connection_wait_max_nanoseconds Longest wait for a connection this window.\n");
+    out.push_str("# TYPE netanvil_connection_wait_max_nanoseconds gauge\n");
+    out.push_str(&format!(
+        "netanvil_connection_wait_max_nanoseconds{label} {}\n",
+        s.connection_wait_max_ns
+    ));
+
+    out.push_str("# HELP netanvil_connection_wait_ratio Fraction of requests that waited longer for a connection than the server then took (0-1).\n");
+    out.push_str("# TYPE netanvil_connection_wait_ratio gauge\n");
+    out.push_str(&format!(
+        "netanvil_connection_wait_ratio{label} {:.4}\n",
+        s.connection_wait_ratio
+    ));
+
     if let Some(lead) = s.handout_lead_mean_ns {
         out.push_str("# HELP netanvil_handout_lead_mean_nanoseconds Mean time that requests were handed out before they were due (reserve of the timer thread, not a delay).\n");
         out.push_str("# TYPE netanvil_handout_lead_mean_nanoseconds gauge\n");

@@ -79,6 +79,9 @@ pub struct StoredTestResult {
     pub latency_p50_ms: Option<f64>,
     pub latency_p90_ms: Option<f64>,
     pub latency_p99_ms: Option<f64>,
+    /// How long requests waited for a connection on average. Part of the latency.
+    #[serde(default)]
+    pub connection_wait_mean_ms: Option<f64>,
     /// Latency without the wait inside the client.
     #[serde(default)]
     pub service_time_p50_ms: Option<f64>,
@@ -184,6 +187,7 @@ impl StoredTestResult {
             latency_p50_ms: response(0.5),
             latency_p90_ms: response(0.9),
             latency_p99_ms: response(0.99),
+            connection_wait_mean_ms: ms(r.counts.connection_wait_mean_ns()),
             service_time_p50_ms: service(0.5),
             service_time_p90_ms: service(0.9),
             service_time_p99_ms: service(0.99),

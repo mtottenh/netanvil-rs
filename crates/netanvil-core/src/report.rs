@@ -113,6 +113,23 @@ impl fmt::Display for Report<'_> {
             format_latency(r.service_time_max)
         )?;
 
+        let s = &r.saturation;
+        if s.connection_wait_mean_ns > 1_000_000 || s.connection_wait_ratio > 0.01 {
+            writeln!(f)?;
+            writeln!(f, "  Wait for a connection (part of the latency):")?;
+            writeln!(
+                f,
+                "    Per request:   {:>10} mean, {} max",
+                format_ns(s.connection_wait_mean_ns),
+                format_ns(s.connection_wait_max_ns)
+            )?;
+            writeln!(
+                f,
+                "    Mostly waiting:{:>10.1}% of requests",
+                s.connection_wait_ratio * 100.0
+            )?;
+        }
+
         let in_flight_drops = r.saturation.in_flight_drops;
         if in_flight_drops > 0 || r.abandoned_requests > 0 {
             writeln!(f)?;
@@ -328,6 +345,9 @@ fn describe_signal(signal: &ServerSignal) -> &'static str {
     match signal {
         ServerSignal::Errors => "it fails requests",
         ServerSignal::SlowResponses => "it answers slowly",
+        ServerSignal::Pauses => {
+            "it took about as long for some requests as others waited for a connection"
+        }
         ServerSignal::InFlightLimit => "the in-flight limit was reached",
         ServerSignal::NoResponses => "it stopped answering",
         // Slow requests and a short drain timeout have the same effect.

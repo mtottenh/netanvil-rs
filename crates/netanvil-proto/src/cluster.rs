@@ -270,6 +270,7 @@ fn check_saturation(s: &SaturationInfo) -> Result<(), String> {
     let values = [
         s.backpressure_ratio,
         s.delayed_request_ratio,
+        s.connection_wait_ratio,
         s.rate_achievement,
         s.cpu_affinity_ratio,
         s.tcp_rtt_mean_ms,

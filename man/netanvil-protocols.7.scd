@@ -513,8 +513,9 @@ These are missing:
   of them
 - the commands that prepare a Redis connection (AUTH and SELECT)
 
-Bytes count as sent when the kernel has taken them. If a request times out while
-it is written, or the connection breaks, the server may have got less.
+Bytes count as sent when the kernel has taken them, or for HTTP, when they are in
+a buffer in front of it. If a request times out while it is written, or the
+connection breaks, the server may have got less.
 
 # SIZE DISTRIBUTIONS
 

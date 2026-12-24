@@ -236,7 +236,10 @@ impl Local {
                 News::Tick(tick) => {
                     // The kernel only tells what happened until now.
                     let threads = match last == Some(i) {
-                        true => self.threads.look(&tick.interval, app.place.thread()),
+                        true => {
+                            let closely = app.place.thread().is_some();
+                            self.threads.look(&tick.interval, closely)
+                        }
                         false => Vec::new(),
                     };
                     app.model.push(self.snapshots.next(&tick, threads), tick.at);

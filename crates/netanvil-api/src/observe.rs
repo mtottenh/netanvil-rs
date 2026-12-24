@@ -9,16 +9,19 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use netanvil_core::placement::CoreLayout;
 use netanvil_core::{is_late, WorkerWindow, WorkersUpdate};
 use netanvil_proto::live::{
     rounded, By, Cause, Delays, Failed, Figures, Kind, Others, Role, Sibling, Thread, Time, User,
 };
 use netanvil_topology::usage::{CpuTimes, Kernel, Programs, ThreadTimes, Use, Uses};
-use netanvil_topology::{CpuId, CpuSet, Topology};
+use netanvil_topology::{affinity, set_affinity, CpuId, CpuSet, Topology};
 
 /// What the engine says about its workers, see [`WorkersUpdate`].
 #[derive(Debug, Clone)]
 pub struct Interval {
+    /// Whether nothing was sent before.
+    pub is_first: bool,
     pub length: Duration,
     pub due: f64,
     pub handed_out: u64,
@@ -30,6 +33,7 @@ pub struct Interval {
 impl From<&WorkersUpdate<'_>> for Interval {
     fn from(update: &WorkersUpdate) -> Self {
         Self {
+            is_first: update.is_first,
             length: update.length,
             due: update.due,
             handed_out: update.handed_out,
@@ -70,6 +74,26 @@ impl Interval {
     }
 }
 
+/// Keep a thread that looks at a test off the CPUs where every microsecond counts. `None`
+/// is the one that calls this.
+pub fn keep_off(thread: Option<i32>, layout: &CoreLayout) {
+    use netanvil_topology::Thread;
+    let thread = thread.map_or(Thread::Current, Thread::Id);
+    let Ok(allowed) = affinity(thread) else {
+        return;
+    };
+    let busy = layout.workers.iter().copied().chain([layout.timer]);
+    let busy: CpuSet = busy.flatten().collect();
+    let free: CpuSet = match layout.coordinator {
+        Some(cpu) => [cpu].into_iter().collect(),
+        None => allowed.iter().filter(|cpu| !busy.contains(*cpu)).collect(),
+    };
+    // It has the lowest priority in any case.
+    if !free.is_empty() {
+        let _ = set_affinity(thread, &free);
+    }
+}
+
 /// Follows the threads of a test in this process.
 ///
 /// Nothing in here is for the threads of a test: it reads files, which takes a
@@ -85,9 +109,8 @@ pub struct Threads {
     process: i32,
     ids: BTreeMap<Role, i32>,
     before: Option<Before>,
+    /// Requests that each worker had in flight at the last look.
     in_flight: Vec<Option<u64>>,
-    /// Requests that each worker had in flight before the first look.
-    at_first: Option<u64>,
 }
 
 /// The totals at the last look.
@@ -135,35 +158,51 @@ impl Threads {
             ids: BTreeMap::new(),
             before: None,
             in_flight: Vec::new(),
-            at_first: None,
         }
     }
 
-    /// The first interval begins together with the test.
-    pub fn from_the_beginning(mut self) -> Self {
-        self.at_first = Some(0);
-        self
+    /// The next interval begins now. The threads should be there already.
+    pub fn begin(&mut self) {
+        self.begin_at(Instant::now());
+    }
+
+    fn begin_at(&mut self, now: Instant) {
+        // So that there is something to compare with.
+        let _ = self.programs.since_last_at(now);
+        // There can be more threads than are known.
+        let totals = self.totals(now, self.ids.len());
+        self.before = Some(Before {
+            has_programs: true,
+            ..totals
+        });
+        self.in_flight.clear();
     }
 
     /// What each thread did in this `interval`, which has just ended and has begun
     /// at the last call: the timer thread, then the workers in their order. The first
-    /// call does not know much. Who else uses the CPU of a thread is only looked up if
-    /// that is a lot, or if the thread is `in_view`.
-    pub fn look(&mut self, interval: &Interval, in_view: Option<Role>) -> Vec<Thread> {
-        self.look_at(Instant::now(), interval, in_view)
+    /// call does not know much, if there was no [`begin`](Self::begin). Who else uses
+    /// the CPU of a thread is only looked up if that is a lot, or if somebody looks
+    /// `closely`.
+    pub fn look(&mut self, interval: &Interval, closely: bool) -> Vec<Thread> {
+        self.look_at(Instant::now(), interval, closely)
     }
 
-    fn look_at(&mut self, now: Instant, interval: &Interval, in_view: Option<Role>) -> Vec<Thread> {
-        let workers = interval.workers.len();
-        self.in_flight.resize(workers, self.at_first);
+    fn totals(&mut self, now: Instant, workers: usize) -> Before {
         self.find(workers);
-        let totals = Before {
+        Before {
             at: now,
             cpus: self.kernel.cpu_times().unwrap_or_default(),
             threads: self.times(),
             throttled: (self.throttled)(),
             has_programs: false,
-        };
+        }
+    }
+
+    fn look_at(&mut self, now: Instant, interval: &Interval, closely: bool) -> Vec<Thread> {
+        let workers = interval.workers.len();
+        let at_first = interval.is_first.then_some(0);
+        self.in_flight.resize(workers, at_first);
+        let totals = self.totals(now, workers);
         let before = self.before.replace(totals);
         let after = self.before.as_ref().expect("it has just been set");
         let roles = (0..workers).map(|worker| Role::Worker(worker as u16));
@@ -185,13 +224,10 @@ impl Threads {
             counts.is_some_and(|(before, after)| after > before)
         });
 
-        let is_crowded = |seen: &Seen| seen.others.programs > NOISE;
-        let looks = threads.iter().any(|(role, _, seen)| match seen {
-            Some(seen) => is_crowded(seen) || in_view == Some(*role),
-            // To have something to compare with the next time.
-            None => before.is_none(),
-        });
-        if looks {
+        let seen = |(_, _, seen): &(_, _, Option<Seen>)| seen.as_ref().map(|s| s.others.programs);
+        let is_crowded = threads.iter().filter_map(seen).any(|part| part > NOISE);
+        // The first time to have something to compare with later.
+        if closely || is_crowded || before.is_none() {
             let uses = self.programs.since_last_at(now).ok().flatten();
             // They may have been looked at long before the last interval.
             let uses = uses.filter(|_| before.is_some_and(|before| before.has_programs));
@@ -562,7 +598,7 @@ mod tests {
         }
 
         fn look(&mut self, interval: &Interval) -> [Thread; 3] {
-            let threads = self.threads.look_at(self.now, interval, None);
+            let threads = self.threads.look_at(self.now, interval, false);
             threads.try_into().unwrap()
         }
     }
@@ -583,6 +619,7 @@ mod tests {
             ..Default::default()
         };
         Interval {
+            is_first: false,
             length: Duration::from_secs(1),
             due: 200.0,
             handed_out: 200,
@@ -668,8 +705,8 @@ mod tests {
         let mut lab = Lab::new();
         let [_, first, _] = lab.look(&interval);
         assert_eq!(first.figures.sent, None, "nobody knows what was in flight");
-        lab.threads = lab.threads.from_the_beginning();
-        lab.threads.in_flight.clear();
+        let mut lab = Lab::new();
+        interval.is_first = true;
         let [_, first, _] = lab.look(&interval);
         assert_eq!(first.figures.asked, Some(100.0));
         // 87 have an outcome and 3 have not.
@@ -716,8 +753,8 @@ mod tests {
             || None,
         );
         let mut interval = late(9, 1);
-        threads.look(&interval, None);
-        let looked = threads.look(&interval, None);
+        threads.look(&interval, false);
+        let looked = threads.look(&interval, false);
         assert_eq!(
             (looked[2].cause, &looked[2].cpus),
             (Some(Cause::Unclear), &None)
@@ -726,10 +763,13 @@ mod tests {
         assert_eq!(looked[1].cause, None);
         // Requests that it did not take count, too.
         interval.workers[0].dropped = 5;
-        assert_eq!(threads.look(&interval, None)[1].cause, Some(Cause::Unclear));
+        assert_eq!(
+            threads.look(&interval, false)[1].cause,
+            Some(Cause::Unclear)
+        );
 
         interval.silent[0] = Some(Duration::from_millis(4_200));
-        let looked = threads.look(&interval, None);
+        let looked = threads.look(&interval, false);
         assert_eq!(
             (looked[1].silent, looked[1].cause),
             (Some(4.2), Some(Cause::Silent))
@@ -765,21 +805,50 @@ mod tests {
     }
 
     #[test]
+    fn whoever_begins_to_look_knows_the_times_after_one_interval() {
+        let mut lab = Lab::new();
+        // Without that, the first look has nothing to compare with.
+        assert_eq!(lab.look(&on_time())[1].time, None);
+        assert_eq!(lab.look(&on_time())[1].figures.sent, Some(100.0));
+
+        // Much later: nobody has looked in between.
+        lab.pass([[100, 0, 0]; 4]);
+        lab.thread(WORKERS[0], "netanvil-io-0", 2, 2, 500, 90);
+        lab.program("91", "postgres", 2, 300);
+        lab.threads.begin_at(lab.now);
+        lab.pass([[100, 0, 0], [100, 0, 0], [20, 0, 0], [100, 0, 0]]);
+        lab.thread(WORKERS[0], "netanvil-io-0", 2, 2, 560, 90);
+        lab.program("91", "postgres", 2, 320);
+        let [_, first, _] = lab.look(&on_time());
+        let users = first.others.unwrap().users;
+        assert_eq!((&*users[0].name, users[0].part), ("postgres (pid 91)", 0.2));
+        let expected = Time {
+            // Of 60 %, a tenth was only waiting.
+            works: 0.5,
+            waits: 0.0,
+        };
+        assert_eq!(first.time, Some(expected));
+        // How many were in flight at the beginning is not known.
+        assert_eq!(first.figures.sent, None);
+        assert_eq!(lab.look(&on_time())[1].figures.sent, Some(100.0));
+    }
+
+    #[test]
     fn who_uses_a_cpu_is_looked_up_only_if_somebody_wants_to_know() {
         let mut lab = Lab::new();
         lab.program("91", "tiny", 2, 10);
         lab.look(&on_time());
-        let next = |lab: &mut Lab, ran, in_view| {
+        let next = |lab: &mut Lab, ran, closely| {
             lab.pass([[100, 0, 0], [100, 0, 0], [99, 0, 0], [100, 0, 0]]);
             lab.program("91", "tiny", 2, ran);
-            let threads = lab.threads.look_at(lab.now, &on_time(), in_view);
+            let threads = lab.threads.look_at(lab.now, &on_time(), closely);
             threads[1].others.clone().unwrap().users
         };
         // The CPUs are as good as free.
-        assert_eq!(next(&mut lab, 11, None), []);
+        assert_eq!(next(&mut lab, 11, false), []);
         // The last look at the programs was not at the start of this interval.
-        assert_eq!(next(&mut lab, 12, Some(Role::Worker(0))), []);
-        let users = next(&mut lab, 13, Some(Role::Worker(0)));
+        assert_eq!(next(&mut lab, 12, true), []);
+        let users = next(&mut lab, 13, true);
         assert_eq!((&*users[0].name, users[0].part), ("tiny (pid 91)", 0.01));
     }
 
@@ -846,10 +915,17 @@ mod tests {
     #[test]
     fn the_threads_of_this_process_are_found() {
         let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let (runs, has_name) = std::sync::mpsc::channel();
         let name = std::thread::Builder::new().name("netanvil-timer".into());
-        let thread = name.spawn(move || wait.recv()).unwrap();
+        let thread = name.spawn(move || {
+            // It gives itself its name, before this.
+            runs.send(()).unwrap();
+            wait.recv()
+        });
+        let thread = thread.unwrap();
+        has_name.recv().unwrap();
         let mut threads = Threads::new(|| None);
-        let looked = threads.look(&on_time(), None);
+        let looked = threads.look(&on_time(), false);
         let allowed = netanvil_topology::affinity(netanvil_topology::Thread::Current).unwrap();
         assert_eq!(looked[0].cpus, Some(allowed.to_string()));
         assert!(Path::new("/proc/self/task").exists());

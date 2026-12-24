@@ -162,7 +162,12 @@ impl SharedState {
     }
 
     pub fn get_status(&self) -> TestStatus {
-        self.inner.lock().unwrap().status.clone()
+        let inner = self.inner.lock().unwrap();
+        let mut status = inner.status.clone();
+        if inner.is_ending && status.state != "completed" {
+            status.state = "draining".into();
+        }
+        status
     }
 
     pub fn get_metrics(&self) -> Option<MetricsView> {

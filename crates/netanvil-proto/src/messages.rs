@@ -7,6 +7,9 @@ use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct TestStatus {
+    /// `running`, `draining` while the test waits for its last requests and
+    /// takes no more changes, or `completed`. Empty before there is anything to
+    /// tell, `stuck` if threads of an earlier test keep an agent from working.
     pub state: String,
     pub elapsed_secs: f64,
     pub remaining_secs: f64,

@@ -501,6 +501,8 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     std::thread::sleep(Duration::from_secs(1));
     assert!(!agent.is_idle(), "does not wait for its requests");
     refuses_changes(&agent, "ending");
+    let state = || agent.send("GET", "/status", &json!({})).1["state"].clone();
+    assert_eq!(state(), "draining");
     stop();
     await_idle();
 
@@ -517,6 +519,7 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     stop();
     await_idle();
     refuses_changes(&agent, "no test running");
+    assert_ne!(state(), "draining");
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 409);
 }
 

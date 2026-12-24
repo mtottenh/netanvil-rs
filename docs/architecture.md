@@ -662,7 +662,7 @@ same in both:
 
 | Endpoint | Effect |
 |----------|--------|
-| `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs |
+| `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running`, `draining` while it waits for its last requests, then `completed` |
 | `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
 | `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
 | `PUT /targets`, `PUT /headers` | Replace all of them |
@@ -678,8 +678,11 @@ same in both:
   already, because it was stopped or has come to its end, it ends at once.
 
 The endpoints of a leader daemon are about one of many tests and have an ID in their
-path, so they have handlers of their own. The bodies are the same, and so is the form
-of a refusal in all services: `{"ok": false, "error": "..."}`, from `netanvil-serve`.
+path, so they have handlers of their own: 404 if there is no such test, 409 if it is
+not running. The bodies are the same, and so is the form of a refusal in all services:
+`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
+with 413, if possible after the client has sent it, because many clients only look at
+the answer then.
 Who may use them, and from where, is described under [Security](#security).
 
 The API and test engine communicate through `Arc<Mutex<SharedState>>`. The

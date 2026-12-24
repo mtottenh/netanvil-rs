@@ -181,6 +181,9 @@ impl Controls for Agent {
         if node.is_blocked() {
             status.state = "stuck".into();
         }
+        if node.active_test().is_some_and(|test| test.is_ending()) {
+            status.state = "draining".into();
+        }
         status
     }
 

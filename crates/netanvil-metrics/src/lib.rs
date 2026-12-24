@@ -6,9 +6,11 @@ mod encoding;
 pub mod health;
 pub mod histogram;
 pub mod summary;
+pub mod worker;
 
 pub use aggregate::AggregateMetrics;
 pub use collector::HdrMetricsCollector;
 pub use health::{CpuAffinityCounters, HealthCounters, TcpHealthCounters, TcpTotals};
 pub use histogram::LatencyHistograms;
 pub use summary::{aggregate_signals, summarize};
+pub use worker::WorkerWindow;

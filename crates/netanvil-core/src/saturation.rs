@@ -176,15 +176,35 @@ impl SaturationDetector {
 
     /// A worker has reported.
     pub fn observe(&mut self, worker: usize, report: &MetricsSnapshot) {
+        self.observe_at(worker, report, Instant::now());
+    }
+
+    pub(crate) fn observe_at(
+        &mut self,
+        worker: usize,
+        report: &MetricsSnapshot,
+        reported_at: Instant,
+    ) {
         self.workers[worker] = WorkerLoad {
             in_flight: report.in_flight_count,
             capacity: report.in_flight_capacity,
-            reported_at: Instant::now(),
+            reported_at,
         };
     }
 
     pub fn in_flight(&self) -> u64 {
         self.workers.iter().map(|w| w.in_flight).sum()
+    }
+
+    /// For how long a worker has not reported, if that is too long.
+    pub fn silence(&self, worker: usize, now: Instant) -> Option<Duration> {
+        let silence = now.saturating_duration_since(self.workers[worker].reported_at);
+        (silence > 2 * self.report_interval + REPORT_GRACE).then_some(silence)
+    }
+
+    /// Requests that were due between the last two ticks.
+    pub fn due_in_last_tick(&self) -> f64 {
+        self.recent.ticks.back().map_or(0.0, |(_, _, due)| *due)
     }
 
     /// Requests that the timer thread has dropped so far, not counting those of
@@ -231,16 +251,13 @@ impl SaturationDetector {
 
         let dispatched = timer.dispatched.load(Ordering::Relaxed);
         let dropped = timer.dropped.load(Ordering::Relaxed);
-        let longest_silence = 2 * self.report_interval + REPORT_GRACE;
-        let responsive =
-            |w: &WorkerLoad| now.saturating_duration_since(w.reported_at) <= longest_silence;
         let mut load = Load {
             expected,
             dispatched: dispatched - self.dispatched,
             dropped: dropped - self.dropped,
             ..self.in_flight_load()
         };
-        let unresponsive = !self.workers.iter().all(responsive);
+        let unresponsive = (0..self.workers.len()).any(|w| self.silence(w, now).is_some());
         (self.dispatched, self.dropped) = (dispatched, dropped);
         let service_p99 = total.service_time_histogram().value_at_quantile(0.99);
         load.stalled = self.stall.is_stalled(

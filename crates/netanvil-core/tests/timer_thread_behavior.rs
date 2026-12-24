@@ -1105,6 +1105,32 @@ fn overdue_requests_are_not_sent_without_permission() {
     }
 }
 
+/// Somebody has to find out which worker is too slow.
+#[test]
+fn drops_are_counted_for_the_worker_that_was_too_far_behind() {
+    let second = Duration::from_secs(1);
+    let start = Instant::now() - second;
+    let overdue = || ConstantRateScheduler::new(100.0, start, Some(second));
+    let schedulers: Vec<Box<dyn RequestScheduler>> = vec![Box::new(overdue()), Box::new(overdue())];
+    let capacities = [1000, 10];
+    let (mut links, mut channels) = (Vec::new(), Vec::new());
+    for capacity in capacities {
+        let (fire_tx, fire_rx) = flume::bounded(capacity);
+        let (control_tx, control_rx) = flume::unbounded();
+        links.push(WorkerLink {
+            fire_tx,
+            control_tx,
+        });
+        channels.push((fire_rx, control_rx));
+    }
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    cmd_tx.send(stop_now()).unwrap();
+    let stats = TimerStats::new();
+    assert_eq!(stats.dropped_by(1), 0);
+    timer_thread::timer_loop(schedulers, links, cmd_rx, stats.clone());
+    assert_eq!([stats.dropped_by(0), stats.dropped_by(1)], [0, 90]);
+}
+
 /// Both when each is dropped by itself and when all are skipped at once.
 #[test]
 fn dropped_requests_of_the_warmup_are_told_apart() {

@@ -17,6 +17,7 @@ use crate::saturation::SaturationDetector;
 use crate::scheduler::is_valid_rate;
 use crate::threads::Threads;
 use crate::timer_thread::{SendPermit, TimerThreadHandle};
+use crate::workers::{WorkersObserver, WorkersWatch};
 
 /// How often to compare the results with the limits, if there are any. Workers
 /// report as often.
@@ -67,6 +68,8 @@ pub struct Coordinator {
     on_progress: Option<crate::ProgressCallback>,
     /// Receives the measurements of each tick, before `on_progress`.
     on_window: Option<crate::WindowCallback>,
+    /// Adds up what each worker does, if somebody wants to know.
+    workers_watch: Option<WorkersWatch>,
     /// Called when the wait for outstanding requests begins.
     on_drain: Option<Box<dyn FnOnce()>>,
     /// Commands from outside (API server, distributed leader), carried out each
@@ -130,6 +133,7 @@ impl Coordinator {
             warmup_ended: false,
             on_progress: None,
             on_window: None,
+            workers_watch: None,
             on_drain: None,
             external_command_rx: None,
             stopped: None,
@@ -176,6 +180,12 @@ impl Coordinator {
     /// measured since the end of the warmup.
     pub fn on_window(&mut self, f: impl FnMut(&AggregateMetrics, &AggregateMetrics) + 'static) {
         self.on_window = Some(Box::new(f));
+    }
+
+    /// Set an observer that is told what each worker did in each tick.
+    pub fn watch_workers(&mut self, observer: Box<dyn WorkersObserver>) {
+        let num_workers = self.io_workers.len();
+        self.workers_watch = Some(WorkersWatch::new(observer, num_workers, self.start_time));
     }
 
     /// Set a callback for the moment when no more requests are sent.
@@ -438,6 +448,9 @@ impl Coordinator {
                 if !snapshot.warmup {
                     self.total_aggregate.merge(&snapshot);
                 }
+                if let Some(watch) = &mut self.workers_watch {
+                    watch.add(i, &snapshot);
+                }
                 self.saturation.observe(i, &snapshot);
                 self.reported_requests += outcomes(&snapshot);
                 self.reported = true;
@@ -491,6 +504,9 @@ impl Coordinator {
             callback(&self.tick_aggregate, &self.total_aggregate);
         }
         self.tick_aggregate.reset();
+        if let Some(watch) = &mut self.workers_watch {
+            watch.tick(now, &self.saturation, &self.timer_handle.stats);
+        }
 
         if let Some(callback) = &mut self.on_progress {
             let elapsed = self.start_time.elapsed();

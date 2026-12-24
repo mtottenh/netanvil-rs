@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
 use netanvil_core::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
-use netanvil_core::{TimerCommand, WorkerCommand, WorkerControl};
+use netanvil_core::{TimerCommand, WorkerCommand, WorkerControl, WorkersObserver, WorkersUpdate};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
@@ -320,6 +320,37 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
         assert_eq!(update.saturation.in_flight_count, 7);
         assert_eq!(update.saturation.in_flight_capacity, 50);
     }
+}
+
+/// What the observer of the workers was told, and when progress came.
+struct Listener(Rc<RefCell<Vec<String>>>);
+
+impl WorkersObserver for Listener {
+    fn is_interested(&self) -> bool {
+        true
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        let requests: Vec<_> = update.workers.iter().map(|w| w.counts.requests).collect();
+        self.0.borrow_mut().push(format!("workers {requests:?}"));
+    }
+}
+
+#[test]
+fn the_observer_hears_of_the_workers_before_the_progress() {
+    let mut fake = fake(Duration::from_secs(1));
+    let told = Rc::new(RefCell::new(Vec::new()));
+    fake.coordinator
+        .watch_workers(Box::new(Listener(told.clone())));
+    let also = told.clone();
+    fake.coordinator
+        .on_progress(move |_| also.borrow_mut().push("progress".into()));
+    fake.metrics_tx.send(snapshot(4)).unwrap();
+    fake.metrics_tx.send(snapshot(3)).unwrap();
+    fake.coordinator.tick();
+    fake.coordinator.tick();
+    let expected = ["workers [7]", "progress", "workers [0]", "progress"];
+    assert_eq!(*told.borrow(), expected);
 }
 
 /// When a request was due decides whether it belongs to the warmup. The

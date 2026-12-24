@@ -1,0 +1,172 @@
+//! What each worker does, for whoever looks for the one that is in trouble.
+//!
+//! The coordinator merges the reports of the workers and forgets which was whose.
+//! While somebody is interested, it also adds them up for each worker.
+
+use std::time::{Duration, Instant};
+
+use netanvil_metrics::WorkerWindow;
+use netanvil_types::MetricsSnapshot;
+
+use crate::saturation::SaturationDetector;
+use crate::timer_thread::TimerStats;
+
+/// What the workers did between two ticks.
+pub struct WorkersUpdate<'a> {
+    pub length: Duration,
+    /// Requests that were due in this time, from the rate that was in force.
+    pub due: f64,
+    pub workers: &'a [WorkerWindow],
+    /// For how long each of them has not reported, if that is too long.
+    pub silent: &'a [Option<Duration>],
+}
+
+/// Is told what each worker does, in the thread that controls the test. It must
+/// never wait there.
+pub trait WorkersObserver {
+    /// Whether to put the numbers together until the next tick. Each report of a
+    /// worker costs about 10 µs then.
+    fn is_interested(&self) -> bool;
+
+    /// Called at each tick before `on_progress`, if it was interested in the whole
+    /// time since the last one.
+    fn update(&mut self, update: &WorkersUpdate);
+}
+
+/// The observer and what it is going to be told.
+pub(crate) struct WorkersWatch {
+    observer: Box<dyn WorkersObserver>,
+    is_interested: bool,
+    since: Instant,
+    windows: Vec<WorkerWindow>,
+    /// What the timer thread had dropped for each worker at the last tick.
+    dropped: Vec<u64>,
+}
+
+impl WorkersWatch {
+    pub fn new(observer: Box<dyn WorkersObserver>, num_workers: usize, start: Instant) -> Self {
+        Self {
+            is_interested: observer.is_interested(),
+            observer,
+            since: start,
+            windows: vec![WorkerWindow::default(); num_workers],
+            dropped: vec![0; num_workers],
+        }
+    }
+
+    pub fn add(&mut self, worker: usize, report: &MetricsSnapshot) {
+        if self.is_interested {
+            self.windows[worker].add(report);
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant, saturation: &SaturationDetector, timer: &TimerStats) {
+        let was_interested = self.is_interested;
+        self.is_interested = self.observer.is_interested();
+        if !was_interested && !self.is_interested {
+            return;
+        }
+        for (worker, last) in self.dropped.iter_mut().enumerate() {
+            let total = timer.dropped_by(worker);
+            self.windows[worker].dropped = total - std::mem::replace(last, total);
+        }
+        if was_interested {
+            let workers = 0..self.windows.len();
+            let silent: Vec<_> = workers.map(|w| saturation.silence(w, now)).collect();
+            self.observer.update(&WorkersUpdate {
+                length: now.saturating_duration_since(self.since),
+                due: saturation.due_in_last_tick(),
+                workers: &self.windows,
+                silent: &silent,
+            });
+        }
+        self.windows.fill(WorkerWindow::default());
+        self.since = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netanvil_metrics::{AggregateMetrics, HdrMetricsCollector};
+    use netanvil_types::MetricsCollector;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    const TICK: Duration = Duration::from_secs(1);
+
+    #[derive(Clone, Default)]
+    struct Curious {
+        is_interested: Rc<Cell<bool>>,
+        /// Requests and drops by worker, those silent, and requests that were due.
+        told: Rc<RefCell<Vec<(Vec<u64>, Vec<u64>, Vec<bool>, f64)>>>,
+    }
+
+    impl WorkersObserver for Curious {
+        fn is_interested(&self) -> bool {
+            self.is_interested.get()
+        }
+
+        fn update(&mut self, update: &WorkersUpdate) {
+            assert_eq!(update.length, TICK);
+            let workers = update.workers.iter();
+            self.told.borrow_mut().push((
+                workers.clone().map(|w| w.counts.requests).collect(),
+                workers.map(|w| w.dropped).collect(),
+                update.silent.iter().map(Option::is_some).collect(),
+                update.due.round(),
+            ));
+        }
+    }
+
+    #[test]
+    fn each_worker_is_told_apart_while_somebody_is_interested() {
+        let start = Instant::now();
+        let mut saturation = SaturationDetector::new(2, start, 10 * TICK, TICK);
+        saturation.start(100.0);
+        let timer = TimerStats::new();
+        timer.count_workers(2);
+        let curious = Curious::default();
+        let mut watch = WorkersWatch::new(Box::new(curious.clone()), 2, start);
+        let mut now = start;
+        // `dropped` is what the timer thread drops for the second worker.
+        let mut tick = |reports: &[(usize, u64)], dropped: u64| {
+            now += TICK;
+            for &(worker, requests) in reports {
+                let mut report = HdrMetricsCollector::new(0, vec![], false).snapshot();
+                report.counts.requests = requests;
+                watch.add(worker, &report);
+                saturation.observe_at(worker, &report, now);
+            }
+            for _ in 0..dropped {
+                timer.count_drop_by(1);
+            }
+            let nothing = AggregateMetrics::new();
+            saturation.tick(now, &nothing, &nothing, &timer, 100.0);
+            watch.tick(now, &saturation, &timer);
+        };
+
+        // Nobody wants to know. What was dropped then must not be reported later.
+        tick(&[(0, 1), (1, 1)], 7);
+        assert!(curious.told.borrow().is_empty());
+        // From now on. What this tick has seen so far is not all of it.
+        curious.is_interested.set(true);
+        tick(&[(0, 1), (1, 1)], 5);
+        assert!(curious.told.borrow().is_empty());
+
+        tick(&[(0, 60), (1, 20), (0, 3)], 2);
+        // The second worker stops to report, which counts after a while.
+        tick(&[(0, 50)], 0);
+        curious.is_interested.set(false);
+        tick(&[(0, 40)], 0);
+        tick(&[(0, 30)], 0);
+        assert_eq!(
+            *curious.told.borrow(),
+            [
+                (vec![63, 20], vec![0, 2], vec![false, false], 100.0),
+                (vec![50, 0], vec![0, 0], vec![false, false], 100.0),
+                (vec![40, 0], vec![0, 0], vec![false, true], 100.0),
+            ]
+        );
+    }
+}

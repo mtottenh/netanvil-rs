@@ -27,6 +27,7 @@ mod spin;
 mod threads;
 pub mod timer_thread;
 mod verdict;
+mod workers;
 
 /// A closure that produces `(signal_name, value)` pairs when polled.
 pub type SignalSourceFn = Box<dyn FnMut() -> Vec<(String, f64)>>;
@@ -63,8 +64,9 @@ pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
 pub use leftover::{leftover_threads, THREAD_EXIT_TIMEOUT};
 pub use limits::Limits;
-pub use netanvil_metrics::{AggregateMetrics, HealthCounters, LatencyHistograms};
+pub use netanvil_metrics::{AggregateMetrics, HealthCounters, LatencyHistograms, WorkerWindow};
 pub use report::{ProgressLine, Report};
 pub use result::TestResult;
 pub use scheduler::{ConstantRateScheduler, PoissonScheduler};
 pub use timer_thread::{SendPermit, TimerThreadHandle, WorkerLink};
+pub use workers::{WorkersObserver, WorkersUpdate};

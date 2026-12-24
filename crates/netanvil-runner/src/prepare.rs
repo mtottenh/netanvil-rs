@@ -45,12 +45,16 @@ impl PreparedTest {
     }
 
     /// Run the test, blocking until it completes.
-    pub fn run(self, hooks: Hooks) -> Result<TestResult> {
+    pub fn run(self, mut hooks: Hooks) -> Result<TestResult> {
         let watch = Rc::new(OnceCell::new());
         let started = watch.clone();
         let machine = self.machine.clone();
+        let callback = hooks.on_layout.take();
         let on_layout = move |layout: &CoreLayout| {
             let _ = started.set(Watch::start(machine, layout));
+            if let Some(callback) = callback {
+                callback(layout);
+            }
         };
         let mut result = (self.start)(hooks, Box::new(on_layout))?;
         result.warnings = self.warnings;
@@ -394,6 +398,12 @@ where
         }
         if let Some(commands) = hooks.commands {
             builder = builder.external_commands(commands);
+        }
+        if hooks.keep_in_flight_limit {
+            builder = builder.keep_in_flight_limit();
+        }
+        if let Some(observer) = hooks.workers_observer {
+            builder = builder.watch_workers(observer);
         }
         if let Some(source) = hooks.pushed_signals {
             builder = builder.pushed_signal_source(source);

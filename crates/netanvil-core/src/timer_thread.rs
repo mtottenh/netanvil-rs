@@ -35,6 +35,9 @@ pub struct TimerStats {
     pub dropped: Arc<AtomicU64>,
     /// Those of them that belong to the measured part of the test.
     pub dropped_measured: Arc<AtomicU64>,
+    /// Those of them that a worker was too far behind for, by worker. Set by the
+    /// timer thread.
+    dropped_by_worker: Arc<OnceLock<Box<[AtomicU64]>>>,
     /// Requests due before this time are warmup. Not set = none are.
     measure_from: Arc<OnceLock<Instant>>,
 }
@@ -51,6 +54,7 @@ impl TimerStats {
             dispatched: Arc::new(AtomicU64::new(0)),
             dropped: Arc::new(AtomicU64::new(0)),
             dropped_measured: Arc::new(AtomicU64::new(0)),
+            dropped_by_worker: Arc::new(OnceLock::new()),
             measure_from: Arc::new(OnceLock::new()),
         }
     }
@@ -74,6 +78,24 @@ impl TimerStats {
             self.dropped_measured.fetch_add(count, Ordering::Relaxed);
         }
         self.dropped.fetch_add(count, Ordering::Relaxed) + count
+    }
+
+    /// Requests that were dropped because this worker was too far behind.
+    pub fn dropped_by(&self, worker: usize) -> u64 {
+        let by_worker = self.dropped_by_worker.get();
+        let count = by_worker.and_then(|counts| counts.get(worker));
+        count.map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn count_workers(&self, num_workers: usize) {
+        let counts = (0..num_workers).map(|_| AtomicU64::new(0)).collect();
+        let _ = self.dropped_by_worker.set(counts);
+    }
+
+    pub(crate) fn count_drop_by(&self, worker: usize) {
+        if let Some(counts) = self.dropped_by_worker.get() {
+            counts[worker].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -301,6 +323,7 @@ pub fn timer_loop_with_permit(
 ) {
     assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
     tracing::info!(num_workers = workers.len(), "timer thread starting");
+    stats.count_workers(workers.len());
 
     let mut timer = Timer {
         schedulers,
@@ -658,6 +681,7 @@ impl Timer {
                     return;
                 }
                 let dropped = self.stats.count_drops(1, intended_time);
+                self.stats.count_drop_by(id);
                 // Log at power-of-two intervals to avoid spamming the log
                 // under sustained backpressure.
                 if dropped.is_power_of_two() {

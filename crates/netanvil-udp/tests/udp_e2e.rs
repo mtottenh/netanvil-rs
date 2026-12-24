@@ -39,8 +39,8 @@ fn test_udp_echo() {
     assert!(result.total_requests > 0, "expected some requests, got 0");
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors, got {}",
-        result.total_errors
+        "expected 0 errors, got {:?}",
+        result.counts
     );
 }
 
@@ -77,7 +77,7 @@ fn test_udp_fire_and_forget() {
     .expect("test run failed");
 
     assert!(result.total_requests > 0, "expected some requests, got 0");
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
 }
 
 #[test]
@@ -117,5 +117,9 @@ fn test_udp_no_server_timeout() {
     .expect("test run failed");
 
     assert!(result.total_requests > 0);
-    assert_eq!(result.total_errors, result.total_requests);
+    assert_eq!(
+        result.total_errors, result.total_requests,
+        "{:?}",
+        result.counts
+    );
 }

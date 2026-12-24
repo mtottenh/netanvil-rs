@@ -58,6 +58,11 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **An adaptive rate with a latency limit is also lowered when more than half of all
+  requests fail**, however fast the others are.
+- **The rate in `step` mode changes at the times of the steps**, no longer at the end
+  of the next control interval. Commands for a running test, such as holding the
+  rate or stopping, also take effect at once on a single node.
 - **The duration in a result can be longer than the one that was asked for**, and
   the rates lower, if the load generator was behind at the end. What it sent late
   used to count, but not the time in which it did.
@@ -96,6 +101,13 @@ These were ignored and are errors now:
   together with a plugin that generates them.
 - `--plugin-type` without `--plugin`, and `--event-sample-rate` without
   `--event-log-dir`.
+- A `--control-interval` below one second. `test` and agents used one second instead,
+  only `leader` used the value.
+- 0 for `--max-requests`, `--max-errors`, `--max-refused` and `--max-bytes`. The test
+  ended before it had really begun, and passed in most cases. For no limit, leave the
+  option out.
+- Durations of more than 365 days, as for `--duration` and `--timeout`. The limit was ten
+  years, and `--drain-timeout` was reduced to 24 hours without a word.
 - Options for another TCP mode: `--framing`, `--delimiter` and `--no-response`
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
@@ -135,6 +147,8 @@ they are, and `get` is not `GET` for a server.
     without one, nothing of the payload would be sent.
   - UDP: `max_sockets` with `sequenced` matching, and without `expect_response` also a
     `loss_timeout` other than 1 second.
+- A `control_interval` below one second is refused as well, and so is 0 for
+  `max_requests`, `autostop_threshold`, `refusestop_threshold` and `target_bytes`.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
   leader and `netanvil-cli test` do.
 - The leader daemon removes passwords and private keys from the tests that older

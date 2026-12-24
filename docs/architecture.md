@@ -89,7 +89,7 @@ graph TB
 ```
 
 The **coordinator** runs on the main thread as a synchronous loop with one tick
-per control interval (at least 1 second). Each tick it drains metrics snapshots from workers, feeds a
+per control interval (1 to 60 seconds). Each tick it drains metrics snapshots from workers, feeds a
 `MetricsSummary` to the rate controller, and sends the resulting target RPS to
 the timer thread. It also handles external commands (from the control API or
 distributed leader) and computes saturation assessments. The coordinator holds
@@ -100,7 +100,22 @@ The **timer thread** runs without an async runtime. It owns one
 of each. It sleeps on its command channel until shortly before the next request
 is due and spins for the rest, so dispatch is precise and commands still take
 effect immediately at low rates. All commands that are waiting are taken
-together, and of several rates only the last one counts. When a request is due, it sends a
+together, and of several rates only the last one counts.
+
+From about 20,000 requests/s in total, the time between two requests is too short
+to sleep, and the thread would spin without pause. If it has real-time priority
+(`SCHED_FIFO`, which needs `CAP_SYS_NICE`), Linux does not allow that: per CPU,
+such threads get 95% of each second by default, and then nothing for the
+remaining 50 ms. So the timer thread takes breaks of 100 us, for a share of 10%
+of the time (twice what the kernel wants; `Breaks` in `breaks.rs`). Requests that
+become due during a break are sent up to about 120 us late, or twice that if the
+break before was overdue. This is part of their latency, like every delay between
+the intended and the actual time. The share
+follows a lower `sched_rt_runtime_us` or control group limit. Below 50%, and
+without the right to real-time priority, the thread uses nice -20 and takes no
+breaks. Each timer thread keeps its own account.
+
+When a request is due, the timer thread sends a
 `ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
 buffering at 100K RPS). If the channel is full, the request is dropped and an
 atomic counter is incremented — the coordinator reads this counter each tick
@@ -365,17 +380,21 @@ than some replies take, those replies would never be seen. The estimate would th
 forget them, and they would look like losses.
 
 For the same reason, the estimate cannot notice by itself that a target suddenly
-needs much longer. So while a target answers nothing, one request at a time gets
-its socket before all others, and has nearly all of its timeout left
-(`Waiting::gets_more_time()`). Until that is answered or has failed, requests
-without a reply are not counted as lost.
+needs much longer. So while a target answers nothing, one request at a time does
+not have to wait in line: the newest one gets the next socket, and has nearly all
+of its timeout left (`Waiting::selects_sample()`). Until that is answered or has
+failed, requests without a reply are not counted as lost.
 
 A target can also become slower for some requests only. Then others are answered,
-but the slow replies never arrive in time, and look like losses. So after every few
-requests without a reply, the next one that has to queue gets more time as well,
-and once such a reply is slow, many do for a while. A request only counts as lost
-if it had as much time as the slowest of the latest replies took. As long as every
-request is answered, none of this has an effect.
+but the slow replies never arrive in time, and look like losses. So if requests get
+no reply, some others get more time as well, one for four on average, and once such
+a reply is slow, half of all do for a while. They are selected at random, each time
+that a socket is handed over. A fixed rule could fall into step with the target: if
+one of five servers behind an address is slow and four unanswered requests led to
+one with more time, all of these might get to the same fast server. The simulation
+in `reclaim_simulation.rs` tests this with many intervals and timings. A request
+only counts as lost if it had as much time as the slowest of the latest replies
+took. As long as every request is answered, none of this has an effect.
 
 Lost requests can hold all sockets for the whole loss timeout, and others queue up
 behind them. Sent in one burst, those can overload a target that easily handles
@@ -870,6 +889,27 @@ second signal ends it without waiting, and the agents by their lease. The leader
 daemon does not wait: the agents are free again after the same time, or when the
 daemon is back and stops them before its next test.
 
+**Changes of the rate.** A rate controller with a schedule says when its output
+changes next (`RateController::next_change`). Both coordinators wake up at that time and
+only apply the rate; the window of the measurements goes on. On one node, the
+timer thread has the new rate within about a millisecond. In a cluster, agents do
+not know the schedule: each changes its rate when the request of the leader
+arrives. How late that is depends on:
+
+- the latency of the network, for every change. Agents differ by as much as their
+  latencies do.
+- agents that do not answer. The leader handles one round of requests at a time,
+  and waits at most a second for the answers. A change that is due during a round
+  waits for its end, and reports go first, so it can be late by two seconds for
+  all agents. If several are due by then, only the latest is made. The leader gives
+  up an agent that does not answer at all. One that always takes almost a second is
+  fine, so it delays the changes for all agents throughout the test.
+- lost requests. The rate is sent again after each report, so an agent that has
+  missed a change gets it with the next one, normally within 3 seconds.
+
+The start has the same uncertainty: the schedule begins when the leader tells the
+agents to start.
+
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
@@ -881,8 +921,10 @@ then, and the report carries the reason. A finished test does not occupy the age
 its result stays available until the next one is prepared.
 
 **Deadlines.** The leader talks to all agents at once and gives each exchange at
-most a third of the time between two reports. A slow agent costs the others that long per
-tick and no more. How long agents may load (30 seconds) and drain (the drain
+most a second while the test runs. It does not depend on the control interval, since the
+network does not either. An agent that does not answer costs the others two of
+them per tick and no more: with an interval below two seconds, ticks are then further apart
+until its lease ends. How long agents may load (30 seconds) and drain (the drain
 timeout, about 10 seconds by default) bounds the waits before and after the
 load. The leader starts the next queued test only when every agent that it
 started has finished or can no longer be reached.
@@ -971,6 +1013,12 @@ so there is no index that could disagree with them.
 single agent by hand or from a script. Such a test has no lease. While an agent
 belongs to a leader, `PUT /rate`, `PUT /hold` and `PUT /controller` are refused:
 the leader would overwrite the change. `POST /stop` always works.
+
+A test that was stopped waits for its requests in flight until the drain timeout,
+which may be long, and so does one whose leader is gone. `POST /stop` during that time
+ends the test at once; the requests count as abandoned. The API of `netanvil-cli
+test` does the same when it is called for the second time. A leader only repeats a stop
+because it got no answer, so that never shortens the wait.
 
 ## Test options
 
@@ -1078,8 +1126,9 @@ netanvil-topology       Cores and their kinds, last-level caches, NUMA domains a
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
-                        connection pool is used by TCP and Redis; HTTP only
-                        uses its error classification.
+                        connection pool is used by TCP and Redis; HTTP uses
+                        its error classification and its rule for reusing
+                        connections.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.
@@ -1099,18 +1148,55 @@ netanvil-agent          Remotely controlled node: runs tests on request.
 netanvil-cli            CLI entry point.
 ```
 
-Dependencies flow in one direction:
+Dependencies flow in one direction. What is not in these tables is not allowed,
+also as an optional dependency. Dependencies of tests are exempt.
 
-```text
-types ── metrics ── core
-topology ── core, http, test-servers
-           └─────── proto
-core, protocol crates, plugin crates, events ── runner
-core, proto, serve ── api
-runner, api, proto, serve ── agent
-core, metrics, proto, serve ── distributed
-everything ── cli
-```
+| Crates (`netanvil-`) | May depend on (`netanvil-`) |
+|---|---|
+| `types`, `topology`, `serve` | nothing |
+| `sampling`, `metrics`, `events` | `types` |
+| `proto` | `types`, `metrics` |
+| `net` | `types`, `sampling` |
+| `core` | `types`, `metrics`, `topology` |
+| `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
+| `plugin` | `types`, `sampling` |
+| `plugin-luajit`, `plugin-v8` | `types`, `plugin` |
+| `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
+| `test-servers` | `topology` |
+| `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
+| `api` | `types`, `core`, `proto`, `serve` |
+| `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
+| `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
+| `cli` | `types`, `core`, `proto`, `serve`, `api`, `runner`, `agent`, `distributed` |
+
+Async runtimes, channels and what the network needs are only for some crates. The
+last row has the libraries that need no such rule. One that is not here may be used
+by a single crate: a second one that wants it has to add a row.
+
+| Library | Only for (`netanvil-`) |
+|---|---|
+| `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
+| `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
+| `flume` | `core`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `axum` | `serve`, `api`, `agent`, `distributed` |
+| `hyper` | `http`, `serve` |
+| `h2` | `http` |
+| `reqwest` | `distributed` |
+| `rustls` | `http`, `serve`, `proto`, `cli` |
+| `tokio-rustls` | `serve` |
+| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
+
+Two crates are at the bottom of everything, so these are all the libraries that they
+use:
+
+| Crate (`netanvil-`) | All its libraries |
+|---|---|
+| `types` | `base64`, `bytes`, `hdrhistogram`, `http`, `serde`, `serde_json`, `thiserror`, `url`, `utoipa` |
+| `topology` | `libc`, `tempfile`, `thiserror` |
+
+A test (`crates/netanvil-cli/tests/crates.rs`) reads the list and the tables and
+compares them with the `Cargo.toml` files. A new crate or dependency fails it until
+it is written down here.
 
 `netanvil-topology` depends on no other crate of the workspace and on no async
 runtime. It is the only place that reads the topology or changes the affinity of
@@ -1119,8 +1205,7 @@ a thread. It knows nothing about timers and workers: what runs where is decided 
 machines by enabling its feature `testing` in their dev-dependencies.
 
 `netanvil-distributed` must not depend on `runner` or on any protocol or plugin
-crate: the leader only validates and forwards a test. `cargo tree -p
-netanvil-distributed -e normal` shows whether that holds.
+crate: the leader only validates and forwards a test.
 
 ## Extension points
 

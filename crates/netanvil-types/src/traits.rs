@@ -333,6 +333,20 @@ pub trait RateController {
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision;
     fn current_rate(&self) -> f64;
 
+    /// When the rate changes next even if nothing is measured, as in a schedule.
+    /// The coordinator does not wait for the end of a window then, but calls
+    /// [`take_change`](Self::take_change) at that time, or at once if it has
+    /// passed. Default: never.
+    fn next_change(&self) -> Option<Instant> {
+        None
+    }
+
+    /// The new rate, if [`next_change`](Self::next_change) has passed. After
+    /// that, `next_change` is about the one after it.
+    fn take_change(&mut self) -> Option<f64> {
+        None
+    }
+
     /// Called when the coordinator stops holding the rate and hands control
     /// back. `rps` is the rate the workers were actually running at.
     /// Feedback controllers must continue from it instead of from the rate they

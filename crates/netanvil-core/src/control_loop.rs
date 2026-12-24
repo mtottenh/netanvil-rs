@@ -1,6 +1,8 @@
 //! What the coordinator of a single node and that of several have in common:
 //! asking the rate controller, unless somebody has taken over.
 
+use std::time::Instant;
+
 use netanvil_types::{ControllerView, HoldCommand, HoldState, MetricsSummary, RateController};
 
 /// The rate controller of a test and the hold that can override it.
@@ -34,14 +36,24 @@ impl ControlLoop {
         self.rate
     }
 
+    /// When to call [`update`](Self::update) at the latest, even without new
+    /// measurements.
+    pub fn next_change(&self) -> Option<Instant> {
+        match self.hold {
+            HoldState::Held { .. } => None,
+            HoldState::Released => self.controller.as_ref()?.next_change(),
+        }
+    }
+
     /// Decide on the rate. Without new measurements it stays the same, unless
-    /// another one is held. A controller does not see what happens during a
-    /// hold.
+    /// another one is held or scheduled. A controller does not see what happens
+    /// during a hold.
     pub fn update(&mut self, summary: Option<&MetricsSummary>) -> f64 {
-        if let (HoldState::Released, Some(controller), Some(summary)) =
-            (&self.hold, &mut self.controller, summary)
-        {
-            self.rate = controller.update(summary).target_rps;
+        if let (HoldState::Released, Some(controller)) = (&self.hold, &mut self.controller) {
+            self.rate = match summary {
+                Some(summary) => controller.update(summary).target_rps,
+                None => controller.take_change().unwrap_or(self.rate),
+            };
         }
         self.apply_hold();
         self.rate
@@ -183,6 +195,40 @@ mod tests {
         control.hold(HoldCommand::Hold(50.0));
         assert_eq!(control.update(None), 50.0);
         assert_eq!(control.view().unwrap().held_rps, Some(50.0));
+    }
+
+    /// Changes to 7 at its time.
+    struct Scheduled(Option<Instant>);
+
+    impl RateController for Scheduled {
+        fn update(&mut self, _: &MetricsSummary) -> RateDecision {
+            unreachable!("nothing was measured")
+        }
+        fn current_rate(&self) -> f64 {
+            1.0
+        }
+        fn next_change(&self) -> Option<Instant> {
+            self.0
+        }
+        fn take_change(&mut self) -> Option<f64> {
+            self.0.take().map(|_| 7.0)
+        }
+    }
+
+    #[test]
+    fn a_scheduled_change_needs_no_measurements_but_waits_for_the_end_of_a_hold() {
+        let time = Some(Instant::now());
+        let mut control = ControlLoop::default();
+        assert_eq!(control.next_change(), None);
+        control.start(Box::new(Scheduled(time)));
+        control.hold(HoldCommand::Hold(5.0));
+        assert_eq!(control.next_change(), None);
+        assert_eq!(control.update(None), 5.0);
+        control.hold(HoldCommand::Release);
+        assert_eq!(control.next_change(), time);
+        assert_eq!(control.update(None), 7.0);
+        assert_eq!(control.next_change(), None);
+        assert_eq!(control.update(None), 7.0);
     }
 
     #[test]

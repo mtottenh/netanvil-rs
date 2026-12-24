@@ -157,48 +157,54 @@ fn silent_udp_server() -> (String, Arc<Datagrams>) {
     (addr, seen)
 }
 
-/// A twentieth of the replies get lost. If each took one of the 4,096 requests
-/// that may be in flight until it times out, sending would stop within seconds.
+/// A quarter of the replies get lost. In the last case, sending would stop after
+/// 8 seconds if all of these requests stayed in flight until they time out. With
+/// the default timeout they never reach the limit, so the other cases only show
+/// that such losses are counted, in both ways of matching.
 #[test]
 fn moderate_loss_does_not_stop_a_udp_test() {
     let _alone = alone();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let url = format!("udp://{}", socket.local_addr().unwrap());
-    let dropped = Arc::new(AtomicUsize::new(0));
-    let count = dropped.clone();
+    let answered = Arc::new(AtomicUsize::new(0));
+    let count = answered.clone();
     std::thread::spawn(move || {
         let mut buf = [0; 2048];
         for index in 1.. {
             let (n, peer) = socket.recv_from(&mut buf).unwrap();
-            if index % 20 == 0 {
-                count.fetch_add(1, SeqCst);
-            } else {
+            if index % 4 != 0 {
                 socket.send_to(&buf[..n], peer).unwrap();
+                count.fetch_add(1, SeqCst);
             }
         }
     });
     let raw: &[&str] = &[];
     let sequenced: &[&str] = &["--udp-matching", "sequenced"];
     // Only the last case has requests that give up early.
-    let long: &[&str] = &["--timeout", "60s", "--max-in-flight", "1000"];
+    let long: &[&str] = &["--timeout", "60s", "--max-in-flight", "2000"];
     for (args, exact) in [(raw, true), (sequenced, true), (long, false)] {
-        dropped.store(0, SeqCst);
+        answered.store(0, SeqCst);
         let mut all = vec!["test", "--url", &url, "--payload", "ping", "--cores", "1"];
-        all.extend(["--rps", "5000", "--duration", "15s", "--output", "json"]);
+        all.extend(["--rps", "1000", "--duration", "15s", "--output", "json"]);
         all.extend(args);
         let output = cli(&all);
         assert!(output.status.success(), "{output:?}");
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let dropped = dropped.load(SeqCst) as f64;
-        assert_eq!(json["saturation"]["in_flight_drops"], 0, "{args:?}: {json}");
-        assert_eq!(json["packets_sent"], 75_000, "{args:?}: {json}");
-        // Neither number is precise, as the machine may lose more.
-        let actual = dropped / 75_000.0;
+        let saturation = &json["saturation"];
+        assert_eq!(saturation["in_flight_drops"], 0, "{args:?}: {json}");
+        // On a busy machine, the client may be too slow to send everything. That
+        // has nothing to do with lost replies, and is counted separately.
+        let too_slow = saturation["backpressure_drops"].as_u64().unwrap();
+        let sent = json["packets_sent"].as_u64().unwrap();
+        assert_eq!(sent + too_slow, 15_000, "{args:?}: {json}");
+        // Some may have been lost on the way to the server, and it knows. On the
+        // way back, it does not.
+        let lost = 1.0 - answered.load(SeqCst) as f64 / sent as f64;
         let (min, max) = (&json["packet_loss"]["min"], &json["packet_loss"]["max"]);
         let (min, max) = (min.as_f64().unwrap(), max.as_f64().unwrap());
         assert!(
-            min <= actual + 0.01 && actual <= max + 1e-9,
-            "{args:?}: {json}"
+            min <= lost + 0.01 && lost <= max + 1e-9,
+            "{args:?}: {lost}, {json}"
         );
         assert_eq!(min == max, exact, "{args:?}: {json}");
         assert_eq!(json["packets_given_up"] == 0, exact, "{args:?}: {json}");

@@ -270,15 +270,18 @@ errors of the server nor as lost, and if they are many, the test reports that it
 had too few connections.
 
 After the load generator was held up for a second or more, _raw_ matching and DNS
-need spare CPU time to get back to the full rate. A core that can only just keep
-up with the rate may never do so, above all if the server is near its limit too.
-Then the number of errors keeps growing in the progress lines, although the server
-answers. In the result, *Total errors* is much higher than the number of lost
-datagrams in *Packet loss*, as most requests were not sent, *Total delay* has a
-maximum of about the length of the pause, and the assessment is "CLIENT SATURATED"
-with too few connections. Use more *--cores* or a lower rate. For UDP,
-*--udp-matching sequenced* helps as well if the server supports it: it needs no
-socket per request, so nothing queues up for one.
+may not get back to the full rate, although the server answers. This happens if
+the load generator is short of CPU time, above all if the server is near its limit
+too: far more requests then wait for a socket than can get one in time, and
+handling them takes the time that is needed to send others. The number of errors
+keeps growing in the progress lines. In the result, *Total errors* is much higher
+than the number of lost datagrams in *Packet loss*, as most requests were not
+sent, *Total delay* has a maximum of about the length of the pause, and the
+assessment is "CLIENT SATURATED" with too few connections. Set *--max-in-flight* a
+little higher than *--udp-max-sockets*, so that only a few requests can wait, or
+use more *--cores* or a lower rate. For UDP, *--udp-matching sequenced* helps as
+well if the server supports it: it needs no socket per request, so nothing queues
+up for one.
 
 A datagram that was sent after such a wait and got no reply is counted as lost if
 it had as much time as others needed, and at least half of *--timeout*. If it had
@@ -287,22 +290,22 @@ overdue, or nothing at all for longer than *--timeout*. Otherwise the datagram w
 given up, because the target may have paused or become slower.
 
 To notice when a server answers some requests much more slowly than others, a few
-of those that waited get nearly all of *--timeout* when others got no reply. Until
-one of them shows it, slow replies are taken for lost ones. If they are rare, that
-can last, and the lower end of the packet loss is too high: at most by the share of
-the slow replies, provided that the load generator keeps up. This only happens
-while requests have to wait for a socket. If it does not keep up, the lower end can
-be further off. So only rely on it if the result has no *Backpressure* line and the
-assessment is not "CLIENT SATURATED".
+of those that waited get nearly all of *--timeout* when others got no reply. They
+are selected at random. Until one of them shows it, slow replies are taken for lost
+ones. If they are rare, that can last, and the lower end of the packet loss is too
+high: at most by the share of the slow replies, provided that the load generator
+keeps up. This only happens while requests have to wait for a socket. If it does not
+keep up, the lower end can be further off. So do not rely on it if the result has a
+*Backpressure* line, or if the assessment advises to add more cores or nodes.
 
 If datagrams get lost and a few replies are also very slow, a lost request keeps its
 socket for nearly all of *--timeout*, as its reply could still come. With too few
 sockets much less is sent than *--rps* asks for. Then *Total errors* is much higher
 than the number of lost datagrams, *Packet loss* is about far fewer datagrams than
 there were requests, and the assessment is "CLIENT SATURATED" with too few
-connections. Raise *--udp-max-sockets*, or use more *--cores*: besides those for
+connections, or sometimes "SERVER SATURATED". Raise *--udp-max-sockets*, or use more *--cores*: besides those for
 answered requests, it takes about as many sockets as datagrams get lost within
-*--timeout*. A shorter *--udp-loss-timeout* also lets more requests be sent, but
+*--timeout*, and some to spare. A shorter *--udp-loss-timeout* also lets more requests be sent, but
 makes the range of the packet loss much wider.
 
 When *--max-in-flight* is reached, requests are not sent. This happens if more

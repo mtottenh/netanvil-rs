@@ -16,7 +16,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -144,7 +144,7 @@ pub async fn io_worker_loop<G, T, E, M>(
     };
     tracing::info!(core_id, "io worker starting");
     // Drops the worker, and with it the executor, however it ends.
-    let outcome = catch_panic(worker.run(config)).await;
+    let outcome = catch_panic(pin!(worker.run(config))).await;
 
     tasks.cancel_all();
     let cancelled =
@@ -502,7 +502,7 @@ where
             let task = key.started();
 
             let execution = async { executor.execute(&spec, &context).await };
-            let result = match catch_panic(execution).await {
+            let result = match catch_panic(pin!(execution)).await {
                 Ok(result) => result,
                 Err(payload) => panicked_result(&context, &*payload),
             };
@@ -607,8 +607,10 @@ async fn yield_now() {
 }
 
 /// Await a future, returning the payload if it panics.
-async fn catch_panic<F: Future>(future: F) -> Result<F::Output, Box<dyn Any + Send>> {
-    let mut future = pin!(future);
+///
+/// Takes a reference, because an `async fn` stores its arguments twice, and
+/// this one would double the size of every request task.
+async fn catch_panic<F: Future>(mut future: Pin<&mut F>) -> Result<F::Output, Box<dyn Any + Send>> {
     poll_fn(|cx| {
         // Unwind safety: the future is not polled again after a panic. State it
         // shares with other requests is behind `RefCell`s, whose guards are

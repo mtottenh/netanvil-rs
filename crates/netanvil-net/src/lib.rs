@@ -10,6 +10,8 @@
 //! - [`ConnectOptions`] -- TCP and UDP socket setup.
 //! - [`connection_budget`] -- how many connections a worker may open.
 //! - [`ReusePolicy`] -- which connections may carry another request.
+//! - [`ConnectionWait`] -- which requests got their connection too late to be
+//!   sent.
 //! - [`UdpSockets`] -- UDP sockets, and who gives up when there are too few.
 //! - [`Message`] -- what to send, without copying large payloads.
 //! - [`StreamReader`] -- buffered reads for framed protocols.
@@ -29,8 +31,10 @@ mod pool;
 mod ports;
 mod reader;
 mod reclaim;
+mod reply_times;
 mod reuse;
 mod udp;
+mod wait;
 
 pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
@@ -45,5 +49,7 @@ pub use oneshot::{oneshot, Receiver, Sender};
 pub use pool::{Checkout, Closing, Key, Lease, Pool, PoolConfig, Reusable, Vacancy};
 pub use reader::{find, StreamReader};
 pub use reclaim::{GiveUp, Reclaimer, Waiting};
+pub use reply_times::ReplyTimes;
 pub use reuse::{ReusePolicy, Uses};
 pub use udp::{ExclusiveSocket, UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM};
+pub use wait::{ConnectionWait, Next};

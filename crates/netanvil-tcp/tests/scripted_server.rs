@@ -420,6 +420,91 @@ async fn never_getting_a_connection_is_a_client_error() {
     assert!(exhausted.timing.total >= Duration::from_millis(50));
 }
 
+/// Answers every request `delay` later, and counts them. The delay can change.
+fn slow_echo(delay: Arc<AtomicUsize>) -> Server {
+    serve(move |s, _| {
+        echo(s, |s, b| {
+            std::thread::sleep(Duration::from_millis(delay.load(SeqCst) as u64));
+            s.write_all(b)
+        })
+    })
+}
+
+/// Send a request every `interval`, for `duration`.
+async fn load(
+    executor: &TcpExecutor,
+    spec: &TcpRequestSpec,
+    interval: Duration,
+    duration: Duration,
+) -> Vec<ExecutionResult> {
+    let n = duration.as_micros() / interval.as_micros();
+    let start = Instant::now();
+    join_all((0..n as u32).map(|i| async move {
+        compio::time::sleep_until(start + i * interval).await;
+        run(executor, spec).await
+    }))
+    .await
+}
+
+fn answered(results: &[ExecutionResult]) -> usize {
+    results.iter().filter(|r| r.error.is_none()).count()
+}
+
+/// Requests that waited too long for a connection must not take it from those
+/// that can still be answered.
+#[compio::test]
+async fn overload_does_not_reduce_what_the_connections_carry() {
+    let server = slow_echo(Arc::new(AtomicUsize::new(50)));
+    let executor = pool_of(4, Duration::from_millis(400));
+    let spec = echo_spec(server.addr, b"ping");
+    // Four times as many as 4 connections can carry, which is 160 in 2 s.
+    let (interval, duration) = (Duration::from_micros(3125), Duration::from_secs(2));
+    let results = load(&executor, &spec, interval, duration).await;
+    let ok = answered(&results);
+    assert!(ok >= 100, "{ok} of {}", results.len());
+    // Without a timeout, no connection has to be replaced.
+    let accepted = server.accepted.load(SeqCst);
+    assert!(accepted <= 10, "{accepted} connections");
+    let given_up = |r: &&ExecutionResult| {
+        matches!(
+            r.error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 4
+            }))
+        )
+    };
+    assert_eq!(ok + results.iter().filter(given_up).count(), results.len());
+}
+
+/// All requests have waited, and those before were answered fast. Still, it has
+/// to be noticed that the server needs more time now, and to be its fault if
+/// that is more than the timeout.
+#[compio::test]
+async fn a_server_that_becomes_slow_is_noticed_under_overload() {
+    let delay = Arc::new(AtomicUsize::new(20));
+    let server = slow_echo(delay.clone());
+    let executor = pool_of(4, Duration::from_millis(400));
+    let spec = echo_spec(server.addr, b"ping");
+    let secs = Duration::from_secs;
+    // Up to 200 per second are possible, then 20, and then none.
+    let load = load(&executor, &spec, Duration::from_millis(4), secs(8));
+    let changes = async {
+        for (after, next) in [(2, 200), (3, 1000)] {
+            compio::time::sleep(secs(after)).await;
+            delay.store(next, SeqCst);
+        }
+    };
+    let (results, ()) = futures::join!(load, changes);
+    // It may take some time to notice.
+    let of = |from: usize, to: usize| &results[250 * from..250 * to];
+    let ok = [answered(of(0, 2)), answered(of(4, 5)), answered(of(6, 8))];
+    assert!(ok[0] >= 200 && ok[1] >= 10 && ok[2] == 0, "{ok:?}");
+    let is_blamed = |r: &&ExecutionResult| r.error.as_ref().unwrap().is_timeout();
+    let blamed = of(6, 8).iter().filter(is_blamed).count();
+    // If all of them had the full time, 4 connections could carry 20.
+    assert!(blamed >= 10, "{blamed}");
+}
+
 #[compio::test]
 async fn reply_shorter_than_the_request_says_so() {
     // Not an echo server.

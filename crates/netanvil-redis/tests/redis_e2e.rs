@@ -363,6 +363,32 @@ async fn connection_limit_is_respected() {
     ));
 }
 
+/// Requests that waited too long for a connection must not take it from those
+/// that can still be answered.
+#[compio::test]
+async fn overload_does_not_reduce_what_the_connections_carry() {
+    let server = start();
+    let executor = RedisExecutor::with_config(RedisConfig {
+        request_timeout: Duration::from_millis(400),
+        max_connections: 4,
+        ..Default::default()
+    });
+    // In 2 s, 4 connections can carry 160 of these 640.
+    let start = Instant::now();
+    let results = join_all((0..640).map(|i| {
+        let (executor, server) = (&executor, &server);
+        async move {
+            compio::time::sleep_until(start + i * Duration::from_micros(3125)).await;
+            run(executor, server, &["SLEEP", "50"]).await
+        }
+    }))
+    .await;
+    let ok = results.iter().filter(|r| r.error.is_none()).count();
+    assert!(ok >= 100, "{ok}");
+    // Without a timeout, no connection has to be replaced.
+    assert!(server.connections() <= 10, "{}", server.connections());
+}
+
 #[compio::test]
 async fn oversized_reply_is_an_error() {
     let server = start();

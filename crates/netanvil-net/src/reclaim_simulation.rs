@@ -4,6 +4,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
+
 use super::*;
 
 /// Which requests the server treats differently, once it does.
@@ -161,7 +164,7 @@ impl<'a> Simulation<'a> {
             return self.send(id, now, false, now);
         }
         self.queue.push_back((id, now));
-        self.newest_next |= self.waiting.is_first_try(timeout, now);
+        self.newest_next |= self.waiting.replies.is_first_try(timeout, now);
         self.reclaim(now);
         self.at(now + loss_timeout, Event::LooksAgain(id));
         self.at(now + 2 * loss_timeout, Event::WaitedTooLong(id));
@@ -214,7 +217,7 @@ impl<'a> Simulation<'a> {
         sent.give_up.answered_at(now);
         self.outcome.answered += u64::from(self.is_judged(now));
         let slowest = self.case.special_delay.max(Some(self.case.delay));
-        let longest = self.waiting.longest_wait();
+        let longest = self.waiting.replies.longest_wait();
         if longest >= slowest && self.outcome.noticed_after.is_none() {
             let after = (now - self.start).saturating_sub(self.case.changes_at);
             self.outcome.noticed_after = Some(after);
@@ -228,7 +231,11 @@ impl<'a> Simulation<'a> {
             return self.leave_queue(id);
         };
         debug_assert_eq!(now, sent.due + self.case.timeout);
-        let has_lost = || self.waiting.has_lost(sent.at, self.case.timeout, now);
+        let has_lost = || {
+            self.waiting
+                .replies
+                .has_lost(sent.at, self.case.timeout, now)
+        };
         let is_lost = !sent.had_to_queue || has_lost();
         self.outcome.lost += u64::from(is_lost && self.is_judged(now));
     }
@@ -255,11 +262,11 @@ impl<'a> Simulation<'a> {
             let Some((id, due)) = next else {
                 return;
             };
-            let has_time = now - due + self.waiting.time_to_reply(timeout) <= timeout;
+            let has_time = now - due + self.waiting.replies.time_to_reply(timeout) <= timeout;
             let turned_away = has_time && self.waiting.turns_away(due);
             self.outcome.turned_away += u64::from(turned_away);
             if has_time && !turned_away {
-                self.newest_next = self.waiting.selects_sample(timeout, now);
+                self.newest_next = self.waiting.replies.selects_sample(timeout, now);
                 self.send(id, due, true, now);
             }
         }
@@ -269,7 +276,7 @@ impl<'a> Simulation<'a> {
 fn simulate(case: Case) -> Outcome {
     let reclaimer = Reclaimer::new(case.loss_timeout);
     let waiting = Rc::new(Waiting {
-        dice: Dice(RefCell::new(SmallRng::seed_from_u64(!case.seed))),
+        replies: Rc::new(ReplyTimes::with_seed(!case.seed)),
         ..Waiting::default()
     });
     let target = SocketAddr::from(([127, 0, 0, 1], 9));

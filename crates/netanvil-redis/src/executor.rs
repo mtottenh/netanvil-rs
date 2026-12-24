@@ -208,7 +208,7 @@ impl RedisExecutor {
         target: SocketAddr,
         attempt: &Attempt,
     ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
-        let vacancy = match self.pool.acquire_for(&target, attempt).await {
+        let vacancy = match self.pool.acquire_for(&target, attempt).await? {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };

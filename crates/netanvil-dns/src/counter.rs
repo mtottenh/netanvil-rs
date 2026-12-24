@@ -83,7 +83,7 @@ impl SentQuery<'_> {
 
 impl Drop for SentQuery<'_> {
     fn drop(&mut self) {
-        if self.attempt.was_cut_short() {
+        if self.attempt.wait().was_cut_short() {
             self.end(|d| d.given_up += 1);
         } else {
             self.end(|d| d.lost += 1);

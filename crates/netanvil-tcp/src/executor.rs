@@ -74,9 +74,9 @@ impl Default for TcpConfig {
 /// to its target busy waits for one, and the wait is
 /// part of its latency: in an open-loop test it is delay a real client with
 /// this many connections would see. The request timeout bounds the wait; a
-/// request that never got a connection fails with
+/// request that got no connection, or got it too late for a reply, fails with
 /// [`ClientError::PoolExhausted`](netanvil_types::ClientError), not as a
-/// timeout of the target.
+/// timeout of the target. See [`netanvil_net::ConnectionWait`].
 ///
 /// # Reused connections
 ///
@@ -226,7 +226,7 @@ impl TcpExecutor {
         agreement: &Agreement,
         attempt: &Attempt,
     ) -> Result<Lease<Agreement, TcpConn>, ExecutionError> {
-        let vacancy = match self.pool.acquire_for(agreement, attempt).await {
+        let vacancy = match self.pool.acquire_for(agreement, attempt).await? {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };

@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
-use tower::ServiceExt;
+use tower::{Layer, ServiceExt};
 
 use crate::access::{listen, Rules};
 use crate::answer::{ApiResponse, Refused};
@@ -156,15 +156,18 @@ impl Routes {
             let guard = guard.clone();
             move |request| absent(guard.clone(), request, Refused::new(status, error))
         };
-        router
+        let router = router
             .method_not_allowed_fallback(absent(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "this path does not have this method",
             ))
             .fallback(absent(StatusCode::NOT_FOUND, "not found"))
             // The guard has its own limit.
-            .layer(DefaultBodyLimit::disable())
-            .layer(from_fn_with_state(guard.clone(), admit))
+            .layer(DefaultBodyLimit::disable());
+        // Around the whole router, which has the last word about some headers. Its own
+        // method `layer` would only be around each route.
+        let admit = from_fn_with_state(guard, admit);
+        Router::new().fallback_service(admit.layer(router))
     }
 }
 

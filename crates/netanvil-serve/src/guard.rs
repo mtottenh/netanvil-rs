@@ -150,7 +150,12 @@ pub(crate) async fn admit(
             "too many connections: close some that are not used, or try again later",
         ));
     }
-    next.run(request).await
+    let mut response = next.run(request).await;
+    if response.status() == StatusCode::FORBIDDEN {
+        // The router adds the methods that a path has, whoever asks for another one.
+        response.headers_mut().remove(header::ALLOW);
+    }
+    response
 }
 
 /// Who has sent it. Nobody, unless somebody has looked at the certificate.

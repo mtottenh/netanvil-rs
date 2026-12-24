@@ -606,6 +606,18 @@ fn a_method_that_a_path_does_not_have_is_refused_like_everything_else() {
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["ok"], false);
         assert!(body["error"].as_str().unwrap().contains("method"), "{body}");
+
+        // Whoever may do nothing here gets the same answer as for any other path.
+        for nobody in [NOBODY, LEADER] {
+            let nothing = "PATCH /unknown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            let [refused, other] = [sent.as_str(), nothing].map(|sent| {
+                let answer = exchange(addr, nobody, sent).to_lowercase();
+                let is_date = |line: &&str| line.starts_with("date: ");
+                answer.lines().filter(|l| !is_date(l)).collect::<String>()
+            });
+            assert!(refused.contains(" 403 "), "{refused}");
+            assert_eq!(refused, other);
+        }
     }
 }
 

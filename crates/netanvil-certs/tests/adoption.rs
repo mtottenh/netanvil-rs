@@ -242,6 +242,37 @@ fn what_is_no_proper_ca_is_not_taken_over() {
     adopt(dir).unwrap();
 }
 
+/// It would be of no use to find out when somebody connects.
+#[test]
+fn what_nobody_would_accept_is_not_signed() {
+    let made = tempfile::tempdir().unwrap();
+    let limited = |limits: &str| {
+        make(
+            made.path(),
+            &EC,
+            &["-subj", "/CN=Example CA", "-addext", limits],
+        );
+    };
+    // Every certificate of ours has a URI.
+    limited("nameConstraints=critical,permitted;URI:.example.com");
+    assert!(error(made.path()).contains("cannot sign"));
+
+    limited("nameConstraints=critical,permitted;DNS:example.com");
+    let machine = adopt(made.path()).unwrap();
+    let sign = |address| machine.sign(&request(&[address]), "netanvil:agent:a", None);
+    let error = sign("agent.example.org").unwrap_err().to_string();
+    assert!(error.contains("cannot sign"), "{error}");
+    assert_eq!(machine.issued(), []);
+    sign("agent.example.com").unwrap();
+
+    // It ends in 100 days.
+    let ca = Ca::read(made.path()).unwrap();
+    let machine = Machine::empty();
+    let error = machine.dir.init(&ca, &[], now() + 101 * DAY).unwrap_err();
+    assert!(error.to_string().contains("the CA is valid"), "{error}");
+    assert!(!machine.dir.path().exists());
+}
+
 /// A file with the certificate and the key is common, and the certificate is
 /// what everybody gets.
 #[test]

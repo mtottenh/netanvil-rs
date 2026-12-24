@@ -229,12 +229,17 @@ fn what_is_not_recorded_is_not_handed_out() {
     assert!(matches!(error, Error::Exists(path) if path == leader));
     assert_eq!(contents(machine.dir.path()), before);
 
-    fs::remove_dir_all(&issued).unwrap();
-    let error = machine
-        .sign(&request, "netanvil:leader:b", None)
-        .unwrap_err();
-    assert!(error.to_string().contains("issued"), "{error}");
-    assert!(!machine.tmp.path().join("leader-b.crt").exists());
+    // The name of the copy is taken.
+    let request = Request::read(&machine.tmp.path().join("request.csr")).unwrap();
+    let mark = "netanvil:leader:b".parse().unwrap();
+    let ca = machine.dir.ca().unwrap();
+    let draft = ca.sign(mark, &[], &request.key, None, now()).unwrap();
+    let copy = issued.join(format!("{}.crt", draft.details().serial));
+    fs::write(&copy, "").unwrap();
+    let to = machine.tmp.path().join("leader-b.crt");
+    let error = machine.dir.issue(draft, &to).unwrap_err();
+    assert!(matches!(error, Error::Exists(path) if path == copy));
+    assert!(!to.exists());
 }
 
 #[test]

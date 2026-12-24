@@ -255,7 +255,7 @@ fn describe(cause: Cause, thread: &Thread) -> (String, String) {
     }
 }
 
-fn seconds(secs: Secs) -> String {
+pub fn seconds(secs: Secs) -> String {
     match secs {
         secs if secs < 120.0 => format!("{secs:.0} s"),
         secs => fmt::clock(secs),

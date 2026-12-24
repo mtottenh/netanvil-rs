@@ -12,7 +12,7 @@ use super::chart::Chart;
 use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
-use crate::findings::{is_low, word_of_thread, Problem, Side, Word};
+use crate::findings::{is_low, seconds, word_of_thread, Problem, Side, Word};
 use crate::fmt;
 use crate::model::{median, workers, Place};
 
@@ -198,6 +198,7 @@ impl Page<'_> {
             (Some(State::Failed), _) => "it does not take part any more",
             (_, Some(Phase::Draining | Phase::Finished)) => "nothing is sent any more",
             _ if is_paused => "not known while nothing is sent",
+            (_, None) => "the test has not started yet",
             _ => "no figures yet",
         };
         (Word::Unknown, text.into())
@@ -238,7 +239,12 @@ impl Page<'_> {
             return (Word::Unknown, text.into());
         }
         let (Some(sent), Some(asked)) = (f.sent, f.asked) else {
-            return self.not_known();
+            let (word, mut text) = self.not_known();
+            let interval = app.model.about.interval;
+            if let Some(interval) = interval.filter(|interval| now.at < *interval) {
+                text += &format!(", the first come after {}", seconds(interval));
+            }
+            return (word, text);
         };
         if now.held == Some(0.0) && asked <= 0.0 {
             return (Word::Ok, "paused by hand: nothing is sent".into());

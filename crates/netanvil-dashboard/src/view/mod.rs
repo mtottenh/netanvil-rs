@@ -294,6 +294,11 @@ impl Page<'_> {
             return Line::from(Span::styled(text, look.badge(look.key())));
         }
         let warn = look.warn();
+        let about = &app.model.about;
+        let goes_on = now.phase != Phase::Finished && now.phase != Phase::Preparing;
+        // It goes on between two snapshots.
+        let time = app.model.time(app.clock).filter(|_| goes_on);
+        let time = time.unwrap_or(now.at).max(0.0);
         let (text, style) = match (now.phase, now.held) {
             (Phase::Preparing, _) => ("STARTING".into(), warn),
             (Phase::Draining, _) => ("STOPPING".into(), look.badge(warn)),
@@ -303,18 +308,19 @@ impl Page<'_> {
                 let text = format!("HELD at {}/s", fmt::count_in(rate, 11));
                 (text, look.badge(warn))
             }
-            (Phase::Warmup, _) => ("WARM-UP".into(), warn),
-            (Phase::Running, _) => ("RUNNING".into(), look.good()),
+            (Phase::Warmup, _) if about.warmup.is_none_or(|warmup| time < warmup) => {
+                ("WARM-UP".into(), warn)
+            }
+            (Phase::Warmup | Phase::Running, _) => ("RUNNING".into(), look.good()),
         };
         let mut line = vec![Span::styled(format!(" {text} "), style)];
-        let goes_on = now.phase != Phase::Finished && now.phase != Phase::Preparing;
-        let time = app.model.time(app.clock).filter(|_| goes_on);
-        let time = fmt::clock(time.unwrap_or(now.at).max(0.0));
-        line.push(Span::raw(match app.model.about.planned {
+        let time = fmt::clock(time);
+        line.push(Span::raw(match about.planned {
             Some(planned) => format!(" {time} of {} ", fmt::clock(planned)),
             None => format!(" {time} "),
         }));
-        if let Some(age) = app.model.age(app.clock).filter(|_| with_age && goes_on) {
+        let has_figures = goes_on && now.interval > 0.0;
+        if let Some(age) = app.model.age(app.clock).filter(|_| with_age && has_figures) {
             let text = match age {
                 age if age < 100.0 => format!(" {age:.0} s old "),
                 age => format!(" {} old ", fmt::clock(age)),

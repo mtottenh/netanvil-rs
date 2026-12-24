@@ -299,6 +299,7 @@ impl MadeUp {
             what: what.into(),
             planned: Some(self.planned),
             warmup: Some(self.warmup.into()),
+            interval: Some(1.0),
             on_agents: self.which != 4,
             nodes: nodes.collect(),
         }

@@ -73,6 +73,9 @@ pub struct About {
     /// The first part of that, which does not count for the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup: Option<Secs>,
+    /// How often there are new figures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<Secs>,
     /// Whether it runs on agents. Otherwise there is one node, which is this
     /// machine.
     pub on_agents: bool,
@@ -783,6 +786,7 @@ impl About {
             what,
             planned: Some(config.duration.as_secs_f64()),
             warmup: config.warmup_duration.map(|warmup| warmup.as_secs_f64()),
+            interval: Some(config.control_interval.as_secs_f64()),
             on_agents,
             nodes: BTreeMap::new(),
         }
@@ -1037,7 +1041,7 @@ mod tests {
                 ..Default::default()
             };
             let about = About::new(&config, name.map(String::from), false);
-            assert_eq!(about.warmup, Some(5.0));
+            assert_eq!((about.warmup, about.interval), (Some(5.0), Some(3.0)));
             [about.name, about.what]
         }
         let [name, what] = about(&["https://shop.example/cart?key=hunter2"], None);

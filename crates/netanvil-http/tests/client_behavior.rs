@@ -698,7 +698,7 @@ fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
 }
 
 #[test]
-fn a_silent_server_is_to_blame_for_the_request_that_had_a_connection() {
+fn a_silent_server_is_only_to_blame_for_the_request_that_had_a_connection() {
     let server = hyper_server(None, |_| async {
         std::future::pending::<()>().await;
         unreachable!()
@@ -711,9 +711,13 @@ fn a_silent_server_is_to_blame_for_the_request_that_had_a_connection() {
         let url = server.url("http");
         let results = join_all((0..2).map(|_| send(&executor, get(&url)))).await;
         assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
-        // The other may get the connection in its last moment. Whether that
-        // counts against a server that never answered is up to the clock.
-        assert!(results[1].error.is_some());
+        // The other may get the connection in its last moment.
+        assert!(matches!(
+            results[1].error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 1
+            }))
+        ));
     });
 }
 

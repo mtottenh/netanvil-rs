@@ -1113,7 +1113,8 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `core` | `types`, `metrics`, `topology` |
 | `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
 | `plugin` | `types`, `sampling` |
-| `plugin-luajit`, `plugin-lua54`, `plugin-v8` | `types`, `plugin`, `plugin-luajit` |
+| `plugin-luajit`, `plugin-v8` | `types`, `plugin` |
+| `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
 | `test-servers` | `topology` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
 | `api` | `types`, `core`, `proto`, `serve` |
@@ -1121,15 +1122,30 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `cli` | `types`, `core`, `proto`, `serve`, `api`, `runner`, `agent`, `distributed` |
 
-Few crates may use an async runtime, a network library or channels directly:
+Async runtimes, channels and what the network needs are only for some crates. The
+last row has the libraries that need no such rule. One that is not here may be used
+by a single crate: a second one that wants it has to add a row.
 
 | Library | Only for (`netanvil-`) |
 |---|---|
 | `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
-| `axum` | `serve`, `api`, `agent`, `distributed` |
-| `reqwest` | `distributed` |
 | `flume` | `core`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `axum` | `serve`, `api`, `agent`, `distributed` |
+| `hyper` | `http`, `serve` |
+| `h2` | `http` |
+| `reqwest` | `distributed` |
+| `rustls` | `http`, `serve`, `proto`, `cli` |
+| `tokio-rustls` | `serve` |
+| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
+
+Two crates are at the bottom of everything, so these are all the libraries that they
+use:
+
+| Crate (`netanvil-`) | All its libraries |
+|---|---|
+| `types` | `base64`, `bytes`, `hdrhistogram`, `http`, `serde`, `serde_json`, `thiserror`, `url`, `utoipa` |
+| `topology` | `libc`, `tempfile`, `thiserror` |
 
 A test (`crates/netanvil-cli/tests/crates.rs`) reads the list and the tables and
 compares them with the `Cargo.toml` files. A new crate or dependency fails it until

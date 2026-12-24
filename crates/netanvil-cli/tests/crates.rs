@@ -103,104 +103,185 @@ fn quoted(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The table whose first column has this title, as pairs of a name in the first
-/// column and all names in the second one.
-fn table(section: &str, title: &str) -> Relation {
-    let mut rows = section
-        .lines()
-        .skip_while(|line| !line.starts_with(&format!("| {title} ")))
-        .take_while(|line| line.starts_with('|'))
-        .skip(2);
-    let mut table = Relation::new();
-    for row in &mut rows {
-        let cells: Vec<_> = row.trim_matches('|').split('|').collect();
-        let [names, others] = cells[..] else {
-            panic!("not two columns: {row}");
-        };
-        let (names, others) = (quoted(names), quoted(others));
-        let is_clear = !others.is_empty() || row.ends_with("| nothing |");
-        assert!(!names.is_empty() && is_clear, "without names: {row}");
-        for name in names {
-            let others = others.iter().cloned().collect();
-            let twice = table.insert(name.clone(), others);
-            assert!(twice.is_none(), "{name} is there twice");
-        }
-    }
-    assert!(!table.is_empty(), "no table of {title}");
-    table
+/// Each name in the first column of a table with all names in the second one.
+struct Table {
+    title: String,
+    rows: Relation,
 }
 
-/// Every difference between the crates and the documentation.
+/// All tables of a section. In the second column, `nothing` and `every crate` have
+/// their meaning. Problems go to `found`.
+fn tables(section: &str, members: &Names, found: &mut Vec<String>) -> Vec<Table> {
+    let mut tables: Vec<Table> = Vec::new();
+    let mut in_table = false;
+    let mut lines = section.lines();
+    while let Some(line) = lines.next() {
+        if !line.starts_with('|') {
+            in_table = false;
+            continue;
+        }
+        let cells: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let [first, second] = cells[..] else {
+            found.push(format!("this row does not have two columns: {line}"));
+            continue;
+        };
+        if !in_table && lines.clone().next().is_some_and(|l| l.starts_with("|--")) {
+            lines.next();
+            in_table = true;
+            let title = first.split(" (").next().unwrap().into();
+            let rows = Relation::new();
+            tables.push(Table { title, rows });
+            continue;
+        }
+        let Some(table) = tables.last_mut().filter(|_| in_table) else {
+            found.push(format!("this row belongs to no table: {line}"));
+            continue;
+        };
+        let (names, mut others) = (quoted(first), Names::from_iter(quoted(second)));
+        match second {
+            "nothing" => {}
+            "every crate" => others.clone_from(members),
+            _ if !others.is_empty() => {}
+            _ => found.push(format!("this row has nothing in its second column: {line}")),
+        }
+        if names.is_empty() {
+            found.push(format!("this row has nothing in its first column: {line}"));
+        }
+        for name in names {
+            if table.rows.insert(name.clone(), others.clone()).is_some() {
+                found.push(format!("{name} is twice in the table \"{}\"", table.title));
+            }
+        }
+    }
+    tables
+}
+
+/// What to do about names that should be those of the crates.
+fn compare_members(members: &Names, names: &Names, place: &str) -> Vec<String> {
+    let differing = members.symmetric_difference(names);
+    let describe = |name| match members.contains(name) {
+        true => format!("{name} is missing in {place}"),
+        false => format!("{name} is no crate of the workspace, but is in {place}"),
+    };
+    differing.map(describe).collect()
+}
+
+/// Every difference between the crates and `docs/architecture.md`.
 fn differences(workspace: &Workspace, documentation: &str) -> Vec<String> {
     let mut found = Vec::new();
     let members = workspace.members();
-    let mut same_members = |what: &str, names: &Names| {
-        for name in members.symmetric_difference(names) {
-            let problem = match members.contains(name) {
-                true => "is missing in",
-                false => "does not exist, but is in",
-            };
-            found.push(format!("{name} {problem} {what}"));
-        }
-    };
-
     let section = section(documentation, "## Crate structure");
     let listed = section
         .lines()
-        .filter_map(|line| line.strip_prefix(PREFIX)?.split(' ').next());
-    same_members("the list of crates", &listed.map(String::from).collect());
+        .filter_map(|line| line.strip_prefix(PREFIX)?.split(' ').next())
+        .map(String::from);
+    found.extend(compare_members(
+        &members,
+        &listed.collect(),
+        "the list of crates",
+    ));
 
-    let allowed = table(section, "Crates");
-    same_members(
-        "the table of dependencies",
-        &allowed.keys().cloned().collect(),
-    );
-    let libraries = table(section, "Library");
+    let mut tables = tables(section, &members, &mut found);
+    let mut take = |title: &str| match tables.iter().position(|t| t.title == title) {
+        Some(at) => tables.remove(at).rows,
+        None => panic!("no table \"{title}\""),
+    };
+    // Which crates a crate may use, who may use a library, and all libraries of a
+    // crate.
+    let (allowed, users, complete) = (take("Crates"), take("Library"), take("Crate"));
+    let others = tables.iter().map(|t| &t.title);
+    found.extend(others.map(|title| format!("there is an unknown table \"{title}\"")));
 
-    let names = allowed.values().chain(libraries.values()).flatten();
-    let unknown: Names = names.filter(|n| !members.contains(*n)).cloned().collect();
-    found.extend(
-        unknown
-            .iter()
-            .map(|n| format!("{n} is no crate, but in a table")),
-    );
+    let rows = allowed.keys().cloned().collect();
+    let place = "the table of dependencies";
+    found.extend(compare_members(&members, &rows, place));
+    let mentioned = allowed.values().chain(users.values()).flatten();
+    let mentioned: Names = mentioned.chain(complete.keys()).cloned().collect();
+    let unknown = mentioned.difference(&members);
+    found.extend(unknown.map(|name| format!("{name} is no crate, but is in a table")));
 
+    let mut without_row = Relation::new();
     for (name, dependencies) in &workspace.dependencies {
         for dependency in dependencies {
             let is_allowed = match dependency.strip_prefix(PREFIX) {
                 // Without a row, the crate was reported above.
                 Some(other) => allowed.get(name).is_none_or(|a| a.contains(other)),
-                None => libraries.get(dependency).is_none_or(|a| a.contains(name)),
+                None => match users.get(dependency) {
+                    Some(users) => users.contains(name),
+                    None => {
+                        let users = without_row.entry(dependency.clone()).or_default();
+                        users.insert(name.clone());
+                        true
+                    }
+                },
             };
             if !is_allowed {
                 found.push(format!("{name} must not depend on {dependency}"));
             }
         }
+        if let Some(complete) = complete.get(name) {
+            let is_library = |d: &&String| !d.starts_with(PREFIX);
+            let used = dependencies.iter().filter(is_library).cloned().collect();
+            for library in complete.symmetric_difference(&used) {
+                found.push(match used.contains(library) {
+                    true => format!("{library} is not among the libraries of {name}"),
+                    false => format!("{name} does not use {library} any more"),
+                });
+            }
+        }
+    }
+    for (library, users) in without_row.iter().filter(|(_, users)| users.len() > 1) {
+        let users: Vec<_> = users.iter().map(String::as_str).collect();
+        let users = users.join(", ");
+        found.push(format!("{library} has no row, but is used by {users}"));
     }
     found
+}
+
+/// Fails with all differences between the workspace and this file.
+fn assert_none(found: &[String], file: &str) {
+    let found = found.join("\n");
+    assert!(found.is_empty(), "{file} and the crates differ:\n{found}");
 }
 
 #[test]
 fn crates_and_dependencies_are_as_documented() {
     let found = differences(&Workspace::load(), &read("docs/architecture.md"));
-    assert!(
-        found.is_empty(),
-        "see \"Crate structure\" in docs/architecture.md:\n{}",
-        found.join("\n")
-    );
+    assert_none(&found, "docs/architecture.md, \"Crate structure\",");
+}
+
+/// Without that, nothing at all would build or test the crate.
+#[test]
+fn every_crate_is_a_member_of_the_workspace() {
+    let entries = std::fs::read_dir(root().join("crates")).unwrap();
+    let directories = entries
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.path().join("Cargo.toml").exists())
+        .map(|entry| short(entry.file_name().to_str().unwrap()));
+    let members = Workspace::load().members();
+    let missing: Vec<_> = directories
+        .filter(|name| !members.contains(name))
+        .map(|name| format!("crates/{PREFIX}{name} is missing in `members`"))
+        .collect();
+    assert_none(&missing, "Cargo.toml");
 }
 
 /// A crate that is not a default member is not tested by `cargo test`.
 #[test]
 fn only_known_crates_are_left_out_by_default() {
     let workspace = Workspace::load();
-    let members = workspace.members();
-    let left_out: Names = members
-        .difference(&workspace.default_members)
-        .cloned()
-        .collect();
-    let known: Names = NOT_BY_DEFAULT.iter().map(|(n, _)| n.to_string()).collect();
-    assert_eq!(left_out, known, "default-members in Cargo.toml");
+    let mut found = Vec::new();
+    for name in workspace.members() {
+        let is_known = NOT_BY_DEFAULT.iter().any(|(known, _)| *known == name);
+        let is_default = workspace.default_members.contains(&name);
+        if is_known == is_default {
+            found.push(match is_default {
+                true => format!("{name} is in `default-members`, but in NOT_BY_DEFAULT, too"),
+                false => format!("{name} is missing in `default-members`"),
+            });
+        }
+    }
+    assert_none(&found, "Cargo.toml");
 }
 
 /// `CLAUDE.md` describes the crates, too.
@@ -214,7 +295,9 @@ fn claude_md_names_all_crates_and_no_others() {
         .flat_map(|(names, _)| quoted(names))
         .map(|name| short(&name))
         .collect();
-    assert_eq!(named, Workspace::load().members());
+    let members = Workspace::load().members();
+    let found = compare_members(&members, &named, "the list of crates");
+    assert_none(&found, "CLAUDE.md");
 }
 
 /// The comparison itself, with a workspace of two crates.
@@ -223,15 +306,26 @@ fn every_difference_is_found() {
     const DOCUMENTATION: &str = "\n## Crate structure\n\n\
         netanvil-a   The first.\n\
         netanvil-b   The second.\n\n\
-        | Crates | May depend on |\n|---|---|\n\
+        | Crates (`netanvil-`) | May depend on |\n|---|---|\n\
         | `a` | nothing |\n\
         | `b` | `a` |\n\n\
         | Library | Only for |\n|---|---|\n\
-        | `tokio` | `b` |\n\n\
+        | `flume` | `b` |\n\
+        | `tokio` | `b` |\n\
+        | `serde` | every crate |\n\n\
+        | Crate | All its libraries |\n|---|---|\n\
+        | `a` | `serde` |\n\n\
         ## Something else\n\n\
         netanvil-z   Not in the list.\n";
     let dependency = |name: &str| serde_json::json!({ "name": name, "kind": null });
-    let check = |a: Vec<serde_json::Value>, b: Vec<serde_json::Value>, documentation: &str| {
+    // What `a` and `b` use in addition to what is right.
+    let check = |a: &[serde_json::Value], b: &[serde_json::Value], documentation: &str| {
+        let with = |usual: &[&str], more: &[serde_json::Value]| -> Vec<_> {
+            let usual = usual.iter().map(|name| dependency(name));
+            usual.chain(more.iter().cloned()).collect()
+        };
+        let a = with(&["serde"], a);
+        let b = with(&["netanvil-a", "serde", "tokio"], b);
         let metadata = serde_json::json!({
             "workspace_default_members": [],
             "packages": [
@@ -241,31 +335,32 @@ fn every_difference_is_found() {
         });
         differences(&Workspace::from_metadata(&metadata), documentation).join("; ")
     };
-    let use_a_and_tokio = || vec![dependency("netanvil-a"), dependency("tokio")];
     let none = "";
-    assert_eq!(check(vec![], use_a_and_tokio(), DOCUMENTATION), none);
-    // The library `b` is not the crate `netanvil-b`.
-    let others = vec![dependency("serde"), dependency("b")];
-    assert_eq!(check(others, vec![], DOCUMENTATION), none);
+    assert_eq!(check(&[], &[], DOCUMENTATION), none);
+    // The library `b` is not the crate `netanvil-b`, and only one crate uses it.
+    assert_eq!(check(&[], &[dependency("b")], DOCUMENTATION), none);
 
+    let of_kind = |kind: &str| serde_json::json!({ "name": "netanvil-b", "kind": kind });
+    let optional = serde_json::json!({ "name": "netanvil-b", "kind": null, "optional": true });
+    let forbidden = "a must not depend on netanvil-b";
     for (dependency, expected) in [
-        (dependency("netanvil-b"), "a must not depend on netanvil-b"),
-        (dependency("tokio"), "a must not depend on tokio"),
+        (dependency("netanvil-b"), forbidden),
+        (optional, forbidden),
+        (of_kind("build"), forbidden),
+        (of_kind("dev"), none),
         (
-            serde_json::json!({ "name": "netanvil-b", "kind": null, "optional": true }),
-            "a must not depend on netanvil-b",
+            dependency("tokio"),
+            "a must not depend on tokio; tokio is not among the libraries of a",
         ),
-        (
-            serde_json::json!({ "name": "netanvil-b", "kind": "build" }),
-            "a must not depend on netanvil-b",
-        ),
-        (
-            serde_json::json!({ "name": "netanvil-b", "kind": "dev" }),
-            none,
-        ),
+        (dependency("ureq"), "ureq is not among the libraries of a"),
     ] {
-        assert_eq!(check(vec![dependency], vec![], DOCUMENTATION), expected);
+        assert_eq!(check(&[dependency], &[], DOCUMENTATION), expected);
     }
+    let ureq = [dependency("ureq")];
+    assert_eq!(
+        check(&ureq, &ureq, DOCUMENTATION),
+        "ureq is not among the libraries of a; ureq has no row, but is used by a, b"
+    );
 
     for (from, to, expected) in [
         (
@@ -281,16 +376,57 @@ fn every_difference_is_found() {
         (
             "netanvil-b   The",
             "netanvil-c   The third.\nnetanvil-b   The",
-            "c does not exist, but is in the list of crates",
+            "c is no crate of the workspace, but is in the list of crates",
         ),
         (
             "| `tokio` | `b` |",
             "| `tokio` | `b`, `c` |",
-            "c is no crate, but in a table",
+            "c is no crate, but is in a table",
+        ),
+        (
+            "| `a` | `serde` |",
+            "| `a` | `http`, `serde` |",
+            "a does not use http any more",
+        ),
+        // Damage must not make a rule disappear.
+        (
+            "| `tokio` | `b` |",
+            "\n| `tokio` | `b` |",
+            "this row belongs to no table: | `tokio` | `b` |; \
+             this row belongs to no table: | `serde` | every crate |; \
+             serde has no row, but is used by a, b",
+        ),
+        (
+            "| `serde` | every crate |\n",
+            "",
+            "serde has no row, but is used by a, b",
+        ),
+        (
+            "| `tokio` | `b` |",
+            "| `tokio` | b |",
+            "this row has nothing in its second column: | `tokio` | b |; \
+             b must not depend on tokio",
+        ),
+        (
+            "| `tokio` | `b` |",
+            "| `flume` | `b` |",
+            "flume is twice in the table \"Library\"",
+        ),
+        (
+            "| `tokio` | `b` |",
+            "| `tokio` | `b` | |",
+            "this row does not have two columns: | `tokio` | `b` | |",
         ),
     ] {
         assert!(DOCUMENTATION.contains(from));
         let changed = DOCUMENTATION.replace(from, to);
-        assert_eq!(check(vec![], use_a_and_tokio(), &changed), expected);
+        assert_eq!(check(&[], &[], &changed), expected);
     }
+
+    // Without its row, a library is still not for everybody.
+    let changed = DOCUMENTATION.replace("| `tokio` | `b` |\n", "");
+    assert_eq!(
+        check(&[dependency("tokio")], &[], &changed),
+        "tokio is not among the libraries of a; tokio has no row, but is used by a, b"
+    );
 }

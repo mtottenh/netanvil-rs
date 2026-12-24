@@ -171,7 +171,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
             return;
         };
         let mut callbacks = std::mem::take(&mut self.callbacks);
-        callbacks.on_response(self.limits.call_timeout(), || {
+        callbacks.on_response(self.limits.call_timeout, || {
             self.call("on_response()", |scope, functions, _| {
                 let args = response_args(scope, result, wanted)?;
                 call(scope, &functions.on_response, &args, "on_response()")?;

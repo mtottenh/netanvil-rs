@@ -64,7 +64,7 @@ impl Sandbox {
             on_response,
         };
 
-        let limit = limits.load_timeout();
+        let limit = limits.load_timeout;
         let result = sandbox.run("loading the plugin", limit, |lua| {
             // Bytecode is not verified and can do anything.
             lua.load(script)
@@ -84,7 +84,7 @@ impl Sandbox {
         name: &'static str,
         f: impl FnOnce(&Lua) -> Result<R>,
     ) -> Result<R> {
-        self.run(name, self.limits.call_timeout(), f)
+        self.run(name, self.limits.call_timeout, f)
     }
 
     fn run<R>(
@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn patterns_work_like_the_native_ones() {
         let limits = PluginLimits {
-            load_timeout_ms: 60_000,
+            load_timeout: Duration::from_millis(60_000),
             ..Default::default()
         };
         let (sandbox, ()) = Sandbox::load("", limits, |_| Ok(())).unwrap();
@@ -392,7 +392,7 @@ mod tests {
 
     fn empty_sandbox() -> Sandbox {
         let limits = PluginLimits {
-            load_timeout_ms: 60_000,
+            load_timeout: Duration::from_millis(60_000),
             memory_mb: 64,
             ..Default::default()
         };

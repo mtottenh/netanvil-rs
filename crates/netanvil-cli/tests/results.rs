@@ -883,7 +883,7 @@ fn end_daemon(
         "targets": [format!("http://{target}/")],
         "rate": { "type": "Static", "rps": 50.0 },
         "duration": duration.unwrap_or("1m"),
-        "num_cores": 1,
+        "cores": 1,
     });
     let submit = || -> Value {
         let answer = client.post(format!("https://{addr}/tests")).json(&test);

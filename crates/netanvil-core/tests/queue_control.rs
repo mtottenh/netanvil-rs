@@ -278,7 +278,7 @@ fn load_setpoint(ki: f64) -> Value {
 #[test]
 fn what_kept_the_rate_below_a_setpoint_is_named() {
     let mut config = load_setpoint(0.02);
-    let constraints = config["Adaptive"]["constraints"].as_array_mut().unwrap();
+    let constraints = config["constraints"].as_array_mut().unwrap();
     constraints.push(threshold("latency", json!("LatencyP99"), 200.0, json!({})));
     let mut queue = RequestQueue::pool(1);
     let mut sim = Loop::new(config, 3.0, 1200.0);

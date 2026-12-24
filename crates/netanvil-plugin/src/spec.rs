@@ -243,7 +243,7 @@ impl<S: PluginSpec> SpecBuilder<S> {
         let targets = TargetPicker::new(
             S::PROTOCOL,
             setup.targets.addrs().to_vec(),
-            limits.call_timeout(),
+            limits.call_timeout,
         );
         Self {
             defaults: S::defaults(setup.config, targets),

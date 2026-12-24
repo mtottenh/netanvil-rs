@@ -14,11 +14,6 @@ use netanvil_types::{
     ValueDistribution,
 };
 
-/// Check a duration, but keep it as it was written.
-pub fn duration(s: &str) -> Result<String, ParseError> {
-    parse_duration(s).map(|_| s.into())
-}
-
 pub fn distribution<T>(s: &str) -> Result<ValueDistribution<T>, ParseError>
 where
     T: std::str::FromStr + PartialOrd + std::fmt::Display,

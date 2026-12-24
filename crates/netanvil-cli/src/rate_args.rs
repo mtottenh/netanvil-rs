@@ -484,7 +484,7 @@ mod tests {
 
     fn adaptive(args: &str) -> serde_json::Value {
         let config = build(&format!("--rate-mode adaptive {args}")).unwrap();
-        serde_json::to_value(config).unwrap()["Adaptive"].take()
+        serde_json::to_value(config).unwrap()
     }
 
     /// Without those that are always there.
@@ -597,7 +597,7 @@ mod tests {
     fn gains_are_tuned_or_given() {
         let gains = |args: &str| constraints(args)[1]["gains"].clone();
         let tuned = gains("--setpoint p90=5 --autotune-duration 60s");
-        assert_eq!(tuned["autotune_duration"]["secs"], 60);
+        assert_eq!(tuned["autotune_duration"], "60s");
         let given = gains("--setpoint p90=5 --gains 0.3,0.02,0");
         assert_eq!(given["kp"], 0.3);
         assert_eq!((&given["ki"], &given["kd"]), (&0.02.into(), &0.0.into()));

@@ -296,8 +296,9 @@ struct Adaptive {
 const INTERVAL: Duration = Duration::from_secs(1);
 
 impl Adaptive {
-    fn new(body: Value) -> Self {
-        let config: RateConfig = serde_json::from_value(json!({ "Adaptive": body })).unwrap();
+    fn new(mut body: Value) -> Self {
+        body["type"] = "Adaptive".into();
+        let config: RateConfig = serde_json::from_value(body).unwrap();
         let clock = Arc::new(TestClock::new());
         // A test this short opens the progressive ceiling at once.
         let test_duration = Duration::from_millis(2);
@@ -345,7 +346,7 @@ fn measured(p99_ms: f64, error_rate: f64) -> MetricsSummary {
 fn relative_limit() -> Adaptive {
     Adaptive::new(json!({
         "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
-        "warmup": { "rps": 100.0, "duration": { "secs": 10, "nanos": 0 } },
+        "warmup": { "rps": 100.0, "duration": "10s" },
         "constraints": [
             { "type": "Threshold", "id": "timeout", "metric": "TimeoutFraction", "threshold": 0.01 },
             { "type": "Threshold", "id": "latency", "metric": "LatencyP99", "persistence": 3,
@@ -486,9 +487,9 @@ fn only_automatic_gains_need_tuning() {
 fn invalid_configuration_is_an_error() {
     let clock = Arc::new(TestClock::new());
     for config in [
-        json!({ "Step": { "steps": [] } }),
-        json!({ "Static": { "rps": -1.0 } }),
-        json!({ "Adaptive": { "bounds": { "min_rps": 10.0, "max_rps": 1.0 }, "constraints": [] } }),
+        json!({ "type": "Step", "steps": [] }),
+        json!({ "type": "Static", "rps": -1.0 }),
+        json!({ "type": "Adaptive", "bounds": { "min_rps": 10.0, "max_rps": 1.0 }, "constraints": [] }),
     ] {
         let parsed: RateConfig = serde_json::from_value(config.clone()).unwrap();
         let built = build_rate_controller(

@@ -8,11 +8,13 @@
 //! A stored test is accepted. In a request, the old format is an error, which
 //! [shows the same test](explain_test) in the current one.
 
+use std::time::Duration;
+
 use serde_json::{json, Map, Value};
 
 use crate::config::{RateConfig, TestConfig};
 use crate::error::{NetAnvilError, Result};
-use crate::parse::parse_duration;
+use crate::parse::{format_duration, parse_duration};
 use crate::target::public_part;
 
 /// Every field of the two forms, and where it is now.
@@ -23,8 +25,8 @@ const FIELDS: &[(&str, &str)] = &[
     ("rate", "/rate"),
     ("headers", "/headers"),
     ("body", "/body"),
-    ("num_cores", "/num_cores"),
-    ("error_status_threshold", "/error_status_threshold"),
+    ("num_cores", "/cores"),
+    ("error_status_threshold", "/error_threshold"),
     ("scheduler", "/scheduler"),
     ("http_version", "/http_version"),
     ("protocol", "/protocol"),
@@ -33,34 +35,31 @@ const FIELDS: &[(&str, &str)] = &[
     ("external_metrics_field", "/external_metrics/field"),
     ("response_signal_headers", "/response_signal_headers"),
     ("max_requests", "/max_requests"),
-    ("autostop_threshold", "/autostop_threshold"),
-    ("refusestop_threshold", "/refusestop_threshold"),
-    ("target_bytes", "/target_bytes"),
-    ("graceful_shutdown", "/graceful_shutdown"),
+    ("autostop_threshold", "/max_errors"),
+    ("refusestop_threshold", "/max_refused"),
+    ("target_bytes", "/max_bytes"),
+    ("graceful_shutdown", NO_DRAIN),
     ("spin", "/spin"),
     ("drain_timeout", "/drain_timeout"),
     ("control_interval", "/control_interval"),
-    ("warmup_duration", "/warmup_duration"),
+    ("warmup_duration", "/warmup"),
     ("health_sample_rate", "/health_sample_rate"),
     ("control_trace", "/control_trace"),
-    ("bandwidth_limit_bps", "/bandwidth_limit_bps"),
+    ("bandwidth_limit_bps", "/bandwidth"),
     ("tls_client", "/tls_client"),
     ("tracked_response_headers", "/tracked_response_headers"),
-    ("md5_check_enabled", "/md5_check_enabled"),
+    ("md5_check_enabled", "/check_md5"),
     ("event_log", "/event_log"),
     ("criteria", "/criteria"),
     // As `POST /tests` had them.
-    ("timeout", "/connections/request_timeout"),
+    ("timeout", "/timeout"),
     ("connect_timeout", "/connections/connect_timeout"),
     ("connection_policy", "/connections/connection_policy"),
     ("dns_mode", "/connections/dns_mode"),
     ("max_connections", MAX_CONNECTIONS),
-    ("max_in_flight", "/connections/max_in_flight_per_core"),
+    ("max_in_flight", "/max_in_flight"),
     // As `POST /test/start` had them.
-    (
-        "connections.request_timeout",
-        "/connections/request_timeout",
-    ),
+    ("connections.request_timeout", "/timeout"),
     (
         "connections.connect_timeout",
         "/connections/connect_timeout",
@@ -71,22 +70,30 @@ const FIELDS: &[(&str, &str)] = &[
     ),
     ("connections.dns_mode", "/connections/dns_mode"),
     ("connections.max_connections_per_core", MAX_CONNECTIONS),
-    (
-        "connections.max_in_flight_per_core",
-        "/connections/max_in_flight_per_core",
-    ),
+    ("connections.max_in_flight_per_core", "/max_in_flight"),
 ];
 
-const MAX_CONNECTIONS: &str = "/connections/max_connections_per_core";
+const MAX_CONNECTIONS: &str = "/connections/max_connections";
+
+/// If this was `false`, nobody waited for requests in flight. Now a drain timeout of 0
+/// says so.
+const NO_DRAIN: &str = "";
 
 /// Where the current form has durations.
 const DURATIONS: &[&str] = &[
     "/duration",
     "/control_interval",
-    "/warmup_duration",
+    "/warmup",
     "/drain_timeout",
-    "/connections/request_timeout",
+    "/timeout",
     "/connections/connect_timeout",
+    "/protocol/loss_timeout",
+];
+
+/// Limits of a plugin, which were numbers.
+const MILLISECONDS: &[(&str, &str)] = &[
+    ("load_timeout_ms", "load_timeout"),
+    ("call_timeout_ms", "call_timeout"),
 ];
 
 /// What 0.1.36 always wrote as `connections.max_connections_per_core` if nobody had
@@ -124,6 +131,9 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             return Err(invalid(format!("`{name}` is there twice")));
         }
         seen.push(path);
+        if *path == NO_DRAIN {
+            continue;
+        }
         // Everywhere the same as if the field was missing.
         if !value.is_null() {
             let value = match *path {
@@ -134,8 +144,22 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             *place(&mut new, path) = value;
         }
     }
+    match old.get("graceful_shutdown") {
+        Some(Value::Bool(false)) => new["drain_timeout"] = "0s".into(),
+        None | Some(Value::Null | Value::Bool(true)) => {}
+        Some(_) => return Err(invalid("graceful_shutdown: neither true nor false")),
+    }
     for path in DURATIONS {
         translate_duration(new.pointer_mut(path))?;
+    }
+    if let Some(Value::Object(limits)) = new.pointer_mut("/plugin/limits") {
+        for (old, new) in MILLISECONDS {
+            if let Some(value) = limits.remove(*old) {
+                let millis = value.as_u64().ok_or_else(|| invalid(*old))?;
+                let duration = format_duration(Duration::from_millis(millis));
+                limits.insert(new.to_string(), duration.into());
+            }
+        }
     }
     parse(new)
 }
@@ -218,7 +242,11 @@ fn translate_rate(old: &Value) -> Result<Value> {
             constraint.remove("tracking_gain");
         }
     }
-    Ok(json!({ kind: fields }))
+    let object = fields
+        .as_object_mut()
+        .ok_or_else(|| invalid("rate: not an object"))?;
+    object.insert("type".into(), kind.into());
+    Ok(fields)
 }
 
 fn list<'a>(fields: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut Value> {
@@ -226,13 +254,15 @@ fn list<'a>(fields: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut V
     list.into_iter().flatten()
 }
 
-/// `POST /tests` had durations as text.
+/// `POST /tests` had durations as text, and the other form as seconds and nanoseconds.
 fn translate_duration(value: Option<&mut Value>) -> Result<()> {
     if let Some(value) = value {
-        if let Some(text) = value.as_str() {
-            let duration = parse_duration(text).map_err(|e| invalid(e.to_string()))?;
-            *value = to_json(&duration);
-        }
+        let duration = match &*value {
+            Value::Null => return Ok(()),
+            Value::String(text) => parse_duration(text).map_err(|e| invalid(e.to_string()))?,
+            other => parse(other.clone())?,
+        };
+        *value = format_duration(duration).into();
     }
     Ok(())
 }

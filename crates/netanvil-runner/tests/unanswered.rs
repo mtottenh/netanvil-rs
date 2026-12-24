@@ -13,9 +13,8 @@ use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching,
-    UdpProtocolConfig,
+    DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
+    SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
 
 fn tcp() -> ProtocolConfig {
@@ -52,11 +51,8 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
         targets: targets.iter().map(SocketAddr::to_string).collect(),
         duration: Duration::from_millis(500),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(30)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(30)),
         drain_timeout: Some(Duration::from_millis(500)),
         control_interval: Duration::from_secs(1),
         protocol: Some(protocol),
@@ -67,10 +63,7 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
 /// The same requests, but every one gets an outcome.
 fn with_timeout(config: TestConfig) -> TestConfig {
     TestConfig {
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_millis(300)),
-            ..Default::default()
-        },
+        timeout: Some(Duration::from_millis(300)),
         drain_timeout: Some(Duration::from_secs(10)),
         ..config
     }
@@ -307,7 +300,7 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
     let kept = recording::tcp_echo();
     let mut config = config(&[removed], tcp());
     config.duration = Duration::from_secs(3);
-    config.connections.max_connections_per_core = Some(1);
+    config.connections.max_connections = Some(1);
     let (tx, rx) = flume::unbounded();
     let updates = std::thread::spawn({
         let kept = kept.addr.to_string();
@@ -332,7 +325,7 @@ fn the_connection_limit_applies() {
     for protocol in [tcp(), redis()] {
         let (addr, accepted) = silent_tcp();
         let mut config = config(&[addr], protocol);
-        config.connections.max_connections_per_core = Some(3);
+        config.connections.max_connections = Some(3);
         assert_eq!(result_of(config).abandoned_requests, 100);
         assert_eq!(accepted.load(SeqCst), 3);
     }
@@ -344,7 +337,7 @@ fn datagrams_of_the_warmup_do_not_count_as_lost() {
         let server = silent_udp();
         let result = result_of(TestConfig {
             duration: Duration::from_secs(1),
-            warmup_duration: Some(Duration::from_millis(500)),
+            warmup: Some(Duration::from_millis(500)),
             ..config(&[server.local_addr().unwrap()], protocol)
         });
         // Where exactly the warmup ends depends on when the worker notices.
@@ -359,7 +352,7 @@ fn datagrams_are_not_declared_lost_without_waiting_for_a_reply() {
     for protocol in [udp(), dns()] {
         let server = silent_udp();
         let result = result_of(TestConfig {
-            graceful_shutdown: false,
+            drain_timeout: Some(Duration::ZERO),
             ..config(&[server.local_addr().unwrap()], protocol)
         });
         assert_eq!(result.packets_lost, 0);
@@ -577,11 +570,8 @@ fn sending_resumes_soon_after_an_outage() {
         let result = result_of(TestConfig {
             duration: Duration::from_secs(4),
             rate: RateConfig::Static { rps: 500.0 },
-            connections: ConnectionConfig {
-                max_in_flight_per_core: InFlightCap::Limit(50.try_into().unwrap()),
-                request_timeout: Some(Duration::from_secs(30)),
-                ..Default::default()
-            },
+            timeout: Some(Duration::from_secs(30)),
+            max_in_flight: InFlightCap::Limit(50.try_into().unwrap()),
             drain_timeout: Some(Duration::ZERO),
             ..config(&[addr], protocol.clone())
         });
@@ -611,7 +601,7 @@ fn the_loss_timeout_applies_to_both_kinds_of_matching() {
                 ..Default::default()
             });
             let mut config = config(&[silent], protocol);
-            config.connections.max_in_flight_per_core = InFlightCap::Limit(20.try_into().unwrap());
+            config.max_in_flight = InFlightCap::Limit(20.try_into().unwrap());
             let given_up = result_of(config).packets_given_up;
             let case = format!("{matching:?}, {loss_timeout_ms} ms: {given_up}");
             assert_eq!(given_up > 0, has_effect, "{case}");
@@ -668,10 +658,7 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
     let result = result_of(TestConfig {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 200.0 },
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_millis(250)),
-            ..Default::default()
-        },
+        timeout: Some(Duration::from_millis(250)),
         ..config(
             &[addr],
             ProtocolConfig::Udp(UdpProtocolConfig {

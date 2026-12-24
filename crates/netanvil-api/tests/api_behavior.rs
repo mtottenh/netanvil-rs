@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, HoldCommand, RateConfig, RequestExecutor, TestConfig};
+use netanvil_types::{HoldCommand, RateConfig, RequestExecutor, TestConfig};
 
 // ---------------------------------------------------------------------------
 // Test HTTP server (target for load test)
@@ -126,11 +126,8 @@ fn with_api_test(
         targets: vec![format!("http://{}/", target_addr)],
         duration,
         rate: RateConfig::Static { rps },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -464,11 +461,8 @@ fn post_stop_terminates_test_early() {
         targets: vec![format!("http://{}/", target)],
         duration: Duration::from_secs(60), // long test
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };

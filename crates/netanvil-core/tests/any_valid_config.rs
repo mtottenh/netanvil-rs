@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use control_sim::Noise;
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
+use netanvil_types::parse::format_duration;
 use netanvil_types::{MetricsSummary, RateConfig};
 use serde_json::{json, Map, Value};
 
@@ -36,7 +37,7 @@ impl Dice {
 
     fn duration(&self) -> Value {
         let secs = self.pick(&[0, 1, 5, 60, 3600, 365 * 24 * 3600, u64::MAX]);
-        json!({ "secs": secs, "nanos": self.pick(&[0, 0, 1, 999_999_999]) })
+        format_duration(Duration::new(secs, self.pick(&[0, 0, 1, 999_999_999]))).into()
     }
 
     fn ticks(&self) -> u32 {
@@ -151,7 +152,8 @@ impl Dice {
         body["bounds"] = json!({ "min_rps": min, "max_rps": max });
         let constraints = (0..self.pick(&[1, 2, 3])).map(|i| self.constraint(i));
         body["constraints"] = constraints.collect();
-        json!({ "Adaptive": body })
+        body["type"] = "Adaptive".into();
+        body
     }
 
     /// An update that may be sent to a running test, valid or not.

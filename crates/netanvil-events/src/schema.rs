@@ -47,7 +47,7 @@ pub struct ConstantColumn {
 pub struct EventSchema {
     pub(crate) arrow_schema: Arc<Schema>,
     pub(crate) protocol: String,
-    pub(crate) error_status_threshold: u16,
+    pub(crate) error_threshold: u16,
     pub(crate) sample_rate: f64,
     pub(crate) batch_size: usize,
     pub(crate) include_timing: bool,
@@ -97,7 +97,7 @@ pub struct EventSchemaBuilder {
     include_bytes: bool,
     include_errors: bool,
     include_co: bool,
-    error_status_threshold: u16,
+    error_threshold: u16,
     header_columns: Vec<HeaderColumn>,
     constant_columns: Vec<ConstantColumn>,
 }
@@ -113,7 +113,7 @@ impl EventSchemaBuilder {
             include_bytes: false,
             include_errors: false,
             include_co: false,
-            error_status_threshold: 400,
+            error_threshold: 400,
             header_columns: Vec::new(),
             constant_columns: Vec::new(),
         }
@@ -121,7 +121,7 @@ impl EventSchemaBuilder {
 
     /// Include all common column groups (timing, bytes, errors, coordinated omission).
     pub fn with_all(self) -> Self {
-        let threshold = self.error_status_threshold;
+        let threshold = self.error_threshold;
         self.with_timing()
             .with_bytes()
             .with_errors(threshold)
@@ -144,7 +144,7 @@ impl EventSchemaBuilder {
     /// `threshold` is the HTTP status code threshold for status-based errors.
     pub fn with_errors(mut self, threshold: u16) -> Self {
         self.include_errors = true;
-        self.error_status_threshold = threshold;
+        self.error_threshold = threshold;
         self
     }
 
@@ -199,7 +199,7 @@ impl EventSchemaBuilder {
         EventSchema {
             arrow_schema,
             protocol: self.protocol,
-            error_status_threshold: self.error_status_threshold,
+            error_threshold: self.error_threshold,
             sample_rate: self.sample_rate,
             batch_size: self.batch_size,
             include_timing: self.include_timing,

@@ -236,7 +236,7 @@ fn an_agent_tells_whoever_starts_a_test_by_hand() {
             duration: Duration::from_secs(1),
             drain_timeout: Some(Duration::from_secs(1)),
             rate: RateConfig::Static { rps: 200.0 },
-            num_cores: workers,
+            cores: workers,
             connections: ConnectionConfig {
                 connection_policy: ConnectionPolicy::NoReuse,
                 ..Default::default()

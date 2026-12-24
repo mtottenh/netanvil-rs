@@ -20,7 +20,7 @@ fn config(target: impl Into<String>) -> TestConfig {
         targets: vec![target.into()],
         duration: Duration::from_secs(1),
         rate: RateConfig::Static { rps: 20.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
@@ -108,7 +108,7 @@ fn only_what_the_metrics_need_is_captured() {
     };
     assert_eq!(captured(tracked), ("x-cache".into(), false));
     let md5 = TestConfig {
-        md5_check_enabled: true,
+        check_md5: true,
         ..config(&url)
     };
     assert_eq!(captured(md5), ("content-md5".into(), true));
@@ -192,7 +192,7 @@ fn connection_options_take_effect() {
                 connection_lifetime: Some(CountDistribution::Fixed(3)),
             },
             // One at a time, so that only the last can carry fewer.
-            max_connections_per_core: Some(1),
+            max_connections: Some(1),
             ..Default::default()
         },
     ));
@@ -202,14 +202,14 @@ fn connection_options_take_effect() {
     // All requests queue for the only connection, which is never answered.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let silent_addr = silent.local_addr().unwrap();
-    let sent = results(with(
-        &format!("http://{silent_addr}/"),
-        ConnectionConfig {
-            max_connections_per_core: Some(1),
-            request_timeout: Some(Duration::from_millis(400)),
-            ..Default::default()
-        },
-    ));
+    let limited = ConnectionConfig {
+        max_connections: Some(1),
+        ..Default::default()
+    };
+    let sent = results(TestConfig {
+        timeout: Some(Duration::from_millis(400)),
+        ..with(&format!("http://{silent_addr}/"), limited)
+    });
     let is_exhausted = |r: &&ExecutionResult| {
         let error = r.error.as_ref().unwrap();
         matches!(

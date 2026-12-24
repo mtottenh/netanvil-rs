@@ -15,29 +15,26 @@ use std::time::{Duration, Instant};
 use netanvil_core::TestResult;
 use netanvil_runner::{run, Hooks};
 use netanvil_types::{
-    ConnectionConfig, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpProtocolConfig,
+    ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpProtocolConfig,
 };
 
 /// Grows by 10% per second from `initial_rps`. Only the latency can stop it.
 fn latency_limited(target: String, initial_rps: f64, duration_secs: u64) -> TestConfig {
-    let rate: RateConfig = serde_json::from_value(serde_json::json!({ "Adaptive": {
+    let rate: RateConfig = serde_json::from_value(serde_json::json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 10_000.0 },
         "initial_rps": initial_rps,
         "constraints": [{
             "type": "Threshold", "id": "latency", "metric": "LatencyP99",
             "threshold": 100.0, "persistence": 2, "self_caused_cap": 1.5,
         }],
-    }}))
+    }))
     .unwrap();
     TestConfig {
         targets: vec![target],
         duration: Duration::from_secs(duration_secs),
         rate,
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         drain_timeout: Some(Duration::from_millis(100)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
@@ -111,7 +108,7 @@ fn a_udp_server_at_its_limit_is_not_overloaded_further() {
     const CAPACITY: f64 = 1300.0;
     let addr = capped_udp(CAPACITY);
     let mut config = latency_limited(format!("udp://{addr}"), 1200.0, 17);
-    config.connections.request_timeout = Some(Duration::from_secs(60));
+    config.timeout = Some(Duration::from_secs(60));
     config.protocol = Some(ProtocolConfig::Udp(UdpProtocolConfig {
         payload: b"hello".to_vec(),
         // More than get lost in a second, or requests would have to wait for a
@@ -151,7 +148,7 @@ fn assert_backs_off_from_silence(config: TestConfig) {
 fn a_tcp_server_that_goes_mute_gets_less_load() {
     let addr = going_mute(b"hello", Duration::from_secs(5));
     let mut config = latency_limited(format!("tcp://{addr}"), 300.0, 25);
-    config.connections.max_connections_per_core = Some(5);
+    config.connections.max_connections = Some(5);
     config.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
         payload: b"hello".to_vec(),
         ..Default::default()
@@ -164,7 +161,7 @@ fn an_http_server_that_goes_mute_gets_less_load() {
     let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     let addr = going_mute(reply, Duration::from_secs(5));
     let mut config = latency_limited(format!("http://{addr}/"), 300.0, 25);
-    config.connections.max_connections_per_core = Some(5);
+    config.connections.max_connections = Some(5);
     assert_backs_off_from_silence(config);
 }
 

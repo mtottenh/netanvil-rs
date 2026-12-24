@@ -362,7 +362,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             api_port,
             certs,
         } => commands::test::run(
-            test.into_spec(given).map_err(Failure::usage)?,
+            test.into_config(given).map_err(Failure::usage)?,
             cpus,
             output,
             api_port,
@@ -414,7 +414,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             metrics_port,
         } => commands::leader::run(
             workers,
-            test.into_spec(given).map_err(Failure::usage)?,
+            test.into_config(given).map_err(Failure::usage)?,
             output,
             certs,
             files,

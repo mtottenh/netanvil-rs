@@ -64,23 +64,23 @@ fn every_field_of_0_1_36_keeps_its_value() {
         duration: Duration::from_secs(120),
         rate: RateConfig::Static { rps: 500.5 },
         headers: vec![("X-A".into(), "1".into()), ("X-A".into(), "2".into())],
-        num_cores: 3,
+        cores: 3,
+        timeout: Some(Duration::from_millis(1500)),
         connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_millis(1500)),
             connection_policy: ConnectionPolicy::Mixed {
                 persistent_ratio: 0.5,
                 connection_lifetime: Some(ValueDistribution::Uniform { min: 10, max: 20 }),
             },
             ..Default::default()
         },
-        error_status_threshold: 500,
+        error_threshold: 500,
         external_metrics: Some(MetricsSource {
             url: "http://m.example/load".into(),
             field: "load".into(),
         }),
         http_version: HttpVersion::Http2,
         max_requests: Some(1000),
-        autostop_threshold: Some(7),
+        max_errors: Some(7),
         health_sample_rate: 0.25,
         ..Default::default()
     };
@@ -127,19 +127,19 @@ fn every_field_of_0_1_36_keeps_its_value() {
                 ..Default::default()
             }),
         },
+        timeout: Some(Duration::from_secs(3)),
+        max_in_flight: InFlightCap::Limit(77.try_into().unwrap()),
         connections: ConnectionConfig {
-            max_connections_per_core: Some(40),
+            max_connections: Some(40),
             connect_timeout: Duration::from_secs(2),
-            request_timeout: Some(Duration::from_secs(3)),
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: Some(DnsMode::PreferV6),
-            max_in_flight_per_core: InFlightCap::Limit(77.try_into().unwrap()),
         },
         control_interval: Duration::from_secs(5),
-        bandwidth_limit_bps: Some(56_000),
-        warmup_duration: Some(Duration::from_secs(6)),
-        refusestop_threshold: Some(8),
-        graceful_shutdown: false,
+        bandwidth: Some(56_000),
+        warmup: Some(Duration::from_secs(6)),
+        max_refused: Some(8),
+        drain_timeout: Some(Duration::ZERO),
         tls_client: Some(TlsClientConfig {
             client_cert: Some("cert".into()),
             client_key: Some("secret-2".into()),
@@ -149,9 +149,9 @@ fn every_field_of_0_1_36_keeps_its_value() {
             cipher_list: Some("TLS13_AES_128_GCM_SHA256".into()),
             disable_session_resumption: true,
         }),
-        target_bytes: Some(9),
+        max_bytes: Some(9),
         tracked_response_headers: vec!["X-Cache".into()],
-        md5_check_enabled: true,
+        check_md5: true,
         response_signal_headers: vec![ResponseSignalConfig {
             header: "X-Load".into(),
             signal_name: Some("load".into()),
@@ -173,8 +173,8 @@ fn rates_and_protocols_of_0_1_36_keep_their_values() {
     let test = |name: &str| to_json(&read(name, &stored[name]["spec"]));
 
     let tcp = test("tcp");
-    let steps = json!([[{"secs": 0, "nanos": 0}, 10.0], [{"secs": 90, "nanos": 0}, 20.0]]);
-    assert_eq!(tcp["rate"], json!({"Step": {"steps": steps}}));
+    let steps = json!([["0s", 10.0], ["90s", 20.0]]);
+    assert_eq!(tcp["rate"], json!({"type": "Step", "steps": steps}));
     assert_eq!(tcp["scheduler"], json!({"Poisson": {"seed": 42}}));
     assert_eq!(tcp["connections"]["connection_policy"], "AlwaysNew");
     assert_eq!(tcp["protocol"]["mode"], "rr");
@@ -187,9 +187,9 @@ fn rates_and_protocols_of_0_1_36_keep_their_values() {
 
     let dns = test("dns");
     assert_eq!(dns["protocol"]["domains"], "a.example,b.example");
-    let rate = &dns["rate"]["Adaptive"];
+    let rate = &dns["rate"];
     let old = &stored["dns"]["spec"]["rate"];
-    let warmup = json!({"rps": 20.0, "duration": {"secs": 2, "nanos": 500_000_000}});
+    let warmup = json!({"rps": 20.0, "duration": "2.5s"});
     assert_eq!(rate["warmup"], warmup);
     assert_eq!(rate["initial_rps"], 15.0);
     // Nobody could choose a floor in this form, and null would mean none.
@@ -215,39 +215,58 @@ fn rates_and_protocols_of_0_1_36_keep_their_values() {
         let constraint = constraints.iter().find(|c| c["id"] == id).unwrap();
         constraint["gains"].clone()
     };
-    let auto = |secs: u64, nanos: u32, smoothing: f64| {
-        let duration = Duration::new(secs, nanos);
-        json!({"autotune_duration": duration, "smoothing": smoothing})
-    };
-    assert_eq!(gains("auto"), auto(4, 500_000_000, 0.2));
-    assert_eq!(gains("plain"), auto(3, 0, 0.3));
+    let auto = |duration: &str, smoothing: f64| json!({"autotune_duration": duration, "smoothing": smoothing});
+    assert_eq!(gains("auto"), auto("4.5s", 0.2));
+    assert_eq!(gains("plain"), auto("3s", 0.3));
     // 0.1.36 has ignored gains of one's own, and stored what it did instead.
-    assert_eq!(gains("manual"), auto(3, 0, 0.3));
+    assert_eq!(gains("manual"), auto("3s", 0.3));
 
     let additive = read("additive", &start["additive"]).rate;
     let increase = json!({"type": "Additive", "increment": 5.0});
-    assert_eq!(to_json(&additive)["Adaptive"]["increase"], increase);
+    assert_eq!(to_json(&additive)["increase"], increase);
 }
 
 #[test]
 fn what_development_versions_have_stored_can_be_read() {
     let old = written_by_8caa32d();
     let udp = to_json(&read("udp", &old["udp"]));
-    assert_eq!(
-        udp["protocol"]["loss_timeout"],
-        json!({"secs": 2, "nanos": 0})
-    );
-    assert_eq!(udp["connections"]["max_in_flight_per_core"], "unlimited");
-    assert_eq!(
-        udp["drain_timeout"],
-        json!({"secs": 1, "nanos": 500_000_000})
-    );
+    assert_eq!(udp["protocol"]["loss_timeout"], json!("2s"));
+    assert_eq!(udp["max_in_flight"], "unlimited");
+    assert_eq!(udp["drain_timeout"], json!("1.5s"));
     assert_eq!(udp["criteria"].as_array().unwrap().len(), 1);
     let adaptive = to_json(&read("adaptive", &old["adaptive"]));
-    assert_eq!(adaptive["rate"]["Adaptive"]["floor"]["fraction"], 0.0);
+    assert_eq!(adaptive["rate"]["floor"]["fraction"], 0.0);
     assert_eq!(adaptive["body"], json!({"base64": "/w=="}));
-    assert_eq!(adaptive["connections"]["max_connections_per_core"], 7);
+    assert_eq!(adaptive["connections"]["max_connections"], 7);
     assert_eq!(adaptive["tls_client"]["client_key"], "[not stored]");
+}
+
+/// They were only ever written by code between two releases.
+#[test]
+fn limits_of_plugins_in_milliseconds_can_be_read() {
+    let mut old = written_by_8caa32d()["udp"].clone();
+    let limits = json!({"load_timeout_ms": 1500, "call_timeout_ms": 20, "memory_mb": 64});
+    old["plugin"] = json!({"plugin_type": "Lua", "source": "", "limits": limits});
+    let limits = read("limits", &old).plugin.unwrap().limits;
+    assert_eq!(limits.load_timeout, Duration::from_millis(1500));
+    assert_eq!(limits.call_timeout, Duration::from_millis(20));
+    assert_eq!(limits.memory_mb, 64);
+}
+
+#[test]
+fn not_waiting_for_requests_is_a_drain_timeout_of_zero() {
+    let mut old = written_by_8caa32d()["udp"].clone();
+    for (graceful, drain) in [
+        (json!(true), "1.5s"),
+        (json!(null), "1.5s"),
+        (json!(false), "0s"),
+    ] {
+        old["graceful_shutdown"] = graceful.clone();
+        let new = to_json(&read("drain", &old));
+        assert_eq!(new["drain_timeout"], drain, "{graceful}");
+    }
+    old["graceful_shutdown"] = 1.into();
+    assert!(read_test(&old).is_err());
 }
 
 #[test]
@@ -275,7 +294,7 @@ fn only_a_limit_that_was_chosen_is_kept() {
     ] {
         let mut old = old.clone();
         old[name] = value;
-        let limit = read(name, &old).connections.max_connections_per_core;
+        let limit = read(name, &old).connections.max_connections;
         assert_eq!(limit, expected);
     }
 }

@@ -26,7 +26,7 @@ fn closed_connections_do_not_pile_up_during_a_test() {
         targets: vec![format!("http://{}/", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         connections: ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,

@@ -71,16 +71,16 @@ fn reversals(rates: &[f64], least: f64) -> usize {
 
 /// 5 s of warmup, then a limit of 3 times the baseline.
 fn ramp() -> Value {
-    json!({ "Adaptive": {
+    json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
-        "warmup": { "rps": 100.0, "duration": { "secs": 5, "nanos": 0 } },
+        "warmup": { "rps": 100.0, "duration": "5s" },
         "constraints": [
             { "type": "Threshold", "id": "timeout", "metric": "TimeoutFraction", "threshold": 0.01 },
             { "type": "Threshold", "id": "latency", "metric": "LatencyP99", "persistence": 3,
               "threshold_from_baseline": { "multiplier": 3.0 } },
             { "type": "Threshold", "id": "error_rate", "metric": "ErrorRate", "threshold": 5.0 },
         ],
-    }})
+    })
 }
 
 fn pid(target: f64, gains: Value) -> Value {
@@ -89,11 +89,11 @@ fn pid(target: f64, gains: Value) -> Value {
 }
 
 fn setpoints(constraints: Value) -> Value {
-    json!({ "Adaptive": {
+    json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
         "initial_rps": 500.0,
         "constraints": constraints,
-    }})
+    })
 }
 
 #[test]

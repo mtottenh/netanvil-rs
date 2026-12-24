@@ -12,7 +12,7 @@ netanvil-cli-leader-server - run a persistent netanvil leader daemon
 
 Runs a long-lived leader daemon that exposes an HTTP API for queueing, starting,
 and inspecting distributed tests. Unlike *netanvil-cli-leader*(1) which runs a
-single test and exits, *leader-server* accepts test specifications over HTTP,
+single test and exits, *leader-server* accepts tests over HTTP,
 executes them in sequence against a fixed pool of agents, and persists results
 to disk.
 
@@ -147,10 +147,10 @@ the same.
 
 The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 
-- *POST /tests* -- submit a new test specification (JSON). Required are
+- *POST /tests* -- submit a new test (JSON). Required are
   _targets_, _duration_ and _rate_. Everything that *netanvil-cli-leader*(1) can
   do has a field. Unknown fields are errors, as are options that have no effect on
-  the test. See *TEST SPECIFICATION*.
+  the test. See *FIELDS OF A TEST*.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.
@@ -175,39 +175,42 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 See the *netanvil-distributed* crate source for the authoritative endpoint list and
 request/response schemas.
 
-# TEST SPECIFICATION
+# FIELDS OF A TEST
 
-Durations are text, such as _"30s"_. The names of most fields correspond to those
-of options:
+The same JSON is the body of *POST /test/start* on an agent. Fields have the names
+of options, and durations are text, such as _"30s"_. Fields that are left out have
+the defaults of the options.
 
 [[ *Field*
 :- *Option*
-|  _targets_, _plugin_, _num_cores_, _scheduler_
+|  _targets_, _plugin_, _cores_, _scheduler_
 :  *--url*, *--plugin*, *--cores*, *--scheduler*
 |  _rate_, _control_interval_
 :  those of *netanvil-rate-control*(7)
 |  _method_, _headers_, _body_
 :  *--method*, *--header*, *--payload*. The body is text, or _{"base64": "..."}_
-|  _error_status_threshold_, _tracked_response_headers_, _md5_check_enabled_
+|  _error_threshold_, _tracked_response_headers_, _check_md5_
 :  *--error-threshold*, *--track-header*, *--check-md5*
 |  _protocol_
 :  the options for TCP, UDP, DNS and Redis. Required for these targets
-|  _http_version_, _connection_policy_, _bandwidth_limit_bps_
-:  *--http-version*, *--connection-policy*, *--bandwidth*
-|  _timeout_, _connect_timeout_, _max_connections_, _max_in_flight_, _dns_mode_
+|  _http_version_, _timeout_, _max_in_flight_, _bandwidth_
 :  the same
+|  _connections_
+:  an object with _connection_policy_, _connect_timeout_, _max_connections_ and
+   _dns_mode_
 |  _tls_client_
 :  *--target-\**. Certificates and keys are PEM text, not paths
-|  _criteria_, _warmup_duration_
+|  _criteria_, _warmup_
 :  *--require*, *--warmup*
-|  _max_requests_, _autostop_threshold_, _refusestop_threshold_, _target_bytes_
-:  *--max-requests*, *--max-errors*, *--max-refused*, *--max-bytes*
+|  _max_requests_, _max_errors_, _max_refused_, _max_bytes_, _drain_timeout_
+:  the same
 |  _spin_
 :  _false_ is the same as *--no-spin*
-|  _drain_timeout_, _graceful_shutdown_
-:  *--drain-timeout*. _false_ is the same as _"0s"_
-|  _external_metrics_url_, _external_metrics_field_, _response_signal_headers_
-:  *--external-metrics-url*, *--external-metrics-field*, *--response-signal*
+|  _external_metrics_
+:  _{"url": "...", "field": "..."}_, as *--external-metrics-url* and
+   *--external-metrics-field*
+|  _response_signal_headers_
+:  *--response-signal*
 |  _event_log_, _control_trace_, _health_sample_rate_
 :  *--event-log-dir*, *--control-trace*, *--health-sample-rate*
 
@@ -218,7 +221,7 @@ reported, which is once per control interval and at least every 3 seconds. Until
 then the load goes on, so the result can exceed them.
 
 Passwords for Redis, private keys in _tls_client_, and an
-_external_metrics_url_ with a password are only kept in memory. What is stored and
+_external_metrics_ with a password in the URL are only kept in memory. What is stored and
 returned has _[not stored]_ in their place. If the daemon is restarted while such
 a test is queued, the test fails and has to be submitted again. _headers_ and
 _body_ are stored as they are, even if they contain credentials.

@@ -487,8 +487,8 @@ impl Agent {
             }
             // Override auto-detect with the core count computed at startup: CPU
             // isolation may since have restricted this process to one core.
-            if config.num_cores == 0 {
-                config.num_cores = node.cores;
+            if config.cores == 0 {
+                config.cores = node.cores;
             }
             capacity::check_plugin_limits(&config, &node.max_plugin_limits, node.cores)
                 .map_err(StartError::Rejected)?;
@@ -507,7 +507,7 @@ impl Agent {
                 phase: TestPhase::Preparing,
                 loading: true,
                 thread: None,
-                workers: config.num_cores,
+                workers: config.cores,
                 commands: command_tx,
                 gate: gate_tx,
                 last_seq: 0,
@@ -524,7 +524,7 @@ impl Agent {
         let load_timeout = config
             .plugin
             .as_ref()
-            .map_or(Duration::ZERO, |plugin| plugin.limits.load_timeout());
+            .map_or(Duration::ZERO, |plugin| plugin.limits.load_timeout);
         let agent = self.clone();
         let run = move || {
             let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());

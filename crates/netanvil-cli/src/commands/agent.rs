@@ -90,9 +90,8 @@ pub fn run(
 
     let mut max = server.max_plugin_limits();
     max.memory_mb = max_plugin_memory.unwrap_or(max.memory_mb);
-    let millis = |time: Duration| u64::try_from(time.as_millis()).map_err(Failure::usage);
-    max.load_timeout_ms = millis(max_plugin_load_timeout)?;
-    max.call_timeout_ms = millis(max_plugin_call_timeout)?;
+    max.load_timeout = max_plugin_load_timeout;
+    max.call_timeout = max_plugin_call_timeout;
     tracing::info!(?max, "limits for plugins");
     server.set_max_plugin_limits(max);
 

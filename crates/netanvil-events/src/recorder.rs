@@ -66,7 +66,7 @@ pub struct ArrowEventRecorder {
     schema: Arc<Schema>,
     anchor: TimeAnchor,
     protocol: String,
-    error_status_threshold: u16,
+    error_threshold: u16,
     sample_rate: f64,
     sample_rng: RefCell<SmallRng>,
     batch_size: usize,
@@ -200,7 +200,7 @@ impl ArrowEventRecorder {
             schema: schema.arrow_schema.clone(),
             anchor,
             protocol: schema.protocol.clone(),
-            error_status_threshold: schema.error_status_threshold,
+            error_threshold: schema.error_threshold,
             sample_rate: schema.sample_rate,
             sample_rng: RefCell::new(sample_rng),
             batch_size: schema.batch_size,
@@ -389,7 +389,7 @@ impl EventRecorder for ArrowEventRecorder {
             }
 
             if self.include_errors {
-                let is_error = result.outcome(self.error_status_threshold) != Outcome::Success;
+                let is_error = result.outcome(self.error_threshold) != Outcome::Success;
                 o.is_error.as_mut().unwrap().append_value(is_error);
                 o.error_kind
                     .as_mut()

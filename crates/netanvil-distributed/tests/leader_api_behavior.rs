@@ -185,12 +185,13 @@ fn create_test_with_invalid_json_returns_400() {
 fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
     let (addr, _) = start_server();
     let url = "http://me:c2VjcmV0@a/";
+    let source = |url: &str| serde_json::json!({"url": url, "field": "load"});
     for (field, value) in [
         (
             "headers",
             serde_json::json!(["Authorization: \"c2VjcmV0\""]),
         ),
-        ("external_metrics_url", serde_json::json!([url])),
+        ("external_metrics", serde_json::json!([url])),
         ("body", serde_json::json!({"base46": "c2VjcmV0"})),
         (
             "headers",
@@ -199,17 +200,15 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
         ("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
         ("response_signal_headers", url.into()),
         ("external_metrics", serde_json::json!({"url": url})),
-        ("external_metrics_url", "file:/me:c2VjcmV0@a/".into()),
-        ("external_metrics_url", "me:c2VjcmV0@a/".into()),
+        ("external_metrics", source("file:/me:c2VjcmV0@a/")),
+        ("external_metrics", source("me:c2VjcmV0@a/")),
     ] {
         let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
-        spec["external_metrics_field"] = "load".into();
-        spec["external_metrics_url"] = "http://a/".into();
         spec[field] = value;
         let (status, answer) = post(&addr, "/tests", &spec.to_string());
         assert_eq!(status, 400, "{answer}");
         let error = answer["error"].as_str().unwrap();
-        let named = field.trim_end_matches("_url").trim_end_matches('s');
+        let named = field.trim_end_matches('s');
         assert!(error.replace(' ', "_").contains(named), "{error}");
         assert!(
             !error.contains("c2VjcmV0") && !error.contains("--"),
@@ -265,9 +264,9 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
             "control_interval",
         ),
         (
-            r#"{"targets": ["http://x"], "duration": "10s", "autostop_threshold": 0,
+            r#"{"targets": ["http://x"], "duration": "10s", "max_errors": 0,
                 "rate": {"type": "Static", "rps": 1}}"#,
-            "autostop_threshold",
+            "max_errors",
         ),
     ] {
         let (status, reply) = post(&addr, "/tests", body);
@@ -508,7 +507,7 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
     let addr = start_leader_and_agent();
     let server = recording::http();
     let spec = format!(
-        r#"{{"targets": ["http://{}/"], "duration": "300s", "num_cores": 1,
+        r#"{{"targets": ["http://{}/"], "duration": "300s", "cores": 1,
             "rate": {{"type": "Static", "rps": 20}}}}"#,
         server.addr
     );
@@ -571,7 +570,7 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         ("300s", true, 0, "cancelled"),
     ] {
         let spec = format!(
-            r#"{{"targets": ["http://{}/"], "duration": "{duration}", "num_cores": 1,
+            r#"{{"targets": ["http://{}/"], "duration": "{duration}", "cores": 1,
                 "rate": {{"type": "Static", "rps": 20}}}}"#,
             server.addr
         );
@@ -647,7 +646,7 @@ fn a_result_that_cannot_be_stored_is_still_available() {
         let server = recording::http();
         let spec = serde_json::json!({
             "targets": [format!("http://{}/", server.addr)],
-            "duration": "1s", "num_cores": 1,
+            "duration": "1s", "cores": 1,
             "rate": { "type": "Static", "rps": 20.0 },
         });
         let (status, body) = post(&addr, "/tests", &spec.to_string());

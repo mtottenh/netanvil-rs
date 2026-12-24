@@ -14,8 +14,8 @@ use std::time::Duration;
 use common::{http_test, run_test};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
-    BoundsConfig, ConnectionConfig, ConstraintConfig, ExternalMetricRef, GainsConfig,
-    InternalMetric, MetricRef, MetricsSource, RateConfig, SetpointConstraintConfig, TestConfig,
+    BoundsConfig, ConstraintConfig, ExternalMetricRef, GainsConfig, InternalMetric, MetricRef,
+    MetricsSource, RateConfig, SetpointConstraintConfig, TestConfig,
 };
 
 /// Test server that:
@@ -132,11 +132,8 @@ fn pid_controller_adapts_rate_based_on_external_server_load() {
             floor: None,
             rate_change_limits: None,
         },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         external_metrics: Some(MetricsSource {
             url: format!("http://{}/stats", server_addr),
@@ -199,7 +196,7 @@ fn an_endless_answer_does_not_hold_up_the_control_loop() {
         targets: vec![format!("http://{server_addr}/")],
         duration: Duration::from_secs(6),
         rate: RateConfig::Static { rps: 20.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         external_metrics: Some(MetricsSource {
             url,
@@ -255,11 +252,8 @@ fn pid_without_external_signal_generates_requests() {
             floor: None,
             rate_change_limits: None,
         },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -285,11 +279,8 @@ fn high_rps_does_not_stall_worker() {
         targets: vec![format!("http://{}/", server_addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 2000.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -324,11 +315,8 @@ fn external_signal_not_configured_does_not_affect_static_rate() {
         targets: vec![format!("http://{}/", server_addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         // No external signal configured
         ..Default::default()

@@ -18,9 +18,9 @@ impl Limits {
     pub fn from_config(config: &TestConfig) -> Self {
         Self {
             requests: config.max_requests,
-            failures: config.autostop_threshold,
-            refused: config.refusestop_threshold,
-            bytes_received: config.target_bytes,
+            failures: config.max_errors,
+            refused: config.max_refused,
+            bytes_received: config.max_bytes,
         }
     }
 
@@ -39,9 +39,9 @@ impl Limits {
         let failures = counts.errors + counts.generator_errors;
         for (name, limit, count) in [
             ("max_requests", self.requests, counts.requests),
-            ("autostop_threshold", self.failures, failures),
-            ("refusestop_threshold", self.refused, counts.not_connected),
-            ("target_bytes", self.bytes_received, counts.bytes_received),
+            ("max_errors", self.failures, failures),
+            ("max_refused", self.refused, counts.not_connected),
+            ("max_bytes", self.bytes_received, counts.bytes_received),
         ] {
             if limit.is_some_and(|limit| count >= limit) {
                 tracing::info!(count, "ending the test: {name} reached");
@@ -60,9 +60,9 @@ mod tests {
     fn each_limit_has_its_own_counter() {
         let limits = Limits::from_config(&TestConfig {
             max_requests: Some(100),
-            autostop_threshold: Some(10),
-            refusestop_threshold: Some(5),
-            target_bytes: Some(1000),
+            max_errors: Some(10),
+            max_refused: Some(5),
+            max_bytes: Some(1000),
             ..Default::default()
         });
         assert!(!limits.is_empty() && Limits::default().is_empty());

@@ -65,7 +65,7 @@ impl Load {
 }
 
 fn config(target: &str) -> TestConfig {
-    let rate = serde_json::json!({ "Adaptive": {
+    let rate = serde_json::json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 1000.0 },
         "warmup": { "rps": WARMUP_RPS, "duration": WARMUP },
         "constraints": [
@@ -75,13 +75,13 @@ fn config(target: &str) -> TestConfig {
             { "type": "Threshold", "id": "load", "metric": { "name": "load" },
               "threshold": 100.0 },
         ],
-    }});
+    });
     TestConfig {
         targets: vec![format!("http://{target}/")],
         duration: DURATION,
         rate: serde_json::from_value(rate).unwrap(),
-        warmup_duration: Some(WARMUP),
-        num_cores: 1,
+        warmup: Some(WARMUP),
+        cores: 1,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
@@ -141,7 +141,7 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
         runtime.block_on(scheduler.run_scheduler(queue_config));
     });
 
-    let id = queue.enqueue_config(config, "adaptive".into()).unwrap();
+    let id = queue.enqueue_own(config).unwrap();
     let mut rates = Vec::new();
     let info = loop {
         let info = queue.get_info(&id).unwrap();

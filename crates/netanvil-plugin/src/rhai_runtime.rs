@@ -260,7 +260,7 @@ impl Script {
 
     /// Start the script from the beginning.
     fn load(&mut self) -> Result<()> {
-        let limit = self.limits.load_timeout();
+        let limit = self.limits.load_timeout;
         let load = |script: &mut Self| {
             script.scope.clear();
             script.scope.push("targets", string_array(&script.targets));
@@ -284,7 +284,7 @@ impl Script {
         if !self.defines("response_config", 0) {
             return Ok(Some(ResponseConfig::on_response_default()));
         }
-        let limit = self.limits.load_timeout();
+        let limit = self.limits.load_timeout;
         let config = |script: &mut Self| script.call_function("response_config", ());
         self.run(LOADING, limit, config, |config| {
             let mut fields = RhaiFields::new(config, Budget::new(1000), "response_config()")?;
@@ -315,7 +315,7 @@ impl Script {
         if let Some(reason) = &self.broken {
             return Err(PluginError::Rhai(reason.clone()));
         }
-        self.run(name, self.limits.call_timeout(), f, read)
+        self.run(name, self.limits.call_timeout, f, read)
     }
 
     fn run<R>(
@@ -478,7 +478,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
             script.call_function("on_response", (result,))
         };
         self.callbacks
-            .on_response(self.script.limits.call_timeout(), || {
+            .on_response(self.script.limits.call_timeout, || {
                 self.script.call("on_response()", call, |_| Ok(()))
             });
     }

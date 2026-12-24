@@ -413,16 +413,15 @@ impl Plan {
         let control_interval = config.control_interval;
         warn_if_too_short_for_adaptive(config);
 
-        let num_workers = placement::worker_count(config.num_cores);
+        let num_workers = placement::worker_count(config.cores);
         let cpus = Arc::new(CpuClaim::new(num_workers)?);
         tracing::info!("{}", cpus.describe());
 
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
-        let in_flight_limit = config.connections.max_in_flight_per_core.resolve(
-            rate_ceiling,
-            config.request_timeout(),
-            num_workers,
-        );
+        let in_flight_limit =
+            config
+                .max_in_flight
+                .resolve(rate_ceiling, config.request_timeout(), num_workers);
 
         Ok(Self {
             cpus,
@@ -458,7 +457,7 @@ impl Plan {
 }
 
 fn planned_warmup(config: &TestConfig) -> Result<Duration> {
-    let warmup = config.warmup_duration.unwrap_or_default();
+    let warmup = config.warmup.unwrap_or_default();
     if !warmup.is_zero() && warmup >= config.duration {
         return Err(NetAnvilError::Config(format!(
             "warmup of {warmup:?} leaves nothing to measure in a test of {:?}",
@@ -754,9 +753,9 @@ where
         let new_collector = || {
             let packet_source = executor.packet_counter_source().unwrap_or_default();
             let mut collector = HdrMetricsCollector::with_packet_source(
-                config.error_status_threshold,
+                config.error_threshold,
                 config.tracked_response_headers.clone(),
-                config.md5_check_enabled,
+                config.check_md5,
                 config.response_signal_headers.clone(),
                 packet_source,
             );
@@ -769,7 +768,7 @@ where
         let metrics = WorkerMetrics {
             measured: new_collector(),
             warmup: config
-                .warmup_duration
+                .warmup
                 .filter(|warmup| !warmup.is_zero())
                 .map(|_| new_collector()),
         };

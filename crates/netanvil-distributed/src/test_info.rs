@@ -2,7 +2,6 @@
 
 use std::time::SystemTime;
 
-pub use netanvil_types::spec::*;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------

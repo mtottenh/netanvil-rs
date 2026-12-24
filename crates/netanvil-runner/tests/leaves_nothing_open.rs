@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_runner::{run, Hooks};
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, ProtocolConfig, RateConfig, RedisProtocolConfig,
-    TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
+    DnsProtocolConfig, ProtocolConfig, RateConfig, RedisProtocolConfig, TcpProtocolConfig,
+    TestConfig, UdpMatching, UdpProtocolConfig,
 };
 
 /// Answers each read or datagram with what came in, or not at all.
@@ -54,11 +54,8 @@ fn config(target: SocketAddr, protocol: ProtocolConfig) -> TestConfig {
         targets: vec![target.to_string()],
         duration: Duration::from_millis(200),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 2,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(30)),
-            ..Default::default()
-        },
+        cores: 2,
+        timeout: Some(Duration::from_secs(30)),
         drain_timeout: Some(Duration::from_millis(200)),
         control_interval: Duration::from_secs(1),
         protocol: Some(protocol),

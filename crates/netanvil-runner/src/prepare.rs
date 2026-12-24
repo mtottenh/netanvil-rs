@@ -228,7 +228,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
 /// The workers are pinned by the time they create their executors, and cannot
 /// tell any more how many of them share the limits of the process.
 fn workers(config: &TestConfig) -> usize {
-    netanvil_core::placement::worker_count(config.num_cores)
+    netanvil_core::placement::worker_count(config.cores)
 }
 
 /// Connections per core: to each target, and in total.
@@ -312,7 +312,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
         connection_policy: connections.connection_policy.clone(),
         dns_mode: connections.dns_mode.clone(),
         http_version: config.http_version,
-        bandwidth_bps: config.bandwidth_limit_bps,
+        bandwidth_bps: config.bandwidth,
         tls: tls_settings(&config),
         capture,
     });
@@ -343,7 +343,7 @@ fn capture_for_metrics(config: &TestConfig) -> Capture {
         .chain(tracked)
         .map(|name| name.parse().expect("checked by validate()"))
         .collect();
-    if config.md5_check_enabled {
+    if config.check_md5 {
         names.push(CONTENT_MD5);
     }
     // A header that is asked for twice must not be counted twice.
@@ -355,7 +355,7 @@ fn capture_for_metrics(config: &TestConfig) -> Capture {
         } else {
             CaptureHeaders::Named(names)
         },
-        body: config.md5_check_enabled,
+        body: config.check_md5,
     }
 }
 
@@ -385,7 +385,7 @@ where
     Ok(Box::new(move |hooks, on_layout| {
         let recorder = hooks.event_recorder.or_else(|| {
             let log = config.event_log.as_ref()?;
-            Some(event_log(log, protocol, config.error_status_threshold))
+            Some(event_log(log, protocol, config.error_threshold))
         });
         let mut builder = GenericTestBuilder::new(config, executor, generators, transformers)
             .on_layout(on_layout);
@@ -424,10 +424,10 @@ where
 fn event_log(
     log: &EventLogOutput,
     protocol: Protocol,
-    error_status_threshold: u16,
+    error_threshold: u16,
 ) -> EventRecorderFactory {
     netanvil_events::EventSchemaBuilder::new(protocol.name())
-        .with_errors(error_status_threshold)
+        .with_errors(error_threshold)
         .with_all()
         .sample_rate(log.sample_rate)
         .build()

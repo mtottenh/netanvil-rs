@@ -10,7 +10,7 @@ use netanvil_distributed::{
     CancelResult, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
 use netanvil_serve::{Access, Credentials, Port};
-use netanvil_types::{TestConfig, TestSpec};
+use netanvil_types::TestConfig;
 
 use crate::access::{self, Certificates, ClusterFiles};
 use crate::commands::signals::Signals;
@@ -18,18 +18,18 @@ use crate::output::{self, Failure, OutputArgs, Progress};
 
 pub fn run(
     workers: Vec<String>,
-    spec: TestSpec,
+    config: TestConfig,
     output: OutputArgs,
     certs: Option<PathBuf>,
     files: ClusterFiles,
     metrics_port: Option<u16>,
 ) -> Result<ExitCode, Failure> {
-    let summary = spec.summary();
+    let summary = config.summary();
     let Checked {
         config,
         credentials,
         metrics,
-    } = check(spec, certs, files, metrics_port)?;
+    } = check(config, certs, files, metrics_port)?;
 
     tracing::info!(
         agents = workers.len(),
@@ -59,9 +59,7 @@ pub fn run(
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
 
     let queue = TestQueue::new(store);
-    let test_id = queue
-        .enqueue_config(config, summary)
-        .map_err(anyhow::Error::from)?;
+    let test_id = queue.enqueue_own(config).map_err(anyhow::Error::from)?;
 
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {
@@ -200,12 +198,11 @@ pub(crate) struct Checked {
 
 /// What can be checked before any agent is contacted.
 pub(crate) fn check(
-    spec: TestSpec,
+    config: TestConfig,
     certs: Option<PathBuf>,
     files: ClusterFiles,
     metrics_port: Option<u16>,
 ) -> Result<Checked, Failure> {
-    let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
     super::check_signals(&config, false).map_err(Failure::usage)?;
 

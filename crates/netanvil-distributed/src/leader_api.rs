@@ -17,13 +17,13 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{ApiResponse, JsonBody, Permission, Refused, Route, Routes, Service};
-use netanvil_types::ControllerView;
+use netanvil_types::{ControllerView, TestConfig};
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
-use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{format_timestamp, TestId, TestInfo, TestStatus};
 use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
@@ -112,10 +112,10 @@ async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl In
 
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
-    JsonBody(spec): JsonBody<TestSpec>,
+    JsonBody(config): JsonBody<TestConfig>,
 ) -> Answer<Value> {
-    let id = state.queue.enqueue(spec).map_err(|e| match e {
-        EnqueueError::Invalid(e) => Refused::invalid(format!("invalid spec: {e}")),
+    let id = state.queue.enqueue(config).map_err(|e| match e {
+        EnqueueError::Invalid(e) => Refused::invalid(format!("invalid test: {e}")),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
     let info = state.queue.get_info(&id);
@@ -152,7 +152,7 @@ async fn get_test(
     }
 
     if let Some(entry) = state.queue.get_entry(&id) {
-        resp["config"] = serde_json::to_value(&entry.spec).unwrap_or_default();
+        resp["config"] = serde_json::to_value(&entry.config).unwrap_or_default();
     }
 
     Ok(Json(resp))

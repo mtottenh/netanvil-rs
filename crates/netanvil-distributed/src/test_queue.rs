@@ -1,6 +1,6 @@
 //! Sequential test queue for the leader daemon.
 //!
-//! Maintains a queue of test specs, executes them one at a time via
+//! Maintains a queue of tests, executes them one at a time via
 //! `DistributedCoordinator`, and stores results to the `ResultStore`.
 
 use std::collections::VecDeque;
@@ -22,7 +22,7 @@ use crate::coordinator::{
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
 use crate::signal::HttpSignalPoller;
-use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{format_timestamp, TestId, TestInfo, TestStatus};
 
 /// Shared state for the test queue, accessible from the HTTP server
 /// and the scheduler.
@@ -51,8 +51,8 @@ struct QueueInner {
 struct QueueEntry {
     info: TestInfo,
     config: TestConfig,
-    /// What is stored, without secrets. Tests without a spec are not stored.
-    spec: Option<TestSpec>,
+    /// `config` without secrets, which is stored. Without it, the test is not.
+    to_store: Option<TestConfig>,
     number: u64,
 }
 
@@ -60,7 +60,7 @@ impl QueueEntry {
     fn stored(&self, result: Option<StoredTestResult>) -> Option<StoredTestEntry> {
         Some(StoredTestEntry {
             info: self.info.clone(),
-            spec: self.spec.clone()?,
+            config: self.to_store.clone()?,
             result,
             number: self.number,
         })
@@ -70,7 +70,7 @@ impl QueueEntry {
 /// What is left of a test that is only in memory.
 struct Finished {
     info: TestInfo,
-    spec: Option<TestSpec>,
+    config: Option<TestConfig>,
     result: Option<StoredTestResult>,
     number: u64,
 }
@@ -135,13 +135,13 @@ impl TestQueue {
                 continue;
             };
             let error = if entry.info.status == TestStatus::Queued {
-                match checked_config(entry.spec.clone(), &policy) {
+                match checked(entry.config.clone(), &policy) {
                     Ok(config) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
                         pending.push_back(QueueEntry {
                             info,
                             config,
-                            spec: Some(entry.spec),
+                            to_store: Some(entry.config),
                             number: entry.number,
                         });
                         continue;
@@ -159,7 +159,7 @@ impl TestQueue {
             if entry.info.not_stored.is_some() {
                 unstored.push(Finished {
                     info: entry.info,
-                    spec: Some(entry.spec),
+                    config: Some(entry.config),
                     result: None,
                     number: entry.number,
                 });
@@ -181,34 +181,29 @@ impl TestQueue {
         queue
     }
 
-    /// Enqueue a test from a `TestSpec` (API path). Fails without queueing
-    /// anything when the spec is not a valid test or cannot be stored.
-    pub fn enqueue(&self, mut spec: TestSpec) -> Result<TestId, EnqueueError> {
-        let config = checked_config(spec.clone(), &self.policy).map_err(EnqueueError::Invalid)?;
+    /// Enqueue a test that somebody has submitted. Fails without queueing anything
+    /// when the test is not valid or cannot be stored.
+    pub fn enqueue(&self, config: TestConfig) -> Result<TestId, EnqueueError> {
+        let config = checked(config, &self.policy).map_err(EnqueueError::Invalid)?;
         // From here on, only the configuration in memory has them.
-        spec.withhold_secrets();
-        let summary = spec.summary();
-        self.enqueue_inner(config, Some(spec), summary)
+        let mut to_store = config.clone();
+        to_store.withhold_secrets();
+        self.enqueue_inner(config, Some(to_store))
     }
 
-    /// Enqueue a test from a pre-built `TestConfig` (one-shot CLI path).
-    /// Fails without queueing anything when the configuration is not valid.
-    pub fn enqueue_config(
-        &self,
-        config: TestConfig,
-        summary: String,
-    ) -> Result<TestId, EnqueueError> {
+    /// Enqueue a test of the user of this process, which is not stored. Fails
+    /// without queueing anything when it is not valid.
+    pub fn enqueue_own(&self, config: TestConfig) -> Result<TestId, EnqueueError> {
         config
             .validate()
             .map_err(|e| EnqueueError::Invalid(e.to_string()))?;
-        self.enqueue_inner(config, None, summary)
+        self.enqueue_inner(config, None)
     }
 
     fn enqueue_inner(
         &self,
         config: TestConfig,
-        spec: Option<TestSpec>,
-        config_summary: String,
+        to_store: Option<TestConfig>,
     ) -> Result<TestId, EnqueueError> {
         let mut inner = self.inner.lock().unwrap();
         let id = std::iter::repeat_with(TestId::generate)
@@ -221,13 +216,13 @@ impl TestQueue {
                 created_at: format_timestamp(SystemTime::now()),
                 started_at: None,
                 completed_at: None,
-                config_summary,
+                config_summary: config.summary(),
                 error: None,
                 invalid: false,
                 not_stored: None,
             },
             config,
-            spec,
+            to_store,
             number: inner.next_number,
         };
         // First, so that a test which the client knows of is never forgotten.
@@ -264,7 +259,7 @@ impl TestQueue {
         match inner.unstored(id) {
             Some(test) => Some(StoredTestEntry {
                 info: test.info.clone(),
-                spec: test.spec.clone()?,
+                config: test.config.clone()?,
                 result: test.result.clone(),
                 number: test.number,
             }),
@@ -408,7 +403,7 @@ impl TestQueue {
                     return;
                 }
                 let next = inner.pending.front();
-                next.map(|e| (e.info.id.clone(), e.config.clone(), e.spec.is_some()))
+                next.map(|e| (e.info.id.clone(), e.config.clone(), e.to_store.is_some()))
             };
             match next {
                 Some((id, mut test, submitted)) => {
@@ -632,7 +627,7 @@ impl QueueInner {
         }
         self.unstored.push(Finished {
             info: entry.info,
-            spec: entry.spec,
+            config: entry.to_store,
             result,
             number: entry.number,
         });
@@ -669,13 +664,12 @@ fn save_final(store: &mut ResultStore, entry: &StoredTestEntry) -> Result<(), No
     Err(NotStored { why, can_run_again })
 }
 
-fn checked_config(mut spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
-    if spec.lacks_secrets() {
+fn checked(mut config: TestConfig, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
+    if config.lacks_secrets() {
         return Err(
             "the password or private key of this test was not stored; submit the test again".into(),
         );
     }
-    let config = spec.into_config().map_err(|e| e.to_string())?;
     config.validate().map_err(|e| e.to_string())?;
     policy.check(&config).map_err(|e| e.to_string())?;
     Ok(config)

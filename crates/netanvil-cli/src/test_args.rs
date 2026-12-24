@@ -1,6 +1,6 @@
 //! The options that describe a test, for `test` as well as for `leader`.
 //!
-//! They are turned into the same [`TestSpec`] that a leader daemon accepts. See
+//! They are turned into the same [`TestConfig`] that a leader daemon accepts. See
 //! `docs/architecture.md`, "Test options". A test in this module goes through
 //! all options and all fields to find those that have no counterpart.
 
@@ -17,15 +17,14 @@ use netanvil_runner::MAX_SOCKETS;
 use netanvil_types::kinds::{enumerate, is_encrypted, ProtocolFacts};
 use netanvil_types::parse::{format_duration, parse_duration};
 use netanvil_types::{
-    Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginLimits,
-    PluginType, Protocol, ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
-    SchedulerConfig, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, TestSpec, UdpMatching,
-    UdpProtocolConfig, ValueDistribution, CONTROL_INTERVALS,
+    Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, MetricsSource, PluginConfig,
+    PluginLimits, PluginType, Protocol, ProtocolConfig, RedisProtocolConfig, RequestBody,
+    ResponseSignalConfig, SchedulerConfig, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig,
+    UdpMatching, UdpProtocolConfig, ValueDistribution, CONTROL_INTERVALS,
 };
 
 use crate::parsing::{
-    detect_plugin_type, distribution, duration, parse_header, parse_response_signal,
-    parse_scheduler,
+    detect_plugin_type, distribution, parse_header, parse_response_signal, parse_scheduler,
 };
 use crate::rate_args::{RateArgs, RateMode};
 use crate::target_args::TargetArgs;
@@ -79,18 +78,18 @@ pub fn default_by_protocol(value: impl Fn(&ProtocolFacts) -> Option<String>) -> 
     groups.join(", ")
 }
 
-/// The longest of the limits in milliseconds.
-fn up_to(limits: RangeInclusive<u64>) -> String {
-    format_duration(Duration::from_millis(*limits.end()))
+/// The longest of the limits.
+fn up_to(limits: RangeInclusive<Duration>) -> String {
+    format_duration(*limits.end())
 }
 
 fn help_for_plugin_load_timeout() -> String {
-    let most = up_to(PluginLimits::LOAD_TIMEOUT_MS);
+    let most = up_to(PluginLimits::LOAD_TIMEOUT);
     format!("Time that loading the plugin and its init function may take, at most {most}")
 }
 
 fn help_for_plugin_call_timeout() -> String {
-    let most = up_to(PluginLimits::CALL_TIMEOUT_MS);
+    let most = up_to(PluginLimits::CALL_TIMEOUT);
     format!(
         "Time that a single call of a plugin function may take, at most {most}. A request whose \
          generation takes longer is not sent"
@@ -139,12 +138,12 @@ pub struct TestArgs {
     url: Vec<String>,
 
     /// Test duration (e.g. "10s", "1m", "500ms")
-    #[arg(long, value_parser = duration)]
+    #[arg(long, value_parser = parse_duration)]
     #[arg(default_value = format_duration(defaults().duration))]
-    duration: String,
+    duration: Duration,
 
     /// Number of worker cores of each node (0 = auto-detect)
-    #[arg(long, default_value_t = defaults().num_cores)]
+    #[arg(long, default_value_t = defaults().cores)]
     cores: usize,
 
     /// Never poll while waiting for the next request. That saves CPU time, but
@@ -200,12 +199,12 @@ struct PluginArgs {
 
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     #[arg(help = help_for_plugin_load_timeout())]
-    #[arg(default_value = format_duration(PluginLimits::default().load_timeout()))]
+    #[arg(default_value = format_duration(PluginLimits::default().load_timeout))]
     plugin_load_timeout: Duration,
 
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     #[arg(help = help_for_plugin_call_timeout())]
-    #[arg(default_value = format_duration(PluginLimits::default().call_timeout()))]
+    #[arg(default_value = format_duration(PluginLimits::default().call_timeout))]
     plugin_call_timeout: Duration,
 
     #[arg(long, value_name = "MIB", help = help_for_plugin_memory())]
@@ -225,7 +224,7 @@ struct HttpArgs {
     header: Vec<(String, String)>,
 
     /// HTTP status codes >= this value count as errors (0 = transport errors only)
-    #[arg(long, default_value_t = defaults().error_status_threshold)]
+    #[arg(long, default_value_t = defaults().error_threshold)]
     error_threshold: u16,
 
     /// Read a number from a response header, for the rate controller to use as
@@ -385,8 +384,8 @@ struct CourseArgs {
     require: Vec<Criterion>,
 
     /// Time at the beginning that does not count towards the result
-    #[arg(long, value_parser = duration)]
-    warmup: Option<String>,
+    #[arg(long, value_parser = parse_duration)]
+    warmup: Option<Duration>,
 
     /// Stop after this many requests
     #[arg(long, value_name = "N")]
@@ -404,12 +403,12 @@ struct CourseArgs {
     #[arg(long, value_name = "N")]
     max_bytes: Option<u64>,
 
-    #[arg(long, value_parser = duration, help = help_for_drain_timeout())]
-    drain_timeout: Option<String>,
+    #[arg(long, value_parser = parse_duration, help = help_for_drain_timeout())]
+    drain_timeout: Option<Duration>,
 
-    #[arg(long, value_parser = duration, help = help_for_control_interval())]
+    #[arg(long, value_parser = parse_duration, help = help_for_control_interval())]
     #[arg(default_value = format_duration(defaults().control_interval))]
-    control_interval: String,
+    control_interval: Duration,
 }
 
 #[derive(clap::Args)]
@@ -758,13 +757,13 @@ fn raw<'a>(given: &'a ArgMatches, id: &str) -> std::borrow::Cow<'a, str> {
 }
 
 impl TestArgs {
-    /// Read all files and put everything into one specification. `given` is what
+    /// Read all files and put everything into one configuration. `given` is what
     /// this was parsed from, to tell defaults from what the user asked for.
-    pub fn into_spec(self, given: &ArgMatches) -> Result<TestSpec> {
+    pub fn into_config(self, given: &ArgMatches) -> Result<TestConfig> {
         self.build(given, std::env::var_os(REDIS_PASSWORD))
     }
 
-    fn build(self, given: &ArgMatches, redis_password: Option<OsString>) -> Result<TestSpec> {
+    fn build(self, given: &ArgMatches, redis_password: Option<OsString>) -> Result<TestConfig> {
         let protocol = match self.url.first() {
             Some(target) => Protocol::from_target(target)?,
             // Then the plugin returns URLs.
@@ -782,6 +781,12 @@ impl TestArgs {
                 "a payload has no effect with a {kind} plugin, which always generates one"
             );
         }
+
+        // clap makes sure that both are given or none.
+        let external_metrics = self.records.external_metrics_url;
+        let external_metrics = external_metrics
+            .zip(self.records.external_metrics_field)
+            .map(|(url, field)| MetricsSource { url, field });
 
         let mut body = None;
         let options = match protocol {
@@ -812,33 +817,32 @@ impl TestArgs {
             Protocol::Redis => Some(ProtocolConfig::Redis(self.redis.build(redis_password)?)),
         };
 
-        let mut spec = TestSpec {
+        let mut config = TestConfig {
             targets: self.url,
             duration: self.duration,
-            num_cores: self.cores,
+            cores: self.cores,
             spin: !self.no_spin,
             scheduler: self.scheduler,
-            rate: self.rate.build()?.into(),
+            rate: self.rate.build()?,
             method: self.http.method,
             headers: self.http.header,
             body,
-            error_status_threshold: self.http.error_threshold,
+            error_threshold: self.http.error_threshold,
             response_signal_headers: self.http.response_signal,
             tracked_response_headers: self.http.track_header,
-            md5_check_enabled: self.http.check_md5,
+            check_md5: self.http.check_md5,
             health_sample_rate: self.http.health_sample_rate,
             protocol: options,
             plugin,
             criteria: self.course.require,
-            warmup_duration: self.course.warmup,
+            warmup: self.course.warmup,
             max_requests: self.course.max_requests,
-            autostop_threshold: self.course.max_errors,
-            refusestop_threshold: self.course.max_refused,
-            target_bytes: self.course.max_bytes,
+            max_errors: self.course.max_errors,
+            max_refused: self.course.max_refused,
+            max_bytes: self.course.max_bytes,
             drain_timeout: self.course.drain_timeout,
             control_interval: self.course.control_interval,
-            external_metrics_url: self.records.external_metrics_url,
-            external_metrics_field: self.records.external_metrics_field,
+            external_metrics,
             event_log: self.records.event_log_dir.map(|output_dir| EventLogOutput {
                 output_dir,
                 sample_rate: self.records.event_sample_rate,
@@ -846,8 +850,8 @@ impl TestArgs {
             control_trace: self.records.control_trace,
             ..Default::default()
         };
-        self.target.apply(&mut spec)?;
-        Ok(spec)
+        self.target.apply(&mut config)?;
+        Ok(config)
     }
 }
 
@@ -869,8 +873,8 @@ impl PluginArgs {
             plugin_type,
             source,
             limits: PluginLimits {
-                load_timeout_ms: self.plugin_load_timeout.as_millis().try_into()?,
-                call_timeout_ms: self.plugin_call_timeout.as_millis().try_into()?,
+                load_timeout: self.plugin_load_timeout,
+                call_timeout: self.plugin_call_timeout,
                 memory_mb: self.plugin_memory,
             },
         }))
@@ -1025,12 +1029,11 @@ mod tests {
     fn parse(args: &str) -> Result<(TestConfig, ArgMatches)> {
         let args = std::iter::once("test").chain(args.split_whitespace());
         let given = Command::command().try_get_matches_from(args)?;
-        let spec = Command::from_arg_matches(&given)?
+        let config = Command::from_arg_matches(&given)?
             .test
             .build(&given, None)?;
         // As it arrives at a leader daemon.
-        let spec: TestSpec = serde_json::from_str(&serde_json::to_string(&spec)?)?;
-        let config = spec.into_config()?;
+        let config: TestConfig = serde_json::from_str(&serde_json::to_string(&config)?)?;
         config.validate()?;
         Ok((config, given))
     }
@@ -1373,7 +1376,6 @@ mod tests {
 
     /// Fields of the configuration that no option sets, with the reason.
     const WITHOUT_OPTION: &[(&str, &str)] = &[
-        ("graceful_shutdown", "the same as --drain-timeout 0s"),
         (
             "response_signal_headers.0.signal_name",
             "only another name for the signal",
@@ -1423,11 +1425,11 @@ mod tests {
         "scheduler",
         "body",
         "duration",
-        "warmup_duration",
+        "warmup",
         "drain_timeout",
         "control_interval",
         "connections.connect_timeout",
-        "connections.request_timeout",
+        "timeout",
         "connections.connection_policy",
         "protocol.loss_timeout",
         "protocol.request_size",
@@ -1539,6 +1541,46 @@ mod tests {
         let unreachable = all_fields.difference(&changed);
         let unreachable: Vec<_> = unreachable.filter(|path| !has_fields(path)).collect();
         assert!(unreachable.is_empty(), "no option changes {unreachable:?}");
+    }
+
+    /// Whoever knows one of them knows the other.
+    #[test]
+    fn fields_have_the_names_of_options() {
+        let command = Command::command();
+        let options: BTreeSet<_> = command.get_arguments().map(|arg| arg.get_id()).collect();
+        let has_option = |name: &str| options.iter().any(|id| id.as_str() == name);
+        let config = serde_json::to_value(TestConfig::default()).unwrap();
+        let names = |value: &Value| -> Vec<String> {
+            let fields = value.as_object().unwrap();
+            fields.keys().cloned().collect()
+        };
+        let mut others = names(&config);
+        others.extend(names(&config["connections"]));
+        others.retain(|name| !has_option(name));
+        others.sort();
+        let expected = [
+            // Several options for one structure.
+            "connections",
+            "event_log",
+            "external_metrics",
+            "protocol",
+            "rate",
+            "tls_client",
+            // Options that can be repeated are in the singular.
+            "criteria",
+            "headers",
+            "response_signal_headers",
+            "targets",
+            "tracked_response_headers",
+            // Also for JSON, but with other ways to say it.
+            "body",
+            "spin",
+        ];
+        let expected: BTreeSet<_> = expected.into_iter().collect();
+        assert_eq!(
+            others.iter().map(|s| &**s).collect::<BTreeSet<_>>(),
+            expected
+        );
     }
 
     /// Where each option has an effect, independently of `RULES`: the option, what

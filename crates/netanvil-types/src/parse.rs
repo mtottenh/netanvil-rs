@@ -1,5 +1,5 @@
 //! Parsers for the human-readable value syntaxes used on the command line and
-//! in JSON specs.
+//! in JSON.
 //!
 //! There is exactly one parser per syntax so that a string accepted by one
 //! front end means the same thing to every other. None of them panic: any
@@ -136,6 +136,70 @@ pub fn format_duration(d: Duration) -> String {
             let nanos = format!("{nanos:09}");
             format!("{}.{}s", d.as_secs(), nanos.trim_end_matches('0'))
         }
+    }
+}
+
+/// Durations in JSON, as text like on the command line.
+pub mod duration {
+    use super::{format_duration, parse_duration};
+    use serde::{de, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(duration: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format_duration(*duration))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        struct Text;
+
+        impl de::Visitor<'_> for Text {
+            type Value = Duration;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a duration such as \"30s\"")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Duration, E> {
+                parse_duration(text).map_err(E::custom)
+            }
+        }
+
+        d.deserialize_str(Text)
+    }
+}
+
+/// Same for one that can be missing or `null`.
+pub mod optional_duration {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::Duration;
+
+    #[derive(Serialize, Deserialize)]
+    struct Text(#[serde(with = "super::duration")] Duration);
+
+    pub fn serialize<S: Serializer>(duration: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+        duration.map(Text).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+        Ok(Option::deserialize(d)?.map(|Text(duration)| duration))
+    }
+}
+
+/// The steps of a rate: when each begins, and its rate.
+pub mod steps {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::Duration;
+
+    #[derive(Serialize, Deserialize)]
+    struct Step(#[serde(with = "super::duration")] Duration, f64);
+
+    pub fn serialize<S: Serializer>(steps: &[(Duration, f64)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(steps.iter().map(|&(at, rps)| Step(at, rps)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(Duration, f64)>, D::Error> {
+        let steps = Vec::deserialize(d)?;
+        Ok(steps.into_iter().map(|Step(at, rps)| (at, rps)).collect())
     }
 }
 

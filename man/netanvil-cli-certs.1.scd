@@ -87,7 +87,8 @@ changes nothing.
 	to be in the form PKCS #8 without a passphrase, and the CA must not be
 	signed by another one.
 	What the CA has signed before stays valid. If that was not only for your
-	agents and leaders, a new CA is better, see *USE WITH AGENTS AND LEADERS*.
+	leaders and, as servers, for your agents, make a new CA. See
+	*USE WITH AGENTS AND LEADERS*.
 	To move a CA that *init* has made, copy the whole directory instead. The list
 	of the CA and the copies of its certificates belong to it.
 

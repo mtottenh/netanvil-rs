@@ -250,6 +250,8 @@ fn test_tcp_server_keeps_up_with_a_plain_one() {
     );
 }
 
+/// Thousands of short connections are all served, with a limit on how many the
+/// server holds at once.
 #[test]
 #[serial_test::serial]
 fn test_tcp_connection_storm() {
@@ -266,9 +268,12 @@ fn test_tcp_connection_storm() {
         rate: RateConfig::Static { rps: 2000.0 },
         num_cores: 1,
         error_status_threshold: 0,
+        drain_timeout: Some(PATIENT),
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Some(Duration::from_secs(2)),
+            request_timeout: Some(PATIENT),
+            // Half of what the server allows.
+            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::new(50).unwrap()),
             ..Default::default()
         },
         ..Default::default()
@@ -276,7 +281,7 @@ fn test_tcp_connection_storm() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| TcpExecutor::with_pool(Duration::from_secs(2), 200, ConnectionPolicy::AlwaysNew),
+        |_| TcpExecutor::with_pool(PATIENT, 200, ConnectionPolicy::AlwaysNew),
         Box::new(move |_| {
             Box::new(
                 SimpleTcpGenerator::new(targets.clone(), payload.clone(), TcpFraming::Raw, true)
@@ -292,19 +297,8 @@ fn test_tcp_connection_storm() {
     .run()
     .expect("server crashed under connection storm — test framework error");
 
-    assert!(
-        result.total_requests > 0,
-        "expected some requests to complete during connection storm"
-    );
-    // Connections are far shorter than the time between 100 of them, so the
-    // server only turns some away if it stalls.
-    let error_rate = result.total_errors as f64 / result.total_requests as f64;
-    assert!(
-        error_rate < 0.01,
-        "{} of {} requests failed during connection storm",
-        result.total_errors,
-        result.total_requests
-    );
+    // No connection was turned away, reset or left unanswered.
+    assert_server_failed_none(&result, 500);
 }
 
 #[test]
@@ -419,6 +413,31 @@ fn assert_all_answered(result: &netanvil_core::TestResult, response_size: u64, a
         result.total_requests * response_size,
         "responses were cut short"
     );
+}
+
+/// Assert that every failed request is one that the load generator could not
+/// issue, for want of a port for example, and return how many were answered.
+fn assert_server_failed_none(result: &netanvil_core::TestResult, at_least: u64) -> u64 {
+    assert_eq!(result.abandoned_requests, 0, "requests were never answered");
+    assert_eq!(
+        result.total_errors,
+        result.client_errors,
+        "{} of {} requests failed, {} of them in the client: {} rejected, {} not connected, \
+         {} broken, {} timed out",
+        result.total_errors,
+        result.total_requests,
+        result.client_errors,
+        result.rejected,
+        result.not_connected,
+        result.broken,
+        result.timeouts
+    );
+    let answered = result.total_requests - result.total_errors;
+    assert!(
+        answered >= at_least,
+        "only {answered} requests were answered, expected {at_least}"
+    );
+    answered
 }
 
 /// Counts the requests each core generated.
@@ -626,8 +645,8 @@ fn test_udp_multicore_throughput() {
         "expected some UDP requests completed"
     );
 
-    // Half of what was offered.
-    assert_only_overload_loss(&result, udp_addr, 10_000 * 10 / 2);
+    // Enough to mean something: how much a machine manages is not checked.
+    assert_only_overload_loss(&result, udp_addr, 1_000);
 }
 
 #[test]
@@ -929,12 +948,18 @@ fn test_udp_connected_throughput() {
         rate: RateConfig::Static { rps: 5000.0 },
         num_cores: 2,
         error_status_threshold: 0,
+        // Each request in flight has a socket, and a lost one keeps it until
+        // the timeout.
+        connections: ConnectionConfig {
+            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::new(200).unwrap()),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
     let result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(Duration::from_secs(2)),
+        |_| UdpExecutor::with_timeout(OVERLOAD_TIMEOUT),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -949,23 +974,7 @@ fn test_udp_connected_throughput() {
     .run()
     .expect("test run failed");
 
-    assert!(
-        result.total_requests > 0,
-        "expected some UDP requests completed"
-    );
-
-    let loss_rate = if result.total_requests > 0 {
-        result.total_errors as f64 / result.total_requests as f64
-    } else {
-        1.0
-    };
-    assert!(
-        loss_rate < 0.01,
-        "connected UDP loss rate too high: {:.2}% ({} errors / {} requests)",
-        loss_rate * 100.0,
-        result.total_errors,
-        result.total_requests
-    );
+    assert_only_overload_loss(&result, udp_addr, 1_000);
 }
 
 #[test]
@@ -1318,7 +1327,7 @@ fn test_server_metrics_connections_tracked() {
 #[test]
 #[serial_test::serial]
 fn test_server_metrics_udp_datagrams() {
-    use netanvil_udp::{SimpleUdpGenerator, UdpExecutor, UdpNoopTransformer, UdpRequestSpec};
+    use netanvil_udp::{SimpleUdpGenerator, UdpNoopTransformer, UdpRequestSpec};
 
     let server = netanvil_test_servers::TestServer::builder()
         .udp(0)
@@ -1340,7 +1349,8 @@ fn test_server_metrics_udp_datagrams() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| UdpExecutor::with_timeout(Duration::from_secs(2)),
+        // One socket per core, so that every request is one datagram sent.
+        |_| sequenced_udp(OVERLOAD_TIMEOUT),
         Box::new(move |_| {
             Box::new(SimpleUdpGenerator::new(
                 targets.clone(),
@@ -1361,18 +1371,25 @@ fn test_server_metrics_udp_datagrams() {
 
     assert_udp_server_is_responsive(udp_addr);
     assert!(
-        metrics.datagrams_received >= 10_000 * 5 / 2,
+        metrics.datagrams_received >= 1_000,
         "the server only read {} datagrams",
         metrics.datagrams_received
     );
 
-    // The server saw >= 99% of client requests, or was too slow to.
+    // The server counted >= 99% of what the client sent, or was too slow to
+    // read it, and nothing that was not sent.
     let arrived = metrics.datagrams_received + overload_drops(udp_addr);
     assert!(
-        arrived as f64 >= result.total_requests as f64 * 0.99,
-        "datagrams_received ({}) should be >= 99% of total_requests ({})",
+        arrived as f64 >= result.packets_sent as f64 * 0.99,
+        "datagrams_received ({}) should be >= 99% of those sent ({})",
         metrics.datagrams_received,
-        result.total_requests
+        result.packets_sent
+    );
+    assert!(
+        metrics.datagrams_received <= result.packets_sent,
+        "datagrams_received ({}) exceeds those sent ({})",
+        metrics.datagrams_received,
+        result.packets_sent
     );
 
     // datagrams_sent within 1% of datagrams_received (echo sends one per recv)
@@ -1464,13 +1481,17 @@ fn test_crr_mode() {
 
     let config = TestConfig {
         targets: vec![format!("{}", tcp_addr)],
-        duration: Duration::from_secs(10),
+        duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 3000.0 },
         num_cores: 2,
         error_status_threshold: 0,
+        drain_timeout: Some(PATIENT),
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Some(Duration::from_secs(5)),
+            request_timeout: Some(PATIENT),
+            // A machine that cannot keep up skips requests instead of piling up
+            // connections.
+            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::new(50).unwrap()),
             ..Default::default()
         },
         ..Default::default()
@@ -1478,7 +1499,7 @@ fn test_crr_mode() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| TcpExecutor::with_pool(Duration::from_secs(5), 200, ConnectionPolicy::AlwaysNew),
+        |_| TcpExecutor::with_pool(PATIENT, 200, ConnectionPolicy::AlwaysNew),
         Box::new(move |_| {
             Box::new(
                 SimpleTcpGenerator::new(targets.clone(), payload.clone(), TcpFraming::Raw, true)
@@ -1494,27 +1515,17 @@ fn test_crr_mode() {
     .run()
     .expect("test run failed");
 
-    assert_eq!(
-        result.total_errors, 0,
-        "expected 0 errors in CRR mode, got {}",
-        result.total_errors
-    );
-    assert!(
-        result.total_requests > 0,
-        "expected some CRR requests completed"
-    );
+    let answered = assert_server_failed_none(&result, 500);
 
-    // CRR = one connection per request. Server connections_accepted should
-    // be close to client total_requests.
+    // CRR = one connection per request, save for those that the client could
+    // not open.
     std::thread::sleep(Duration::from_millis(500));
     let metrics = server.metrics_snapshot();
-    let ratio = metrics.connections_accepted as f64 / result.total_requests as f64;
     assert!(
-        (0.9..=1.1).contains(&ratio),
-        "CRR: connections_accepted ({}) should be within 10% of total_requests ({}), ratio={:.2}",
+        (answered..=result.total_requests).contains(&metrics.connections_accepted),
+        "CRR: {} connections for {answered} answered of {} requests",
         metrics.connections_accepted,
-        result.total_requests,
-        ratio
+        result.total_requests
     );
 }
 

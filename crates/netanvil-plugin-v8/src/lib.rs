@@ -586,7 +586,7 @@ mod tests {
         let spec = gen.generate(&ctx).unwrap();
         assert_eq!(spec.method, http::Method::POST);
         assert_eq!(spec.url, "http://example.com/api");
-        let body = String::from_utf8(spec.body.unwrap()).unwrap();
+        let body = String::from_utf8(spec.body.unwrap().into()).unwrap();
         assert!(body.contains("\"id\":7"));
     }
 

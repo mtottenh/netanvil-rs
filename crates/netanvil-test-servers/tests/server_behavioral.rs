@@ -73,9 +73,10 @@ fn assert_only_overload_loss(
     );
     assert!(
         result.total_errors <= sent - answered,
-        "{} requests failed, but only {} datagrams got no reply",
+        "{} requests failed, but only {} datagrams got no reply: {:?}",
         result.total_errors,
-        sent - answered
+        sent - answered,
+        result.counts
     );
     assert!(
         answered >= min_answered,
@@ -139,8 +140,8 @@ fn test_tcp_sustained_load() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors under sustained TCP load, got {}",
-        result.total_errors
+        "expected 0 errors under sustained TCP load, got {:?}",
+        result.counts
     );
     assert_eq!(result.abandoned_requests, 0);
     // Of 50,000. How many are sent in time depends on the machine.
@@ -255,8 +256,16 @@ fn test_tcp_server_keeps_up_with_a_plain_one() {
 #[test]
 #[serial_test::serial]
 fn test_tcp_connection_storm() {
+    // The server closes connections above its limit at once, which would be
+    // errors. Until it notices that one has ended, it still counts it, and may
+    // already have the next: if it stalls, up to twice as many as are open.
+    // A client that is too slow does not send all requests. They are not errors,
+    // unless they wait for a connection until their time is up, so none may wait.
+    let max_connections = NonZeroUsize::new(50).unwrap();
+    // Nor is it an error of either side that a busy machine takes seconds, so
+    // requests are PATIENT.
     let server = netanvil_test_servers::tcp::start_tcp_echo_with_config(ServerConfig {
-        max_connections: 100,
+        max_connections: 2 * max_connections.get(),
         ..Default::default()
     });
     let targets = vec![server.addr];
@@ -272,8 +281,7 @@ fn test_tcp_connection_storm() {
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
             request_timeout: Some(PATIENT),
-            // Half of what the server allows.
-            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::new(50).unwrap()),
+            max_in_flight_per_core: InFlightCap::Limit(max_connections),
             ..Default::default()
         },
         ..Default::default()
@@ -281,7 +289,10 @@ fn test_tcp_connection_storm() {
 
     let result = GenericTestBuilder::new(
         config,
-        |_| TcpExecutor::with_pool(PATIENT, 200, ConnectionPolicy::AlwaysNew),
+        move |_| {
+            let policy = ConnectionPolicy::AlwaysNew;
+            TcpExecutor::with_pool(PATIENT, max_connections.get(), policy)
+        },
         Box::new(move |_| {
             Box::new(
                 SimpleTcpGenerator::new(targets.clone(), payload.clone(), TcpFraming::Raw, true)
@@ -387,8 +398,8 @@ fn test_udp_transient_errors_survive() {
     );
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors at moderate UDP rate, got {}",
-        result.total_errors
+        "expected 0 errors at moderate UDP rate, got {:?}",
+        result.counts
     );
 }
 
@@ -581,8 +592,8 @@ fn test_tcp_multicore_connections_distributed() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with distributed connections, got {}",
-        result.total_errors
+        "expected 0 errors with distributed connections, got {:?}",
+        result.counts
     );
     // The kernel picks a worker by a hash of the client's port, so with
     // thousands of connections each gets about a quarter.
@@ -685,8 +696,8 @@ fn test_backward_compat_single_worker() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with backward-compat single worker, got {}",
-        result.total_errors
+        "expected 0 errors with backward-compat single worker, got {:?}",
+        result.counts
     );
     assert!(
         result.total_requests > 0,
@@ -798,8 +809,8 @@ fn test_tcp_source_sustained() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors in SOURCE mode, got {}",
-        result.total_errors
+        "expected 0 errors in SOURCE mode, got {:?}",
+        result.counts
     );
     assert!(
         result.total_requests > 0,
@@ -1034,8 +1045,8 @@ fn test_udp_connected_idle_cleanup() {
         );
         assert_eq!(
             result.total_errors, 0,
-            "expected 0 errors on first run, got {}",
-            result.total_errors
+            "expected 0 errors on first run, got {:?}",
+            result.counts
         );
     }
 
@@ -1078,8 +1089,8 @@ fn test_udp_connected_idle_cleanup() {
         );
         assert_eq!(
             result.total_errors, 0,
-            "expected 0 errors on second run after idle cleanup, got {}",
-            result.total_errors
+            "expected 0 errors on second run after idle cleanup, got {:?}",
+            result.counts
         );
     }
 }
@@ -1134,9 +1145,8 @@ fn test_udp_connected_multi_client() {
         let loss_rate = result.total_errors as f64 / result.total_requests as f64;
         assert!(
             loss_rate < 0.01,
-            "run {run}: {} of {} requests failed",
-            result.total_errors,
-            result.total_requests
+            "run {run}: requests failed: {:?}",
+            result.counts
         );
     }
 }
@@ -1179,8 +1189,8 @@ fn test_backward_compat_udp_unconnected() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with unconnected UDP backward compat, got {}",
-        result.total_errors
+        "expected 0 errors with unconnected UDP backward compat, got {:?}",
+        result.counts
     );
     assert!(
         result.total_requests > 0,
@@ -1580,8 +1590,8 @@ fn test_v2_backward_compat() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with v2 RR mode, got {}",
-        result.total_errors
+        "expected 0 errors with v2 RR mode, got {:?}",
+        result.counts
     );
     assert!(
         result.total_requests > 0,
@@ -1631,8 +1641,8 @@ fn test_latency_injection() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with latency injection, got {}",
-        result.total_errors
+        "expected 0 errors with latency injection, got {:?}",
+        result.counts
     );
     assert!(
         result.total_requests > 0,
@@ -1705,10 +1715,9 @@ fn test_error_injection() {
     let error_rate = result.total_errors as f64 / result.total_requests as f64;
     assert!(
         (0.08..=0.12).contains(&error_rate),
-        "error rate should be between 8% and 12% with 10% injection, got {:.1}% ({} errors / {} requests)",
+        "error rate should be between 8% and 12% with 10% injection, got {:.1}%: {:?}",
         error_rate * 100.0,
-        result.total_errors,
-        result.total_requests
+        result.counts
     );
 }
 
@@ -2262,8 +2271,8 @@ fn test_udp_latency_injection_udp() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with UDP latency injection, got {}",
-        result.total_errors
+        "expected 0 errors with UDP latency injection, got {:?}",
+        result.counts
     );
     assert!(
         result.latency_p50 >= Some(Duration::from_millis(2)),
@@ -2389,8 +2398,8 @@ fn test_udp_behavior_backward_compat() {
 
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with default UDP behavior config, got {}",
-        result.total_errors
+        "expected 0 errors with default UDP behavior config, got {:?}",
+        result.counts
     );
     assert!(
         result.total_requests > 0,

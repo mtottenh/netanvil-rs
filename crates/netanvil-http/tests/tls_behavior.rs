@@ -502,8 +502,7 @@ fn https_request_with_no_verify_succeeds() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("https://127.0.0.1:{}/hello", addr.port()),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -538,8 +537,7 @@ fn https_request_with_custom_ca_succeeds() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("https://127.0.0.1:{}/hello", addr.port()),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -574,8 +572,7 @@ fn https_mtls_with_client_cert_succeeds() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("https://127.0.0.1:{}/hello", addr.port()),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -612,8 +609,7 @@ fn https_mtls_without_client_cert_fails_when_server_requires_it() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("https://127.0.0.1:{}/hello", addr.port()),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -647,8 +643,7 @@ fn https_with_sni_override_succeeds() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("https://127.0.0.1:{}/hello", addr.port()),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         // SNI is set to custom-sni-name.example.com, but verify is off
@@ -685,8 +680,7 @@ fn https_with_bandwidth_throttling_succeeds() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("https://127.0.0.1:{}/hello", addr.port()),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;

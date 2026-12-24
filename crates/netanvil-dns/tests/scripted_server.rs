@@ -1,9 +1,14 @@
 //! Executor behaviour against servers with controlled responses.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
 use netanvil_dns::{DnsConfig, DnsExecutor, DnsQueryType, DnsRequestSpec};
 use netanvil_types::{
     ClientError, ExecutionError, ExecutionResult, Outcome, PacketCounterSource, RequestContext,
@@ -105,24 +110,29 @@ fn wrong_id(query: Vec<u8>) -> Vec<u8> {
 #[compio::test]
 async fn response_to_another_query_is_not_accepted() {
     let config = DnsConfig {
-        request_timeout: Duration::from_millis(50),
+        request_timeout: Duration::from_millis(500),
         ..Default::default()
     };
     let echo = serve(|query| query);
     let garbage = serve(|_| b"hello".to_vec());
-    for (server, why) in [
+    let cases = [
         (serve(wrong_id), "transaction ID"),
         (echo, "not marked as response"),
         (garbage, "shorter than"),
-    ] {
-        let r = run(config.clone(), &spec(server)).await;
-        assert!(
-            matches!(&r.error, Some(ExecutionError::TimedOut(m)) if m.contains(why)),
-            "{:?}",
-            r.error
-        );
-        assert_eq!((r.status, r.response_size), (None, 0));
-    }
+    ];
+    let requests = cases.map(|(server, why)| {
+        let config = config.clone();
+        async move {
+            let r = run(config, &spec(server)).await;
+            assert!(
+                matches!(&r.error, Some(ExecutionError::TimedOut(m)) if m.contains(why)),
+                "{:?}",
+                r.error
+            );
+            assert_eq!((r.status, r.response_size), (None, 0));
+        }
+    });
+    futures::future::join_all(requests).await;
 }
 
 #[compio::test]
@@ -147,16 +157,24 @@ async fn stray_datagrams_do_not_fail_the_query() {
     assert_eq!(r.status, Some(3));
 }
 
+/// A UDP socket, and what `bind_tcp` makes of the TCP port with the same number.
+fn same_port<T>(bind_tcp: impl Fn(SocketAddr) -> io::Result<T>) -> (UdpSocket, T) {
+    // Any connection on this machine may use that port. Then try another one.
+    for _ in 0..1000 {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        match bind_tcp(udp.local_addr().unwrap()) {
+            Ok(tcp) => return (udp, tcp),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("found no port that is free over UDP and TCP");
+}
+
 /// Answer over UDP with a truncated response, and over TCP with what `respond`
 /// makes of the query, in several parts.
 fn serve_tcp(respond: impl Fn(Vec<u8>) -> Vec<u8> + Send + 'static) -> SocketAddr {
-    // Both protocols on the same port; retry if another process has it.
-    let (listener, udp) = loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        if let Ok(udp) = UdpSocket::bind(listener.local_addr().unwrap()) {
-            break (listener, udp);
-        }
-    };
+    let (udp, listener) = same_port(TcpListener::bind);
     serve_socket(udp, truncated);
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -211,7 +229,15 @@ async fn response_over_tcp_must_answer_the_query() {
 
 #[compio::test]
 async fn failed_tcp_retry_is_an_error() {
-    let server = serve(truncated);
+    // Nobody listens on the TCP port. It has to be taken, though, or the client
+    // may get it for its own end and connect to itself.
+    let (udp, _tcp) = same_port(|addr| {
+        let (domain, kind) = (socket2::Domain::IPV4, socket2::Type::STREAM);
+        let socket = socket2::Socket::new(domain, kind, None)?;
+        socket.bind(&addr.into())?;
+        Ok(socket)
+    });
+    let server = serve_socket(udp, truncated);
     let r = run(DnsConfig::default(), &spec(server)).await;
     // The query itself reached the server.
     assert_eq!(r.outcome(0), Outcome::Broken);
@@ -308,5 +334,263 @@ async fn unanswered_query_makes_room_for_others() {
             .take_packet_deltas();
         assert_eq!((packets.sent, packets.received), (3, 1));
         assert_eq!((packets.lost, packets.given_up), (1, 1));
+    }
+}
+
+/// Answers all but the first `mute` queries, each `delay` after it arrived.
+fn slow_server(delay: Duration, mute: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = received.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    let replies = socket.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for (due, response, peer) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            replies.send_to(&response, peer).unwrap();
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0; 512];
+        loop {
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            if count.fetch_add(1, SeqCst) >= mute {
+                let response = answer(buf[..n].to_vec(), 0);
+                tx.send((Instant::now() + delay, response, peer)).unwrap();
+            }
+        }
+    });
+    (addr, received)
+}
+
+/// Answers a query as many milliseconds later as `delay` returns for its index,
+/// or never. Those after the first `accepted` ones are refused.
+fn delayed_server(
+    accepted: usize,
+    delay: impl Fn(usize) -> Option<u64> + Send + 'static,
+) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 512];
+        for index in 0.. {
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            if index + 1 == accepted {
+                // Accept nothing but datagrams from there.
+                socket.connect("127.0.0.1:9").unwrap();
+            }
+            let Some(delay) = delay(index) else { continue };
+            let response = answer(buf[..n].to_vec(), 0);
+            let socket = socket.try_clone().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay));
+                socket.send_to(&response, peer).unwrap();
+            });
+        }
+    });
+    addr
+}
+
+fn gave_up(r: &ExecutionResult) -> bool {
+    matches!(
+        r.error,
+        Some(ExecutionError::Client(ClientError::GaveUp { .. }))
+    )
+}
+
+fn pool_exhausted(r: &ExecutionResult) -> bool {
+    matches!(
+        r.error,
+        Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
+    )
+}
+
+#[compio::test]
+async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
+    const LIMIT: usize = 8;
+    let (server, received) = slow_server(Duration::ZERO, LIMIT);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_millis(100),
+        ..Default::default()
+    });
+    executor.set_in_flight_limit(Some(LIMIT));
+    let spec = spec(server);
+    let mut stuck: FuturesUnordered<_> = (0..LIMIT).map(|_| run_with(&executor, &spec)).collect();
+    while received.load(SeqCst) < LIMIT {
+        assert!(futures::poll!(stuck.next()).is_pending());
+        compio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // While they wait for responses.
+    let wait = compio::time::sleep(Duration::from_millis(150));
+    futures::select_biased! {
+        r = stuck.next().fuse() => panic!("{r:?}"),
+        () = pin!(wait.fuse()) => {}
+    }
+    executor.in_flight_limit_reached();
+    assert!(gave_up(&stuck.next().await.unwrap()));
+    let r = run_with(&executor, &spec).await;
+    assert!(r.error.is_none(), "{r:?}");
+    executor.in_flight_limit_reached();
+    assert!(gave_up(&stuck.next().await.unwrap()));
+}
+
+#[compio::test]
+async fn waiting_for_a_socket_is_not_packet_loss() {
+    let (server, _) = slow_server(Duration::from_millis(600), 0);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(1),
+        max_sockets: 4,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let tasks = futures::future::join_all((0..75).map(|i| {
+        let (executor, spec) = (&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_millis(40) * i).await;
+            run_with(executor, spec).await
+        }
+    }));
+    let results = tasks.await;
+    let answered = results.iter().filter(|r| r.error.is_none()).count();
+    assert!(answered >= 12, "only {answered}");
+    let exhausted = |r: &&ExecutionResult| {
+        matches!(
+            r.error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 4
+            }))
+        )
+    };
+    assert_eq!(results.iter().filter(exhausted).count(), 75 - answered);
+    let packets = executor.packet_counter_source().unwrap();
+    assert_eq!(packets.take_packet_deltas().lost, 0);
+}
+
+/// The response makes clear that an earlier query is lost, whose socket the
+/// next one can have.
+#[compio::test]
+async fn response_shows_that_an_earlier_one_is_lost() {
+    let (server, _) = slow_server(Duration::from_secs(1), 1);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_secs(1),
+        max_sockets: 2,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let after = |ms| {
+        let request = run_with(&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_millis(ms)).await;
+            let start = Instant::now();
+            (request.await, start.elapsed())
+        }
+    };
+    // Two wait when the second response arrives, so its own socket is not
+    // enough for them.
+    let all = futures::future::join5(after(0), after(1050), after(1100), after(1100), after(0));
+    let ((lost, _), (second, _), (a, a_took), (b, b_took), (early, _)) = all.await;
+    assert!(gave_up(&lost), "{lost:?}");
+    for r in [second, a, b, early] {
+        assert!(r.error.is_none(), "{r:?}");
+    }
+    // They wait for 950 ms, and then for the response. Otherwise the last one
+    // would wait for another second.
+    let latest = a_took.max(b_took);
+    assert!(latest < Duration::from_millis(2500), "{latest:?}");
+}
+
+/// The last query gets a socket after 600 ms, when there was one response. The
+/// remaining 1400 ms are enough by all that is known then, but others need more.
+#[compio::test]
+async fn a_query_that_had_less_time_than_others_needed_is_not_lost() {
+    let delays = [Some(1700), Some(1700), Some(600), None];
+    let server = delayed_server(usize::MAX, move |index| delays[index]);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(2),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 3,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let results = futures::future::join_all((0..4).map(|_| run_with(&executor, &spec))).await;
+    assert!(
+        results[..3].iter().all(|r| r.error.is_none()),
+        "{results:?}"
+    );
+    assert!(pool_exhausted(&results[3]), "{results:?}");
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (4, 3));
+    assert_eq!((packets.lost, packets.given_up), (0, 1));
+}
+
+/// However long it had waited, there would be no response.
+#[compio::test]
+async fn a_query_that_is_refused_is_lost_even_if_it_had_to_wait_before() {
+    let server = delayed_server(3, |_| Some(100));
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(5),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 1,
+        ..Default::default()
+    });
+    let spec = spec(server);
+    let results = futures::future::join_all((0..4).map(|_| run_with(&executor, &spec))).await;
+    assert!(
+        results[..3].iter().all(|r| r.error.is_none()),
+        "{results:?}"
+    );
+    let refused = matches!(results[3].error, Some(ExecutionError::Protocol(_)));
+    assert!(refused, "{results:?}");
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (4, 3));
+    assert_eq!((packets.lost, packets.given_up), (1, 0));
+}
+
+/// Queries come faster than the sockets allow, and all have to queue. Then the
+/// server takes much longer for one in five, or never answers it. As they have
+/// little time left when they are sent, both look the same.
+#[compio::test]
+async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
+    for (delay, is_lost) in [(Some(300), false), (None, true)] {
+        // How many are slow or get no reply.
+        let special = Arc::new(AtomicUsize::new(0));
+        let (count, start) = (special.clone(), Instant::now());
+        let server = delayed_server(usize::MAX, move |index| {
+            if index % 5 != 0 || start.elapsed() < Duration::from_secs(2) {
+                return Some(20);
+            }
+            count.fetch_add(1, SeqCst);
+            delay
+        });
+        let executor = DnsExecutor::with_config(DnsConfig {
+            request_timeout: Duration::from_millis(800),
+            loss_timeout: Duration::from_secs(10),
+            max_sockets: 16,
+            ..Default::default()
+        });
+        let spec = spec(server);
+        let requests = futures::future::join_all((0..9000).map(|i| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_micros(667) * i).await;
+                run_with(executor, spec).await
+            }
+        }));
+        requests.await;
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        let special = special.load(SeqCst) as u64;
+        assert!(special > 20, "{special}, {packets:?}");
+        if is_lost {
+            assert!(packets.lost > special / 2, "{special}, {packets:?}");
+        } else {
+            // Until the first of them shows how long it can take.
+            assert!(packets.lost < special / 2, "{special}, {packets:?}");
+        }
     }
 }

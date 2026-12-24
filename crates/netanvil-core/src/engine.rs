@@ -36,9 +36,6 @@ use crate::timer_thread::{
     FIRE_CHANNEL_CAPACITY,
 };
 
-/// Lower limit for the control interval.
-const MIN_CONTROL_INTERVAL: Duration = Duration::from_secs(1);
-
 /// How long workers may take to build their request pipelines.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -289,6 +286,11 @@ where
             permit.allow_requests(n);
         }
 
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::open_files::make_room(plan.max_open_files()) {
+            tracing::debug!("no room for all sockets, opening them can take longer: {e}");
+        }
+
         let (events_tx, events_rx) = flume::unbounded();
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
         // With the workers, so that a timer that comes late delays the start
@@ -412,14 +414,8 @@ impl Drop for Plan {
 
 impl Plan {
     fn new(config: &TestConfig, rate_can_be_overridden: bool) -> Result<Self> {
-        let control_interval = config.control_interval.max(MIN_CONTROL_INTERVAL);
-        if control_interval != config.control_interval {
-            tracing::warn!(
-                control_interval_ms = config.control_interval.as_millis(),
-                "control_interval below 1s floor, clamping to 1s"
-            );
-        }
-        warn_if_too_short_for_adaptive(config, control_interval);
+        let control_interval = config.control_interval;
+        warn_if_too_short_for_adaptive(config);
 
         let num_workers = placement::worker_count(config.num_cores);
         let cpus = Arc::new(CpuClaim::new(num_workers)?);
@@ -449,6 +445,14 @@ impl Plan {
         self.layout().workers.len()
     }
 
+    /// Every request needs at most one socket. It can get it before that of an
+    /// earlier one is closed.
+    #[cfg(target_os = "linux")]
+    fn max_open_files(&self) -> usize {
+        let requests = self.in_flight_limit.unwrap_or(usize::MAX);
+        requests.saturating_mul(2 * self.num_workers())
+    }
+
     fn layout(&self) -> &CoreLayout {
         self.cpus.layout()
     }
@@ -475,17 +479,18 @@ fn planned_warmup(config: &TestConfig) -> Result<Duration> {
 
 /// Slow-start consumes about half the test. Autotuning looks at the starting
 /// point and at the response for 12 s each, or for at least 5 ticks.
-fn warn_if_too_short_for_adaptive(config: &TestConfig, control_interval: Duration) {
+fn warn_if_too_short_for_adaptive(config: &TestConfig) {
     if !matches!(config.rate, RateConfig::Adaptive { .. }) {
         return;
     }
     let duration = config.duration.as_secs_f64();
-    let exploration = (10.0 * control_interval.as_secs_f64()).max(24.0);
+    let control_interval = config.control_interval.as_secs_f64();
+    let exploration = (10.0 * control_interval).max(24.0);
     let steady_state = duration / 2.0 - exploration;
     if steady_state < duration * 0.25 {
         tracing::warn!(
             duration_secs = duration,
-            control_interval_secs = control_interval.as_secs_f64(),
+            control_interval_secs = control_interval,
             steady_state_secs = steady_state.max(0.0),
             "test may be too short for PID to reach steady state; \
              consider increasing duration or reducing control_interval (minimum 1s)"
@@ -758,10 +763,8 @@ fn take_early_commands(
     commands: &mut Vec<WorkerCommand>,
 ) -> Result<()> {
     for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
-        if matches!(command, WorkerCommand::Stop) {
-            return Err(NetAnvilError::Engine(
-                "stopped before the test started".into(),
-            ));
+        if matches!(command, WorkerCommand::Stop | WorkerCommand::StopNow) {
+            return Err(NetAnvilError::StoppedEarly);
         }
         commands.push(command);
     }

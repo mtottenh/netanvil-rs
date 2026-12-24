@@ -2574,7 +2574,6 @@ dependencies = [
  "rand_distr",
  "serde",
  "serde_json",
- "slab",
  "tempfile",
  "tokio",
  "tracing",
@@ -2618,6 +2617,7 @@ version = "0.1.36"
 dependencies = [
  "compio",
  "futures",
+ "libc",
  "netanvil-core",
  "netanvil-metrics",
  "netanvil-net",
@@ -2626,6 +2626,7 @@ dependencies = [
  "netanvil-test-servers",
  "netanvil-types",
  "rand 0.8.8",
+ "socket2",
 ]
 
 [[package]]
@@ -2783,6 +2784,7 @@ version = "0.1.36"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
+ "compio",
  "flume 0.11.1",
  "http",
  "libc",

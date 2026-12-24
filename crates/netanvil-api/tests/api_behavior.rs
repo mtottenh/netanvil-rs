@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use netanvil_api::{ControlServer, SharedState};
-use netanvil_core::{GenericTestBuilder, HealthCounters};
+use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
 
@@ -235,6 +235,21 @@ fn put_rate_changes_target_rps() {
         }
         http_post(api_addr, "/stop");
     });
+}
+
+#[test]
+fn a_second_stop_is_for_those_who_do_not_want_to_wait() {
+    let (commands, received) = flume::unbounded();
+    let access = Default::default();
+    let server = ControlServer::new("127.0.0.1:0", access, SharedState::new(), commands).unwrap();
+    let api_addr = server.local_addr().unwrap().to_string();
+    let _server_handle = server.spawn();
+    let mut stop = || {
+        let _ = http_post(&api_addr, "/stop");
+        received.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    assert!(matches!(stop(), WorkerCommand::Stop));
+    assert!(matches!(stop(), WorkerCommand::StopNow));
 }
 
 #[test]

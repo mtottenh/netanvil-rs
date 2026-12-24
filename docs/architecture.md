@@ -496,15 +496,16 @@ in `reclaim_simulation.rs` tests this with many intervals and timings. A request
 only counts as lost if it had as much time as the slowest of the latest replies
 took. As long as every request is answered, none of this has an effect.
 
-For connections, there is another rule, the same for TCP and Redis, as no loss has
-to be told from slow replies: a request is only given up if the reply would probably be too late (`probe.rs`). Replies come
+For connections, there is another rule, the same for TCP, Redis and HTTP, as no loss
+has to be told from slow replies: a request is only given up if the reply would
+probably be too late (`probe.rs`). Replies come
 in groups: a target that stops for a moment delays as many as there are
 connections. If they made the target look slow, all that waited meanwhile would be
 given up although it is fast again, and with them, the highest latencies of the
 test would be missing. The longer the pause, the better the result. So one request
 at a time is a probe, and the median of the last probes counts. `ConnectionWait`
 (`wait.rs`) holds the decisions for one request, also about who is to blame for a
-timeout, and does not depend on the pool of `netanvil-net`.
+timeout, and does not depend on the pool of `netanvil-net`, which HTTP does not use.
 
 Lost requests can hold all sockets for the whole loss timeout, and others queue up
 behind them. Sent in one burst, those can overload a target that easily handles

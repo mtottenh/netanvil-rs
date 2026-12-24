@@ -271,7 +271,7 @@ impl HttpExecutor {
             }
             address(&mut request, target, conn.is_h2())?;
             progress.sending(conn.written());
-            let SendFailure { error, retry } = match conn.send(request).await {
+            let SendFailure { error, retry } = match conn.send(request, spec.body.as_ref()).await {
                 Ok(response) => return Ok((response, conn)),
                 Err(failure) => failure,
             };
@@ -395,14 +395,14 @@ impl RequestExecutor for HttpExecutor {
     type PacketSource = netanvil_types::NoopPacketSource;
 
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
-        let progress = Progress::new();
+        let progress = Progress::new(self.config.request_timeout);
         let result = {
             let run = pin!(self.run(spec, &progress));
             self.deadlines.limit(&self.tasks, run).await
         };
         let error = match result {
             Ok(result) => result.err(),
-            Err(_elapsed) => Some(progress.timed_out(self.config.request_timeout)),
+            Err(_elapsed) => Some(progress.timed_out()),
         };
         progress.into_result(context, error)
     }
@@ -516,7 +516,7 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let executor = HttpExecutor::new();
         let target = executor.target(&url).unwrap();
-        let progress = Progress::new();
+        let progress = Progress::new(Duration::from_secs(1));
         let connect = executor
             .connector
             .connect(&target.origin.endpoint, &progress);

@@ -69,6 +69,13 @@ to get the old number, which was the number of CPUs minus 2.
 - **A test in which no request succeeded ends with 3.** It used to end with 0.
 - **A test that was stopped through its control API ends with 1**, and so does one
   whose event log or control trace could not be written completely.
+- **A directory with an event log cannot be used again.** `--event-log-dir` with
+  a directory that has `events_core_*.arrow` files is refused, with exit code 2.
+  Those files used to be written over, and the ones of cores that the new test did
+  not have stayed. Use a new directory for each test, or move or remove them.
+- **The event log has a new column `warmup`** (boolean, after `protocol`). It is
+  `true` for requests of the warmup, which are logged but not part of the results.
+  Readers that pick columns by position have to be adjusted.
 - **A test that the machine cannot run is refused, with exit code 2.** That is the
   case if there are not enough open files for the workers and one connection, or if
   the kernel has no local ports to give away. Such a test used to end with 1 or to

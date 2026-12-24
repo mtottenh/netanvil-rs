@@ -1,0 +1,438 @@
+//! Tests in the formats of older versions. The files in `old` were written by the
+//! code of these versions. They must not be changed.
+
+use std::time::Duration;
+
+use netanvil_types::old_format::{explain_rate, explain_test, read_rate, read_test};
+use netanvil_types::*;
+use serde_json::{json, Map, Value};
+
+const MARKER: &str = "c2VjcmV0";
+
+/// By name, as a leader daemon has stored them, and as an agent got them.
+fn written_by_0_1_36() -> (Map<String, Value>, Map<String, Value>) {
+    let mut file: Value = serde_json::from_str(include_str!("old/0.1.36.json")).unwrap();
+    let mut take = |name: &str| match file[name].take() {
+        Value::Object(tests) => tests,
+        other => panic!("{name}: {other}"),
+    };
+    (take("stored"), take("start"))
+}
+
+/// By name, as a leader daemon has stored them.
+fn written_by_8caa32d() -> Map<String, Value> {
+    serde_json::from_str(include_str!("old/8caa32d.json")).unwrap()
+}
+
+/// All of them with their names.
+fn all() -> Vec<(String, Value)> {
+    let (stored, start) = written_by_0_1_36();
+    let stored = stored.into_iter().map(|(n, e)| (n, e["spec"].clone()));
+    let all = stored.chain(start).chain(written_by_8caa32d());
+    all.collect()
+}
+
+fn read(name: &str, old: &Value) -> TestConfig {
+    read_test(old).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn to_json(value: &impl serde::Serialize) -> Value {
+    serde_json::to_value(value).unwrap()
+}
+
+#[test]
+fn both_forms_are_read_as_the_same_valid_test() {
+    let (stored, start) = written_by_0_1_36();
+    assert_eq!((stored.len(), start.len()), (10, 12));
+    for (name, entry) in &stored {
+        let test = read(name, &entry["spec"]);
+        let same = read(name, &start[name]);
+        assert_eq!(to_json(&test), to_json(&same), "{name}");
+    }
+    for (name, test) in all() {
+        let result = read(&name, &test).validate();
+        result.unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn every_field_of_0_1_36_keeps_its_value() {
+    let (stored, start) = written_by_0_1_36();
+    let expected = TestConfig {
+        targets: vec!["http://a.example/x?y=1".into(), "https://b.example/".into()],
+        method: "PUT".into(),
+        duration: Duration::from_secs(120),
+        rate: RateConfig::Static { rps: 500.5 },
+        headers: vec![("X-A".into(), "1".into()), ("X-A".into(), "2".into())],
+        num_cores: 3,
+        connections: ConnectionConfig {
+            request_timeout: Some(Duration::from_millis(1500)),
+            connection_policy: ConnectionPolicy::Mixed {
+                persistent_ratio: 0.5,
+                connection_lifetime: Some(ValueDistribution::Uniform { min: 10, max: 20 }),
+            },
+            ..Default::default()
+        },
+        error_status_threshold: 500,
+        external_metrics: Some(MetricsSource {
+            url: "http://m.example/load".into(),
+            field: "load".into(),
+        }),
+        http_version: HttpVersion::Http2,
+        max_requests: Some(1000),
+        autostop_threshold: Some(7),
+        health_sample_rate: 0.25,
+        ..Default::default()
+    };
+    let http = read("http", &stored["http"]["spec"]);
+    assert_eq!(to_json(&http), to_json(&expected));
+
+    let expected = TestConfig {
+        targets: vec!["https://a.example/".into()],
+        duration: Duration::from_millis(90_500),
+        rate: RateConfig::Adaptive {
+            bounds: BoundsConfig {
+                min_rps: 1.0,
+                max_rps: 9.0,
+            },
+            warmup: None,
+            initial_rps: None,
+            constraints: vec![ConstraintConfig::Setpoint(SetpointConstraintConfig {
+                id: "s".into(),
+                metric: MetricRef::Internal(InternalMetric::LatencyP90),
+                smoother: None,
+                target: 1.0,
+                gains: GainsConfig::Auto {
+                    autotune_duration: Duration::new(4, 1),
+                    smoothing: 0.2,
+                },
+            })],
+            increase: Some(IncreasePolicyConfig::Multiplicative {
+                factor: 1.2,
+                congestion_avoidance: Some(CongestionAvoidanceConfig {
+                    trigger_threshold: 0.8,
+                    ..Default::default()
+                }),
+            }),
+            cooldown: Some(CooldownPolicyConfig {
+                min_ticks: 3,
+                ..Default::default()
+            }),
+            floor: Some(FloorPolicyConfig {
+                fraction: 0.5,
+                window: Duration::from_secs(30),
+            }),
+            rate_change_limits: Some(RateChangeLimitsConfig {
+                max_increase_pct: 0.1,
+                ..Default::default()
+            }),
+        },
+        connections: ConnectionConfig {
+            max_connections_per_core: Some(40),
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Some(Duration::from_secs(3)),
+            connection_policy: ConnectionPolicy::KeepAlive,
+            dns_mode: Some(DnsMode::PreferV6),
+            max_in_flight_per_core: InFlightCap::Limit(77.try_into().unwrap()),
+        },
+        control_interval: Duration::from_secs(5),
+        bandwidth_limit_bps: Some(56_000),
+        warmup_duration: Some(Duration::from_secs(6)),
+        refusestop_threshold: Some(8),
+        graceful_shutdown: false,
+        tls_client: Some(TlsClientConfig {
+            client_cert: Some("cert".into()),
+            client_key: Some("secret-2".into()),
+            ca_cert: Some("ca".into()),
+            verify_server: false,
+            sni_override: Some("sni.example".into()),
+            cipher_list: Some("TLS13_AES_128_GCM_SHA256".into()),
+            disable_session_resumption: true,
+        }),
+        target_bytes: Some(9),
+        tracked_response_headers: vec!["X-Cache".into()],
+        md5_check_enabled: true,
+        response_signal_headers: vec![ResponseSignalConfig {
+            header: "X-Load".into(),
+            signal_name: Some("load".into()),
+            aggregation: SignalAggregation::Max,
+        }],
+        event_log: Some(EventLogOutput {
+            output_dir: "events".into(),
+            sample_rate: 0.5,
+        }),
+        ..Default::default()
+    };
+    let read = read("all_fields", &start["all_fields"]);
+    assert_eq!(to_json(&read), to_json(&expected));
+}
+
+#[test]
+fn rates_and_protocols_of_0_1_36_keep_their_values() {
+    let (stored, start) = written_by_0_1_36();
+    let test = |name: &str| to_json(&read(name, &stored[name]["spec"]));
+
+    let tcp = test("tcp");
+    let steps = json!([[{"secs": 0, "nanos": 0}, 10.0], [{"secs": 90, "nanos": 0}, 20.0]]);
+    assert_eq!(tcp["rate"], json!({"Step": {"steps": steps}}));
+    assert_eq!(tcp["scheduler"], json!({"Poisson": {"seed": 42}}));
+    assert_eq!(tcp["connections"]["connection_policy"], "AlwaysNew");
+    assert_eq!(tcp["protocol"]["mode"], "rr");
+    let sizes = json!({"type": "Normal", "params": {"mean": 100.0, "stddev": 5.0}});
+    assert_eq!(tcp["protocol"]["response_size"], sizes);
+    assert_eq!(test("tcp_echo")["protocol"]["framing"], "length-prefix:4");
+    assert_eq!(test("udp")["protocol"]["payload_hex"], "00ff");
+    assert_eq!(test("redis")["protocol"]["args"], json!(["k", "v"]));
+    assert_eq!(test("wasm")["plugin"]["source"], "AGFzbf8=");
+
+    let dns = test("dns");
+    assert_eq!(dns["protocol"]["domains"], "a.example,b.example");
+    let rate = &dns["rate"]["Adaptive"];
+    let old = &stored["dns"]["spec"]["rate"];
+    let warmup = json!({"rps": 20.0, "duration": {"secs": 2, "nanos": 500_000_000}});
+    assert_eq!(rate["warmup"], warmup);
+    assert_eq!(rate["initial_rps"], 15.0);
+    // Nobody could choose a floor in this form, and null would mean none.
+    assert_eq!(rate.get("floor"), None);
+    let constraints = rate["constraints"].as_array().unwrap();
+    assert_eq!(
+        constraints.len(),
+        old["constraints"].as_array().unwrap().len()
+    );
+    for (new, old) in constraints
+        .iter()
+        .zip(old["constraints"].as_array().unwrap())
+    {
+        for (field, value) in old.as_object().unwrap() {
+            match field.as_str() {
+                "tracking_gain" => assert_eq!(new.get(field), None),
+                "gains" => {}
+                _ => assert_eq!(new[field], *value, "{field} of {old}"),
+            }
+        }
+    }
+    let gains = |id: &str| {
+        let constraint = constraints.iter().find(|c| c["id"] == id).unwrap();
+        constraint["gains"].clone()
+    };
+    let auto = |secs: u64, nanos: u32, smoothing: f64| {
+        let duration = Duration::new(secs, nanos);
+        json!({"autotune_duration": duration, "smoothing": smoothing})
+    };
+    assert_eq!(gains("auto"), auto(4, 500_000_000, 0.2));
+    assert_eq!(gains("plain"), auto(3, 0, 0.3));
+    // 0.1.36 has ignored gains of one's own, and stored what it did instead.
+    assert_eq!(gains("manual"), auto(3, 0, 0.3));
+
+    let additive = read("additive", &start["additive"]).rate;
+    let increase = json!({"type": "Additive", "increment": 5.0});
+    assert_eq!(to_json(&additive)["Adaptive"]["increase"], increase);
+}
+
+#[test]
+fn what_development_versions_have_stored_can_be_read() {
+    let old = written_by_8caa32d();
+    let udp = to_json(&read("udp", &old["udp"]));
+    assert_eq!(
+        udp["protocol"]["loss_timeout"],
+        json!({"secs": 2, "nanos": 0})
+    );
+    assert_eq!(udp["connections"]["max_in_flight_per_core"], "unlimited");
+    assert_eq!(
+        udp["drain_timeout"],
+        json!({"secs": 1, "nanos": 500_000_000})
+    );
+    assert_eq!(udp["criteria"].as_array().unwrap().len(), 1);
+    let adaptive = to_json(&read("adaptive", &old["adaptive"]));
+    assert_eq!(adaptive["rate"]["Adaptive"]["floor"]["fraction"], 0.0);
+    assert_eq!(adaptive["body"], json!({"base64": "/w=="}));
+    assert_eq!(adaptive["connections"]["max_connections_per_core"], 7);
+    assert_eq!(adaptive["tls_client"]["client_key"], "[not stored]");
+}
+
+#[test]
+fn only_a_limit_that_was_chosen_is_kept() {
+    let (stored, start) = written_by_0_1_36();
+    for (old, name, value, expected) in [
+        (
+            &start["udp"],
+            "connections",
+            json!({"max_connections_per_core": 100}),
+            None,
+        ),
+        (
+            &start["tcp"],
+            "connections",
+            json!({"max_connections_per_core": 99}),
+            Some(99),
+        ),
+        (
+            &stored["tcp"]["spec"],
+            "max_connections",
+            json!(100),
+            Some(100),
+        ),
+    ] {
+        let mut old = old.clone();
+        old[name] = value;
+        let limit = read(name, &old).connections.max_connections_per_core;
+        assert_eq!(limit, expected);
+    }
+}
+
+#[test]
+fn what_fits_in_no_format_is_not_called_old() {
+    let (stored, start) = written_by_0_1_36();
+    let (stored, start) = (&stored["http"]["spec"], &start["http"]);
+    for old in [stored, start] {
+        assert!(explain_test(old).is_some());
+        for (path, value) in [
+            ("max_request", json!(1)),
+            ("targets", Value::Null),
+            ("duration", Value::Null),
+            ("rate", json!({"type": "Static"})),
+            ("rate", json!({"Static": {"rps": 1.0, "rsp": 1.0}})),
+            (
+                "rate",
+                json!({"Static": {"rps": 1.0}, "Step": {"steps": []}}),
+            ),
+            ("rate", json!(5)),
+            ("duration", json!("5 parsecs")),
+            ("duration", json!(true)),
+            ("num_cores", json!("three")),
+            ("protocol", json!({"type": "Tcp", "mod": "rr"})),
+            ("connections", json!({"max_connection": 1})),
+            ("connections", json!(5)),
+        ] {
+            let mut wrong = old.clone();
+            wrong[path] = value.clone();
+            assert_eq!(explain_test(&wrong), None, "{path}: {value}");
+        }
+    }
+    let mut both = start.clone();
+    both["timeout"] = "5s".into();
+    assert_eq!(explain_test(&both), None);
+    for other in [json!([]), json!(null), json!("text"), json!({})] {
+        assert_eq!(explain_test(&other), None);
+        assert_eq!(explain_rate(&other), None);
+    }
+}
+
+/// Also if they are encoded in another way.
+fn assert_not_in(explanation: &str) {
+    let hex: String = MARKER.bytes().map(|b| format!("{b:02x}")).collect();
+    let numbers: Vec<_> = MARKER.bytes().map(|b| b.to_string()).collect();
+    // The base64 of the marker, without the part that depends on its neighbours.
+    for encoded in [MARKER, &hex, &numbers.join(","), "YzJWamNtV"] {
+        assert!(!explanation.contains(encoded), "{encoded}: {explanation}");
+    }
+}
+
+#[test]
+fn an_explanation_never_repeats_what_may_be_secret() {
+    let bytes = || json!(MARKER.as_bytes());
+    let hex: String = MARKER.bytes().map(|b| format!("{b:02x}")).collect();
+    let url = |scheme: &str| format!("{scheme}://me:{MARKER}@a.example/");
+    let secrets = [
+        (
+            "headers",
+            json!([["X-A", "public"], ["Authorization", MARKER]]),
+        ),
+        ("body", json!(MARKER)),
+        ("body", json!({"base64": "YzJWamNtVjA="})),
+        ("plugin", json!({"plugin_type": "Lua", "source": bytes()})),
+        (
+            "plugin",
+            json!({"plugin_type": "Wasm", "source": "YzJWamNtVjA="}),
+        ),
+        (
+            "protocol",
+            json!({"type": "Redis", "password": MARKER, "command": "PING", "args": []}),
+        ),
+        (
+            "protocol",
+            json!({"type": "Redis", "command": "AUTH", "args": ["me", MARKER]}),
+        ),
+        (
+            "protocol",
+            json!({"type": "Udp", "payload_hex": hex, "expect_response": true}),
+        ),
+        (
+            "protocol",
+            json!({"type": "Tcp", "mode": "echo", "payload_hex": hex, "framing": "raw",
+            "request_size": {"type": "Fixed", "params": 0},
+            "response_size": {"type": "Fixed", "params": 0}}),
+        ),
+        ("tls_client", json!({"client_key": MARKER})),
+        ("tls_client", json!({"client_cert": MARKER})),
+        ("tls_client", json!({"ca_cert": MARKER})),
+        ("targets", json!(["http://b.example/", url("http")])),
+        (
+            "targets",
+            json!([format!("http://a.example/?key={MARKER}")]),
+        ),
+        ("external_metrics_url", json!(url("http"))),
+        (
+            "external_metrics_url",
+            json!(format!("http://a.example/?key={MARKER}")),
+        ),
+    ];
+    let (stored, start) = written_by_0_1_36();
+    for old in [&stored["http"]["spec"], &start["http"]] {
+        let mut all = old.clone();
+        for (field, value) in &secrets {
+            let mut test = old.clone();
+            test[*field] = value.clone();
+            all[*field] = value.clone();
+            let explanation = explain_test(&test).unwrap_or_else(|| panic!("{field}: {value}"));
+            assert_not_in(&explanation);
+            let (advice, _) = explanation.split_once("current format:").unwrap();
+            let name = field.trim_end_matches("_url");
+            assert!(advice.contains(name), "{field}: {explanation}");
+        }
+        assert_not_in(&explain_test(&all).unwrap());
+    }
+
+    // Nothing is said about JSON that does not fit, where the value may be the
+    // reason.
+    let mut wrong = stored["http"]["spec"].clone();
+    wrong[MARKER] = 1.into();
+    assert_eq!(explain_test(&wrong), None);
+}
+
+/// Put the original values back in the place of placeholders.
+fn fill_in(shown: &mut Value, original: &Value) {
+    match shown {
+        Value::String(text) if text == "[fill in]" => *shown = original.clone(),
+        Value::Array(items) if *items == ["[fill in]"] => *shown = original.clone(),
+        Value::Array(items) => {
+            let pairs = items.iter_mut().zip(original.as_array().unwrap());
+            pairs.for_each(|(shown, original)| fill_in(shown, original));
+        }
+        Value::Object(fields) => {
+            let pairs = fields.iter_mut().map(|(name, v)| (v, &original[name]));
+            pairs.for_each(|(shown, original)| fill_in(shown, original));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn an_explanation_shows_the_same_test() {
+    for (name, old) in all() {
+        let explanation = explain_test(&old).unwrap_or_else(|| panic!("{name}"));
+        let (_, shown) = explanation.split_once("current format: ").unwrap();
+        let mut shown: Value = serde_json::from_str(shown).unwrap();
+        let original = to_json(&read(&name, &old));
+        fill_in(&mut shown, &original);
+        let shown: TestConfig = serde_json::from_value(shown).unwrap();
+        assert_eq!(to_json(&shown), original, "{name}");
+    }
+    for (name, old) in all() {
+        let old = &old["rate"];
+        let explanation = explain_rate(old).unwrap_or_else(|| panic!("{name}"));
+        let (_, shown) = explanation.split_once("current format: ").unwrap();
+        let shown: RateConfig = serde_json::from_str(shown).unwrap();
+        assert_eq!(to_json(&shown), to_json(&read_rate(old).unwrap()), "{name}");
+    }
+}

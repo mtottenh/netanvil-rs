@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::criteria::Criterion;
 use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
+use crate::kinds::{PluginType, Protocol};
 use crate::parse::ParseError;
+use crate::signal::MetricsSource;
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 fn default_true() -> bool {
@@ -54,13 +57,10 @@ pub struct TestConfig {
     /// Default: 400 (all 4xx and 5xx are errors). Other protocols have no such
     /// codes and accept no other value than these two.
     pub error_status_threshold: u16,
-    /// Optional URL to poll for external metrics (JSON object).
-    /// Used with PID `TargetMetric::External` to control rate based on
-    /// server-reported metrics (e.g. proxy load, queue depth).
-    pub external_metrics_url: Option<String>,
-    /// JSON field name to extract from the external metrics response.
-    /// E.g. "load" extracts the numeric value from `{"load": 82.5}`.
-    pub external_metrics_field: Option<String>,
+    /// Where to ask for a number that the rate can depend on, for example the
+    /// load of the target.
+    #[serde(default)]
+    pub external_metrics: Option<MetricsSource>,
     /// Optional bandwidth limit in bits per second for modem speed simulation.
     /// When set, the HTTP executor throttles TCP reads to this rate and tunes
     /// per-socket receive buffers to create real TCP-level backpressure.
@@ -430,60 +430,6 @@ impl Default for RedisProtocolConfig {
     }
 }
 
-/// The protocol a test speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Protocol {
-    Http,
-    Tcp,
-    Udp,
-    Dns,
-    Redis,
-}
-
-impl Protocol {
-    /// Lowercase name, which is also the URL scheme for socket protocols.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-            Self::Dns => "dns",
-            Self::Redis => "redis",
-        }
-    }
-
-    /// The request timeout if the user does not choose one.
-    ///
-    /// Datagrams get lost, and nothing but the timeout tells: a request whose
-    /// reply will never come is outstanding until then. So UDP and DNS have a
-    /// shorter one. Five seconds is also what DNS resolvers wait.
-    pub fn default_request_timeout(self) -> Duration {
-        Duration::from_secs(match self {
-            Self::Udp | Self::Dns => 5,
-            Self::Http | Self::Tcp | Self::Redis => 30,
-        })
-    }
-
-    /// The protocol implied by a target's scheme. Anything without one of the
-    /// socket schemes is treated as HTTP and left for validation to judge.
-    pub fn from_target(target: &str) -> Self {
-        [Self::Tcp, Self::Udp, Self::Dns, Self::Redis]
-            .into_iter()
-            .find(|p| {
-                target
-                    .strip_prefix(p.name())
-                    .is_some_and(|rest| rest.starts_with("://"))
-            })
-            .unwrap_or(Self::Http)
-    }
-}
-
-impl std::fmt::Display for Protocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 /// Plugin configuration embedded in TestConfig.
 ///
 /// Carries the plugin type and source code/binary so it can be serialized
@@ -530,6 +476,12 @@ impl Default for PluginLimits {
 }
 
 impl PluginLimits {
+    // What can be asked for. The upper bounds matter because an agent runs
+    // whatever is submitted to it.
+    pub const LOAD_TIMEOUT_MS: RangeInclusive<u64> = 1..=60_000;
+    pub const CALL_TIMEOUT_MS: RangeInclusive<u64> = 1..=10_000;
+    pub const MEMORY_MB: RangeInclusive<u32> = 16..=2048;
+
     pub fn load_timeout(&self) -> Duration {
         Duration::from_millis(self.load_timeout_ms)
     }
@@ -554,22 +506,6 @@ impl PluginLimits {
     pub fn request_bytes(&self) -> usize {
         self.memory_bytes() / 8
     }
-}
-
-/// Available plugin runtime types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PluginType {
-    /// Lua script that runs once and describes the requests; native Rust
-    /// generates them. HTTP only.
-    Hybrid,
-    /// Lua per-request generator.
-    Lua,
-    /// WASM module per-request generator.
-    Wasm,
-    /// Rhai per-request generator.
-    Rhai,
-    /// V8 JavaScript per-request generator. Requires the `v8` feature flag.
-    Js,
 }
 
 /// HTTP version to use for load traffic connections.
@@ -605,6 +541,8 @@ impl TestConfig {
 }
 
 impl RateConfig {
+    pub const DEFAULT_RPS: f64 = 100.0;
+
     /// The rate a test starts at.
     pub fn initial_rps(&self) -> f64 {
         match self {
@@ -638,23 +576,34 @@ impl TestConfig {
     /// Limit on a whole request: what was configured, or else the default of the
     /// protocol.
     pub fn request_timeout(&self) -> Duration {
-        let default = || self.protocol_kind().default_request_timeout();
+        let default = || self.protocol_kind().facts().default_request_timeout;
         self.connections.request_timeout.unwrap_or_else(default)
     }
+
+    /// Limit on connections per core and target, 0 if there is none: what was
+    /// configured, or else the default of the protocol.
+    pub fn max_connections(&self) -> usize {
+        let default = self.protocol_kind().facts().default_max_connections;
+        let configured = self.connections.max_connections_per_core;
+        configured.or(default).unwrap_or(0)
+    }
+
+    /// The longest that is waited for in-flight requests by default.
+    pub const MAX_DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// How long workers wait for in-flight requests at the end of the test.
     ///
     /// By default just over the request timeout, so that every request gets
-    /// its outcome, but at most 10 seconds.
+    /// its outcome, but at most
+    /// [`MAX_DEFAULT_DRAIN_TIMEOUT`](Self::MAX_DEFAULT_DRAIN_TIMEOUT).
     pub fn effective_drain_timeout(&self) -> Duration {
         const MARGIN: Duration = Duration::from_millis(250);
-        const MAX_DEFAULT: Duration = Duration::from_secs(10);
         if !self.graceful_shutdown {
             return Duration::ZERO;
         }
         let default = self.request_timeout().saturating_add(MARGIN);
         self.drain_timeout
-            .unwrap_or(default.min(MAX_DEFAULT))
+            .unwrap_or(default.min(Self::MAX_DEFAULT_DRAIN_TIMEOUT))
             // Keeps deadline arithmetic from overflowing if nobody has validated it.
             .min(crate::validation::MAX_DURATION)
     }
@@ -666,7 +615,9 @@ impl Default for TestConfig {
             targets: vec!["http://localhost:8080".to_string()],
             method: "GET".to_string(),
             duration: Duration::from_secs(10),
-            rate: RateConfig::Static { rps: 100.0 },
+            rate: RateConfig::Static {
+                rps: RateConfig::DEFAULT_RPS,
+            },
             scheduler: SchedulerConfig::default(),
             headers: Vec::new(),
             body: None,
@@ -674,8 +625,7 @@ impl Default for TestConfig {
             connections: ConnectionConfig::default(),
             control_interval: POLICY_TICK,
             error_status_threshold: 400,
-            external_metrics_url: None,
-            external_metrics_field: None,
+            external_metrics: None,
             bandwidth_limit_bps: None,
             warmup_duration: None,
             max_requests: None,
@@ -785,10 +735,9 @@ pub enum TargetMetric {
 pub struct ConnectionConfig {
     /// Maximum concurrent connections per core and target. Requests beyond it
     /// wait for a connection, and the wait is part of their latency.
-    /// `Some(0)` = unlimited. By default HTTP is not limited, so that a slow
-    /// target cannot hold back the load; TCP and Redis are limited to 100.
-    /// For these two, all targets together are also limited to the core's
-    /// share of half the open files limit.
+    /// `Some(0)` = unlimited. `None` is the default of the protocol, see
+    /// [`TestConfig::max_connections`]. For TCP and Redis, all targets together
+    /// are also limited to the core's share of half the open files limit.
     #[serde(default)]
     pub max_connections_per_core: Option<usize>,
     /// Limit on opening an HTTP connection: name resolution, TCP connect and
@@ -827,8 +776,8 @@ pub enum InFlightCap {
 }
 
 impl InFlightCap {
-    const AUTO_MIN: usize = 1024;
-    const AUTO_MAX: usize = 4_096;
+    /// Between these is what [`Auto`](Self::Auto) allows.
+    pub const AUTO: RangeInclusive<usize> = 1024..=4096;
 
     /// The limit for one core, or `None` for unlimited.
     ///
@@ -842,10 +791,10 @@ impl InFlightCap {
         match self {
             Self::Unlimited => None,
             Self::Limit(n) => Some(n.get()),
-            Self::Auto => Some(rate_ceiling.map_or(Self::AUTO_MAX, |rps| {
+            Self::Auto => Some(rate_ceiling.map_or(*Self::AUTO.end(), |rps| {
                 let worst_case = rps * request_timeout.as_secs_f64() / num_cores.max(1) as f64;
                 // Saturating cast: huge values become usize::MAX, NaN becomes 0.
-                (worst_case.ceil() as usize).clamp(Self::AUTO_MIN, Self::AUTO_MAX)
+                (worst_case.ceil() as usize).clamp(*Self::AUTO.start(), *Self::AUTO.end())
             })),
         }
     }
@@ -1259,14 +1208,6 @@ fn default_persistence() -> u32 {
     1
 }
 
-fn default_autotune_duration() -> Duration {
-    Duration::from_secs(3)
-}
-
-fn default_smoothing() -> f64 {
-    0.3
-}
-
 /// Reference to a metric source — either a built-in internal metric or an
 /// external signal endpoint.
 ///
@@ -1474,8 +1415,12 @@ pub struct BaselineMultiplier {
     pub baseline_floor_ms: f64,
 }
 
+impl BaselineMultiplier {
+    pub const DEFAULT_FLOOR_MS: f64 = 4.0;
+}
+
 fn default_baseline_floor_ms() -> f64 {
-    4.0
+    BaselineMultiplier::DEFAULT_FLOOR_MS
 }
 
 /// Configuration for a setpoint-tracking (PID) constraint.
@@ -1541,6 +1486,11 @@ pub enum GainsConfig {
     },
 }
 
+impl GainsConfig {
+    pub const DEFAULT_AUTOTUNE_DURATION: Duration = Duration::from_secs(3);
+    pub const DEFAULT_SMOOTHING: f64 = 0.3;
+}
+
 /// Flat wire form of [`GainsConfig`]. Decoding the union of all fields first
 /// is what lets a wrong or mixed field be reported instead of being dropped.
 #[derive(Deserialize)]
@@ -1571,8 +1521,8 @@ impl TryFrom<RawGains> for GainsConfig {
             (false, _) => Ok(GainsConfig::Auto {
                 autotune_duration: raw
                     .autotune_duration
-                    .unwrap_or_else(default_autotune_duration),
-                smoothing: raw.smoothing.unwrap_or_else(default_smoothing),
+                    .unwrap_or(GainsConfig::DEFAULT_AUTOTUNE_DURATION),
+                smoothing: raw.smoothing.unwrap_or(GainsConfig::DEFAULT_SMOOTHING),
             }),
         }
     }
@@ -1581,8 +1531,8 @@ impl TryFrom<RawGains> for GainsConfig {
 impl Default for GainsConfig {
     fn default() -> Self {
         GainsConfig::Auto {
-            autotune_duration: default_autotune_duration(),
-            smoothing: default_smoothing(),
+            autotune_duration: Self::DEFAULT_AUTOTUNE_DURATION,
+            smoothing: Self::DEFAULT_SMOOTHING,
         }
     }
 }

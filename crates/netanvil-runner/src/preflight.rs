@@ -120,7 +120,9 @@ impl Needs<'_> {
             (Protocol::Http, HttpVersion::Http2 | HttpVersion::Http2c) => 0.0,
             (Protocol::Http, _) => allowed * targets as f64,
             // These count by address, and stay below the limit on open files.
-            _ => allowed.min(self.pool.1 as f64 * workers),
+            (Protocol::Tcp | Protocol::Udp | Protocol::Dns | Protocol::Redis, _) => {
+                allowed.min(self.pool.1 as f64 * workers)
+            }
         };
         allowed.min(self.concurrency() * share)
     }

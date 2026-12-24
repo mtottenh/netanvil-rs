@@ -543,7 +543,7 @@ fn a_test_cannot_choose_files_of_a_leader() {
         assert_eq!(status, 400, "{answer}");
         // What is refused is the file or the URL, not anything else.
         let error = answer["error"].as_str().unwrap();
-        let names = ["control_trace", "external_metrics_url"];
+        let names = ["control_trace", "external metrics"];
         assert!(names.iter().any(|name| error.contains(name)), "{error}");
         assert!(!error.contains("no effect"), "{error}");
         true

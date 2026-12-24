@@ -11,6 +11,7 @@ use netanvil_core::{
 };
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
 use netanvil_plugin::PluginSpec;
+use netanvil_types::kinds::is_encrypted;
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
@@ -23,9 +24,6 @@ use crate::preflight;
 use crate::servers::Destinations;
 use crate::watch::Watch;
 use crate::Hooks;
-
-/// Limit per core and target for TCP and Redis when none is configured.
-const DEFAULT_MAX_CONNECTIONS: usize = 100;
 
 type Start = Box<dyn FnOnce(Hooks, LayoutCallback) -> Result<TestResult> + Send>;
 
@@ -81,15 +79,10 @@ pub fn prepare_on(
     load: PlannedLoad,
 ) -> Result<PreparedTest> {
     config.validate()?;
-    if let (Some(url), Some(field)) = (&config.external_metrics_url, &config.external_metrics_field)
-    {
+    if let Some(source) = &config.external_metrics {
         // Not part of the validation, as a leader does the polling itself and
         // can do more.
-        netanvil_core::signal::HttpSignalPoller::new(url, field).map_err(|e| {
-            invalid(format!(
-                "external_metrics_url (--external-metrics-url): {e}"
-            ))
-        })?;
+        source.url_for_node()?;
     }
     tracing::debug!(
         protocol = %config.protocol_kind(),
@@ -240,9 +233,8 @@ fn workers(config: &TestConfig) -> usize {
 
 /// Connections per core: to each target, and in total.
 pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
-    let per_target = config.connections.max_connections_per_core;
     (
-        per_target.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+        config.max_connections(),
         netanvil_net::connection_budget(workers(config)),
     )
 }
@@ -316,7 +308,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
     let executors = HttpExecutorFactory::new(HttpConfig {
         request_timeout: config.request_timeout(),
         connect_timeout: connections.connect_timeout,
-        max_connections: connections.max_connections_per_core.unwrap_or(0),
+        max_connections: config.max_connections(),
         connection_policy: connections.connection_policy.clone(),
         dns_mode: connections.dns_mode.clone(),
         http_version: config.http_version,
@@ -326,10 +318,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
     });
     // A plugin may request https:// URLs that are not among the targets. If
     // the system has no trusted roots, only those requests fail.
-    let uses_tls = config.targets.iter().any(|t| {
-        t.get(..8)
-            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-    });
+    let uses_tls = config.targets.iter().any(|t| is_encrypted(t));
     if uses_tls || config.tls_client.is_some() {
         executors
             .require_tls()

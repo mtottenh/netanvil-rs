@@ -11,7 +11,8 @@ use std::time::SystemTime;
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::Token;
 use netanvil_types::{
-    ControllerView, HoldCommand, NetAnvilError, SubmissionPolicy, TestConfig, TlsConfig,
+    ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
+    TlsConfig,
 };
 
 use crate::client::HttpNodeClient;
@@ -44,6 +45,9 @@ struct QueueInner {
     unstored: Vec<Finished>,
     store: ResultStore,
     next_number: u64,
+    /// Tests that somebody has cancelled twice. An agent that could not be told
+    /// may still be waiting for the last requests of one.
+    unwanted: Vec<String>,
     /// No more tests are started.
     closing: bool,
 }
@@ -83,6 +87,8 @@ struct RunningTest {
     commands: flume::Sender<LeaderCommand>,
     /// It generates no more load, or was cancelled. Changes come too late.
     is_ending: Arc<AtomicBool>,
+    /// A client has cancelled it, before the end of its load or after.
+    was_cancelled: bool,
 }
 
 /// Why a command was not passed on.
@@ -102,10 +108,8 @@ pub struct QueueConfig {
     pub token: Option<Token>,
     /// Send private keys for targets to the agents even without TLS.
     pub allow_unencrypted_target_key: bool,
-    /// External metrics URL for tests that do not have their own.
-    pub external_metrics_url: Option<String>,
-    /// External metrics field name for the same tests.
-    pub external_metrics_field: Option<String>,
+    /// External metrics for tests that do not have their own.
+    pub external_metrics: Option<MetricsSource>,
     /// Shared agent list, updated while tests run.
     pub agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// Leader Prometheus metrics state (updated by progress callback).
@@ -176,6 +180,7 @@ impl TestQueue {
                 running: None,
                 unstored,
                 next_number: store.next_number(),
+                unwanted: Vec::new(),
                 closing: false,
                 store,
             })),
@@ -352,9 +357,11 @@ impl TestQueue {
         answer.recv_async().await.map_err(|_| NotSent::Ending)
     }
 
-    /// Cancel a queued or running test.
+    /// Cancel a queued or running test. One whose load has ended by itself is not
+    /// cancelled by the first call, as the client could not know that. The second
+    /// call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId) -> CancelResult {
-        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *self.inner.lock().unwrap();
         let position = inner.pending.iter().position(|e| e.info.id == *id);
         if let Some(entry) = position.and_then(|p| inner.pending.remove(p)) {
             return match inner.finish(entry, TestStatus::Cancelled, None, None) {
@@ -362,10 +369,21 @@ impl TestQueue {
                 _ => CancelResult::Cancelled,
             };
         }
-        if let Some(running) = inner.running(id) {
-            running.is_ending.store(true, Ordering::Relaxed);
-            let _ = running.commands.send(LeaderCommand::Cancel);
-            return CancelResult::Stopping;
+        let running = inner.running.as_mut();
+        if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
+            let is_second = std::mem::replace(&mut running.was_cancelled, true);
+            if is_second && !inner.unwanted.contains(&id.0) {
+                inner.unwanted.push(id.0.clone());
+            }
+            let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
+            let _ = running.commands.send(match is_second {
+                true => LeaderCommand::CancelNow,
+                false => LeaderCommand::Cancel,
+            });
+            return match was_ending && !is_second {
+                true => CancelResult::OnlyWaiting,
+                false => CancelResult::Stopping,
+            };
         }
         match inner.info(id) {
             Some(info) => CancelResult::AlreadyDone(info.status),
@@ -373,8 +391,8 @@ impl TestQueue {
         }
     }
 
-    /// Let the scheduler end: the running test is cancelled, and those in the
-    /// queue remain for the next leader.
+    /// Let the scheduler end: the running test is cancelled, unless it only waits
+    /// for its last requests, and those in the queue remain for the next leader.
     pub fn shut_down(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.closing = true;
@@ -445,18 +463,12 @@ impl TestQueue {
             }
             Err(e) => return self.fail_first(&id, e),
         };
-        let url = own.external_metrics_url.as_deref();
-        let (url, field) = match url {
-            Some(_) => (url, own.external_metrics_field.as_deref()),
-            None => (
-                config.external_metrics_url.as_deref(),
-                config.external_metrics_field.as_deref(),
-            ),
-        };
-        if let Some(poller) = HttpSignalPoller::from_config(url, field) {
-            coordinator.set_signal_source(poller.into_source());
+        let metrics = own.external_metrics.or(config.external_metrics.clone());
+        if let Some(source) = metrics {
+            coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
         coordinator.set_agents(config.agents.clone());
+        coordinator.set_unwanted(self.inner.lock().unwrap().unwanted.clone());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
         coordinator.on_progress(move |update| {
@@ -491,6 +503,7 @@ impl TestQueue {
                 progress,
                 commands: coordinator.commands(),
                 is_ending,
+                was_cancelled: false,
             });
         }
         let outcome = coordinator.run().await;
@@ -672,6 +685,9 @@ pub enum CancelResult {
     NotForGood(String),
     /// Test is running; stop signal sent (will complete shortly).
     Stopping,
+    /// The test generates no more load and only waits for its last requests. It
+    /// ends as if nobody had tried to cancel it, unless that is repeated.
+    OnlyWaiting,
     /// Test has already ended, like this.
     AlreadyDone(TestStatus),
     /// No test with this ID.

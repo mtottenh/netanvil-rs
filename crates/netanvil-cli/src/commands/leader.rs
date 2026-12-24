@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 
 use netanvil_distributed::{
-    LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
+    CancelResult, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
 use netanvil_serve::Token;
 use netanvil_types::{TestConfig, TestSpec, TlsConfig};
@@ -79,8 +79,7 @@ pub fn run(
         token,
         allow_unencrypted_target_key,
         // The test has its own.
-        external_metrics_url: None,
-        external_metrics_field: None,
+        external_metrics: None,
         agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: leader_metrics.clone(),
     };
@@ -137,12 +136,19 @@ pub fn run(
         // The test then ends like any other, with a result.
         let interrupted = async {
             signals.next().await;
-            interrupted_once.set(true);
-            tracing::warn!(
-                "stopping the agents; to leave at once, interrupt this again: the agents then \
-                 stop when they notice that this leader is gone"
-            );
-            cancelled_queue.cancel(&cancelled_id);
+            match cancelled_queue.cancel(&cancelled_id) {
+                CancelResult::OnlyWaiting => tracing::warn!(
+                    "the test is over, waiting for its last requests; to leave at once without a \
+                     result, interrupt this again"
+                ),
+                _ => {
+                    interrupted_once.set(true);
+                    tracing::warn!(
+                        "stopping the agents; to leave at once, interrupt this again: the agents \
+                         then stop when they notice that this leader is gone"
+                    );
+                }
+            }
             signals.next().await;
         };
 

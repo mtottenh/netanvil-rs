@@ -3,7 +3,7 @@
 use std::io;
 
 /// Upper bound for [`socket_budget`].
-const MAX_SOCKETS: usize = 4096;
+pub const MAX_SOCKETS: usize = 4096;
 
 /// How many connections each of `workers` I/O workers may hold open: half of
 /// the file descriptors this process may use, divided by the workers. The

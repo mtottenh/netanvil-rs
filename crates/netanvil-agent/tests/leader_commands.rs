@@ -500,6 +500,22 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     await_idle();
     assert!(agent.result("t").result.unwrap().abandoned_requests > 0);
 
+    // The leader can ask for it, and whether that arrives twice does not matter.
+    assert_eq!(agent.prepare("now", LONG, &test), None);
+    agent.await_phase("now", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "now", 1, 20.0), None);
+    std::thread::sleep(Duration::from_millis(500));
+    let now = StopRequest {
+        test: test_ref("now"),
+        now: true,
+    };
+    for _ in 0..2 {
+        assert_eq!(agent.command("stop", &now), None);
+    }
+    let outcome = agent.result("now");
+    assert_eq!(outcome.error, None);
+    assert!(outcome.result.unwrap().abandoned_requests > 0);
+
     // One that was started by hand.
     let (status, body) = agent.send("POST", "/test/start", &test);
     assert_eq!(status, 200, "{body}");

@@ -15,6 +15,9 @@ mod rate_args;
 mod target_args;
 mod test_args;
 
+use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
+use netanvil_types::parse::format_duration;
+use netanvil_types::{MetricsSource, PluginLimits};
 use output::{Failure, OutputFormat, USAGE};
 use parsing::parse_duration;
 
@@ -85,18 +88,17 @@ enum Commands {
         #[arg(long)]
         allow_js_plugins: bool,
 
-        /// Most memory in MiB that a test may allow each instance of its plugin
-        /// (one per core). Default: half of the memory divided by the number
-        /// of cores, at least 128 and at most 2048.
-        #[arg(long, value_name = "MIB")]
+        #[arg(long, value_name = "MIB", help = help_for_max_plugin_memory())]
         max_plugin_memory: Option<u32>,
 
         /// Longest --plugin-load-timeout that a test may ask for
-        #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        #[arg(default_value = format_duration(MAX_PLUGIN_LOAD_TIMEOUT))]
         max_plugin_load_timeout: Duration,
 
         /// Longest --plugin-call-timeout that a test may ask for
-        #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = parse_duration)]
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        #[arg(default_value = format_duration(MAX_PLUGIN_CALL_TIMEOUT))]
         max_plugin_call_timeout: Duration,
 
         /// Plain HTTP port for Prometheus metrics scraping, on all interfaces.
@@ -215,8 +217,20 @@ enum Commands {
     Certs(commands::certs::Args),
 }
 
+fn help_for_max_plugin_memory() -> String {
+    let (least, most) = (
+        PluginLimits::default().memory_mb,
+        PluginLimits::MEMORY_MB.end(),
+    );
+    format!(
+        "Most memory in MiB that a test may allow each instance of its plugin (one per core) \
+         [default: half of the memory divided by the number of cores, at least {least} and at \
+         most {most}]"
+    )
+}
+
 fn metrics_url(url: &str) -> Result<String, String> {
-    netanvil_types::check_metrics_url(url).map(|()| url.into())
+    MetricsSource::check_url(url).map(|()| url.into())
 }
 
 /// One of `--workers`. A mistake would otherwise show when a test begins.
@@ -398,6 +412,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             external_metrics_url,
             external_metrics_field,
         } => {
+            let external_metrics =
+                MetricsSource::from_options(external_metrics_url, external_metrics_field)
+                    .map_err(Failure::usage)?;
             commands::leader_server::run(
                 listen,
                 workers,
@@ -409,8 +426,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 access,
                 exposure,
                 no_submitted_metrics_url,
-                external_metrics_url,
-                external_metrics_field,
+                external_metrics,
             )?;
             Ok(ExitCode::SUCCESS)
         }

@@ -11,5 +11,5 @@ pub mod server;
 pub mod state;
 
 pub use netanvil_proto::MetricsView;
-pub use server::{route_list, ControlServer};
+pub use server::{route_list, ControlServer, TestSide};
 pub use state::SharedState;

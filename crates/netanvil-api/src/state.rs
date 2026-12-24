@@ -73,7 +73,7 @@ impl SharedState {
     }
 
     /// The test sends no more requests.
-    pub fn set_ending(&self) {
+    pub(crate) fn set_ending(&self) {
         self.inner.lock().unwrap().is_ending = true;
     }
 

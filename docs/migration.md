@@ -237,6 +237,8 @@ These no longer compile:
 - How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.
+- `ControlServer::new` makes the channel for commands itself, and also returns a
+  `TestSide`: what the test has to be given. The test has to call its `on_drain`.
 - `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
   is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
   `netanvil_api::control`.

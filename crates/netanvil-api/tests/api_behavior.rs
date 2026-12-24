@@ -8,10 +8,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use netanvil_api::{ControlServer, SharedState};
+use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, HoldCommand, RateConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, HoldCommand, RateConfig, RequestExecutor, TestConfig};
 
 // ---------------------------------------------------------------------------
 // Test HTTP server (target for load test)
@@ -107,15 +107,8 @@ fn with_api_test(
     verify: impl FnOnce(&str) + Send + 'static,
 ) {
     let shared_state = SharedState::new();
-    let (ext_cmd_tx, ext_cmd_rx) = flume::unbounded();
-
-    let server = ControlServer::new(
-        "127.0.0.1:0",
-        Default::default(),
-        shared_state.clone(),
-        ext_cmd_tx,
-    )
-    .unwrap();
+    let access = Default::default();
+    let (server, test) = ControlServer::new("127.0.0.1:0", access, shared_state.clone()).unwrap();
     let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();
 
@@ -143,12 +136,28 @@ fn with_api_test(
     // As the CLI does.
     shared_state.set_test(&config);
     let progress_state = shared_state.clone();
-    let _ = http_test(config)
+    let _ = connected(http_test(config), test)
         .on_progress(move |update| progress_state.update_from_progress(update))
-        .external_commands(ext_cmd_rx)
         .run();
 
     verify_handle.join().unwrap();
+}
+
+/// As the runner does for the CLI.
+fn connected<E, F>(builder: GenericTestBuilder<E, F>, test: TestSide) -> GenericTestBuilder<E, F>
+where
+    E: RequestExecutor + 'static,
+    F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
+{
+    let TestSide {
+        commands,
+        on_drain,
+        pushed_signals,
+    } = test;
+    builder
+        .external_commands(commands)
+        .on_drain(on_drain)
+        .pushed_signal_source(pushed_signals)
 }
 
 /// A test with the built-in HTTP components.
@@ -241,10 +250,10 @@ fn put_rate_changes_target_rps() {
 
 #[test]
 fn a_second_stop_is_for_those_who_do_not_want_to_wait() {
-    let (api_addr, _, received) = server_alone();
+    let (api_addr, test) = server_alone();
     let stop = || {
         let _ = http_post(&api_addr, "/stop");
-        received.recv_timeout(Duration::from_secs(5)).unwrap()
+        test.commands.recv_timeout(Duration::from_secs(5)).unwrap()
     };
     assert!(matches!(stop(), WorkerCommand::Stop));
     assert!(matches!(stop(), WorkerCommand::StopNow));
@@ -284,24 +293,24 @@ fn request(addr: &str, method: &str, path: &str, body: &str) -> (u16, serde_json
     (status, serde_json::from_str(&body).unwrap())
 }
 
-/// A server whose test is played by whoever holds the receiver.
-fn server_alone() -> (String, SharedState, flume::Receiver<WorkerCommand>) {
-    let (commands, received) = flume::unbounded();
+/// A server whose test is played by whoever holds the other side.
+fn server_alone() -> (String, TestSide) {
     let (access, state) = (Default::default(), SharedState::new());
-    let server = ControlServer::new("127.0.0.1:0", access, state.clone(), commands).unwrap();
+    let (server, test) = ControlServer::new("127.0.0.1:0", access, state).unwrap();
     let addr = server.local_addr().unwrap().to_string();
     let _server_handle = server.spawn();
-    (addr, state, received)
+    (addr, test)
 }
 
 /// Such a command would have no effect.
 #[test]
 fn a_test_that_is_ending_takes_no_more_commands() {
-    let (addr, state, commands) = server_alone();
+    let (addr, test) = server_alone();
+    let (commands, mut pushed_signals) = (test.commands, test.pushed_signals);
     // Without waiting for the first numbers.
     let (status, answer) = request(&addr, "GET", "/status", "");
     assert_eq!((status, &answer["state"]), (200, &"running".into()));
-    state.set_ending();
+    (test.on_drain)();
     for (method, path, body) in FOR_RUNNING_TESTS {
         let (status, answer) = request(&addr, method, path, body);
         assert_eq!(status, 409, "{method} {path}: {answer}");
@@ -309,7 +318,7 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         assert!(answer["error"].as_str().unwrap().contains("ending"));
     }
     assert!(commands.is_empty());
-    assert!(state.pushed_signals().is_empty());
+    assert!(pushed_signals().is_empty());
     let (status, answer) = request(&addr, "GET", "/status", "");
     assert_eq!((status, &answer["state"]), (200, &"draining".into()));
 
@@ -325,7 +334,7 @@ fn a_test_that_is_ending_takes_no_more_commands() {
 
 #[test]
 fn a_test_that_was_stopped_takes_no_more_commands() {
-    let (addr, _, _commands) = server_alone();
+    let (addr, _test) = server_alone();
     assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
     for (method, path, body) in FOR_RUNNING_TESTS {
         let (status, answer) = request(&addr, method, path, body);
@@ -335,8 +344,8 @@ fn a_test_that_was_stopped_takes_no_more_commands() {
 
 #[test]
 fn a_test_that_is_gone_takes_no_more_commands() {
-    let (addr, _, commands) = server_alone();
-    drop(commands);
+    let (addr, test) = server_alone();
+    drop(test);
     for (method, path, body) in FOR_RUNNING_TESTS {
         let (status, answer) = request(&addr, method, path, body);
         assert_eq!(status, 409, "{method} {path}: {answer}");
@@ -347,13 +356,14 @@ fn a_test_that_is_gone_takes_no_more_commands() {
 /// The coordinator drops a question that it does not get to any more.
 #[test]
 fn a_question_without_an_answer_says_why() {
-    let (addr, state, commands) = server_alone();
+    let (addr, test) = server_alone();
     let ends = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let is_ending = ends.clone();
     std::thread::spawn(move || {
-        for command in commands {
+        let mut on_drain = Some(test.on_drain);
+        for command in test.commands {
             if is_ending.load(std::sync::atomic::Ordering::SeqCst) {
-                state.set_ending();
+                on_drain.take().unwrap()();
             }
             drop(command);
         }
@@ -371,13 +381,13 @@ fn a_question_without_an_answer_says_why() {
 /// Nor does a question wait that nobody will ever read.
 #[test]
 fn a_question_does_not_outlast_the_test() {
-    let (addr, state, commands) = server_alone();
+    let (addr, test) = server_alone();
     let end = std::thread::spawn(move || {
-        while commands.is_empty() {
+        while test.commands.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        state.set_ending();
-        commands
+        (test.on_drain)();
+        test.commands
     });
     let asked = Instant::now();
     let (status, answer) = request(&addr, "GET", "/controller", "");
@@ -389,7 +399,7 @@ fn a_question_does_not_outlast_the_test() {
 
 #[test]
 fn a_hold_can_be_released() {
-    let (addr, _, commands) = server_alone();
+    let (addr, TestSide { commands, .. }) = server_alone();
     assert_eq!(request(&addr, "PUT", "/hold", r#"{"rps": 7}"#).0, 200);
     let command = commands.try_recv();
     let held = matches!(command, Ok(WorkerCommand::Hold(HoldCommand::Hold(rps))) if rps == 7.0);
@@ -402,7 +412,7 @@ fn a_hold_can_be_released() {
 
 #[test]
 fn the_coordinator_gets_the_parameters_of_an_action() {
-    let (addr, _, commands) = server_alone();
+    let (addr, TestSide { commands, .. }) = server_alone();
     let coordinator = std::thread::spawn(move || {
         let command = commands.recv_timeout(Duration::from_secs(20)).unwrap();
         let WorkerCommand::ControllerUpdate {
@@ -431,15 +441,8 @@ fn the_coordinator_gets_the_parameters_of_an_action() {
 fn post_stop_terminates_test_early() {
     let target = start_target_server();
     let shared_state = SharedState::new();
-    let (ext_cmd_tx, ext_cmd_rx) = flume::unbounded();
-
-    let server = ControlServer::new(
-        "127.0.0.1:0",
-        Default::default(),
-        shared_state.clone(),
-        ext_cmd_tx,
-    )
-    .unwrap();
+    let access = Default::default();
+    let (server, test) = ControlServer::new("127.0.0.1:0", access, shared_state.clone()).unwrap();
     let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
     let _server_handle = server.spawn();
 
@@ -464,9 +467,8 @@ fn post_stop_terminates_test_early() {
 
     let progress_state = shared_state.clone();
     let start = std::time::Instant::now();
-    let result = http_test(config)
+    let result = connected(http_test(config), test)
         .on_progress(move |update| progress_state.update_from_progress(update))
-        .external_commands(ext_cmd_rx)
         .run()
         .unwrap();
 

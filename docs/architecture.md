@@ -913,8 +913,10 @@ refused for the same reason share one line per minute. Other connections that fa
 only in the log, at the level `debug`.
 
 A test also keeps who has cancelled it, and its first 100 changes, for as long as it is
-stored. All this is a record and not proof: it says whose key was used, and whoever can
-write to the files of the daemon can change it.
+stored. A leader daemon keeps `--max-results` finished tests. The next one to go is the
+oldest one of whoever has the most, so many tests of one person or program do not push
+out the results of those who have fewer. All this is a record and not proof: it says
+whose key was used, and whoever can write to the files of the daemon can change it.
 
 **Both directions.** A leader only sends a test to an address if the certificate there
 is valid for this address and has the mark of an agent, so nobody can pose as an agent

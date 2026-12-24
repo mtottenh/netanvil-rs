@@ -169,7 +169,8 @@ enum Commands {
         #[arg(long, default_value = "/opt/netanvil-rs/results")]
         results_dir: String,
 
-        /// Maximum number of completed test results to keep
+        /// How many tests to keep after their end. Beyond that, whoever has the most
+        /// loses the oldest one
         #[arg(long, default_value = "100")]
         max_results: usize,
 

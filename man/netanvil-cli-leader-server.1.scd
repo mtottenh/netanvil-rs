@@ -43,8 +43,12 @@ workload) where an external scheduler or UI drives test execution.
 	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
 
 *--max-results* _N_
-	Maximum number of completed results to retain. Older results are
-	pruned when the cap is exceeded. Default: _100_.
+	How many tests are kept after their end, with their results. That includes
+	those that were cancelled before they began. If there are more, whoever has
+	the most loses the oldest one. So many tests of one person or program do not
+	push out the results of those who have fewer. Tests that belong to nobody,
+	because older releases have stored them, count as those of one more person.
+	Default: _100_.
 
 *--audit-log* _FILE_
 	File to which the daemon adds a line for each change that a client makes, and

@@ -20,7 +20,7 @@ use crate::coordinator::{
     LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
-use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
+use crate::result_store::{in_excess, ResultStore, StoredTestEntry, StoredTestResult};
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
 
@@ -602,6 +602,9 @@ fn still_unwanted(
 }
 
 impl QueueInner {
+    /// How many finished tests are kept that could not be stored.
+    const UNSTORED: usize = 100;
+
     /// Take this test from the queue if it is the first one.
     fn take_first(&mut self, id: &TestId) -> Option<QueueEntry> {
         let is_first = self.pending.front().is_some_and(|e| e.info.id == *id);
@@ -742,16 +745,14 @@ impl QueueInner {
             None => Ok(()),
         };
         entry.info.not_stored = stored.as_ref().err().map(|e| e.why.clone());
-        const KEPT: usize = 100;
-        if self.unstored.len() >= KEPT {
-            self.unstored.remove(0);
-        }
         self.unstored.push(Finished {
             info: entry.info,
             spec: entry.spec,
             result,
             number: entry.number,
         });
+        let old = in_excess(self.unstored.iter().map(|t| &t.info), Self::UNSTORED);
+        self.unstored.retain(|t| !old.contains(&t.info.id));
         stored
     }
 }
@@ -864,6 +865,38 @@ mod tests {
 
     fn operator(name: &str) -> Caller {
         machine().caller(Port::LeaderServer, Kind::Operator, name)
+    }
+
+    /// Nothing can be stored, for example because the disk is full.
+    #[test]
+    fn nobody_pushes_out_the_unstored_results_of_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let spec = serde_json::json!({
+            "targets": ["http://127.0.0.1:1/"],
+            "duration": "1s",
+            "rate": { "type": "Static", "rps": 1.0 },
+        });
+        let submit = |by: &Caller| {
+            let spec = serde_json::from_value(spec.clone()).unwrap();
+            queue.enqueue(spec, by).unwrap()
+        };
+        let olga = operator("olga");
+        let of_olga = submit(&olga);
+        let ann = machine().caller(Port::LeaderServer, Kind::Submitter, "ann");
+        let of_ann: Vec<_> = (0..=QueueInner::UNSTORED).map(|_| submit(&ann)).collect();
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        for (id, by) in [(&of_olga, &olga)]
+            .into_iter()
+            .chain(of_ann.iter().map(|id| (id, &ann)))
+        {
+            assert_eq!(queue.cancel(id, by), Ok(CancelResult::Cancelled));
+        }
+        let is_there = |id| queue.get_info(id).is_some();
+        assert!(is_there(&of_olga));
+        let left: Vec<_> = of_ann.iter().map(is_there).collect();
+        let expected = (0..=QueueInner::UNSTORED).map(|i| i > 1);
+        assert_eq!(left, expected.collect::<Vec<_>>());
     }
 
     /// Somebody may want to stop a test at the moment when it ends by itself.

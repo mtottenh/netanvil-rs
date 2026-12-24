@@ -265,6 +265,27 @@ async fn a_test_remembers_who_has_done_what() {
     LocalSet::new().run_until(test).await;
 }
 
+/// A leader keeps only so many tests.
+#[test]
+fn nobody_loses_a_result_to_the_many_tests_of_somebody_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || TestQueue::new(ResultStore::open(dir.path(), 5).unwrap());
+    let queue = open();
+    let cancelled = |by: &Caller| {
+        let id = queue.enqueue(spec(), by).unwrap();
+        assert_eq!(queue.cancel(&id, by), Ok(CancelResult::Cancelled));
+        id
+    };
+    let of_olga = cancelled(&caller(Kind::Operator, "olga"));
+    let ci = caller(Kind::Submitter, "ci");
+    let of_ci: Vec<_> = (0..20).map(|_| cancelled(&ci)).collect();
+    let expected = [&[of_olga], &of_ci[16..]].concat();
+    for queue in [&queue, &open()] {
+        let left: Vec<_> = queue.list().into_iter().map(|info| info.id).collect();
+        assert_eq!(left, expected);
+    }
+}
+
 /// Neither its file nor the answers grow for as long as it runs.
 #[tokio::test]
 async fn a_test_remembers_only_so_many_changes() {

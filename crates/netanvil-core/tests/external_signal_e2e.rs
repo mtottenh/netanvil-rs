@@ -15,7 +15,7 @@ use common::{http_test, run_test};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
     BoundsConfig, ConnectionConfig, ConstraintConfig, ExternalMetricRef, GainsConfig,
-    InternalMetric, MetricRef, RateConfig, SetpointConstraintConfig, TestConfig,
+    InternalMetric, MetricRef, MetricsSource, RateConfig, SetpointConstraintConfig, TestConfig,
 };
 
 /// Test server that:
@@ -138,8 +138,10 @@ fn pid_controller_adapts_rate_based_on_external_server_load() {
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
-        external_metrics_url: Some(format!("http://{}/stats", server_addr)),
-        external_metrics_field: Some("load".into()),
+        external_metrics: Some(MetricsSource {
+            url: format!("http://{}/stats", server_addr),
+            field: "load".into(),
+        }),
         ..Default::default()
     };
 
@@ -199,8 +201,10 @@ fn an_endless_answer_does_not_hold_up_the_control_loop() {
         rate: RateConfig::Static { rps: 20.0 },
         num_cores: 1,
         control_interval: Duration::from_secs(1),
-        external_metrics_url: Some(url),
-        external_metrics_field: Some("load".into()),
+        external_metrics: Some(MetricsSource {
+            url,
+            field: "load".into(),
+        }),
         ..Default::default()
     };
     let ticks = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -218,10 +222,7 @@ fn an_endless_answer_does_not_hold_up_the_control_loop() {
     assert!(ticks.get() >= 4, "{} ticks", ticks.get());
 
     let error = run(format!("https://{metrics_addr}/")).unwrap_err();
-    assert!(
-        error.to_string().contains("external_metrics_url"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("only http://"), "{error}");
 }
 
 #[test]
@@ -318,7 +319,7 @@ fn high_rps_does_not_stall_worker() {
 fn external_signal_not_configured_does_not_affect_static_rate() {
     let (server_addr, _) = start_signal_server();
 
-    // No external_metrics_url — static rate should remain constant
+    // No external_metrics — static rate should remain constant
     let config = TestConfig {
         targets: vec![format!("http://{}/", server_addr)],
         duration: Duration::from_secs(2),

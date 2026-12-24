@@ -156,34 +156,20 @@ pub fn parse_http_version(s: &str) -> Result<HttpVersion> {
     }
 }
 
-/// Detect plugin type from file extension or explicit --plugin-type flag.
+/// The type that `--plugin-type` names, or that of the file for `auto`.
 pub fn detect_plugin_type(path: &str, explicit: &str) -> Result<PluginType> {
-    if explicit != "auto" {
-        return match explicit.to_lowercase().as_str() {
-            "hybrid" => Ok(PluginType::Hybrid),
-            "lua" | "luajit" => Ok(PluginType::Lua),
-            "wasm" => Ok(PluginType::Wasm),
-            "rhai" => Ok(PluginType::Rhai),
-            "js" | "v8" | "javascript" => Ok(PluginType::Js),
-            other => {
-                anyhow::bail!(
-                    "unknown --plugin-type: {other} (use 'hybrid', 'lua', 'wasm', 'rhai', or 'js')"
-                )
-            }
-        };
+    if explicit == "auto" {
+        return PluginType::from_path(path).with_context(|| {
+            format!(
+                "cannot auto-detect plugin type for '{path}'. Use --plugin-type to specify: {}",
+                PluginType::all_names()
+            )
+        });
     }
-    // Auto-detect from extension
-    if path.ends_with(".wasm") {
-        Ok(PluginType::Wasm)
-    } else if path.ends_with(".lua") {
-        Ok(PluginType::Lua)
-    } else if path.ends_with(".rhai") {
-        Ok(PluginType::Rhai)
-    } else if path.ends_with(".js") {
-        Ok(PluginType::Js)
-    } else {
-        anyhow::bail!("cannot auto-detect plugin type for '{path}'. Use --plugin-type to specify.")
-    }
+    PluginType::from_name(explicit).with_context(|| {
+        let all = PluginType::all_names();
+        format!("unknown --plugin-type: {explicit} (use {all})")
+    })
 }
 
 /// "Header-Name" or "Header-Name:aggregation", where aggregation is "mean"

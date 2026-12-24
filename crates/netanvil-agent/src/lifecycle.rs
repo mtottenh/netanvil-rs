@@ -232,10 +232,18 @@ impl Test {
         }
     }
 
+    /// Same, but without waiting for the requests in flight.
+    pub fn stop_now(&mut self) {
+        self.stop();
+        if !self.is_finished() {
+            let _ = self.commands.send(WorkerCommand::StopNow);
+        }
+    }
+
     /// End the test for somebody at this node, who may do so whoever has started
     /// it. The second time, it does not wait for the requests in flight any
     /// longer. A leader may just repeat a command whose answer was lost, so it
-    /// does not get that from [`stop`](Self::stop).
+    /// has to ask for that, see [`stop_now`](Self::stop_now).
     ///
     /// The first time has no effect on a test that is ending already: whoever
     /// asked could not know that, and does not want to spoil its result.
@@ -249,7 +257,7 @@ impl Test {
             None => self.stop(),
         }
         if is_second {
-            let _ = self.commands.send(WorkerCommand::StopNow);
+            self.stop_now();
         }
     }
 

@@ -13,14 +13,15 @@ use compio::net::UdpSocket;
 use futures::future::{select, Either};
 use netanvil_net::{
     classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
-    UdpSockets, DEFAULT_MAX_SOCKETS,
+    UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, RequestContext, RequestExecutor, UdpMatching,
+    ClientError, ExecutionError, ExecutionResult, Protocol, RequestContext, RequestExecutor,
+    UdpMatching, UdpProtocolConfig,
 };
 
-use crate::channel::{Channel, Reply, MAX_DATAGRAM, SEQ_LEN};
+use crate::channel::{Channel, Reply, SEQ_LEN};
 use crate::loss_tracker::{LossTracker, UdpPacketSource};
 use crate::spec::UdpRequestSpec;
 
@@ -58,10 +59,10 @@ pub struct UdpConfig {
 impl Default for UdpConfig {
     fn default() -> Self {
         Self {
-            request_timeout: Duration::from_secs(5),
+            request_timeout: Protocol::Udp.facts().default_request_timeout,
             matching: UdpMatching::default(),
             max_sockets: DEFAULT_MAX_SOCKETS,
-            loss_timeout: Duration::from_secs(1),
+            loss_timeout: UdpProtocolConfig::default().loss_timeout,
             source_addr: None,
         }
     }

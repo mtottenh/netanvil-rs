@@ -77,11 +77,11 @@ for both together.
 	Test duration. Default: _10s_.
 
 *--rate-mode* _MODE_
-	_static_, _step_, _adaptive_. See
+	_static_, _step_ or _adaptive_. Default: _static_. See
 	*netanvil-rate-control*(7).
 
 *--scheduler* _DISCIPLINE_
-	_constant_ (default), _poisson_ or _poisson:SEED_. See
+	_constant_, _poisson_ or _poisson:SEED_. Default: _constant_. See
 	*netanvil-rate-control*(7).
 
 Rate-mode flags are documented in full in *netanvil-rate-control*(7):
@@ -106,7 +106,8 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	it: see *netanvil-cli-test*(1).
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
+	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
+	UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core of each agent: _auto_, _unlimited_
@@ -183,7 +184,7 @@ test, see the *--target-* options in *netanvil-protocols*(7).
 # OBSERVABILITY OPTIONS
 
 *--output* _FORMAT_
-	_text_ (default) or _json_. Both go to stdout. See *netanvil-cli*(1).
+	_text_ or _json_. Default: _text_. Both go to stdout. See *netanvil-cli*(1).
 
 *--event-log-dir* _NAME_
 	Log every request (Arrow IPC) on the agents. This is the name of a new
@@ -228,9 +229,10 @@ with the state of each agent, and exits with status 1.
 
 When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
 outstanding requests until *--drain-timeout*, prints the result and exits with
-status 1. A second time, it exits at once, but the agents still wait for these
-requests. *POST /stop* on an agent frees it earlier, but only the second one if the
-agent is waiting already, see *netanvil-cli-agent*(1).
+status 1. If the load has already ended by itself, it only goes on waiting, and the
+result is as if it had not been interrupted. A second time, it exits at once, but the
+agents still wait for these requests. *POST /stop* on an agent frees it earlier, but
+only the second one if the agent is waiting already, see *netanvil-cli-agent*(1).
 
 Agents stop by themselves if the leader disappears: after the same time
 without contact (10.5 seconds by default), and then they wait for outstanding requests as well.

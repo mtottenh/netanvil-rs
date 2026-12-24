@@ -1,0 +1,307 @@
+//! Reads tests as releases up to 0.1.36 wrote them.
+//!
+//! There were two forms: that of `POST /tests`, which a leader daemon also stored,
+//! and that of `POST /test/start` and of files for `--rate-config`. Both are
+//! translated to the current one here, and nowhere else are the old names known.
+//! Fields that only development versions had are read, too.
+//!
+//! A stored test is accepted. In a request, the old format is an error, which
+//! [shows the same test](explain_test) in the current one.
+
+use serde_json::{json, Map, Value};
+
+use crate::config::{RateConfig, TestConfig};
+use crate::error::{NetAnvilError, Result};
+use crate::parse::parse_duration;
+use crate::target::has_credentials;
+
+/// Every field of the two forms, and where it is now.
+const FIELDS: &[(&str, &str)] = &[
+    ("targets", "/targets"),
+    ("method", "/method"),
+    ("duration", "/duration"),
+    ("rate", "/rate"),
+    ("headers", "/headers"),
+    ("body", "/body"),
+    ("num_cores", "/num_cores"),
+    ("error_status_threshold", "/error_status_threshold"),
+    ("scheduler", "/scheduler"),
+    ("http_version", "/http_version"),
+    ("protocol", "/protocol"),
+    ("plugin", "/plugin"),
+    ("external_metrics_url", "/external_metrics/url"),
+    ("external_metrics_field", "/external_metrics/field"),
+    ("response_signal_headers", "/response_signal_headers"),
+    ("max_requests", "/max_requests"),
+    ("autostop_threshold", "/autostop_threshold"),
+    ("refusestop_threshold", "/refusestop_threshold"),
+    ("target_bytes", "/target_bytes"),
+    ("graceful_shutdown", "/graceful_shutdown"),
+    ("spin", "/spin"),
+    ("drain_timeout", "/drain_timeout"),
+    ("control_interval", "/control_interval"),
+    ("warmup_duration", "/warmup_duration"),
+    ("health_sample_rate", "/health_sample_rate"),
+    ("control_trace", "/control_trace"),
+    ("bandwidth_limit_bps", "/bandwidth_limit_bps"),
+    ("tls_client", "/tls_client"),
+    ("tracked_response_headers", "/tracked_response_headers"),
+    ("md5_check_enabled", "/md5_check_enabled"),
+    ("event_log", "/event_log"),
+    ("criteria", "/criteria"),
+    // As `POST /tests` had them.
+    ("timeout", "/connections/request_timeout"),
+    ("connect_timeout", "/connections/connect_timeout"),
+    ("connection_policy", "/connections/connection_policy"),
+    ("dns_mode", "/connections/dns_mode"),
+    ("max_connections", MAX_CONNECTIONS),
+    ("max_in_flight", "/connections/max_in_flight_per_core"),
+    // As `POST /test/start` had them.
+    (
+        "connections.request_timeout",
+        "/connections/request_timeout",
+    ),
+    (
+        "connections.connect_timeout",
+        "/connections/connect_timeout",
+    ),
+    (
+        "connections.connection_policy",
+        "/connections/connection_policy",
+    ),
+    ("connections.dns_mode", "/connections/dns_mode"),
+    ("connections.max_connections_per_core", MAX_CONNECTIONS),
+    (
+        "connections.max_in_flight_per_core",
+        "/connections/max_in_flight_per_core",
+    ),
+];
+
+const MAX_CONNECTIONS: &str = "/connections/max_connections_per_core";
+
+/// Where the current form has durations.
+const DURATIONS: &[&str] = &[
+    "/duration",
+    "/control_interval",
+    "/warmup_duration",
+    "/drain_timeout",
+    "/connections/request_timeout",
+    "/connections/connect_timeout",
+];
+
+/// What 0.1.36 always wrote as `connections.max_connections_per_core` if nobody had
+/// chosen a limit. Only TCP observed it, and it is still the default there.
+const NO_LIMIT_CHOSEN: u64 = 100;
+
+/// What stands for a value that is not repeated.
+const PLACEHOLDER: &str = "[fill in]";
+
+/// Read a test in one of the old forms. An error can repeat values of the test.
+pub fn read_test(old: &Value) -> Result<TestConfig> {
+    let old = old.as_object().ok_or_else(|| invalid("not an object"))?;
+    let missing = ["targets", "duration", "rate"]
+        .into_iter()
+        .find(|name| old.get(*name).is_none_or(Value::is_null));
+    if let Some(name) = missing {
+        return Err(invalid(format!("missing field `{name}`")));
+    }
+    let mut fields = Vec::new();
+    for (name, value) in old {
+        match value.as_object() {
+            Some(connections) if name == "connections" => {
+                let nested = connections.iter();
+                fields.extend(nested.map(|(name, value)| (format!("connections.{name}"), value)));
+            }
+            _ => fields.push((name.clone(), value)),
+        }
+    }
+    let mut new = to_json(&TestConfig::default());
+    let mut seen = Vec::new();
+    for (name, value) in fields {
+        let path = FIELDS.iter().find(|(old, _)| *old == name);
+        let (_, path) = path.ok_or_else(|| invalid(format!("unknown field `{name}`")))?;
+        if seen.contains(path) {
+            return Err(invalid(format!("`{name}` is there twice")));
+        }
+        seen.push(path);
+        // Everywhere the same as if the field was missing.
+        if !value.is_null() {
+            let value = match *path {
+                "/rate" => translate_rate(value)?,
+                MAX_CONNECTIONS if name.contains('.') && *value == NO_LIMIT_CHOSEN => Value::Null,
+                _ => value.clone(),
+            };
+            *place(&mut new, path) = value;
+        }
+    }
+    for path in DURATIONS {
+        translate_duration(new.pointer_mut(path))?;
+    }
+    parse(new)
+}
+
+/// Same for a configuration of the rate.
+pub fn read_rate(old: &Value) -> Result<RateConfig> {
+    parse(translate_rate(old)?)
+}
+
+/// If this is a test in an old form, an explanation with the same test in the
+/// current one. It does not repeat what may be secret, or long.
+pub fn explain_test(old: &Value) -> Option<String> {
+    let mut new = to_json(&read_test(old).ok()?);
+    let withheld = withhold(&mut new);
+    let fill_in = match withheld.is_empty() {
+        true => String::new(),
+        false => format!(
+            ". Replace {PLACEHOLDER:?} in {} by the original values",
+            withheld.join(", ")
+        ),
+    };
+    Some(format!(
+        "this is the format of release 0.1.36 and older{fill_in}. The same test in the current \
+         format: {new}"
+    ))
+}
+
+/// [`explain_test`] for a configuration of the rate.
+pub fn explain_rate(old: &Value) -> Option<String> {
+    let new = to_json(&read_rate(old).ok()?);
+    Some(format!(
+        "this is the format of release 0.1.36 and older. The same rate in the current format: {new}"
+    ))
+}
+
+fn translate_rate(old: &Value) -> Result<Value> {
+    let old = old
+        .as_object()
+        .ok_or_else(|| invalid("rate: not an object"))?;
+    let (kind, mut fields) = match old.get("type") {
+        // As in `POST /tests`.
+        Some(kind) => {
+            let kind = kind.as_str().ok_or_else(|| invalid("rate: type"))?;
+            let mut fields = old.clone();
+            fields.remove("type");
+            (kind, Value::Object(fields))
+        }
+        // As in `POST /test/start`: {"Static": {}}
+        None => {
+            let mut only = old.iter();
+            let (Some((kind, fields)), None) = (only.next(), only.next()) else {
+                return Err(invalid("rate: not one of the types"));
+            };
+            let mut fields = fields.clone();
+            // It was always written, and meant the default. Now it means that there
+            // is no floor.
+            if let Some(fields) = fields.as_object_mut() {
+                if fields.get("floor").is_some_and(Value::is_null) {
+                    fields.remove("floor");
+                }
+            }
+            (kind.as_str(), fields)
+        }
+    };
+    for path in [
+        "/warmup/duration",
+        "/cooldown/feedback_delay",
+        "/floor/window",
+    ] {
+        translate_duration(fields.pointer_mut(path))?;
+    }
+    for step in list(&mut fields, "steps") {
+        translate_duration(step.get_mut(0))?;
+    }
+    for constraint in list(&mut fields, "constraints") {
+        translate_duration(constraint.pointer_mut("/gains/autotune_duration"))?;
+        // It was written with every setpoint. The controller does not need it any
+        // more.
+        if let Some(constraint) = constraint.as_object_mut() {
+            constraint.remove("tracking_gain");
+        }
+    }
+    Ok(json!({ kind: fields }))
+}
+
+fn list<'a>(fields: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut Value> {
+    let list = fields.get_mut(name).and_then(Value::as_array_mut);
+    list.into_iter().flatten()
+}
+
+/// `POST /tests` had durations as text.
+fn translate_duration(value: Option<&mut Value>) -> Result<()> {
+    if let Some(value) = value {
+        if let Some(text) = value.as_str() {
+            let duration = parse_duration(text).map_err(|e| invalid(e.to_string()))?;
+            *value = to_json(&duration);
+        }
+    }
+    Ok(())
+}
+
+/// Replace what an error must not repeat, as it can end up in a log: secrets, what
+/// is sent to the target, and plugins. Returns the names of the fields.
+fn withhold(test: &mut Value) -> Vec<String> {
+    let mut withheld = Vec::new();
+    let mut replace = |name: &str, value: Option<&mut Value>| {
+        let is_empty = |v: &Value| match v {
+            Value::Null => true,
+            Value::String(text) => text.is_empty(),
+            Value::Array(items) => items.is_empty(),
+            _ => false,
+        };
+        if let Some(value) = value.filter(|v| !is_empty(v)) {
+            *value = match value {
+                Value::Array(_) => json!([PLACEHOLDER]),
+                _ => PLACEHOLDER.into(),
+            };
+            if !withheld.iter().any(|known| known == name) {
+                withheld.push(name.to_string());
+            }
+        }
+    };
+    for path in [
+        "/body",
+        "/plugin/source",
+        "/protocol/payload_hex",
+        "/protocol/password",
+        "/protocol/args",
+        "/tls_client/client_cert",
+        "/tls_client/client_key",
+        "/tls_client/ca_cert",
+    ] {
+        replace(&path[1..].replace('/', "."), test.pointer_mut(path));
+    }
+    for header in list(test, "headers") {
+        replace("headers", header.get_mut(1));
+    }
+    // A query can have a key as well.
+    let is_private = |url: &str| has_credentials(url) || url.contains(['?', '#']);
+    let is_private = |url: &&mut Value| url.as_str().is_some_and(is_private);
+    for target in list(test, "targets") {
+        replace("targets", Some(target).filter(is_private));
+    }
+    let url = test.pointer_mut("/external_metrics/url");
+    replace("external_metrics.url", url.filter(is_private));
+    withheld
+}
+
+/// The value at a path, in objects that are made if they are missing.
+fn place<'a>(value: &'a mut Value, path: &str) -> &'a mut Value {
+    path.split('/').skip(1).fold(value, |value, name| {
+        if !value.is_object() {
+            *value = Value::Object(Map::new());
+        }
+        &mut value[name]
+    })
+}
+
+fn to_json(value: &impl serde::Serialize) -> Value {
+    serde_json::to_value(value).expect("can always be written as JSON")
+}
+
+fn parse<T: serde::de::DeserializeOwned>(json: Value) -> Result<T> {
+    serde_json::from_value(json).map_err(|e| invalid(e.to_string()))
+}
+
+fn invalid(what: impl Into<String>) -> NetAnvilError {
+    NetAnvilError::Config(what.into())
+}

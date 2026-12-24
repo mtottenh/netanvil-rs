@@ -57,8 +57,7 @@ fn queue_config(agents: &[&str]) -> QueueConfig {
     QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
         credentials: testing::client(Kind::Leader, Kind::Agent),
-        external_metrics_url: None,
-        external_metrics_field: None,
+        external_metrics: None,
         agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(),
     }
@@ -300,6 +299,120 @@ fn queued_tests_run_one_after_another() {
         let result = leader.get_result(id).unwrap();
         assert!(result.abandoned_requests.unwrap() > 20, "{result:?}");
         assert!(result.nodes.iter().all(|n| n.status == "completed"));
+    }
+}
+
+/// Passes everything on between the leader and an agent, or breaks connections.
+struct Proxy {
+    /// Whether the connection breaks on which something comes from the leader, if
+    /// that has already happened so many times. What comes is encrypted.
+    is_broken: Box<dyn Fn(usize) -> bool + Send>,
+    broken: usize,
+}
+
+fn proxy(agent: &str) -> (String, Arc<Mutex<Proxy>>) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let proxy = Arc::new(Mutex::new(Proxy {
+        is_broken: Box::new(|_| false),
+        broken: 0,
+    }));
+    let (agent, state) = (agent.to_string(), proxy.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, mut server) = (client.unwrap(), TcpStream::connect(&agent).unwrap());
+            let (mut answers, mut to_client) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut answers, &mut to_client);
+                let _ = to_client.shutdown(Shutdown::Both);
+            });
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = client.read(&mut buffer) {
+                    let is_broken = {
+                        let mut proxy = state.lock().unwrap();
+                        let is_broken = (proxy.is_broken)(proxy.broken);
+                        proxy.broken += usize::from(is_broken);
+                        is_broken
+                    };
+                    if is_broken || server.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (addr, proxy)
+}
+
+/// Otherwise the next test would find it busy with requests that nobody waits for.
+#[test]
+fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
+    let _alone = alone();
+    let silent = silent_server();
+    for is_lost in [false, true] {
+        let (agent, proxy) = proxy(&start_agent(1));
+        let leader = start_leader(&[&agent]);
+        let server = recording::http();
+        let next = config(&server, RateConfig::Static { rps: 20.0 });
+        let first = TestConfig {
+            targets: vec![format!("http://{silent}/")],
+            duration: Duration::from_secs(600),
+            drain_timeout: Some(Duration::from_secs(90)),
+            connections: netanvil_types::ConnectionConfig {
+                request_timeout: Some(Duration::from_secs(120)),
+                ..Default::default()
+            },
+            ..next.clone()
+        };
+        let first = leader.enqueue_config(first, "first".into()).unwrap();
+        let next = leader.enqueue_config(next, "next".into()).unwrap();
+        let has_sent = |id| {
+            let progress = leader.get_progress(id);
+            progress.is_some_and(|p| p.counts.requests + p.window.in_flight.unwrap_or(0) > 0)
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !has_sent(&first) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        leader.cancel(&first);
+        {
+            // Nothing gets through in between.
+            let mut proxy = proxy.lock().unwrap();
+            leader.cancel(&first);
+            let (queue, id) = (leader.clone(), first.clone());
+            proxy.is_broken = match is_lost {
+                // At most two other requests can come before the one to end the test at
+                // once: one that was on its way, and one that the leader did not hold back.
+                false => Box::new(|broken| broken < 3),
+                // Until the leader gives up.
+                true => Box::new(move |_| !queue.get_info(&id).unwrap().status.is_final()),
+            };
+        }
+        let cancelled = Instant::now();
+
+        let info = wait_for(&leader, &first);
+        assert_eq!(info.status, TestStatus::Cancelled);
+        assert!(proxy.lock().unwrap().broken >= 3);
+        let result = leader.get_result(&first).unwrap();
+        let status = if is_lost { "lost" } else { "completed" };
+        assert_eq!(result.nodes[0].status, status, "{:?}", info.error);
+        assert_eq!(info.error.is_some(), is_lost, "{:?}", info.error);
+        if !is_lost {
+            assert!(result.abandoned_requests.unwrap() > 0, "{result:?}");
+        }
+
+        let info = wait_for(&leader, &next);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        // It is 5 seconds long.
+        let took = cancelled.elapsed();
+        assert!(took < Duration::from_secs(30), "{took:?}");
     }
 }
 
@@ -545,7 +658,7 @@ fn a_restarted_leader_checks_queued_tests_again() {
     let after = TestQueue::with_policy(store, SubmissionPolicy::for_leader(None, false));
     let info = after.get_info(&polls).unwrap();
     assert_eq!(info.status, TestStatus::Failed);
-    assert!(info.error.unwrap().contains("external_metrics_url"));
+    assert!(info.error.unwrap().contains("external metrics"));
     let info = after.get_info(&plain).unwrap();
     assert_eq!(info.status, TestStatus::Queued, "{:?}", info.error);
 }

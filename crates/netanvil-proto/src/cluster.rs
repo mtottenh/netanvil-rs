@@ -21,7 +21,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -188,7 +188,17 @@ pub struct ReportRequest {
     pub heard_ms: u64,
 }
 
-/// `stop` and `result`.
+/// `stop`: send no more requests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopRequest {
+    pub test: TestRef,
+    /// Nor wait for the answers to earlier ones. Otherwise, it can be repeated
+    /// without any effect: whoever gets no answer does so.
+    #[serde(default)]
+    pub now: bool,
+}
+
+/// `result`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestRequest {
     pub test: TestRef,

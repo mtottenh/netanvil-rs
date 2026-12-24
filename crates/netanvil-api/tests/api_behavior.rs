@@ -331,6 +331,21 @@ fn a_test_that_is_ending_takes_no_more_commands() {
     assert!(matches!(command, Ok(WorkerCommand::StopNow)), "{command:?}");
 }
 
+/// What is right for them depends on the protocol, which is not known yet.
+#[test]
+fn targets_and_headers_need_a_test_whose_protocol_is_known() {
+    let (addr, TestSide { commands, .. }) = server_alone();
+    for (path, body) in [
+        ("/targets", r#"{"targets": ["http://localhost/"]}"#),
+        ("/headers", r#"{"headers": []}"#),
+    ] {
+        let (status, answer) = request(&addr, "PUT", path, body);
+        assert_eq!(status, 409, "{path}: {answer}");
+        assert!(answer["error"].as_str().unwrap().contains("not started"));
+    }
+    assert!(commands.is_empty());
+}
+
 #[test]
 fn a_test_that_was_stopped_takes_no_more_commands() {
     let (addr, _test) = server_alone();

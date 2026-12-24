@@ -2,9 +2,9 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::time::Duration;
 
 use netanvil_distributed::HttpSignalPoller;
+use netanvil_types::MetricsSource;
 
 /// Like the poller of a single node, which knows nothing about proxies.
 #[test]
@@ -24,7 +24,10 @@ fn the_metrics_endpoint_is_asked_without_a_proxy() {
         // Nobody listens there.
         std::env::set_var(name, "http://127.0.0.1:1");
     }
-    let poller = HttpSignalPoller::new(url, "load".into(), Duration::from_secs(10));
+    let poller = HttpSignalPoller::new(MetricsSource {
+        url,
+        field: "load".into(),
+    });
     let mut source = poller.into_source();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

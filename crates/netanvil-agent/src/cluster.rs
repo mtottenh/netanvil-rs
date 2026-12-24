@@ -200,9 +200,13 @@ async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
 }
 
 async fn stop(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
-    let request: TestRequest = parse(&body)?;
+    let request: StopRequest = parse(&body)?;
     let mut node = agent.lock();
-    addressed(&mut node, &request.test)?.stop();
+    let test = addressed(&mut node, &request.test)?;
+    match request.now {
+        true => test.stop_now(),
+        false => test.stop(),
+    }
     Ok(done())
 }
 

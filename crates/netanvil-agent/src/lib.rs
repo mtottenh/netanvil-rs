@@ -10,4 +10,5 @@ mod lifecycle;
 mod progress;
 pub mod server;
 
+pub use capacity::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 pub use server::{route_list, AgentServer};

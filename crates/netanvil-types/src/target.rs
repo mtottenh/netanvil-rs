@@ -3,14 +3,14 @@
 use std::borrow::Cow;
 use std::net::{SocketAddr, ToSocketAddrs};
 
-use crate::config::Protocol;
 use crate::error::{NetAnvilError, Result};
+use crate::kinds::{Protocol, TargetForm};
 
 /// Check the syntax of a target for `protocol` without touching the network.
 pub fn check_target(target: &str, protocol: Protocol) -> Result<()> {
-    match protocol {
-        Protocol::Http => check_http_target(target),
-        _ => host_port(target, protocol).map(drop),
+    match protocol.facts().target_form {
+        TargetForm::Url => check_url(target, protocol),
+        TargetForm::Address => host_port(target, protocol).map(drop),
     }
 }
 
@@ -29,14 +29,14 @@ impl Targets {
     /// Check every target and, for the socket protocols, resolve it. Blocks
     /// on DNS. Fails on the first bad target.
     pub fn resolve(names: Vec<String>, protocol: Protocol) -> Result<Self> {
-        let addrs = match protocol {
-            Protocol::Http => {
+        let addrs = match protocol.facts().target_form {
+            TargetForm::Url => {
                 for name in &names {
                     check_target(name, protocol)?;
                 }
                 Vec::new()
             }
-            _ => names
+            TargetForm::Address => names
                 .iter()
                 .map(|t| resolve_target(t, protocol))
                 .collect::<Result<_>>()?,
@@ -123,12 +123,23 @@ pub(crate) fn has_credentials(url: &str) -> bool {
     host.is_some_and(|host| host.contains('@'))
 }
 
-const CREDENTIALS: &str = "credentials in a target are not used";
+/// Why there are none in a target, and where they belong.
+fn no_credentials(protocol: Protocol) -> String {
+    let instead = protocol.facts().credentials;
+    let instead = instead.map(|instead| format!("; {instead}"));
+    let instead = instead.unwrap_or_default();
+    format!("credentials in a target are not used{instead}")
+}
+
+fn has_scheme(protocol: Protocol, given: &str) -> bool {
+    let mut schemes = protocol.facts().schemes.iter();
+    schemes.any(|scheme| scheme.name.eq_ignore_ascii_case(given))
+}
 
 /// Strip an optional `scheme://` prefix and check that `host:port` remains.
 fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
     let addr = match target.split_once("://") {
-        Some((scheme, rest)) if scheme == protocol.name() => rest,
+        Some((scheme, rest)) if has_scheme(protocol, scheme) => rest,
         Some((scheme, _)) => {
             return Err(invalid(
                 target,
@@ -139,14 +150,7 @@ fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
         None => target,
     };
     if addr.contains('@') {
-        let instead = match protocol {
-            Protocol::Redis => {
-                "; give the password with --redis-password-file, NETANVIL_REDIS_PASSWORD or \
-                 `protocol.password`"
-            }
-            _ => "",
-        };
-        return Err(invalid(target, protocol, format!("{CREDENTIALS}{instead}")));
+        return Err(invalid(target, protocol, no_credentials(protocol)));
     }
     let (host, port) = addr
         .rsplit_once(':')
@@ -172,26 +176,25 @@ fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
 /// A URL is valid if the HTTP client can use it, so this parses it the same
 /// way. Two things the parser accepts can only be mistakes: port 0, and a
 /// missing host, for which it would take the first part of the path.
-fn check_http_target(target: &str) -> Result<()> {
-    let bad = |why: String| Err(invalid(target, Protocol::Http, why));
+fn check_url(target: &str, protocol: Protocol) -> Result<()> {
+    let bad = |why: String| Err(invalid(target, protocol, why));
+    let schemes = || {
+        let schemes = protocol.facts().schemes.iter();
+        let schemes: Vec<_> = schemes.map(|s| format!("{}://", s.name)).collect();
+        schemes.join(" or ")
+    };
     let Some((_, rest)) = target.split_once("://") else {
-        return bad("expected an http:// or https:// URL".into());
+        return bad(format!("expected a URL with {}", schemes()));
     };
     if has_credentials(target) {
-        return bad(format!(
-            "{CREDENTIALS}; send them in a header, for example with --header/-H or `headers`: \
-             Authorization: Basic ..."
-        ));
+        return bad(no_credentials(protocol));
     }
     let url = match url::Url::parse(target) {
         Ok(url) => url,
         Err(e) => return bad(e.to_string()),
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return bad(format!(
-            "scheme is '{}', expected 'http' or 'https'",
-            url.scheme()
-        ));
+    if !has_scheme(protocol, url.scheme()) {
+        return bad(format!("expected a URL with {}", schemes()));
     }
     if rest.starts_with(['/', '\\', '?', '#']) || rest.is_empty() {
         return bad("missing host".into());

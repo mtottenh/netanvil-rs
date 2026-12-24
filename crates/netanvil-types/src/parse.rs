@@ -29,34 +29,114 @@ impl From<ParseError> for crate::error::NetAnvilError {
 }
 
 /// Parse a duration: `"500ms"`, `"30s"`, `"5m"`, `"1h"`, or a bare number of
-/// seconds. Fractions are allowed (`"1.5s"`); negative, non-finite and
-/// unrepresentably large values are errors.
+/// seconds. Fractions are allowed (`"1.5s"`). They are exact, and rounded only if
+/// they do not end at a whole nanosecond. Negative, non-finite and unrepresentably
+/// large values are errors.
 pub fn parse_duration(s: &str) -> Result<Duration, ParseError> {
     let s = s.trim();
+    // Nanoseconds per unit, as a factor and a power of ten.
     // "ms" must be tried before "s" and "m".
-    let (number, seconds_per_unit) = if let Some(n) = s.strip_suffix("ms") {
-        (n, 1e-3)
+    let (number, factor, power) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1, 6)
     } else if let Some(n) = s.strip_suffix('s') {
-        (n, 1.0)
+        (n, 1, 9)
     } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60.0)
+        (n, 6, 10)
     } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3600.0)
+        (n, 36, 11)
     } else {
-        (s, 1.0)
+        (s, 1, 9)
     };
-    let value: f64 = number.trim().parse().map_err(|_| {
+    let number = Decimal::parse(number.trim()).ok_or_else(|| {
         ParseError(format!(
             "invalid duration '{s}' (expected a number with an optional ms, s, m or h suffix)"
         ))
     })?;
-    if value.is_nan() || value < 0.0 {
+    if number.is_negative && number.digits > 0 {
         return Err(ParseError(format!(
-            "invalid duration '{s}': must not be negative or NaN"
+            "invalid duration '{s}': must not be negative"
         )));
     }
-    Duration::try_from_secs_f64(value * seconds_per_unit)
-        .map_err(|_| ParseError(format!("invalid duration '{s}': value is too large")))
+    let nanos = number.times(factor, power);
+    let duration = nanos.and_then(|nanos| {
+        let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
+        Some(Duration::new(secs, (nanos % 1_000_000_000) as u32))
+    });
+    duration.ok_or_else(|| ParseError(format!("invalid duration '{s}': value is too large")))
+}
+
+/// `digits` × 10^`exponent`. A float cannot hold every duration.
+struct Decimal {
+    is_negative: bool,
+    digits: u128,
+    exponent: i64,
+}
+
+impl Decimal {
+    /// Later digits are dropped. The longest duration has 29 in nanoseconds.
+    const ENOUGH: u128 = 10u128.pow(34);
+
+    /// In the forms that floats can have: `1`, `-1.5`, `.5`, `2.`, `1e3`.
+    fn parse(s: &str) -> Option<Self> {
+        let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (s, is_negative) = match s.strip_prefix('-') {
+            Some(rest) => (rest, true),
+            None => (s.strip_prefix('+').unwrap_or(s), false),
+        };
+        let (number, exponent) = s.split_once(['e', 'E']).unwrap_or((s, "0"));
+        if !is_number(exponent.strip_prefix(['+', '-']).unwrap_or(exponent)) {
+            return None;
+        }
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        let all = [whole, fraction].concat();
+        if !is_number(&all) {
+            return None;
+        }
+        // Beyond this, any number is 0 or too large.
+        const FAR: i64 = 1_000_000_000;
+        let far = if exponent.starts_with('-') { -FAR } else { FAR };
+        let exponent = exponent.parse().map_or(far, |e: i64| e.clamp(-FAR, FAR));
+        let mut result = Self {
+            is_negative,
+            digits: 0,
+            exponent: exponent - fraction.len() as i64,
+        };
+        for digit in all.bytes().map(|b| u128::from(b - b'0')) {
+            if result.digits < Self::ENOUGH {
+                result.digits = result.digits * 10 + digit;
+            } else {
+                result.exponent += 1;
+            }
+        }
+        Some(result)
+    }
+
+    /// Its product with `factor` × 10^`power`, to the nearest whole number.
+    /// `None` if that is too large.
+    fn times(&self, factor: u128, power: i64) -> Option<u128> {
+        let digits = self.digits.checked_mul(factor)?;
+        let exponent = self.exponent + power;
+        let scale = 10u128.checked_pow(u32::try_from(exponent.unsigned_abs()).ok()?);
+        match scale {
+            _ if digits == 0 => Some(0),
+            Some(scale) if exponent >= 0 => digits.checked_mul(scale),
+            Some(scale) => Some(digits / scale + u128::from(digits % scale >= scale / 2)),
+            None if exponent >= 0 => None,
+            None => Some(0),
+        }
+    }
+}
+
+/// A duration as [`parse_duration`] reads it: seconds, with as many digits after
+/// the point as it takes.
+pub fn format_duration(d: Duration) -> String {
+    match d.subsec_nanos() {
+        0 => format!("{}s", d.as_secs()),
+        nanos => {
+            let nanos = format!("{nanos:09}");
+            format!("{}.{}s", d.as_secs(), nanos.trim_end_matches('0'))
+        }
+    }
 }
 
 /// Parse a distribution. Accepts a bare integer (same as `fixed:N`),
@@ -346,6 +426,81 @@ mod tests {
             ("0s", Duration::ZERO),
         ] {
             assert_eq!(parse_duration(input), Ok(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn durations_are_written_as_they_are_read() {
+        for (duration, text) in [
+            (Duration::ZERO, "0s"),
+            (Duration::from_secs(90), "90s"),
+            (Duration::from_millis(1500), "1.5s"),
+            (Duration::from_millis(50), "0.05s"),
+            (Duration::from_nanos(1), "0.000000001s"),
+        ] {
+            assert_eq!(format_duration(duration), text);
+            assert_eq!(parse_duration(text).unwrap(), duration);
+        }
+    }
+
+    #[test]
+    fn every_duration_can_be_written_and_read() {
+        let special = [
+            Duration::MAX,
+            Duration::from_secs(u64::MAX),
+            Duration::from_nanos(999_999_999),
+        ];
+        let mut state = 0u64;
+        // SplitMix64
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        // Of all sizes.
+        let arbitrary = (0..20_000).map(|i| {
+            let secs = next() >> (i % 64);
+            Duration::new(secs, (next() % 1_000_000_000) as u32)
+        });
+        for duration in special.into_iter().chain(arbitrary) {
+            let text = format_duration(duration);
+            assert_eq!(parse_duration(&text), Ok(duration), "{text}");
+        }
+    }
+
+    #[test]
+    fn fractions_are_exact_and_rounded_once() {
+        let nanos = Duration::from_nanos;
+        for (input, expected) in [
+            ("0.1s", nanos(100_000_000)),
+            ("1.0000000005s", nanos(1_000_000_001)),
+            ("1.00000000049999s", nanos(1_000_000_000)),
+            ("0.000001ms", nanos(1)),
+            ("0.0000000001m", nanos(6)),
+            (".5s", nanos(500_000_000)),
+            ("5.s", nanos(5_000_000_000)),
+            ("+5s", nanos(5_000_000_000)),
+            ("-0s", Duration::ZERO),
+            ("1e3ms", nanos(1_000_000_000)),
+            ("1.5E-3 s", nanos(1_500_000)),
+            ("1e-400s", Duration::ZERO),
+            ("0e99999999999999999999s", Duration::ZERO),
+            (
+                "00000000000000000000000000000000000000000001s",
+                nanos(1_000_000_000),
+            ),
+            (
+                "0.3333333333333333333333333333333333333333333333h",
+                nanos(1_200_000_000_000),
+            ),
+        ] {
+            assert_eq!(parse_duration(input), Ok(expected), "{input}");
+        }
+        for input in [
+            "1e", "1e+", "1e1.5", "e5", ".", "+", "--1", "+-1", "1.2.3", "0x1", "1_0", "1 0",
+        ] {
+            assert!(parse_duration(input).is_err(), "{input:?} must be rejected");
         }
     }
 

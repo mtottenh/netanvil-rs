@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
-    StartRequest, TestOutcome, TestReport, TestRequest,
+    StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
 };
 use netanvil_serve::{Credentials, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
@@ -66,7 +66,7 @@ pub trait NodeClient {
     fn stop(
         &self,
         addr: &str,
-        request: &TestRequest,
+        request: &StopRequest,
     ) -> impl Future<Output = Result<(), NodeError>>;
     fn result(
         &self,
@@ -335,7 +335,7 @@ impl NodeClient for HttpNodeClient {
         self.command(addr, "report", request).await
     }
 
-    async fn stop(&self, addr: &str, request: &TestRequest) -> Result<(), NodeError> {
+    async fn stop(&self, addr: &str, request: &StopRequest) -> Result<(), NodeError> {
         self.order(addr, "stop", request).await
     }
 

@@ -7,7 +7,7 @@ use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
 use netanvil_serve::{HealthPort, Port, Service};
-use netanvil_types::SubmissionPolicy;
+use netanvil_types::{MetricsSource, SubmissionPolicy};
 
 use crate::access::{self, ApiFiles, Certificates, ClusterFiles, Exposure};
 use crate::commands::signals::Signals;
@@ -24,8 +24,7 @@ pub fn run(
     api_files: ApiFiles,
     exposure: Exposure,
     no_submitted_metrics_url: bool,
-    external_metrics_url: Option<String>,
-    external_metrics_field: Option<String>,
+    external_metrics: Option<MetricsSource>,
 ) -> Result<()> {
     let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
     access::refuse_tokens(&[
@@ -89,8 +88,7 @@ pub fn run(
     let queue_config = QueueConfig {
         workers: workers.clone(),
         credentials,
-        external_metrics_url,
-        external_metrics_field,
+        external_metrics,
         agents: state.agents.clone(),
         leader_metrics: leader_metrics.clone(),
     };
@@ -125,9 +123,9 @@ pub fn run(
         let interrupted = async {
             signals.next().await;
             tracing::warn!(
-                "ending; a running test is cancelled and its result stored. To leave at once, \
-                 interrupt this again: the agents then stop when they notice that this leader \
-                 is gone"
+                "ending; a running test is cancelled, unless it only waits for its last \
+                 requests, and its result is stored. To leave at once, interrupt this \
+                 again: the agents then stop when they notice that this leader is gone"
             );
             queue.shut_down();
             signals.next().await;

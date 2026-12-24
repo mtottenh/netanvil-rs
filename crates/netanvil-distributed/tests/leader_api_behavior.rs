@@ -67,8 +67,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
             credentials: testing::client(Kind::Leader, Kind::Agent),
-            external_metrics_url: None,
-            external_metrics_field: None,
+            external_metrics: None,
             agents: server_state.agents.clone(),
             leader_metrics: server_state.leader_metrics.clone(),
         };
@@ -526,7 +525,13 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
 fn a_test_that_is_ending_takes_no_more_commands() {
     let addr = start_leader_and_agent();
     let server = recording::http_after(Duration::from_secs(3));
-    for (duration, is_cancelled) in [("1s", false), ("300s", true)] {
+    // How often it is cancelled after the end of the load, and what comes of it.
+    for (duration, is_cancelled, attempts, expected) in [
+        ("1s", false, 0, "completed"),
+        ("1s", false, 1, "completed"),
+        ("1s", false, 2, "cancelled"),
+        ("300s", true, 0, "cancelled"),
+    ] {
         let spec = format!(
             r#"{{"targets": ["http://{}/"], "duration": "{duration}", "num_cores": 1,
                 "rate": {{"type": "Static", "rps": 20}}}}"#,
@@ -567,12 +572,14 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         }
         let (_, test) = get(&addr, &format!("/tests/{id}"));
         assert_eq!(test["status"], "running", "it has to wait for its requests");
-        let expected = if is_cancelled {
-            "cancelled"
-        } else {
-            "completed"
-        };
+        for action in &["waiting", "stopping"][..attempts] {
+            let (status, reply) = delete(&addr, &format!("/tests/{id}"));
+            assert_eq!((status, &reply["action"]), (200, &(*action).into()));
+        }
         wait_for_status(&addr, &id, expected);
+        let (_, result) = get(&addr, &format!("/tests/{id}/result"));
+        let abandoned = result["result"]["abandoned_requests"].as_u64();
+        assert_eq!(abandoned.unwrap() > 0, attempts == 2, "{result}");
     }
 }
 

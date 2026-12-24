@@ -63,13 +63,9 @@ impl SharedState {
         self.inner.lock().unwrap().body_length
     }
 
-    /// The protocol of the running test. HTTP unless set.
-    pub fn protocol(&self) -> Protocol {
-        self.inner
-            .lock()
-            .unwrap()
-            .protocol
-            .unwrap_or(Protocol::Http)
+    /// The protocol of the running test. `None` until it is set.
+    pub fn protocol(&self) -> Option<Protocol> {
+        self.inner.lock().unwrap().protocol
     }
 
     /// The test sends no more requests.

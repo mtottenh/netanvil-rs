@@ -136,8 +136,8 @@ there before. No other command changes a file that exists.
 
 *--as* _KIND_
 	Whom the certificate is for: _agent_, _server_, _leader_, _operator_, _signal_
-	or _metrics_. Default for *request*: _agent_. With *sign* it has to be given,
-	because the request does not decide it.
+	or _metrics_. Default: _agent_ (with *request*). With *sign* it has to be
+	given, because the request does not decide it.
 
 *--name* _NAME_
 	With *sign*: what this machine, person or program is called, in up to 64

@@ -6,20 +6,26 @@ use std::time::{Duration, Instant};
 
 use netanvil_types::{PluginLimits, TestConfig};
 
+/// The longest load timeout that a test may ask for, unless the operator decides
+/// otherwise: as long as an agent waits for the start of a test.
+pub const MAX_PLUGIN_LOAD_TIMEOUT: Duration = netanvil_proto::AGENT_START_TIMEOUT;
+
+/// The same for the call timeout.
+pub const MAX_PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The largest limits that a test may ask for on a node with `cores` workers.
 ///
 /// Every worker has its own instance of the plugin, so all of them together
-/// can use half of the memory. Loading may take no longer than an agent waits
-/// for the start of a test.
+/// can use half of the memory.
 pub(crate) fn default_plugin_limits(cores: usize) -> PluginLimits {
     let half_mb = memory_bytes().unwrap_or(0) / 2 / (1 << 20);
     let per_core = half_mb / cores.max(1) as u64;
     let default = PluginLimits::default();
     PluginLimits {
-        load_timeout_ms: netanvil_proto::AGENT_START_TIMEOUT.as_millis() as u64,
-        call_timeout_ms: 5_000,
+        load_timeout_ms: MAX_PLUGIN_LOAD_TIMEOUT.as_millis() as u64,
+        call_timeout_ms: MAX_PLUGIN_CALL_TIMEOUT.as_millis() as u64,
         // Tests that ask for nothing special should always run.
-        memory_mb: (per_core as u32).clamp(default.memory_mb, 2048),
+        memory_mb: (per_core as u32).clamp(default.memory_mb, *PluginLimits::MEMORY_MB.end()),
     }
 }
 
@@ -129,7 +135,7 @@ mod tests {
         let many = default_plugin_limits(100_000);
         assert!(few.memory_mb > many.memory_mb, "{few:?}");
         assert_eq!(many.memory_mb, PluginLimits::default().memory_mb);
-        assert!(few.memory_mb <= 2048);
+        assert!(PluginLimits::MEMORY_MB.contains(&few.memory_mb));
         assert!(memory_bytes().unwrap() > 1 << 28);
     }
 

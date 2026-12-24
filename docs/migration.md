@@ -135,6 +135,8 @@ these three, and so are the means, but not the maxima.
 | `--pid-constraint` | `--limit`. The old name still works, and now has an effect |
 | `--rate-config FILE` without `--rate-mode` | The same with `--rate-mode adaptive`. The file was ignored. It has to contain an `Adaptive` configuration |
 | `--url host:port`, without a scheme | Add `http://`. Other protocols always needed a scheme |
+| `--url` with an unknown scheme, such as `ftp://` | Still an error, but now one that lists the schemes. In capital letters, as in `TCP://`, they work for all protocols |
+| `--url ' tcp://host:port'`, with a space before the scheme, also in the targets of a test as JSON and in `PUT /targets` | An error. Leave out the space |
 | `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. The name and password were not sent, without a message. Redis takes `--redis-password-file` |
 | `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
 | `--trusted-san` | Nothing. Agents only obey clients whose certificate says that they are a leader |
@@ -259,6 +261,12 @@ own still carry it.
     needed, so the header can be left out. With a plugin, which generates the bodies,
     any number is accepted.
 - Leader and agents have to be of the same release.
+- In a test for an agent, `POST /test/start`, the two fields for external metrics are
+  one, so that neither can be missing:
+
+  | Before | Now |
+  |---|---|
+  | `"external_metrics_url": "http://a/load", "external_metrics_field": "cpu"` | `"external_metrics": {"url": "http://a/load", "field": "cpu"}` |
 
 ### Control APIs
 
@@ -275,6 +283,8 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
+| `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` and `leader-server` |
+| A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests. Agents that do not confirm it within 4 seconds count as lost |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
 
 A script that waits for the end of a test with `GET /status` should go on waiting
@@ -296,6 +306,10 @@ or transformer of your own that only reads `headers` does not see them.
 
 These no longer compile:
 
+- `TestConfig` and `QueueConfig` have `external_metrics: Option<MetricsSource>` instead
+  of `external_metrics_url` and `external_metrics_field`. `HttpSignalPoller::new` takes
+  a `MetricsSource`, in both crates that have one, and `MetricsSource::check_url`
+  replaces `check_metrics_url`.
 - `HttpRequestSpec::body` is an `Option<Bytes>` instead of an `Option<Vec<u8>>`. Add
   `.into()` to the vector. `SimpleGenerator::with_body` takes the same, and so does
   `generator_factory`, which has the body as a third argument.
@@ -308,6 +322,9 @@ These no longer compile:
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.
 - `ControlServer::new` makes the channel for commands itself, and also returns a
   `TestSide`: what the test has to be given. The test has to call its `on_drain`.
+- `Protocol::from_target` returns an error for an unknown scheme instead of `Http`, and
+  `Protocol::default_request_timeout()` is now `facts().default_request_timeout`.
+  `SharedState::protocol()` is `None` until the test is known.
 - `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
   is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
   `netanvil_api::control`.

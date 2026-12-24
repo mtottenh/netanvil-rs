@@ -29,8 +29,8 @@ const MAX_BASELINE_SAMPLES: usize = 60;
 const MIN_RESPONSE: Duration = POLICY_TICK.saturating_mul(4);
 /// The response is given at least this many control intervals, and this long.
 /// The test ends earlier if the response is complete.
-const MIN_INTERVALS: u32 = 12;
-const MIN_LIMIT: Duration = POLICY_TICK.saturating_mul(MIN_INTERVALS);
+pub const MIN_INTERVALS: u32 = 12;
+pub const MIN_LIMIT: Duration = POLICY_TICK.saturating_mul(MIN_INTERVALS);
 /// ... and at least this many feedback delays, because it has to be seen to have
 /// ended.
 const MIN_DELAYS: u32 = 3;

@@ -677,8 +677,20 @@ fn prepare_worker_thread(core_id: usize, cpu: Option<CpuId>) {
 /// A worker asks for completions all the time. With `coop_taskrun` (Linux 5.19),
 /// the kernel has them ready when it does, and no longer interrupts the worker
 /// for each one.
+///
+/// Nothing in a worker may use compio's pool of blocking threads: the driver can
+/// miss that one of them has finished, and then sleeps until something else
+/// happens. That is rare, so a debug build has no such threads, and compio panics
+/// when it wants one: then every test finds it. A release build keeps them,
+/// because compio also needs them for operations that an old kernel does not have
+/// in io_uring.
 fn build_runtime(options: &ProactorBuilder) -> std::io::Result<Runtime> {
-    let build = |options: ProactorBuilder| RuntimeBuilder::new().with_proactor(options).build();
+    let build = |mut options: ProactorBuilder| {
+        if cfg!(debug_assertions) {
+            options.thread_pool_limit(0);
+        }
+        RuntimeBuilder::new().with_proactor(options).build()
+    };
     build(options.clone()).or_else(|error| {
         tracing::debug!("io_uring without cooperative task running: {error}");
         build(ProactorBuilder::new())
@@ -962,6 +974,25 @@ mod tests {
         assert!(result.is_err());
         let runtime = build_runtime(&options).unwrap();
         assert_eq!(runtime.block_on(async { 7 }), 7);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_test_fails_if_a_worker_uses_the_threads_of_compio() {
+        // The second gets the defaults, see above.
+        for (coop_taskrun, taskrun_flag) in [(true, true), (false, true)] {
+            let mut options = ProactorBuilder::new();
+            options
+                .coop_taskrun(coop_taskrun)
+                .taskrun_flag(taskrun_flag);
+            let runtime = build_runtime(&options).unwrap();
+            let blocking = async { compio::runtime::spawn_blocking(|| ()).await };
+            let work = || runtime.block_on(blocking);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let panic = result.expect_err("compio has threads");
+            let message = panic.downcast_ref::<&str>().unwrap();
+            assert!(message.contains("thread pool is needed"), "{message}");
+        }
     }
     use netanvil_types::NextRequest;
 

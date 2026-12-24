@@ -6,6 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::run_test;
+use netanvil_core::leftover_threads;
 use netanvil_core::placement::CpuClaim;
 use netanvil_topology::CpuSet;
 use netanvil_types::{
@@ -44,14 +45,16 @@ fn a_thread_that_is_left_behind_keeps_its_cpu() {
     // For the timer thread and the worker.
     let used = CpuClaim::new(1).unwrap().hot_cpus();
     assert_eq!(free_cpus(&used), used);
-    let error = run_test(config, move |_| Stuck(blocked.clone())).unwrap_err();
-    assert!(error.to_string().contains("did not stop"), "{error}");
+    let result = run_test(config, move |_| Stuck(blocked.clone())).unwrap();
+    assert_eq!(result.stuck_threads, 1);
     assert_eq!(free_cpus(&used), CpuSet::new());
 
     drop(release);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while free_cpus(&used) != used {
-        assert!(Instant::now() < deadline, "the CPUs were never given back");
-        std::thread::sleep(Duration::from_millis(10));
+    while leftover_threads(Duration::ZERO) > 0 {
+        assert!(Instant::now() < deadline, "the thread never ended");
+        std::thread::sleep(Duration::from_millis(1));
     }
+    // Whoever has waited for the threads need not wait for the CPUs as well.
+    assert_eq!(free_cpus(&used), used);
 }

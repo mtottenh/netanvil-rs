@@ -1,0 +1,21 @@
+[package]
+name = "signed-requests-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keeps the crate out of any workspace around it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hmac = "0.12"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true

@@ -1,12 +1,11 @@
 // Example Rhai request generator for netanvil-rs.
 //
-// This script is loaded by RhaiGenerator. It must define a `generate(ctx)` function
-// that receives an object map and returns an object map.
-//
 // Usage:
-//   RhaiGenerator::new(include_str!("scripts/generator.rhai"), &targets)
-
-// Note: `targets` and `counter` are injected into scope by RhaiGenerator::new()
+//   netanvil-cli test --url http://localhost:8080 --plugin generator.rhai
+//
+// `targets` (the URLs) and `counter` (0 at first) exist from the start. The script
+// can declare further variables outside of functions. `generate` can use and change
+// them all; functions that it calls get what they need as arguments.
 
 // Called per-request on the hot path.
 // ctx fields: request_id, core_id, is_sampled, session_id

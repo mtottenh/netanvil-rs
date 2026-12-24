@@ -24,7 +24,7 @@ function on_response(result) {
     if (result.status && result.status === 200) {
         ok_count++;
         if (result.headers) {
-            var t = result.headers["X-Session-Token"];
+            var t = result.headers["x-session-token"];
             if (t) { token = t; }
         }
     } else {

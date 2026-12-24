@@ -16,7 +16,7 @@ use crate::pool::Closing;
 /// hiccup in the client would show up as packet loss on the network.
 const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
-/// How client sockets are created.
+/// How client sockets are created, for all protocols.
 ///
 /// None of this waits for anything: sockets are created with plain system calls
 /// rather than through io_uring. A request that is cancelled while the kernel
@@ -36,6 +36,9 @@ pub struct ConnectOptions {
     /// Local address to send from. `None` lets the kernel choose. Must be of
     /// the same family as the target.
     pub source_addr: Option<IpAddr>,
+    /// `TCP_MAXSEG`, the largest segment to agree to. `None` leaves it to the
+    /// kernel.
+    pub max_segment: Option<u32>,
 }
 
 /// Close a socket for [`Reusable::close`](crate::Reusable::close).
@@ -91,6 +94,10 @@ impl ConnectOptions {
         socket.set_tcp_nodelay(nodelay)?;
         if self.linger.is_some() {
             socket.set_linger(self.linger)?;
+        }
+        if let Some(max_segment) = self.max_segment {
+            // Before connecting, as the server is told then.
+            socket.set_tcp_mss(max_segment)?;
         }
         TcpStream::from_std(socket.into())
     }
@@ -248,6 +255,7 @@ mod tests {
             nodelay: Some(false),
             linger: Some(Duration::ZERO),
             source_addr: Some("127.0.0.2".parse().unwrap()),
+            max_segment: Some(700),
         };
         let stream = opts.tcp_socket(target).unwrap();
         connect(&stream, target).await.unwrap();
@@ -257,5 +265,9 @@ mod tests {
             socket2::SockRef::from(&stream).linger().unwrap(),
             Some(Duration::ZERO)
         );
+        // The server learned of it. A few bytes of each segment go to options.
+        let (accepted, _) = listener.accept().unwrap();
+        let mss = socket2::SockRef::from(&accepted).tcp_mss().unwrap();
+        assert!((600..=700).contains(&mss), "{mss}");
     }
 }

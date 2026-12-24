@@ -21,8 +21,15 @@ flume = { workspace = true }
 tracing = { workspace = true }
 hostname = "0.4"
 
+[features]
+# The Lua interpreter: exactly one of them.
+default = ["luajit"]
+luajit = ["netanvil-runner/luajit"]
+lua54 = ["netanvil-runner/lua54"]
+
 [dev-dependencies]
 netanvil-metrics = { workspace = true }
+netanvil-plugin = { workspace = true }
 netanvil-test-servers = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 tempfile = "3"

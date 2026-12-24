@@ -62,7 +62,7 @@ fn make_result(request_id: u64, with_headers: bool) -> ExecutionResult {
             Some(vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 (
-                    "X-Session-Token".to_string(),
+                    "x-session-token".to_string(),
                     "tok-abc123def456".to_string(),
                 ),
                 ("X-Request-ID".to_string(), format!("{request_id}")),
@@ -101,7 +101,7 @@ fn bench_on_response_percall(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let result = make_result(id, false);
-            black_box(gen_minimal.on_response(&result));
+            gen_minimal.on_response(&result);
         })
     });
 
@@ -115,7 +115,7 @@ fn bench_on_response_percall(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let result = make_result(id, true);
-            black_box(gen_headers.on_response(&result));
+            gen_headers.on_response(&result);
         })
     });
 
@@ -135,7 +135,7 @@ fn bench_on_response_percall(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let result = make_result(id, true);
-            black_box(wasm_gen.on_response(&result));
+            wasm_gen.on_response(&result);
         })
     });
 
@@ -146,7 +146,7 @@ fn bench_on_response_percall(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let result = make_result(id, false); // no headers in result
-            black_box(wasm_gen.on_response(&result));
+            wasm_gen.on_response(&result);
         })
     });
 
@@ -167,7 +167,7 @@ fn bench_on_response_percall(c: &mut Criterion) {
         b.iter(|| {
             id += 1;
             let result = make_result(id, false);
-            black_box(rhai_gen.on_response(&result));
+            rhai_gen.on_response(&result);
         })
     });
 
@@ -209,7 +209,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
                 let ctx = make_context(i);
                 black_box(gen_resp.generate(&ctx).unwrap());
                 let result = make_result(i, false);
-                black_box(gen_resp.on_response(&result));
+                gen_resp.on_response(&result);
             }
         })
     });
@@ -225,7 +225,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
                 let ctx = make_context(i);
                 black_box(gen_resp_hdr.generate(&ctx).unwrap());
                 let result = make_result(i, true);
-                black_box(gen_resp_hdr.on_response(&result));
+                gen_resp_hdr.on_response(&result);
             }
         })
     });
@@ -259,7 +259,7 @@ fn bench_generate_vs_generate_with_response(c: &mut Criterion) {
                 let ctx = make_context(i);
                 black_box(wasm_gen_resp.generate(&ctx).unwrap());
                 let result = make_result(i, true);
-                black_box(wasm_gen_resp.on_response(&result));
+                wasm_gen_resp.on_response(&result);
             }
         })
     });

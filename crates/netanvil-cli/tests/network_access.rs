@@ -1,5 +1,7 @@
 //! Runs the real binary: where its services listen, and whom they let in.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -8,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::OutputInTime;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
 use netanvil_serve::Role;
 use netanvil_test_servers::recording;
@@ -198,7 +201,10 @@ fn services_without_credentials_are_only_for_this_machine() {
 #[test]
 fn the_default_addresses_are_ports() {
     for (service, port) in [("agent", "9090"), ("leader-server", "8080")] {
-        let help = command(&[service, "--help"]).output().unwrap().stdout;
+        let help = command(&[service, "--help"])
+            .output_in_time()
+            .unwrap()
+            .stdout;
         let help = String::from_utf8(help).unwrap();
         assert!(help.contains(&format!("[default: {port}]")), "{help}");
     }
@@ -406,7 +412,7 @@ fn a_leader_needs_the_token_of_its_agents() {
     assert!(target.requests().is_empty());
     let output = command(&leader)
         .args(["--agent-token-file", &secret])
-        .output()
+        .output_in_time()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{said}");
@@ -557,17 +563,26 @@ fn a_test_cannot_choose_files_of_a_leader() {
         artifacts.to_str().unwrap(),
         "--no-submitted-metrics-url",
     ];
-    let leader = Running::start(&mut command(&daemon(results, "0", &more)));
+    // Only a test that runs leaves a trace.
+    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
+    let worker = agent.addr("agent").replace("0.0.0.0", "127.0.0.1");
+    let mut args = daemon(results, "0", &more);
+    args[2] = &worker;
+    let leader = Running::start(&mut command(&args));
     let addr = leader.addr("leader API");
     assert!(refused(&addr, &metrics));
     for bad in [outside, "../outside", ".."] {
         assert!(refused(&addr, &traced(bad)));
     }
-    let named = traced("trace.jsonl");
+    let target = recording::http();
+    let mut named = traced("trace.jsonl");
+    named["targets"] = json!([format!("http://{}/", target.addr)]);
+    named["duration"] = "8s".into();
     let (status, answer) = post(&addr, "/tests", EXAMPLE, &named);
     assert_eq!(status, 200, "{answer}");
     let started = Instant::now();
-    while !artifacts.join("trace.jsonl").exists() {
+    let trace = artifacts.join("trace.jsonl");
+    while !std::fs::metadata(&trace).is_ok_and(|file| file.len() > 0) {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "{}",
@@ -933,7 +948,10 @@ fn https_server(files: &TlsConfig) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
 #[test]
 fn an_agent_uses_the_certificates_in_a_test() {
     let dir = tempfile::tempdir().unwrap();
-    let made = Command::new(GEN_CERTS).arg(dir.path()).output().unwrap();
+    let made = Command::new(GEN_CERTS)
+        .arg(dir.path())
+        .output_in_time()
+        .unwrap();
     assert!(made.status.success(), "{made:?}");
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
     let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
@@ -1012,7 +1030,7 @@ fn an_agent_uses_the_certificates_in_a_test() {
         .args(["--target-cert", &path("leader.crt")])
         .args(["--target-key", &path("leader.key")])
         .arg("--allow-unencrypted-target-key")
-        .output()
+        .output_in_time()
         .unwrap();
     let said = [output.stdout, output.stderr].concat();
     let said = String::from_utf8_lossy(&said);
@@ -1122,7 +1140,12 @@ const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-
 /// Run it for a directory.
 fn gen_certs(dir: &Path, options: &[&str], names: &[&str]) -> Output {
     let mut script = Command::new(GEN_CERTS);
-    script.args(options).arg(dir).args(names).output().unwrap()
+    script
+        .args(options)
+        .arg(dir)
+        .args(names)
+        .output_in_time()
+        .unwrap()
 }
 
 /// The files in a directory and what is in them.
@@ -1169,7 +1192,7 @@ fn generated_keys_are_private_and_certificates_complete() {
         .args(["verify", "-x509_strict", "-CAfile"])
         .args([&ca, &ca])
         .args([dir.join("agent-agent.example.crt"), dir.join("leader.crt")])
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(verified.status.success(), "{verified:?}");
 }
@@ -1215,7 +1238,7 @@ fn agents_can_be_added_later() {
         command(&["leader", "--workers", workers, "--url", &url, "--rps", "50"])
             .args(["--duration", "1s", "--tls-key", &path("leader.key")])
             .args(files)
-            .output()
+            .output_in_time()
             .unwrap()
     };
     assert!(gen_certs(&dir, &[], &["one.example"]).status.success());
@@ -1251,7 +1274,7 @@ fn agents_can_be_added_later() {
                 .arg("one.example")
                 .env("PATH", &broken)
                 .env("FAIL", step)
-                .output()
+                .output_in_time()
                 .unwrap();
             let said = String::from_utf8_lossy(&made.stderr);
             assert!(
@@ -1335,7 +1358,7 @@ fn certificates_say_who_may_control_whom() {
     let made = Command::new(GEN_CERTS)
         .arg(dir.path())
         .args(["agent.example", "192.0.2.1"])
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(made.status.success(), "{made:?}");
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
@@ -1368,7 +1391,7 @@ fn certificates_say_who_may_control_whom() {
         command(&["leader", "--workers", &worker, "--url", &url, "--rps", "50"])
             .args(["--duration", "1s"])
             .args(files("tls", who))
-            .output()
+            .output_in_time()
             .unwrap()
     };
     assert!(!run("agent").status.success(), "one agent controls another");

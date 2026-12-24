@@ -4,14 +4,14 @@
 //! CRUD endpoints via raw HTTP.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
-use netanvil_serve::{Access, Port, Service};
+use netanvil_serve::{Kind, Port, Service};
 use netanvil_test_servers::recording;
 
 /// A leader that accepts tests but does not run them.
@@ -26,7 +26,8 @@ fn start_leader_and_agent() -> String {
 
 /// Same, and the directory with the results.
 fn start_leader_with_results() -> (String, std::path::PathBuf) {
-    let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let access = testing::access(Kind::Agent);
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
     let dir = tempfile::tempdir().unwrap();
@@ -54,7 +55,8 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         leader_metrics: LeaderMetricsState::new(),
     });
 
-    let service = Service::bind(Port::Api, "127.0.0.1:0", Access::default()).unwrap();
+    let access = testing::access(Kind::Server);
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
     let addr = service.local_addr().unwrap().to_string();
     let server_state = state.clone();
     std::thread::spawn(move || {
@@ -64,9 +66,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             .unwrap();
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
-            tls: None,
-            token: None,
-            allow_unencrypted_target_key: false,
+            credentials: testing::client(Kind::Leader, Kind::Agent),
             external_metrics: None,
             agents: server_state.agents.clone(),
             leader_metrics: server_state.leader_metrics.clone(),
@@ -88,13 +88,10 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
 }
 
 fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let patience = Duration::from_secs(5);
+    let operator = testing::client(Kind::Operator, Kind::Server);
+    let mut stream = testing::connect(addr, operator, patience);
+    stream.sock.set_write_timeout(Some(patience)).unwrap();
 
     let body_bytes = body.unwrap_or("");
     let request = format!(

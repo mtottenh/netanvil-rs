@@ -1,5 +1,8 @@
 # Type Location Refactoring Analysis
 
+> **Outdated.** This describes a code base that has been replaced as a whole. It is not a
+> list of open work; see [the status of the designs](../README.md).
+
 ## Design Principle: netanvil-types should only contain:
 1. **Core traits** that define contracts between crates
 2. **Fundamental types** used across multiple crates  

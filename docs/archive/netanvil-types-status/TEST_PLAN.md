@@ -1,5 +1,8 @@
 # Test Plan for netanvil-types Crate
 
+> **Outdated.** This describes a code base that has been replaced as a whole. It is not a
+> list of open work; see [the status of the designs](../README.md).
+
 ## Current Testing Status: ❌ 0% Coverage
 
 No tests currently exist. This violates TDD principles where tests should be written first.

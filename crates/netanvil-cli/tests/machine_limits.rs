@@ -2,11 +2,16 @@
 //! is their own or that of an agent. The limit on open files is one that a test
 //! can choose for a process.
 
+mod clients;
+
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use clients::https;
+use netanvil_certs::testing::machine;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
 use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
 use serde_json::Value;
@@ -28,6 +33,7 @@ fn limited(files: u32, redirect: &str, log: &str, args: &[&str]) -> Command {
         .arg(env!("CARGO_BIN_EXE_netanvil-cli"))
         .args(args)
         .env("NO_COLOR", "1")
+        .env("NETANVIL_CERTS", machine().dir().path())
         .env("RUST_LOG", log)
         .stdin(Stdio::null());
     command
@@ -223,11 +229,7 @@ fn an_agent_tells_whoever_starts_a_test_by_hand() {
     let _alone = alone();
     let server = recording::http();
     let agent = Agent::start("small", 100);
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
+    let client = https(&machine().dir().files(Kind::Leader));
     let start = |workers| {
         let config = TestConfig {
             targets: vec![format!("http://{}/", server.addr)],
@@ -241,7 +243,7 @@ fn an_agent_tells_whoever_starts_a_test_by_hand() {
             },
             ..Default::default()
         };
-        let url = format!("http://{}/test/start", agent.addr);
+        let url = format!("https://{}/test/start", agent.addr);
         let answer = client.post(url).json(&config).send().unwrap();
         (answer.status().as_u16(), answer.text().unwrap())
     };
@@ -253,7 +255,7 @@ fn an_agent_tells_whoever_starts_a_test_by_hand() {
     assert_eq!(status, 200, "{answer}");
     let deadline = Instant::now() + Duration::from_secs(60);
     let result: Value = loop {
-        let url = format!("http://{}/test/result", agent.addr);
+        let url = format!("https://{}/test/result", agent.addr);
         let answer = client.get(url).send().unwrap();
         if answer.status().is_success() {
             break answer.json().unwrap();

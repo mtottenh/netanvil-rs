@@ -401,8 +401,11 @@ behind them. Sent in one burst, those can overload a target that easily handles
 the rate of the test, get lost, and hold all sockets next, without end. A single
 stall of the client can start this. So when lost requests are found after a while
 without any, `Waiting::limit_backlog()` looks at how densely they were lost. If at
-some time more were lost than answered, no more of the queue are sent than were
-answered then. The rest fails as `PoolExhausted`.
+some time so many were lost that the usual share of lost requests is a very
+unlikely reason, no more of the queue are sent than were answered then. The rest
+fails as `PoolExhausted`. A steady loss, whatever its share, does not cause this.
+A fixed number of lost requests would not do as the limit: with fewer sockets than
+that, the client would never recover.
 
 A late reply to a closed socket must not reach a new one that got the same local
 port. So a table that all cores share notes when a socket on each port was closed

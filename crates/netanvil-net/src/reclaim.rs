@@ -69,6 +69,15 @@ const SAMPLED_AFTER_SLOW_REPLY: f64 = 0.5;
 /// that is sent leads to one with this probability.
 const SAMPLED_IN_SILENCE: f64 = 0.25;
 
+/// The usual share of lost requests is that of the latest ones, but of at least
+/// this many if there were so many.
+const USUAL_LOSS_OF: f64 = 256.0;
+
+/// Something else than the usual losses has to be this much more likely as the
+/// cause of a stretch of lost requests: e^11, or 60,000 times. As the stretch
+/// can begin at each lost request, it is that much times their number.
+const UNUSUAL_LOSS: f64 = 11.0;
+
 /// Requests over UDP that wait for their reply.
 pub struct Reclaimer {
     loss_timeout: Duration,
@@ -114,6 +123,9 @@ pub struct Waiting {
     sent: Cell<u64>,
     /// When a reply last overtook others.
     overtaken_at: Cell<Option<Instant>>,
+    /// How many got no reply so far.
+    lost: Cell<u64>,
+    usual_loss: Cell<UsualLoss>,
     /// The latest one that was too large to be sent at once.
     backlog: Cell<Option<Backlog>>,
     /// No longer a target of the test.
@@ -129,6 +141,32 @@ struct Slowest {
     replies: usize,
     longest: Duration,
     second_longest: Duration,
+}
+
+/// Which share of the requests gets lost.
+#[derive(Clone, Copy, Default)]
+struct UsualLoss {
+    /// How many were sent and lost before those that this considers next.
+    until: (u64, u64),
+    sent: f64,
+    lost: f64,
+}
+
+impl UsualLoss {
+    /// Of the first `sent` requests to the target, `lost` got no reply.
+    fn update(&mut self, sent: u64, lost: u64) {
+        let forget = (USUAL_LOSS_OF / self.sent).min(1.0);
+        let more = |now: u64, before: u64| now.saturating_sub(before) as f64;
+        self.sent = self.sent * forget + more(sent, self.until.0);
+        self.lost = self.lost * forget + more(lost, self.until.1);
+        self.until = (sent, lost);
+    }
+
+    /// Considering how much the share of so few can be off.
+    fn at_most(&self) -> f64 {
+        let error = 1.0 / (self.sent + 1.0).sqrt();
+        ((self.lost + 1.0) / (self.sent + 2.0) + error).min(0.95)
+    }
 }
 
 /// Selects requests at random.
@@ -415,34 +453,49 @@ impl Waiting {
     /// requests of the burst get lost and hold all sockets next. This would go on
     /// for ever, even if the target could easily take the rate of the test.
     ///
-    /// It probably began with such a burst if at some time, more requests got lost
-    /// than were answered. Then only send as many as were answered. A target that
-    /// loses a smaller share all the time does not need this.
+    /// It probably began with such a burst, or an outage, if at some time so many
+    /// got lost that the usual losses do not explain it. Then only send as many as
+    /// were answered at that time. A target that loses a share of the requests at
+    /// random, even a large one, does not need this, and would only lose more.
     fn limit_backlog(&self, since: Instant, margin: Duration, now: Instant) {
         let usual = self.usual_wait.get().unwrap_or_default();
         let is_overdue = |e: &&Entry| {
             e.since + margin / 2 <= since && now.saturating_duration_since(e.since) >= 2 * usual
         };
         let queue = self.queue.borrow();
+        let mut usual_loss = self.usual_loss.get();
+        // All before the oldest one have ended.
+        let ended = queue.front().map_or(self.sent.get(), |e| e.number);
+        usual_loss.update(ended, self.lost.get());
+        self.usual_loss.set(usual_loss);
         let overdue = queue.iter().take_while(is_overdue);
         let lost = overdue.filter(|e| !e.give_up.is_abandoned());
-        let lost: Vec<_> = lost.map(|e| e.number).collect();
-        // Four periods in which the same number got lost.
-        let share = lost.len() / 4;
-        let Some(last) = lost.last().filter(|_| share > 0) else {
-            return;
-        };
-        let answered = |period: usize| {
-            let end = lost.get((period + 1) * share).copied();
-            let sent = end.unwrap_or(last + 1) - lost[period * share];
-            sent - share as u64
-        };
-        let fewest = (0..4).map(answered).min().unwrap_or_default();
-        if fewest < share as u64 {
-            self.backlog.set(Some(Backlog {
-                until: now,
-                may_send: fewest,
-            }));
+        // How much more likely each request is if the target answered only a fifth
+        // as many as usual at that time. Find the stretch with the largest sum.
+        let loss = usual_loss.at_most();
+        let for_lost = ((1.0 - (1.0 - loss) / 5.0) / loss).ln();
+        let for_answered = -(5.0_f64.ln());
+        let mut candidates = 0_u32;
+        let mut previous = None;
+        let (mut sum, mut answered) = (0.0, 0);
+        let (mut largest, mut may_send) = (0.0, 0);
+        for number in lost.map(|e| e.number) {
+            let between = previous.map_or(0, |previous| number - previous - 1);
+            previous = Some(number);
+            sum += between as f64 * for_answered;
+            answered += between;
+            if sum <= 0.0 {
+                (sum, answered) = (0.0, 0);
+            }
+            sum += for_lost;
+            candidates += 1;
+            if sum > largest {
+                (largest, may_send) = (sum, answered);
+            }
+        }
+        if candidates > 0 && largest >= UNUSUAL_LOSS + f64::from(candidates).ln() {
+            let until = now;
+            self.backlog.set(Some(Backlog { until, may_send }));
         }
     }
 
@@ -714,6 +767,9 @@ impl Future for GiveUp<'_> {
 impl Drop for GiveUp<'_> {
     fn drop(&mut self) {
         self.owner.in_flight.set(self.owner.in_flight.get() - 1);
+        if !self.is_answered {
+            self.waiting.lost.set(self.waiting.lost.get() + 1);
+        }
         if !self.told.is_pending() {
             self.owner.giving_up.set(self.owner.giving_up.get() - 1);
         } else if !self.is_answered {
@@ -813,10 +869,25 @@ mod tests {
         }
     }
 
-    /// A target after `sent` requests, one per ms, of which those with a `true`
-    /// are lost, and one more 100 ms later that was just answered.
-    fn after_losses(sent: usize, is_lost: impl Fn(usize) -> bool) -> (Waiting, Instant) {
+    /// A target that has lost `usual` of many requests until now.
+    fn losing(usual: f64) -> Waiting {
         let waiting = Waiting::default();
+        waiting.usual_loss.set(UsualLoss {
+            sent: USUAL_LOSS_OF,
+            lost: USUAL_LOSS_OF * usual,
+            ..Default::default()
+        });
+        waiting
+    }
+
+    /// The same after `sent` requests, one per ms, of which those with a `true`
+    /// are lost, and one more 100 ms later that was just answered.
+    fn after_losses(
+        usual: f64,
+        sent: usize,
+        mut is_lost: impl FnMut(usize) -> bool,
+    ) -> (Waiting, Instant) {
+        let waiting = losing(usual);
         let start = Instant::now();
         for i in 0..sent {
             let (give_up, told) = oneshot();
@@ -838,12 +909,11 @@ mod tests {
     #[test]
     fn a_backlog_is_limited_after_a_burst_of_losses() {
         const MS: Duration = Duration::from_millis(1);
-        // A quarter of the lost ones is 20. In the worst part, this many of the
-        // requests between them were answered.
-        for (sent, step, answered) in [(80, 1, 0), (120, 3, 10), (159, 2, 19)] {
+        // 80 of them are lost, and this many between them were answered.
+        for (sent, step, answered) in [(80, 1, 0), (120, 3, 40), (159, 2, 79)] {
             // `step` 3: two of three are lost, 2: one of two.
             let is_lost = |i: usize| step == 1 || i % step != 1;
-            let (waiting, now) = after_losses(sent, is_lost);
+            let (waiting, now) = after_losses(0.0, sent, is_lost);
             let sent = sent_of_backlog(&waiting, now - MS);
             assert!(sent.abs_diff(answered) <= 1, "{step}: {sent}");
             // This one did not have to wait for the lost ones.
@@ -854,24 +924,53 @@ mod tests {
     #[test]
     fn a_burst_of_losses_is_found_among_others() {
         let is_lost = |i: usize| i.is_multiple_of(10) || (500..600).contains(&i);
-        let (waiting, now) = after_losses(1000, is_lost);
+        let (waiting, now) = after_losses(0.1, 1000, is_lost);
         assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 0);
     }
 
     #[test]
     fn a_backlog_is_sent_if_the_target_only_loses_some_requests() {
         for (sent, step) in [(80, 10), (1000, 5), (1000, 3)] {
-            let (waiting, now) = after_losses(sent, |i| i.is_multiple_of(step));
+            let usual = 1.0 / step as f64;
+            let (waiting, now) = after_losses(usual, sent, |i| i.is_multiple_of(step));
             assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 1000, "{step}");
         }
         // Too few to tell.
-        let (waiting, now) = after_losses(3, |_| true);
+        let (waiting, now) = after_losses(0.0, 3, |_| true);
         assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 1000);
+        // These are not, but it may always lose that many.
+        let (waiting, now) = after_losses(0.9, 30, |_| true);
+        assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 1000);
+        let unknown = Waiting::default().usual_loss.get().at_most();
+        assert_eq!(unknown, 0.95);
+    }
+
+    /// However many get lost, and wherever the last one is.
+    #[test]
+    fn random_losses_do_not_limit_the_backlog() {
+        let mut rng = SmallRng::seed_from_u64(1);
+        for percent in [1, 10, 20, 40, 60] {
+            let share = f64::from(percent) / 100.0;
+            for lost in (4..=8).chain([16, 32, 100]) {
+                for _ in 0..50 {
+                    let mut left = lost;
+                    let mut sequence = Vec::new();
+                    while left > 0 {
+                        let is_lost = rng.gen_bool(share);
+                        left -= usize::from(is_lost);
+                        sequence.push(is_lost);
+                    }
+                    let sent = sequence.len();
+                    let (waiting, _) = after_losses(share, sent, |i| sequence[i]);
+                    assert!(waiting.backlog.get().is_none(), "{percent} %: {sequence:?}");
+                }
+            }
+        }
     }
 
     #[test]
     fn requests_that_can_still_be_answered_do_not_limit_the_backlog() {
-        let waiting = Waiting::default();
+        let waiting = losing(0.0);
         let start = Instant::now();
         waiting.usual_wait.set(Some(MARGIN * 2));
         let pending: Vec<_> = (0..100).map(|_| oneshot()).collect();
@@ -897,6 +996,7 @@ mod tests {
     #[test]
     fn only_the_first_of_several_replies_limits_the_backlog() {
         let (reclaimer, waiting) = setup();
+        waiting.usual_loss.set(losing(0.0).usual_loss.get());
         let _lost: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
         std::thread::sleep(MARGIN);
         reclaimer.sent(&waiting).answered();

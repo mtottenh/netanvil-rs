@@ -25,6 +25,9 @@ struct Case {
     loss_timeout: Duration,
     /// How long after the start the server answers nothing.
     outage: (Duration, Duration),
+    /// How many requests per second the server can answer, and how many at once.
+    /// It drops the others.
+    capacity: (f64, f64),
     special: Special,
     /// `None`: they are lost.
     special_delay: Option<Duration>,
@@ -45,6 +48,7 @@ const CASE: Case = Case {
     timeout: Duration::from_millis(800),
     loss_timeout: Duration::from_secs(10),
     outage: (Duration::ZERO, Duration::ZERO),
+    capacity: (f64::INFINITY, 1.0),
     special: Special::Every(5),
     special_delay: Some(Duration::from_millis(300)),
     delay: Duration::from_millis(20),
@@ -61,6 +65,7 @@ struct Outcome {
     answered: u64,
     lost: u64,
     given_up: u64,
+    turned_away: u64,
     /// How long after the change the client knew how long replies can take.
     noticed_after: Option<Duration>,
 }
@@ -99,6 +104,8 @@ struct Simulation<'a> {
     /// The requests that wait for a socket, and when they were due.
     queue: VecDeque<(u64, Instant)>,
     newest_next: bool,
+    /// How many requests the server could answer at that time.
+    tokens: (f64, Instant),
     outcome: Outcome,
 }
 
@@ -171,6 +178,13 @@ impl<'a> Simulation<'a> {
         self.in_flight.insert(id, sent);
         let index = self.sent_so_far;
         self.sent_so_far += 1;
+        let (per_second, burst) = self.case.capacity;
+        let (tokens, since) = self.tokens;
+        let tokens = burst.min(tokens + (now - since).as_secs_f64() * per_second);
+        self.tokens = ((tokens - 1.0).max(0.0), now);
+        if tokens < 1.0 {
+            return;
+        }
         let (from, to) = self.case.outage;
         if (self.start + from..self.start + to).contains(&now) {
             return;
@@ -242,7 +256,9 @@ impl<'a> Simulation<'a> {
                 return;
             };
             let has_time = now - due + self.waiting.time_to_reply(timeout) <= timeout;
-            if has_time && !self.waiting.turns_away(due) {
+            let turned_away = has_time && self.waiting.turns_away(due);
+            self.outcome.turned_away += u64::from(turned_away);
+            if has_time && !turned_away {
                 self.newest_next = self.waiting.selects_sample(timeout, now);
                 self.send(id, due, true, now);
             }
@@ -261,9 +277,10 @@ fn simulate(case: Case) -> Outcome {
         .targets
         .borrow_mut()
         .insert(target, waiting.clone());
+    let start = Instant::now();
     let mut simulation = Simulation {
         case,
-        start: Instant::now(),
+        start,
         reclaimer: &reclaimer,
         waiting: &waiting,
         rng: SmallRng::seed_from_u64(case.seed),
@@ -272,6 +289,7 @@ fn simulate(case: Case) -> Outcome {
         due_so_far: 0,
         sent_so_far: 0,
         in_flight: BTreeMap::new(),
+        tokens: (case.capacity.1, start),
         queue: VecDeque::new(),
         newest_next: false,
         outcome: Outcome::default(),
@@ -347,6 +365,65 @@ fn slow_replies_are_noticed_after_an_outage() {
                 let enough = 3 * per_second;
                 assert!(outcome.answered >= enough, "{case:?}: {outcome:?}");
             }
+        }
+    }
+}
+
+/// Loss that never changes is no reason to refuse requests, however much it is.
+#[test]
+fn steady_loss_turns_no_request_away() {
+    let sec = Duration::from_secs;
+    // With few sockets, few are lost at a time.
+    for (rate, sockets) in [(65, 8), (300, 16), (1500, 128), (1500, 600)] {
+        for percent in [1, 10, 20, 40, 60] {
+            for seed in 0..3 {
+                let case = Case {
+                    interval: sec(1) / rate,
+                    sockets,
+                    timeout: sec(5),
+                    loss_timeout: sec(1),
+                    special: Special::Share(f64::from(percent) / 100.0),
+                    special_delay: None,
+                    changes_at: sec(0),
+                    judged_from: sec(0),
+                    end: sec(20),
+                    seed,
+                    ..CASE
+                };
+                let outcome = simulate(case);
+                assert_eq!(outcome.turned_away, 0, "{case:?}: {outcome:?}");
+            }
+        }
+    }
+}
+
+/// Many requests wait after an outage. If the server only takes small bursts, it
+/// must not get all of them at once: it would lose most, which would hold the
+/// sockets like an outage, and so on.
+#[test]
+fn a_server_near_its_limit_recovers_from_an_outage() {
+    let ms = Duration::from_millis;
+    // With so few sockets, few are lost.
+    let loads = [(1235, 600, 65.0), (1235, 24, 8.0), (1235, 16, 20.0)];
+    for (rate, sockets, burst) in loads.into_iter().chain([(65, 16, 4.0), (20, 8, 2.0)]) {
+        for outage in [500, 1000] {
+            let end = 20_000 + outage;
+            let case = Case {
+                interval: Duration::from_secs(1) / rate,
+                sockets,
+                timeout: ms(5000),
+                loss_timeout: ms(1000),
+                special: Special::Share(0.0),
+                delay: ms(0),
+                capacity: (f64::from(rate) / 0.95, burst),
+                outage: (ms(20_000), ms(end)),
+                judged_from: ms(end + 3000),
+                end: ms(end + 6000),
+                ..CASE
+            };
+            let outcome = simulate(case);
+            let enough = u64::from(rate) * 3 * 95 / 100;
+            assert!(outcome.answered >= enough, "{case:?}: {outcome:?}");
         }
     }
 }

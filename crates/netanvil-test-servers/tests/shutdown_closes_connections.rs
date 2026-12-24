@@ -16,6 +16,10 @@ use netanvil_test_servers::tcp::{start_tcp_echo, start_tcp_echo_with_config};
 use netanvil_test_servers::udp::start_udp_echo_with_config;
 use netanvil_test_servers::{ServerConfig, TestServer};
 
+/// Only for a server that hangs. On a machine with many times more to do than it
+/// has CPUs, accepting thousands of connections can take most of a minute.
+const PATIENCE: Duration = Duration::from_secs(120);
+
 fn header(mode: u8) -> Vec<u8> {
     let mut header = vec![VERSION_V2, HEADER_MIN as u8, mode, 0, 0, 0];
     header.extend_from_slice(&64u32.to_be_bytes());
@@ -32,9 +36,7 @@ fn open_sockets() -> usize {
 
 fn connect(server: SocketAddr) -> TcpStream {
     let client = TcpStream::connect(server).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
     client
 }
 
@@ -95,9 +97,7 @@ fn assert_closed(clients: Vec<TcpStream>, before: usize, what: &str) {
 /// Let a server wait for datagrams, on its own socket and on one for a client.
 fn exchange_datagram(server: SocketAddr) {
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
     client.connect(server).unwrap();
     // Long enough for a DNS query.
     client.send(&[0; 32]).unwrap();
@@ -157,7 +157,7 @@ fn stopping_a_server_closes_its_sockets() {
 
         let server = TestServer::builder().tcp(0).workers(2).build();
         let open = clients(server.tcp_addr().unwrap(), silent);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         while (server.metrics_snapshot().connections_accepted as usize) < open.len() {
             assert!(Instant::now() < deadline, "not all connections accepted");
             std::thread::sleep(Duration::from_millis(5));

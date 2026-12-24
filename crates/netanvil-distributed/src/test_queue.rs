@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
@@ -205,9 +205,11 @@ impl TestQueue {
         queue
     }
 
-    /// The state of all tests.
+    /// The state of all tests. If a request has panicked while it held this, all others
+    /// go on: its mistake can only have damaged the test that it was about, and no
+    /// client must be able to stop those of everybody else.
     fn lock(&self) -> MutexGuard<'_, QueueInner> {
-        self.inner.lock().unwrap()
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Enqueue a test from a `TestSpec` (API path), which then belongs to whoever
@@ -808,6 +810,20 @@ mod tests {
             targets: vec!["http://127.0.0.1:1/".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_mistake_in_one_request_does_not_stop_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let of_request = queue.clone();
+        let request = std::thread::spawn(move || {
+            let _state = of_request.lock();
+            panic!("a mistake");
+        });
+        request.join().unwrap_err();
+        let id = queue.enqueue_config(config(), String::new()).unwrap();
+        assert_eq!(queue.cancel_own(&id), CancelResult::Cancelled);
     }
 
     /// A queue with a test that is running. Its load may be over already.

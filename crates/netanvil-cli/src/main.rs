@@ -316,7 +316,8 @@ fn main() -> ExitCode {
     let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
-            let mut e = match access::about_old_option(&e) {
+            let advice = access::about_old_option(&e).or_else(|| dashboard::about_option(&e));
+            let mut e = match advice {
                 Some(text) => Cli::command().error(e.kind(), text),
                 None => e,
             };
@@ -675,6 +676,22 @@ mod tests {
         }
         assert!(parse("test T --api-port 1 --certs x").is_ok());
         assert!(parse("test T --certs x").is_err(), "it has no effect");
+    }
+
+    #[test]
+    fn whoever_wants_to_see_a_test_is_told_which_command_shows_it() {
+        for command in ["test T", "leader W T"] {
+            assert!(parse(&format!("{command} --dashboard")).is_ok());
+        }
+        for command in ["agent", "leader-server W", "watch --leader a:1"] {
+            let error = parse(&format!("{command} --dashboard")).unwrap_err();
+            let said = dashboard::about_option(&error).unwrap();
+            assert!(said.contains("netanvil-cli watch --leader"), "{said}");
+        }
+        for other in ["agent --dash", "agent --listen", "watch"] {
+            let error = parse(other).unwrap_err();
+            assert_eq!(dashboard::about_option(&error), None, "{other}");
+        }
     }
 
     #[test]

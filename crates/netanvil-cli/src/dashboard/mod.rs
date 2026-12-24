@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clap::error::{ContextKind, ErrorKind};
 use netanvil_dashboard::{is_gone, App, Command, CtrlC, Dashboard, Look, Setup, Source, PATIENCE};
 use netanvil_proto::live::{About, Phase};
 use netanvil_proto::log::{missing, Level, Line, Log};
@@ -18,6 +19,18 @@ use crate::stderr;
 
 /// How many lines wait for the view, which has more itself.
 pub const LINES: usize = 1_000;
+
+/// What to say if a command does not have this option, but somebody wants it.
+pub fn about_option(error: &clap::Error) -> Option<String> {
+    let name = error.get(ContextKind::InvalidArg);
+    let is_it = name.is_some_and(|name| name.to_string() == "--dashboard");
+    (is_it && error.kind() == ErrorKind::UnknownArgument).then(|| {
+        "--dashboard belongs to whoever starts a test, with 'netanvil-cli test' or 'netanvil-cli \
+         leader'. To see a test of a leader-server, and what its agents do: netanvil-cli watch \
+         --leader HOST:PORT"
+            .into()
+    })
+}
 
 /// The view, until this is dropped.
 pub struct View {

@@ -122,8 +122,18 @@ async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl In
 
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
-    JsonBody(spec): JsonBody<TestSpec>,
+    spec: Result<JsonBody<TestSpec>, Refused>,
 ) -> Answer<Value> {
+    let JsonBody(spec) = spec.map_err(|mut refused| {
+        // It is an option of the command line.
+        if refused.error.contains("unknown field `dashboard`") {
+            refused.error = "a test cannot have a `dashboard` of its own here, where nobody \
+                             sees a terminal. To see this test on yours: netanvil-cli watch \
+                             --leader HOST:PORT"
+                .into();
+        }
+        refused
+    })?;
     let id = state.queue.enqueue(spec).map_err(|e| match e {
         EnqueueError::Invalid(e) => Refused::invalid(format!("invalid spec: {e}")),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

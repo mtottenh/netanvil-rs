@@ -222,6 +222,18 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
     }
 }
 
+/// Somebody knows it from the command line.
+#[test]
+fn whoever_wants_to_see_a_submitted_test_is_told_how() {
+    let (addr, _) = start_server();
+    let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
+    spec["dashboard"] = true.into();
+    let (status, answer) = post(&addr, "/tests", &spec.to_string());
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("netanvil-cli watch"), "{error}");
+    assert_eq!(status, 400);
+}
+
 #[test]
 fn create_test_with_invalid_duration_returns_400() {
     let (addr, _) = start_server();

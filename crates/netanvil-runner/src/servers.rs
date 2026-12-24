@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
+use netanvil_types::kinds::TargetForm;
 use netanvil_types::target::resolve_target;
 use netanvil_types::{DnsMode, Protocol, TestConfig};
 
@@ -77,12 +78,14 @@ impl Destinations {
     /// The addresses that connections can lead to, in the order in which they are
     /// tried.
     fn addrs(&self, target: &Target) -> Option<Vec<SocketAddr>> {
-        let mut addrs: Vec<_> = match self.protocol {
-            Protocol::Http => {
+        let mut addrs: Vec<_> = match self.protocol.facts().target_form {
+            TargetForm::Url => {
                 let host = target.host.trim_matches(['[', ']']);
                 (host, target.port).to_socket_addrs().ok()?.collect()
             }
-            protocol => vec![resolve_target(&target.to_string(), protocol).ok()?],
+            TargetForm::Address => {
+                vec![resolve_target(&target.to_string(), self.protocol).ok()?]
+            }
         };
         // An IPv4 address that is written as an IPv6 one is still the same.
         for addr in &mut addrs {
@@ -124,19 +127,23 @@ fn by_server(targets: impl Iterator<Item = (Target, f64, Vec<SocketAddr>)>) -> V
 
 impl Target {
     pub(crate) fn parse(target: &str, protocol: Protocol) -> Option<Self> {
-        if protocol == Protocol::Http {
-            let url = url::Url::parse(target).ok()?;
-            return Some(Self {
-                host: url.host_str()?.to_string(),
-                port: url.port_or_known_default()?,
-            });
+        match protocol.facts().target_form {
+            TargetForm::Url => {
+                let url = url::Url::parse(target).ok()?;
+                Some(Self {
+                    host: url.host_str()?.to_string(),
+                    port: url.port_or_known_default()?,
+                })
+            }
+            TargetForm::Address => {
+                let address = target.split_once("://").map_or(target, |(_, rest)| rest);
+                let (host, port) = address.rsplit_once(':')?;
+                Some(Self {
+                    host: host.to_string(),
+                    port: port.parse().ok()?,
+                })
+            }
         }
-        let address = target.split_once("://").map_or(target, |(_, rest)| rest);
-        let (host, port) = address.rsplit_once(':')?;
-        Some(Self {
-            host: host.to_string(),
-            port: port.parse().ok()?,
-        })
     }
 }
 

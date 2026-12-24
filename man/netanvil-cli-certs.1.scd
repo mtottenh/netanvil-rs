@@ -93,9 +93,9 @@ changes nothing.
 	of the CA and the copies of its certificates belong to it.
 
 *--as* _KIND_
-	What the certificate is for: _agent_ or _leader_. Default for *request*:
-	_agent_. With *sign* it has to be given, because the request does not decide
-	it.
+	What the certificate is for: _agent_ or _leader_. Default: _agent_ (with
+	*request*). With *sign* it has to be given, because the request does not
+	decide it.
 
 *--name* _NAME_
 	With *sign*: what this agent or leader is called, in up to 64 characters out

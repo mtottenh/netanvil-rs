@@ -300,6 +300,11 @@ async fn cancel_test(State(state): State<Arc<LeaderApiState>>, Path(id): Path<St
             (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
         }
         CancelResult::Stopping => action("stopping"),
+        CancelResult::OnlyWaiting => {
+            let message = "the test is over and only waits for its last requests; \
+                           to end that, send this request again";
+            Json(json!({ "ok": true, "action": "waiting", "message": message })).into_response()
+        }
         CancelResult::AlreadyDone(status) => {
             Refused::conflict(format!("test already {status}")).into_response()
         }

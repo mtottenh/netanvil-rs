@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use crate::config::{
     ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginLimits,
-    PluginType, Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
-    UdpProtocolConfig,
+    ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
+use crate::kinds::{is_encrypted, Protocol};
 use crate::target::{check_target, without_credentials};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
@@ -25,7 +25,7 @@ pub const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 /// second, so a leader would find nothing new more often than that. The upper
 /// limit is there because the progress and metrics of a running test are only
 /// updated once per interval.
-const CONTROL_INTERVALS: RangeInclusive<Duration> =
+pub const CONTROL_INTERVALS: RangeInclusive<Duration> =
     Duration::from_secs(1)..=Duration::from_secs(60);
 
 /// More than any machine has CPUs. Whether there are enough CPUs is not checked:
@@ -58,10 +58,16 @@ fn check_duration(name: &str, d: Duration) -> Result<()> {
 pub fn check_not_too_long(name: &str, d: Duration) -> Result<()> {
     if d > MAX_DURATION {
         return fail(format!(
-            "{name} must not be longer than 365 days, got {d:?}"
+            "{name} must not be longer than {}, got {d:?}",
+            max_duration()
         ));
     }
     Ok(())
+}
+
+/// [`MAX_DURATION`] in messages.
+pub(crate) fn max_duration() -> String {
+    format!("{} days", MAX_DURATION.as_secs() / (24 * 3600))
 }
 
 /// Check a requested rate: 0, which pauses the load, or a rate that the
@@ -84,9 +90,8 @@ fn check_fraction(name: &str, v: f64) -> Result<()> {
     }
 }
 
-/// The upper bounds matter because an agent runs whatever is submitted to it.
 fn check_plugin_limits(limits: &PluginLimits) -> Result<()> {
-    let check = |name, value: u64, allowed: std::ops::RangeInclusive<u64>| {
+    let check = |name, value: u64, allowed: RangeInclusive<u64>| {
         if allowed.contains(&value) {
             Ok(())
         } else {
@@ -97,9 +102,12 @@ fn check_plugin_limits(limits: &PluginLimits) -> Result<()> {
             ))
         }
     };
-    check("load_timeout_ms", limits.load_timeout_ms, 1..=60_000)?;
-    check("call_timeout_ms", limits.call_timeout_ms, 1..=10_000)?;
-    check("memory_mb", limits.memory_mb.into(), 16..=2048)
+    let memory = PluginLimits::MEMORY_MB;
+    let memory = u64::from(*memory.start())..=u64::from(*memory.end());
+    let (load, call) = (limits.load_timeout_ms, limits.call_timeout_ms);
+    check("load_timeout_ms", load, PluginLimits::LOAD_TIMEOUT_MS)?;
+    check("call_timeout_ms", call, PluginLimits::CALL_TIMEOUT_MS)?;
+    check("memory_mb", limits.memory_mb.into(), memory)
 }
 
 impl TestConfig {
@@ -164,12 +172,8 @@ impl TestConfig {
                 ));
             }
         }
-        if self.external_metrics_url.is_some() != self.external_metrics_field.is_some() {
-            return fail("external_metrics_url and external_metrics_field must be given together");
-        }
-        if let Some(url) = &self.external_metrics_url {
-            check_metrics_url(url)
-                .map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?;
+        if let Some(source) = &self.external_metrics {
+            source.check()?;
         }
         self.validate_connections()?;
 
@@ -177,24 +181,25 @@ impl TestConfig {
             if plugin.source.is_empty() {
                 return fail("plugin source is empty");
             }
-            if plugin.plugin_type != PluginType::Wasm
-                && std::str::from_utf8(&plugin.source).is_err()
-            {
+            let kind = plugin.plugin_type.facts();
+            if kind.is_text && std::str::from_utf8(&plugin.source).is_err() {
                 return fail("plugin source is not valid UTF-8 text");
             }
-            if plugin.plugin_type == PluginType::Hybrid && protocol != Protocol::Http {
+            if kind.only_http && protocol != Protocol::Http {
                 return fail(format!(
-                    "hybrid plugins only support HTTP, but the test protocol is {protocol}"
+                    "{} plugins only support HTTP, but the test protocol is {protocol}",
+                    kind.name
                 ));
             }
             check_plugin_limits(&plugin.limits)?;
-            if plugin.plugin_type == PluginType::Hybrid
+            if !kind.generates_requests
                 && plugin.limits.call_timeout_ms != PluginLimits::default().call_timeout_ms
             {
-                return fail(
-                    "plugin.limits.call_timeout_ms has no effect with a hybrid plugin, which is \
+                return fail(format!(
+                    "plugin.limits.call_timeout_ms has no effect with a {} plugin, which is \
                      only called when it is loaded",
-                );
+                    kind.name
+                ));
             }
         }
 
@@ -225,7 +230,7 @@ impl TestConfig {
     pub fn measured_signals(&self) -> Vec<&str> {
         let headers = self.response_signal_headers.iter().map(|s| s.signal_name());
         headers
-            .chain(self.external_metrics_field.as_deref())
+            .chain(self.external_metrics.iter().map(|s| s.field.as_str()))
             .collect()
     }
 
@@ -277,12 +282,14 @@ impl TestConfig {
             return fail("at least one target is required");
         }
         for target in &self.targets {
-            let implied = Protocol::from_target(target);
-            if protocol == Protocol::Http && implied != Protocol::Http {
-                return fail(format!(
-                    "target '{}' needs a '{implied}' protocol section, but none is configured",
-                    without_credentials(target)
-                ));
+            if protocol == Protocol::Http {
+                let implied = Protocol::from_target(target)?;
+                if implied != protocol {
+                    return fail(format!(
+                        "target '{}' needs a '{implied}' protocol section, but none is configured",
+                        without_credentials(target)
+                    ));
+                }
             }
             check_target(target, protocol)?;
         }
@@ -348,10 +355,7 @@ impl TestConfig {
         }
         if let Some(tls) = &self.tls_client {
             // A plugin returns full URLs, which may well be https.
-            let is_https = |target: &String| {
-                url::Url::parse(target).is_ok_and(|target| target.scheme() == "https")
-            };
-            if self.plugin.is_none() && !self.targets.iter().any(is_https) {
+            if self.plugin.is_none() && !self.targets.iter().any(|t| is_encrypted(t)) {
                 return fail("tls_client has no effect without an https:// target or a plugin");
             }
             if tls.client_cert.is_some() != tls.client_key.is_some() {
@@ -397,12 +401,20 @@ impl TestConfig {
             return only_http(name);
         }
         let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
-        let connectionless = matches!(options.kind(), Protocol::Udp | Protocol::Dns);
-        if connectionless && !keeps_alive {
-            return fail("connections.connection_policy is not supported for UDP and DNS");
-        }
-        if connectionless && connections.max_connections_per_core.is_some() {
-            return fail("connections.max_connections_per_core is not supported for UDP and DNS");
+        let protocol = options.kind();
+        if !protocol.facts().has_connections() {
+            let unused = [
+                ("connection_policy", !keeps_alive),
+                (
+                    "max_connections_per_core",
+                    connections.max_connections_per_core.is_some(),
+                ),
+            ];
+            if let Some((name, _)) = unused.iter().find(|(_, is_set)| *is_set) {
+                return fail(format!(
+                    "connections.{name} is not supported for {protocol}, which has no connections"
+                ));
+            }
         }
         // A plugin replaces the generated request, so the options describing
         // that request are only required without one.
@@ -445,16 +457,6 @@ impl TestConfig {
             }
             ProtocolConfig::Redis(_) => Ok(()),
         }
-    }
-}
-
-/// Check the URL of external metrics. The error does not repeat it, as it can
-/// contain a password.
-pub fn check_metrics_url(url: &str) -> std::result::Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
-    match parsed.scheme() {
-        "http" | "https" => Ok(()),
-        _ => Err("must be an http or https URL".into()),
     }
 }
 
@@ -651,6 +653,8 @@ mod tests {
     use crate::config::*;
     use crate::distribution::ValueDistribution;
     use crate::dns_spec::DnsQueryType;
+    use crate::MetricsSource;
+    use crate::PluginType;
 
     fn with(edit: impl FnOnce(&mut TestConfig)) -> Result<()> {
         let mut config = TestConfig::default();
@@ -971,22 +975,18 @@ mod tests {
     }
 
     #[test]
-    fn external_metrics_need_a_url_and_a_field() {
-        let given = |url: bool, field: bool| {
+    fn external_metrics_need_a_url() {
+        let given = |url: &str| {
             with(|c| {
-                c.external_metrics_url = url.then(|| "http://127.0.0.1/load".into());
-                c.external_metrics_field = field.then(|| "load".into());
+                c.external_metrics = Some(MetricsSource {
+                    url: url.into(),
+                    field: "load".into(),
+                });
             })
         };
-        assert!(given(true, true).is_ok());
-        rejects(given(true, false), "external_metrics_field");
-        rejects(given(false, true), "external_metrics_url");
+        given("http://127.0.0.1/load").unwrap();
         for url in ["127.0.0.1/load", "file:///load", "http://"] {
-            let bad = with(|c| {
-                c.external_metrics_url = Some(url.into());
-                c.external_metrics_field = Some("load".into());
-            });
-            rejects(bad, "external_metrics_url");
+            rejects(given(url), "external metrics URL");
         }
     }
 

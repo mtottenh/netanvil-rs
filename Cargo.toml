@@ -119,7 +119,7 @@ rand = { version = "0.8", features = ["small_rng"] }
 rand_distr = "0.4"
 
 # CLI
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "string"] }
 
 # Workspace crate dependencies
 netanvil-types = { path = "crates/netanvil-types" }

@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 
+use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
+use netanvil_types::parse::format_duration;
 use netanvil_types::{
     check_rps, BaselineMultiplier, BoundsConfig, ConstraintClassConfig, ConstraintConfig,
     ExternalMetricRef, GainsConfig, IncreasePolicyConfig, InternalMetric, MetricRef, RateConfig,
@@ -166,12 +168,21 @@ fn is_latency(metric: &MetricRef) -> bool {
     )
 }
 
+fn help_for_autotune_duration() -> String {
+    let default = format_duration(GainsConfig::DEFAULT_AUTOTUNE_DURATION);
+    let least = format_duration(MIN_LIMIT);
+    format!(
+        "How long automatic tuning may wait for the target to respond, at least {MIN_INTERVALS} \
+         control intervals and {least} [default: {default}]"
+    )
+}
+
 #[derive(clap::Args)]
 #[command(next_help_heading = "Request rate")]
 pub struct RateArgs {
     /// Requests per second, by all agents together. In adaptive mode, the rate
     /// during the warmup
-    #[arg(long, default_value = "100")]
+    #[arg(long, default_value_t = RateConfig::DEFAULT_RPS)]
     rps: f64,
 
     /// How the rate is controlled: "static", "step" or "adaptive"
@@ -221,10 +232,9 @@ pub struct RateArgs {
     #[arg(long, value_parser = gains, requires = "any_setpoint")]
     gains: Option<Gains>,
 
-    /// How long automatic tuning may wait for the target to respond, at least 12
-    /// control intervals and 36s [default: 3s]
     #[arg(
         long,
+        help = help_for_autotune_duration(),
         alias = "pid-autotune-duration",
         value_parser = parse_duration,
         requires = "any_setpoint",
@@ -254,7 +264,7 @@ pub struct RateArgs {
     /// Lowest usual latency in milliseconds to assume. Without it, the limits of
     /// very fast services would be below what the scheduling of the operating
     /// system adds
-    #[arg(long, default_value = "4.0")]
+    #[arg(long, default_value_t = BaselineMultiplier::DEFAULT_FLOOR_MS)]
     baseline_floor: f64,
 
     /// JSON file with a complete configuration for adaptive mode. Takes the
@@ -387,8 +397,10 @@ impl RateArgs {
                 gains: match self.gains {
                     Some(Gains { kp, ki, kd }) => GainsConfig::Manual { kp, ki, kd },
                     None => GainsConfig::Auto {
-                        autotune_duration: self.autotune_duration.unwrap_or(Duration::from_secs(3)),
-                        smoothing: 0.3,
+                        autotune_duration: self
+                            .autotune_duration
+                            .unwrap_or(GainsConfig::DEFAULT_AUTOTUNE_DURATION),
+                        smoothing: GainsConfig::DEFAULT_SMOOTHING,
                     },
                 },
             }));

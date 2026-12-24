@@ -5,6 +5,7 @@
 //! all options and all fields to find those that have no counterpart.
 
 use std::ffi::OsString;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,12 +13,14 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::parser::ValueSource;
 use clap::ArgMatches;
 
-use netanvil_types::parse::parse_duration;
+use netanvil_runner::MAX_SOCKETS;
+use netanvil_types::kinds::{enumerate, is_encrypted, ProtocolFacts};
+use netanvil_types::parse::{format_duration, parse_duration};
 use netanvil_types::{
     Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginLimits,
     PluginType, Protocol, ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
-    SchedulerConfig, TcpFraming, TcpProtocolConfig, TcpTestMode, TestSpec, UdpMatching,
-    UdpProtocolConfig, ValueDistribution,
+    SchedulerConfig, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, TestSpec, UdpMatching,
+    UdpProtocolConfig, ValueDistribution, CONTROL_INTERVALS,
 };
 
 use crate::parsing::{
@@ -29,19 +32,119 @@ use crate::target_args::TargetArgs;
 
 const REDIS_PASSWORD: &str = "NETANVIL_REDIS_PASSWORD";
 
+/// Queried if nothing else is given.
+const DNS_DOMAIN: &str = "example.com";
+
+fn help_for_url() -> String {
+    let schemes = Protocol::all_schemes();
+    format!("Target URLs: {schemes}. Requests go to each in turn. Repeatable")
+}
+
+fn help_for_plugin() -> String {
+    let extensions = PluginType::ALL.iter().filter_map(|t| t.facts().extension);
+    let extensions: Vec<_> = extensions.map(|e| format!(".{e}")).collect();
+    format!("Path to a plugin ({})", extensions.join(", "))
+}
+
+fn help_for_plugin_type() -> String {
+    let types = PluginType::ALL.iter().map(|t| t.facts());
+    let types: Vec<_> = types
+        .map(|t| format!("\"{}\" ({})", t.name, t.summary))
+        .collect();
+    let types = types.join(", ");
+    format!("Plugin type: {types}, or \"auto\" for that of the file extension")
+}
+
+/// Where the defaults of options come from that have one in the configuration.
+fn defaults() -> TestConfig {
+    TestConfig::default()
+}
+
+/// A default that depends on the protocol: `30s for HTTP, 5s for UDP and DNS`.
+/// Without those for which `value` returns `None`.
+pub fn default_by_protocol(value: impl Fn(&ProtocolFacts) -> Option<String>) -> String {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for facts in Protocol::ALL.iter().map(|p| p.facts()) {
+        let Some(value) = value(facts) else { continue };
+        let title = facts.title.to_string();
+        match groups.iter_mut().find(|(known, _)| *known == value) {
+            Some((_, titles)) => titles.push(title),
+            None => groups.push((value, vec![title])),
+        }
+    }
+    let groups = groups.iter();
+    let groups: Vec<_> = groups
+        .map(|(value, titles)| format!("{value} for {}", enumerate(titles, "and")))
+        .collect();
+    groups.join(", ")
+}
+
+/// The longest of the limits in milliseconds.
+fn up_to(limits: RangeInclusive<u64>) -> String {
+    format_duration(Duration::from_millis(*limits.end()))
+}
+
+fn help_for_plugin_load_timeout() -> String {
+    let most = up_to(PluginLimits::LOAD_TIMEOUT_MS);
+    format!("Time that loading the plugin and its init function may take, at most {most}")
+}
+
+fn help_for_plugin_call_timeout() -> String {
+    let most = up_to(PluginLimits::CALL_TIMEOUT_MS);
+    format!(
+        "Time that a single call of a plugin function may take, at most {most}. A request whose \
+         generation takes longer is not sent"
+    )
+}
+
+fn help_for_plugin_memory() -> String {
+    let (least, most) = PluginLimits::MEMORY_MB.into_inner();
+    format!("Memory in MiB for each instance of the plugin (one per core), {least} to {most}")
+}
+
+fn help_for_udp_max_sockets() -> String {
+    format!(
+        "Maximum number of sockets per core for replies with raw matching [default: the core's \
+         share of half the open files limit or of nine tenths of the local ports, at most {MAX_SOCKETS}]"
+    )
+}
+
+fn help_for_redis_command() -> String {
+    let default = RedisProtocolConfig::default().command;
+    format!("Command to send [default: {default}]")
+}
+
+fn help_for_dns_domains() -> String {
+    format!("Comma-separated domain names to query [default: {DNS_DOMAIN}]")
+}
+
+fn help_for_drain_timeout() -> String {
+    let most = format_duration(TestConfig::MAX_DEFAULT_DRAIN_TIMEOUT);
+    format!(
+        "How long to wait for in-flight requests at the end of the test [default: slightly more \
+         than --timeout, at most {most}]"
+    )
+}
+
+fn help_for_control_interval() -> String {
+    let (least, most) = CONTROL_INTERVALS.into_inner();
+    let (least, most) = (format_duration(least), format_duration(most));
+    format!("How often the rate is adjusted, from {least} to {most}")
+}
+
 #[derive(clap::Args)]
 pub struct TestArgs {
-    /// Target URLs: http://, https://, tcp://, udp://, dns:// or redis://.
-    /// Requests go to each in turn. Repeatable
     #[arg(long, required_unless_present = "plugin", num_args = 1..)]
+    #[arg(help = help_for_url())]
     url: Vec<String>,
 
     /// Test duration (e.g. "10s", "1m", "500ms")
-    #[arg(long, default_value = "10s", value_parser = duration)]
+    #[arg(long, value_parser = duration)]
+    #[arg(default_value = format_duration(defaults().duration))]
     duration: String,
 
     /// Number of worker cores of each node (0 = auto-detect)
-    #[arg(long, default_value = "0")]
+    #[arg(long, default_value_t = defaults().num_cores)]
     cores: usize,
 
     /// Never poll while waiting for the next request. That saves CPU time, but
@@ -88,28 +191,25 @@ pub struct TestArgs {
 #[derive(clap::Args)]
 #[command(next_help_heading = "Plugin that generates the requests")]
 struct PluginArgs {
-    /// Path to a plugin script (.lua, .rhai, .js) or WASM module (.wasm)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help = help_for_plugin())]
     plugin: Option<String>,
 
-    /// Plugin type: "hybrid" (Lua configuration, native generator),
-    /// "lua" (Lua per request), "wasm" (WASM per request),
-    /// "rhai" (Rhai per request), or "js" (V8 JavaScript, requires --features v8).
-    /// Auto-detected from file extension if omitted.
     #[arg(long, value_name = "TYPE", default_value = "auto")]
+    #[arg(help = help_for_plugin_type())]
     plugin_type: String,
 
-    /// Time that loading the plugin and its init function may take, at most 60s
-    #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = parse_duration)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(help = help_for_plugin_load_timeout())]
+    #[arg(default_value = format_duration(PluginLimits::default().load_timeout()))]
     plugin_load_timeout: Duration,
 
-    /// Time that a single call of a plugin function may take, at most 10s.
-    /// A request whose generation takes longer is not sent
-    #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(help = help_for_plugin_call_timeout())]
+    #[arg(default_value = format_duration(PluginLimits::default().call_timeout()))]
     plugin_call_timeout: Duration,
 
-    /// Memory in MiB for each instance of the plugin (one per core), 16 to 2048
-    #[arg(long, value_name = "MIB", default_value_t = 128)]
+    #[arg(long, value_name = "MIB", help = help_for_plugin_memory())]
+    #[arg(default_value_t = PluginLimits::default().memory_mb)]
     plugin_memory: u32,
 }
 
@@ -117,7 +217,7 @@ struct PluginArgs {
 #[command(next_help_heading = "HTTP requests")]
 struct HttpArgs {
     /// HTTP method, usually in upper case
-    #[arg(long, default_value = "GET")]
+    #[arg(long, default_value = defaults().method)]
     method: String,
 
     /// Add a header to every request (format: "Name: Value"). Repeatable.
@@ -125,7 +225,7 @@ struct HttpArgs {
     header: Vec<(String, String)>,
 
     /// HTTP status codes >= this value count as errors (0 = transport errors only)
-    #[arg(long, default_value = "400")]
+    #[arg(long, default_value_t = defaults().error_status_threshold)]
     error_threshold: u16,
 
     /// Read a number from a response header, for the rate controller to use as
@@ -225,22 +325,20 @@ struct UdpArgs {
     #[arg(long, default_value = "raw")]
     udp_matching: UdpMatching,
 
-    /// Maximum number of sockets per core for replies with raw matching
-    /// [default: the core's share of half the open files limit, up to 4096]
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help = help_for_udp_max_sockets())]
     udp_max_sockets: Option<usize>,
 
     /// When too many requests wait for replies, those that have waited this
     /// long may be given up (e.g. "500ms")
-    #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(default_value = format_duration(UdpProtocolConfig::default().loss_timeout))]
     udp_loss_timeout: Duration,
 }
 
 #[derive(clap::Args)]
 #[command(next_help_heading = "DNS queries")]
 struct DnsArgs {
-    /// Comma-separated domain names to query [default: example.com]
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', help = help_for_dns_domains())]
     dns_domains: Vec<String>,
 
     /// DNS query type: A, AAAA, MX, CNAME, TXT, NS, SOA, PTR, SRV, ANY
@@ -255,8 +353,7 @@ struct DnsArgs {
 #[derive(clap::Args)]
 #[command(next_help_heading = "Redis commands")]
 struct RedisArgs {
-    /// Command to send [default: PING]
-    #[arg(long)]
+    #[arg(long, help = help_for_redis_command())]
     redis_command: Option<String>,
 
     /// Argument of the command. Repeat it for each argument
@@ -307,13 +404,11 @@ struct CourseArgs {
     #[arg(long, value_name = "N")]
     max_bytes: Option<u64>,
 
-    /// How long to wait for in-flight requests at the end of the test.
-    /// Default: slightly more than --timeout, at most 10s.
-    #[arg(long, value_parser = duration)]
+    #[arg(long, value_parser = duration, help = help_for_drain_timeout())]
     drain_timeout: Option<String>,
 
-    /// How often the rate is adjusted, from 1s to 60s
-    #[arg(long, default_value = "3s", value_parser = duration)]
+    #[arg(long, value_parser = duration, help = help_for_control_interval())]
+    #[arg(default_value = format_duration(defaults().control_interval))]
     control_interval: String,
 }
 
@@ -348,6 +443,8 @@ struct RecordArgs {
 #[derive(Clone, Copy)]
 enum For {
     Protocols(&'static [Protocol]),
+    /// Protocols that have connections.
+    Connections,
     Mode(RateMode),
     /// Not with a plugin, which generates what the option describes.
     Native(&'static [Protocol]),
@@ -454,7 +551,7 @@ const RULES: &[(For, &[&str])] = &[
     ),
     (For::Native(HTTP), &["method"]),
     (
-        For::Protocols(&[Protocol::Http, Protocol::Tcp, Protocol::Redis]),
+        For::Connections,
         &[
             "max_connections",
             "connection_policy",
@@ -562,19 +659,16 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
     let mode = args.rate.rate_mode;
     let plugin_type = args.plugin.kind()?;
     let has_plugin = plugin_type.is_some();
-    let is_https = |url: &String| {
-        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
-    };
     let flag = |id: &str| format!("--{}", id.replace('_', "-"));
-    let names = |protocols: &[Protocol]| {
-        let names: Vec<_> = protocols.iter().map(Protocol::to_string).collect();
-        names.join(" and ")
+    let only_for = |protocols: &[Protocol]| {
+        let names = Protocol::names(protocols);
+        format!("is only for {names}, but the target is {protocol}")
     };
     for (rule, ids) in RULES {
         let problem = match rule {
-            For::Protocols(p) | For::Native(p) if !p.contains(&protocol) => {
-                format!("is only for {}, but the target is {protocol}", names(p))
+            For::Protocols(p) | For::Native(p) if !p.contains(&protocol) => only_for(p),
+            For::Connections if !protocol.facts().has_connections() => {
+                only_for(&Protocol::with_connections())
             }
             For::Native(_) if has_plugin => {
                 "has no effect with a plugin, which generates the requests".into()
@@ -582,7 +676,7 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
             For::Mode(needed) if *needed != mode => {
                 format!("has no effect without --rate-mode {}", needed.name())
             }
-            For::Https if !has_plugin && !args.url.iter().any(is_https) => {
+            For::Https if !has_plugin && !args.url.iter().any(|url| is_encrypted(url)) => {
                 "is only for https:// targets".into()
             }
             For::TcpModes(modes)
@@ -605,9 +699,10 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
             bail!("{} {problem}", flag(id));
         }
     }
-    if plugin_type == Some(PluginType::Hybrid) && is_given("plugin_call_timeout") {
-        bail!(
-            "--plugin-call-timeout has no effect with a hybrid plugin, which is only called when \
+    if let Some(kind) = plugin_type.filter(|kind| !kind.facts().generates_requests) {
+        ensure!(
+            !is_given("plugin_call_timeout"),
+            "--plugin-call-timeout has no effect with a {kind} plugin, which is only called when \
              it is loaded"
         );
     }
@@ -670,18 +765,20 @@ impl TestArgs {
     }
 
     fn build(self, given: &ArgMatches, redis_password: Option<OsString>) -> Result<TestSpec> {
-        let protocol = self
-            .url
-            .first()
-            .map_or(Protocol::Http, |t| Protocol::from_target(t));
+        let protocol = match self.url.first() {
+            Some(target) => Protocol::from_target(target)?,
+            // Then the plugin returns URLs.
+            None => Protocol::Http,
+        };
         check_effects(&self, given, protocol)?;
         let plugin = self.plugin.load()?;
         let has_plugin = plugin.is_some();
         // Others may leave out the payload, and then get this one.
-        if matches!(&plugin, Some(p) if p.plugin_type == PluginType::Wasm) {
+        let kind = plugin.as_ref().map(|plugin| plugin.plugin_type);
+        if let Some(kind) = kind.filter(|kind| kind.facts().always_sets_payload) {
             ensure!(
                 !self.payload.is_given(),
-                "a payload has no effect with a WASM plugin, which always generates one"
+                "a payload has no effect with a {kind} plugin, which always generates one"
             );
         }
 
@@ -866,7 +963,7 @@ impl DnsArgs {
             .map(String::from)
             .collect();
         if self.dns_domains.is_empty() {
-            domains.push("example.com".into());
+            domains.push(DNS_DOMAIN.into());
         }
         DnsProtocolConfig {
             domains,
@@ -914,7 +1011,6 @@ fn password(file: Option<&Path>, from_environment: Option<OsString>) -> Result<O
 mod tests {
     use super::*;
     use clap::{CommandFactory, FromArgMatches, Parser};
-    use netanvil_types::TestConfig;
     use serde_json::Value;
     use std::collections::BTreeSet;
 
@@ -947,6 +1043,51 @@ mod tests {
             Ok(_) => panic!("{args}: must be an error"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    #[test]
+    fn the_defaults_are_those_of_the_configuration() {
+        for protocol in Protocol::ALL {
+            let target = format!("{}://localhost:8080", protocol.name());
+            // The only thing that a test needs.
+            let (more, payload) = match protocol {
+                Protocol::Tcp => ("--payload x", b"x".to_vec()),
+                _ => ("", Vec::new()),
+            };
+            let expected = TestConfig {
+                targets: vec![target.clone()],
+                protocol: match protocol {
+                    Protocol::Http => None,
+                    Protocol::Tcp => Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+                        payload,
+                        ..Default::default()
+                    })),
+                    Protocol::Udp => Some(ProtocolConfig::Udp(Default::default())),
+                    // In a configuration, there have to be some.
+                    Protocol::Dns => Some(ProtocolConfig::Dns(DnsProtocolConfig {
+                        domains: vec![DNS_DOMAIN.into()],
+                        ..Default::default()
+                    })),
+                    Protocol::Redis => Some(ProtocolConfig::Redis(Default::default())),
+                },
+                ..Default::default()
+            };
+            let config = config(&format!("--url {target} {more}"));
+            assert_eq!(format!("{config:?}"), format!("{expected:?}"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("plugin.lua");
+        std::fs::write(&plugin, "-- nothing").unwrap();
+        let plugin = config(&format!("--url http://a --plugin {}", plugin.display())).plugin;
+        assert_eq!(plugin.unwrap().limits, PluginLimits::default());
+    }
+
+    #[test]
+    fn a_default_can_depend_on_the_protocol() {
+        let default = default_by_protocol(|p| p.credentials.map(|_| "some".into()));
+        assert_eq!(default, "some for HTTP and Redis");
+        let default = default_by_protocol(|p| Some(p.schemes[0].name.len().to_string()));
+        assert_eq!(default, "4 for HTTP, 3 for TCP, UDP and DNS, 5 for Redis");
     }
 
     /// Two sets of arguments that differ in one option. In between is what they
@@ -1558,6 +1699,12 @@ mod tests {
             ("dns", "dns://a:1"),
             ("redis", "redis://a:1"),
         ];
+        for protocol in Protocol::ALL {
+            for scheme in protocol.facts().schemes {
+                let is_covered = targets.iter().any(|(name, _)| *name == scheme.name);
+                assert!(is_covered, "no target with {}://", scheme.name);
+            }
+        }
         for (option, needs, protocols) in EFFECTS {
             for (protocol, target) in targets {
                 let has_effect = |p| p == protocol || (p, protocol) == ("http", "https");
@@ -1641,6 +1788,19 @@ mod tests {
     }
 
     #[test]
+    fn a_target_needs_a_known_scheme() {
+        for target in ["a:1", "ftp://a", "tpc://a:1"] {
+            let error = error(&format!("--url {target} --mode echo"));
+            assert!(error.contains(&format!("'{target}'")), "{error}");
+            assert!(error.contains("https://, tcp://"), "{error}");
+        }
+        assert_eq!(
+            config("--url TCP://a:1 --payload x").protocol_kind(),
+            Protocol::Tcp
+        );
+    }
+
+    #[test]
     fn what_a_plugin_generates_cannot_be_given() {
         let files = Files::new();
         let refused = [
@@ -1678,7 +1838,7 @@ mod tests {
         for target in ["tcp://a:1", "udp://a:1"] {
             let args = with(target, "--payload x").replace("plugin.lua", "plugin.wasm");
             let error = error(&args);
-            assert!(error.contains("no effect with a WASM plugin"), "{error}");
+            assert!(error.contains("no effect with a wasm plugin"), "{error}");
         }
     }
 

@@ -119,8 +119,6 @@ pub(crate) struct SaturationDetector {
     /// Counters of the timer thread at the last tick.
     dispatched: u64,
     dropped: u64,
-    /// Timer drops at the end of the warmup.
-    warmup_dropped: Option<u64>,
     last_assessment: SaturationAssessment,
     in_flight_limit_warned: bool,
 }
@@ -154,7 +152,6 @@ impl SaturationDetector {
             expected: 0.0,
             dispatched: 0,
             dropped: 0,
-            warmup_dropped: None,
             last_assessment: SaturationAssessment::Healthy,
             in_flight_limit_warned: false,
         }
@@ -169,8 +166,7 @@ impl SaturationDetector {
         self.paused_since = since;
     }
 
-    pub fn end_warmup(&mut self, timer: &TimerStats) {
-        self.warmup_dropped = Some(timer.dropped.load(Ordering::Relaxed));
+    pub fn end_warmup(&mut self) {
         self.responsiveness.failed = false;
     }
 
@@ -190,9 +186,7 @@ impl SaturationDetector {
     /// Requests that the timer thread has dropped so far, not counting those of
     /// the warmup.
     pub fn dropped(&self, timer: &TimerStats) -> u64 {
-        // As long as it is not known how many there were, it is not over.
-        let dropped = timer.dropped.load(Ordering::Relaxed);
-        self.warmup_dropped.map_or(0, |warmup| dropped - warmup)
+        timer.dropped_measured.load(Ordering::Relaxed)
     }
 
     /// Completed requests per second during the last few ticks.

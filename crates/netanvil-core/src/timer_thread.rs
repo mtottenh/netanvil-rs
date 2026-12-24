@@ -33,6 +33,10 @@ pub struct TimerStats {
     pub dispatched: Arc<AtomicU64>,
     /// Total fire events dropped due to backpressure (channel full).
     pub dropped: Arc<AtomicU64>,
+    /// Those of them that belong to the measured part of the test.
+    pub dropped_measured: Arc<AtomicU64>,
+    /// Requests due before this time are warmup. Not set = none are.
+    measure_from: Arc<OnceLock<Instant>>,
 }
 
 impl Default for TimerStats {
@@ -46,7 +50,30 @@ impl TimerStats {
         Self {
             dispatched: Arc::new(AtomicU64::new(0)),
             dropped: Arc::new(AtomicU64::new(0)),
+            dropped_measured: Arc::new(AtomicU64::new(0)),
+            measure_from: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Requests that are due before `time` are warmup. To be called once, before
+    /// the timer thread starts.
+    pub fn measure_from(&self, time: Instant) {
+        let _ = self.measure_from.set(time);
+    }
+
+    /// Whether a request belongs to the warmup. As for the requests that a worker
+    /// gets, that depends on when it was due and not on when that was decided.
+    fn is_warmup(&self, due: Instant) -> bool {
+        self.measure_from.get().is_some_and(|&from| due < from)
+    }
+
+    /// Count requests that were due at this time but not sent. Returns how many
+    /// there were in total.
+    pub fn count_drops(&self, count: u64, due: Instant) -> u64 {
+        if !self.is_warmup(due) {
+            self.dropped_measured.fetch_add(count, Ordering::Relaxed);
+        }
+        self.dropped.fetch_add(count, Ordering::Relaxed) + count
     }
 }
 
@@ -545,20 +572,32 @@ impl Timer {
     }
 
     fn drop_overdue(&mut self, now: Instant) {
-        let skipped: u64 = self
-            .schedulers
-            .iter_mut()
-            .zip(&self.workers)
-            .filter(|(_, worker)| worker.is_some())
-            .map(|(scheduler, _)| scheduler.skip_overdue(now))
-            .sum();
+        let mut skip_until = |time| -> u64 {
+            self.schedulers
+                .iter_mut()
+                .zip(&self.workers)
+                .filter(|(_, worker)| worker.is_some())
+                .map(|(scheduler, _)| scheduler.skip_overdue(time))
+                .sum()
+        };
+        let warmup_end = self.stats.measure_from.get().copied();
+        let warmup = warmup_end.map_or(0, |end| skip_until(end.min(now)));
+        let measured = skip_until(now);
         self.rebuild_heap();
         if self.permit.as_ref().is_some_and(SendPermit::is_used_up) {
             return;
         }
-        if skipped > 0 {
-            tracing::warn!(skipped, "too many overdue requests, dropping the rest");
-            self.stats.dropped.fetch_add(skipped, Ordering::Relaxed);
+        if warmup + measured > 0 {
+            tracing::warn!(
+                skipped = warmup + measured,
+                "too many overdue requests, dropping the rest"
+            );
+            self.stats
+                .dropped
+                .fetch_add(warmup + measured, Ordering::Relaxed);
+            self.stats
+                .dropped_measured
+                .fetch_add(measured, Ordering::Relaxed);
         }
     }
 
@@ -612,7 +651,7 @@ impl Timer {
                     self.held_back.push((intended_time, id));
                     return;
                 }
-                let dropped = self.stats.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                let dropped = self.stats.count_drops(1, intended_time);
                 // Log at power-of-two intervals to avoid spamming the log
                 // under sustained backpressure.
                 if dropped.is_power_of_two() {

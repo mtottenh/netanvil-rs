@@ -1053,6 +1053,39 @@ fn overdue_requests_are_not_sent_without_permission() {
     }
 }
 
+/// Both when each is dropped by itself and when all are skipped at once.
+#[test]
+fn dropped_requests_of_the_warmup_are_told_apart() {
+    let second = Duration::from_secs(1);
+    for permit in [None, Some(SendPermit::until(Instant::now()))] {
+        let start = Instant::now() - second;
+        let overdue = ConstantRateScheduler::new(100.0, start, Some(second));
+        let (fire_tx, _fire_rx) = flume::bounded(1);
+        let (control_tx, _control_rx) = flume::unbounded();
+        let link = WorkerLink {
+            fire_tx,
+            control_tx,
+        };
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        cmd_tx.send(stop_now()).unwrap();
+        let stats = TimerStats::new();
+        // 40 are due before.
+        stats.measure_from(start + Duration::from_millis(395));
+        let sent = u64::from(permit.is_none());
+        timer_thread::timer_loop_with_permit(
+            vec![Box::new(overdue)],
+            vec![link],
+            cmd_rx,
+            stats.clone(),
+            permit,
+            Breaks::none(),
+        );
+        let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count(&stats.dropped), 100 - sent);
+        assert_eq!(count(&stats.dropped_measured), 60);
+    }
+}
+
 #[test]
 fn sending_ends_when_the_permit_does() {
     let start = Instant::now();

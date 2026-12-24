@@ -286,20 +286,27 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
     }
 }
 
+/// When a request was due decides whether it belongs to the warmup. The
+/// coordinator can be late for the end of it, and so can the timer.
 #[test]
 fn drops_during_the_warmup_are_not_in_the_result() {
-    let mut fake = fake(Duration::from_millis(1000));
-    fake.coordinator.warmup_duration(Duration::from_millis(100));
-    fake.timer_stats.dropped.store(7, Relaxed);
-    let dropped = fake.timer_stats.dropped.clone();
+    let start = Instant::now();
+    let mut fake = fake(Duration::from_millis(500));
+    let warmup = Duration::from_millis(400);
+    fake.coordinator.warmup_duration(warmup);
+    let measured = start + warmup + Duration::from_millis(50);
+    // Before the coordinator could notice the end of the warmup.
+    fake.timer_stats.count_drops(3, measured);
+    let stats = fake.timer_stats.clone();
     let later = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        dropped.fetch_add(3, Relaxed);
+        std::thread::sleep(Duration::from_millis(450));
+        stats.count_drops(7, start);
     });
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
     later.join().unwrap();
+    assert_eq!(fake.timer_stats.dropped.load(Relaxed), 10);
     assert_eq!(result.saturation.backpressure_drops, 3);
 }
 
@@ -329,11 +336,23 @@ fn the_time_of_a_test_includes_requests_that_were_sent_late() {
     assert!((delay..2 * delay).contains(&duration), "{duration:?}");
 }
 
+/// Even if the coordinator wakes up late for the start.
+#[test]
+fn drops_right_after_the_start_are_in_the_result() {
+    let mut fake = fake(Duration::from_millis(100));
+    fake.coordinator.warmup_duration(Duration::ZERO);
+    fake.timer_stats.count_drops(3, Instant::now());
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!(result.saturation.backpressure_drops, 3);
+}
+
 #[test]
 fn a_test_stopped_during_the_warmup_has_no_drops() {
     let mut fake = fake(Duration::from_secs(3600));
     fake.coordinator.warmup_duration(Duration::from_secs(1800));
-    fake.timer_stats.dropped.store(7, Relaxed);
+    fake.timer_stats.count_drops(7, Instant::now());
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
     tx.send(WorkerCommand::Stop).unwrap();

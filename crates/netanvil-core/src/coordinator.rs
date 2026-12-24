@@ -143,10 +143,11 @@ impl Coordinator {
     }
 
     /// Exclude requests scheduled during the first `d` from the results.
-    /// Must match what the workers were told.
+    /// Must match what the workers were told, and come before the timer starts.
     pub fn warmup_duration(&mut self, d: Duration) {
         self.measure_from = self.start_time + d;
         self.saturation.measure_from(self.measure_from);
+        self.timer_handle.stats.measure_from(self.measure_from);
     }
 
     /// Set a callback that receives live progress updates each tick.
@@ -344,7 +345,7 @@ impl Coordinator {
             self.threads.sleep_until(wake_at)?;
             if !self.warmup_ended && self.measure_from <= wake_at {
                 self.warmup_ended = true;
-                self.saturation.end_warmup(&self.timer_handle.stats);
+                self.saturation.end_warmup();
             }
             if wake_at >= deadline {
                 return Ok(false);

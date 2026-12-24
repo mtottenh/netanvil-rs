@@ -163,19 +163,36 @@ impl HttpNodeClient {
     }
 
     fn no_answer(&self, error: &reqwest::Error) -> NodeError {
-        let known = causes::<rustls::Error>(error).next();
-        let known = known.and_then(|e| meaning(e, self.until, SystemTime::now()));
-        let closed = |e: &io::Error| e.kind() == io::ErrorKind::UnexpectedEof;
-        NodeError::NoAnswer(match known {
-            Some(known) => known,
-            None if error.is_connect() && causes(error).any(closed) => {
+        let about_tls = causes::<rustls::Error>(error).next();
+        let known = match about_tls {
+            Some(e) => meaning(e, self.until, SystemTime::now()),
+            None if !is_closed(error) => None,
+            None if error.is_connect() => Some(
                 "it closed the connection without showing a certificate, so it is something else \
                  than an agent, or has too many connections"
-                    .into()
-            }
-            None => chain(error),
-        })
+                    .into(),
+            ),
+            None => Some(
+                "it closed the connection before all of its answer was there, and did not say \
+                 why. It may have been stopped, or have too many connections: see its log"
+                    .into(),
+            ),
+        };
+        NodeError::NoAnswer(known.unwrap_or_else(|| chain(error)))
     }
+}
+
+/// Whether the other side has closed the connection.
+fn is_closed(error: &(dyn Error + 'static)) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let closed = [
+        BrokenPipe,
+        ConnectionAborted,
+        ConnectionReset,
+        UnexpectedEof,
+    ];
+    let by_hyper = |e: &hyper::Error| e.is_incomplete_message() || e.is_canceled();
+    causes(error).any(|e: &io::Error| closed.contains(&e.kind())) || causes(error).any(by_hyper)
 }
 
 /// Send a request, over another connection if one ends before it has taken the request.
@@ -470,6 +487,18 @@ mod tests {
             .await;
             assert_eq!(attempts.get(), expected, "{when:?}: {result:?}");
         }
+    }
+
+    /// Also if only the HTTP client has noticed it.
+    #[tokio::test]
+    async fn a_connection_that_an_agent_has_closed_is_recognised() {
+        for when in [Closed::Before, Closed::Afterwards] {
+            let error = closed(when).await;
+            assert!(is_closed(&error), "{when:?}: {error:?}");
+            assert_eq!(causes::<io::Error>(&error).count(), 0, "{when:?}");
+        }
+        let nobody_there = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert!(!is_closed(&nobody_there));
     }
 
     /// Each says what somebody can do about it. That these errors come from such

@@ -219,7 +219,7 @@ fn what_does_not_fit_changes_nothing() {
         ),
         (vec![&without_mark], time, "has no mark"),
         (vec![&nowhere], time, "needs the names or IP addresses"),
-        (vec![&of_a_client], time, "key usage for server"),
+        (vec![&of_a_client], time, "is not for a server"),
         (vec![&own], time + 366 * DAY, "certs renew agent"),
         (vec![&own], time - DAY, "check the clock of this machine"),
         (vec![&own], time + 6 * 365 * DAY, "certs init"),

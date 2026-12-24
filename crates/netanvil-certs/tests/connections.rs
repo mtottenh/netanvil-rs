@@ -15,7 +15,7 @@ use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, 
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::sign::CertifiedKey;
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::time_provider::TimeProvider;
 use rustls::version::{TLS12, TLS13};
 use rustls::{
@@ -56,6 +56,16 @@ fn leader(files: &Files) -> Arc<ClientConfig> {
 
 fn agent(files: &Files) -> Arc<ServerConfig> {
     server_at(files, Kind::Agent, now())
+}
+
+/// Something like the agent of `machine` that shows any certificate.
+fn posing_as_agent(machine: &Machine, files: &Files) -> Arc<ServerConfig> {
+    let mut config = (*agent(&machine.dir.files(Kind::Agent))).clone();
+    let certificate = vec![certificate(&files.certificate)];
+    let key = PemObject::from_pem_file(&files.key).unwrap();
+    let own = CertifiedKey::from_der(certificate, key, config.crypto_provider()).unwrap();
+    config.cert_resolver = Arc::new(SingleCertAndKey::from(own));
+    config.into()
 }
 
 struct Connected {
@@ -347,6 +357,25 @@ fn a_client_wants_a_server_of_the_right_kind() {
         let error = old.server(Kind::Server, now()).err().unwrap().to_string();
         assert!(error.contains(expected), "{error}");
     }
+    // Nor is one for clients of any use, whether it says who has it or not.
+    let leader = leader(&own(Kind::Leader));
+    let forger = Forger::with(&machine);
+    for (marks, reason) in [
+        (&[][..], "serverAuth is missing in its extended key usage"),
+        (&["netanvil:agent:a"], "serverAuth is missing"),
+        (
+            &["netanvil:leader:l"],
+            "of kind leader (l), but has to be one of kind agent",
+        ),
+    ] {
+        let files = forger.files("client", marks, &[ClientAuth]);
+        let agent = posing_as_agent(&machine, &files);
+        let error = self::connect(&leader, &agent, "localhost").err().unwrap();
+        assert!(error.starts_with("client: "), "{error}");
+        assert!(error.contains(reason), "{error}");
+        let remedy = "on its machine: netanvil-cli certs request ADDRESS... --as agent";
+        assert_eq!(error.ends_with(remedy), !reason.contains("leader"));
+    }
 }
 
 /// `webpki` does not look at the dates of a CA.
@@ -480,6 +509,8 @@ fn what_cannot_work_is_said_at_the_start() {
     ended.not_before = (now() - 2 * DAY).into();
     ended.not_after = (now() - DAY).into();
     let ended = forger.files_of("ended", ended);
+    let for_clients = forger.files("for-clients", &["netanvil:agent:a"], &[ClientAuth]);
+    let old_for_clients = forger.files("old-for-clients", &[], &[ClientAuth]);
     let ended_ca = Machine::empty();
     let start = now() - 5 * 365 * DAY;
     let ca = Ca::new(Scope::ThisMachine, start).unwrap();
@@ -515,6 +546,12 @@ fn what_cannot_work_is_said_at_the_start() {
         (show(&nonsense), "nonsense", "is damaged"),
         // No command would replace a file with such a name.
         (ended, "ended.crt", ": replace it by the next one"),
+        (for_clients, "for-clients.crt", "is not for a server"),
+        (
+            old_for_clients,
+            "old-for-clients.crt",
+            "To ask for one: netanvil-cli certs request ADDRESS... --as agent",
+        ),
         (
             own(Kind::Leader),
             "leader.crt",

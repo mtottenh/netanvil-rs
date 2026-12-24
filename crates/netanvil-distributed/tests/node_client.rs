@@ -197,6 +197,63 @@ fn a_leader_says_that_there_is_no_tls() {
     assert!(error.contains("something else than an agent"), "{error}");
 }
 
+/// An agent says why it refuses a leader. This is about everything else, such as its
+/// end.
+#[test]
+fn a_connection_that_breaks_is_explained() {
+    /// The other side only gets to know that the connection is of no use any more, if
+    /// it is closed while something is unread.
+    fn leave_unread(stream: &TcpStream) {
+        assert_eq!(stream.peek(&mut [0]).unwrap(), 1);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            leave_unread(&stream.unwrap());
+        }
+    });
+    let error = error_about(&addr);
+    assert!(error.contains("something else than an agent"), "{error}");
+
+    let before_it_reads = agent_like(|stream| {
+        let (mut agent, mut stream) = stream.into_parts();
+        while agent.is_handshaking() {
+            while agent.wants_write() {
+                agent.write_tls(&mut stream).unwrap();
+            }
+            // The request may come with the end of the handshake.
+            agent.read_tls(&mut (&stream).take(1)).unwrap();
+            agent.process_new_packets().unwrap();
+        }
+        leave_unread(&stream);
+    });
+    let instead_of_an_answer = agent_like(|mut stream| {
+        assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+    });
+    // As TLS wants it.
+    let properly = agent_like(|mut stream| {
+        assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+        stream.conn.send_close_notify();
+        stream.flush().unwrap();
+    });
+    let within_an_answer = agent_like(|mut stream| {
+        let _ = stream.read(&mut [0; 4096]);
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{{");
+    });
+    for addr in [
+        before_it_reads,
+        instead_of_an_answer,
+        properly,
+        within_an_answer,
+    ] {
+        let error = error_about(&addr);
+        assert!(error.contains("closed the connection"), "{error}");
+        assert!(error.contains("see its log"), "{error}");
+    }
+}
+
 /// What else its description contains is not known.
 #[test]
 fn the_version_of_an_agent_comes_first() {

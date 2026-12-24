@@ -320,7 +320,12 @@ fn check_own(
     }
     match kind.usage() {
         Usage::Client => drop(Mark::of_client(certificate).map_err(ask)?),
-        Usage::Server => drop(mark_of_server(certificate, kind, dir)?),
+        Usage::Server => {
+            mark_of_server(certificate, kind, dir)?;
+            if !is_for_servers(certificate)? {
+                return Err(ask(format!("this certificate {NOT_FOR_SERVERS}")));
+            }
+        }
     }
     let validity = Validity::of(certificate)?;
     let remedy = match dir {
@@ -342,6 +347,31 @@ fn mark_of_server(
         None if kind != Kind::Agent => Err(without_mark(certificate, kind, dir)),
         mark => Ok(mark),
     }
+}
+
+const NOT_FOR_SERVERS: &str =
+    "is not for a server: serverAuth is missing in its extended key usage";
+
+/// As `webpki` sees it: a certificate that does not say anything about its usage is
+/// for everything.
+fn is_for_servers(certificate: &CertificateDer) -> Result<bool, String> {
+    let certificate = parse(certificate)?;
+    let usage = certificate.extended_key_usage();
+    let usage = usage.map_err(|e| format!("the extended key usage of the certificate: {e}"))?;
+    Ok(usage.is_none_or(|usage| usage.value.server_auth))
+}
+
+/// What to say about a server with a certificate for something else.
+fn not_a_server(certificate: &CertificateDer, kind: Kind) -> String {
+    // That it is the one of a leader, for example, says more.
+    let mark = Mark::read(certificate).ok().flatten();
+    let of_another_kind = mark.and_then(|mark| check_kind(&mark, kind).err());
+    of_another_kind.unwrap_or_else(|| {
+        format!(
+            "its certificate {NOT_FOR_SERVERS}. To ask for another one, on its machine: {}",
+            how_to_request(kind, None)
+        )
+    })
 }
 
 /// What to say about a certificate for something of this kind that has no mark.
@@ -642,6 +672,9 @@ impl ServerCertVerifier for Servers {
             rustls::Error::InvalidCertificate(
                 CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
             ) => WrongServer(not_at(&name, end_entity, self.kind)).into(),
+            rustls::Error::InvalidCertificate(
+                CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. },
+            ) => WrongServer(not_a_server(end_entity, self.kind)).into(),
             e => e,
         })?;
         self.check_mark(end_entity, &name).map_err(WrongServer)?;

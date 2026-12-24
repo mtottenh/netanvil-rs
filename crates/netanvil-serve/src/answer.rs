@@ -153,7 +153,10 @@ mod tests {
         let read = |kind: &'static str, body: &'static str| async move {
             let request = Request::post("/").header("content-type", kind);
             let request = request.body(Body::from(body)).unwrap();
-            let explain = |json: &serde_json::Value| Some(format!("it is {}", json.get("old")?));
+            let explain = |json: &serde_json::Value| {
+                let old = json.get("old").or(json.get(0))?;
+                Some(format!("it is {old}"))
+            };
             let read = JsonBody::<Vec<u8>>::read(request, explain).await;
             read.map_err(|refused| (refused.status.as_u16(), refused.error))
         };

@@ -437,7 +437,7 @@ impl Plan {
             in_flight_limit,
             // The kernel stops all threads if they use more than the quota.
             spin: config.spin
-                && crate::isolation::cpu_quota().map_or(true, |cpus| cpus > num_workers),
+                && crate::isolation::cpu_quota().is_none_or(|cpus| cpus > num_workers),
         })
     }
 

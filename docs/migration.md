@@ -207,8 +207,8 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
 
 A script that waits for the end of a test with `GET /status` should wait until the
-state is `completed`, not until it is no longer `running`. Messages about missing
-fields of a body have other words.
+state is neither `running` nor `draining`. An agent shows `completed` for only 5
+seconds. Messages about missing fields of a body have other words.
 
 ### Programs that use the Rust crates
 

@@ -19,8 +19,10 @@ A single agent binary can host any number of tests sequentially. When running
 in distributed mode, agents typically span multiple machines and the leader
 fans out identical test configurations to each. An agent runs one test at a
 time and refuses commands of anybody but the leader that started it, except for
-*POST /stop*. If it hears nothing from that leader for a few control intervals,
-it ends the test.
+*POST /stop*. If it hears nothing from that leader for 10.5 seconds, or for
+5 with a control interval of 1 second, it ends the test. As after *POST /stop*,
+it still waits for requests in flight until the drain timeout of the test, and is not free
+before that. *POST /stop* during that time ends the test at once.
 
 Whoever controls an agent can run code and generate load on its machine. An
 agent without credentials therefore only accepts connections from its own
@@ -41,15 +43,35 @@ see *AUTHENTICATION*.
 	not specified.
 
 *--cores* _N_
-	Number of I/O worker cores. _0_ = auto-detect from available cores.
-	Default: _0_.
+	Number of I/O worker cores. _0_ = one for each available CPU, except for
+	the physical core of the timer thread and one CPU for everything else. On
+	machines with fewer than four cores: all CPUs but two. Default: _0_.
+	All workers get the same share of the rate, so the slowest one sets the
+	limit. On machines with several kinds of cores, for example performance
+	and efficiency cores, the log says how many workers fit on the fastest
+	ones. Cores that are too slow to be of any help get no worker by default.
+	Each worker is a thread with its own memory and connections. If there are
+	more of them than CPUs, they have to share, and requests are late. The log
+	says how many have no CPU of their own.
+
+*--cpu-layout* _LAYOUT_
+	CPUs of the threads, for example
+	_timer=0:workers=1-6:coordinator=7_. The coordinator is optional. Every
+	test logs its layout in this form, together with the L3 caches, NUMA
+	domains (nodes), kinds of cores and shared physical cores behind it. By
+	default, the timer thread gets a physical core of its own, and workers get
+	the fastest and closest cores first.
+	With *--cores*, only the first CPUs of the workers are used. It is an
+	error if the process may not use one of the CPUs, or if a test needs more
+	workers. Applies to all tests of this agent.
 
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before
 	starting workers. Shields timer and I/O worker cores from scheduling
-	noise by moving other processes to the housekeeping core. Requires
-	CAP_SYS_NICE for cross-process migration. Recommended on production
-	load-test hosts where consistent latency measurements matter.
+	noise by moving other processes to the CPU of the coordinator. If there is
+	a *--cpu-layout*, it has to have one. Requires CAP_SYS_NICE for
+	cross-process migration. Recommended on production load-test hosts where
+	consistent latency measurements matter.
 
 *--artifact-dir* _DIR_
 	Directory in which submitted tests may create files, which is created if

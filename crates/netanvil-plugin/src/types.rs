@@ -38,7 +38,8 @@ impl PluginHttpRequestSpec {
             method,
             url: self.url,
             headers: self.headers,
-            body: self.body,
+            body: self.body.map(Into::into),
+            ..Default::default()
         })
     }
 }

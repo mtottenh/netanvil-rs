@@ -110,6 +110,7 @@ async fn requests_given_up_while_connecting_leave_no_sockets() {
         url: format!("http://{target}/"),
         headers: Vec::new(),
         body: None,
+        shared_headers: None,
     };
     check("HTTP", HttpExecutor::new, http).await;
 

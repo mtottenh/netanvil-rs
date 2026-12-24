@@ -10,6 +10,7 @@ description = "HTTP executor for load testing using compio and hyper"
 netanvil-types = { workspace = true }
 netanvil-metrics = { workspace = true }
 netanvil-net = { workspace = true }
+netanvil-topology = { workspace = true }
 compio = { workspace = true }
 url = { workspace = true }
 rand = { workspace = true }
@@ -25,15 +26,16 @@ http-body-util = "0.1"
 bytes = "1"
 libc = "0.2"
 slab = "0.4"
+socket2 = { version = "0.6", features = ["all"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 compio = { workspace = true }
+io-uring = "0.7"
 tokio = { workspace = true }
 axum = { workspace = true }
 rcgen = "0.13"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 tempfile = "3"
-socket2 = { workspace = true }
 hyper-util = { version = "0.1", features = ["http1", "http2", "tokio", "server-auto"] }

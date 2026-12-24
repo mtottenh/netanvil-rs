@@ -19,7 +19,7 @@ use crate::observed::{ObserveConfig, Observer};
 use crate::progress::Progress;
 use crate::resolve::Resolver;
 use crate::stream::{HttpStream, SocketIo, SocketReader};
-use crate::tasks::Tasks;
+use crate::tasks::{Sockets, Tasks};
 use crate::throttle::{self, MaybeThrottled, ThrottledStream};
 use crate::{error, tls};
 
@@ -40,6 +40,7 @@ pub(crate) struct Connector {
     tls: OnceCell<TlsSetup>,
     observe: Option<ObserveConfig>,
     resolver: Resolver,
+    sockets: Rc<Sockets>,
 }
 
 impl Connector {
@@ -53,6 +54,7 @@ impl Connector {
             config,
             tls: tls.map_or_else(OnceCell::new, OnceCell::from),
             observe,
+            sockets: tasks.sockets(),
             resolver: Resolver::new(tasks),
         }
     }
@@ -156,7 +158,12 @@ impl Connector {
         };
         let mut last = None;
         for addr in addrs {
-            match options.connect_tcp(*addr).await {
+            let connect = async {
+                let tcp = options.tcp_socket(*addr)?;
+                netanvil_net::connect(&tcp, *addr).await?;
+                Ok(tcp)
+            };
+            match connect.await {
                 Ok(tcp) => return Ok(tcp),
                 Err(e) => last = Some(e),
             }
@@ -182,7 +189,11 @@ impl Connector {
             None => MaybeThrottled::Direct(tcp),
         };
         let observer = self.observe.clone().map(Observer::new);
-        SocketIo::new(SocketReader::new(stream, observer), writer)
+        SocketIo::new(
+            SocketReader::new(stream, observer),
+            writer,
+            self.sockets.clone(),
+        )
     }
 
     fn tls(&self) -> Result<Arc<rustls::ClientConfig>, ExecutionError> {

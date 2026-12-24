@@ -4,6 +4,7 @@ mod common;
 
 use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -294,6 +295,59 @@ fn requests_do_not_fail_on_connections_closed_while_the_client_was_held_up() {
             }
         });
     }
+}
+
+/// The server closes each connection right after its answer. A busy worker sees
+/// the answer when the connection is long closed, but not yet that it is.
+#[test]
+fn requests_do_not_fail_on_connections_closed_after_the_answer() {
+    const TASKS: usize = 40;
+    const REQUESTS: usize = 5;
+    let server = raw_server(|_, mut client| {
+        read_request(&client);
+        // The answer leaves together with the end of the connection. If the
+        // server were interrupted in between, a request could be on its way
+        // when it closes, and that one has to fail.
+        socket2::SockRef::from(&client).set_tcp_cork(true).unwrap();
+        let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    let spec = get(server.url());
+    let failures = block_on(async {
+        let executor = Rc::new(HttpExecutor::new());
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|_| {
+                let (executor, spec) = (executor.clone(), spec.clone());
+                compio::runtime::spawn(async move {
+                    let mut failures = Vec::new();
+                    for _ in 0..REQUESTS {
+                        failures.extend(send(&executor, spec.clone()).await.error);
+                    }
+                    failures
+                })
+            })
+            .collect();
+        let busy = compio::runtime::spawn(async {
+            loop {
+                // Meanwhile, the server answers and closes.
+                std::thread::sleep(Duration::from_millis(5));
+                sleep_ms(1).await;
+            }
+        });
+        let mut failures = Vec::new();
+        for task in tasks {
+            failures.extend(task.await.unwrap());
+        }
+        drop(busy);
+        failures
+    });
+    assert!(
+        failures.is_empty(),
+        "{} of {} requests failed: {:?}",
+        failures.len(),
+        TASKS * REQUESTS,
+        failures[0]
+    );
+    assert_eq!(server.accepted(), TASKS * REQUESTS);
 }
 
 // --- HTTP/2 ---

@@ -1,10 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING,
 };
@@ -23,6 +24,7 @@ use netanvil_types::{
 
 use crate::config::{CaptureHeaders, HttpConfig};
 use crate::connect::{Connector, Endpoint, TlsSetup};
+use crate::deadline::Deadlines;
 use crate::error;
 use crate::observed::ObserveConfig;
 use crate::pool::{Checkout, Conn, HttpRequest, Origin, Retry, SendFailure};
@@ -42,6 +44,14 @@ const MAX_DECLINED: u32 = 32;
 /// this adds to the configured load, so there are only two more attempts.
 const REFUSED_BACKOFF: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(100)];
 
+/// Room for the headers that `exchange` and `address` add.
+const ADDED_HEADERS: usize = 3;
+/// Usually enough for the headers of a response as well.
+const MIN_HEADERS: usize = 12;
+/// Limits on the memory of header maps kept for the next requests.
+const MAX_KEPT_HEADERS: usize = 100;
+const MAX_KEPT_MAPS: usize = 256;
+
 /// HTTP executor on hyper's connections over compio sockets.
 ///
 /// Each core has its own, with its own connections. The executor opens them
@@ -54,7 +64,11 @@ pub struct HttpExecutor {
     reuse: Rc<ReusePolicy>,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
     urls: RefCell<HashMap<String, Rc<Target>>>,
+    deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
+    /// Emptied, for the next requests. hyper stores the headers of an HTTP/1
+    /// response in the map that those of its request came in.
+    header_maps: RefCell<Vec<HeaderMap>>,
 }
 
 /// Scheme and authority. Targets that differ in either share no connections.
@@ -104,11 +118,13 @@ impl HttpExecutor {
         let tasks = Rc::<Tasks>::default();
         Self {
             connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
+            deadlines: Deadlines::new(config.request_timeout),
             reuse: Rc::new(ReusePolicy::new(config.connection_policy.clone())),
             config,
             origins: RefCell::default(),
             urls: RefCell::default(),
             tasks,
+            header_maps: RefCell::default(),
         }
     }
 
@@ -234,7 +250,7 @@ impl HttpExecutor {
         spec: &HttpRequestSpec,
         progress: &Progress,
     ) -> Result<(Response<Incoming>, Conn), ExecutionError> {
-        let mut request = build_request(spec)?;
+        let mut request = self.build_request(spec)?;
         let origin = &target.origin;
         let asks_to_close = asks_to_close(request.headers());
         let mut declined = 0;
@@ -263,12 +279,12 @@ impl HttpExecutor {
                 // The server closed the idle connection just before it was
                 // picked. That is a normal part of keep-alive, not a failure
                 // of this request.
-                Retry::Unsent if is_reused => build_request(spec)?,
+                Retry::Unsent if is_reused => self.build_request(spec)?,
                 // The same for HTTP/2, where the server can also say so after
                 // the request was sent.
                 Retry::Declined if declined < MAX_DECLINED => {
                     declined += 1;
-                    build_request(spec)?
+                    self.build_request(spec)?
                 }
                 Retry::Declined => return Err(error::declined_repeatedly(&error)),
                 Retry::Refused => {
@@ -278,16 +294,42 @@ impl HttpExecutor {
                     // Other requests may use the connection meanwhile.
                     drop(conn);
                     compio::time::sleep(*delay).await;
-                    build_request(spec)?
+                    self.build_request(spec)?
                 }
                 Retry::Unsent | Retry::No => return Err(error),
             };
         }
     }
 
+    fn build_request(&self, spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> {
+        let body = spec.body.clone().unwrap_or_default();
+        let mut request = Request::new(Full::new(body));
+        *request.method_mut() = spec.method.clone();
+        let shared = spec.shared_headers.as_deref();
+        let count = spec.headers.len() + shared.map_or(0, HeaderMap::len);
+        let mut headers = self.header_maps.borrow_mut().pop().unwrap_or_default();
+        headers
+            .try_reserve(MIN_HEADERS.max(count + ADDED_HEADERS))
+            .map_err(|_| error::invalid_request("too many headers"))?;
+        parse_headers(&spec.headers, &mut headers)?;
+        for (name, value) in shared.into_iter().flatten() {
+            headers.append(name, value.clone());
+        }
+        *request.headers_mut() = headers;
+        Ok(request)
+    }
+
+    fn keep_header_map(&self, mut headers: HeaderMap) {
+        let mut kept = self.header_maps.borrow_mut();
+        if headers.capacity() <= MAX_KEPT_HEADERS && kept.len() < MAX_KEPT_MAPS {
+            headers.clear();
+            kept.push(headers);
+        }
+    }
+
     async fn receive(
         &self,
-        response: Response<Incoming>,
+        mut response: Response<Incoming>,
         is_head: bool,
         progress: &Progress,
     ) -> Result<(), ExecutionError> {
@@ -308,6 +350,8 @@ impl HttpExecutor {
                 progress.capture_headers(headers.map(|(k, v)| text(k, v)).collect());
             }
         }
+
+        self.keep_header_map(std::mem::take(response.headers_mut()));
 
         // The headers of these describe a body that is not there. Without this,
         // an empty one would be compared with its checksum.
@@ -352,10 +396,13 @@ impl RequestExecutor for HttpExecutor {
 
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
         let progress = Progress::new();
-        let timeout = self.config.request_timeout;
-        let error = match compio::time::timeout(timeout, self.run(spec, &progress)).await {
+        let result = {
+            let run = pin!(self.run(spec, &progress));
+            self.deadlines.limit(&self.tasks, run).await
+        };
+        let error = match result {
             Ok(result) => result.err(),
-            Err(_elapsed) => Some(progress.timed_out(timeout)),
+            Err(_elapsed) => Some(progress.timed_out(self.config.request_timeout)),
         };
         progress.into_result(context, error)
     }
@@ -377,27 +424,21 @@ impl RequestExecutor for HttpExecutor {
     }
 }
 
-fn build_request(spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> {
-    let body = spec
-        .body
-        .as_deref()
-        .map_or_else(Bytes::new, Bytes::copy_from_slice);
-    let mut request = Request::new(Full::new(body));
-    *request.method_mut() = spec.method.clone();
-    *request.headers_mut() = parse_headers(&spec.headers)?;
-    Ok(request)
-}
-
-fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, ExecutionError> {
-    let mut map = HeaderMap::with_capacity(headers.len() + 1);
+/// Add `headers` to the `parsed` ones.
+pub(crate) fn parse_headers(
+    headers: &[(String, String)],
+    parsed: &mut HeaderMap,
+) -> Result<(), ExecutionError> {
     for (name, value) in headers {
         let invalid = |why: String| error::invalid_request(format!("header '{name}': {why}"));
         let parsed_name =
             HeaderName::from_bytes(name.as_bytes()).map_err(|e| invalid(e.to_string()))?;
         let value = HeaderValue::from_str(value).map_err(|e| invalid(e.to_string()))?;
-        map.append(parsed_name, value);
+        parsed
+            .try_append(parsed_name, value)
+            .map_err(|e| invalid(e.to_string()))?;
     }
-    Ok(map)
+    Ok(())
 }
 
 /// Whether the request is to be the last on its connection.
@@ -456,4 +497,43 @@ fn with_authority(uri: &Uri, host: &HeaderValue) -> Result<Uri, ExecutionError> 
 fn text(name: &HeaderName, value: &HeaderValue) -> (String, String) {
     let value = String::from_utf8_lossy(value.as_bytes());
     (name.as_str().to_owned(), value.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise, the end of the executor would not wait for them.
+    #[compio::test]
+    async fn sockets_of_connections_are_known_to_the_tasks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let executor = HttpExecutor::new();
+        let target = executor.target(&url).unwrap();
+        let progress = Progress::new();
+        let connect = executor
+            .connector
+            .connect(&target.origin.endpoint, &progress);
+        let (stream, _is_h2) = connect.await.unwrap();
+        assert_eq!(executor.tasks.sockets().released_by(stream), 1);
+    }
+
+    #[test]
+    fn requests_are_limited_to_the_configured_time() {
+        let timeout = Duration::from_millis(1234);
+        let executor = HttpExecutor::with_timeout(timeout);
+        assert_eq!(executor.deadlines.duration(), timeout);
+    }
+
+    /// One answer with very many headers must not cost memory until the end.
+    #[test]
+    fn only_a_few_small_header_maps_are_kept() {
+        let executor = HttpExecutor::new();
+        executor.keep_header_map(HeaderMap::with_capacity(10 * MAX_KEPT_HEADERS));
+        assert!(executor.header_maps.borrow().is_empty());
+        for _ in 0..2 * MAX_KEPT_MAPS {
+            executor.keep_header_map(HeaderMap::with_capacity(MIN_HEADERS));
+        }
+        assert_eq!(executor.header_maps.borrow().len(), MAX_KEPT_MAPS);
+    }
 }

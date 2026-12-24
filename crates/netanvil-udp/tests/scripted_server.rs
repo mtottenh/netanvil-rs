@@ -446,6 +446,24 @@ fn slow_server(delay: Duration) -> Server {
     })
 }
 
+/// Answers a datagram as many milliseconds later as `delay` returns for its
+/// index, or never.
+fn delayed_server(delay: impl Fn(usize) -> Option<u64> + Send + 'static) -> Server {
+    serve(move |s, peer, data, index| {
+        if let Some(delay) = delay(index) {
+            reply_after(delay, s, peer, data);
+        }
+    })
+}
+
+fn reply_after(delay: u64, socket: &UdpSocket, peer: SocketAddr, data: &[u8]) {
+    let (socket, data) = (socket.try_clone().unwrap(), data.to_vec());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay));
+        socket.send_to(&data, peer).unwrap();
+    });
+}
+
 #[compio::test]
 async fn slow_replies_are_neither_given_up_nor_lost_when_sockets_run_out() {
     let server = slow_server(Duration::from_millis(300));
@@ -622,6 +640,40 @@ async fn sockets_of_a_removed_silent_target_go_to_the_others() {
     assert!(start.elapsed() < Duration::from_secs(20));
 }
 
+/// A request that waits already must not have to look for itself.
+#[compio::test]
+async fn waiting_requests_get_the_sockets_of_a_removed_target_at_once() {
+    let (removed, kept) = (silent_server(), echo_server());
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_secs(1),
+        max_sockets: 2,
+        ..Default::default()
+    });
+    let (to_removed, to_kept) = (spec(removed.addr, b"ping"), spec(kept.addr, b"ping"));
+    let stuck = join_all((0..2).map(|_| run(&executor, &to_removed)));
+    let waiting = async {
+        compio::time::sleep(Duration::from_millis(800)).await;
+        let r = run(&executor, &to_kept).await;
+        (r, Instant::now())
+    };
+    let update = async {
+        compio::time::sleep(Duration::from_millis(1100)).await;
+        let targets = Targets::resolve(vec![kept.addr.to_string()], Protocol::Udp).unwrap();
+        executor.update_targets(&targets);
+        Instant::now()
+    };
+    let both = futures::future::join(waiting, update);
+    let ((r, answered_at), updated_at) = match futures::future::select(pin!(both), stuck).await {
+        futures::future::Either::Left((both, _)) => both,
+        futures::future::Either::Right((stuck, _)) => panic!("{stuck:?}"),
+    };
+    assert!(r.error.is_none(), "{r:?}");
+    // Otherwise it would look again after a second, 700 ms later.
+    let took = answered_at.duration_since(updated_at);
+    assert!(took < Duration::from_millis(500), "{took:?}");
+}
+
 /// The second of two requests that wait can only get the socket of a request
 /// whose reply is lost, and that is clear only when another reply arrives.
 #[compio::test]
@@ -794,5 +846,393 @@ async fn ipv6_target() {
     });
     for matching in BOTH {
         run_ok(&executor(matching, 5000), &spec(server.addr, b"ping")).await;
+    }
+}
+
+/// Everything in flight is lost and nothing more can be sent, so there is no
+/// evidence. That the worker keeps dropping requests has to be enough.
+#[compio::test]
+async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
+    const LIMIT: usize = 8;
+    for matching in BOTH {
+        let server = serve(|s, peer, data, index| {
+            if index >= LIMIT {
+                s.send_to(data, peer).unwrap();
+            }
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_secs(60),
+            loss_timeout: Duration::from_millis(100),
+            matching,
+            ..Default::default()
+        });
+        executor.set_in_flight_limit(Some(LIMIT));
+        let spec = spec(server.addr, b"ping");
+        let mut stuck: FuturesUnordered<_> = (0..LIMIT).map(|_| run(&executor, &spec)).collect();
+        assert!(futures::poll!(stuck.next()).is_pending());
+        // Too early to give up on any.
+        executor.in_flight_limit_reached();
+        assert!(futures::poll!(stuck.next()).is_pending());
+        while server.datagrams() < LIMIT {
+            assert!(futures::poll!(stuck.next()).is_pending());
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // While they wait for replies.
+        let wait = compio::time::sleep(Duration::from_millis(150));
+        futures::select_biased! {
+            r = stuck.next().fuse() => panic!("{r:?}"),
+            () = pin!(wait.fuse()) => {}
+        }
+
+        // One makes room to find out.
+        for _ in 0..3 {
+            executor.in_flight_limit_reached();
+        }
+        assert!(gave_up(&stuck.next().await.unwrap()), "{matching:?}");
+        assert!(futures::poll!(stuck.next()).is_pending(), "{matching:?}");
+        run_ok(&executor, &spec).await;
+        // The answer shows that the others will not be answered.
+        for _ in 0..3 {
+            executor.in_flight_limit_reached();
+            assert!(gave_up(&stuck.next().await.unwrap()), "{matching:?}");
+        }
+    }
+}
+
+/// The sockets are only enough for a quarter of the requests. The server is not
+/// to blame for that.
+#[compio::test]
+async fn waiting_for_a_socket_is_not_packet_loss() {
+    let server = slow_server(Duration::from_millis(150));
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_millis(250),
+        max_sockets: 4,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let tasks = join_all((0..150).map(|i| {
+        let (executor, spec) = (&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_millis(10) * i).await;
+            run(executor, spec).await
+        }
+    }));
+    let mut answered = 0;
+    for r in tasks.await {
+        match r.error {
+            None => answered += 1,
+            Some(ExecutionError::Client(ClientError::PoolExhausted { limit: 4 })) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    // 40 are possible. The time of the sockets is not wasted on requests that
+    // are sent too late.
+    assert!(answered >= 25, "only {answered}");
+    let (sent, _, lost) = counts(&executor);
+    assert_eq!(lost, 0);
+    assert!(answered * 4 >= sent * 3, "{answered} of {sent}");
+}
+
+/// Waiting for a socket first does not make a dead server look better.
+#[compio::test]
+async fn all_is_lost_at_a_dead_server_also_with_few_sockets() {
+    let server = silent_server();
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_millis(400),
+        loss_timeout: Duration::from_millis(100),
+        max_sockets: 4,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let tasks = join_all((0..60).map(|i| {
+        let (executor, spec) = (&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_millis(20) * i).await;
+            run(executor, spec).await
+        }
+    }));
+    let results = tasks.await;
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    // Except for those that made room to see whether the server is back.
+    let given_up = results.iter().filter(|r| gave_up(r)).count() as u64;
+    assert_eq!(packets.given_up, given_up);
+    assert_eq!(packets.lost, packets.sent - given_up);
+    assert!(packets.lost >= 8, "{packets:?}");
+}
+
+/// A duplicate can arrive while the next request waits, and hide that its reply
+/// is lost. Raw datagrams do not tell, but there are too many replies.
+#[compio::test]
+async fn surplus_replies_are_a_sign_of_hidden_loss() {
+    for (matching, payload, least_surplus) in [
+        (UdpMatching::Raw, b"ping".as_slice(), 30),
+        (UdpMatching::Raw, b"", 30),
+        (UdpMatching::Sequenced, b"ping", 0),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel::<(Instant, UdpSocket, Vec<u8>, SocketAddr)>();
+        std::thread::spawn(move || {
+            for (due, socket, data, peer) in rx {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                socket.send_to(&data, peer).unwrap();
+            }
+        });
+        let server = serve(move |s, peer, data, index| {
+            if index % 10 != 9 {
+                s.send_to(data, peer).unwrap();
+                let due = Instant::now() + Duration::from_millis(5);
+                let again = (due, s.try_clone().unwrap(), data.to_vec(), peer);
+                tx.send(again).unwrap();
+            }
+        });
+        let executor = executor(matching, 100);
+        let spec = spec(server.addr, payload);
+        for i in 0..100 {
+            run(&executor, &spec).await;
+            // Before the duplicate arrives, or after it.
+            let pause = if i % 2 == 0 { 1 } else { 10 };
+            compio::time::sleep(Duration::from_millis(pause)).await;
+        }
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        let loss = packets.loss().unwrap();
+        assert!(loss.min <= 0.1 && loss.max >= 0.1, "{packets:?}");
+        assert!(packets.surplus >= least_surplus, "{packets:?}");
+        if matching == UdpMatching::Sequenced {
+            assert_eq!((packets.lost, packets.surplus), (10, 0));
+        }
+    }
+}
+
+fn pool_exhausted(r: &ExecutionResult) -> bool {
+    matches!(
+        r.error,
+        Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
+    )
+}
+
+/// The second request gets the socket after 600 ms, when the first one times
+/// out. By then, it is known that the remaining 400 ms are plenty.
+#[compio::test]
+async fn a_request_that_had_as_much_time_as_others_needed_is_lost() {
+    let server = delayed_server(|index| (index < 20).then_some(0));
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(1),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 1,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    for _ in 0..20 {
+        run_ok(&executor, &spec).await;
+    }
+    let results = join_all([0, 400].map(|start| {
+        let (executor, spec) = (&executor, &spec);
+        async move {
+            compio::time::sleep(Duration::from_millis(start)).await;
+            run(executor, spec).await
+        }
+    }));
+    for result in results.await {
+        assert!(matches!(result.error, Some(ExecutionError::Timeout)));
+    }
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (22, 20));
+    assert_eq!((packets.lost, packets.given_up), (2, 0));
+}
+
+/// The last request gets a socket after 600 ms, when there was one reply. The
+/// remaining 1400 ms are enough by all that is known then, but others need more.
+#[compio::test]
+async fn a_request_that_had_less_time_than_others_needed_is_not_lost() {
+    let delays = [Some(1700), Some(1700), Some(600), None];
+    let server = delayed_server(move |index| delays[index]);
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(2),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 3,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let results = join_all((0..4).map(|_| run(&executor, &spec))).await;
+    assert!(
+        results[..3].iter().all(|r| r.error.is_none()),
+        "{results:?}"
+    );
+    assert!(pool_exhausted(&results[3]), "{results:?}");
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (4, 3));
+    assert_eq!((packets.lost, packets.given_up), (0, 1));
+}
+
+/// A request gets a socket after 2 s, when those before it time out, and then no
+/// reply for 600 ms. Later ones are answered: at once, which says nothing about a
+/// server that takes 200 ms, or when the missing reply is overdue.
+#[compio::test]
+async fn a_request_is_lost_if_later_ones_are_answered_when_it_is_overdue() {
+    let test = |start, lost| async move {
+        let server = delayed_server(|index| match index {
+            0..3 => Some(200),
+            3..7 => None,
+            _ => Some(0),
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_secs(2),
+            loss_timeout: Duration::from_secs(10),
+            max_sockets: 3,
+            ..Default::default()
+        });
+        let spec = spec(server.addr, b"ping");
+        for result in join_all((0..3).map(|_| run(&executor, &spec))).await {
+            assert!(result.error.is_none(), "{result:?}");
+        }
+        let results = join_all([0, 0, 0, 600, start, start].map(|start| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_millis(start)).await;
+                run(executor, spec).await
+            }
+        }));
+        let results = results.await;
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result.error.is_none(), i > 3, "{results:?}");
+        }
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        assert_eq!((packets.sent, packets.received), (9, 5));
+        assert_eq!((packets.lost, packets.given_up), (lost, 4 - lost));
+    };
+    futures::future::join(test(700, 3), test(2400, 4)).await;
+}
+
+/// The only socket becomes free after 2 s. The second request has 600 ms left
+/// then, which was plenty until the server became slower. The last one overtakes
+/// the third, which has even less time, and finds out.
+#[compio::test]
+async fn a_server_that_becomes_slower_is_noticed_although_sockets_are_short() {
+    let server = delayed_server(|index| Some(if index < 5 { 0 } else { 1000 }));
+    let silent = silent_server();
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(2),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 1,
+        ..Default::default()
+    });
+    let (spec, other) = (spec(server.addr, b"ping"), spec(silent.addr, b"ping"));
+    for _ in 0..5 {
+        run_ok(&executor, &spec).await;
+    }
+    let requests = [(0, &other), (600, &spec), (700, &spec), (2300, &spec)];
+    let results = join_all(requests.map(|(start, spec)| {
+        let executor = &executor;
+        async move {
+            compio::time::sleep(Duration::from_millis(start)).await;
+            run(executor, spec).await
+        }
+    }));
+    let results = results.await;
+    assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
+    assert!(pool_exhausted(&results[1]), "{results:?}");
+    assert!(pool_exhausted(&results[2]), "{results:?}");
+    assert!(results[3].error.is_none(), "{results:?}");
+    assert_eq!(server.datagrams(), 7);
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (8, 6));
+    // The one that the silent server got.
+    assert_eq!((packets.lost, packets.given_up), (1, 1));
+}
+
+/// However long it had waited, there would be no reply.
+#[compio::test]
+async fn a_request_that_is_refused_is_lost_even_if_it_had_to_wait_before() {
+    let server = serve(|s, peer, data, index| {
+        if index == 2 {
+            // From now on, the port accepts nothing from the client.
+            s.connect("127.0.0.1:9").unwrap();
+        }
+        reply_after(100, s, peer, data);
+    });
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(5),
+        loss_timeout: Duration::from_secs(10),
+        max_sockets: 1,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let results = join_all((0..4).map(|_| run(&executor, &spec))).await;
+    assert!(
+        results[..3].iter().all(|r| r.error.is_none()),
+        "{results:?}"
+    );
+    let refused = matches!(results[3].error, Some(ExecutionError::Protocol(_)));
+    assert!(refused, "{results:?}");
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    assert_eq!((packets.sent, packets.received), (4, 3));
+    assert_eq!((packets.lost, packets.given_up), (1, 0));
+}
+
+/// The request that waited for it cannot use it any more, but later ones can.
+#[compio::test]
+async fn a_socket_that_comes_too_late_is_kept() {
+    let server = delayed_server(|index| Some(if index == 0 { 600 } else { 0 }));
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(1),
+        max_sockets: 1,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    let results = join_all((0..2).map(|_| run(&executor, &spec))).await;
+    assert!(results[0].error.is_none(), "{results:?}");
+    assert!(pool_exhausted(&results[1]), "{results:?}");
+    run_ok(&executor, &spec).await;
+    // The one in the middle was not sent.
+    assert_eq!((server.datagrams(), server.clients()), (2, 1));
+}
+
+/// Requests come faster than the sockets allow, and all have to queue. Then the
+/// server takes much longer for one in five, or never answers it. As they have
+/// little time left when they are sent, both look the same.
+#[compio::test]
+async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
+    for (delay, is_lost) in [(Some(300), false), (None, true)] {
+        // How many are slow or get no reply.
+        let special = Arc::new(AtomicUsize::new(0));
+        let (count, start) = (special.clone(), Instant::now());
+        let server = delayed_server(move |index| {
+            if index % 5 != 0 || start.elapsed() < Duration::from_secs(2) {
+                return Some(20);
+            }
+            count.fetch_add(1, SeqCst);
+            delay
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_millis(800),
+            loss_timeout: Duration::from_secs(10),
+            max_sockets: 16,
+            ..Default::default()
+        });
+        let spec = spec(server.addr, b"ping");
+        let requests = join_all((0..9000).map(|i| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_micros(667) * i).await;
+                run(executor, spec).await
+            }
+        }));
+        requests.await;
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        let special = special.load(SeqCst) as u64;
+        assert!(special > 20, "{special}, {packets:?}");
+        if is_lost {
+            assert!(packets.lost > special / 2, "{special}, {packets:?}");
+        } else {
+            // Until the first of them shows how long it can take.
+            assert!(packets.lost < special / 2, "{special}, {packets:?}");
+        }
     }
 }

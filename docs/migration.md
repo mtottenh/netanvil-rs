@@ -142,6 +142,9 @@ These were ignored and are errors now:
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
   `maerts`, and `--error-rate` other than with `rr` and `crr`.
+- `--connection-policy` other than `keepalive`, and with it `--conn-lifetime`, with
+  `--mode crr`. Every request has a connection of its own there. Leave them out, or
+  use `--mode rr`.
 - `--target-*` without an `https://` target or a plugin.
 - `--api-token-file` without `--api-port`, and `--metrics-token-file` of `leader`
   without `--metrics-port`.
@@ -214,7 +217,8 @@ own still carry it.
   have no effect are refused. That is `tls_client` without an `https://` target or a
   plugin, `control_trace` without an adaptive rate, `method` with a plugin, everything
   that is only for another protocol, such as `method` and `error_status_threshold` for
-  a `udp://` target, and in the section of the protocol:
+  a `udp://` target, a `connection_policy` for TCP in mode `crr`, and in the section
+  of the protocol:
   - TCP: `framing` other than `raw` and `expect_response: false` except in mode
     `echo`, `request_size` in `echo` and `maerts`, `response_size` in `echo` and
     `stream`, `payload_hex` in `maerts`, `latency_us` and `error_rate` as on the

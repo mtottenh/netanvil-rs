@@ -746,19 +746,29 @@ script is not of the same origin as the API.
 |------|-------|
 | Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client with the control role takes the place of one that can only read metrics, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
-| Head of a request | 64 KB |
+| Head of a request | 16 KB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Body | Not read before authentication; then 64 MB within 60 seconds. Never read for metrics |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
 second and a client that needs the time *t* to prove who it is, that client gets
-through with a probability of about e^(-r·t/n). A TLS handshake
-takes several round trips. With 4096 places and *t* = 100 ms, that is
-98% at 1000 connections per second, 30% at 50,000. Connections that are already
-proven stay open. An unproven connection costs 6 KB and at most about 70 KB, so all
-of them together need up to 300 MB. Whoever can send that much can also occupy the CPU or the network
-of the machine, so a service that strangers can reach needs a firewall.
+through with a probability of about e^(-r·t/n). A TLS handshake takes several round
+trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per second,
+30% at 50,000. A client behind the same address as the attacker has only a quarter of
+the places. Connections that are already proven stay open.
+
+At most 128 connections wait until they are accepted. More would let more clients in
+during a flood, but later: each would wait for as long as the service needs for all
+those before it, which can be several seconds, while a leader gives an agent one
+second to answer. If the leader had to connect again, it would lose the agent.
+
+An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
+70 KB, so all of them together add up to about 280 MB. On a service without TLS, an
+unfinished head of a request makes that 25 KB and 110 MB. On one with TLS, nothing
+is kept of a request without it: the client is told at once that it needs TLS.
+Whoever can send that much can also occupy the CPU or the network of the machine, so
+a service that strangers can reach needs a firewall.
 
 ### What a submitted test may contain
 
@@ -974,11 +984,13 @@ whose result can be fetched at the end counts with all its requests.
 
 The duration of the test is that of the agent that sent for the longest time. If
 `max_requests` ended the test, each agent reports the time until its own next
-request would have been due. That is later than the next one of the whole
-cluster, because an agent has only a part of the rate. The leader therefore takes
-the average of these times, but at least the time until the last request was
-sent. So two requests at 0.5 per second take 4 seconds on three agents, as they do
-on one.
+request would have been due, and when it sent its last one. The first of these
+times is that of the next request of the whole cluster, as the workers of all agents
+take turns. The leader takes it, but at least the time until the last request was
+sent. So two requests at 0.5 per second take 4 seconds on three agents, as they do on
+one. The times of each agent count from its own start: if one agent starts 1.4 seconds
+late, 30 requests at 10 per second still take 3.0 seconds, but the target sees them
+during 4.3 seconds.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with

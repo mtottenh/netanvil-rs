@@ -47,6 +47,11 @@ fn allow_many_files() {
         limits.rlim_cur = limits.rlim_max;
         assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limits), 0);
     }
+    assert!(
+        limits.rlim_cur >= 8192,
+        "this test needs 8192 open files, but the hard limit (ulimit -Hn) is {}",
+        limits.rlim_cur
+    );
 }
 
 /// Connections that the server has got to a point where it waits: for a first

@@ -608,7 +608,7 @@ async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
             ..Default::default()
         });
         let spec = spec(server);
-        let requests = futures::future::join_all((0..12_000).map(|i| {
+        let requests = futures::future::join_all((0..15_000).map(|i| {
             let (executor, spec) = (&executor, &spec);
             async move {
                 compio::time::sleep(Duration::from_micros(667) * i).await;
@@ -617,7 +617,8 @@ async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
         }));
         let packets = executor.packet_counter_source().unwrap();
         // Requests that show how long it takes are selected at random. In more
-        // than 100,000 simulated runs, one of them was slow within 2.4 s.
+        // than 100,000 simulated runs, one of them was slow within 2.4 s. The
+        // simulation in netanvil-net also tests that rule itself.
         let judge = async {
             compio::time::sleep(Duration::from_secs(6)).await;
             packets.take_packet_deltas();

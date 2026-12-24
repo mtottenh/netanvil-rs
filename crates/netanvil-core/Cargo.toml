@@ -19,7 +19,6 @@ libc = { workspace = true }
 hdrhistogram = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-slab = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]

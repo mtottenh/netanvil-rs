@@ -257,7 +257,7 @@ of its own:
 
 Merging a snapshot takes long compared with everything else that the coordinator
 does, because of its histograms: about 0.1 ms if the latencies are close together,
-0.25 ms if they spread over a factor of 1000. So each one is merged only once,
+0.2 ms if they spread over a factor of 1000. So each one is merged only once,
 into an aggregate of the tick. The total gets that aggregate with the tick, which
 is the same as merging the snapshots themselves, and so does the rate controller,
 together with that of the warmup. Merging reads only the range of values that
@@ -1554,6 +1554,6 @@ layer:
    between fire event receipt and actual request dispatch.
 
 3. **Clearing histograms.** With 256 workers and a control interval of 1 s, the
-   coordinator needs 5 to 13% of a CPU for the snapshots. A third of that or more
+   coordinator needs 5 to 11% of a CPU for the snapshots. A third of that or more
    is for clearing them before they go back to the worker: 720 kB each, even if
    only a few counters were used. `hdrhistogram` cannot clear a range.

@@ -86,11 +86,12 @@ impl Workspace {
     }
 }
 
-/// The part of a document below a heading.
+/// The part of a document between a heading and the next one.
 fn section<'a>(text: &'a str, heading: &str) -> &'a str {
     let start = text.find(&format!("\n{heading}\n"));
     let below = &text[start.unwrap_or_else(|| panic!("no {heading}")) + heading.len() + 2..];
-    &below[..below.find("\n## ").unwrap_or(below.len())]
+    let ends = ["\n## ", "\n### "].map(|heading| below.find(heading));
+    &below[..ends.into_iter().flatten().min().unwrap_or(below.len())]
 }
 
 /// What is in backticks.
@@ -202,19 +203,18 @@ fn only_known_crates_are_left_out_by_default() {
     assert_eq!(left_out, known, "default-members in Cargo.toml");
 }
 
-/// `CLAUDE.md` describes crates, too, but does not have to be complete.
+/// `CLAUDE.md` describes the crates, too.
 #[test]
-fn claude_md_only_names_crates_that_exist() {
-    let members = Workspace::load().members();
+fn claude_md_names_all_crates_and_no_others() {
     let text = read("CLAUDE.md");
-    let list = text.lines().filter(|line| line.starts_with("- `netanvil-"));
-    let mut names = list
-        .filter_map(|line| line.split_once(" — "))
+    let list = section(&text, "### Crate Structure")
+        .lines()
+        .filter_map(|line| line.strip_prefix("- ")?.split_once(" — "));
+    let named: Names = list
         .flat_map(|(names, _)| quoted(names))
-        .peekable();
-    assert!(names.peek().is_some(), "no list of crates");
-    let unknown: Vec<_> = names.filter(|n| !members.contains(&short(n))).collect();
-    assert!(unknown.is_empty(), "{unknown:?}");
+        .map(|name| short(&name))
+        .collect();
+    assert_eq!(named, Workspace::load().members());
 }
 
 /// The comparison itself, with a workspace of two crates.

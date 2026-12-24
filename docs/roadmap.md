@@ -20,7 +20,7 @@ in the [archive](archive/README.md).
 ## Being worked on
 
 - [ ] Certificates
-  - [ ] A record of who did what, and clients that may only change their own tests
+  - [x] A record of who did what, and clients that may only change their own tests
   - [ ] Warnings before a certificate ends, and taking one back
   - [ ] Login at a leader with an SSH key, for a certificate that lasts hours
 - [ ] One place for every rule and list

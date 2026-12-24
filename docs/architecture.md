@@ -1187,7 +1187,7 @@ by a single crate: a second one that wants it has to add a row.
 |---|---|
 | `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
-| `flume` | `core`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve` |
 | `h2` | `http` |

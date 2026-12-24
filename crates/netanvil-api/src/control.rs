@@ -450,6 +450,10 @@ mod tests {
         shown.set_target_changes(TargetChanges::Taken);
         assert!(put().await.is_ok());
         assert_eq!(received.len(), 1);
+        // That was the answer of this test, and the next one is loading.
+        shown.set_test(&Default::default());
+        let refused = put().await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

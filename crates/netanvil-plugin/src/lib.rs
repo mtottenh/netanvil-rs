@@ -43,7 +43,7 @@ pub mod watchdog;
 pub use error::{PluginError, Result};
 pub use hybrid::{GeneratorConfig, HybridGenerator, WeightedPattern};
 pub use rhai_runtime::RhaiGenerator;
-pub use spec::{OutputFields, PluginSetup, PluginSpec, SpecBuilder};
+pub use spec::{mentions_update_targets, OutputFields, PluginSetup, PluginSpec, SpecBuilder};
 pub use types::ResponseConfig;
 pub use wasm::{compile_wasm_module, WasmGenerator};
 pub use watchdog::Watch;

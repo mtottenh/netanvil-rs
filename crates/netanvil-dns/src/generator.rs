@@ -118,4 +118,15 @@ mod tests {
             assert_eq!(pairs.len(), usize::from(servers * domains));
         }
     }
+
+    #[test]
+    fn new_servers_are_taken() {
+        let server = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let domains = vec!["d.test".into()];
+        let mut generator =
+            SimpleDnsGenerator::new(vec![server(1)], domains, DnsQueryType::A, true);
+        assert!(generator.target_changes().check().is_ok());
+        generator.update_targets(vec![server(2)].into());
+        assert_eq!(generator.generate(&context()).unwrap().server, server(2));
+    }
 }

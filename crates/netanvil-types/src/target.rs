@@ -82,7 +82,7 @@ pub enum TargetChanges {
 }
 
 impl TargetChanges {
-    /// Why new targets would have no effect now, or are not known to have one.
+    /// Why new targets would have no effect now, unless that is not certain.
     pub fn check(&self) -> std::result::Result<(), &'static str> {
         match self {
             Self::Taken => Ok(()),
@@ -111,19 +111,14 @@ impl OwnTargets {
     }
 
     fn check(&self) -> std::result::Result<(), &'static str> {
-        if self.without.load(Ordering::Relaxed) {
-            return Ok(());
+        let [with, without] = [&self.with, &self.without].map(|seen| seen.load(Ordering::Relaxed));
+        match with && !without {
+            true => Err(
+                "new targets are for requests without a target of their own, and so far, the \
+                 plugin has not made any; it has no update_targets(targets) either",
+            ),
+            false => Ok(()),
         }
-        Err(match self.with.load(Ordering::Relaxed) {
-            true => {
-                "new targets would have no effect: the plugin has given every request a target \
-                 of its own and has no update_targets(targets)"
-            }
-            false => {
-                "it is not known yet whether new targets have an effect: the plugin has not \
-                 made a request and has no update_targets(targets); try again later"
-            }
-        })
     }
 }
 

@@ -668,7 +668,12 @@ fn new_targets_that_would_have_no_effect_are_refused() {
             Some(makes_urls),
         ),
         ("http", &http, None, None),
-        ("udp", &udp, lua(&own), Some("a target of its own")),
+        (
+            "udp",
+            &udp,
+            lua(&own),
+            Some("without a target of their own"),
+        ),
         ("udp", &udp, lua(without), None),
     ] {
         let protocol = datagrams().filter(|_| scheme == "udp");

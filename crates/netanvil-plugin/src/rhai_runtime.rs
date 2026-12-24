@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use rhai::{
     ASTNode, CallFnOptions, Dynamic, Engine, EvalAltResult, Expr, FuncArgs, ImmutableString, Map,
-    NativeCallContext, OptimizationLevel, Scope, Stmt, AST,
+    NativeCallContext, OptimizationLevel, Scope, AST,
 };
 
 use netanvil_types::PluginLimits;
@@ -239,38 +239,28 @@ impl Script {
             .any(|f| f.name == name && f.params.len() == parameters)
     }
 
-    /// Whether new targets reach the script: through `update_targets`, or because
-    /// it reads the variable `targets` while the test runs, which is replaced.
+    /// Whether new targets may reach the script: through `update_targets`, or because
+    /// a function reads the variable `targets` while the test runs, which is replaced.
+    /// That one of its own with this name hides it is not noticed.
     fn takes_targets(&self) -> bool {
-        self.defines("update_targets", 1)
-            || self.reads_targets("generate")
-            || self.reads_targets("on_response")
+        const NAME: &str = "targets";
+        self.ast.iter_functions().any(|f| {
+            // In others, it is a parameter. `init` only sees the first targets.
+            f.name == "update_targets"
+                || f.name != "init"
+                    && !f.params.contains(&NAME)
+                    && self.reads(NAME, f.name, f.params.len())
+        })
     }
 
-    /// Whether the variable `targets` of the host appears in this function. Others
-    /// that it calls do not see that variable.
-    fn reads_targets(&self, function: &str) -> bool {
-        const NAME: &str = "targets";
-        let mut all = self.ast.iter_functions();
-        if all.any(|f| f.name == function && f.params.contains(&NAME)) {
-            return false;
-        }
+    /// Whether a variable appears in a function.
+    fn reads(&self, variable: &str, function: &str, parameters: usize) -> bool {
         let mut others_removed = self.ast.clone_functions_only();
-        others_removed.retain_functions(|_, _, name, _| name == function);
-        let (mut is_read, mut has_its_own) = (false, false);
-        others_removed.walk(&mut |path| {
-            match path.last() {
-                Some(ASTNode::Expr(Expr::Variable(variable, ..))) => {
-                    is_read |= variable.1 == NAME;
-                }
-                Some(ASTNode::Stmt(Stmt::Var(variable, ..))) => {
-                    has_its_own |= variable.0.name == NAME;
-                }
-                _ => {}
-            }
-            true
-        });
-        is_read && !has_its_own
+        others_removed.retain_functions(|_, _, name, n| name == function && n == parameters);
+        // The callback ends the walk when it has found one.
+        !others_removed.walk(&mut |path| {
+            !matches!(path.last(), Some(ASTNode::Expr(Expr::Variable(v, ..))) if v.1 == variable)
+        })
     }
 
     /// A function that the plugin is called by, but with another number of

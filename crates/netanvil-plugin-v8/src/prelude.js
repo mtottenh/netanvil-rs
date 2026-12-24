@@ -56,8 +56,5 @@
     function (targets) {
       if (typeof update_targets !== "undefined") update_targets(targets);
     },
-    function () {
-      return typeof update_targets !== "undefined";
-    },
   ];
 })();

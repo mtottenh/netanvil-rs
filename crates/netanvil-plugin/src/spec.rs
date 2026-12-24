@@ -185,6 +185,12 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
     fn build(output: Self::Output, defaults: &mut Self::Defaults) -> Result<Self>;
 }
 
+/// Whether a script may define `update_targets`, also while it runs. If it does not
+/// even mention that name, it does not.
+pub fn mentions_update_targets(script: &str) -> bool {
+    script.contains("update_targets")
+}
+
 /// Everything a plugin generator needs besides its code. Cheap to clone, one
 /// clone per core.
 pub struct PluginSetup<S: PluginSpec> {
@@ -294,7 +300,7 @@ impl<S: PluginSpec> SpecBuilder<S> {
     }
 
     /// Whether new targets have an effect. `plugin_takes_them` is whether the
-    /// plugin can learn about them.
+    /// plugin may learn about them.
     pub fn target_changes(&self, plugin_takes_them: bool) -> TargetChanges {
         if plugin_takes_them {
             return TargetChanges::Taken;
@@ -877,7 +883,7 @@ mod tests {
     fn new_targets_have_an_effect_if_a_request_had_none_of_its_own() {
         let check = |b: &SpecBuilder<UdpRequestSpec>| b.target_changes(false).check();
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
-        assert!(check(&b).unwrap_err().contains("not known yet"));
+        assert!(check(&b).is_ok(), "nothing is known yet");
         let own = encode(&(udp(b"x", None), Some("127.0.0.9:9")));
         b.postcard(&own).unwrap();
         assert!(check(&b).unwrap_err().contains("a target of its own"));

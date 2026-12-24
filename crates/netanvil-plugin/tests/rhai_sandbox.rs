@@ -468,10 +468,25 @@ fn new_targets_are_taken_if_the_script_can_see_them() {
             format!("let base; {FIXED} fn init(targets) {{ base = targets[0]; }}"),
             false,
         ),
-        // Another variable.
+        // A parameter of the same name.
         (
-            r#"fn generate(ctx) { let targets = ["http://t/x"]; #{ url: targets[0] } }"#.into(),
+            r#"fn first(targets) { targets[0] } fn generate(ctx) { #{ url: first(["a"]) } }"#
+                .into(),
             false,
+        ),
+        // Variables of the same name do not hide it everywhere.
+        (
+            "fn generate(ctx) { let targets = targets; #{ url: targets[0] } }".into(),
+            true,
+        ),
+        (
+            "fn generate(ctx) { if false { let targets = 1; } #{ url: targets[0] } }".into(),
+            true,
+        ),
+        // It is visible in a function that is called like this.
+        (
+            "fn first() { targets[0] } fn generate(ctx) { #{ url: first!() } }".into(),
+            true,
         ),
         (
             format!("let url; {FIXED} fn on_response(r) {{ url = targets[0]; }}"),

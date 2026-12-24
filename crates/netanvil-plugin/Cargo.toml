@@ -30,8 +30,8 @@ wat = "1"
 # Deeply nested values of Rhai need more than the usual stack of a thread.
 libc = { workspace = true }
 psm = "0.1"
-# `internals` is for looking at the syntax tree.
-rhai = { version = "1.21", features = ["no_module", "no_closure", "no_custom_syntax", "internals"] }
+# `internals` is for looking at the syntax tree, which may change with any version.
+rhai = { version = "~1.27", features = ["no_module", "no_closure", "no_custom_syntax", "internals"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

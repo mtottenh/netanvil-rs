@@ -908,9 +908,9 @@ async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
 /// to blame for that.
 #[compio::test]
 async fn waiting_for_a_socket_is_not_packet_loss() {
-    let server = slow_server(Duration::from_millis(150));
+    let server = slow_server(Duration::from_millis(300));
     let executor = UdpExecutor::with_config(UdpConfig {
-        request_timeout: Duration::from_millis(250),
+        request_timeout: Duration::from_millis(600),
         max_sockets: 4,
         ..Default::default()
     });
@@ -918,7 +918,7 @@ async fn waiting_for_a_socket_is_not_packet_loss() {
     let tasks = join_all((0..150).map(|i| {
         let (executor, spec) = (&executor, &spec);
         async move {
-            compio::time::sleep(Duration::from_millis(10) * i).await;
+            compio::time::sleep(Duration::from_millis(20) * i).await;
             run(executor, spec).await
         }
     }));

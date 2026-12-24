@@ -2431,6 +2431,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
+ "tracing",
  "x509-parser",
 ]
 

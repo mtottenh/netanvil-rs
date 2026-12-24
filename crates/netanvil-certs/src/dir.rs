@@ -9,7 +9,7 @@ use netanvil_serve::{Kind, Mark, Usage};
 use crate::certificate::{check_addresses, Details, Draft};
 use crate::files::{self, Rule};
 use crate::keys::PrivateKey;
-use crate::{Address, Ca, Error, Fingerprint, Request};
+use crate::{Address, Ca, Error, Files, Fingerprint, Request};
 
 /// Where the directory can be. The first one that exists is used, never several
 /// of them together.
@@ -130,6 +130,15 @@ impl Dir {
 
     pub fn key(&self, kind: Kind) -> PathBuf {
         self.0.join(format!("{kind}.key"))
+    }
+
+    /// What a server or client of this kind needs for its connections.
+    pub fn files(&self, kind: Kind) -> Files {
+        Files {
+            trusted: self.trusted(),
+            certificate: self.certificate(kind),
+            key: self.key(kind),
+        }
     }
 
     pub fn request(&self, kind: Kind) -> PathBuf {

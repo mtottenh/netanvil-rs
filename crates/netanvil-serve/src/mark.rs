@@ -161,6 +161,21 @@ impl Mark {
             (Some(_), Some(_)) => Err("the certificate has more than one mark".into()),
         }
     }
+
+    /// Who a client is that has this certificate. It has to say that it is for a
+    /// client, as `webpki` also accepts one that does not say what it is for.
+    pub fn of_client(certificate: &[u8]) -> Result<Self, String> {
+        let mark = Self::read(certificate)?
+            .ok_or("the certificate does not say who has it. One from 'netanvil-cli certs' does")?;
+        let certificate = parse(certificate)?;
+        let usage = certificate
+            .extended_key_usage()
+            .map_err(|e| format!("the extended key usage of the certificate: {e}"))?;
+        match usage.is_some_and(|usage| usage.value.client_auth) {
+            true => Ok(mark),
+            false => Err("the certificate does not say that it is for a client".into()),
+        }
+    }
 }
 
 /// Written differently it is no mark, but nothing else either.
@@ -359,6 +374,29 @@ mod tests {
         ] {
             assert!(read(bad.clone()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_client_needs_a_mark_and_the_right_usage() {
+        use rcgen::ExtendedKeyUsagePurpose::{Any, ClientAuth, ServerAuth};
+        let read = |names: &[&str], usages: &[rcgen::ExtendedKeyUsagePurpose]| {
+            let mut params = CertificateParams::default();
+            params.subject_alt_names = names.iter().copied().map(uri).collect();
+            params.extended_key_usages = usages.to_vec();
+            Mark::of_client(&signed(params))
+        };
+        let ann = "netanvil:operator:ann";
+        for usages in [&[ClientAuth][..], &[ServerAuth, ClientAuth]] {
+            assert_eq!(read(&[ann], usages), Ok(ann.parse().unwrap()));
+        }
+        // `webpki` accepts the first of these.
+        for usages in [&[][..], &[ServerAuth], &[Any]] {
+            let error = read(&[ann], usages).unwrap_err();
+            assert!(error.contains("for a client"), "{error}");
+        }
+        let error = read(&["spiffe://example/ann"], &[ClientAuth]).unwrap_err();
+        assert!(error.contains("netanvil-cli certs"), "{error}");
+        assert!(read(&[ann, ann], &[ClientAuth]).is_err());
     }
 
     #[test]

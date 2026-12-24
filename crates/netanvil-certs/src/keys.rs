@@ -35,9 +35,7 @@ impl PrivateKey {
                 .map_err(|_| "a key of this kind cannot be used here".into()),
             Ok(_) => Err(form.into()),
             // It is there, but not for everybody.
-            Err(_) if contains(pem, b"ENCRYPTED") => {
-                Err(format!("it has a passphrase, and {form}"))
-            }
+            Err(_) if has_passphrase(pem) => Err(format!("it has a passphrase, and {form}")),
             Err(e) => Err(e),
         }
     }
@@ -51,8 +49,10 @@ impl PrivateKey {
     }
 }
 
-fn contains(text: &[u8], word: &[u8]) -> bool {
-    text.windows(word.len()).any(|part| part == word)
+/// Whether a key in PEM form is encrypted.
+pub(crate) fn has_passphrase(pem: &[u8]) -> bool {
+    let word = b"ENCRYPTED";
+    pem.windows(word.len()).any(|part| part == word)
 }
 
 /// A public key for which there can be a certificate.

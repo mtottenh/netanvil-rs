@@ -8,6 +8,8 @@
 //! - A [`Lifetime`] can be shortened, but not extended.
 //! - A [`Dir`] has all files of a machine. Nothing in it is ever replaced, and
 //!   what others could have changed is not used.
+//! - [`Files`] are what one side of a connection needs. Each side only talks to
+//!   the other if a CA that it trusts has signed that one's certificate.
 //! - A [`UserCa`] signs for those who log in at a leader. It has nothing to do
 //!   with the CA of the cluster.
 //!
@@ -21,6 +23,7 @@ pub mod files;
 mod keys;
 mod lifetime;
 mod request;
+mod tls;
 mod user_ca;
 
 use std::path::PathBuf;
@@ -32,6 +35,7 @@ pub use dir::{Dir, Places};
 pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
 pub use request::Request;
+pub use tls::Files;
 pub use user_ca::{Login, UserCa};
 
 #[derive(Debug, thiserror::Error)]

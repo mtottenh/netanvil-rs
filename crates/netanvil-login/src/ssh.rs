@@ -65,9 +65,12 @@ impl SshKey {
             return Err("the SSH signature was made for something else".into());
         }
         // The library passes over some mistakes, such as a wrong length of a part
-        // whose end is clear anyway. Here every byte counts.
-        let lines = message.signature.lines();
-        let sent: String = lines.filter(|line| !line.starts_with('-')).collect();
+        // whose end is clear anyway. Here every byte between the first and the last
+        // line counts.
+        let mut lines = message.signature.lines();
+        lines.next();
+        lines.next_back();
+        let sent: String = lines.collect();
         if sent != BASE64_STANDARD.encode(key.written(&signature).map_err(damaged)?) {
             return Err("the SSH signature has an unknown form".into());
         }

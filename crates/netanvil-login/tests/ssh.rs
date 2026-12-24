@@ -263,6 +263,9 @@ async fn a_message_without_a_signature_is_refused() {
         json!({ "signature": "" }),
         json!({ "signature": signature.replace("SSH SIGNATURE", "PGP SIGNATURE") }),
         json!({ "signature": signature.repeat(2) }),
+        json!({ "signature": format!("-\n{signature}") }),
+        json!({ "signature": format!("{signature}-\n") }),
+        json!({ "signature": format!("{signature}\n") }),
         json!({ "signature": signature, "role": "operator" }),
     ] {
         assert!(

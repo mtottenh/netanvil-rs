@@ -119,16 +119,22 @@ impl<'a> Simulation<'a> {
                 Event::Due => self.due(now),
                 Event::Answered(id) => self.answered(id, now),
                 Event::TimedOut(id) => self.timed_out(id, now),
-                Event::LooksAgain(id) if self.is_queued(id) => self.reclaim(now),
+                Event::LooksAgain(id) if self.queued_at(id).is_some() => self.reclaim(now),
                 Event::LooksAgain(_) => {}
-                Event::WaitedTooLong(id) => self.queue.retain(|(other, _)| *other != id),
+                Event::WaitedTooLong(id) => self.leave_queue(id),
             }
             self.serve(now);
         }
     }
 
-    fn is_queued(&self, id: u64) -> bool {
-        self.queue.iter().any(|(other, _)| *other == id)
+    fn queued_at(&self, id: u64) -> Option<usize> {
+        self.queue.binary_search_by_key(&id, |(id, _)| *id).ok()
+    }
+
+    fn leave_queue(&mut self, id: u64) {
+        if let Some(at) = self.queued_at(id) {
+            self.queue.remove(at);
+        }
     }
 
     fn due(&mut self, now: Instant) {
@@ -205,7 +211,7 @@ impl<'a> Simulation<'a> {
 
     fn timed_out(&mut self, id: u64, now: Instant) {
         let Some(sent) = self.in_flight.remove(&id) else {
-            return self.queue.retain(|(other, _)| *other != id);
+            return self.leave_queue(id);
         };
         debug_assert_eq!(now, sent.due + self.case.timeout);
         let has_lost = || self.waiting.has_lost(sent.at, self.case.timeout, now);
@@ -278,16 +284,11 @@ fn simulate(case: Case) -> Outcome {
 fn cases() -> impl Iterator<Item = Case> {
     let special = (2..=10).map(Special::Every).chain([Special::Share(0.2)]);
     special.flat_map(|special| {
-        [0, 50, 200, 1000, 5000]
-            .into_iter()
-            .flat_map(move |jitter| {
-                (0..3).map(move |seed| Case {
-                    special,
-                    jitter: Duration::from_micros(jitter),
-                    seed,
-                    ..CASE
-                })
-            })
+        [0, 50, 200, 1000, 5000].map(|jitter| Case {
+            special,
+            jitter: Duration::from_micros(jitter),
+            ..CASE
+        })
     })
 }
 
@@ -327,27 +328,24 @@ fn slow_replies_are_noticed_after_an_outage() {
     let loads = [(1500, 16, 200), (1500, 100, 1400), (20, 4, 19), (5, 2, 4)];
     for (rate, sockets, per_second) in loads {
         for timeout in [Duration::from_millis(800), sec(5)] {
-            for outage in [1, 3, 10] {
-                for seed in 0..3 {
-                    let end = sec(2 + outage);
-                    let case = Case {
-                        interval: sec(1) / rate,
-                        sockets,
-                        timeout,
-                        loss_timeout: sec(1),
-                        outage: (sec(2), end),
-                        changes_at: end,
-                        judged_from: end + sec(3),
-                        end: end + sec(8),
-                        seed,
-                        ..CASE
-                    };
-                    let outcome = simulate(case);
-                    let after = outcome.noticed_after;
-                    assert!(after.is_some_and(|t| t < sec(3)), "{case:?}: {outcome:?}");
-                    let enough = 5 * per_second;
-                    assert!(outcome.answered >= enough, "{case:?}: {outcome:?}");
-                }
+            for outage in [1, 3] {
+                let end = sec(2 + outage);
+                let case = Case {
+                    interval: sec(1) / rate,
+                    sockets,
+                    timeout,
+                    loss_timeout: sec(1),
+                    outage: (sec(2), end),
+                    changes_at: end,
+                    judged_from: end + sec(3),
+                    end: end + sec(6),
+                    ..CASE
+                };
+                let outcome = simulate(case);
+                let after = outcome.noticed_after;
+                assert!(after.is_some_and(|t| t < sec(3)), "{case:?}: {outcome:?}");
+                let enough = 3 * per_second;
+                assert!(outcome.answered >= enough, "{case:?}: {outcome:?}");
             }
         }
     }

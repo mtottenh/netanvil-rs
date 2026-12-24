@@ -303,10 +303,11 @@ socket for nearly all of *--timeout*, as its reply could still come. With too fe
 sockets much less is sent than *--rps* asks for. Then *Total errors* is much higher
 than the number of lost datagrams, *Packet loss* is about far fewer datagrams than
 there were requests, and the assessment is "CLIENT SATURATED" with too few
-connections, or sometimes "SERVER SATURATED". Raise *--udp-max-sockets*, or use more *--cores*: besides those for
-answered requests, it takes about as many sockets as datagrams get lost within
-*--timeout*, and some to spare. A shorter *--udp-loss-timeout* also lets more requests be sent, but
-makes the range of the packet loss much wider.
+connections, or sometimes "SERVER SATURATED". Raise *--udp-max-sockets*, or use more
+*--cores*: besides those for answered requests, it takes about as many sockets as
+datagrams get lost within *--timeout*, and some to spare. A shorter
+*--udp-loss-timeout* also lets more requests be sent, but makes the range of the
+packet loss much wider.
 
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit

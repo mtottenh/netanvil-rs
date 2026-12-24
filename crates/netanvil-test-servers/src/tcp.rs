@@ -29,7 +29,7 @@ use crate::protocol;
 use crate::{finish_unless, ServerConfig, SHUTDOWN_GRACE};
 
 // ---------------------------------------------------------------------------
-// ObservedStream: sampled TCP_INFO after reads
+// ObservedStream: sampled TCP_INFO after reads, or writes if nothing is read
 // ---------------------------------------------------------------------------
 
 /// Set once the system has refused to give `TCP_INFO`. It would refuse every
@@ -84,18 +84,25 @@ impl<'a> ObservedStream<'a> {
             retransmits: 0,
         }
     }
-}
 
-impl AsyncRead for ObservedStream<'_> {
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        let result = self.inner.read(buf).await;
-        if result.0.is_ok() && self.sampler.chooses() {
+    /// Take a sample, if it is time for one.
+    fn observe(&mut self) {
+        if self.sampler.chooses() {
             sample_tcp_info(
                 self.inner,
                 self.metrics,
                 &mut self.retransmits,
                 &TCP_INFO_REFUSED,
             );
+        }
+    }
+}
+
+impl AsyncRead for ObservedStream<'_> {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        let result = self.inner.read(buf).await;
+        if result.0.is_ok() {
+            self.observe();
         }
         result
     }
@@ -775,6 +782,8 @@ async fn handle_source(
             break;
         }
         metrics.add_bytes_sent(size as u64);
+        // Nothing is read here, but this is where most is sent again.
+        stream.observe();
     }
     pool.give(buf);
 }

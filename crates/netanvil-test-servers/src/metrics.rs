@@ -40,7 +40,7 @@ pub struct WorkerMetrics {
     /// Total UDP/DNS datagrams dropped (send failures).
     pub datagrams_dropped: AtomicU64,
 
-    // -- TCP health (from getsockopt TCP_INFO on connection close) --
+    // -- TCP health (from getsockopt TCP_INFO, sampled) --
     /// Sum of smoothed RTT observations (microseconds).
     pub tcp_rtt_sum_us: AtomicU64,
     /// Number of TCP_INFO RTT observations.

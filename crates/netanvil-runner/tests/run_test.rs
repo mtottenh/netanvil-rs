@@ -298,6 +298,8 @@ fn connection_policy_applies_to_redis() {
 #[test]
 fn plugins_get_the_bodies_of_responses() {
     let _alone = alone();
+    #[cfg(feature = "v8")]
+    allow_js_plugins().unwrap();
     let tcp = ProtocolConfig::Tcp(TcpProtocolConfig {
         framing: TcpFraming::LengthPrefixed { width: 2 },
         ..Default::default()

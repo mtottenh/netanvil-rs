@@ -11,7 +11,8 @@ use netanvil_core::{Limits, TimerCommand, WorkerCommand, WorkerControl};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
-    MetricsSummary, RateController, RateDecision, SaturationAssessment, TimingBreakdown,
+    MetricsSummary, RateController, RateDecision, SaturationAssessment, ServerSignal,
+    TimingBreakdown,
 };
 
 /// 100 rps until the first tick, then 1000.
@@ -329,10 +330,8 @@ fn progress_is_complete_while_a_test_that_reached_a_limit_waits() {
     let shown = progress.last().unwrap();
     assert_eq!(shown.counts.errors, errors, "{shown:?}");
     assert!(seen_at.borrow().unwrap() < ended);
-    assert_eq!(
-        shown.saturation.assessment,
-        SaturationAssessment::ServerSaturated
-    );
+    let signals = &shown.saturation.server_signals;
+    assert_eq!(*signals, [ServerSignal::Errors], "{shown:?}");
     assert_eq!(result.total_errors, errors);
 }
 

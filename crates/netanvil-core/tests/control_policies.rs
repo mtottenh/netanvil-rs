@@ -216,6 +216,32 @@ fn a_window_with_few_of_the_requests_that_were_due_does_not_allow_growth() {
 }
 
 #[test]
+fn the_same_event_does_not_lead_to_a_third_cut() {
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    let loads = [150.0, 400.0, 400.0, 1500.0, 1500.0, 9000.0];
+    let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
+    sim.run(27.0, |t, rate, dt| {
+        let window = (t / 3.0) as usize;
+        with_load(rate, dt, loads[window.min(loads.len() - 1)])
+    });
+    let backoffs = state(&sim, "netanvil_arbiter_backoff_count");
+    assert_eq!(backoffs, Some(2.0));
+}
+
+#[test]
+fn a_hard_cut_is_for_all_of_the_trouble_even_if_smoothing_hides_a_part() {
+    // Smoothed, 1000 is 369 at first.
+    let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.3 } });
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    let mut sim = controller(load_limit(limit), 1000.0, extra, 3.0);
+    sim.run(45.0, |t, rate, dt| {
+        with_load(rate, dt, if t < 27.0 { 98.0 } else { 1000.0 })
+    });
+    let backoffs = state(&sim, "netanvil_arbiter_backoff_count");
+    assert_eq!(backoffs, Some(1.0));
+}
+
+#[test]
 fn there_is_no_other_cut_when_only_the_smoothing_remembers_the_trouble() {
     let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.1 } });
     let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(3.0) } });

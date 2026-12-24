@@ -274,8 +274,9 @@ percent, and derives gains from the size and the delay of the response. If the
 target is so close to the usual value that the metric does not respond yet, it
 continues at a higher rate. If the metric does not respond or does not settle, or
 if it goes past the target so suddenly that there is nothing to measure, it logs a
-warning and uses cautious gains. It tries at most three times. If it is noisy, the response is averaged for longer, and what remains
-uncertain makes the gains lower.
+warning and uses cautious gains. It tries at most three times. If the metric is
+noisy, the response is averaged for longer, and what remains uncertain makes the
+gains lower.
 
 Tuning takes about 1.5 to 3 minutes if the metric follows the rate within a few
 seconds, also for the latency of queues. After an outage during the tuning, it can
@@ -287,6 +288,24 @@ took:
 - up to 14 minutes with a dead time of 5s and a lag of 20s, if the metric depends
   only weakly on the rate
 - up to 12 minutes with a dead time of 30s and a lag of 5s
+
+The worst case is a noisy metric with a target close to the value without load.
+With a p99 of 75ms without load, a target of 110ms, noise of 30% and an interval of
+3s, the rate needed between 6 and 38 minutes to get near the right one. Noise alone
+then reaches the target again and again, so little can be learned at low rates. In
+such a case:
+
+- keep more distance between the target and the value without load,
+- use a longer interval or more smoothing,
+- or give the gains explicitly.
+
+A target below the value without load cannot be reached at all: the rate goes down
+to _min_rps_.
+
+The result has a note if the gains were still being tuned at the end of the test, or
+if the metric was, on average over the last minutes, better than its target by more
+than 10% although the rate was below its highest value, or worse by as much. The
+last rate is then not an answer to the question which rate the target can take.
 
 Make the test longer than that, set _cooldown.feedback_delay_ to the known delay
 to avoid an overshoot, or give the gains explicitly. With gains from a metric
@@ -322,6 +341,9 @@ The rate never rises without evidence that the target is healthy:
   decision to the other constraints: the rate can then grow as if there were no
   limit for this metric. The log and the notes to the result say how long a
   signal was missing.
+- With _Hold_, if the last value of the signal was beyond its limit or target, the
+  rate is first lowered once, by the factor by which the value was too high, but at
+  most by half. There will be no other value that would lower it.
 - A signal may have values less often than there are control intervals. If they
   usually come more than a tick apart, _stale_after_ticks_ counts these
   distances instead. The rate follows such a signal more slowly.

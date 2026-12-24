@@ -72,16 +72,22 @@ fn policy_ticks(dt: f64) -> f64 {
     dt / netanvil_types::POLICY_TICK.as_secs_f64()
 }
 
-/// What a constraint asks for when its signal is gone for good.
+/// What a constraint asks for when its signal is gone for good. If the rate is
+/// going to be held, it first goes down to `retreat`.
 fn lost_signal(
     behavior: netanvil_types::MissingSignalBehavior,
+    rate: f64,
+    retreat: Option<f64>,
     hard_backoff: f64,
 ) -> constraint::Evaluation {
     use constraint::RateRequest;
     use netanvil_types::MissingSignalBehavior;
     let (request, severity) = match behavior {
         MissingSignalBehavior::Ignore => (RateRequest::Absent, 0.0),
-        MissingSignalBehavior::Hold => (RateRequest::Hold, 1.0),
+        MissingSignalBehavior::Hold => match retreat {
+            Some(lower) if lower < rate => (RateRequest::Track(lower), 1.0),
+            _ => (RateRequest::Hold, 1.0),
+        },
         MissingSignalBehavior::Backoff => {
             (RateRequest::Cut(hard_backoff), threshold::EXTREME_SEVERITY)
         }

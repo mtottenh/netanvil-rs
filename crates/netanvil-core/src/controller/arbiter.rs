@@ -43,10 +43,10 @@ const RECOVERY_ALPHA: f64 = 0.3;
 const RECOVERING: f64 = 0.8;
 /// A violation that grew by this factor since the last cut is not waited out...
 const ESCALATING: f64 = 2.0;
-/// Part of the requests of a window that must have completed for the rate to grow.
-const MIN_COMPLETED: f64 = 0.5;
 /// ... if it is not just one bad window.
 const ESCALATING_WINDOWS: u32 = 2;
+/// Part of the requests of a window that must have completed for the rate to grow.
+const MIN_COMPLETED: f64 = 0.5;
 
 pub struct ArbiterConfig {
     pub constraints: Vec<Box<dyn Constraint>>,
@@ -416,7 +416,9 @@ impl Arbiter {
         if let Some(backoff) = &mut self.backoff {
             for (worse, momentary) in backoff.worse.iter_mut().zip(&momentary) {
                 // Severities have no upper bound here: after a bad start it can
-                // still get much worse.
+                // still get much worse. What is infinitely bad counts as worse
+                // than itself, since nothing shows whether it did get worse: a
+                // target that does not answer after the first cut gets a second.
                 let is_worse = *momentary >= ESCALATING * backoff.level && *momentary > 1.0;
                 *worse = if is_worse { *worse + 1 } else { 0 };
             }

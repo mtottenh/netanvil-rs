@@ -71,6 +71,9 @@ fn autotuning_ends_on_queues_at_any_operating_point() {
             let state = &info.params["constraints"][2]["state"];
             assert_eq!(state["tuning"], 0.0, "{case}: {state}");
             assert_steady(&case, &result, 200.0, ideal);
+            if target < 500.0 {
+                assert_eq!(sim.controller.warnings(), Vec::<String>::new(), "{case}");
+            }
         }
     }
 }
@@ -161,6 +164,73 @@ fn autotuning_ends_if_the_metric_shows_nothing_until_the_target_is_near() {
         assert_between(&format!("{case}: mean"), mean(late), 940.0, 1130.0);
         assert_between(&format!("{case}: lowest"), lowest(late), 850.0, 1130.0);
     }
+}
+
+/// Each refusal looks like another overshoot.
+#[test]
+fn autotuning_ends_although_the_target_refuses_requests_again_and_again() {
+    for dt in [1.0, 3.0] {
+        let mut queue = RequestQueue::pool(1);
+        queue.refused = Box::new(|t| if t % 90.0 < 4.0 { 1.0 } else { 0.0 });
+        let mut sim = Loop::new(p99_setpoint(200.0, json!({})), dt, 1800.0);
+        run(&mut sim, &mut queue, 600.0);
+        let info = sim.controller.controller_info();
+        let state = &info.params["constraints"][2]["state"];
+        assert_eq!(state["tuning"], 0.0, "interval {dt} s: {state}");
+    }
+}
+
+/// At the lowest rate, there is no cut after which failures would be forgotten.
+#[test]
+fn failures_at_the_lowest_rate_are_forgotten_when_the_target_is_back() {
+    let mut queue = RequestQueue::pool(1);
+    queue.timeout_s = 2.0;
+    queue.servers = during(0.0, 60.0, 0.0, 20.0);
+    let target = json!([setpoint(json!("LatencyP99"), 200.0, json!({}))]);
+    let config = adaptive(50.0, 5000.0, 100.0, target, json!({}));
+    let mut sim = Loop::new(config, 1.0, 60.0);
+    let result = run(&mut sim, &mut queue, 120.0);
+    let grown = after(&result, 60.0).iter().find(|s| s.1 > 75.0);
+    let waited = grown.expect("the rate grows").0 - 60.0;
+    assert!(waited <= 26.0, "after {waited} s");
+}
+
+#[test]
+fn a_test_that_ends_far_from_the_target_says_so() {
+    let mut tuning = 0;
+    for (target, seeds) in [(110.0, 1..=10), (60.0, 1..=3)] {
+        for seed in seeds {
+            // 75 ms without load, and 1000 rps.
+            let mut queue = RequestQueue::pool(seed);
+            queue.servers = Box::new(|_| 40.0);
+            queue.slowness = Box::new(|_| 2.0);
+            let mut random = Noise(seed + 50);
+            let mut sim = Loop::new(p99_setpoint(target, json!({})), 3.0, 900.0);
+            sim.run(900.0, |_, rate, dt| {
+                let mut m = queue.window(rate, dt);
+                let noisy = |ns: u64| (ns as f64 * (0.3 * random.next()).exp()) as u64;
+                m.latency_p99_ns = m.latency_p99_ns.map(noisy);
+                m
+            });
+            let warnings = sim.controller.warnings();
+            let case = format!("{target} ms, {seed}: {:.0} rps, {warnings:?}", sim.rate());
+            if target < 75.0 {
+                assert_eq!(warnings.len(), 1, "{case}");
+                assert!(
+                    warnings[0].contains("worse than the target of 60"),
+                    "{case}"
+                );
+            } else if sim.rate() < 800.0 {
+                assert_eq!(warnings.len(), 1, "{case}");
+                assert!(
+                    warnings[0].contains(&format!("{:.0} rps", sim.rate())),
+                    "{case}"
+                );
+                tuning += warnings[0].contains("still being tuned") as u32;
+            }
+        }
+    }
+    assert!(tuning > 0);
 }
 
 /// As recommended in netanvil-rate-control(7).
@@ -314,6 +384,48 @@ fn a_lost_signal_does_not_let_the_rate_grow() {
     }
 }
 
+/// No news will lower the rate any more.
+#[test]
+fn a_signal_that_was_too_high_when_it_was_lost_lowers_the_rate_once() {
+    let load = || json!({ "name": "load" });
+    let idle = || json!({ "name": "idle", "direction": "LowerIsWorse" });
+    let manual = json!({ "kp": 0.05, "ki": 0.02 });
+    for constraint in [
+        threshold("limit", load(), 50.0, json!({})),
+        setpoint(load(), 50.0, manual),
+        setpoint(load(), 50.0, json!({})),
+        threshold("limit", idle(), 50.0, json!({})),
+    ] {
+        for (last, factor) in [(65.0, 50.0 / 65.0), (400.0, 0.5)] {
+            let mut sim = Loop::new(by_default(constraint.clone()), 3.0, 120.0);
+            let result = sim.run(1200.0, |t, rate, dt| {
+                let mut m = window(rate, dt);
+                let load = match t {
+                    t if t < 597.0 => Some(rate / 10.0),
+                    t if t < 600.0 => Some(last),
+                    _ => None,
+                };
+                if let Some(load) = load {
+                    m.external_signals.push(("load".into(), load));
+                    let idle = if load < 60.0 {
+                        100.0 - load
+                    } else {
+                        2500.0 / load
+                    };
+                    m.external_signals.push(("idle".into(), idle));
+                }
+                m
+            });
+            let case = format!("{constraint}, {last} at last");
+            let expected = result[199].1 * factor;
+            // It is waited for at first.
+            let late = after(&result, 640.0);
+            assert_between(&case, peak(late), 0.9 * expected, 1.02 * expected);
+            assert_eq!(peak(late), lowest(late), "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_signal_every_18_seconds_is_enough() {
     let load = || json!({ "name": "load" });
@@ -333,6 +445,35 @@ fn a_signal_every_18_seconds_is_enough() {
             assert_between(&format!("{case}: lowest"), lowest(late), 320.0, 500.0);
         }
     }
+}
+
+/// The rate reaches its bound before the signal reaches its goal, and that is all.
+#[test]
+fn noise_does_not_look_like_the_wrong_direction() {
+    let count = |direction: &str, goal: f64, at: fn(f64) -> f64, noise: f64| {
+        let runs = (0..40).filter(|seed| {
+            let signal = json!({ "name": "s", "direction": direction });
+            let limit = threshold("t", signal, goal, json!({}));
+            let config = adaptive(10.0, 1000.0, 100.0, json!([limit]), json!({}));
+            let mut sim = Loop::new(config, 3.0, 120.0);
+            let mut random = Noise(*seed);
+            sim.run(600.0, |_, rate, dt| {
+                let mut m = window(rate, dt);
+                let value = at(rate) * (1.0 + noise * random.next());
+                m.external_signals.push(("s".into(), value));
+                m
+            });
+            let warnings = sim.controller.warnings();
+            warnings.iter().any(|w| w.contains("other way round"))
+        });
+        runs.count()
+    };
+    assert_eq!(count("LowerIsWorse", 20.0, |r| 95.0 - r / 40.0, 0.1), 0);
+    assert_eq!(count("HigherIsWorse", 80.0, |r| 5.0 + r / 40.0, 0.2), 0);
+    let unrelated = count("LowerIsWorse", 20.0, |_| 60.0, 0.1);
+    assert!(unrelated <= 1, "{unrelated} of 40");
+    // It does rise.
+    assert_eq!(count("LowerIsWorse", 20.0, |r| 25.0 + r / 20.0, 0.1), 40);
 }
 
 #[test]

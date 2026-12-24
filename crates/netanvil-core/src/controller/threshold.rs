@@ -227,7 +227,12 @@ impl Constraint for ThresholdConstraint {
             Reading::Lost(behavior) => {
                 self.smoother.reset();
                 self.violated_since = None;
-                return super::lost_signal(behavior, self.backoff.hard);
+                return super::lost_signal(
+                    behavior,
+                    ctx.rate,
+                    self.source.retreat(limit),
+                    self.backoff.hard,
+                );
             }
         };
         // Two bad windows in a row, the second of them very bad, are not noise.

@@ -7,12 +7,17 @@ use std::time::Duration;
 
 use netanvil_types::{SignalDirection, POLICY_TICK};
 
+use super::smoothing::median;
+
 /// How much further apart the rates of two values must be to compare them.
 const DIFFERENT: f64 = 2.0;
-/// How long the rate has to stay at its bound. An outage often is shorter.
+/// How long the rate has to stay at its bound, and the signal on the wrong side.
+/// An outage often is shorter, and noise does not last.
 const PATIENCE: Duration = POLICY_TICK.saturating_mul(10);
 /// Change relative to the goal that is not just noise.
 const NOTABLE: f64 = 0.1;
+/// Number of values at the lowest rates of which the median is taken.
+const LOW_VALUES: usize = 9;
 
 /// The rate cannot go further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,13 +26,16 @@ pub enum Bound {
     Highest,
 }
 
-/// The latest values at the lowest and at the highest rate so far, as pairs of
-/// rate and value.
+/// Compares the signal at the lowest and at the highest rate so far.
 #[derive(Default)]
 pub struct WrongWay {
-    low: Option<(f64, f64)>,
+    /// The values at the lowest rates, as pairs of rate and value in the order of
+    /// the rates. Of those at the same rate, the latest come first.
+    low: Vec<(f64, f64)>,
+    /// The highest rate, and the latest value there.
     high: Option<(f64, f64)>,
-    /// How long the rate has been at a bound.
+    /// The bound at which the rate has been, with the signal on the wrong side
+    /// all the time, and for how long.
     stuck: Option<(Bound, Duration)>,
     warning: Option<String>,
 }
@@ -35,9 +43,9 @@ pub struct WrongWay {
 impl WrongWay {
     /// The signal was `value` at this rate.
     pub fn observe(&mut self, rate: f64, value: f64) {
-        if self.low.is_none_or(|(lowest, _)| rate <= lowest) {
-            self.low = Some((rate, value));
-        }
+        let at = self.low.partition_point(|(low, _)| *low < rate * 0.999);
+        self.low.insert(at, (rate, value));
+        self.low.truncate(LOW_VALUES);
         if self.high.is_none_or(|(highest, _)| rate >= highest) {
             self.high = Some((rate, value));
         }
@@ -52,14 +60,15 @@ impl WrongWay {
         (name, direction): (&str, SignalDirection),
         goal: f64,
     ) {
-        self.stuck = bound.map(|bound| match self.stuck {
-            Some((before, time)) if before == bound => (bound, time + dt),
-            _ => (bound, dt),
-        });
-        let (Some((bound, time)), Some(low), Some(high)) = (self.stuck, self.low, self.high) else {
+        let stuck = self.stuck.take();
+        let (Some(bound), Some(high)) = (bound, self.high) else {
             return;
         };
-        if self.warning.is_some() || time < PATIENCE || high.0 < DIFFERENT * low.0 {
+        let low = (
+            median(self.low.iter().map(|(rate, _)| *rate)),
+            median(self.low.iter().map(|(_, value)| *value)),
+        );
+        if self.warning.is_some() || high.0 < DIFFERENT * low.0 {
             return;
         }
         // From here on, more is worse.
@@ -70,9 +79,19 @@ impl WrongWay {
         let rise = sign * (high.1 - low.1);
         let wrong = match bound {
             Bound::Lowest => sign * (low.1 - goal) > 0.0 && rise < NOTABLE * goal / 2.0,
-            Bound::Highest => sign * (high.1 - goal) < 0.0 && rise < -NOTABLE * goal,
+            Bound::Highest => {
+                sign * (high.1 - goal) < 0.0 && rise < -NOTABLE * goal.max(low.1.abs())
+            }
         };
         if !wrong {
+            return;
+        }
+        let time = match stuck {
+            Some((before, time)) if before == bound => time + dt,
+            _ => dt,
+        };
+        self.stuck = Some((bound, time));
+        if time < PATIENCE {
             return;
         }
         let which = match bound {

@@ -87,6 +87,13 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 const MAX_GAP: Duration = POLICY_TICK.saturating_mul(3);
 /// Backoff when the signal is lost and configured to back off.
 const LOST_SIGNAL_CUT: f64 = 0.5;
+/// Time over which the error is averaged for the result.
+const MEAN_ERROR_SPAN: Duration = POLICY_TICK.saturating_mul(40);
+/// Mean error from which on the target counts as not reached.
+const NOT_REACHED: f64 = 0.1;
+/// The same if the metric has never been better than the target. The latency of a
+/// target without load hardly varies, so one a little lower is out of reach.
+const NEVER_REACHED: f64 = 0.05;
 
 enum Mode {
     /// The gains are final.
@@ -209,6 +216,13 @@ pub struct SetpointConstraint {
     last_severity: f64,
     /// Latest value of the metric as it was read.
     last_value: f64,
+    /// The rate that is applied, and whether it cannot go further.
+    applied: f64,
+    bound: Option<Bound>,
+    /// The error over the last minutes: its sum and that of the weights.
+    mean_error: (f64, f64),
+    /// The metric has been better than the target.
+    was_better: bool,
     now: Instant,
 }
 
@@ -245,6 +259,10 @@ impl SetpointConstraint {
             proposal: None,
             last_severity: 0.0,
             last_value: 0.0,
+            applied: 0.0,
+            bound: None,
+            mean_error: (0.0, 0.0),
+            was_better: false,
             now,
         }
     }
@@ -318,6 +336,52 @@ impl SetpointConstraint {
         self.approach.overshoot = None;
         self.approach.goal = None;
         self.approach.grow_to = None;
+    }
+
+    /// The error in the sense of the control law: positive if the rate may rise.
+    fn error(&self, ratio: f64) -> f64 {
+        match self.source.direction() {
+            SignalDirection::HigherIsWorse => 1.0 - ratio,
+            SignalDirection::LowerIsWorse => ratio - 1.0,
+        }
+        .clamp(MIN_ERROR, MAX_ERROR)
+    }
+
+    /// Why the rate at the end of the test need not be the right one.
+    ///
+    /// The rate follows the integral of the error, so the mean error is about zero
+    /// once the rate is right, however much the metric varies.
+    fn not_there(&self) -> Option<String> {
+        let (sum, weights) = self.mean_error;
+        let error = if weights > 0.0 { sum / weights } else { 0.0 };
+        let (id, target, rate) = (&self.id, self.target, self.applied);
+        let least = match self.was_better {
+            true => NOT_REACHED,
+            false => NEVER_REACHED,
+        };
+        if error < -least {
+            return Some(format!(
+                "the setpoint '{id}' was not reached: at the end, at {rate:.0} rps, the metric was \
+                 {:.0}% worse than the target of {target} on average; it may be out of reach even \
+                 without load",
+                -100.0 * error
+            ));
+        }
+        let tuning = matches!(self.mode, Mode::Approach | Mode::Testing(_));
+        if self.bound == Some(Bound::Highest) || !tuning && error < NOT_REACHED {
+            return None;
+        }
+        Some(match tuning {
+            true => format!(
+                "the gains of the setpoint '{id}' were still being tuned at the end; the rate of \
+                 {rate:.0} rps may be far below the right one"
+            ),
+            false => format!(
+                "the setpoint '{id}' was not reached: at the end, the metric was {:.0}% better than \
+                 the target of {target} on average; the rate of {rate:.0} rps may be too low",
+                100.0 * error
+            ),
+        })
     }
 
     fn cautious_gains(&self, ctx: &EvalContext, dead_time: Duration) -> Gains {
@@ -693,11 +757,7 @@ impl SetpointConstraint {
         let Some(gains) = self.gains else {
             return RateRequest::Hold;
         };
-        let error = match self.source.direction() {
-            SignalDirection::HigherIsWorse => 1.0 - ratio,
-            SignalDirection::LowerIsWorse => ratio - 1.0,
-        }
-        .clamp(MIN_ERROR, MAX_ERROR);
+        let error = self.error(ratio);
         // The metric need not have a value in every window.
         let longest_gap = MAX_GAP.max(self.source.spacing(self.interval));
         let (slope, dt) = match self.last_error {
@@ -756,12 +816,21 @@ impl Constraint for SetpointConstraint {
                 self.smoother.reset();
                 self.reset_history();
                 self.abort_test();
-                return super::lost_signal(behavior, LOST_SIGNAL_CUT);
+                self.mean_error = (0.0, 0.0);
+                let retreat = self.source.retreat(self.target);
+                return super::lost_signal(behavior, ctx.rate, retreat, LOST_SIGNAL_CUT);
             }
         };
         self.smoother
             .set_interval(self.source.spacing(self.interval));
         let smoothed = self.smoother.smooth(raw);
+        let (sum, weights) = self.mean_error;
+        let keep = (-ctx.dt / MEAN_ERROR_SPAN.as_secs_f64()).exp();
+        self.mean_error = (
+            keep * sum + ctx.dt * self.error(smoothed),
+            keep * weights + ctx.dt,
+        );
+        self.was_better |= self.error(smoothed) > 0.0;
         self.last_severity = match self.source.direction() {
             SignalDirection::HigherIsWorse => smoothed,
             SignalDirection::LowerIsWorse => 1.0 / smoothed.max(0.1),
@@ -783,6 +852,7 @@ impl Constraint for SetpointConstraint {
     }
 
     fn settle(&mut self, before: f64, applied: f64) {
+        self.applied = applied;
         if (applied / before - 1.0).abs() > 0.001 {
             self.approach.moved = Some(self.now);
         }
@@ -809,6 +879,7 @@ impl Constraint for SetpointConstraint {
 
     fn at_bound(&mut self, bound: Option<Bound>, dt: Duration) {
         self.source.check_direction(bound, dt, self.target);
+        self.bound = bound;
     }
 
     fn on_resume(&mut self, now: Instant) {
@@ -823,7 +894,12 @@ impl Constraint for SetpointConstraint {
     }
 
     fn warnings(&self) -> Vec<String> {
-        self.source.warnings()
+        let mut warnings = self.source.warnings();
+        // That explains it already.
+        if !self.source.goes_the_wrong_way() {
+            warnings.extend(self.not_there());
+        }
+        warnings
     }
 
     fn state(&self) -> Vec<(String, f64)> {
@@ -872,6 +948,8 @@ impl Constraint for SetpointConstraint {
                         kd: 0.0,
                     });
                 }
+                self.mean_error = (0.0, 0.0);
+                self.was_better = false;
                 // The smoother holds values relative to the old target.
                 self.smoother.reset();
                 self.reset_history();

@@ -14,6 +14,8 @@ use super::wrong_way::{Bound, WrongWay};
 const BYTES_PER_MBIT: f64 = 125_000.0;
 /// The fraction of requests above which the others are not typical any more.
 const MAJORITY: f64 = 0.5;
+/// Largest step after the loss of a signal, as the part of the rate that is left.
+const LOWEST_RETREAT: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reading {
@@ -29,6 +31,8 @@ pub struct MetricSource {
     metric: MetricRef,
     presence: Presence,
     wrong_way: WrongWay,
+    /// Latest value of a signal, and the rate that it reflects.
+    latest: Option<(f64, f64)>,
     failures: Failures,
 }
 
@@ -53,6 +57,7 @@ impl MetricSource {
             metric,
             presence: Presence::new(now),
             wrong_way: WrongWay::default(),
+            latest: None,
             failures: Failures::default(),
         }
     }
@@ -67,6 +72,7 @@ impl MetricSource {
     /// Control was handed back after a break.
     pub fn restart(&mut self, now: Instant) {
         self.presence.restart(now);
+        self.latest = None;
         self.failures.clear();
     }
 
@@ -103,6 +109,24 @@ impl MetricSource {
         }
     }
 
+    /// The rate to go down to if the signal was lost while it was beyond `goal`:
+    /// there is not going to be any news that would lower the rate later. This is
+    /// the right one if the signal is in proportion to the rate.
+    pub fn retreat(&self, goal: f64) -> Option<f64> {
+        let (value, rate) = self.latest?;
+        let within = match self.direction() {
+            SignalDirection::HigherIsWorse => goal / value.max(0.0),
+            SignalDirection::LowerIsWorse => value.max(0.0) / goal,
+        };
+        // Also if it is off the scale, this is only one step.
+        (within < 1.0).then(|| rate * within.max(LOWEST_RETREAT))
+    }
+
+    /// Whether it turned out that the direction of the signal is not as given.
+    pub fn goes_the_wrong_way(&self) -> bool {
+        self.wrong_way.warning().is_some()
+    }
+
     /// What the user has to know about the metric.
     pub fn warnings(&self) -> Vec<String> {
         let missing = match &self.metric {
@@ -133,6 +157,8 @@ impl MetricSource {
                 Some(value) => {
                     self.presence.found(signal, ctx.now);
                     self.wrong_way.observe(ctx.rate, value);
+                    let cause = ctx.history.rate_before(ctx.now, ctx.delay);
+                    self.latest = Some((value, cause.unwrap_or(ctx.rate)));
                 }
                 None if self.presence.is_lost(signal, ctx.now) => {
                     return Reading::Lost(signal.on_missing);

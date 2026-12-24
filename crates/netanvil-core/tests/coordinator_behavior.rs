@@ -248,7 +248,10 @@ fn every_snapshot_is_in_the_total_once() {
     assert_eq!(in_windows, [203, 212, 248]);
     let totals: Vec<_> = windows.iter().map(|w| w.counts.requests).collect();
     assert_eq!(totals, [3, 15, 63]);
-    fake.metrics_tx.send(snapshot(64)).unwrap();
+    // After the last tick.
+    let metrics_tx = fake.metrics_tx.clone();
+    fake.coordinator
+        .on_drain(move || metrics_tx.send(snapshot(64)).unwrap());
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();

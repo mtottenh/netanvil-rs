@@ -27,8 +27,8 @@ use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
-use netanvil_plugin::types::ResponseConfig;
-use netanvil_types::PluginLimits;
+use netanvil_plugin::types::{BodyForm, ResponseConfig};
+use netanvil_types::{PluginLimits, Protocol};
 
 use crate::engine::{call, string, Cache, Engine, Functions, Scope};
 
@@ -74,7 +74,7 @@ impl<S: PluginSpec> V8Generator<S> {
         let (engine, responses) = Engine::load(&self.script, self.limits, |scope, functions| {
             let targets = string_array(scope, targets)?;
             let config = call(scope, &functions.load, &[targets], "script load")?;
-            read_response_config(scope, config)
+            read_response_config(scope, config, S::PROTOCOL)
         })?;
         self.engine = Some(engine);
         self.responses = responses;
@@ -122,6 +122,7 @@ fn string_array<'s>(
 fn read_response_config<'s>(
     scope: &mut Scope<'s, '_>,
     config: v8::Local<'s, v8::Value>,
+    protocol: Protocol,
 ) -> Result<Option<ResponseConfig>> {
     if config.is_null() {
         return Ok(None);
@@ -130,12 +131,7 @@ fn read_response_config<'s>(
         return Ok(Some(ResponseConfig::on_response_default()));
     }
     let mut fields = V8Fields::new(scope, config, Budget::new(1000), "response_config()")?;
-    let config = ResponseConfig {
-        headers: fields.boolean("headers")?.unwrap_or(false),
-        body: fields.boolean("body")?.unwrap_or(false),
-    };
-    fields.finish()?;
-    Ok(Some(config))
+    ResponseConfig::read(&mut fields, protocol, false).map(Some)
 }
 
 impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
@@ -185,6 +181,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
         self.responses.is_some()
     }
 
+    fn wants_response_bodies(&self) -> bool {
+        self.responses
+            .is_some_and(|wanted| wanted.body != BodyForm::None)
+    }
+
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
         self.specs.update_targets(targets.addrs());
         self.targets = targets.into_names();
@@ -226,13 +227,11 @@ fn response_args<'s>(
     } else {
         undefined
     };
-    let body = match &result.response_body {
-        _ if !wanted.body => undefined,
-        Some(body) => match std::str::from_utf8(body) {
-            Ok(body) => string(scope, body)?.into(),
-            Err(_) => null,
-        },
-        None => null,
+    let body = match (&result.response_body, wanted.body) {
+        (_, BodyForm::None) => undefined,
+        (None, _) => null,
+        (Some(body), BodyForm::Text) => string(scope, &String::from_utf8_lossy(body))?.into(),
+        (Some(body), BodyForm::Bytes) => bytes(scope, body)?,
     };
     Ok([
         number(result.request_id as f64),
@@ -244,6 +243,15 @@ fn response_args<'s>(
         headers,
         body,
     ])
+}
+
+/// A `Uint8Array` with a copy of `bytes`.
+fn bytes<'s>(scope: &Scope<'s, '_>, bytes: &[u8]) -> Result<v8::Local<'s, v8::Value>> {
+    let memory = v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &memory);
+    let array = v8::Uint8Array::new(scope, buffer, 0, bytes.len())
+        .ok_or_else(|| PluginError::V8("a response is too long".into()))?;
+    Ok(array.into())
 }
 
 /// Reads the object a script's `generate()` returned.
@@ -635,7 +643,8 @@ mod tests {
         let gen = V8Generator::<netanvil_types::HttpRequestSpec>::new(script, &[]).unwrap();
         assert!(gen.wants_responses());
         let wanted = gen.responses.unwrap();
-        assert!(!wanted.headers && wanted.body);
+        assert!(!wanted.headers && wanted.body == BodyForm::Text);
+        assert!(gen.wants_response_bodies());
     }
 
     #[test]

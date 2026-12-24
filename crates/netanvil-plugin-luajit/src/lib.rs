@@ -23,8 +23,8 @@ use netanvil_plugin::hybrid::{GeneratorConfig, WeightedPattern};
 use netanvil_plugin::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
-use netanvil_plugin::types::ResponseConfig;
-use netanvil_types::PluginLimits;
+use netanvil_plugin::types::{BodyForm, ResponseConfig};
+use netanvil_types::{PluginLimits, Protocol};
 
 use crate::sandbox::{lua_error, Sandbox};
 
@@ -64,7 +64,7 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
             if let Some(init) = function(lua, "init")? {
                 call_with_targets(lua, &init, setup.targets()).map_err(lua_error("init()"))?;
             }
-            read_response_config(lua)
+            read_response_config(lua, S::PROTOCOL)
         })?;
         Ok(Self {
             sandbox,
@@ -90,7 +90,7 @@ fn call_with_targets(lua: &Lua, function: &LuaFunction, targets: &[String]) -> L
     function.call(targets)
 }
 
-fn read_response_config(lua: &Lua) -> Result<Option<ResponseConfig>> {
+fn read_response_config(lua: &Lua, protocol: Protocol) -> Result<Option<ResponseConfig>> {
     if function(lua, "on_response")?.is_none() {
         return Ok(None);
     }
@@ -101,12 +101,7 @@ fn read_response_config(lua: &Lua) -> Result<Option<ResponseConfig>> {
         .call(())
         .map_err(lua_error("response_config()"))?;
     let mut fields = LuaFields::new(&table, Budget::new(1000));
-    let config = ResponseConfig {
-        headers: fields.boolean("headers")?.unwrap_or(false),
-        body: fields.boolean("body")?.unwrap_or(false),
-    };
-    fields.finish()?;
-    Ok(Some(config))
+    ResponseConfig::read(&mut fields, protocol, true).map(Some)
 }
 
 impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
@@ -146,7 +141,10 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
             let headers = headers
                 .map(|h| lua.create_table_from(h.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
                 .transpose()?;
-            let body = result.response_body.as_ref().filter(|_| wanted.body);
+            let body = result
+                .response_body
+                .as_ref()
+                .filter(|_| wanted.body != BodyForm::None);
             let body = body.map(|b| lua.create_string(b)).transpose()?;
             self.sandbox.on_response().call::<()>((
                 result.request_id,
@@ -169,6 +167,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
 
     fn wants_responses(&self) -> bool {
         self.responses.is_some()
+    }
+
+    fn wants_response_bodies(&self) -> bool {
+        self.responses
+            .is_some_and(|wanted| wanted.body != BodyForm::None)
     }
 
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {

@@ -553,7 +553,8 @@ which `ExecutionResult::outcome()` derives in one place:
 
 All but `Success` are errors, and the last two are client errors.
 Each has a counter in `Counts`, which is what workers, nodes and results add up.
-`status` in an `ExecutionResult` is only passed on to scripts and the event log.
+`status` in an `ExecutionResult` is only passed on to scripts and the event log. What
+it is for each protocol is in [plugins.md](plugins.md#responses-of-each-protocol); TCP and UDP have none.
 
 ### Latency
 

@@ -189,6 +189,12 @@ own still carry it.
   expression like `cond and x or nil` in the middle of a list gives. It used to end
   at the gap. This applies to lists of headers, of `args` of Redis and of URL
   patterns. Add entries with `table.insert` instead.
+- `on_response` gets the body for TCP, UDP, DNS and Redis too, if `response_config`
+  asks for it. It was always nil. A plugin that asks where there is never a body, such
+  as in the TCP mode `sink`, no longer loads.
+- In JavaScript, a body that is not UTF-8 is a string in which such bytes are
+  replaced, as in Rhai. It was null. `body: "bytes"` in `response_config` gives the
+  bytes, in both languages.
 - A Rhai plugin that defines `generate`, `init`, `update_targets`, `on_response` or
   `response_config` only with another number of parameters no longer loads. Such a
   function was never called.

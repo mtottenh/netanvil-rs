@@ -27,7 +27,7 @@ use rhai::{
     NativeCallContext, OptimizationLevel, Scope, AST,
 };
 
-use netanvil_types::PluginLimits;
+use netanvil_types::{PluginLimits, Protocol};
 
 use crate::allocated::allocated;
 use crate::callbacks::Callbacks;
@@ -36,7 +36,7 @@ use crate::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
 use crate::stack::with_large_stack;
-use crate::types::ResponseConfig;
+use crate::types::{BodyForm, ResponseConfig};
 use crate::watchdog::Watch;
 
 /// Parsing cannot be interrupted, so it must not take long.
@@ -67,8 +67,9 @@ const MAX_PRINTED_LINES: u32 = 1000;
 /// - `init(targets)` — called once with the target URL list
 /// - `update_targets(targets)` — called to update targets mid-test
 /// - `on_response(result)` — receives the result of each request, with the body
-///   as a string
-/// - `response_config()` — returns `#{headers, body}`: what `on_response` needs
+///   as a string or blob
+/// - `response_config()` — returns `#{headers, body}`: what `on_response` needs.
+///   `body` can be `true` or `"bytes"`
 ///
 /// These functions share the variables that the script declares outside of
 /// functions, which keep their values between calls. Other functions do not see
@@ -151,7 +152,7 @@ impl<S: PluginSpec> RhaiGenerator<S> {
             return Err(PluginError::Rhai("script must define generate(ctx)".into()));
         }
         script.load()?;
-        let responses = script.read_response_config()?;
+        let responses = script.read_response_config(S::PROTOCOL)?;
         Ok(Self {
             script,
             responses,
@@ -277,7 +278,7 @@ impl Script {
         self.run(LOADING, limit, load, |_| Ok(()))
     }
 
-    fn read_response_config(&mut self) -> Result<Option<ResponseConfig>> {
+    fn read_response_config(&mut self, protocol: Protocol) -> Result<Option<ResponseConfig>> {
         if !self.defines("on_response", 1) {
             return Ok(None);
         }
@@ -288,12 +289,7 @@ impl Script {
         let config = |script: &mut Self| script.call_function("response_config", ());
         self.run(LOADING, limit, config, |config| {
             let mut fields = RhaiFields::new(config, Budget::new(1000), "response_config()")?;
-            let config = ResponseConfig {
-                headers: fields.boolean("headers")?.unwrap_or(false),
-                body: fields.boolean("body")?.unwrap_or(false),
-            };
-            fields.finish()?;
-            Ok(Some(config))
+            ResponseConfig::read(&mut fields, protocol, false).map(Some)
         })
     }
 
@@ -454,7 +450,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
                 });
                 Dynamic::from_map(pairs.collect())
             });
-            let body = result.response_body.as_ref().filter(|_| wanted.body);
+            let body = match (&result.response_body, wanted.body) {
+                (Some(body), BodyForm::Text) => String::from_utf8_lossy(body).into_owned().into(),
+                (Some(body), BodyForm::Bytes) => Dynamic::from_blob(body.to_vec()),
+                (None, _) | (_, BodyForm::None) => Dynamic::UNIT,
+            };
             let latency_ms = result.timing.total.as_secs_f64() * 1000.0;
             let result = Map::from([
                 ("request_id".into(), number(result.request_id)),
@@ -470,10 +470,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
                     optional(result.error.as_ref(), |e| e.to_string().into()),
                 ),
                 ("headers".into(), headers),
-                (
-                    "body".into(),
-                    optional(body, |b| String::from_utf8_lossy(b).into_owned().into()),
-                ),
+                ("body".into(), body),
             ]);
             script.call_function("on_response", (result,))
         };
@@ -485,6 +482,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
 
     fn wants_responses(&self) -> bool {
         self.responses.is_some()
+    }
+
+    fn wants_response_bodies(&self) -> bool {
+        self.responses
+            .is_some_and(|wanted| wanted.body != BodyForm::None)
     }
 
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {

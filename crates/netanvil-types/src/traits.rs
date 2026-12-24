@@ -89,6 +89,13 @@ pub trait RequestGenerator {
         false
     }
 
+    /// Whether `on_response` looks at the `response_body` of the results.
+    ///
+    /// When false (default), executors need not keep the bodies.
+    fn wants_response_bodies(&self) -> bool {
+        false
+    }
+
     /// Replace the targets mid-test. Default: no-op.
     fn update_targets(&mut self, _targets: Targets) {}
 }
@@ -243,6 +250,9 @@ impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     }
     fn wants_responses(&self) -> bool {
         (**self).wants_responses()
+    }
+    fn wants_response_bodies(&self) -> bool {
+        (**self).wants_response_bodies()
     }
     fn update_targets(&mut self, targets: Targets) {
         (**self).update_targets(targets)

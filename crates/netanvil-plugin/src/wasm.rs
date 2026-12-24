@@ -40,7 +40,7 @@ use crate::compile_cost::check_compile_cost;
 use crate::error::{PluginError, Result};
 use crate::spec::{PluginSetup, PluginSpec, SpecBuilder};
 use crate::types::{
-    RawContext, RawResult, ResponseConfig, ResponseVarData, RAW_RESULT_HAS_VAR_DATA,
+    BodyForm, RawContext, RawResult, ResponseConfig, ResponseVarData, RAW_RESULT_HAS_VAR_DATA,
 };
 use crate::wasi;
 use crate::watchdog::{Expired, Watch};
@@ -79,6 +79,7 @@ pub struct WasmGenerator<S: PluginSpec> {
     broken: Option<String>,
     callbacks: Callbacks,
     wants_responses: bool,
+    wants_response_bodies: bool,
     /// Pre-allocated host buffer for building response payloads.
     /// Reused per call — after warmup, no allocations occur.
     response_buf: Vec<u8>,
@@ -111,6 +112,7 @@ impl<S: PluginSpec> WasmGenerator<S> {
             broken: None,
             callbacks: Callbacks::default(),
             wants_responses: false,
+            wants_response_bodies: false,
             response_buf: Vec::with_capacity(4096),
             specs: SpecBuilder::new(setup),
         };
@@ -136,6 +138,7 @@ impl<S: PluginSpec> WasmGenerator<S> {
                 limit,
             })??;
         self.wants_responses = guest.on_response.is_some();
+        self.wants_response_bodies = guest.response_cfg.body != BodyForm::None;
         self.guest = Some(guest);
         Ok(())
     }
@@ -205,6 +208,10 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
         self.wants_responses
     }
 
+    fn wants_response_bodies(&self) -> bool {
+        self.wants_response_bodies
+    }
+
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
         self.specs.update_targets(targets.addrs());
         self.targets = targets.into_names();
@@ -229,10 +236,11 @@ fn encode_response(
     // Fixed fields: 40-byte repr(C) struct, zero serialization.
     let mut raw = RawResult::from_execution_result(result);
 
+    let wants_body = wanted.body != BodyForm::None;
     // Variable data: only include what response_config() requested.
     let needs_var = result.error.is_some()
         || (wanted.headers && result.response_headers.is_some())
-        || (wanted.body && result.response_body.is_some());
+        || (wants_body && result.response_body.is_some());
     if !needs_var {
         // Common fast path: just the 40-byte fixed struct, no variable data.
         buf.extend_from_slice(raw.as_bytes());
@@ -242,7 +250,7 @@ fn encode_response(
     raw.flags |= RAW_RESULT_HAS_VAR_DATA;
     buf.extend_from_slice(raw.as_bytes());
     let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
-    let body = result.response_body.as_ref().filter(|_| wanted.body);
+    let body = result.response_body.as_ref().filter(|_| wants_body);
     let var_data = ResponseVarData {
         error: result.error.as_ref().map(|e| e.to_string()),
         headers: headers.cloned().unwrap_or_default(),
@@ -323,7 +331,10 @@ impl Guest {
                     .map_err(|e| trap("response_config()", e))?;
                 ResponseConfig {
                     headers: flags & 0x01 != 0,
-                    body: flags & 0x02 != 0,
+                    body: match flags & 0x02 {
+                        0 => BodyForm::None,
+                        _ => BodyForm::Bytes,
+                    },
                 }
             }
         };

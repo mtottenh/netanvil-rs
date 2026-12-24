@@ -478,7 +478,48 @@ fn responses_arrive_as_the_script_asked() {
         "function generate() {} function on_response() {}
         function response_config() { return { body: 'yes' }; }"
     )
-    .contains("'body' must be a boolean"));
+    .contains("'body' must be a boolean or \"bytes\""));
+}
+
+#[test]
+fn bodies_can_be_bytes() {
+    let generator = |form: &str| {
+        let script = format!(
+            "let seen = '';
+            function response_config() {{ return {{ body: {form} }}; }}
+            function on_response(r) {{
+                seen = (r.body instanceof Uint8Array) + Array.from(r.body).join();
+            }}
+            const generate = () => ({{ method: 'GET', url: 'http://t/' + seen }});"
+        );
+        let mut generator = load(&script).unwrap();
+        assert_eq!(generator.wants_response_bodies(), form != "false");
+        generator
+    };
+    let response = ExecutionResult {
+        response_body: Some(b"a\xff\0"[..].into()),
+        ..response()
+    };
+    for (form, expected) in [("'bytes'", "true97,255,0"), ("true", "falsea,\u{fffd},\0")] {
+        let mut generator = generator(form);
+        generator.on_response(&response);
+        assert_eq!(url(&mut generator).unwrap(), expected);
+    }
+    generator("false");
+}
+
+#[test]
+fn dns_responses_are_not_text() {
+    let load = |form: &str| {
+        let script = format!(
+            "function generate() {{}} function on_response() {{}}
+            function response_config() {{ return {{ body: {form} }}; }}"
+        );
+        V8Generator::<netanvil_types::DnsRequestSpec>::new(&script, &[])
+    };
+    assert!(load("'bytes'").is_ok() && load("false").is_ok());
+    let error = load("true").err().unwrap().to_string();
+    assert!(error.contains("a DNS response is not text"), "{error}");
 }
 
 /// The scripts in the repository do not need what is missing.

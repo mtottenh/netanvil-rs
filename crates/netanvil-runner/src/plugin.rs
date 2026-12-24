@@ -18,8 +18,10 @@ use netanvil_types::{NetAnvilError, PluginConfig, PluginType, RequestGenerator, 
 /// The generators of a plugin.
 pub(crate) struct Generators<F> {
     pub(crate) factory: F,
-    /// The plugin handles responses, so it needs their headers and bodies.
+    /// The plugin handles responses, so it may need their headers.
     pub(crate) wants_responses: bool,
+    /// It needs their bodies as well.
+    pub(crate) wants_response_bodies: bool,
 }
 
 /// Whether JavaScript plugins may run in this process.
@@ -120,7 +122,10 @@ fn load_error(plugin_type: PluginType, e: PluginError) -> NetAnvilError {
 fn per_core<G: RequestGenerator + 'static>(
     create: impl Fn() -> netanvil_plugin::Result<G> + Send + Sync + 'static,
 ) -> netanvil_plugin::Result<Generators<GenericGeneratorFactory<G::Spec>>> {
-    let wants_responses = create()?.wants_responses();
+    let first = create()?;
+    let wants_responses = first.wants_responses();
+    let wants_response_bodies = first.wants_response_bodies();
+    drop(first);
     let factory: GenericGeneratorFactory<G::Spec> = Box::new(move |core_id| match create() {
         Ok(generator) => Box::new(generator),
         // The same code just loaded successfully, so only a script whose
@@ -131,5 +136,6 @@ fn per_core<G: RequestGenerator + 'static>(
     Ok(Generators {
         factory,
         wants_responses,
+        wants_response_bodies,
     })
 }

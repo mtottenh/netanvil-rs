@@ -1097,7 +1097,9 @@ fn generate(ctx) {
 - A string can be as long as 1/64 of the memory limit (2 MiB by default). Arrays,
   maps and blobs can have 10,000 elements, including those of nested ones, so
   binary payloads are limited to 10,000 bytes. A script can be 1 MiB long.
-- `on_response` gets the body as a string. Bytes that are not UTF-8 are replaced.
+- `on_response` gets the body as a string. Bytes that are not UTF-8 are replaced by
+  U+FFFD. `response_config` can ask for a blob of the bytes instead, with
+  `body: "bytes"`. For DNS that is the only choice.
 
 ---
 
@@ -1276,14 +1278,14 @@ function init(targets)         -- called once with target URLs
 function generate(ctx)         -- called per request, must return spec table
 function update_targets(new)   -- called when targets change mid-test
 function on_response(result)   -- called with the result of each request
-function response_config()     -- returns { headers = bool, body = bool }: what on_response needs
+function response_config()     -- returns { headers = bool, body = bool or "bytes" }: what on_response needs
 ```
 
 **result fields** of `on_response`: `request_id`, `status` (nil without a
 response), `latency_ms`, `bytes_sent`, `response_size`, `error` (nil or a
 message), `headers` (a table by name, with names in lower case) and `body`. The
 last two are there if `response_config` asks for them; without that function,
-the headers are.
+the headers are. What they are depends on the [protocol](#responses-of-each-protocol).
 
 **ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil).
 The last two are not used yet: they are always `false` and `nil`.
@@ -1341,6 +1343,43 @@ place of tables:
 function generate(ctx) {
     return { method: "GET", url: `http://example.com/${ctx.request_id}`, headers: [["K", "V"]] };
 }
+```
+
+`on_response` gets the body as a string. Bytes that are not UTF-8 are replaced by
+U+FFFD. With `body: "bytes"` in `response_config` it is a `Uint8Array`. For DNS that
+is the only choice.
+
+### Responses of Each Protocol
+
+What `on_response` gets as `status` and `body`:
+
+| Protocol | `status` | `body` |
+|----------|----------|--------|
+| HTTP     | The status code | The body, without transfer encoding |
+| TCP      | nil | The message, without its length prefix or delimiter. With `raw` framing the bytes that came back, with a fixed size all of them, including padding, and in the modes `rr` and `crr` the response |
+| UDP      | nil | The datagram, without the sequence number that `sequenced` matching puts in front |
+| DNS      | The response code: 0 NOERROR, 2 SERVFAIL, 3 NXDOMAIN, 5 REFUSED | The DNS message, without the length in front of it over TCP |
+| Redis    | 0 a value, 1 null, 2 an error, also one within an array | The reply as it is on the wire, such as `$5\r\nhello\r\n`, `:42\r\n` or `-ERR ...\r\n` |
+
+- Only HTTP has `headers`.
+- A body is complete, or it is nil: it is never cut. It is nil if no complete
+  response came. An error that the server reports itself, such as an error of Redis
+  or SERVFAIL, comes with its body.
+- Nothing limits the size of a body except what limits the response:
+  `--max-response-bytes` for TCP, 64 MiB for Redis. If it is too large for the
+  plugin, which is its memory limit or the input buffer of a WASM module,
+  `on_response` fails.
+- Up to 1024 responses can wait for the plugin on each core, with their bodies.
+- Where responses never have a body, a plugin that asks for them is refused at the
+  start: in the TCP modes `sink`, `source` and `bidir`, with a response size of 0 in
+  `rr` and `crr`, and with `--no-response`.
+- Bodies are copied for the plugin. Without `body` in `response_config` they are
+  not, and cost nothing.
+
+In Lua, the body is a string of the bytes. This is the value of a Redis string:
+
+```lua fragment
+local value = result.body:match("^%$%d+\r\n(.*)\r\n$")
 ```
 
 ### WASM Plugin
@@ -1406,7 +1445,7 @@ like any other failure of `on_response`.
   | Offset | Type   | Field         | Description                                   |
   |--------|--------|---------------|-----------------------------------------------|
   | 0      | u64    | request_id    | As in the context                             |
-  | 8      | u16    | status        | 0 without a response                          |
+  | 8      | u16    | status        | As [above](#responses-of-each-protocol); 0 also without one    |
   | 10     | u8     | flags         | Bit 0: an error, Bit 1: more data follows     |
   | 11     | [u8;5] | _pad          | Alignment padding                             |
   | 16     | u64    | latency_ns    | Time the request took                         |

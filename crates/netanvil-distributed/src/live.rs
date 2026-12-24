@@ -43,6 +43,21 @@ pub struct Question {
     pub closely: bool,
 }
 
+impl Question {
+    /// Ask for what comes after this.
+    pub fn advance(&mut self, news: &News) {
+        if let Some((number, _)) = &news.about {
+            self.about = *number;
+        }
+        if let Some(last) = news.snapshots.last() {
+            self.after = last.number;
+        }
+        if let (Some(after), Some(last)) = (&mut self.lines_after, news.lines.last()) {
+            *after = last.number;
+        }
+    }
+}
+
 /// What a leader answers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Answer {
@@ -65,7 +80,7 @@ pub struct News {
     /// others have those in trouble.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshots: Vec<Snapshot>,
-    /// How old the latest one is, whether it is among these or not.
+    /// How old the last one of these is.
     #[serde(default)]
     pub age_ms: u64,
     /// What the controller does now. That can be later than the latest snapshot.
@@ -186,10 +201,11 @@ impl Live {
         inner.test.as_mut().map(|test| change(test, &inner.log))
     }
 
-    /// A test is about to run. What is known about the last one is forgotten.
-    pub(crate) fn begin(&self, id: &TestId, config: &TestConfig) {
+    /// A test is about to run. What is known about the last one is forgotten. `has_name`
+    /// says whether anybody knows it by its ID.
+    pub(crate) fn begin(&self, id: &TestId, has_name: bool, config: &TestConfig) {
         let mut inner = self.lock();
-        let mut about = About::new(config, Some(id.0.clone()), true);
+        let mut about = About::new(config, has_name.then(|| id.0.clone()), true);
         let heartbeats = heartbeats_per_interval(config.control_interval);
         about.interval = about.interval.map(|secs| secs / f64::from(heartbeats));
         inner.test = Some(Test {
@@ -464,6 +480,14 @@ impl Test {
             snapshot
         });
         let snapshots: Vec<_> = snapshots.collect();
+        let age = match (snapshots.last(), self.began) {
+            // While it gets ready, there is only one.
+            (Some(last), Some(began)) if last.phase != Phase::Preparing => {
+                let at = Duration::try_from_secs_f64(last.at).unwrap_or_default();
+                began.elapsed().saturating_sub(at)
+            }
+            _ => self.taken.elapsed(),
+        };
         let lines = question.lines_after;
         let lines = lines.map(|after| log.after(after.max(self.before), LINE_BYTES));
         let lines = lines.unwrap_or_default();
@@ -473,7 +497,7 @@ impl Test {
             about: (*number != question.about).then(|| (*number, about.clone())),
             more: snapshots.len() < count || !is_last,
             snapshots,
-            age_ms: self.taken.elapsed().as_millis() as u64,
+            age_ms: age.as_millis() as u64,
             control: self.control.clone(),
             held: self.held,
             lines,
@@ -585,7 +609,7 @@ mod tests {
             warmup_duration: Some(Duration::from_secs(2)),
             ..Default::default()
         };
-        live.begin(&TestId(id.into()), &config);
+        live.begin(&TestId(id.into()), true, &config);
     }
 
     /// What an agent says at the end of a second in which it sent `n` requests, of which
@@ -615,7 +639,10 @@ mod tests {
         Arc::new(report)
     }
 
-    struct Agents(Vec<(NodeId, State, Option<String>, Option<Arc<WindowReport>>)>);
+    /// Name, state, error and latest report.
+    type MadeUp = (NodeId, State, Option<String>, Option<Arc<WindowReport>>);
+
+    struct Agents(Vec<MadeUp>);
 
     impl Agents {
         fn new(state: State) -> Self {
@@ -749,6 +776,89 @@ mod tests {
         assert_eq!(live.look(&id(), &Question::default()), News::default());
         let news = live.look(&TestId("t-2".into()), &Question::default());
         assert!(news.about.is_some() && news.snapshots.is_empty());
+    }
+
+    /// Whoever shows it says so. Before the test, nobody knows when it will begin.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_says_how_old_it_is() {
+        let live = live();
+        let mut agents = Agents::new(State::Preparing);
+        agents.tell(&live);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let age = |after| {
+            let question = Question {
+                after,
+                ..Default::default()
+            };
+            live.look(&id(), &question).age_ms
+        };
+        assert_eq!(age(0), 4_000);
+        agents.enter(State::Running);
+        live.load_begins(Instant::now());
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.report(0, 100, 10);
+            agents.heartbeat(&live);
+        }
+        tokio::time::advance(Duration::from_millis(700)).await;
+        assert_eq!(age(0), 700);
+        assert_eq!(age(3), 700, "also if there is nothing new");
+    }
+
+    /// Each part has the age of its own last snapshot, not of the latest one.
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_part_is_older() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        for second in 1..=3 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.report(0, 100, 10);
+            live.take(
+                &NodeId("one".into()),
+                Details {
+                    // One of them fills an answer.
+                    threads: (0..1_000).map(worker).collect(),
+                    lines: Vec::new(),
+                },
+            );
+            agents.heartbeat(&live);
+            assert_eq!(live.look(&id(), &Question::default()).snapshots[0].at, 1.0);
+            assert!(second < 2 || live.look(&id(), &Question::default()).more);
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let mut question = Question {
+            agent: Some("one".into()),
+            ..Default::default()
+        };
+        let mut parts = Vec::new();
+        loop {
+            let news = live.look(&id(), &question);
+            question.advance(&news);
+            let ends: Vec<_> = news.snapshots.iter().map(|s| s.at).collect();
+            parts.push((ends, news.age_ms));
+            if !news.more {
+                break;
+            }
+        }
+        let expected = [(vec![1.0], 2_500), (vec![2.0], 1_500), (vec![3.0], 500)];
+        assert_eq!(parts, expected);
+    }
+
+    /// The ID of a test that nobody has submitted says nothing to anybody.
+    #[test]
+    fn a_test_without_a_name_is_called_like_its_target() {
+        let live = Live::new(Arc::new(Log::new(100)));
+        let config = TestConfig {
+            targets: vec!["http://shop.test/".into()],
+            ..Default::default()
+        };
+        let name = |has_name| {
+            live.begin(&id(), has_name, &config);
+            live.look(&id(), &Question::default()).about.unwrap().1.name
+        };
+        assert_eq!(name(true), "t-1");
+        assert_eq!(name(false), About::new(&config, None, true).name);
     }
 
     #[tokio::test(start_paused = true)]

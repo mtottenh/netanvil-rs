@@ -88,7 +88,7 @@ fn not_sent(state: &LeaderApiState, id: &TestId, why: NotSent) -> Refused {
     match why {
         _ if state.queue.get_info(id).is_none() => no_such_test(),
         NotSent::NotRunning => Refused::conflict("test not running"),
-        NotSent::Ending => Refused::conflict("the test is ending and sends no more requests"),
+        NotSent::Ending => Refused::conflict(why.to_string()),
     }
 }
 

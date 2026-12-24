@@ -928,7 +928,7 @@ impl Control {
     /// is the configuration of the test: the controller does not say what its limits are
     /// about.
     pub fn of(view: &ControllerView, rate: &RateConfig) -> (Self, Option<f64>) {
-        let held = view.held.then(|| view.held_rps);
+        let held = view.held.then_some(view.held_rps);
         let held = held.map(|rate| rounded(rate.unwrap_or(view.info.current_rps)));
         (Self::new(view, rate), held)
     }

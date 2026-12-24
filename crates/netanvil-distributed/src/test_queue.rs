@@ -91,9 +91,11 @@ struct RunningTest {
 }
 
 /// Why a command was not passed on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NotSent {
+    #[error("the test is not running")]
     NotRunning,
+    #[error("the test is ending and sends no more requests")]
     Ending,
 }
 
@@ -447,7 +449,10 @@ impl TestQueue {
                         false => Ok(None),
                     };
                     match artifacts {
-                        Ok(_artifacts) => self.run_test(id, test, &config, &leader_id).await,
+                        Ok(_artifacts) => {
+                            let run = self.run_test(id, submitted, test, &config, &leader_id);
+                            run.await
+                        }
                         Err(e) => self.fail_first(&id, e.to_string()),
                     }
                 }
@@ -465,7 +470,14 @@ impl TestQueue {
     }
 
     /// Run the first test in the queue.
-    async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
+    async fn run_test(
+        &self,
+        id: TestId,
+        submitted: bool,
+        own: TestConfig,
+        config: &QueueConfig,
+        leader_id: &str,
+    ) {
         tracing::info!(test_id = %id, "starting queued test");
         let mut coordinator = match HttpNodeClient::new(config.credentials.clone()) {
             Ok(client) => {
@@ -479,7 +491,7 @@ impl TestQueue {
             Err(e) => return self.fail_first(&id, e),
         };
         if let Some(live) = &self.live {
-            live.begin(&id, &own);
+            live.begin(&id, submitted, &own);
             coordinator.set_live(live.clone());
         }
         let metrics = own.external_metrics.or(config.external_metrics.clone());

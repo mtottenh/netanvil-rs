@@ -1173,70 +1173,97 @@ fn completions_are_handled_while_the_next_request_waits_for_its_time() {
     assert!(ends.borrow()[0] < due[1]);
 }
 
-/// The time from the last step of another task to each due time, and how long the
-/// worker polled. That task only makes steps while the worker gives way.
+/// When another task made a step, and how long this thread had been ready to run
+/// without a CPU by then.
 #[cfg(target_os = "linux")]
-fn steps_while_polling(due_in_ms: &[u64]) -> (Vec<Duration>, Duration) {
+type Step = (Instant, u64);
+
+/// Run a worker that polls before each due time. Returns those, the steps of
+/// another task, and for how long the worker polled. That task only makes steps
+/// while the worker gives way.
+#[cfg(target_os = "linux")]
+fn steps_while_polling(due_in_ms: &[u64]) -> (Vec<Instant>, Vec<Step>, Duration) {
     use compio::driver::op::{Interest, PollOnce};
+    use std::os::unix::fs::FileExt;
 
     let mut all = vec![0];
     all.extend(due_in_ms);
     let (fire_rx, due) = queued_early(&all);
-    let end = *due.last().unwrap();
+    // The last step is after the last due time.
+    let end = *due.last().unwrap() + Duration::from_micros(200);
     let steps = Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = steps.clone();
     // Always writable, so that each step takes one turn of the runtime and no more.
     let socket = Rc::new(std::os::unix::net::UnixDatagram::unbound().unwrap());
+    let schedstat = Rc::new(std::fs::File::open("/proc/thread-self/schedstat").unwrap());
     let snapshots = run_worker(
         |config| config.spin = true,
         fire_rx,
         None,
         move |_, id| {
-            let (log, socket) = (log.clone(), socket.clone());
+            let (log, socket, schedstat) = (log.clone(), socket.clone(), schedstat.clone());
             async move {
                 while id == 0 && Instant::now() < end {
                     let step = PollOnce::new(socket.clone(), Interest::Writable);
                     compio::runtime::submit(step).await.0.unwrap();
-                    log.borrow_mut().push(Instant::now());
+                    let mut text = [0; 96];
+                    let length = schedstat.read_at(&mut text, 0).unwrap();
+                    let text = std::str::from_utf8(&text[..length]).unwrap();
+                    let waited = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+                    log.borrow_mut().push((Instant::now(), waited));
                 }
             }
         },
     );
-    let steps = steps.borrow();
-    let last_before = |due: &Instant| steps.iter().rev().find(|step| *step < due).copied();
-    let waits = due[1..]
-        .iter()
-        .map(|due| last_before(due).map_or(Duration::from_secs(1), |step| *due - step))
-        .collect();
     let polled = snapshots.iter().map(|s| s.spin_ns).sum();
-    (waits, Duration::from_nanos(polled))
+    let steps = steps.take();
+    (due[1..].to_vec(), steps, Duration::from_nanos(polled))
 }
 
 /// A worker polls before a request is due, for as long as is left after it woke up.
-/// That must not keep responses waiting. If it did, the other task could make its
-/// last step only before the polling, so each wait would be as long as that. With
-/// shorter ones, some steps came in between, however fast the machine is.
+/// That must not keep responses waiting, except for the last 5 us, in which it
+/// cannot do anything else. If it did, the other task could not make a step then.
 ///
-/// If the thread loses its CPU, either can be longer by chance. So there are up to
-/// 200 runs, and a few of them have to be good: a worker that blocks had one at
-/// most, and one that does not had more than 40.
+/// A due time only counts if the thread had a CPU all the time around it, which is
+/// often enough on a busy machine, too. The usual time between two steps shows how
+/// fast the machine is.
 #[test]
 #[cfg(target_os = "linux")]
 fn completions_are_handled_while_the_worker_polls_for_a_due_time() {
+    let us = Duration::from_micros;
     // So soon that no shortage of CPUs can have stopped it from polling.
     let due_in_ms = [2, 3, 4, 5, 6, 7, 8];
-    let mut good = 0;
-    let mut seen = Vec::new();
-    for _ in 0..200 {
-        let (waits, polled) = steps_while_polling(&due_in_ms);
-        let waited: Duration = waits.iter().sum();
-        good += u32::from(waited < polled * 2 / 3);
-        if good == 8 {
-            return;
+    let started = Instant::now();
+    let (mut waits, mut usual) = (Vec::new(), Vec::new());
+    while waits.len() < 50 {
+        let (due, steps, polled) = steps_while_polling(&due_in_ms);
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(40),
+            "this machine is too busy to tell: {waits:?}"
+        );
+        // Woken up too late to poll.
+        if polled < us(10) * due.len() as u32 {
+            continue;
         }
-        seen.push((polled, waited));
+        for due in due {
+            let from = steps.partition_point(|(at, _)| *at < due - us(100));
+            let to = steps.partition_point(|(at, _)| *at < due);
+            if from == 0 || to == steps.len() || steps[from - 1].1 != steps[to].1 {
+                continue;
+            }
+            waits.push(due - steps[to - 1].0);
+            let before = steps[from - 1..to].windows(2);
+            usual.extend(before.map(|pair| pair[1].0 - pair[0].0));
+        }
     }
-    panic!("other tasks waited, or this machine is too busy to tell: {seen:?}");
+    waits.sort();
+    usual.sort();
+    let (typical, usual) = (waits[waits.len() / 2], usual[usual.len() / 2]);
+    assert!(
+        typical < us(5) + 2 * usual,
+        "others waited for {typical:?}, but usually {usual:?}: {waits:?}"
+    );
 }
 
 #[test]

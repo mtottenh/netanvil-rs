@@ -5,6 +5,9 @@
 //!   what that program checks before it does anything on the network.
 //! - Every option of a command is in its manual page, and every option in a
 //!   manual page exists.
+//! - A block that names a file after its language, as in
+//!   ```` ```lua examples/x.lua ````, is that file, or a part of it if the name
+//!   is followed by `part`.
 //! - JSON examples are read with the types that the program reads them with, and
 //!   named endpoints of the APIs exist.
 //!
@@ -35,23 +38,11 @@ const EXPECTED_TO_FAIL: &[(&str, &str, &str, &str)] = &[];
 
 /// Lines of code that mention `netanvil-` or `curl` without being a command: the
 /// file, a part of the line, and what it is.
-const NOT_COMMANDS: &[(&str, &str, &str)] = &[
-    (
-        "docs/architecture.md",
-        "netanvil-",
-        "the list of crates and what they are",
-    ),
-    (
-        "docs/plugins.md",
-        "-- Usage: netanvil-cli",
-        "a comment in a Lua script",
-    ),
-    (
-        "docs/plugins.md",
-        "netanvil-rs-test-key",
-        "a string in Rust code",
-    ),
-];
+const NOT_COMMANDS: &[(&str, &str, &str)] = &[(
+    "docs/architecture.md",
+    "netanvil-",
+    "the list of crates and what they are",
+)];
 
 /// Checked besides docs/.
 const READMES: &[&str] = &[
@@ -60,6 +51,9 @@ const READMES: &[&str] = &[
     "crates/netanvil-plugin/examples/scripts/README.md",
     "examples/wasm-plugin/README.md",
 ];
+
+/// Documents that have to show files of the repository.
+const SHOWS_FILES: &str = "docs/plugins.md";
 
 /// What `[...]` in an example stands for.
 const ELLIPSIS: &[&str] = &["--url", "http://target:8080/"];
@@ -138,6 +132,8 @@ struct Block {
     language: String,
     /// The second one.
     kind: String,
+    /// The third one.
+    extent: String,
     lines: Vec<String>,
 }
 
@@ -170,6 +166,7 @@ fn code_blocks(text: &str) -> (Vec<Block>, Vec<(usize, &str)>) {
                         line: i + 2,
                         language: info.next().unwrap_or_default().to_string(),
                         kind: info.next().unwrap_or_default().to_string(),
+                        extent: info.next().unwrap_or_default().to_string(),
                         lines: Vec::new(),
                     };
                     open = Some((opening, block));
@@ -185,6 +182,11 @@ fn code_blocks(text: &str) -> (Vec<Block>, Vec<(usize, &str)>) {
     }
     blocks.extend(open.map(|(_, block)| block));
     (blocks, indented)
+}
+
+/// The file that a block says it shows.
+fn shown_file(block: &Block) -> Option<&str> {
+    (block.kind.contains('/')).then_some(&block.kind)
 }
 
 /// Whether a line begins like a command.
@@ -610,6 +612,7 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
         "cd" if args.len() == 1 => Ok(()),
         "umask" if args == ["077"] => Ok(()),
         "rustup" if args.starts_with(&["target", "add"]) => Ok(()),
+        "python3" if args.starts_with(&["-m", "http.server"]) => Ok(()),
         _ => Err(format!(
             "the test does not know how to check '{}'",
             words.join(" ")
@@ -979,7 +982,8 @@ fn code_that_is_not_checked_is_no_command() {
         let (blocks, indented) = code_blocks(&text);
         let unchecked = blocks
             .iter()
-            .filter(|block| !is_shell(block) && !is_json(block))
+            // Blocks that show a file are compared with it instead.
+            .filter(|block| !is_shell(block) && !is_json(block) && shown_file(block).is_none())
             .flat_map(|block| (block.line..).zip(block.lines.iter().map(String::as_str)));
         for (number, line) in unchecked.chain(indented) {
             if !line.contains("netanvil-") && !line.contains("curl") {
@@ -1004,6 +1008,50 @@ fn code_that_is_not_checked_is_no_command() {
         "an entry of NOT_COMMANDS matches no line"
     );
     report("lines look like commands that are not checked", failures);
+}
+
+#[test]
+fn shown_files_are_the_files() {
+    let mut failures = Vec::new();
+    for file in markdown() {
+        let mut shown = 0;
+        for block in code_blocks(&read(&file)).0 {
+            let Some(path) = shown_file(&block) else {
+                continue;
+            };
+            shown += 1;
+            let text: String = block.lines.iter().map(|l| format!("{l}\n")).collect();
+            let content = read(path);
+            let is_same = match block.extent.as_str() {
+                "" => text == content,
+                "part" => content.contains(&text),
+                other => panic!("{file}:{}: unknown word {other}", block.line),
+            };
+            if !is_same {
+                failures.push(format!(
+                    "{file}:{}: the block differs from {path}",
+                    block.line
+                ));
+            }
+        }
+        // A change of format must not let all blocks pass unseen.
+        assert!(file != SHOWS_FILES || shown > 0, "{file}: no file is shown");
+    }
+    report("blocks are out of date", failures);
+}
+
+/// Every block of the plugin documentation that is in TOML or Rust is a file
+/// or a part of one, unless it says that it is a fragment.
+#[test]
+fn plugin_code_is_not_kept_by_hand() {
+    let by_hand: Vec<_> = code_blocks(&read(SHOWS_FILES))
+        .0
+        .iter()
+        .filter(|block| ["rust", "toml"].contains(&block.language.as_str()))
+        .filter(|block| shown_file(block).is_none() && block.kind != "fragment")
+        .map(|block| format!("{SHOWS_FILES}:{}: name the file it shows", block.line))
+        .collect();
+    report("blocks are not compared with a file", by_hand);
 }
 
 #[test]

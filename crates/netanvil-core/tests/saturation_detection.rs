@@ -55,7 +55,7 @@ fn timer_backpressure_increments_dropped_counter() {
 
     // Don't drain the channel — let it fill up
     std::thread::sleep(Duration::from_millis(300));
-    let _ = cmd_tx.send(netanvil_core::TimerCommand::Stop);
+    let _ = cmd_tx.send(netanvil_core::TimerCommand::Stop { at: Instant::now() });
     let _ = thread.join();
 
     let dispatched = stats_read.dispatched.load(Ordering::Relaxed);
@@ -99,7 +99,7 @@ fn collector_tracks_scheduling_delay() {
     });
 
     // Request with 10ms total delay (above 1ms threshold)
-    // Distribute: 2ms timer lag, 5ms channel transit, 3ms dispatch gap = 10ms total
+    // Distribute: 2ms timer delay, 5ms worker delay, 3ms task delay = 10ms total
     collector.record(&ExecutionResult {
         request_id: 1,
         intended_time: now,
@@ -157,18 +157,17 @@ fn collector_tracks_scheduling_delay() {
         snapshot.total_delay_count_over_1ms, 1,
         "only 1 request should exceed 1ms threshold"
     );
-    // Verify decomposed components: timer_lag max should be ~2ms (from request 1)
+    // Verify decomposed components: timer_delay max should be ~2ms (from request 1)
     assert!(
-        snapshot.timer_lag_max_ns >= 1_500_000 && snapshot.timer_lag_max_ns <= 2_500_000,
-        "timer_lag max should be ~2ms: {}ns",
-        snapshot.timer_lag_max_ns
+        snapshot.timer_delay_max_ns >= 1_500_000 && snapshot.timer_delay_max_ns <= 2_500_000,
+        "timer_delay max should be ~2ms: {}ns",
+        snapshot.timer_delay_max_ns
     );
-    // Channel transit max should be ~5ms (from request 1)
+    // Worker delay max should be ~5ms (from request 1)
     assert!(
-        snapshot.channel_transit_max_ns >= 4_500_000
-            && snapshot.channel_transit_max_ns <= 5_500_000,
-        "channel_transit max should be ~5ms: {}ns",
-        snapshot.channel_transit_max_ns
+        snapshot.worker_delay_max_ns >= 4_500_000 && snapshot.worker_delay_max_ns <= 5_500_000,
+        "worker_delay max should be ~5ms: {}ns",
+        snapshot.worker_delay_max_ns
     );
 }
 
@@ -179,7 +178,7 @@ fn collector_resets_delay_stats_on_snapshot() {
     let collector = HdrMetricsCollector::new(0, vec![], false);
     let now = Instant::now();
 
-    // Record a delayed request (5ms total: 1ms timer lag, 2ms channel, 2ms dispatch gap)
+    // Record a delayed request (5ms total: 1ms timer, 2ms worker, 2ms task)
     collector.record(&ExecutionResult {
         request_id: 0,
         intended_time: now,
@@ -233,12 +232,15 @@ fn aggregate_merges_scheduling_delay_fields() {
         },
         window_start: now,
         window_end: now + Duration::from_secs(1),
-        timer_lag_sum_ns: 0,
-        timer_lag_max_ns: 0,
-        channel_transit_sum_ns: 0,
-        channel_transit_max_ns: 0,
-        dispatch_gap_sum_ns: 0,
-        dispatch_gap_max_ns: 0,
+        handout_lead_sum_ns: 0,
+        spin_ns: 0,
+        worker_ns: 0,
+        timer_delay_sum_ns: 0,
+        timer_delay_max_ns: 0,
+        worker_delay_sum_ns: 0,
+        worker_delay_max_ns: 0,
+        task_delay_sum_ns: 0,
+        task_delay_max_ns: 0,
         total_delay_sum_ns: 5_000_000, // 5ms total
         total_delay_max_ns: 2_000_000, // 2ms max
         total_delay_count_over_1ms: 3,
@@ -275,12 +277,15 @@ fn aggregate_merges_scheduling_delay_fields() {
         },
         window_start: now,
         window_end: now + Duration::from_secs(1),
-        timer_lag_sum_ns: 0,
-        timer_lag_max_ns: 0,
-        channel_transit_sum_ns: 0,
-        channel_transit_max_ns: 0,
-        dispatch_gap_sum_ns: 0,
-        dispatch_gap_max_ns: 0,
+        handout_lead_sum_ns: 0,
+        spin_ns: 0,
+        worker_ns: 0,
+        timer_delay_sum_ns: 0,
+        timer_delay_max_ns: 0,
+        worker_delay_sum_ns: 0,
+        worker_delay_max_ns: 0,
+        task_delay_sum_ns: 0,
+        task_delay_max_ns: 0,
         total_delay_sum_ns: 10_000_000, // 10ms total
         total_delay_max_ns: 8_000_000,  // 8ms max
         total_delay_count_over_1ms: 7,
@@ -326,12 +331,14 @@ fn saturation_healthy_when_no_signals() {
     let info = SaturationInfo {
         backpressure_drops: 0,
         backpressure_ratio: 0.0,
-        timer_lag_mean_ns: 0,
-        timer_lag_max_ns: 0,
-        channel_transit_mean_ns: 0,
-        channel_transit_max_ns: 0,
-        dispatch_gap_mean_ns: 0,
-        dispatch_gap_max_ns: 0,
+        handout_lead_mean_ns: None,
+        spin_ratio: 0.0,
+        timer_delay_mean_ns: 0,
+        timer_delay_max_ns: 0,
+        worker_delay_mean_ns: 0,
+        worker_delay_max_ns: 0,
+        task_delay_mean_ns: 0,
+        task_delay_max_ns: 0,
         scheduling_delay_mean_ns: 100_000, // 0.1ms
         scheduling_delay_max_ns: 500_000,  // 0.5ms
         delayed_request_ratio: 0.0,
@@ -356,12 +363,14 @@ fn saturation_client_when_backpressure() {
     let info = SaturationInfo {
         backpressure_drops: 50,
         backpressure_ratio: 0.05, // 5% dropped
-        timer_lag_mean_ns: 0,
-        timer_lag_max_ns: 0,
-        channel_transit_mean_ns: 0,
-        channel_transit_max_ns: 0,
-        dispatch_gap_mean_ns: 0,
-        dispatch_gap_max_ns: 0,
+        handout_lead_mean_ns: None,
+        spin_ratio: 0.0,
+        timer_delay_mean_ns: 0,
+        timer_delay_max_ns: 0,
+        worker_delay_mean_ns: 0,
+        worker_delay_max_ns: 0,
+        task_delay_mean_ns: 0,
+        task_delay_max_ns: 0,
         scheduling_delay_mean_ns: 100_000, // 0.1ms
         scheduling_delay_max_ns: 500_000,  // 0.5ms
         delayed_request_ratio: 0.0,
@@ -385,12 +394,14 @@ fn saturation_info_serializes_to_json() {
     let info = SaturationInfo {
         backpressure_drops: 10,
         backpressure_ratio: 0.02,
-        timer_lag_mean_ns: 0,
-        timer_lag_max_ns: 0,
-        channel_transit_mean_ns: 0,
-        channel_transit_max_ns: 0,
-        dispatch_gap_mean_ns: 0,
-        dispatch_gap_max_ns: 0,
+        handout_lead_mean_ns: None,
+        spin_ratio: 0.0,
+        timer_delay_mean_ns: 0,
+        timer_delay_max_ns: 0,
+        worker_delay_mean_ns: 0,
+        worker_delay_max_ns: 0,
+        task_delay_mean_ns: 0,
+        task_delay_max_ns: 0,
         scheduling_delay_mean_ns: 5_000_000, // 5.0ms
         scheduling_delay_max_ns: 50_000_000, // 50.0ms
         delayed_request_ratio: 0.15,

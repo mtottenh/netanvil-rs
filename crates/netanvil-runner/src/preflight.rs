@@ -17,8 +17,10 @@ use crate::machine::{LocalPorts, Machine, TIME_WAIT};
 use crate::prepare::connection_limits;
 use crate::servers::{Destinations, Server};
 
-/// An I/O worker has its io_uring and an eventfd to be woken up with.
-const FILES_PER_WORKER: u64 = 2;
+/// An I/O worker has its io_uring, an eventfd to be woken up with, a socket that
+/// is always ready to keep io_uring from sleeping, and, if it may spin, the
+/// kernel's count of how long it waited for a CPU.
+const FILES_PER_WORKER: u64 = 4;
 
 const MORE_FILES: &str = "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
                           --ulimit nofile= of a container, or /etc/security/limits.conf)";
@@ -699,7 +701,7 @@ mod tests {
         let config = with(Some(4_000), UdpMatching::Raw);
         let warnings = |files| check_on(&fixture.with_open_files(Some(files)), &config, 8).unwrap();
         assert!(warnings(40_000).is_empty());
-        assert!(warnings(30_000)[0].contains("only open 29981 more files"));
+        assert!(warnings(30_000)[0].contains("only open 29965 more files"));
 
         // One socket is enough for datagrams that have a number.
         let config = with(Some(4_000), UdpMatching::Sequenced);
@@ -741,9 +743,9 @@ mod tests {
             ports.contains("30000 connections to 192.0.2.1:80"),
             "{ports}"
         );
-        // Two workers have two each, and three are open already.
-        assert_eq!(warnings(30_007).len(), 1);
-        let [files, _] = &warnings(30_006)[..] else {
+        // Two workers have four each, and three are open already.
+        assert_eq!(warnings(30_011).len(), 1);
+        let [files, _] = &warnings(30_010)[..] else {
             panic!()
         };
         assert!(files.contains("only open 29999 more files"), "{files}");
@@ -757,21 +759,21 @@ mod tests {
             let result = check_on(&fixture.with_open_files(Some(files)), &config, workers);
             result.err().map(|e| e.to_string())
         };
-        assert_eq!(refused(20, 8), None);
-        let error = refused(19, 8).unwrap();
+        assert_eq!(refused(36, 8), None);
+        let error = refused(35, 8).unwrap();
         for part in [
             "too few open files for 8 workers",
-            "may have 19 and has 3 already",
+            "may have 35 and has 3 already",
             "LimitNOFILE",
         ] {
             assert!(error.contains(part), "{error}");
         }
-        assert_eq!(refused(19, 7), None);
+        assert_eq!(refused(35, 7), None);
 
         fixture.write("proc/sys/net/ipv4/ip_local_reserved_ports", "32768-60998");
-        assert_eq!(refused(20, 8), None);
+        assert_eq!(refused(36, 8), None);
         fixture.write("proc/sys/net/ipv4/ip_local_reserved_ports", "32768-60999");
-        let error = refused(20, 8).unwrap();
+        let error = refused(36, 8).unwrap();
         assert!(error.contains("no local ports"), "{error}");
         assert!(
             error.contains("28232 of them in net.ipv4.ip_local_reserved"),
@@ -794,13 +796,18 @@ mod tests {
             let config = config(FAR, ConnectionPolicy::KeepAlive, rps, 10);
             check_on(&fixture.machine(), &config, 2).unwrap()
         };
-        // Above this rate, it does not sleep between two requests.
-        let full = 1.0 / timer_cpu_share(1.0);
+        // The rate at which it needs this much of a CPU.
+        let rate_for = |share: f64| {
+            let enough = |thousands: &u32| timer_cpu_share(f64::from(*thousands) * 1e3) >= share;
+            f64::from((1..).find(enough).unwrap()) * 1e3
+        };
+        let full = rate_for(1.0);
         assert!(about(full * 0.95).is_empty());
         assert!(about(full * 1.01)[0].contains("may use 1.00 CPUs"));
         fixture.write("sys/fs/cgroup/cpu.max", "50000 100000\n");
-        assert!(about(full * 0.45).is_empty());
-        assert_eq!(about(full * 0.51).len(), 1);
+        let half = rate_for(0.5);
+        assert!(about(half * 0.95).is_empty());
+        assert_eq!(about(half * 1.01).len(), 1);
         fixture.write("sys/fs/cgroup/cpu.max", "110000 100000\n");
         assert!(about(full * 5.0).is_empty());
         // Nobody knows whether an adaptive test gets that far.

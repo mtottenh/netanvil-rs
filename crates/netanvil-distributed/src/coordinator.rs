@@ -1465,6 +1465,8 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
     };
     let duration_secs = (report.elapsed_secs - warmup.as_secs_f64()).max(0.0);
     NodeResult {
+        // Not known, and only needed for figures that are missing as well.
+        workers: 0,
         duration_secs,
         // It was sending until then.
         last_sent_secs: duration_secs,

@@ -15,6 +15,7 @@ pub mod limits;
 #[cfg(target_os = "linux")]
 mod open_files;
 pub mod placement;
+mod poller;
 pub mod progress;
 pub mod report;
 mod request_tasks;
@@ -22,6 +23,7 @@ pub mod result;
 mod saturation;
 pub mod scheduler;
 pub mod signal;
+mod spin;
 mod threads;
 pub mod timer_thread;
 mod verdict;

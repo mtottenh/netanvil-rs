@@ -221,6 +221,7 @@ async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> 
 fn node_result(r: &TestResult) -> NodeResult {
     NodeResult {
         duration_secs: r.duration.as_secs_f64(),
+        workers: r.workers,
         last_sent_secs: r.last_sent.as_secs_f64(),
         counts: r.counts,
         abandoned_requests: r.abandoned_requests,

@@ -319,7 +319,7 @@ impl Printable for StoredTestResult {
                 writeln!(out, "      {}: {}", node.status, printable(error))?;
             }
             for warning in &node.warnings {
-                writeln!(out, "      warning: {warning}")?;
+                writeln!(out, "      warning: {}", printable(warning))?;
             }
         }
         writeln!(out, "────────────────────────────────")?;
@@ -368,6 +368,7 @@ mod tests {
             nodes: vec![StoredNodeResult {
                 node_id: hostile.into(),
                 error: Some(hostile.into()),
+                warnings: vec![hostile.into()],
                 ..Default::default()
             }],
             response_header_values: headers,
@@ -377,7 +378,7 @@ mod tests {
         let is_control = |c: char| c.is_control() && c != '\n';
         assert!(!report.contains(is_control), "{report:?}");
         assert!(!report.lines().any(|line| line.starts_with('y')));
-        assert_eq!(report.matches("x\\u{1b}[2J\\ny\\u{9b}1m").count(), 4);
+        assert_eq!(report.matches("x\\u{1b}[2J\\ny\\u{9b}1m").count(), 5);
         // Exact for programs.
         assert_eq!(result.json().unwrap()["nodes"][0]["node_id"], hostile);
     }

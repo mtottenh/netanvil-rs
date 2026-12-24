@@ -13,9 +13,8 @@ impl NodeId {
     pub fn check(&self) -> std::result::Result<(), String> {
         const MAX_CHARS: usize = 128;
         let Self(id) = self;
-        let is_readable = |c: char| !c.is_control() && !matches!(c, '"' | '\\');
         let has_name = !id.trim().is_empty() && id.chars().count() <= MAX_CHARS;
-        if has_name && id.chars().all(is_readable) {
+        if has_name && printable(id) == *id && !id.contains(['"', '\\']) {
             return Ok(());
         }
         Err(format!(
@@ -69,7 +68,16 @@ mod tests {
         for id in ["agent-1:9090", "Büro 3", &"x".repeat(128)] {
             assert_eq!(check(id), Ok(()));
         }
-        for id in ["", " ", "a\"b", "a\\", "a\nb", "a\u{7f}", &"x".repeat(129)] {
+        for id in [
+            "",
+            " ",
+            "a\"b",
+            "a\\",
+            "a\nb",
+            "a\u{7f}",
+            "a\u{202e}b",
+            &"x".repeat(129),
+        ] {
             assert!(check(id).is_err(), "{id:?}");
         }
     }

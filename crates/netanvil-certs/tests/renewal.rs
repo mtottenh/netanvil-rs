@@ -145,28 +145,74 @@ fn there_is_one_request_at_a_time() {
     install(&machine, &[signed(&cluster, &next, "a")]).unwrap();
     assert_eq!(dir.waiting(Kind::Agent).unwrap(), None);
 
-    // One alone is of no use, for example if somebody has removed the other.
+    // The request without its key is of no use, but the other way round it may be on its
+    // way.
     dir.renew(Kind::Agent).unwrap();
-    for (missing, left) in [
-        (dir.next_request(Kind::Agent), dir.next_key(Kind::Agent)),
-        (dir.next_key(Kind::Agent), dir.next_request(Kind::Agent)),
-    ] {
-        let content = fs::read(&missing).unwrap();
-        fs::remove_file(&missing).unwrap();
-        let error = dir.renew(Kind::Agent).unwrap_err().to_string();
-        let expected = format!(
-            "{}: this is of no use without {}. Remove it",
-            left.display(),
-            missing.display()
-        );
-        assert_eq!(error, expected);
-        fs::write(&missing, content).unwrap();
-        chmod(&missing, 0o600);
+    let (key, request) = (dir.next_key(Kind::Agent), dir.next_request(Kind::Agent));
+    let useless = format!("this is of no use without {}. Remove it", key.display());
+    let moved = "its request is not here any more. If that is being signed, wait for the \
+                 certificate and install it. Otherwise remove the key";
+    for (missing, left, problem) in [(&request, &key, moved), (&key, &request, &useless)] {
+        let content = fs::read(missing).unwrap();
+        fs::remove_file(missing).unwrap();
+        for again in [
+            dir.renew(Kind::Agent),
+            dir.new_request(Kind::Agent, &next.addresses),
+        ] {
+            let error = again.unwrap_err().to_string();
+            assert_eq!(error, format!("{}: {problem}", left.display()));
+        }
+        fs::write(missing, content).unwrap();
+        chmod(missing, 0o600);
     }
     for one in [dir.next_key(Kind::Agent), dir.next_request(Kind::Agent)] {
         fs::remove_file(one).unwrap();
     }
     dir.renew(Kind::Agent).unwrap();
+}
+
+/// Somebody moves the request to the machine with the CA instead of copying it.
+#[test]
+fn a_key_can_wait_without_its_request() {
+    let (cluster, machine) = agent_of_a_cluster();
+    let next = machine.dir.renew(Kind::Agent).unwrap();
+    let new = signed(&cluster, &next, "second");
+    fs::remove_file(&next.request).unwrap();
+    machine.dir.renew(Kind::Agent).unwrap_err();
+    install(&machine, &[new]).unwrap();
+    is_usable(&machine, Kind::Agent);
+    assert!(!next.key.exists());
+    machine.dir.renew(Kind::Agent).unwrap();
+}
+
+/// It has the same name each time.
+#[test]
+fn a_certificate_that_was_signed_beside_its_request_is_not_left_over() {
+    let (cluster, machine) = agent_of_a_cluster();
+    let dir = &machine.dir;
+    let beside = dir.next_certificate(Kind::Agent);
+    for (name, is_here) in [("second", true), ("third", false)] {
+        let next = dir.renew(Kind::Agent).unwrap();
+        let new = signed(&cluster, &next, name);
+        let files = match is_here {
+            true => vec![beside.clone()],
+            false => vec![new.clone()],
+        };
+        if is_here {
+            fs::copy(&new, &beside).unwrap();
+        }
+        install(&machine, &files).unwrap();
+        assert_eq!(machine.own(Kind::Agent), certificate(&new));
+        assert!(!beside.exists());
+        // Only that one is at a place of ours.
+        assert!(new.exists());
+    }
+    // Another certificate may still be needed.
+    let next = dir.renew(Kind::Agent).unwrap();
+    let new = signed(&cluster, &next, "fourth");
+    fs::copy(machine.dir.certificate(Kind::Agent), &beside).unwrap();
+    install(&machine, &[new]).unwrap();
+    assert!(beside.exists());
 }
 
 /// The request of the first key is signed again while the next one is on its way.
@@ -315,6 +361,41 @@ fn where_the_ca_is_everything_happens_at_once() {
     let names = contents(dir.path()).into_keys();
     let left = names.filter(|path| path.to_string_lossy().contains("new"));
     assert_eq!(left.count(), 0);
+}
+
+/// It is what somebody has asked for last, for example because the agent has got another
+/// name.
+#[test]
+fn where_the_ca_is_a_request_that_waits_is_used() {
+    let machine = Machine::new(Scope::ThisMachine, &[Kind::Agent]);
+    let dir = &machine.dir;
+    let ca = dir.ca_of(Kind::Agent).unwrap().unwrap();
+    let wanted = addresses(&["localhost", "agent.localhost"]);
+    let next = dir.new_request(Kind::Agent, &wanted).unwrap();
+    let details = dir.renew_here(&ca, Kind::Agent, None, now()).unwrap();
+    assert_eq!(details.key, next.fingerprint);
+    assert_eq!(details.addresses, wanted);
+    is_usable(&machine, Kind::Agent);
+
+    // If this CA cannot sign it, somebody has to decide what becomes of it.
+    let elsewhere = addresses(&["agent.example"]);
+    let next = dir.new_request(Kind::Agent, &elsewhere).unwrap();
+    let before = contents(dir.path());
+    for _ in 0..2 {
+        let error = dir.renew_here(&ca, Kind::Agent, None, now()).unwrap_err();
+        let error = error.to_string();
+        for part in [
+            &format!("{}: agent.example can be another", next.request.display()),
+            &format!("remove it and {}", next.key.display()),
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert_eq!(contents(dir.path()), before);
+    }
+    fs::remove_file(&next.request).unwrap();
+    fs::remove_file(&next.key).unwrap();
+    let details = dir.renew_here(&ca, Kind::Agent, None, now()).unwrap();
+    assert_eq!(details.addresses, wanted);
 }
 
 /// Somebody who has the CA of one cluster can take part in another one.

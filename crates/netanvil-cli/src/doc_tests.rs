@@ -1720,6 +1720,7 @@ fn limits_of_certificates() -> Vec<Place> {
     // A sentence goes on in the next line of a comment.
     let comments = |file: &str| read(file).replace("\n# ", " ");
     let (prometheus, readme) = ("examples/prometheus.yml", "README.md");
+    let kubernetes = "examples/kubernetes.yaml";
     vec![
         (page, section(page, "# LIFETIMES"), lifetimes),
         (
@@ -1741,6 +1742,15 @@ fn limits_of_certificates() -> Vec<Place> {
             prometheus,
             comments(prometheus),
             vec![format!("That is {} later:", longest(Kind::Metrics))],
+        ),
+        (
+            kubernetes,
+            comments(kubernetes),
+            vec![
+                format!("its agents ends after {},", longest(Kind::Leader)),
+                format!("agents and of the API after {}.", longest(Kind::Agent)),
+                format!("and of the API after {}.", longest(Kind::Server)),
+            ],
         ),
     ]
 }

@@ -902,8 +902,9 @@ key and its request beside the present files, for example as `leader.new.key`, s
 service can start at any time. Only `certs install` replaces something, and `certs
 renew` where the CA is. It writes everything first, and then gives one file after the
 other its name. If it is interrupted between two of them, they may not fit together,
-and the same command repairs that. Others wait for a lock in the meantime. If somebody
-has changed the key or the CAs since this was confirmed, nothing is done.
+and the same command repairs that: `certs renew` goes on with a key or a request that is
+there already. Others wait for a lock in the meantime. If somebody has changed the key
+or the CAs since this was confirmed, nothing is done.
 
 **Login.** With the crate `netanvil-login`, people and programs prove who they are
 and get a certificate for a short time. No service uses it yet. A `Method` only

@@ -241,6 +241,17 @@ impl Dir {
         self.0.join(format!("{kind}.new.csr"))
     }
 
+    /// Where the next certificate is if its request was signed on this machine.
+    pub fn next_certificate(&self, kind: Kind) -> PathBuf {
+        self.0.join(format!("{kind}.new.crt"))
+    }
+
+    /// The last key of this kind. Until its certificate ends, it is as good as the
+    /// present one.
+    pub fn old_key(&self, kind: Kind) -> PathBuf {
+        files::old(&self.key(kind))
+    }
+
     /// The directory of the CA, which is on one machine only.
     pub fn of_ca(&self) -> PathBuf {
         self.0.join("ca")

@@ -202,7 +202,7 @@ fn a_new_request_does_not_replace_anything() {
         fs::create_dir(dir).unwrap();
         fs::write(dir.join(name), "mine").unwrap();
         machine.dir.new_request(Kind::Leader, &[]).unwrap();
-        let mut expected = [name, "leader.new.csr", "leader.new.key"];
+        let mut expected = ["certs.lock", name, "leader.new.csr", "leader.new.key"];
         expected.sort();
         assert_eq!(names(dir), expected);
         assert_eq!(fs::read(dir.join(name)).unwrap(), b"mine");

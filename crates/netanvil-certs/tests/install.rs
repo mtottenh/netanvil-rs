@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::*;
 use netanvil_certs::{files, Ca, Delivery, Error, Fingerprint, Scope};
 use netanvil_serve::Kind;
-use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
 
 /// An agent that has asked for a certificate.
 fn waiting_agent() -> Machine {
@@ -241,6 +241,45 @@ fn what_does_not_fit_changes_nothing() {
     let error = new.dir.delivery(&[own], time).err().unwrap().to_string();
     assert!(error.contains("trusts no CA yet. Copy ca.crt"), "{error}");
     assert!(!new.dir.trusted().exists());
+}
+
+/// In a company, there often is another CA between the one that everybody trusts and the
+/// certificates.
+#[test]
+fn a_certificate_can_come_with_the_ca_between() {
+    let (cluster, machine) = agent_of_a_cluster();
+    let (root, root_key) = cluster.stolen();
+    let mut between = CertificateParams::new([]).unwrap();
+    between.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let between_key = KeyPair::generate().unwrap();
+    let between = between.signed_by(&between_key, &root, &root_key).unwrap();
+    let key = fs::read_to_string(machine.dir.key(Kind::Agent)).unwrap();
+    let key = KeyPair::from_pem(&key).unwrap();
+    let usage = ExtendedKeyUsagePurpose::ServerAuth;
+    let own = params(&["agent.example"], &["netanvil:agent:a"], usage);
+    let own = own.signed_by(&key, &between, &between_key).unwrap();
+    let file = |name: &str, content: String| {
+        let path = machine.tmp.path().join(name);
+        fs::write(&path, content).unwrap();
+        [path]
+    };
+    let alone = file("alone.crt", own.pem());
+    let error = machine.dir.delivery(&alone, now()).err().unwrap();
+    let error = error.to_string();
+    let reason = "another CA has signed it, or the one between them is missing in the file";
+    assert!(error.contains(reason), "{error}");
+    let both = file("both.crt", own.pem() + &between.pem());
+    machine
+        .dir
+        .delivery(&both, now())
+        .unwrap()
+        .install()
+        .unwrap();
+    let service = machine.dir.files(Kind::Agent).server(Kind::Agent, now());
+    service.unwrap();
+    let chain = [between.der().clone()];
+    let accepted = server(&cluster.trusted(), own.der(), &chain, "agent.example");
+    assert_eq!(accepted, Ok(()));
 }
 
 /// Somebody else could have chosen the CA, or have the key.

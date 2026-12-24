@@ -156,10 +156,19 @@ impl Files {
         })?;
         let certificate = CertifiedKey::from_der(chain, key, &provider()).map_err(|e| {
             Error::file(&self.key)(match e {
-                rustls::Error::InconsistentKeys(_) => format!(
-                    "this is not the key of {}, which was signed for another request",
-                    self.certificate.display()
-                ),
+                rustls::Error::InconsistentKeys(_) => {
+                    let remedy = match self.dir(kind) {
+                        Some(_) => {
+                            ". If 'netanvil-cli certs install' or 'certs renew' was interrupted, \
+                             do that again"
+                        }
+                        None => "",
+                    };
+                    format!(
+                        "this is not the key of {}, which was signed for another request{remedy}",
+                        self.certificate.display()
+                    )
+                }
                 _ => format!("cannot use this key: {e}"),
             })
         })?;
@@ -254,7 +263,7 @@ pub(crate) fn believe(
         }
     };
     verified.map_err(|e| match is_about_the_ca(&e) {
-        true => "another CA has signed it".into(),
+        true => "another CA has signed it, or the one between them is missing in the file".into(),
         false => e.to_string(),
     })
 }

@@ -1,6 +1,6 @@
 //! What comes back from the machine with the CA.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use netanvil_serve::Kind;
@@ -10,7 +10,7 @@ use crate::certificate::how_to_request;
 use crate::files::{self, Rule, Step};
 use crate::keys::{to_pem, PrivateKey};
 use crate::tls::{believe, certificates, is_ca, Content, TrustedCa};
-use crate::{Details, Dir, Error, Files, Fingerprint, Request};
+use crate::{Details, Dir, Error, Files, Fingerprint};
 
 /// A certificate for a key of this machine, and the CA that has signed it. All of it
 /// has been checked, but nothing has changed yet.
@@ -179,6 +179,11 @@ impl Delivery {
     /// once more then does the rest.
     pub fn install(self) -> Result<(), Error> {
         let _lock = self.dir.lock()?;
+        self.put_in_place()
+    }
+
+    /// The same while the directory is locked.
+    pub(crate) fn put_in_place(self) -> Result<(), Error> {
         // Somebody may have agreed to a change of what was there then.
         if self.dir.before(&self.details)?.as_ref() != Some(&self.before) {
             return Err(Error::Refused(format!(
@@ -187,10 +192,18 @@ impl Delivery {
                 self.dir.path().display()
             )));
         }
-        files::change(&self.steps()?)
+        files::change(&self.steps()?)?;
+        // It was signed beside its request, and so will be the one after it.
+        let signed = self.dir.next_certificate(self.details.mark.kind);
+        let is_done = files::read_untrusted(&signed)
+            .is_ok_and(|pem| certificates(&pem).is_ok_and(|chain| chain == self.certificate));
+        if is_done {
+            files::remove(&signed);
+        }
+        Ok(())
     }
 
-    fn steps(&self) -> Result<Vec<Step>, Error> {
+    pub(crate) fn steps(&self) -> Result<Vec<Step>, Error> {
         let (dir, kind) = (&self.dir, self.details.mark.kind);
         let mut steps = Vec::new();
         let mut replace = |path: PathBuf, certificates: &[CertificateDer]| {
@@ -202,7 +215,7 @@ impl Delivery {
                 if before == pem {
                     return Ok(None);
                 }
-                steps.push(Step::Public(with_ending(&path, ".old"), before));
+                steps.push(Step::Public(files::old(&path), before));
             }
             Ok::<_, Error>(Some(Step::Public(path, pem)))
         };
@@ -217,15 +230,10 @@ impl Delivery {
         if key.is_some() && files::exists(&to)? {
             // Maybe it is replaced because others could read it.
             let before = files::read_untrusted(&to)?;
-            steps.push(Step::Secret(with_ending(&to, ".old"), before));
+            steps.push(Step::Secret(files::old(&to), before));
         }
         // It may be what is left when this was interrupted before.
-        let (from, to) = (dir.next_request(kind), dir.request(kind));
-        let is_done = Request::read(&from).is_ok_and(|request| {
-            let key = request.key.fingerprint();
-            key == self.details.key
-        });
-        let request = is_done.then_some(Step::Rename { from, to });
+        let request = dir.step_for_request(kind, self.details.key);
 
         // The key and its certificate at once, as nothing can start between them.
         steps.extend([trusted, key, certificate, request].into_iter().flatten());
@@ -238,16 +246,12 @@ fn missing(from: &[CertificateDer], others: &[CertificateDer]) -> Vec<Fingerprin
     missing.map(|ca| Fingerprint::of(ca)).collect()
 }
 
-fn with_ending(path: &Path, ending: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(ending);
-    name.into()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
-    use crate::{Ca, Places, Scope, Unsigned};
+    use crate::{Ca, Places, Request, Scope, Unsigned};
 
     fn dir(path: PathBuf) -> Dir {
         Places::new(Some(path)).unwrap().for_new_files().unwrap()
@@ -295,14 +299,45 @@ mod tests {
             assert_eq!(steps.len(), 7);
             files::change(&steps[..done]).unwrap();
 
+            if done == 5 {
+                // The key is there, but not its certificate.
+                let error = machine.renew(Kind::Leader).unwrap_err().to_string();
+                assert!(error.contains("was interrupted. Do that again"), "{error}");
+            }
             machine.delivery(&files, now).unwrap().install().unwrap();
             assert_eq!(present.each_ref().map(|path| read(path)), new, "{done}");
-            let kept = present.each_ref().map(|path| with_ending(path, ".old"));
+            let kept = present.each_ref().map(|path| files::old(path));
             assert_eq!(kept.map(|path| read(&path)), old, "{done}");
             let request = Request::read(&machine.request(Kind::Leader)).unwrap();
             assert_eq!(request.key.fingerprint(), next.fingerprint, "{done}");
             assert!(!next.key.exists() && !next.request.exists(), "{done}");
             machine.renew(Kind::Leader).unwrap();
         }
+    }
+
+    /// Only the name of its request was missing when somebody was interrupted. Later,
+    /// nobody remembers that.
+    #[test]
+    fn whoever_was_interrupted_at_the_end_can_go_on() {
+        let now = SystemTime::now();
+        let tmp = tempfile::tempdir().unwrap();
+        let cluster = dir(tmp.path().join("cluster"));
+        let ca = Ca::new(Scope::Cluster, now).unwrap();
+        cluster.init(&ca, &[Kind::Metrics], now).unwrap();
+        let next = cluster.renew(Kind::Metrics).unwrap();
+        std::fs::rename(&next.key, cluster.key(Kind::Metrics)).unwrap();
+        let request = Request::read(&next.request).unwrap();
+        let mark = "netanvil:metrics:a".parse().unwrap();
+        let certificate = ca.sign(mark, &[], &request.key, None, now).unwrap();
+        std::fs::remove_file(cluster.certificate(Kind::Metrics)).unwrap();
+        let to = cluster.certificate(Kind::Metrics);
+        cluster.issue(certificate, &to).unwrap();
+        assert!(next.request.exists());
+        assert_eq!(cluster.waiting(Kind::Metrics).unwrap(), None);
+
+        let after = cluster.renew(Kind::Metrics).unwrap();
+        assert_ne!(after.fingerprint, next.fingerprint);
+        let last = Request::read(&cluster.request(Kind::Metrics)).unwrap();
+        assert_eq!(last.key.fingerprint(), next.fingerprint);
     }
 }

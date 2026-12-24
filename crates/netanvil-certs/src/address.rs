@@ -54,7 +54,10 @@ impl Address {
                 "{name:?} would be for too much: clients only accept '*.' before a name with a dot"
             ));
         }
-        Ok(Self(Host::Name(format!("{any}{base}"))))
+        let name = format!("{any}{base}");
+        // There may be no room for one more part.
+        ServerName::try_from(looked_for(&name)).map_err(|_| not_an_address(&name))?;
+        Ok(Self(Host::Name(name)))
     }
 
     pub(crate) fn from_ip(bytes: &[u8]) -> Result<Self, String> {
@@ -75,8 +78,7 @@ impl Address {
     pub(crate) fn as_server_name(&self) -> ServerName<'static> {
         match &self.0 {
             Host::Name(name) => {
-                let name = name.replacen('*', "any", 1);
-                ServerName::try_from(name).expect("checked when it was made")
+                ServerName::try_from(looked_for(name)).expect("checked when it was made")
             }
             Host::Ip(ip) => ServerName::from(*ip),
         }
@@ -92,6 +94,12 @@ impl FromStr for Address {
             Err(_) => Self::from_name(address),
         }
     }
+}
+
+/// A name that a client looks for if this one is in a certificate. A `*` stands for
+/// many of them.
+fn looked_for(name: &str) -> String {
+    name.replacen('*', "any", 1)
 }
 
 fn not_an_address(given: &str) -> String {
@@ -164,6 +172,18 @@ mod tests {
             let error = bad.parse::<Address>().unwrap_err();
             assert!(!error.contains('\n') && error.len() < 300, "{error}");
         }
+    }
+
+    /// A name has 253 characters at most.
+    #[test]
+    fn a_star_needs_room_for_a_name() {
+        let base = |end| format!("{}{end}", "a.".repeat(121));
+        let longest: Address = format!("*.{}", base("example")).parse().unwrap();
+        assert_eq!(longest.as_server_name().to_str().len(), 253);
+        assert!(format!("*.{}", base("examples"))
+            .parse::<Address>()
+            .is_err());
+        assert!(base("examples").parse::<Address>().is_ok());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::command::WorkerControl;
 use crate::leftover::leave_behind;
+use netanvil_topology::CpuId;
 use netanvil_types::{Counts, MetricsSnapshot};
 
 /// Coordinator's view of an I/O worker in the timer thread architecture.
@@ -19,6 +20,8 @@ pub struct IoWorkerHandle {
     pub control_tx: flume::Sender<WorkerControl>,
     pub thread: Option<std::thread::JoinHandle<()>>,
     pub core_id: usize,
+    /// The CPU that the worker is pinned to.
+    pub cpu: Option<CpuId>,
 }
 
 impl Drop for IoWorkerHandle {

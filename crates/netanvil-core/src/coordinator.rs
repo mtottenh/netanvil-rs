@@ -108,17 +108,15 @@ impl Coordinator {
         let mut control = ControlLoop::default();
         control.start(rate_controller);
         let num_workers = io_workers.len();
+        let mut saturation =
+            SaturationDetector::new(num_workers, start_time, test_duration, control_interval);
+        saturation.set_cpus(io_workers.iter().map(|w| w.cpu.map(|cpu| cpu.0)).collect());
         Self {
             control,
             signals: Signals::default(),
             limits: Limits::default(),
             permit: None,
-            saturation: SaturationDetector::new(
-                num_workers,
-                start_time,
-                test_duration,
-                control_interval,
-            ),
+            saturation,
             threads: Threads::new(thread_events, num_workers + 1),
             io_workers,
             timer_handle,

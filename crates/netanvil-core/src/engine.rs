@@ -652,6 +652,7 @@ where
             control_tx: control_tx.clone(),
             thread: Some(thread),
             core_id,
+            cpu,
         });
         links.push(WorkerLink {
             fire_tx,

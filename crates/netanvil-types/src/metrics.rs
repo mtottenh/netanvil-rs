@@ -299,6 +299,14 @@ pub struct SaturationInfo {
     pub backpressure_drops: u64,
     /// Fraction of total attempted dispatches that were dropped (0.0-1.0).
     pub backpressure_ratio: f64,
+    /// Number of workers that did not take more than 1% of the requests that were
+    /// due for them, and more than twice as large a part as all the others
+    /// together. 0 if the drops are spread evenly: then no worker is special.
+    #[serde(default)]
+    pub workers_behind: u64,
+    /// Up to three of them, starting with the one that dropped the most.
+    #[serde(default)]
+    pub worst_workers: Vec<WorkerDrops>,
     /// Mean time in nanoseconds that requests were handed to the worker after they
     /// were due. Normally 0, because the timer thread hands them out before. If
     /// not, it does not get its CPU, or has more to do than it can.
@@ -371,7 +379,46 @@ pub struct SaturationInfo {
     pub client_signals: Vec<ClientSignal>,
 }
 
+/// Requests that a worker did not take in time. Counted by the timer thread, so
+/// also while the worker is stuck.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WorkerDrops {
+    /// Number of the worker, from 0. Its thread is called `netanvil-io-<worker>`.
+    pub worker: usize,
+    /// The CPU that it is pinned to, `null` if it is not.
+    pub cpu: Option<usize>,
+    /// Requests that were due for it, including those that it did not take.
+    pub requests_due: u64,
+    pub backpressure_drops: u64,
+}
+
+impl std::fmt::Display for WorkerDrops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "worker {}", self.worker)?;
+        if let Some(cpu) = self.cpu {
+            write!(f, " (CPU {cpu})")?;
+        }
+        let (dropped, due) = (self.backpressure_drops, self.requests_due);
+        let percent = dropped as f64 / due.max(1) as f64 * 100.0;
+        write!(
+            f,
+            " dropped {dropped} of its {due} requests ({percent:.1}%)"
+        )
+    }
+}
+
 impl SaturationInfo {
+    /// The workers that are behind in one line, `None` if there are none.
+    pub fn describe_workers_behind(&self) -> Option<String> {
+        let worst: Vec<_> = self.worst_workers.iter().map(|w| w.to_string()).collect();
+        let more = self.workers_behind.saturating_sub(worst.len() as u64);
+        (!worst.is_empty()).then(|| match more {
+            0 => worst.join(", "),
+            _ => format!("{}, and {more} more", worst.join(", ")),
+        })
+    }
+
     /// Whether the in-flight limit is all that speaks against the server. It may
     /// then just be slow, and the limit too low for the rate.
     pub fn only_in_flight_limit(&self) -> bool {

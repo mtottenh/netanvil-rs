@@ -60,6 +60,7 @@ fn fake(duration: Duration) -> Fake {
             control_tx,
             thread: None,
             core_id: 0,
+            cpu: None,
         }],
         TimerThreadHandle {
             command_tx,

@@ -771,6 +771,7 @@ impl TestArgs {
             None => Protocol::Http,
         };
         check_effects(&self, given, protocol)?;
+        crate::check_metrics_url(self.records.external_metrics_url.as_ref())?;
         let plugin = self.plugin.load()?;
         let has_plugin = plugin.is_some();
         // Others may leave out the payload, and then get this one.

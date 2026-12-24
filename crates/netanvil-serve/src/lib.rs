@@ -29,7 +29,7 @@ mod tests;
 mod token;
 
 pub use access::{is_loopback, listen_for_metrics, Access, Port};
-pub use answer::{ApiResponse, JsonBody, Refused};
+pub use answer::{without_texts, ApiResponse, JsonBody, Refused};
 pub use guard::MAX_BODY_BYTES;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;

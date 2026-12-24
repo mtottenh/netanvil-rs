@@ -120,7 +120,39 @@ pub fn without_credentials(url: &str) -> Cow<'_, str> {
 pub(crate) fn has_credentials(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let host = rest.split(['/', '?', '#']).next();
-    host.is_some_and(|host| host.contains('@'))
+    if host.is_some_and(|host| host.contains('@')) {
+        return true;
+    }
+    // Not every password is where it belongs, and `http:/me:secret@a` has one.
+    match url::Url::parse(url) {
+        Ok(url) => !url.username().is_empty() || url.password().is_some(),
+        Err(_) => url.contains('@'),
+    }
+}
+
+/// `scheme://host:port` or `host:port` of a URL or target, and whether that is
+/// all of it. `None` if it is not certain where the host is. The rest of a URL can
+/// be as secret as a password.
+pub(crate) fn public_part(url: &str) -> Option<(&str, bool)> {
+    let start = url.find("://").map_or(0, |at| at + 3);
+    let (scheme, rest) = url.split_at(start);
+    let scheme = scheme.trim_end_matches("://");
+    let mut known = Protocol::ALL.iter().flat_map(|p| p.facts().schemes);
+    let is_known = start == 0 || known.any(|s| s.name.eq_ignore_ascii_case(scheme));
+    if !is_known || url.contains('@') {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, port) = match rest[..end].rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, port),
+        _ => (&rest[..end], "0"),
+    };
+    let is_name = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
+    let is_address =
+        host.parse::<std::net::Ipv6Addr>().is_ok() || host.starts_with('[') && host.ends_with(']');
+    let is_host = !host.is_empty() && host.chars().all(is_name) || is_address;
+    let is_port = port.parse::<u16>().is_ok();
+    (is_host && is_port).then(|| (&url[..start + end], matches!(&rest[end..], "" | "/")))
 }
 
 /// Why there are none in a target, and where they belong.

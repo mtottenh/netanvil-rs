@@ -377,11 +377,54 @@ fn an_explanation_never_repeats_what_may_be_secret() {
             json!(format!("http://a.example/?key={MARKER}")),
         ),
     ];
+    let headers = [
+        json!(["Authorization: Bearer c2VjcmV0", ""]),
+        json!([format!("X-{MARKER}:"), "1"]),
+    ];
+    let headers = headers.map(|header| ("headers", json!([header])));
+    let urls = [
+        format!("http://me:x/{MARKER}@a/"),
+        format!("redis://:x/{MARKER}@a:6379"),
+        format!("http:/me:{MARKER}@a/"),
+        format!("http:me:{MARKER}@a/"),
+        format!("//me:{MARKER}@a/"),
+        format!("http://a.example/hooks/{MARKER}"),
+        format!("http://a.example#{MARKER}"),
+        format!("http:/{MARKER}/"),
+        format!("http:\\\\a\\{MARKER}"),
+        format!("http://a:{MARKER}/"),
+        format!("me:{MARKER}"),
+        format!("{MARKER}://a/"),
+        format!("http://a b {MARKER}/"),
+    ];
+    let urls = urls.iter().flat_map(|url| {
+        let targets = ("targets", json!(["http://b.example/", url]));
+        [targets, ("external_metrics_url", json!(url))]
+    });
+    let signal = |name| json!([{"header": name, "signal_name": "load"}]);
+    let more = [
+        ("tracked_response_headers", json!([format!("X: {MARKER}")])),
+        ("response_signal_headers", signal(format!("X: {MARKER}"))),
+        (
+            "protocol",
+            json!({"type": "Redis", "command": format!("AUTH {MARKER}"), "args": []}),
+        ),
+    ];
+    let secrets: Vec<_> = secrets
+        .into_iter()
+        .chain(headers)
+        .chain(urls)
+        .chain(more)
+        .collect();
+
     let (stored, start) = written_by_0_1_36();
     for old in [&stored["http"]["spec"], &start["http"]] {
         let mut all = old.clone();
         for (field, value) in &secrets {
+            // The URL of a test in 0.1.36 has a query, which is withheld as well.
             let mut test = old.clone();
+            test["targets"] = json!(["http://a.example/"]);
+            test["external_metrics_url"] = "http://m.example".into();
             test[*field] = value.clone();
             all[*field] = value.clone();
             let explanation = explain_test(&test).unwrap_or_else(|| panic!("{field}: {value}"));
@@ -389,9 +432,19 @@ fn an_explanation_never_repeats_what_may_be_secret() {
             let (advice, _) = explanation.split_once("current format:").unwrap();
             let name = field.trim_end_matches("_url");
             assert!(advice.contains(name), "{field}: {explanation}");
+            let is_named = |name: &str| advice.contains(name);
+            let named = ["targets", "external_metrics"].map(is_named);
+            assert_eq!(named, ["targets", "external_metrics"].map(|n| n == name));
         }
         assert_not_in(&explain_test(&all).unwrap());
     }
+
+    // The host helps to recognize a URL.
+    let mut hook = stored["http"]["spec"].clone();
+    hook["targets"] = json!([format!("https://a.example:1/{MARKER}"), "http://[::1]:80/"]);
+    let explanation = explain_test(&hook).unwrap();
+    let expected = r#""targets":["https://a.example:1/[fill in]","http://[::1]:80/"]"#;
+    assert!(explanation.contains(expected), "{explanation}");
 
     // Nothing is said about JSON that does not fit, where the value may be the
     // reason.
@@ -403,7 +456,7 @@ fn an_explanation_never_repeats_what_may_be_secret() {
 /// Put the original values back in the place of placeholders.
 fn fill_in(shown: &mut Value, original: &Value) {
     match shown {
-        Value::String(text) if text == "[fill in]" => *shown = original.clone(),
+        Value::String(text) if text.ends_with("[fill in]") => *shown = original.clone(),
         Value::Array(items) if *items == ["[fill in]"] => *shown = original.clone(),
         Value::Array(items) => {
             let pairs = items.iter_mut().zip(original.as_array().unwrap());

@@ -46,7 +46,7 @@ impl MetricsSource {
         Self::check_url(&self.url).map_err(invalid)
     }
 
-    /// Like [`check`](Self::check), without the name of the option in the error.
+    /// Like [`check`](Self::check), without saying in the error what this is about.
     /// It does not repeat the URL, as that can contain a password.
     pub fn check_url(url: &str) -> std::result::Result<(), String> {
         match parse(url)?.scheme() {
@@ -73,10 +73,10 @@ fn parse(url: &str) -> std::result::Result<Url, String> {
     Url::parse(url).map_err(|e| e.to_string())
 }
 
+/// The field has another name in each form of a test, and the option has none of
+/// them.
 fn invalid(problem: String) -> NetAnvilError {
-    NetAnvilError::Config(format!(
-        "external metrics URL (--external-metrics-url): {problem}"
-    ))
+    NetAnvilError::Config(format!("URL of the external metrics: {problem}"))
 }
 
 /// Longest answer of an endpoint with an external metric that is read.
@@ -207,7 +207,7 @@ mod tests {
             for error in [source.url_for_node().err(), source.check().err()] {
                 let error = error.map_or(String::new(), |e| e.to_string());
                 assert!(!error.contains("c2VjcmV0"), "{error}");
-                assert!(error.is_empty() || error.contains("--external-metrics-url"));
+                assert!(error.is_empty() || error.contains("external metrics"));
             }
         }
     }

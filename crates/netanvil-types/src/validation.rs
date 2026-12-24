@@ -986,7 +986,7 @@ mod tests {
         };
         given("http://127.0.0.1/load").unwrap();
         for url in ["127.0.0.1/load", "file:///load", "http://"] {
-            rejects(given(url), "external metrics URL");
+            rejects(given(url), "URL of the external metrics");
         }
     }
 

@@ -1460,7 +1460,15 @@ fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
         ("--external-metrics-field load", "--external-metrics-url"),
         (
             "--external-metrics-url file:///load --external-metrics-field load",
-            "http or https",
+            "--external-metrics-url: must be an http or https URL",
+        ),
+        (
+            "--external-metrics-url me:c2VjcmV0@a/ --external-metrics-field load",
+            "--external-metrics-url: must be an http or https URL",
+        ),
+        (
+            "--external-metrics-url http://me:c2VjcmV0@a:x/ --external-metrics-field load",
+            "--external-metrics-url: invalid port",
         ),
     ] {
         // The address is taken, so that it ends even if it accepts the options.
@@ -1471,5 +1479,6 @@ fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
         ));
         assert_eq!(ended.code, 2, "{}", ended.stderr);
         assert!(ended.stderr.contains(expected), "{}", ended.stderr);
+        assert!(!ended.stderr.contains("c2VjcmV0"), "{}", ended.stderr);
     }
 }

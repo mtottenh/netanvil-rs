@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{Permission, Routes};
+use netanvil_serve::{without_texts, Permission, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -57,7 +57,8 @@ fn done() -> Json<serde_json::Value> {
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, Refused> {
     serde_json::from_slice(body)
-        .map_err(|e| Refused(RefusalCode::Invalid, format!("invalid JSON: {e}")))
+        .map_err(|e| without_texts(&format!("invalid JSON: {e}")))
+        .map_err(|e| Refused(RefusalCode::Invalid, e))
 }
 
 /// The test that a command is about.

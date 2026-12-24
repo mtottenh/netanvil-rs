@@ -205,7 +205,7 @@ enum Commands {
         no_submitted_metrics_url: bool,
 
         /// URL to poll for external metrics, for tests without their own
-        #[arg(long, requires = "external_metrics_field", value_parser = metrics_url)]
+        #[arg(long, requires = "external_metrics_field")]
         external_metrics_url: Option<String>,
 
         /// JSON field name to extract from external metrics
@@ -229,8 +229,10 @@ fn help_for_max_plugin_memory() -> String {
     )
 }
 
-fn metrics_url(url: &str) -> Result<String, String> {
-    MetricsSource::check_url(url).map(|()| url.into())
+/// Not a `value_parser`, as clap would repeat the URL, which can have a password.
+fn check_metrics_url(url: Option<&String>) -> anyhow::Result<()> {
+    let checked = url.map_or(Ok(()), |url| MetricsSource::check_url(url));
+    checked.map_err(|e| anyhow::anyhow!("--external-metrics-url: {e}"))
 }
 
 /// One of `--workers`. A mistake would otherwise show when a test begins.
@@ -412,6 +414,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             external_metrics_url,
             external_metrics_field,
         } => {
+            check_metrics_url(external_metrics_url.as_ref()).map_err(Failure::usage)?;
             let external_metrics =
                 MetricsSource::from_options(external_metrics_url, external_metrics_field)
                     .map_err(Failure::usage)?;

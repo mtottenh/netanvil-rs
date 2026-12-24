@@ -183,6 +183,38 @@ fn create_test_with_invalid_json_returns_400() {
     assert_eq!(body["ok"], false);
 }
 
+/// It may be a password or a key in the wrong place.
+#[test]
+fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
+    let (addr, _) = start_server();
+    let url = "http://me:c2VjcmV0@a/";
+    for (field, value) in [
+        (
+            "headers",
+            serde_json::json!(["Authorization: \"c2VjcmV0\""]),
+        ),
+        ("external_metrics_url", serde_json::json!([url])),
+        ("response_signal_headers", url.into()),
+        ("external_metrics", serde_json::json!({"url": url})),
+        ("external_metrics_url", "file:/me:c2VjcmV0@a/".into()),
+        ("external_metrics_url", "me:c2VjcmV0@a/".into()),
+    ] {
+        let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
+        spec["external_metrics_field"] = "load".into();
+        spec["external_metrics_url"] = "http://a/".into();
+        spec[field] = value;
+        let (status, answer) = post(&addr, "/tests", &spec.to_string());
+        assert_eq!(status, 400, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        let named = field.trim_end_matches("_url");
+        assert!(error.replace(' ', "_").contains(named), "{error}");
+        assert!(
+            !error.contains("c2VjcmV0") && !error.contains("--"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn create_test_with_invalid_duration_returns_400() {
     let (addr, _) = start_server();

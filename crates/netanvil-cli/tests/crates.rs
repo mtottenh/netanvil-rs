@@ -14,6 +14,9 @@ const NOT_BY_DEFAULT: &[(&str, &str)] = &[
     ("plugin-v8", "V8 is large, and is downloaded ready-made"),
 ];
 
+/// Crates that everything else is built on. All their libraries are documented.
+const AT_THE_BOTTOM: [&str; 2] = ["topology", "types"];
+
 type Names = BTreeSet<String>;
 /// Each name with others.
 type Relation = BTreeMap<String, Names>;
@@ -116,6 +119,7 @@ fn tables(section: &str, members: &Names, found: &mut Vec<String>) -> Vec<Table>
     let mut in_table = false;
     let mut lines = section.lines();
     while let Some(line) = lines.next() {
+        let line = line.trim();
         if !line.starts_with('|') {
             in_table = false;
             continue;
@@ -125,7 +129,12 @@ fn tables(section: &str, members: &Names, found: &mut Vec<String>) -> Vec<Table>
             found.push(format!("this row does not have two columns: {line}"));
             continue;
         };
-        if !in_table && lines.clone().next().is_some_and(|l| l.starts_with("|--")) {
+        if !in_table
+            && lines
+                .clone()
+                .next()
+                .is_some_and(|l| l.trim().starts_with("|--"))
+        {
             lines.next();
             in_table = true;
             let title = first.split(" (").next().unwrap().into();
@@ -166,8 +175,9 @@ fn compare_members(members: &Names, names: &Names, place: &str) -> Vec<String> {
     differing.map(describe).collect()
 }
 
-/// Every difference between the crates and `docs/architecture.md`.
-fn differences(workspace: &Workspace, documentation: &str) -> Vec<String> {
+/// Every difference between the crates and `docs/architecture.md`, which has to have
+/// the complete libraries of the crates `at_the_bottom`.
+fn differences(workspace: &Workspace, documentation: &str, at_the_bottom: &[&str]) -> Vec<String> {
     let mut found = Vec::new();
     let members = workspace.members();
     let section = section(documentation, "## Crate structure");
@@ -199,6 +209,16 @@ fn differences(workspace: &Workspace, documentation: &str) -> Vec<String> {
     let mentioned: Names = mentioned.chain(complete.keys()).cloned().collect();
     let unknown = mentioned.difference(&members);
     found.extend(unknown.map(|name| format!("{name} is no crate, but is in a table")));
+
+    let bottom: Names = at_the_bottom.iter().map(|name| name.to_string()).collect();
+    let rows: Names = complete.keys().cloned().collect();
+    for name in bottom.symmetric_difference(&rows) {
+        let problem = match rows.contains(name) {
+            true => "should have no row",
+            false => "has no row",
+        };
+        found.push(format!("{name} {problem} in the table of all libraries"));
+    }
 
     let mut without_row = Relation::new();
     for (name, dependencies) in &workspace.dependencies {
@@ -233,7 +253,10 @@ fn differences(workspace: &Workspace, documentation: &str) -> Vec<String> {
     for (library, users) in without_row.iter().filter(|(_, users)| users.len() > 1) {
         let users: Vec<_> = users.iter().map(String::as_str).collect();
         let users = users.join(", ");
-        found.push(format!("{library} has no row, but is used by {users}"));
+        found.push(format!(
+            "{library} has no row, but is used by {users}; if every crate may use it, add it \
+             to the last row of the table of libraries"
+        ));
     }
     found
 }
@@ -246,7 +269,11 @@ fn assert_none(found: &[String], file: &str) {
 
 #[test]
 fn crates_and_dependencies_are_as_documented() {
-    let found = differences(&Workspace::load(), &read("docs/architecture.md"));
+    let found = differences(
+        &Workspace::load(),
+        &read("docs/architecture.md"),
+        &AT_THE_BOTTOM,
+    );
     assert_none(&found, "docs/architecture.md, \"Crate structure\",");
 }
 
@@ -333,9 +360,11 @@ fn every_difference_is_found() {
                 { "id": "b", "name": "netanvil-b", "dependencies": b },
             ],
         });
-        differences(&Workspace::from_metadata(&metadata), documentation).join("; ")
+        differences(&Workspace::from_metadata(&metadata), documentation, &["a"]).join("; ")
     };
     let none = "";
+    const ADVICE: &str =
+        "; if every crate may use it, add it to the last row of the table of libraries";
     assert_eq!(check(&[], &[], DOCUMENTATION), none);
     // The library `b` is not the crate `netanvil-b`, and only one crate uses it.
     assert_eq!(check(&[], &[dependency("b")], DOCUMENTATION), none);
@@ -359,7 +388,9 @@ fn every_difference_is_found() {
     let ureq = [dependency("ureq")];
     assert_eq!(
         check(&ureq, &ureq, DOCUMENTATION),
-        "ureq is not among the libraries of a; ureq has no row, but is used by a, b"
+        format!(
+            "ureq is not among the libraries of a; ureq has no row, but is used by a, b{ADVICE}"
+        )
     );
 
     for (from, to, expected) in [
@@ -390,16 +421,27 @@ fn every_difference_is_found() {
         ),
         // Damage must not make a rule disappear.
         (
+            "| `a` | `serde` |\n",
+            "",
+            "a has no row in the table of all libraries",
+        ),
+        (
+            "| `a` | `serde` |\n",
+            "| `a` | `serde` |\n| `b` | `serde`, `tokio` |\n",
+            "b should have no row in the table of all libraries",
+        ),
+        ("| `a` | `serde` |", "  | `a` | `serde` |", none),
+        (
             "| `tokio` | `b` |",
             "\n| `tokio` | `b` |",
             "this row belongs to no table: | `tokio` | `b` |; \
              this row belongs to no table: | `serde` | every crate |; \
-             serde has no row, but is used by a, b",
+             serde has no row, but is used by a, b{ADVICE}",
         ),
         (
             "| `serde` | every crate |\n",
             "",
-            "serde has no row, but is used by a, b",
+            "serde has no row, but is used by a, b{ADVICE}",
         ),
         (
             "| `tokio` | `b` |",
@@ -420,6 +462,7 @@ fn every_difference_is_found() {
     ] {
         assert!(DOCUMENTATION.contains(from));
         let changed = DOCUMENTATION.replace(from, to);
+        let expected = expected.replace("{ADVICE}", ADVICE);
         assert_eq!(check(&[], &[], &changed), expected);
     }
 
@@ -427,6 +470,8 @@ fn every_difference_is_found() {
     let changed = DOCUMENTATION.replace("| `tokio` | `b` |\n", "");
     assert_eq!(
         check(&[dependency("tokio")], &[], &changed),
-        "tokio is not among the libraries of a; tokio has no row, but is used by a, b"
+        format!(
+            "tokio is not among the libraries of a; tokio has no row, but is used by a, b{ADVICE}"
+        )
     );
 }

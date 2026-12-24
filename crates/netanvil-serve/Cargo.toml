@@ -11,6 +11,7 @@ axum = { workspace = true }
 hostname = "0.4"
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+libc = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 serde_json = { workspace = true }
 subtle = "2.6"

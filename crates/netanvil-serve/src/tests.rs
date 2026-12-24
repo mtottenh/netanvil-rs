@@ -362,7 +362,6 @@ fn nobody_can_occupy_a_service_without_credentials() {
     let addr = start(Service::bind("127.0.0.1:0", protected()).unwrap(), |s| {
         s.guard.limits.unproven = patience;
         s.guard.limits.body = patience;
-        s.guard.limits.connections = 2;
     });
     let ends_after = |mut stream: &TcpStream| {
         stream
@@ -384,11 +383,8 @@ fn nobody_can_occupy_a_service_without_credentials() {
             std::thread::sleep(Duration::from_millis(50));
         }
     });
-    // The oldest one makes room for the third.
-    let third = TcpStream::connect(addr).unwrap();
-    assert!(ends_after(&silent) < patience, "more than two");
+    assert!(ends_after(&silent) < Duration::from_secs(10));
     assert!(ends_after(&slow) < Duration::from_secs(10));
-    assert!(ends_after(&third) < Duration::from_secs(10));
     dripper.join().unwrap();
 
     // Nor by asking again and again for what is public.
@@ -428,17 +424,71 @@ fn ask(mut stream: impl Read + Write, request: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&answer[..n]).into())
 }
 
+/// A service with only a few places for connections.
+fn small_service(access: Access) -> SocketAddr {
+    start(Service::bind("127.0.0.1:0", access).unwrap(), |s| {
+        s.guard.limits.unproven_connections = 8;
+        s.guard.limits.connections = 2;
+    })
+}
+
+/// Whether the service has closed the connection. It sent nothing before.
+fn is_closed(stream: &TcpStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let mut stream = stream;
+    match stream.read(&mut [0]) {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    }
+}
+
 #[test]
 fn connections_without_credentials_do_not_keep_others_out() {
-    let addr = service(protected());
+    let addr = small_service(protected());
     let see = format!("GET /see HTTP/1.1\r\nHost: x\r\n{CONTROL}\r\n");
     let trusted = TcpStream::connect(addr).unwrap();
     assert!(ask(&trusted, &see).unwrap().contains(" 200 "));
-    let _others: Vec<_> = (0..600)
+    let others: Vec<_> = (0..200)
         .map(|_| TcpStream::connect(addr).unwrap())
         .collect();
     assert_eq!(status(addr, "GET /see", CONTROL, ""), 200);
     assert!(ask(&trusted, &see).unwrap().contains(" 200 "));
+
+    // Another one took the place of an eighth for a moment.
+    let started = Instant::now();
+    loop {
+        let open = others.iter().filter(|other| !is_closed(other)).count();
+        if open == 7 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{open}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn whoever_finds_no_place_is_told_so() {
+    let addr = small_service(protected());
+    let see = |token: &str| format!("GET /metrics HTTP/1.1\r\nHost: x\r\n{token}\r\n");
+    let connect = || TcpStream::connect(addr).unwrap();
+    let (metrics, first, second) = (connect(), connect(), connect());
+    for (stream, token) in [(&metrics, METRICS), (&first, CONTROL)] {
+        assert!(ask(stream, &see(token)).unwrap().contains(" 200 "));
+    }
+    let answer = ask(connect(), &see(METRICS)).unwrap();
+    assert!(answer.contains(" 503 "), "{answer}");
+    // To control the service is more important than to read its metrics.
+    assert!(ask(&second, &see(CONTROL)).unwrap().contains(" 200 "));
+    assert!(ask(&metrics, &see(METRICS)).is_none());
+    assert_eq!(status(addr, "GET /see", CONTROL, ""), 503);
+    // This needs no place of that kind.
+    assert_eq!(status(addr, "GET /health", "", ""), 200);
+    drop(first);
+    let started = Instant::now();
+    while status(addr, "GET /see", CONTROL, "") != 200 {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Server and client that trust the same CA.
@@ -490,7 +540,7 @@ fn unfinished_handshakes_do_not_keep_others_out() {
     };
     let see = "GET /see HTTP/1.1\r\nHost: x\r\n\r\n";
     for (trusted, stays) in [("leader.example", true), ("somebody.example", false)] {
-        let addr = service(access(trusted));
+        let addr = small_service(access(trusted));
         let connect = || {
             let name = "localhost".try_into().unwrap();
             let mut tls = rustls::ClientConnection::new(client.clone(), name).unwrap();
@@ -505,7 +555,7 @@ fn unfinished_handshakes_do_not_keep_others_out() {
         let answer = ask(connect(), see).unwrap();
         assert_eq!(answer.contains(" 200 "), stays, "{answer}");
         // A ClientHello that says it is longer.
-        let _others: Vec<_> = (0..600)
+        let _others: Vec<_> = (0..200)
             .map(|_| {
                 let mut stream = TcpStream::connect(addr).unwrap();
                 stream.write_all(&[22, 3, 1, 2, 0, 1]).unwrap();

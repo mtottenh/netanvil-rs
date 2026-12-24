@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::Ordering;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -181,6 +181,7 @@ impl Service {
             true => routes.only_metrics(),
             false => routes,
         };
+        lengthen_queue(&self.listener)?;
         let listener = tokio::net::TcpListener::from_std(self.listener)?;
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
@@ -195,21 +196,36 @@ impl Service {
                     continue;
                 }
             };
-            let Some(slot) = connections.admit(client.ip(), &guard.limits) else {
-                tracing::debug!(%client, "too many connections");
-                continue;
-            };
+            let slot = connections.admit(client.ip(), &guard.limits);
             let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
                 if let Err(e) = converse(stream, router, &guard, &slot).await {
                     tracing::debug!(%client, "connection ended: {e}");
                 }
             });
+            // Those that had to make room are closed by their own tasks. Without
+            // this, new ones could come faster than the descriptors get free.
+            tokio::task::yield_now().await;
         }
     }
 }
 
+/// The standard library lets only 128 connections wait until they are accepted.
+/// The system drops all others, and their clients only try again after a second.
+fn lengthen_queue(listener: &TcpListener) -> io::Result<()> {
+    // SAFETY: the descriptor is open. For a socket that listens already, this
+    // changes nothing but the length of the queue.
+    match unsafe { libc::listen(listener.as_raw_fd(), 4096) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+/// Enough for the head of any request. Limits what a client without credentials
+/// can make the service keep in memory.
+const READ_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Serve one connection.
 async fn converse(
@@ -219,7 +235,7 @@ async fn converse(
     slot: &Slot,
 ) -> Ended {
     let mut peer = Peer {
-        proven: slot.proven.clone(),
+        place: Some(slot.place.clone()),
         ..Default::default()
     };
     let requests = async {
@@ -233,8 +249,10 @@ async fn converse(
                 let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
                 let stream = acceptor.accept(stream).await?;
                 peer.sans = Arc::new(identity::sans(stream.get_ref().1));
-                if guard.access.role(&peer.sans, None) > Role::Nobody {
-                    slot.proven.store(true, Ordering::Relaxed);
+                let role = guard.access.role(&peer.sans, None);
+                if role > Role::Nobody {
+                    // If there is no room, the answer to the request says so.
+                    slot.place.prove(role, &guard.limits);
                 }
                 answer(stream, router, peer, &guard.limits).await
             }
@@ -243,7 +261,7 @@ async fn converse(
     };
     let patience = async {
         tokio::time::sleep(guard.limits.unproven).await;
-        if slot.proven.load(Ordering::Relaxed) {
+        if slot.place.is_proven() {
             std::future::pending::<()>().await;
         }
     };
@@ -284,6 +302,7 @@ async fn answer(
     http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.unproven)
+        .max_buf_size(READ_BUFFER_BYTES)
         .serve_connection(TokioIo::new(stream), service)
         .await?;
     Ok(())

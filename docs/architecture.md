@@ -568,9 +568,19 @@ script is not of the same origin as the API.
 
 | What | Limit |
 |------|-------|
-| Connections per service | 256, and 64 from one address other than loopback. Beyond that, the oldest one without a successful authentication makes room. A certificate that is accepted counts from the end of the handshake |
+| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client with the control role takes the place of one that can only read metrics, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
+| Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
+| Head of a request | 64 KB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Body | Not read before authentication; then 64 MB within 60 seconds. Never read for metrics |
+
+So connections that somebody opens and leaves open keep nobody out. Opening new ones
+all the time still can, if it is fast enough: with *n* places, *r* new connections per
+second and a client that needs the time *t* to prove who it is, that client gets
+through with a probability of about e^(-r·t/n). With 4096 places and 100 ms, that is
+98% at 1000 connections per second, 30% at 50,000. Connections that are already
+proven stay open. Whoever can send that much can also occupy the CPU or the network
+of the machine, so a service that strangers can reach needs a firewall.
 
 ### What a submitted test may contain
 

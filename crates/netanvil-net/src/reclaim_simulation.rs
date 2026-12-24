@@ -103,7 +103,7 @@ impl Simulation {
         let has_changed = now >= self.start + self.case.changes_at;
         let is_special = has_changed
             && match self.case.special {
-                Special::Every(n) => index % n == 0,
+                Special::Every(n) => index.is_multiple_of(n),
                 Special::Share(share) => self.rng.gen_bool(share),
             };
         self.outcome.special += u64::from(is_special && self.is_judged(now));

@@ -1122,7 +1122,7 @@ mod tests {
         std::thread::sleep(MARGIN * 5 / 4);
         request.answered();
         let now = Instant::now();
-        let mut is_sample = || waiting.selects_sample(MARGIN * 10, now);
+        let is_sample = || waiting.selects_sample(MARGIN * 10, now);
         let first: Vec<_> = (0..64).map(|_| is_sample()).collect();
         // Half of them, but not every other one.
         assert!(first.windows(2).any(|w| w == [true, true]), "{first:?}");

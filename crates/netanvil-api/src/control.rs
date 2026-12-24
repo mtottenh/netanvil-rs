@@ -231,6 +231,14 @@ async fn put_controller<C: Controls>(
     answer.map(Json).map_err(Refused::invalid)
 }
 
+fn not_started() -> Refused {
+    Refused::conflict("the test has not started yet")
+}
+
+fn protocol_of(test: &RunningTest) -> Result<Protocol, Refused> {
+    test.shown.protocol().ok_or_else(not_started)
+}
+
 /// Send the coordinator a command that it answers.
 async fn ask<T>(
     controls: &impl Controls,
@@ -250,7 +258,7 @@ async fn ask<T>(
         // Then nobody may ever read the question.
         controls.test(purpose)?;
         if answer.is_ok() {
-            return Err(Refused::conflict("the test has not started yet"));
+            return Err(not_started());
         }
     }
     Err(Refused::new(
@@ -272,7 +280,7 @@ async fn put_targets<C: Controls>(
     JsonBody(request): JsonBody<UpdateTargetsRequest>,
 ) -> Answer<ApiResponse> {
     let test = controls.test(Purpose::Change)?;
-    let targets = resolve(test.shown.protocol(), request.targets).await?;
+    let targets = resolve(protocol_of(&test)?, request.targets).await?;
     // The lookup may have taken longer than the test.
     controls.test(Purpose::Change)?;
     test.send(WorkerCommand::UpdateTargets(targets))?;
@@ -306,7 +314,7 @@ async fn put_headers<C: Controls>(
     JsonBody(UpdateMetadataRequest { headers }): JsonBody<UpdateMetadataRequest>,
 ) -> Answer<ApiResponse> {
     let test = controls.test(Purpose::Change)?;
-    let (protocol, body_length) = (test.shown.protocol(), test.shown.body_length());
+    let (protocol, body_length) = (protocol_of(&test)?, test.shown.body_length());
     check_headers(protocol, &headers, body_length).map_err(Refused::invalid)?;
     test.send(WorkerCommand::UpdateMetadata(headers))?;
     success()

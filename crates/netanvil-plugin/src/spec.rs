@@ -77,15 +77,20 @@ impl Budget {
 /// Reads named fields of the value a script's `generate()` returned.
 ///
 /// A missing (nil, null, unit) field is `Ok(None)`. A field of the wrong type
-/// is an error: substituting a default would send traffic the script did not
-/// ask for.
+/// is an error, and so is one that is not asked for: substituting a default
+/// would send traffic the script did not ask for.
 pub trait OutputFields {
-    fn string(&mut self, key: &str) -> Result<Option<String>>;
-    fn bytes(&mut self, key: &str) -> Result<Option<Vec<u8>>>;
-    fn boolean(&mut self, key: &str) -> Result<Option<bool>>;
-    fn strings(&mut self, key: &str) -> Result<Option<Vec<String>>>;
-    /// A list of two-element `[name, value]` lists.
-    fn pairs(&mut self, key: &str) -> Result<Option<Vec<(String, String)>>>;
+    fn string(&mut self, key: &'static str) -> Result<Option<String>>;
+    fn bytes(&mut self, key: &'static str) -> Result<Option<Vec<u8>>>;
+    fn boolean(&mut self, key: &'static str) -> Result<Option<bool>>;
+    fn strings(&mut self, key: &'static str) -> Result<Option<Vec<String>>>;
+    /// Names with their values: a list of two-element `[name, value]` lists,
+    /// or a map from names to values. Those of a map come sorted by name, so
+    /// that they are the same every time.
+    fn pairs(&mut self, key: &'static str) -> Result<Option<Vec<(String, String)>>>;
+    /// To be called after the other methods: fails if there is a field that
+    /// none of them has asked for, such as a misspelled one.
+    fn finish(&mut self) -> Result<()>;
 }
 
 /// The error for a field whose value has an unusable type.
@@ -93,12 +98,63 @@ pub fn wrong_type(key: &str, expected: &str) -> PluginError {
     PluginError::InvalidResponse(format!("'{key}' must be {expected}"))
 }
 
+/// As `wrong_type`, for a field of which one part is at fault. `part` says
+/// which one, if that is known.
+pub fn wrong_part(key: &str, expected: &str, part: Option<String>) -> PluginError {
+    match part {
+        Some(part) => PluginError::InvalidResponse(format!(
+            "'{key}' must be {expected}; {part} is something else"
+        )),
+        None => wrong_type(key, expected),
+    }
+}
+
 fn missing(key: &str) -> PluginError {
     PluginError::InvalidResponse(format!("missing '{key}'"))
 }
 
-fn required(fields: &mut impl OutputFields, key: &str) -> Result<String> {
+fn required(fields: &mut impl OutputFields, key: &'static str) -> Result<String> {
     fields.string(key)?.ok_or_else(|| missing(key))
+}
+
+/// The error for a field that nothing reads. `known` are those that are read.
+pub fn unknown_field(name: impl std::fmt::Display, known: &[&str]) -> PluginError {
+    PluginError::InvalidResponse(format!(
+        "unknown field '{name}'; the fields are {}",
+        known.join(", ")
+    ))
+}
+
+/// The fields a reader has asked for, to tell them from unknown ones.
+#[derive(Default)]
+pub struct Asked {
+    names: [&'static str; 6],
+    count: usize,
+    /// How many of them were there.
+    pub found: usize,
+}
+
+impl Asked {
+    pub fn ask(&mut self, name: &'static str) {
+        assert!(
+            self.count < self.names.len(),
+            "a request has more fields than `Asked` has room for: enlarge `Asked::names`"
+        );
+        self.names[self.count] = name;
+        self.count += 1;
+    }
+
+    pub fn names(&self) -> &[&'static str] {
+        &self.names[..self.count]
+    }
+
+    /// Fail unless `name` is one of the fields asked for.
+    pub fn check(&self, name: &str) -> Result<()> {
+        match self.names().contains(&name) {
+            true => Ok(()),
+            false => Err(unknown_field(name, self.names())),
+        }
+    }
 }
 
 /// A request spec that plugins can produce.
@@ -198,6 +254,13 @@ impl<S: PluginSpec> SpecBuilder<S> {
     /// The budget for reading one request.
     pub fn budget(&self) -> Budget {
         Budget(self.request_bytes)
+    }
+
+    /// Read the output of a scripting runtime.
+    pub fn read(&self, fields: &mut impl OutputFields) -> Result<S::Output> {
+        let output = S::read(fields)?;
+        fields.finish()?;
+        Ok(output)
     }
 
     pub fn build(&mut self, output: S::Output) -> Result<S> {

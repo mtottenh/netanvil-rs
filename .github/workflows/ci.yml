@@ -21,6 +21,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt
       - run: cargo fmt --all --check
+      # These are workspaces of their own, which --all does not reach.
+      - run: |
+          for manifest in examples/*/Cargo.toml crates/netanvil-plugin/guest-wasm/Cargo.toml; do
+            cargo fmt --manifest-path "$manifest" --check
+          done
 
   clippy:
     runs-on: ubuntu-24.04

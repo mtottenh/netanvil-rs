@@ -4,6 +4,7 @@
 //! `DistributedCoordinator`, and stores results to the `ResultStore`.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -80,6 +81,15 @@ struct RunningTest {
     /// Live progress from the coordinator.
     progress: Arc<Mutex<Option<DistributedProgressUpdate>>>,
     commands: flume::Sender<LeaderCommand>,
+    /// It generates no more load, or was cancelled. Changes come too late.
+    is_ending: Arc<AtomicBool>,
+}
+
+/// Why a command was not passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSent {
+    NotRunning,
+    Ending,
 }
 
 /// Configuration for the test queue scheduler.
@@ -283,37 +293,37 @@ impl TestQueue {
         progress
     }
 
-    /// Returns false if the test is not running.
-    fn send(&self, id: &TestId, command: LeaderCommand) -> bool {
+    fn send(&self, id: &TestId, command: LeaderCommand) -> Result<(), NotSent> {
         let inner = self.inner.lock().unwrap();
-        inner
-            .running(id)
-            .is_some_and(|test| test.commands.send(command).is_ok())
+        let test = inner.running(id).ok_or(NotSent::NotRunning)?;
+        if test.is_ending.load(Ordering::Relaxed) {
+            return Err(NotSent::Ending);
+        }
+        test.commands.send(command).map_err(|_| NotSent::Ending)
     }
 
     /// Send a hold command to the currently running test.
-    pub fn send_hold(&self, id: &TestId, rps: f64) -> bool {
+    pub fn send_hold(&self, id: &TestId, rps: f64) -> Result<(), NotSent> {
         self.send(id, LeaderCommand::Hold(HoldCommand::Hold(rps)))
     }
 
     /// Send a release command to the currently running test.
-    pub fn send_release(&self, id: &TestId) -> bool {
+    pub fn send_release(&self, id: &TestId) -> Result<(), NotSent> {
         self.send(id, LeaderCommand::Hold(HoldCommand::Release))
     }
 
     /// Push an external signal to the currently running test.
-    pub fn send_signal(&self, id: &TestId, name: String, value: f64) -> bool {
+    pub fn send_signal(&self, id: &TestId, name: String, value: f64) -> Result<(), NotSent> {
         self.send(id, LeaderCommand::Signal { name, value })
     }
 
     /// Send a controller parameter update and wait for the response.
-    /// Returns None if the test is not running.
     pub async fn send_controller_update(
         &self,
         id: &TestId,
         action: String,
         params: serde_json::Value,
-    ) -> Option<Result<serde_json::Value, String>> {
+    ) -> Result<Result<serde_json::Value, String>, NotSent> {
         self.request(id, |reply| LeaderCommand::UpdateController {
             action,
             params,
@@ -323,8 +333,10 @@ impl TestQueue {
     }
 
     /// Request controller introspection info.
-    /// Returns None if the test is not running.
-    pub async fn get_controller_info(&self, id: &TestId) -> Option<Result<ControllerView, String>> {
+    pub async fn get_controller_info(
+        &self,
+        id: &TestId,
+    ) -> Result<Result<ControllerView, String>, NotSent> {
         self.request(id, |reply| LeaderCommand::DescribeController { reply })
             .await
     }
@@ -333,13 +345,11 @@ impl TestQueue {
         &self,
         id: &TestId,
         command: impl FnOnce(flume::Sender<Result<T, String>>) -> LeaderCommand,
-    ) -> Option<Result<T, String>> {
+    ) -> Result<Result<T, String>, NotSent> {
         let (reply, answer) = flume::bounded(1);
-        if !self.send(id, command(reply)) {
-            return None;
-        }
+        self.send(id, command(reply))?;
         // The coordinator answers at once, unless the test has just ended.
-        answer.recv_async().await.ok()
+        answer.recv_async().await.map_err(|_| NotSent::Ending)
     }
 
     /// Cancel a queued or running test.
@@ -353,6 +363,7 @@ impl TestQueue {
             };
         }
         if let Some(running) = inner.running(id) {
+            running.is_ending.store(true, Ordering::Relaxed);
             let _ = running.commands.send(LeaderCommand::Cancel);
             return CancelResult::Stopping;
         }
@@ -452,6 +463,9 @@ impl TestQueue {
             *latest.lock().unwrap() = Some(update.clone());
             leader_metrics.update(update);
         });
+        let is_ending = Arc::new(AtomicBool::new(false));
+        let ended = is_ending.clone();
+        coordinator.on_load_ended(move || ended.store(true, Ordering::Relaxed));
 
         {
             // In one step, so that everybody always finds the test in one state.
@@ -476,6 +490,7 @@ impl TestQueue {
                 entry,
                 progress,
                 commands: coordinator.commands(),
+                is_ending,
             });
         }
         let outcome = coordinator.run().await;

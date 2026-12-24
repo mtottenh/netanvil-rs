@@ -11,8 +11,11 @@
 //!   it is stated otherwise.
 //! - [`Service`] accepts connections and applies the limits.
 //! - A [`Mark`] in a certificate says who its owner is.
+//! - [`JsonBody`], [`ApiResponse`] and [`Refused`] are the form of what they accept
+//!   and answer.
 
 mod access;
+mod answer;
 mod guard;
 mod identity;
 mod limits;
@@ -23,6 +26,7 @@ mod tests;
 mod token;
 
 pub use access::{is_loopback, listen_for_metrics, Access, Role};
+pub use answer::{ApiResponse, JsonBody, Refused};
 pub use guard::MAX_BODY_BYTES;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use server::{Route, Routes, Service};

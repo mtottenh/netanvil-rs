@@ -400,10 +400,17 @@ fn late_rate_commands_are_refused() {
         ("DELETE", "/hold", json!({})),
         ("PUT", "/targets", targets),
         ("PUT", "/headers", json!({ "headers": [["x-load", "1"]] })),
+        ("PUT", "/signal", json!({ "name": "load", "value": 1.0 })),
+        ("PUT", "/controller", json!({ "action": "none" })),
     ] {
         let (status, body) = agent.send(method, path, &body);
         assert_eq!(status, 409, "{method} {path}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("only the leader"), "{error}");
     }
+    // Looking is allowed.
+    let (status, controller) = agent.send("GET", "/controller", &json!({}));
+    assert_eq!((status, &controller["held_rps"]), (200, &json!(30.0)));
     std::thread::sleep(Duration::from_millis(300));
     assert!(other.requests().is_empty());
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
@@ -482,6 +489,13 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(agent.report("t").phase, TestPhase::Draining);
     }
+    // Nor does whoever stops it here know what the leader does.
+    let still_waits = || {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!agent.is_idle(), "does not wait for its requests");
+    };
+    stop();
+    still_waits();
     stop();
     await_idle();
     assert!(agent.result("t").result.unwrap().abandoned_requests > 0);
@@ -493,8 +507,111 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     stop();
     std::thread::sleep(Duration::from_secs(1));
     assert!(!agent.is_idle(), "does not wait for its requests");
+    refuses_changes(&agent, "ending");
+    let state = || agent.send("GET", "/status", &json!({})).1["state"].clone();
+    assert_eq!(state(), "draining");
     stop();
     await_idle();
+
+    // One that has come to its end. Both are after that.
+    test.duration = Duration::from_millis(500);
+    let (status, body) = agent.send("POST", "/test/start", &test);
+    assert_eq!(status, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while agent.send("PUT", "/hold", &json!({ "rps": 1.0 })).0 == 200 {
+        assert!(Instant::now() < deadline, "still sending");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop();
+    still_waits();
+    stop();
+    await_idle();
+    refuses_changes(&agent, "no test running");
+    assert_ne!(state(), "draining");
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 409);
+}
+
+/// A script starts a test, waits until `/status` has another state, and gets the
+/// result.
+#[test]
+fn whoever_waits_for_the_end_finds_the_result() {
+    let _alone = alone();
+    let agent = start_agent();
+    let get = |path| agent.send("GET", path, &json!({}));
+    let state = || {
+        let state = get("/status").1["state"].clone();
+        state.as_str().unwrap().to_string()
+    };
+    assert_eq!(state(), "");
+    let server = recording::http_after(Duration::from_secs(1));
+    let test = config(&server, 1);
+    assert_eq!(agent.send("POST", "/test/start", &test).0, 200);
+    let mut seen = vec![state()];
+    while ["starting", "running", "draining"].contains(&seen.last().unwrap().as_str()) {
+        assert!(seen.len() < 1000, "{seen:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        seen.push(state());
+    }
+    let (status, result) = get("/test/result");
+    assert_eq!(status, 200, "{result}");
+    assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
+    seen.dedup();
+    assert_eq!(seen, ["running", "draining", "completed"]);
+
+    // A test of a leader, from which there is no result to get before the end.
+    assert_eq!(agent.prepare("t", LONG, &config(&server, 60)), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(state(), "starting");
+    assert_eq!(get("/test/result").0, 404);
+    assert_eq!(agent.rate("start", "t", 1, 20.0), None);
+    assert_eq!(state(), "running");
+    // The agent is free for the next one.
+    for _ in 0..2 {
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    }
+    agent.result("t");
+}
+
+/// Whoever sends it cannot know whether the test has ended yet.
+#[test]
+fn a_stop_just_after_the_end_does_not_change_the_result() {
+    let _alone = alone();
+    let agent = start_agent();
+    let server = recording::http_after(Duration::from_secs(2));
+    let mut test = config(&server, 1);
+    test.rate = RateConfig::Static { rps: 20.0 };
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 20.0), None);
+    agent.await_phase("t", TestPhase::Draining);
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    let outcome = agent.result("t");
+    assert_eq!(outcome.error, None);
+    let result = outcome.result.unwrap();
+    assert_eq!(result.abandoned_requests, 0);
+    assert_eq!(result.counts.requests, server.requests().len() as u64);
+}
+
+fn refuses_changes(agent: &Agent, why: &str) {
+    for (method, path, body) in [
+        ("PUT", "/rate", json!({ "rps": 9.0 })),
+        ("PUT", "/hold", json!({ "rps": 9.0 })),
+        ("DELETE", "/hold", json!({})),
+        (
+            "PUT",
+            "/targets",
+            json!({ "targets": ["http://localhost/"] }),
+        ),
+        ("PUT", "/headers", json!({ "headers": [] })),
+        ("PUT", "/signal", json!({ "name": "load", "value": 1.0 })),
+        ("PUT", "/controller", json!({ "action": "none" })),
+        ("GET", "/controller", json!({})),
+    ] {
+        let (status, body) = agent.send(method, path, &body);
+        assert_eq!(status, 409, "{method} {path}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains(why), "{method} {path}: {error}");
+    }
 }
 
 #[test]

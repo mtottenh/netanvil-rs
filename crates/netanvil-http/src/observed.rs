@@ -3,6 +3,7 @@
 use std::os::fd::{AsRawFd, RawFd};
 
 use netanvil_metrics::{HealthCounters, TcpTotals};
+use netanvil_topology::current_cpu;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
@@ -43,11 +44,10 @@ impl Observer {
         }
         let fd = socket.as_raw_fd();
         let counters = &self.config.counters;
+        let received_on = getsockopt::<i32>(fd, libc::SOL_SOCKET, libc::SO_INCOMING_CPU);
         // The CPU this thread is on, whichever core it was pinned to.
-        // SAFETY: the call takes no arguments and touches no memory of ours.
-        let worker_cpu = unsafe { libc::sched_getcpu() };
-        match getsockopt::<i32>(fd, libc::SOL_SOCKET, libc::SO_INCOMING_CPU) {
-            Ok(cpu) if worker_cpu >= 0 => counters.affinity.record(cpu, worker_cpu as usize),
+        match (received_on, current_cpu()) {
+            (Ok(cpu), Some(worker_cpu)) => counters.affinity.record(cpu, worker_cpu.0),
             _ => counters.affinity.record(-1, 0),
         }
         match getsockopt::<libc::tcp_info>(fd, libc::IPPROTO_TCP, libc::TCP_INFO) {

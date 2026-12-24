@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use netanvil_metrics::{
     AggregateMetrics, CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
 };
+use netanvil_topology::{pin_current_thread, CpuId};
 use netanvil_types::{
     EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, RateConfig, RequestExecutor,
     RequestScheduler, Result, SchedulerConfig, TestConfig,
@@ -21,8 +22,9 @@ use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::in_flight::InFlightLimit;
 use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
-use crate::isolation::{self, AffinityGuard, CoreLayout, CpuClaim};
+use crate::isolation::AffinityGuard;
 use crate::limits::Limits;
+use crate::placement::{self, CoreLayout, CpuClaim};
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::signal::{make_signal_source, HttpSignalPoller};
@@ -264,8 +266,8 @@ where
         // so that threads started by libraries stay off the hot cores.
         let _restore_affinity = AffinityGuard::save();
         if let Some(cpu) = plan.layout().coordinator {
-            if !isolation::pin_current_thread(cpu) {
-                tracing::debug!(cpu, "failed to pin coordinator");
+            if let Err(e) = pin_current_thread(cpu) {
+                tracing::debug!(%cpu, "failed to pin coordinator: {e}");
             }
         }
 
@@ -399,6 +401,12 @@ struct Plan {
     in_flight_limit: Option<usize>,
 }
 
+impl Drop for Plan {
+    fn drop(&mut self) {
+        self.cpus.test_ended();
+    }
+}
+
 impl Plan {
     fn new(config: &TestConfig, rate_can_be_overridden: bool) -> Result<Self> {
         let control_interval = config.control_interval.max(MIN_CONTROL_INTERVAL);
@@ -410,9 +418,9 @@ impl Plan {
         }
         warn_if_too_short_for_adaptive(config, control_interval);
 
-        let num_workers = isolation::worker_count(config.num_cores);
-        let cpus = Arc::new(CpuClaim::new(num_workers));
-        tracing::info!(layout = ?cpus.layout(), "thread pinning layout");
+        let num_workers = placement::worker_count(config.num_cores);
+        let cpus = Arc::new(CpuClaim::new(num_workers)?);
+        tracing::info!("{}", cpus.describe());
 
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
         let in_flight_limit = config.connections.max_in_flight_per_core.resolve(
@@ -633,12 +641,13 @@ where
     Ok((handles, links))
 }
 
-fn prepare_worker_thread(core_id: usize, cpu: Option<usize>) {
+fn prepare_worker_thread(core_id: usize, cpu: Option<CpuId>) {
     match cpu {
-        Some(cpu) if !isolation::pin_current_thread(cpu) => {
-            tracing::warn!(core_id, cpu, "failed to pin I/O worker");
+        Some(cpu) => {
+            if let Err(e) = pin_current_thread(cpu) {
+                tracing::warn!(core_id, %cpu, "failed to pin I/O worker: {e}");
+            }
         }
-        Some(_) => {}
         None => tracing::warn!(core_id, "not enough free CPUs, not pinning I/O worker"),
     }
 
@@ -845,10 +854,10 @@ fn spawn_timer(
     Ok((handle, start_tx))
 }
 
-fn prepare_timer_thread(cpu: Option<usize>) {
+fn prepare_timer_thread(cpu: Option<CpuId>) {
     if let Some(cpu) = cpu {
-        if !isolation::pin_current_thread(cpu) {
-            tracing::warn!(cpu, "failed to pin timer thread");
+        if let Err(e) = pin_current_thread(cpu) {
+            tracing::warn!(%cpu, "failed to pin timer thread: {e}");
         }
     }
 

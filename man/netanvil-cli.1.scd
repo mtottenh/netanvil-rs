@@ -169,14 +169,15 @@ mentioned. *netanvil-cli* never changes any of these settings.
 	for them. This is only measured with *--health-sample-rate*. Use aRFS
 	(*ethtool -K DEV ntuple on*) or RFS (_net.core.rps_sock_flow_entries_).
 
-Two more things can matter, but are not checked:
-
-*NUMA domains*
-	A server with several sockets has several. Linux calls them nodes, and
-	the one of the network card is in
+	Workers can be in another NUMA domain than the network card, so that all
+	packets have to cross between them. A server with several sockets has
+	several domains. Linux calls them nodes, and the one of the card is in
 	_/sys/class/net/DEV/device/numa_node_. If it has enough cores for all
 	workers and two more, start the test there with
-	*numactl -N N -m N*, where _N_ is its number.
+	*numactl -N N -m N*, where _N_ is its number, or use its CPUs in
+	*--cpu-layout*.
+
+One more thing can matter, but is not checked:
 
 *Idle CPUs*
 	A CPU that sleeps deeply between two requests takes up to some hundred

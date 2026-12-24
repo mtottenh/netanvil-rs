@@ -123,6 +123,7 @@ The following rate-mode flags are documented in full in
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
+	_0_ is the same as _auto_.
 	Requests beyond the limit are not sent. They count as failed and as slow
 	for *--require*, as earlier requests had no answer in time.
 	_auto_ allows for as many as the rate and *--timeout* can produce, between

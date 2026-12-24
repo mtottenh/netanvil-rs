@@ -916,8 +916,12 @@ fn stopped_during_a_call(
 ) -> (u32, u64, u64) {
     let (control_tx, control_rx) = flume::unbounded();
     let (metrics_tx, metrics_rx) = flume::unbounded();
-    let requests = queued(requests);
-    let mut config = common::worker_config(requests, metrics_tx, 0, Duration::from_secs(60));
+    // The channel stays open: only the message says that there are no more.
+    let (fire_tx, fire_rx) = flume::unbounded();
+    for _ in 0..requests {
+        fire_tx.send(due_now()).unwrap();
+    }
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
     config.control_rx = control_rx;
     config.drain_timeout = drain_timeout;
     let calls = Rc::new(std::cell::Cell::new(0));

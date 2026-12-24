@@ -15,7 +15,7 @@ use netanvil_types::{
 };
 
 use crate::access::{self, Certificates};
-use crate::commands::signals::Interrupts;
+use crate::commands::signals::{Interrupts, Nth};
 use crate::cpu_args::CpuArgs;
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
@@ -29,7 +29,10 @@ pub fn run(
 ) -> Result<ExitCode, Failure> {
     let (config, api) = check(spec, api_port, certs)?;
     cpus.apply(config.num_cores).map_err(Failure::usage)?;
-    let interrupts = Interrupts::start(output.format)?;
+    let interrupts = Interrupts::start(
+        output.format,
+        "interrupted; the test ended at once, without a result",
+    )?;
     describe(&config);
 
     let criteria = config.criteria.clone();
@@ -56,11 +59,13 @@ pub fn run(
             (hooks, commands)
         }
     };
-    let ending = state.clone();
-    interrupts.test_starts(move || {
-        ending.set_ending();
+    interrupts.test_starts(move |nth| {
         // Nobody receives it if the test has just ended.
-        let _ = commands.send(WorkerCommand::Stop);
+        let _ = commands.send(match nth {
+            Nth::First => WorkerCommand::Stop,
+            Nth::Second => WorkerCommand::StopNow,
+        });
+        true
     });
     let progress = Rc::new(RefCell::new(Progress::new()));
     let shown = progress.clone();
@@ -80,10 +85,13 @@ pub fn run(
     })?;
     let verdict = result.judge(&criteria);
     let error = result.incomplete.clone().map(anyhow::Error::msg);
-    let error = error.map(|e| match was_stopped {
-        true => e.context(by_signal),
-        false => e,
-    });
+    let error = match was_stopped {
+        true => Some(match error {
+            Some(error) => error.context(by_signal),
+            None => anyhow::anyhow!(by_signal),
+        }),
+        false => error,
+    };
     output::finish(&result, &verdict, error, output.format)
 }
 

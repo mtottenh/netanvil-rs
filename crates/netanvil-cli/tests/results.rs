@@ -37,6 +37,7 @@ fn cli(args: &str) -> Command {
 }
 
 struct Ended {
+    /// As a shell sees it: 130 and 143 for SIGINT and SIGTERM.
     code: i32,
     stdout: String,
     stderr: String,
@@ -45,7 +46,10 @@ struct Ended {
 impl Ended {
     fn new(output: Output) -> Self {
         Self {
-            code: output.status.code().unwrap(),
+            code: output.status.code().unwrap_or_else(|| {
+                use std::os::unix::process::ExitStatusExt;
+                128 + output.status.signal().unwrap()
+            }),
             stdout: String::from_utf8(output.stdout).unwrap(),
             stderr: String::from_utf8(output.stderr).unwrap(),
         }
@@ -654,7 +658,7 @@ fn a_stop_just_after_the_end_does_not_change_the_result() {
 /// Ends a leader with `signal` once its test runs. Returns how it ended and the
 /// address of its agent.
 fn interrupt_leader(target: SocketAddr, signals: usize, signal: libc::c_int) -> (Ended, String) {
-    let moments = [" RPS target | ", "stopping the agents"];
+    let moments = [" RPS target | ", "stopping the test"];
     interrupt_leader_at(moments, 0, target, signals, signal, "1m")
 }
 
@@ -680,7 +684,19 @@ fn interrupt_leader_at(
 
 /// Sends `signal` to a command `millis` after each of `moments` appears in its log,
 /// and waits for its end.
-fn interrupt(mut command: Command, moments: &[&str], millis: u64, signal: libc::c_int) -> Ended {
+fn interrupt(command: Command, moments: &[&str], millis: u64, signal: libc::c_int) -> Ended {
+    interrupt_after(command, moments, millis, signal, || ())
+}
+
+/// Calls `before` when the first moment has come.
+fn interrupt_after(
+    mut command: Command,
+    moments: &[&str],
+    millis: u64,
+    signal: libc::c_int,
+    before: impl FnOnce(),
+) -> Ended {
+    let mut before = Some(before);
     use std::io::{BufRead, BufReader};
     let mut child = command
         .stdout(Stdio::piped())
@@ -692,6 +708,9 @@ fn interrupt(mut command: Command, moments: &[&str], millis: u64, signal: libc::
     for expected in moments {
         let line = log.find(|line| line.as_ref().unwrap().contains(expected));
         seen += &line.expect("the command ended too early").unwrap();
+        if let Some(before) = before.take() {
+            before();
+        }
         std::thread::sleep(std::time::Duration::from_millis(millis));
         let pid = child.id().try_into().unwrap();
         // SAFETY: it is a child that nobody has waited for yet.
@@ -725,67 +744,154 @@ fn a_test_that_is_interrupted_has_a_result() {
     ] {
         let server = recording::http();
         let ended = interrupt(long_test(server.addr, options), is_running, 0, signal);
-        assert_eq!(ended.code, 1, "{options}: {}", ended.stderr);
+        // A shell has to see the signal, or it goes on with a loop.
+        assert_eq!(ended.code, 128 + signal, "{options}: {}", ended.stderr);
         let result = ended.json();
         let error = result["error"].as_str().unwrap();
         assert!(error.contains("stopped by a signal"), "{error}");
         assert_eq!(result["verdict"]["passed"], false);
-        assert_eq!(result["abandoned_requests"], 0, "{result}");
         // Signals cannot raise the rate, so they do not raise this limit.
         // 50 per second, for at most 30 seconds each.
         let capacity = if options.contains("api") { 4096 } else { 1500 };
         assert_eq!(result["saturation"]["in_flight_capacity"], capacity);
-        let sent = server.requests().len();
+        let sent = server.requests().len() as u64;
         assert!(sent > 0);
+        let finished = result["total_requests"].as_u64().unwrap();
         if options.contains("warmup") {
-            assert_eq!(result["total_requests"], 0);
-        } else {
-            assert_eq!(result["total_requests"], sent);
+            assert_eq!(finished, 0);
+            continue;
         }
+        // The answers to everything that was sent have been awaited. What a worker
+        // would start late after the stop is abandoned, as happens on a busy
+        // machine. So nothing that was due is missing.
+        assert_eq!(finished, sent);
+        let abandoned = result["abandoned_requests"].as_u64().unwrap();
+        let due = (result["duration"].as_f64().unwrap() * 50.0) as u64;
+        assert!(finished + abandoned >= due, "{due} due, {result}");
     }
 }
 
+/// Otherwise, Ctrl-C would only skip one of them.
 #[test]
-fn a_second_signal_ends_a_test_at_once() {
+fn an_interrupted_command_ends_the_loop_of_a_shell() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    let _alone = alone();
+    // The second one is for tests whose load has ended.
+    for (delay, duration, moment, is_leader) in [
+        (0, "1m", "coordinator tick", false),
+        (2, "1s", "waiting for outstanding requests", false),
+        (0, "1m", " RPS target | ", true),
+    ] {
+        let server = recording::http_after(delay * SECOND);
+        let command = match is_leader {
+            true => format!("leader --workers {}", start_agent(None)),
+            false => "test".into(),
+        };
+        let script = format!(
+            "for i in 1 2 3; do echo run $i; $CLI {command} --url http://{}/ --rps 50 \
+             --duration {duration} --cores 1 --control-interval 1s >/dev/null; done; echo end",
+            server.addr
+        );
+        // Ctrl-C reaches all processes of the terminal, which are a group.
+        let mut shell = cli("");
+        let mut shell = Command::new("bash")
+            .args(["-c", &script])
+            .envs(shell.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .env("CLI", shell.get_program())
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(shell.stderr.take().unwrap()).lines();
+        assert!(log.any(|line| line.unwrap().contains(moment)));
+        let log = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
+        let group: libc::pid_t = shell.id().try_into().unwrap();
+        // SAFETY: nobody has waited for the shell yet, so the group is there.
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+        let ended = Ended::new(shell.wait_with_output().unwrap());
+        assert_eq!(ended.stdout, "run 1\n", "{}", log.join().unwrap());
+        assert_eq!(ended.code, 130);
+    }
+}
+
+/// Like a second `POST /stop`. A runner may send two signals in a row, and still wants
+/// to know what was measured.
+#[test]
+fn a_second_signal_ends_the_wait_for_the_last_requests() {
     let _alone = alone();
     let start = std::time::Instant::now();
-    // Accepts connections, but never answers.
-    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    let test = long_test(
-        silent.local_addr().unwrap(),
-        "--timeout 1h --drain-timeout 1h",
-    );
+    let server = server_that_stops_answering(10);
+    let options = "--timeout 1h --drain-timeout 1h";
     let moments = ["coordinator tick", "stopping the test"];
-    let ended = interrupt(test, &moments, 0, libc::SIGINT);
-    assert_eq!(ended.code, 1, "{}", ended.stderr);
-    let error = ended.json()["error"].to_string();
-    assert!(error.contains("without a result"), "{error}");
+    let ended = interrupt(long_test(server, options), &moments, 0, libc::SIGINT);
+    assert_eq!(ended.code, 130, "{}", ended.stderr);
+    let result = ended.json();
+    let error = result["error"].to_string();
+    assert!(error.contains("stopped by a signal"), "{error}");
+    assert_eq!(result["total_requests"], 10, "{result}");
+    assert!(result["abandoned_requests"].as_u64().unwrap() > 0);
     assert!(start.elapsed() < 30 * SECOND);
 }
 
-/// Then it cuts nothing off.
+/// A call of a plugin cannot be interrupted before its time limit.
+#[test]
+fn a_test_that_does_not_end_after_two_signals_is_left() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let stuck = dir.path().join("stuck.lua");
+    let script = format!(
+        "local n = 0 function generate(ctx) n = n + 1 while n > 60 do end
+         return {{ url = 'http://{}/' }} end",
+        server.addr
+    );
+    std::fs::write(&stuck, script).unwrap();
+    let options = format!("--plugin-call-timeout 10s --plugin {}", stuck.display());
+    let moments = ["coordinator tick", "stopping the test", "not waiting"];
+    // The plugin is stuck by the time of the signals.
+    for signals in [2, 3] {
+        let test = long_test(server.addr, &options);
+        let start = std::time::Instant::now();
+        let ended = interrupt(test, &moments[..signals], 500, libc::SIGTERM);
+        assert_eq!(ended.code, 143, "{}", ended.stderr);
+        let error = ended.json()["error"].to_string();
+        assert!(error.contains("without a result"), "{error}");
+        let took = start.elapsed();
+        assert!(took < 9 * SECOND, "{took:?}");
+    }
+}
+
+/// The first signal then cuts nothing off.
 #[test]
 fn a_signal_does_not_change_the_result_of_a_test_whose_load_has_ended() {
     let _alone = alone();
     let server = recording::http_after(3 * SECOND);
-    let test = || {
-        cli(&format!(
-            "test --url http://{}/ --rps 50 --duration 1s --cores 1 --output json",
-            server.addr
-        ))
-    };
     let moments = ["waiting for outstanding requests", "the test is over"];
-    let ended = interrupt(test(), &moments[..1], 100, libc::SIGINT);
-    assert_eq!(ended.code, 0, "{}", ended.stderr);
-    let result = ended.json();
-    assert!(result["error"].is_null(), "{result}");
-    assert_eq!(result["abandoned_requests"], 0);
-    assert_eq!(result["total_requests"], server.requests().len());
+    for api in ["", "--api-port 0"] {
+        let test = || {
+            cli(&format!(
+                "test --url http://{}/ --rps 50 --duration 1s --cores 1 --output json {api}",
+                server.addr
+            ))
+        };
+        let before = server.requests().len();
+        let ended = interrupt(test(), &moments[..1], 100, libc::SIGINT);
+        assert_eq!(ended.code, 130, "{}", ended.stderr);
+        let result = ended.json();
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(result["verdict"]["passed"], true, "{result}");
+        assert_eq!(result["abandoned_requests"], 0);
+        let sent = server.requests().len() - before;
+        assert_eq!(result["total_requests"], sent);
 
-    let ended = interrupt(test(), &moments, 100, libc::SIGTERM);
-    assert_eq!(ended.code, 1, "{}", ended.stderr);
-    let error = ended.json()["error"].to_string();
-    assert!(error.contains("without a result"), "{error}");
+        let ended = interrupt(test(), &moments, 100, libc::SIGTERM);
+        assert_eq!(ended.code, 143, "{}", ended.stderr);
+        let result = ended.json();
+        assert_eq!(result["error"], "the test was stopped by a signal");
+        assert!(result["abandoned_requests"].as_u64().unwrap() > 0);
+    }
 }
 
 #[test]
@@ -802,7 +908,7 @@ fn a_test_can_be_interrupted_before_it_starts() {
     let test = long_test(server.addr, &options);
     let ended = interrupt(test, &["preparing test"], 500, libc::SIGINT);
     assert!(start.elapsed() < 30 * SECOND);
-    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert_eq!(ended.code, 130, "{}", ended.stderr);
     let expected = "the test was stopped by a signal before it started";
     assert_eq!(ended.json()["error"], expected);
 
@@ -810,9 +916,101 @@ fn a_test_can_be_interrupted_before_it_starts() {
     for millis in [0, 5, 10, 20, 40] {
         let test = long_test(server.addr, "");
         let ended = interrupt(test, &["preparing test"], millis, libc::SIGINT);
-        assert_eq!(ended.code, 1, "{}", ended.stderr);
+        assert_eq!(ended.code, 130, "{}", ended.stderr);
         let error = ended.json()["error"].to_string();
         assert!(error.contains("stopped by a signal"), "{error}");
+    }
+}
+
+/// Whoever controls the test learns that it takes no more changes.
+#[test]
+fn the_control_api_says_that_a_test_was_interrupted() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let options = "--api-port 0 --timeout 1h --drain-timeout 1h";
+    let mut test = long_test(silent.local_addr().unwrap(), options);
+    let child = test.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+    let mut child = KilledOnPanic(child.unwrap());
+    let mut log = BufReader::new(child.0.stderr.take().unwrap()).lines();
+    let api = url_of_api(&mut log);
+    let mut wait_for = |text| assert!(log.any(|line| line.unwrap().contains(text)));
+    wait_for("coordinator tick");
+    let pid = child.0.id().try_into().unwrap();
+    // SAFETY: it is a child that nobody has waited for yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    wait_for("test completed, waiting");
+    let log = std::thread::spawn(move || log.map_while(Result::ok).count());
+    let client = https(&machine().dir().files(Kind::Operator));
+    let status = client.get(format!("{api}/status")).send().unwrap();
+    let status: Value = status.json().unwrap();
+    assert_eq!(status["state"], "draining", "{status}");
+    child.0.kill().unwrap();
+    log.join().unwrap();
+}
+
+/// Such as a pager that nobody scrolls. A signal has to reach the test although all of
+/// its threads may want to log something.
+#[test]
+fn signals_end_a_command_whose_log_nobody_reads() {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _alone = alone();
+    let server = server_that_stops_answering(10);
+    let agent = start_agent(None);
+    let test = format!(
+        "--url http://{server}/ --rps 50 --duration 1m --cores 1 --control-interval 1s \
+         --timeout 1h --drain-timeout 1h --output json"
+    );
+    for (args, moment) in [
+        (format!("test {test}"), "coordinator tick"),
+        (format!("leader --workers {agent} {test}"), " RPS target | "),
+    ] {
+        let mut command = cli(&args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = KilledOnPanic(command.spawn().unwrap());
+        let stderr = child.0.stderr.take().unwrap();
+        // SAFETY: `stderr` is open. The smallest pipe has a page.
+        let capacity = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        assert_eq!(capacity, 4096);
+        // Somebody reads it until the test runs. From then on, the pipe is full, and a
+        // second later, somebody wants to write to it.
+        let mut log = BufReader::new(stderr).lines();
+        assert!(log.any(|line| line.unwrap().contains(moment)));
+        let mut pipe = std::fs::File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/{}/fd/2", child.0.id()))
+            .unwrap();
+        while pipe.write(b"\n").is_ok() {}
+        std::thread::sleep(2 * SECOND);
+        for _ in 0..2 {
+            assert!(child.0.try_wait().unwrap().is_none(), "{args}");
+            let pid = child.0.id().try_into().unwrap();
+            // SAFETY: it is a child that nobody has waited for yet.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            std::thread::sleep(SECOND / 2);
+        }
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < 5 * SECOND, "{args}");
+            std::thread::sleep(SECOND / 50);
+        };
+        drop(log);
+        let mut stdout = Vec::new();
+        let mut pipe = child.0.stdout.take().unwrap();
+        pipe.read_to_end(&mut stdout).unwrap();
+        let ended = Ended::new(Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        });
+        assert_eq!(ended.code, 143, "{args}");
+        assert!(!ended.json()["error"].is_null(), "{args}");
     }
 }
 
@@ -831,7 +1029,7 @@ fn a_leader_that_is_interrupted_stops_its_agents_and_has_a_result() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let (ended, agent) = interrupt_leader(server.addr, 1, signal);
         assert_eq!(state_of(&agent), "Idle");
-        assert_eq!(ended.code, 1, "{}", ended.stderr);
+        assert_eq!(ended.code, 128 + signal, "{}", ended.stderr);
         let result = ended.json();
         assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
         assert_eq!(result["error"], "the test was stopped by a signal");
@@ -848,16 +1046,18 @@ fn a_signal_after_the_end_of_the_load_does_not_change_the_result() {
     let interrupt =
         |signals| interrupt_leader_at(moments, 0, server.addr, signals, libc::SIGINT, "2s");
     let (ended, _) = interrupt(1);
-    assert_eq!(ended.code, 0, "{}", ended.stderr);
+    assert_eq!(ended.code, 130, "{}", ended.stderr);
     let result = ended.json();
     assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["verdict"]["passed"], true, "{result}");
     assert_eq!(result["abandoned_requests"], 0);
     assert_eq!(result["total_requests"], server.requests().len());
 
     let (ended, _) = interrupt(2);
-    assert_eq!(ended.code, 1, "{}", ended.stderr);
-    let error = ended.json()["error"].to_string();
-    assert!(error.contains("interrupted"), "{error}");
+    assert_eq!(ended.code, 130, "{}", ended.stderr);
+    let result = ended.json();
+    assert_eq!(result["error"], "the test was stopped by a signal");
+    assert!(result["abandoned_requests"].as_u64().unwrap() > 0);
 }
 
 /// The agents then say that the test was stopped, which the leader has done.
@@ -870,26 +1070,66 @@ fn stopping_a_test_before_it_starts_is_not_a_failure_of_the_agents() {
         let moments = ["found agent at", ""];
         let (ended, agent) =
             interrupt_leader_at(moments, millis, server.addr, 1, libc::SIGINT, "1m");
-        assert_eq!(ended.code, 1, "{}", ended.stderr);
+        assert_eq!(ended.code, 130, "{}", ended.stderr);
         assert_eq!(ended.json()["error"], "the test was stopped by a signal");
         assert_eq!(state_of(&agent), "Idle");
     }
 }
 
-/// The agent waits for an answer that does not come. Who is not interested in
-/// the result does not have to wait for that.
+/// The agent waits for an answer that does not come.
 #[test]
-fn a_second_signal_ends_the_leader_at_once() {
+fn a_second_signal_ends_the_wait_of_the_agents() {
     let _alone = alone();
     let start = std::time::Instant::now();
     let server = server_that_stops_answering(10);
     let (ended, agent) = interrupt_leader(server, 2, libc::SIGINT);
-    assert_eq!(ended.code, 1, "{}", ended.stderr);
-    let error = ended.json()["error"].to_string();
-    assert!(error.contains("agents may still be busy"), "{error}");
-    assert_eq!(state_of(&agent), "Running");
+    assert_eq!(ended.code, 130, "{}", ended.stderr);
+    let result = ended.json();
+    assert_eq!(result["error"], "the test was stopped by a signal");
+    assert_eq!(result["total_requests"], 10, "{result}");
+    assert!(result["abandoned_requests"].as_u64().unwrap() > 0);
+    assert_eq!(state_of(&agent), "Idle");
     // The wait at the end is 10 seconds.
     assert!(start.elapsed() < std::time::Duration::from_secs(9));
+}
+
+/// It would wait for the result of that agent.
+#[test]
+fn a_leader_whose_agent_is_stuck_is_left_after_two_signals() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    let server = recording::http();
+    let mut command = cli("agent --listen 127.0.0.1:0 --cores 1");
+    let command = command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut agent = KilledOnPanic(command.spawn().unwrap());
+    let mut log = BufReader::new(agent.0.stderr.take().unwrap()).lines();
+    let line = log.find_map(|line| {
+        let line = line.unwrap();
+        let (_, addr) = line.split_once("agent listening addr=")?;
+        Some(addr.trim().to_owned())
+    });
+    let addr = line.unwrap();
+    let _log = std::thread::spawn(move || log.map_while(Result::ok).count());
+    let temporary = tempfile::tempdir().unwrap();
+    let command = cli(&format!(
+        "leader --workers {addr} --url http://{}/ --rps 50 --duration 1m --cores 1 \
+         --output json",
+        server.addr
+    ));
+    let pid = agent.0.id().try_into().unwrap();
+    let (moments, before) = (
+        [" RPS target | ", "stopping the test"],
+        // SAFETY: it is a child that nobody has waited for yet.
+        move || assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0),
+    );
+    let mut command = command;
+    command.env("TMPDIR", temporary.path());
+    let ended = interrupt_after(command, &moments, 0, libc::SIGTERM, before);
+    assert_eq!(ended.code, 143, "{}", ended.stderr);
+    let error = ended.json()["error"].to_string();
+    assert!(error.contains("agents may still be busy"), "{error}");
+    let left: Vec<_> = temporary.path().read_dir().unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// Whoever ends the daemon wants the agents to be free and nothing to be lost.
@@ -1052,30 +1292,31 @@ fn end_daemon(
     (ended, agent)
 }
 
-/// A reader that has stopped reading, such as a pager, must not keep the leader
+/// A reader that has stopped reading, such as a pager, must not keep the command
 /// alive.
 #[test]
-fn a_signal_ends_a_leader_that_cannot_write_its_result() {
+fn a_signal_ends_a_command_that_cannot_write_its_result() {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::ExitStatusExt;
     let _alone = alone();
     let server = recording::http();
     // They are in the result, which has to be larger than the pipe.
     let criteria = (0..50).flat_map(|i| ["--require".into(), format!("rps > {i}")]);
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        let agent = start_agent(None);
+    let [test, leader] = both_ways(&server, "--output json");
+    for (signal, args) in [
+        (libc::SIGINT, &test),
+        (libc::SIGTERM, &test),
+        (libc::SIGINT, &leader),
+        (libc::SIGTERM, &leader),
+    ] {
         let temporary = tempfile::tempdir().unwrap();
-        let mut child = cli(&format!(
-            "leader --workers {agent} --url http://{}/ --rps 50 --duration 1s --cores 1 \
-             --output json",
-            server.addr
-        ))
-        .env("TMPDIR", temporary.path())
-        .args(criteria.clone())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        let mut child = cli(args)
+            .env("TMPDIR", temporary.path())
+            .args(criteria.clone())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         let stdout = child.stdout.take().unwrap();
         let fd = stdout.as_raw_fd();
         // SAFETY: `stdout` is open. The smallest pipe has a page.
@@ -1113,7 +1354,7 @@ fn a_signal_ends_a_leader_that_cannot_write_its_result() {
             child.wait().unwrap();
         }
         drop(stdout);
-        let ended = ended.expect("the leader ignored the signal");
+        let ended = ended.expect("the command ignored the signal");
         assert_eq!(ended.signal(), Some(signal), "{ended}");
         // It had no chance to remove anything at that point.
         let left: Vec<_> = temporary.path().read_dir().unwrap().collect();
@@ -1143,7 +1384,7 @@ fn an_interrupted_leader_mentions_the_signal_and_the_agent_that_did_not_answer()
     // SAFETY: it is a child that nobody has waited for yet.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
     let ended = Ended::new(child.wait_with_output().unwrap());
-    assert_eq!(ended.code, 1, "{:?}", log.join().unwrap());
+    assert_eq!(ended.code, 130, "{:?}", log.join().unwrap());
     let error = ended.json()["error"].to_string();
     assert!(error.contains("stopped by a signal"), "{error}");
     assert!(error.contains(&addr.to_string()), "{error}");

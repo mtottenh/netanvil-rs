@@ -90,13 +90,20 @@ the measurements it has:
 	MACHINE*. With *leader*, each of the _nodes_ has those of its machine.
 	Missing if there are none.
 
-Both commands stop the load and write the result when they are interrupted for the
-first time, with Ctrl-C or SIGTERM. The second time, they end at once with only an
-_error_, and so they do if the test has not started yet. A signal while they write the
-result ends them without another word. If the load has already ended by itself, the
-first signal cuts nothing off: they say that they are waiting for the last requests,
-and the result and the exit status are those of a test that was not interrupted. The
-second one ends the wait.
+Both commands stop the load, wait for the requests in flight and write the result when
+they are interrupted with Ctrl-C or SIGTERM. The second time, they do not wait for these
+requests any longer, but still write the result. The third time, or if they have not
+ended 2 seconds after the second one, they end at once with only an _error_, and so
+they do if the test has not started yet. A signal while they write the result ends
+them without another word.
+
+If the load has already ended by itself, the first signal cuts nothing off: they say
+that they are waiting for the last requests, and the result is that of a test that was
+not interrupted.
+
+Whoever sends SIGTERM and kills the process some time later, such as a CI runner or
+*docker stop* after 10 seconds, only gets a result if the test ends before that. Give a
+shorter *--drain-timeout* then.
 
 # EXIT STATUS
 
@@ -121,6 +128,12 @@ second one ends the wait.
 *3*
 	The test was completed, but did not meet a criterion of *--require*, or not
 	a single request succeeded.
+
+*130*, *143*
+	*test* or *leader* was interrupted by Ctrl-C (SIGINT) or SIGTERM. That is what
+	a shell makes of a command that was ended by a signal, which these commands
+	do to themselves after they have written the result. So Ctrl-C also ends a
+	script or a loop that runs them, whatever the result is.
 
 # LIMITS OF THE MACHINE
 

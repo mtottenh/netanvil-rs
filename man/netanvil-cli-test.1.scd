@@ -277,11 +277,12 @@ protocol than that of the target, unless it is given with its default value.
 # SIGNALS
 
 When it is interrupted with Ctrl-C or SIGTERM, *test* sends no more requests, waits
-for outstanding ones until *--drain-timeout*, prints the result and exits with
-status 1. If the load has already ended by itself, it only goes on waiting, and the
-result is as if it had not been interrupted. A second time, it exits at once with
-status 1 and without a result. It also does so the first time if it has not started
-to send requests yet.
+for outstanding ones until *--drain-timeout* and prints the result. If the load has
+already ended by itself, it only goes on waiting, and the result is as if it had not
+been interrupted. A second time, it stops waiting and prints the result. A third time,
+or 2 seconds after the second one, it exits at once and without a result. It also does
+so the first time if it has not started to send requests yet. A shell sees status 130 or
+143, see *netanvil-cli*(1).
 
 # EXIT STATUS
 

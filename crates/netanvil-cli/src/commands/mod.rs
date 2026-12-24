@@ -2,7 +2,7 @@ pub mod agent;
 pub mod certs;
 pub mod leader;
 pub mod leader_server;
-mod signals;
+pub mod signals;
 pub mod test;
 
 use anyhow::Context;

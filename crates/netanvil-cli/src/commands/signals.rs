@@ -1,16 +1,41 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::Context;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
-use crate::output::{self, OutputFormat};
+use crate::output::{note, OutputFormat};
+use crate::stderr;
+
+/// How long a test may take to end after the second signal.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// How long the last words may take. Nobody may be reading them.
+const LAST_WORDS: Duration = Duration::from_millis(500);
+
+/// The first signal that arrived since this program handles them, or 0.
+static RECEIVED: AtomicI32 = AtomicI32::new(0);
 
 /// What asks this program to end: Ctrl-C and `kill`.
 pub struct Signals([Signal; 2]);
 
 impl Signals {
+    /// To be called once.
     pub fn new() -> anyhow::Result<Self> {
-        let of = |kind| signal(kind).context("cannot wait for signals");
+        const FAILED: &str = "cannot wait for signals";
+        stderr::prepare().context(FAILED)?;
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let note = move || {
+                let (first, other) = (Ordering::SeqCst, Ordering::SeqCst);
+                let _ = RECEIVED.compare_exchange(0, signal, first, other);
+                stderr::hurry();
+            };
+            // SAFETY: a handler may use atomic numbers and `hurry`.
+            unsafe { signal_hook_registry::register(signal, note) }.context(FAILED)?;
+        }
+        let of = |kind| signal(kind).context(FAILED);
         Ok(Self([
             of(SignalKind::interrupt())?,
             of(SignalKind::terminate())?,
@@ -24,14 +49,10 @@ impl Signals {
             _ = terminate.recv() => {},
         }
     }
-
-    /// Lets signals end this program again. Tokio keeps its handlers for good,
-    /// so without this, nobody could interrupt a write that blocks.
-    pub fn stop(self) {
-        default_actions();
-    }
 }
 
+/// Lets signals end this program again. Handlers stay for good otherwise, so
+/// nobody could interrupt a write that blocks.
 fn default_actions() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: the default action runs no code of this program. Tokio
@@ -40,36 +61,65 @@ fn default_actions() {
     }
 }
 
-/// Lets signals end a local test the way they end that of a leader: the first one
-/// stops the load, so that there is a result, and the second one does not wait for
-/// that. It needs no help from the thread that runs the test, which may be busy
-/// with loading a plugin.
-pub struct Interrupts(Arc<Mutex<Interruptible>>);
-
-struct Interruptible {
-    phase: Phase,
-    /// The test was stopped by a signal, and not only made to wait less.
-    was_stopped: bool,
+/// If a signal has arrived, end this program the way it would have done without a
+/// handler. A shell only leaves a loop of commands if it sees that Ctrl-C has ended
+/// one of them. To be called when everything is written.
+pub fn end_if_interrupted() {
+    let signal = RECEIVED.load(Ordering::SeqCst);
+    if signal != 0 {
+        die_of(signal);
+    }
 }
 
-enum Phase {
-    /// No request was sent, so there is nothing to wait for.
-    Loading,
-    /// The function stops the load.
-    Running(Box<dyn Fn() + Send>),
+fn die_of(signal: libc::c_int) -> ! {
+    default_actions();
+    // SAFETY: both are always safe to call. An ordinary exit would take apart what
+    // other threads are still using.
+    unsafe {
+        libc::raise(signal);
+        // The first process of a container ignores it. This is what a shell makes
+        // of the signal.
+        libc::_exit(128 + signal)
+    }
+}
+
+/// How signals end the commands that run one test. The first one stops the load, so
+/// that there is a result, and the second one ends the wait for the requests in
+/// flight. If there is no end soon after that, or with a third one, the program is
+/// left without a result.
+///
+/// It needs no help from the threads that run the test, which may be busy with
+/// loading a plugin.
+pub struct Interrupts(Arc<Mutex<Interruptible>>);
+
+/// Ends the load, and the second time the wait as well. Returns whether that cuts
+/// something off.
+type Stop = Box<dyn Fn(Nth) -> bool + Send>;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Nth {
+    First,
+    Second,
+}
+
+#[derive(Default)]
+struct Interruptible {
+    /// Until this is there, nothing was sent, so there is nothing to wait for.
+    stop: Option<Stop>,
     /// Only requests in flight are missing.
-    Draining,
-    /// The result is known. Nothing may be written to stdout any more but that.
-    Over,
+    is_draining: bool,
+    /// A signal has cut something off.
+    was_stopped: bool,
+    /// The result is known. Nothing else may be written to stdout any more.
+    is_over: bool,
+    temporary: Option<PathBuf>,
 }
 
 impl Interrupts {
-    /// Handle signals from now on.
-    pub fn start(output: OutputFormat) -> anyhow::Result<Self> {
-        let shared = Arc::new(Mutex::new(Interruptible {
-            phase: Phase::Loading,
-            was_stopped: false,
-        }));
+    /// Handle signals from now on. `last_words` are for the case that the test is
+    /// left without a result.
+    pub fn start(output: OutputFormat, last_words: &'static str) -> anyhow::Result<Self> {
+        let shared = Arc::<Mutex<Interruptible>>::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -81,39 +131,47 @@ impl Interrupts {
             .spawn(move || {
                 runtime.block_on(async {
                     signals.next().await;
-                    interrupt(&test, output);
-                    signals.next().await;
-                    let test = lock(&test);
-                    if !matches!(test.phase, Phase::Over) {
-                        leave(
-                            "interrupted; the test ended at once, without a result",
-                            output,
-                        );
+                    if !interrupt(&test, Nth::First) {
+                        let error = "the test was stopped by a signal before it started";
+                        leave(&test, error, output);
                     }
+                    signals.next().await;
+                    interrupt(&test, Nth::Second);
+                    let _ = tokio::time::timeout(PATIENCE, signals.next()).await;
+                    leave(&test, last_words, output);
                 })
             })
             .context("cannot wait for signals")?;
         Ok(Self(shared))
     }
 
-    /// The test is about to run. `stop` stops its load.
-    pub fn test_starts(&self, stop: impl Fn() + Send + 'static) {
-        lock(&self.0).phase = Phase::Running(Box::new(stop));
+    /// A directory that is removed however this program ends, except by a signal
+    /// after [`end`](Self::end).
+    pub fn temporary_dir(&self) -> std::io::Result<tempfile::TempDir> {
+        // If the program is being left, this waits forever.
+        let mut test = lock(&self.0);
+        let dir = tempfile::tempdir()?;
+        test.temporary = Some(dir.path().into());
+        Ok(dir)
+    }
+
+    /// The test is about to run.
+    pub fn test_starts(&self, stop: impl Fn(Nth) -> bool + Send + 'static) {
+        lock(&self.0).stop = Some(Box::new(stop));
     }
 
     /// To be called when the test sends no more requests.
     pub fn on_drain(&self) -> impl FnOnce() + Send + 'static {
         let test = self.0.clone();
-        move || lock(&test).phase = Phase::Draining
+        move || lock(&test).is_draining = true
     }
 
     /// The test is over. From now on, signals end this program as usual, so that
     /// they can interrupt a write that blocks. Returns whether one has stopped the
     /// test.
     pub fn end(self) -> bool {
-        // If the program is being left, this waits forever.
         let mut test = lock(&self.0);
-        test.phase = Phase::Over;
+        test.is_over = true;
         default_actions();
         test.was_stopped
     }
@@ -123,32 +181,51 @@ fn lock(test: &Mutex<Interruptible>) -> MutexGuard<'_, Interruptible> {
     test.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The first signal.
-fn interrupt(test: &Mutex<Interruptible>, output: OutputFormat) {
+/// Returns `false` if there is no test yet.
+fn interrupt(test: &Mutex<Interruptible>, nth: Nth) -> bool {
     let mut test = lock(test);
-    match &test.phase {
-        Phase::Loading => leave("the test was stopped by a signal before it started", output),
-        Phase::Running(stop) => {
-            stop();
-            test.was_stopped = true;
-            tracing::warn!(
-                "stopping the test, waiting for its last requests; to leave at once without a \
-                 result, interrupt this again"
-            );
-        }
-        Phase::Draining => tracing::warn!(
-            "the test is over, waiting for its last requests; to leave at once without a \
-             result, interrupt this again"
-        ),
-        Phase::Over => {}
+    let test = &mut *test;
+    let Some(stop) = &test.stop else {
+        return false;
+    };
+    if test.is_over {
+        return true;
     }
+    let stops = stop(nth) && !test.is_draining || nth == Nth::Second;
+    test.was_stopped |= stops;
+    tracing::warn!(
+        "{}",
+        match (nth, stops) {
+            (Nth::Second, _) => "not waiting for the last requests any longer",
+            (Nth::First, true) =>
+                "stopping the test, waiting for its last requests; to end that, interrupt \
+                 this again",
+            (Nth::First, false) =>
+                "the test is over, waiting for its last requests; to end that, interrupt \
+                 this again",
+        }
+    );
+    true
 }
 
 /// End the program without the threads that run the test.
-fn leave(error: &str, output: OutputFormat) -> ! {
-    output::note(format_args!("Error: {error}\n"));
-    output.failure(error);
-    // SAFETY: always safe to call. Everything that was written is flushed. An
-    // ordinary exit would take apart what the other threads are still using.
-    unsafe { libc::_exit(1) }
+fn leave(test: &Mutex<Interruptible>, error: &'static str, output: OutputFormat) -> ! {
+    // Never released, so that nobody writes a result meanwhile.
+    let test = lock(test);
+    if !test.is_over {
+        if let Some(dir) = &test.temporary {
+            // Only temporary files are lost, or left behind.
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (done, is_done) = mpsc::channel();
+        let words = std::thread::Builder::new().spawn(move || {
+            note(format_args!("Error: {error}\n"));
+            output.failure(error);
+            let _ = done.send(());
+        });
+        if words.is_ok() {
+            let _ = is_done.recv_timeout(LAST_WORDS);
+        }
+    }
+    die_of(RECEIVED.load(Ordering::SeqCst))
 }

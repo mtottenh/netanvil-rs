@@ -1127,7 +1127,10 @@ This is also how long an agent goes on if its leader is gone: 10.5 seconds with 
 default interval, and after that it waits for outstanding requests until the drain
 timeout. A leader therefore does not leave at once when it is interrupted. It
 cancels the test, waits for the agents and prints the result, or stores it if it is
-a daemon. A second signal ends it without waiting, and the agents by their lease. A
+a daemon. A second signal ends the daemon without waiting, and the agents by their
+lease. `leader` first tells the agents not to wait for requests in flight any longer,
+and leaves 2 seconds later. Then it ends itself with the same signal, as `test` does,
+for the shell to see it. Nothing on that way waits for a reader of the log. A
 daemon that was killed also stops them when it is back, before its next test.
 
 **Changes of the rate.** A rate controller with a schedule says when its output

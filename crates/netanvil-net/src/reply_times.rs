@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
+use crate::probe::Probes;
+
 /// How long the next reply may take is judged by the latest ones, in two periods.
 /// A period ends after this many replies, or after this time if there are fewer.
 /// So what happened at the start does not count for the rest of the test.
@@ -58,6 +60,8 @@ pub struct ReplyTimes {
     unanswered: Cell<f64>,
     /// How many requests are still to be given more time because of a slow reply.
     samples: Cell<u32>,
+    /// What a request for a connection has to expect.
+    pub(crate) probes: Probes,
     dice: Dice,
 }
 
@@ -188,6 +192,16 @@ impl ReplyTimes {
     fn slowest_reply(&self) -> Duration {
         let [a, b] = &*self.slowest.borrow();
         a.longest.max(b.longest)
+    }
+
+    /// Whether the target has answered nothing for so long that nobody else can be
+    /// to blame for a request without a reply, however little time that had.
+    ///
+    /// Others had all of their `timeout` meanwhile. When the first of them times
+    /// out, a target that is just slow has been silent for that long too. So this
+    /// takes longer, and does not depend on which of both is noticed first.
+    pub(crate) fn is_dead(&self, timeout: Duration, now: Instant) -> bool {
+        self.silence(now) >= timeout.saturating_add(timeout / 2)
     }
 
     /// How long the target has answered nothing although it was sent requests.
@@ -416,7 +430,7 @@ mod tests {
                 replies.sent(sent);
                 match is_lost(*i) {
                     true => replies.not_answered(),
-                    false => _ = replies.answered(sent, now),
+                    false => replies.answered(sent, now),
                 }
                 replies.selects_sample(MARGIN * 10, now)
             };

@@ -521,6 +521,23 @@ fn summary_of(report: MetricsSnapshot) -> String {
     netanvil_core::Report::new(&result_of(report)).to_string()
 }
 
+/// Without them, the latencies look better the more requests get no answer.
+#[test]
+fn the_summary_says_how_many_requests_the_latencies_do_not_include() {
+    let mut report = snapshot(1000);
+    let not_included = |summary: &str| {
+        let line = summary.lines().find(|line| line.contains("not included:"));
+        line.map(|line| line.split_whitespace().nth(2).unwrap().to_string())
+    };
+    assert_eq!(not_included(&summary_of(report.clone())), None);
+    report.counts.errors = 40;
+    report.counts.client_errors = 30;
+    report.counts.unanswered = 25;
+    report.counts.in_flight_drops = 3;
+    let summary = summary_of(report);
+    assert_eq!(not_included(&summary).unwrap(), "28", "{summary}");
+}
+
 #[test]
 fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
     let mut withheld = snapshot(1000);

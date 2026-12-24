@@ -153,18 +153,18 @@ fn tcp_replies_may_be_large_unless_there_is_a_limit() {
         framing: framing.parse().unwrap(),
         ..Default::default()
     };
-    for framing in ["length-prefix:4", "delimiter"] {
+    for (framing, size) in [("length-prefix:4", 200_004), ("delimiter", 200_002)] {
         for plugin in [None, lua("{ payload = string.rep('x', 200000) }")] {
             let run = |options| {
                 let protocol = Some(ProtocolConfig::Tcp(options));
-                let mut config = config(&[target.clone()], protocol);
+                let mut config = config(std::slice::from_ref(&target), protocol);
                 config.plugin = plugin.clone();
                 run(config, Hooks::default()).unwrap()
             };
             let result = run(base(framing));
             assert_eq!(result.total_errors, 0, "{framing}: {:?}", result.counts);
             let received = result.total_bytes_received;
-            assert_eq!(received, result.total_requests * 200_000);
+            assert_eq!(received, result.total_requests * size);
             let limited = run(TcpProtocolConfig {
                 max_response_bytes: 199_999,
                 ..base(framing)

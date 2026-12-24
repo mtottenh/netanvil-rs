@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use compio::buf::BufResult;
 use netanvil_net::{
     classify_connect, classify_io, connect, invalid_request, Attempt, BufferCache, Checkout,
-    ConnectOptions, Lease, Message, Pool, PoolConfig, ReusePolicy, StreamReader, REPLY_STALLED,
+    ConnectOptions, Lease, Message, Metered, Pool, PoolConfig, ReusePolicy, StreamReader,
+    REPLY_STALLED,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
@@ -175,7 +176,7 @@ impl TcpExecutor {
         // Encoded first, so that a request that cannot be sent does not cost a
         // connection.
         let mut message = Message::new(self.write_buffers.take());
-        let payload_len = append_payload(&mut message, spec, agreement.rr_sizes, &self.searched)?;
+        append_payload(&mut message, spec, agreement.rr_sizes, &self.searched)?;
 
         let mut lease = self.checkout(&agreement, attempt).await?;
         let conn = lease.conn();
@@ -194,14 +195,16 @@ impl TcpExecutor {
         } = conn;
         let stream = &*stream;
         let write = async {
-            let BufResult(result, buf) = message.write_to(&mut &*stream).await;
+            let BufResult(result, buf) = message
+                .write_to(&mut Metered::new(stream, Some(attempt)))
+                .await;
             result.map_err(|e| classify_io("write", e))?;
-            attempt.sent(payload_len as u64);
+            attempt.sent();
             Ok(buf)
         };
         let read = async {
             if first && per_request_sizes {
-                expect_sizes_ack(stream, inbound).await?;
+                expect_sizes_ack(stream, inbound, attempt).await?;
             }
             receive(stream, inbound, spec, to_write, attempt).await
         };
@@ -320,17 +323,16 @@ fn chunk_size(spec: &TcpRequestSpec) -> usize {
     }
 }
 
-/// Append this request's data to `message`. Returns the payload size.
+/// Append this request's data to `message`.
 fn append_payload(
     message: &mut Message,
     spec: &TcpRequestSpec,
     rr_sizes: RrSizes,
     searched: &Searched,
-) -> Result<usize, ExecutionError> {
+) -> Result<(), ExecutionError> {
     let size = match spec.mode {
         TcpTestMode::Echo => {
-            framing::encode_frame(message, &spec.payload, &spec.framing, searched)?;
-            return Ok(spec.payload.len());
+            return framing::encode_frame(message, &spec.payload, &spec.framing, searched);
         }
         TcpTestMode::Source => 0,
         TcpTestMode::RR | TcpTestMode::CRR => spec.request_size.into(),
@@ -342,13 +344,13 @@ fn append_payload(
     let from_payload = size.min(spec.payload.len());
     message.push(&spec.payload.slice(..from_payload));
     message.pad(size - from_payload);
-    Ok(size)
+    Ok(())
 }
 
 /// Receive what `spec` expects back. `written` is the size of the request on
 /// the wire.
 async fn receive(
-    mut stream: &compio::net::TcpStream,
+    stream: &compio::net::TcpStream,
     inbound: &mut Inbound,
     spec: &TcpRequestSpec,
     written: usize,
@@ -372,20 +374,28 @@ async fn receive(
         return Ok(());
     }
 
-    let progress = |n| attempt.received(n as u64);
+    // A read from an endless stream may bring what the next request asks for, and
+    // which counts there.
+    let is_endless = spec.mode == TcpTestMode::Source;
+    let mut stream = Metered::new(stream, (!is_endless).then_some(attempt));
     let read = async {
         if reader.buffered().is_empty() {
             reader.fill(&mut stream, expected).await?;
         }
         attempt.first_byte();
         if spec.mode != TcpTestMode::Echo {
+            let progress = |n| {
+                if is_endless {
+                    attempt.received(n as u64);
+                }
+            };
             return reader.skip(&mut stream, expected, progress).await;
         }
         let max = spec.response_max_bytes;
         let raw = matches!(spec.framing, TcpFraming::Raw);
         attempt.framed_reply(raw.then_some(expected as u64), mismatch_hint(&spec.framing));
         let incomplete = raw && reader.buffered().len() < expected;
-        let read = framing::read_framed(&mut stream, reader, &spec.framing, written, max, progress);
+        let read = framing::read_framed(&mut stream, reader, &spec.framing, written, max);
         if incomplete {
             warn_if_stalled(read, expected, attempt).await
         } else {
@@ -405,8 +415,7 @@ async fn receive(
         }
     })?;
 
-    // In a stream, more is always on its way.
-    if spec.mode != TcpTestMode::Source && !reader.buffered().is_empty() {
+    if !is_endless && !reader.buffered().is_empty() {
         let hint = match spec.mode {
             TcpTestMode::Echo => framing::surplus_hint(&spec.framing),
             _ => "the server does not follow the test protocol",
@@ -414,7 +423,7 @@ async fn receive(
         return Err(ExecutionError::Protocol(format!(
             "{} bytes received after a complete reply of {} bytes: {hint}",
             reader.buffered().len(),
-            attempt.bytes_received(),
+            attempt.bytes_received() - reader.buffered().len() as u64,
         )));
     }
     Ok(())
@@ -451,13 +460,15 @@ async fn warn_if_stalled(
 /// Check that the server understood that sizes come with each request. One
 /// that did not would answer with the wrong sizes, which looks like a stall.
 async fn expect_sizes_ack(
-    mut stream: &compio::net::TcpStream,
+    stream: &compio::net::TcpStream,
     inbound: &mut Inbound,
+    attempt: &Attempt,
 ) -> Result<(), ExecutionError> {
     let Inbound::Replies(reader) = inbound else {
         unreachable!("RR connections carry replies");
     };
     let expected = protocol::REQUEST_SIZES_ACK;
+    let mut stream = Metered::new(stream, Some(attempt));
     let ack = reader.take(&mut stream, expected.len()).await;
     if ack.map_err(|e| classify_io("read", e))? != expected {
         return Err(ExecutionError::Protocol(

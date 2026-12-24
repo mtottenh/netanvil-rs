@@ -672,7 +672,7 @@ fn connection_limit_survives_failures() {
 }
 
 /// The second request gets the connection when it has a fifth of its time left,
-/// and the first needed far more.
+/// and all before needed far more.
 #[test]
 fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
     let server = slow_server(Arc::new(AtomicUsize::new(800)));
@@ -681,6 +681,10 @@ fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
             max_connections: 1,
             ..timeout(1000)
         });
+        // It takes a few replies to know that they are slow.
+        for _ in 0..3 {
+            assert_ok(&send(&executor, get(server.url())).await);
+        }
         let results = join_all((0..2).map(|_| send(&executor, get(server.url())))).await;
         assert_ok(&results[0]);
         assert!(matches!(

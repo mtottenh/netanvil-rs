@@ -43,6 +43,9 @@ pub const MAX_RPS: f64 = 1e9;
 /// Largest payload that fits in one UDP datagram over IPv4.
 const MAX_UDP_PAYLOAD: usize = 65_507;
 
+/// Sequenced matching puts a number of this size in front of each payload.
+const UDP_SEQUENCE_NUMBER: usize = 8;
+
 fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(NetAnvilError::Config(message.into()))
 }
@@ -420,12 +423,30 @@ impl TestConfig {
         // that request are only required without one.
         let has_plugin = self.plugin.is_some();
         match options {
-            ProtocolConfig::Tcp(tcp) => validate_tcp(tcp, has_plugin),
-            ProtocolConfig::Udp(udp) if udp.payload.len() > MAX_UDP_PAYLOAD => fail(format!(
-                "udp: payload is {} bytes, the maximum is {MAX_UDP_PAYLOAD}",
-                udp.payload.len()
-            )),
+            ProtocolConfig::Tcp(tcp) => {
+                if tcp.mode == TcpTestMode::CRR && !keeps_alive {
+                    return fail(
+                        "connections.connection_policy (--connection-policy, --conn-lifetime) has \
+                         no effect in mode crr, where every request has a connection of its own; \
+                         leave it out, or use mode rr",
+                    );
+                }
+                validate_tcp(tcp, has_plugin)
+            }
             ProtocolConfig::Udp(udp) => {
+                let len = udp.payload.len();
+                let (max, matching) = match udp.matching {
+                    UdpMatching::Raw => (MAX_UDP_PAYLOAD, ""),
+                    UdpMatching::Sequenced => (
+                        MAX_UDP_PAYLOAD - UDP_SEQUENCE_NUMBER,
+                        " with sequenced matching, which adds a number of 8 bytes",
+                    ),
+                };
+                if len > max {
+                    return fail(format!(
+                        "udp: payload is {len} bytes, the maximum is {max}{matching}"
+                    ));
+                }
                 if udp.max_sockets == Some(0) {
                     return fail("udp: max_sockets must be at least 1");
                 }
@@ -551,13 +572,39 @@ fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
     tcp.response_size
         .validate()
         .map_err(|e| config(format!("response_size: {e}")))?;
-    if let TcpFraming::LengthPrefixed { width } = tcp.framing {
-        let max = (1u64 << (8 * u32::from(width))) - 1;
-        if tcp.payload.len() as u64 > max {
-            return fail(format!(
-                "tcp: payload of {} bytes does not fit a {width}-byte length prefix",
-                tcp.payload.len()
-            ));
+    let len = tcp.payload.len();
+    match &tcp.framing {
+        TcpFraming::Raw => {}
+        TcpFraming::LengthPrefixed { width } => {
+            let max = (1u64 << (8 * u32::from(*width))) - 1;
+            if len as u64 > max {
+                return fail(format!(
+                    "tcp: payload of {len} bytes does not fit a {width}-byte length prefix; use \
+                     {}",
+                    match (*width, len) {
+                        (1, ..=0xFFFF) => "framing length-prefix:2",
+                        (1 | 2, _) => "framing length-prefix:4",
+                        _ => "a shorter payload",
+                    }
+                ));
+            }
+        }
+        TcpFraming::FixedSize(size) => {
+            if len > *size {
+                return fail(format!(
+                    "tcp: payload of {len} bytes does not fit framing fixed:{size}; use a shorter \
+                     payload or framing fixed:{len}"
+                ));
+            }
+        }
+        TcpFraming::Delimiter(delimiter) => {
+            if let Some(at) = early_end(&tcp.payload, delimiter) {
+                return fail(format!(
+                    "tcp: the delimiter '{}' already occurs at byte {at} of the payload, where the \
+                     message would end; use another delimiter, or framing length-prefix or raw",
+                    delimiter.escape_ascii()
+                ));
+            }
         }
     }
     // Of the modes with a protocol header, only some have single responses that
@@ -649,6 +696,22 @@ fn validate_tcp(tcp: &TcpProtocolConfig, has_plugin: bool) -> Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Where a message of `payload` and `delimiter` would end before the end of
+/// `payload`.
+fn early_end(payload: &[u8], delimiter: &[u8]) -> Option<usize> {
+    let ends_at = |window: &[u8]| window == delimiter;
+    payload
+        .windows(delimiter.len())
+        .position(ends_at)
+        .or_else(|| {
+            // The last bytes of the payload can combine with the delimiter.
+            let from = payload.len().saturating_sub(delimiter.len() - 1);
+            let end = [&payload[from..], delimiter].concat();
+            let at = from + end.windows(delimiter.len()).position(ends_at)?;
+            (at < payload.len()).then_some(at)
+        })
 }
 
 fn validate_domain(domain: &str) -> Result<()> {
@@ -1246,6 +1309,65 @@ mod tests {
     }
 
     #[test]
+    fn payloads_have_to_fit_the_framing() {
+        let framed = |framing: TcpFraming, payload: &[u8]| {
+            tcp(|t| {
+                t.framing = framing;
+                t.payload = payload.to_vec();
+            })
+        };
+        let prefix = |width| TcpFraming::LengthPrefixed { width };
+        framed(prefix(1), &[0; 255]).unwrap();
+        rejects(framed(prefix(1), &[0; 256]), "use framing length-prefix:2");
+        rejects(framed(prefix(1), &[0; 65536]), "length-prefix:4");
+        rejects(framed(prefix(2), &[0; 65536]), "length-prefix:4");
+        framed(TcpFraming::FixedSize(4), b"ping").unwrap();
+        rejects(framed(TcpFraming::FixedSize(3), b"ping"), "fixed:4");
+
+        let delimited = |by: &[u8], payload: &[u8]| {
+            let framing = TcpFraming::Delimiter(by.to_vec());
+            framed(framing, payload)
+        };
+        for payload in [&b"PING"[..], b"PING\r", b"\n\r", b""] {
+            delimited(b"\r\n", payload).unwrap();
+        }
+        rejects(
+            delimited(b"\r\n", b"PING\r\n"),
+            "'\\r\\n' already occurs at byte 4",
+        );
+        rejects(delimited(b"\n", b"\na"), "at byte 0");
+        // The message is "abbb", and its first "bb" is one byte early.
+        rejects(delimited(b"bb", b"ab"), "at byte 1");
+    }
+
+    #[test]
+    fn a_connection_per_request_leaves_nothing_to_a_policy() {
+        let crr = |policy: ConnectionPolicy, mode| {
+            with(|c| {
+                c.targets = vec!["tcp://127.0.0.1:9".into()];
+                c.connections.connection_policy = policy;
+                c.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+                    request_size: ValueDistribution::Fixed(5),
+                    mode,
+                    ..Default::default()
+                }));
+            })
+        };
+        let policies = [
+            ConnectionPolicy::AlwaysNew,
+            ConnectionPolicy::Mixed {
+                persistent_ratio: 1.0,
+                connection_lifetime: Some(ValueDistribution::Fixed(5)),
+            },
+        ];
+        crr(ConnectionPolicy::KeepAlive, TcpTestMode::CRR).unwrap();
+        for policy in policies {
+            crr(policy.clone(), TcpTestMode::RR).unwrap();
+            rejects(crr(policy, TcpTestMode::CRR), "use mode rr");
+        }
+    }
+
+    #[test]
     fn a_limit_on_responses_needs_a_server_that_decides_their_size() {
         let limited = |framing: &str, expect_response, max| {
             tcp(|t| {
@@ -1402,6 +1524,26 @@ mod tests {
             }),
             "connection_lifetime",
         );
+    }
+
+    #[test]
+    fn a_datagram_has_room_for_the_payload_and_its_number() {
+        let udp = |matching, size| {
+            with(|c| {
+                c.targets = vec!["udp://127.0.0.1:1".into()];
+                c.protocol = Some(ProtocolConfig::Udp(UdpProtocolConfig {
+                    payload: vec![0; size],
+                    matching,
+                    ..Default::default()
+                }));
+            })
+        };
+        udp(UdpMatching::Raw, 65_507).unwrap();
+        rejects(udp(UdpMatching::Raw, 65_508), "the maximum is 65507");
+        udp(UdpMatching::Sequenced, 65_499).unwrap();
+        for size in [65_500, 65_507, 65_508] {
+            rejects(udp(UdpMatching::Sequenced, size), "the maximum is 65499");
+        }
     }
 
     #[test]

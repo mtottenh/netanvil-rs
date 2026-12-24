@@ -82,6 +82,14 @@ impl fmt::Display for Report<'_> {
                 r.latency_overflow_count
             )?;
         }
+        // The same that count as slower than all others in pass/fail criteria.
+        let unanswered = r.counts.unanswered + r.counts.in_flight_drops + r.abandoned_requests;
+        if unanswered > 0 {
+            writeln!(
+                f,
+                "    not included:  {unanswered:>10} (waited in vain, slower than those above)"
+            )?;
+        }
         writeln!(f)?;
         writeln!(f, "  Service time (without client-side delay):")?;
         writeln!(

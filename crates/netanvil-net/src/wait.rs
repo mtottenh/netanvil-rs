@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_types::{ClientError, ExecutionError};
 
+use crate::probe::Probe;
 use crate::reply_times::ReplyTimes;
 
 /// Decides about a request that has to wait for one of a limited number of
@@ -32,6 +33,7 @@ pub struct ConnectionWait {
     /// Those of the target, once they are of interest.
     replies: RefCell<Option<Rc<ReplyTimes>>>,
     has_connection: Cell<bool>,
+    probe: RefCell<Option<Probe>>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +75,7 @@ impl ConnectionWait {
             queue: Cell::new(None),
             replies: RefCell::default(),
             has_connection: Cell::new(false),
+            probe: RefCell::default(),
         }
     }
 
@@ -91,7 +94,8 @@ impl ConnectionWait {
 
     /// All `limit` connections to the target are taken, so the request waits.
     /// [`Next::Newest`] applies to the queue with this request.
-    pub fn begins(&self, limit: usize, replies: &ReplyTimes) -> Next {
+    pub fn begins(&self, limit: usize, replies: &Rc<ReplyTimes>) -> Next {
+        self.replies.replace(Some(replies.clone()));
         let now = Instant::now();
         self.queue.set(Some(Queue {
             limit,
@@ -104,23 +108,23 @@ impl ConnectionWait {
 
     /// The request can have a connection.
     ///
-    /// Fails if the time that is left is not enough for a reply. The request
-    /// must not be sent then. It would keep the connection from requests that
-    /// can still be answered, and cost the connection when it times out.
+    /// Fails if the time that is left is probably not enough for a reply. The
+    /// request must not be sent then. It would keep the connection from requests
+    /// that can still be answered, and cost the connection when it times out.
     ///
-    /// Before the first reply, half of the timeout has to be left. But if the
-    /// request is `alone`, with no other to this target in the queue, it is sent
-    /// in any case then: nobody gains if it gives up, and it may be the first to
-    /// get a reply.
-    pub fn ends(&self, replies: &Rc<ReplyTimes>, alone: bool) -> Result<Next, ExecutionError> {
+    /// In doubt, it is sent, for example before there were a few replies. Those
+    /// that waited longest would have had the highest latency. So a target must
+    /// not look fast because they are missing, after it was slow for a moment.
+    pub fn ends(&self, replies: &Rc<ReplyTimes>) -> Result<Next, ExecutionError> {
         self.left();
-        let may_try = alone && replies.longest_wait().is_none();
-        if !may_try && !self.can_be_answered(replies) {
-            return Err(self.exhausted());
+        self.replies.replace(Some(replies.clone()));
+        let timeout = self.timeout.get();
+        let left = timeout.saturating_sub(self.start.elapsed());
+        if left < replies.probes.time_to_reply(timeout, Instant::now()) {
+            return Err(self.timed_out().unwrap_or(ExecutionError::Timeout));
         }
         // As long as nobody waits for long, each request has enough time to
         // find out that replies take longer, and all can keep their turn.
-        let timeout = self.timeout.get();
         let has_waited_long = self.start.elapsed() > timeout / 8;
         Ok((has_waited_long && replies.selects_sample(timeout, Instant::now())).into())
     }
@@ -147,8 +151,10 @@ impl ConnectionWait {
     /// The request uses a connection from now on, or opens one. Others can
     /// expect to need as long as it does from here.
     pub fn has_connection(&self, replies: &Rc<ReplyTimes>) {
-        replies.sent(self.served_at());
+        let since = self.served_at();
+        replies.sent(since);
         self.replies.replace(Some(replies.clone()));
+        self.probe.replace(Probe::start(replies, since));
         self.has_connection.set(true);
     }
 
@@ -157,11 +163,19 @@ impl ConnectionWait {
         if !self.has_connection.replace(false) {
             return;
         }
+        let probe = self.probe.take();
         let replies = self.replies.borrow();
         let Some(replies) = &*replies else { return };
         match error {
             // The latter is an error that the target replied with.
-            None | Some(ExecutionError::Other(_)) => replies.answered(self.served_at(), now),
+            None | Some(ExecutionError::Other(_)) => {
+                let since = self.served_at();
+                replies.answered(since, now);
+                match probe {
+                    Some(probe) => probe.answered(now),
+                    None => replies.probes.answered_another(since, now),
+                }
+            }
             Some(
                 ExecutionError::Timeout
                 | ExecutionError::TimedOut(_)
@@ -192,16 +206,20 @@ impl ConnectionWait {
         let Some(queue) = self.queue.get() else {
             return false;
         };
+        let (timeout, now) = (self.timeout.get(), Instant::now());
+        let replies = self.replies.borrow();
+        // It has kept all connections busy, so the wait is its fault too.
+        if replies.as_ref().is_some_and(|r| r.is_dead(timeout, now)) {
+            return false;
+        }
         let Some(sent) = queue.left else {
             return true;
         };
-        let timeout = self.timeout.get();
-        match &*self.replies.borrow() {
+        match &*replies {
             Some(replies) if replies.longest_wait().is_some() => {
-                !replies.has_lost(sent, timeout, Instant::now())
+                !replies.has_lost(sent, timeout, now)
             }
-            // As much as a request needs to be sent. One that was alone may have
-            // had less, and then its timeout says nothing.
+            // With less than that, the timeout says nothing.
             _ => sent.elapsed() < timeout / 2,
         }
     }
@@ -287,14 +305,21 @@ mod tests {
         assert!(was_cut_short(50));
     }
 
+    /// Before others that had the whole timeout could have been answered, the
+    /// client may be to blame. Afterwards it is not, not even for a request that
+    /// never got a connection, as the target kept all of them busy.
     #[test]
-    fn a_silent_target_is_not_blamed_for_a_request_without_time() {
-        let target = Rc::<ReplyTimes>::default();
-        target.sent(Instant::now() - 5000 * MS);
-        for (sent, is_blamed) in [(100, false), (600, true)] {
-            let wait = wait(900 * MS, sent * MS);
-            wait.replies.replace(Some(target.clone()));
-            assert_eq!(!wait.was_cut_short(), is_blamed, "{sent}");
+    fn a_target_that_answers_nothing_is_to_blame() {
+        for (silent, is_blamed) in [(1100, false), (1600, true)] {
+            let target = Rc::<ReplyTimes>::default();
+            target.sent(Instant::now() - silent * MS);
+            for left in [Some(Instant::now()), None] {
+                let wait = wait(950 * MS, 10 * MS);
+                let queue = wait.queue.get().unwrap();
+                wait.queue.set(Some(Queue { left, ..queue }));
+                wait.replies.replace(Some(target.clone()));
+                assert_eq!(!wait.was_cut_short(), is_blamed, "{silent} {left:?}");
+            }
         }
     }
 
@@ -329,7 +354,7 @@ mod tests {
                 // Half of the requests get no reply.
                 over(&replies, 10 * MS, None);
                 over(&replies, 20 * MS, Some(ExecutionError::Timeout));
-                let next = wait(queued * MS, Duration::ZERO).ends(&replies, false);
+                let next = wait(queued * MS, Duration::ZERO).ends(&replies);
                 newest += usize::from(next.unwrap() == Next::Newest);
             }
             assert_eq!(newest > 0, may_leave, "{newest} after {queued} ms");
@@ -337,16 +362,24 @@ mod tests {
     }
 
     #[test]
-    fn without_a_reply_a_request_is_sent_late_only_if_no_other_waits() {
+    fn a_request_is_given_up_if_it_is_too_late_for_most_replies() {
         let replies = Rc::<ReplyTimes>::default();
-        let late = || wait(900 * MS, Duration::ZERO);
-        assert!(late().ends(&replies, true).is_ok());
+        let with_left = |left: u32| wait((1000 - left) * MS, Duration::ZERO).ends(&replies);
+        // Nothing is known, or not enough.
+        for _ in 0..3 {
+            let _ = with_left(1).unwrap();
+            over(&replies, 200 * MS, None);
+        }
+        // It takes 200 ms and a quarter of that.
+        let _ = with_left(400).unwrap();
+        let error = with_left(240).unwrap_err();
         assert_eq!(
-            late().ends(&replies, false).unwrap_err().to_string(),
-            late().exhausted().to_string()
+            error.to_string(),
+            ConnectionWait::exhausted(&wait(MS, MS)).to_string()
         );
-        over(&replies, 200 * MS, None);
-        assert!(late().ends(&replies, true).is_err());
+        // The target is to blame if it does not answer at all.
+        replies.sent(Instant::now() - 2000 * MS);
+        assert!(with_left(200).unwrap_err().is_timeout());
     }
 
     #[test]

@@ -283,7 +283,7 @@ impl<K: Key, C: Reusable> Pool<K, C> {
         let (wait, replies) = (attempt.wait(), &target.replies);
         target.will_serve(wait.begins(self.exhausted_limit(key), replies));
         let checkout = self.acquire(key).await;
-        match wait.ends(replies, target.longest_waiting().is_none()) {
+        match wait.ends(replies) {
             Ok(next) => target.will_serve(next),
             Err(e) => {
                 checkout.pass_on();

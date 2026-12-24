@@ -102,14 +102,12 @@ impl StreamReader {
     }
 
     /// Consume everything up to and including `delimiter`. Fails if there are
-    /// more than `max` bytes before it. `progress` is told about those bytes
-    /// as they are consumed.
+    /// more than `max` bytes before it.
     pub async fn skip_until<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         delimiter: &[u8],
         max: usize,
-        mut progress: impl FnMut(usize),
     ) -> io::Result<()> {
         let mut left = max;
         loop {
@@ -120,7 +118,6 @@ impl StreamReader {
             left = left.checked_sub(before).ok_or_else(|| too_long(max))?;
             if before > 0 {
                 self.consume(before);
-                progress(before);
             }
             if found.is_some() {
                 self.consume(delimiter.len());
@@ -200,20 +197,17 @@ mod tests {
     async fn delimiter_split_across_reads() {
         let mut s = Chunks::new(&[b"ab", b"c\r", b"\nde\r\nf"]);
         let mut r = StreamReader::new();
-        for expected in [3, 2] {
-            let mut len = 0;
-            let skip = r.skip_until(&mut s, b"\r\n", 100, |n| len += n);
-            skip.await.unwrap();
-            assert_eq!(len, expected);
+        for rest in [&b"de\r\nf"[..], b"f"] {
+            r.skip_until(&mut s, b"\r\n", 100).await.unwrap();
+            assert_eq!(r.buffered(), rest);
         }
-        assert_eq!(r.buffered(), b"f");
     }
 
     #[compio::test]
     async fn delimiter_limit_is_enforced() {
         let mut s = Chunks::new(&[b"abcdef", b"ghi\n"]);
         let mut r = StreamReader::new();
-        let e = r.skip_until(&mut s, b"\n", 4, |_| ()).await.unwrap_err();
+        let e = r.skip_until(&mut s, b"\n", 4).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 

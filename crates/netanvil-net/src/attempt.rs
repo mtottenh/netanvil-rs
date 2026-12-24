@@ -75,9 +75,13 @@ impl Attempt {
         self.write_started_at.set(Some(Instant::now()));
     }
 
-    /// `bytes` of request were handed to the kernel.
-    pub fn sent(&self, bytes: u64) {
+    /// `bytes` were handed to the kernel. There may be more of the request.
+    pub fn wrote(&self, bytes: u64) {
         self.bytes_sent.set(self.bytes_sent.get() + bytes);
+    }
+
+    /// The last byte of the request was handed to the kernel.
+    pub fn sent(&self) {
         if self.sent_at.get().is_none() {
             self.sent_at.set(Some(Instant::now()));
         }
@@ -90,8 +94,8 @@ impl Attempt {
         }
     }
 
-    /// `bytes` of response were received. Called as they arrive, so that a
-    /// request that fails halfway reports what it got.
+    /// `bytes` were received. Called as they arrive, so that a request that fails
+    /// halfway reports what it got.
     pub fn received(&self, bytes: u64) {
         if bytes > 0 {
             self.bytes_received.set(self.bytes_received.get() + bytes);
@@ -99,7 +103,7 @@ impl Attempt {
         }
     }
 
-    /// Bytes of response received so far.
+    /// Bytes received so far.
     pub fn bytes_received(&self) -> u64 {
         self.bytes_received.get()
     }
@@ -224,7 +228,8 @@ mod tests {
         let a = Attempt::start();
         let r = a
             .run(&context(), Duration::from_millis(5), async {
-                a.sent(10);
+                a.wrote(10);
+                a.sent();
                 std::future::pending().await
             })
             .await;
@@ -271,7 +276,8 @@ mod tests {
                 let _ = a.wait.begins(3, &Default::default());
                 compio::time::sleep(Duration::from_millis(360)).await;
                 a.wait.left();
-                a.sent(10);
+                a.wrote(10);
+                a.sent();
                 std::future::pending().await
             })
             .await;
@@ -321,7 +327,8 @@ mod tests {
                 compio::time::sleep(pause).await;
                 a.first_byte();
                 compio::time::sleep(pause).await;
-                a.sent(10);
+                a.wrote(10);
+                a.sent();
                 Ok(())
             })
             .await;

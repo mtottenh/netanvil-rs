@@ -540,8 +540,7 @@ impl Origin {
     async fn wait_for_room(&self, progress: &Progress) -> Result<Grant, ExecutionError> {
         self.will_serve(progress.wait.begins(self.limit, &self.replies));
         let grant = self.wait(&self.queue).await;
-        let is_alone = self.queue.0.borrow().is_empty();
-        match progress.wait.ends(&self.replies, is_alone) {
+        match progress.wait.ends(&self.replies) {
             Ok(next) => {
                 self.will_serve(next);
                 Ok(grant)

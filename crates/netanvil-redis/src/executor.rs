@@ -11,8 +11,8 @@ use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use netanvil_net::{
     classify_connect, classify_io, close_socket, connect, probe, Attempt, BufferCache, Checkout,
-    Closing, ConnectOptions, Lease, Message, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
-    StreamReader, Uses,
+    Closing, ConnectOptions, Lease, Message, Metered, Pool, PoolConfig, Reusable, ReusePolicy,
+    SocketState, StreamReader, Uses,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
@@ -99,21 +99,21 @@ struct Replies {
 }
 
 impl Replies {
-    /// Read the next one and return it with its size. `arrived` is called with
+    /// Read the next one. `arrived` is called with
     /// its first byte.
     async fn next<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         max_bytes: usize,
         arrived: impl FnOnce(),
-    ) -> io::Result<(RespValue, usize)> {
+    ) -> io::Result<RespValue> {
         if self.reader.buffered().is_empty() {
             self.reader.fill(stream, self.last_len).await?;
         }
         arrived();
         let (reply, len) = resp::read_outcome(stream, &mut self.reader, max_bytes).await?;
         self.last_len = len;
-        Ok((reply, len))
+        Ok(reply)
     }
 }
 
@@ -266,12 +266,12 @@ impl RedisExecutor {
     ) -> Result<RespValue, ExecutionError> {
         let mut message = Message::new(self.write_buffers.take());
         resp::append_command(&mut message, command, args);
-        let len = message.len();
-        let BufResult(result, buf) = message.write_to(&mut conn.stream).await;
+        let mut stream = Metered::new(&conn.stream, attempt);
+        let BufResult(result, buf) = message.write_to(&mut stream).await;
         self.write_buffers.give(buf);
         result.map_err(|e| classify_io("write", e))?;
         if let Some(attempt) = attempt {
-            attempt.sent(len as u64);
+            attempt.sent();
         }
 
         let max = self.config.max_response_bytes;
@@ -280,12 +280,8 @@ impl RedisExecutor {
                 attempt.first_byte();
             }
         };
-        let reply = conn.replies.next(&mut conn.stream, max, arrived).await;
-        let (reply, len) = reply.map_err(|e| classify_io("read", e))?;
-        if let Some(attempt) = attempt {
-            attempt.received(len as u64);
-        }
-        Ok(reply)
+        let reply = conn.replies.next(&mut stream, max, arrived).await;
+        reply.map_err(|e| classify_io("read", e))
     }
 }
 
@@ -323,9 +319,9 @@ mod tests {
             };
             let mut arrived = 0;
             let next = replies.next(&mut stream, 1 << 20, || arrived += 1);
-            let (value, size) = next.await.unwrap();
+            let value = next.await.unwrap();
             assert_eq!(value, RespValue::BulkString(Some(vec![])));
-            assert_eq!((size, arrived), (reply.len(), 1));
+            assert_eq!((replies.last_len, arrived), (reply.len(), 1));
             assert_eq!(stream.reads, expected);
         }
     }

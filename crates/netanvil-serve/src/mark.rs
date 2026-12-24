@@ -7,6 +7,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
 use x509_parser::prelude::*;
 
 /// Whatever is a URI with this scheme is meant to be a mark.
@@ -94,7 +95,8 @@ impl FromStr for Kind {
 
 /// The name in a mark. It is the same in a log, a path and a URI, because it
 /// has no character that would have to be escaped in one of them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Name(String);
 
 impl Name {
@@ -214,7 +216,8 @@ impl FromStr for Mark {
 }
 
 /// The number of a certificate, in hexadecimal like that of `openssl`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Serial(Vec<u8>);
 
 impl Serial {
@@ -236,6 +239,46 @@ impl fmt::Display for Serial {
         self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
     }
 }
+
+impl FromStr for Serial {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let is_hex = text.bytes().all(|b| b.is_ascii_hexdigit());
+        if text.is_empty() || !text.len().is_multiple_of(2) || !is_hex {
+            let text = quoted(text);
+            return Err(format!(
+                "{text} is no serial number: it has pairs of hexadecimal digits"
+            ));
+        }
+        let pairs = (0..text.len()).step_by(2).map(|i| &text[i..i + 2]);
+        let bytes = pairs.map(|pair| u8::from_str_radix(pair, 16).expect("two digits"));
+        Ok(Self::new(&bytes.collect::<Vec<_>>()))
+    }
+}
+
+/// In JSON, they are the same text as everywhere.
+macro_rules! as_text {
+    ($($type:ty),*) => {
+        $(
+            impl TryFrom<String> for $type {
+                type Error = String;
+
+                fn try_from(text: String) -> Result<Self, String> {
+                    text.parse()
+                }
+            }
+
+            impl From<$type> for String {
+                fn from(value: $type) -> Self {
+                    value.to_string()
+                }
+            }
+        )*
+    };
+}
+
+as_text!(Name, Serial);
 
 fn parse(certificate: &[u8]) -> Result<X509Certificate<'_>, String> {
     match X509Certificate::from_der(certificate) {
@@ -455,6 +498,11 @@ mod tests {
             (&[0], "00"),
         ] {
             assert_eq!(Serial::new(bytes).to_string(), shown);
+            assert_eq!(shown.parse(), Ok(Serial::new(bytes)));
+        }
+        assert_eq!("00FF".parse(), Ok(Serial::new(&[0xff])));
+        for wrong in ["", "f", "0x", "+1", "ff ", "f\u{e9}"] {
+            assert!(wrong.parse::<Serial>().is_err(), "{wrong:?}");
         }
         let mut params = CertificateParams::default();
         params.serial_number = Some(vec![0xfe; 16].into());

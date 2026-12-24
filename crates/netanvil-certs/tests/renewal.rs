@@ -409,6 +409,36 @@ fn where_the_ca_is_a_request_that_waits_is_used() {
     assert_eq!(details.addresses, wanted);
 }
 
+/// Its owner would get a certificate with the name of this machine, and this machine none.
+#[test]
+fn where_the_ca_is_a_request_for_another_key_is_not_signed() {
+    let kind = Kind::Agent;
+    let (machine, other) = (Machine::new(Scope::ThisMachine, &[kind]), Machine::empty());
+    let dir = &machine.dir;
+    let ca = dir.ca_of(kind).unwrap().unwrap();
+    let next = dir.new_request(kind, &addresses(&["localhost"])).unwrap();
+    let wrong = other.dir.new_request(kind, &next.addresses).unwrap();
+    fs::copy(wrong.request, &next.request).unwrap();
+    let (before, issued) = (contents(dir.path()), machine.issued().len());
+    for _ in 0..2 {
+        let error = dir.renew_here(&ca, kind, None, now()).unwrap_err();
+        let (error, key) = (error.to_string(), next.key.display());
+        for part in [
+            &format!("{}: this is not for the key {key}", next.request.display()),
+            &format!("remove it and {key}"),
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert_eq!(contents(dir.path()), before);
+        assert_eq!(machine.issued().len(), issued);
+    }
+    fs::remove_file(&next.request).unwrap();
+    fs::remove_file(&next.key).unwrap();
+    dir.renew_here(&ca, kind, None, now()).unwrap();
+    assert_eq!(machine.issued().len(), issued + 1);
+    is_usable(&machine, kind);
+}
+
 /// Otherwise two could make a key at the same time, and only one of these stays.
 #[test]
 fn whoever_asks_waits_for_others() {

@@ -1,7 +1,7 @@
 //! What the coordinator of a single node and that of several have in common:
 //! asking the rate controller, unless somebody has taken over.
 
-use std::time::Instant;
+use std::time::Duration;
 
 use netanvil_types::{ControllerView, HoldCommand, HoldState, MetricsSummary, RateController};
 
@@ -11,6 +11,9 @@ pub struct ControlLoop {
     controller: Option<Box<dyn RateController>>,
     hold: HoldState,
     rate: f64,
+    /// Somebody has given a command that can change the rate, and that has not
+    /// taken effect yet.
+    commanded: bool,
 }
 
 impl Default for ControlLoop {
@@ -19,15 +22,20 @@ impl Default for ControlLoop {
             controller: None,
             hold: HoldState::Released,
             rate: 0.0,
+            commanded: false,
         }
     }
 }
 
 impl ControlLoop {
     /// Begin with the controller's rate, or with the one that is held already.
-    pub fn start(&mut self, controller: Box<dyn RateController>) {
+    pub fn start(&mut self, mut controller: Box<dyn RateController>) {
         self.rate = controller.current_rate();
+        if let HoldState::Held { rps } = self.hold {
+            controller.pause(rps);
+        }
         self.controller = Some(controller);
+        self.commanded = false;
         self.apply_hold();
     }
 
@@ -36,23 +44,31 @@ impl ControlLoop {
         self.rate
     }
 
-    /// When to call [`update`](Self::update) at the latest, even without new
-    /// measurements.
-    pub fn next_change(&self) -> Option<Instant> {
+    /// In how much time to call [`update`](Self::update) at the latest, even
+    /// without new measurements. Each coordinator and the controller may have a
+    /// clock of their own, so this is not a point in time.
+    pub fn until_next_change(&self) -> Option<Duration> {
+        let controller = self.controller.as_ref()?;
         match self.hold {
+            _ if self.commanded => Some(Duration::ZERO),
             HoldState::Held { .. } => None,
-            HoldState::Released => self.controller.as_ref()?.next_change(),
+            HoldState::Released => controller.until_next_change(),
         }
     }
 
     /// Decide on the rate. Without new measurements it stays the same, unless
-    /// another one is held or scheduled. A controller does not see what happens
+    /// a command or a schedule changes it. A controller does not see what happens
     /// during a hold.
     pub fn update(&mut self, summary: Option<&MetricsSummary>) -> f64 {
+        let commanded = std::mem::take(&mut self.commanded);
         if let (HoldState::Released, Some(controller)) = (&self.hold, &mut self.controller) {
             self.rate = match summary {
                 Some(summary) => controller.update(summary).target_rps,
-                None => controller.take_change().unwrap_or(self.rate),
+                None => match controller.take_change() {
+                    Some(rate) => rate,
+                    None if commanded => controller.current_rate(),
+                    None => self.rate,
+                },
             };
         }
         self.apply_hold();
@@ -67,12 +83,13 @@ impl ControlLoop {
 
     /// Takes effect with the next update.
     pub fn hold(&mut self, command: HoldCommand) {
+        self.commanded = true;
         match command {
             HoldCommand::Hold(rps) => {
                 tracing::info!(rps, "rate hold engaged");
                 self.hold = HoldState::Held { rps };
                 if let Some(controller) = &mut self.controller {
-                    controller.pause();
+                    controller.pause(rps);
                 }
             }
             HoldCommand::Release => {
@@ -100,14 +117,19 @@ impl ControlLoop {
         controller.map_or(Vec::new(), |controller| controller.warnings())
     }
 
-    /// Change a parameter of the controller.
+    /// Change a parameter of the controller. If that changes the rate, it takes
+    /// effect with the next update.
     pub fn reconfigure(
         &mut self,
         action: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         match &mut self.controller {
-            Some(controller) => controller.apply_update(action, params),
+            Some(controller) => {
+                let answer = controller.apply_update(action, params)?;
+                self.commanded = true;
+                Ok(answer)
+            }
             None => Err("the test has not started yet".into()),
         }
     }
@@ -183,7 +205,7 @@ mod tests {
         fn resume_from(&mut self, rps: f64) {
             self.0 = rps;
         }
-        fn pause(&mut self) {
+        fn pause(&mut self, _rps: f64) {
             self.0 = -1.0;
         }
         fn finish(&mut self) -> Result<(), String> {
@@ -199,6 +221,8 @@ mod tests {
         control.hold(HoldCommand::Hold(5.0));
         control.start(Box::new(Counting(100.0)));
         assert_eq!(control.rate(), 5.0, "held before the start");
+        let rate = |control: &ControlLoop| control.controller.as_ref().unwrap().current_rate();
+        assert_eq!(rate(&control), -1.0, "the controller knows about it");
         assert_eq!(control.update(Some(&window)), 5.0);
 
         control.hold(HoldCommand::Release);
@@ -207,12 +231,11 @@ mod tests {
         control.hold(HoldCommand::Hold(50.0));
         assert_eq!(control.update(None), 50.0);
         assert_eq!(control.view().unwrap().held_rps, Some(50.0));
-        let rate = control.controller.as_ref().map(|c| c.current_rate());
-        assert_eq!(rate, Some(-1.0), "the controller knows about it");
+        assert_eq!(rate(&control), -1.0, "the controller knows about it");
     }
 
     /// Changes to 7 at its time.
-    struct Scheduled(Option<Instant>);
+    struct Scheduled(Option<Duration>);
 
     impl RateController for Scheduled {
         fn update(&mut self, _: &MetricsSummary) -> RateDecision {
@@ -221,7 +244,7 @@ mod tests {
         fn current_rate(&self) -> f64 {
             1.0
         }
-        fn next_change(&self) -> Option<Instant> {
+        fn until_next_change(&self) -> Option<Duration> {
             self.0
         }
         fn take_change(&mut self) -> Option<f64> {
@@ -231,18 +254,64 @@ mod tests {
 
     #[test]
     fn a_scheduled_change_needs_no_measurements_but_waits_for_the_end_of_a_hold() {
-        let time = Some(Instant::now());
         let mut control = ControlLoop::default();
-        assert_eq!(control.next_change(), None);
-        control.start(Box::new(Scheduled(time)));
+        assert_eq!(control.until_next_change(), None);
+        control.start(Box::new(Scheduled(Some(Duration::ZERO))));
         control.hold(HoldCommand::Hold(5.0));
-        assert_eq!(control.next_change(), None);
         assert_eq!(control.update(None), 5.0);
+        assert_eq!(control.until_next_change(), None);
         control.hold(HoldCommand::Release);
-        assert_eq!(control.next_change(), time);
+        assert!(control.until_next_change() == Some(Duration::ZERO));
         assert_eq!(control.update(None), 7.0);
-        assert_eq!(control.next_change(), None);
+        assert_eq!(control.until_next_change(), None);
         assert_eq!(control.update(None), 7.0);
+    }
+
+    /// The clock of a controller stands still until the test starts, however long
+    /// the setup takes.
+    #[test]
+    fn a_change_is_due_when_the_clock_of_the_controller_says_so() {
+        use crate::{Clock, StepRateController, TestClock};
+        let clock = std::sync::Arc::new(TestClock::new());
+        let secs = Duration::from_secs;
+        let steps = vec![(secs(0), 1.0), (secs(5), 2.0)];
+        let controller = StepRateController::new(steps, clock.now(), clock.clone()).unwrap();
+        let mut control = ControlLoop::default();
+        control.start(Box::new(controller));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(control.until_next_change(), Some(secs(5)));
+        clock.advance(secs(4));
+        assert_eq!(control.until_next_change(), Some(secs(1)));
+    }
+
+    /// All that change the rate without a look at measurements.
+    #[test]
+    fn commands_need_no_measurements() {
+        use crate::controller::StaticRateController;
+        let mut control = ControlLoop::default();
+        control.hold(HoldCommand::Hold(5.0));
+        assert_eq!(control.until_next_change(), None, "it has not started");
+        control.start(Box::new(StaticRateController::new(100.0)));
+        assert_eq!(control.until_next_change(), None);
+        let mut check = |command: &dyn Fn(&mut ControlLoop), rate| {
+            command(&mut control);
+            assert!(control.until_next_change() == Some(Duration::ZERO));
+            assert_eq!(control.update(None), rate);
+            assert_eq!(control.until_next_change(), None);
+        };
+        check(&|c| c.hold(HoldCommand::Release), 100.0);
+        let set_rate = |rps: f64| {
+            move |c: &mut ControlLoop| {
+                let params = serde_json::json!({ "rps": rps });
+                c.reconfigure("set_rate", &params).unwrap();
+            }
+        };
+        check(&set_rate(200.0), 200.0);
+        check(&|c| c.hold(HoldCommand::Hold(0.0)), 0.0);
+        check(&set_rate(300.0), 0.0);
+        check(&|c| c.hold(HoldCommand::Release), 300.0);
+        assert!(control.reconfigure("no", &serde_json::json!({})).is_err());
+        assert_eq!(control.until_next_change(), None);
     }
 
     #[test]

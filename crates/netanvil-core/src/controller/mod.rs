@@ -33,6 +33,7 @@ mod history;
 mod metric;
 mod presence;
 pub mod setpoint;
+mod shortfall;
 pub mod smoothing;
 mod static_rate;
 mod step_rate;

@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::controller::{ControllerInfo, ControllerType};
 use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
@@ -334,23 +334,26 @@ pub trait RateController {
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision;
     fn current_rate(&self) -> f64;
 
-    /// When the rate changes next even if nothing is measured, as in a schedule.
-    /// The coordinator does not wait for the end of a window then, but calls
-    /// [`take_change`](Self::take_change) at that time, or at once if it has
-    /// passed. Default: never.
-    fn next_change(&self) -> Option<Instant> {
+    /// In how much time the rate changes next even if nothing is measured, as in
+    /// a schedule. The coordinator does not wait for the end of a window then,
+    /// but calls [`take_change`](Self::take_change) after that time. Default:
+    /// never.
+    ///
+    /// This is not a point in time because the controller's clock need not be
+    /// that of the coordinator.
+    fn until_next_change(&self) -> Option<Duration> {
         None
     }
 
-    /// The new rate, if [`next_change`](Self::next_change) has passed. After
-    /// that, `next_change` is about the one after it.
+    /// The new rate, if [`until_next_change`](Self::until_next_change) is over.
+    /// After that, `until_next_change` is about the one after it.
     fn take_change(&mut self) -> Option<f64> {
         None
     }
 
-    /// The coordinator holds the rate from now on. There are no updates until it
-    /// calls `resume_from`.
-    fn pause(&mut self) {}
+    /// The coordinator holds the rate at `rps` from now on. There are no updates
+    /// until it calls `resume_from`. Called again if the held rate changes.
+    fn pause(&mut self, _rps: f64) {}
 
     /// Called when the coordinator stops holding the rate and hands control
     /// back. `rps` is the rate the workers were actually running at.

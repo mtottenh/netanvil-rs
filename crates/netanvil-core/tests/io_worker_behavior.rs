@@ -954,8 +954,9 @@ fn a_late_request_that_arrives_after_the_others_were_abandoned_is_not_started() 
     assert_eq!(outcomes(&snapshots), (0, 0, 0, 1));
 }
 
-/// While its first call lasts, the timer thread ends the test.
+/// During each of its calls, which take a while, the timer thread ends the test.
 struct StoppedMeanwhile {
+    call_takes: Duration,
     control_tx: flume::Sender<WorkerControl>,
     calls: Rc<std::cell::Cell<u32>>,
 }
@@ -967,21 +968,32 @@ impl RequestGenerator for StoppedMeanwhile {
         self.calls.set(self.calls.get() + 1);
         let stop = WorkerControl::Stop { at: Instant::now() };
         self.control_tx.send(stop).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(self.call_takes);
         SimpleGenerator::get(vec!["http://mock.test/".into()]).generate(ctx)
     }
 }
 
-/// Another call could take as long as the first one.
-#[test]
-fn a_worker_that_learns_late_of_the_end_starts_nothing_more() {
+/// Run a worker with such a generator. Returns the number of calls, and of
+/// requests that were completed and abandoned.
+fn stopped_during_a_call(
+    call_takes: Duration,
+    drain_timeout: Duration,
+    requests: usize,
+    request_takes: Duration,
+) -> (u32, u64, u64) {
     let (control_tx, control_rx) = flume::unbounded();
     let (metrics_tx, metrics_rx) = flume::unbounded();
-    let mut config = common::worker_config(queued(5), metrics_tx, 0, Duration::from_secs(60));
+    // The channel stays open: only the message says that there are no more.
+    let (fire_tx, fire_rx) = flume::unbounded();
+    for _ in 0..requests {
+        fire_tx.send(due_now()).unwrap();
+    }
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
     config.control_rx = control_rx;
-    config.drain_timeout = Duration::ZERO;
+    config.drain_timeout = drain_timeout;
     let calls = Rc::new(std::cell::Cell::new(0));
     let generator = StoppedMeanwhile {
+        call_takes,
         control_tx,
         calls: calls.clone(),
     };
@@ -990,15 +1002,31 @@ fn a_worker_that_learns_late_of_the_end_starts_nothing_more() {
         config,
         generator,
         Rc::new(NoopTransformer),
-        Rc::new(MockExecutor::new()),
+        Rc::new(FnExecutor(move |_, _| compio::time::sleep(request_takes))),
         WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
         Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
         Rc::new(InFlightLimit::new(None)),
     ));
-    assert_eq!(calls.get(), 1);
     let snapshots: Vec<_> = metrics_rx.drain().collect();
     let (completed, _, _, abandoned) = outcomes(&snapshots);
+    (calls.get(), completed, abandoned)
+}
+
+/// Another call could take as long as the first one.
+#[test]
+fn a_worker_that_learns_late_of_the_end_starts_nothing_more() {
+    let ms = Duration::from_millis;
+    let (calls, completed, abandoned) = stopped_during_a_call(ms(50), ms(0), 5, ms(0));
+    assert_eq!(calls, 1);
     assert_eq!(completed + abandoned, 5);
+}
+
+/// The time for that begins when the worker can use it.
+#[test]
+fn a_worker_that_learns_late_of_the_end_still_waits_for_its_requests() {
+    let ms = Duration::from_millis;
+    let outcome = stopped_during_a_call(ms(1000), ms(900), 1, ms(10));
+    assert_eq!(outcome, (1, 1, 0));
 }
 
 /// What was handed out early counts, also if the test is stopped then. Not all of

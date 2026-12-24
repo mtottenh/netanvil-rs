@@ -3,6 +3,7 @@ mod common;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -297,7 +298,12 @@ fn commands_do_not_wait_for_the_end_of_a_window() {
                 .unwrap();
             std::thread::sleep(Duration::from_millis(millis));
         }
+        let (response_tx, response_rx) = flume::bounded(1);
+        tx.send(WorkerCommand::ControllerInfo { response_tx })
+            .unwrap();
+        let answer = response_rx.recv_timeout(Duration::from_secs(20));
         tx.send(WorkerCommand::Stop).unwrap();
+        answer.expect("nobody has answered");
     });
     let start = std::time::Instant::now();
     let result = http_test(config, |_| MockExecutor::instant())
@@ -354,6 +360,42 @@ fn unfinished_requests_are_reported_as_abandoned() {
     assert_eq!(result.abandoned_requests, 100);
 }
 
+/// When requests were started and when they were due, for each core.
+type Starts = Vec<(usize, Instant, Instant)>;
+
+/// Records the requests that are started, whatever becomes of them.
+struct StartRecorder {
+    inner: MockExecutor,
+    starts: Arc<Mutex<Starts>>,
+}
+
+impl RequestExecutor for StartRecorder {
+    type Spec = HttpRequestSpec;
+    type PacketSource = netanvil_types::NoopPacketSource;
+
+    async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
+        let start = (context.core_id, Instant::now(), context.intended_time);
+        self.starts.lock().unwrap().push(start);
+        self.inner.execute(spec, context).await
+    }
+}
+
+/// How many requests were left out before a stop after `duration`, at 100 per
+/// second on two cores. Each core starts them in the order in which they are due.
+fn missing_before_the_stop(starts: &Starts, duration: Duration) -> usize {
+    let first = starts.iter().map(|(_, _, due)| *due).min().unwrap();
+    let before = starts.iter().filter(|(_, at, _)| *at < first + duration);
+    let before: Vec<_> = before.collect();
+    let missing = (0..2).map(|core| {
+        let of_core = before.iter().filter(|(id, _, _)| *id == core);
+        let due: Vec<Instant> = of_core.map(|(_, _, due)| *due).collect();
+        let gaps = due.windows(2).map(|pair| (pair[1] - pair[0]).as_secs_f64());
+        gaps.map(|gap| (gap / 0.02).round() as usize - 1)
+            .sum::<usize>()
+    });
+    missing.sum()
+}
+
 #[test]
 fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
     for (commands, latency, waits) in [
@@ -380,9 +422,12 @@ fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
                 tx.send(command).unwrap();
             }
         });
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = starts.clone();
         let start = Instant::now();
-        let result = http_test(config, move |_| {
-            MockExecutor::with_latency(Duration::from_secs(latency))
+        let result = http_test(config, move |_| StartRecorder {
+            inner: MockExecutor::with_latency(Duration::from_secs(latency)),
+            starts: recorded.clone(),
         })
         .external_commands(rx)
         .ready_signal(ready_tx)
@@ -392,7 +437,15 @@ fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
         assert!(start.elapsed() < Duration::from_secs(20));
         assert!(result.incomplete.is_some());
         let (finished, abandoned) = (result.total_requests, result.abandoned_requests);
-        assert_eq!((finished > 0, abandoned > 0), (waits, !waits), "{result:?}");
+        let starts = std::mem::take(&mut *starts.lock().unwrap());
+        assert!(!starts.is_empty());
+        assert_eq!(result.saturation.backpressure_drops, 0);
+        assert_eq!(missing_before_the_stop(&starts, result.duration), 0);
+        // Those that a worker would have started late after the stop are abandoned
+        // in any case. That happens on a busy machine.
+        assert_eq!(finished, if waits { starts.len() as u64 } else { 0 });
+        let due = (result.duration.as_secs_f64() * 100.0) as u64;
+        assert!(finished + abandoned >= due, "{due} due, {result:?}");
     }
 }
 
@@ -429,6 +482,40 @@ fn worker_setup_time_is_not_measured_as_latency() {
         "{:?}",
         result.latency_max
     );
+}
+
+/// CPU time that the calling thread has used.
+fn cpu_time() -> Duration {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: the pointer is valid, and a successful call has written to it.
+    let time = unsafe {
+        let clock = libc::CLOCK_THREAD_CPUTIME_ID;
+        assert_eq!(libc::clock_gettime(clock, time.as_mut_ptr()), 0);
+        time.assume_init()
+    };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// It must not take the changes of the rate for overdue because the setup took
+/// time.
+#[test]
+fn the_coordinator_sleeps_between_steps_after_a_slow_setup() {
+    let millis = Duration::from_millis;
+    let config = TestConfig {
+        duration: millis(1500),
+        rate: RateConfig::Step {
+            steps: (0..5).map(|i| (millis(300) * i, 10.0)).collect(),
+        },
+        ..one_second_at(1.0)
+    };
+    let before = cpu_time();
+    run_test(config, move |_| {
+        std::thread::sleep(millis(1000));
+        MockExecutor::instant()
+    })
+    .unwrap();
+    let used = cpu_time() - before;
+    assert!(used < millis(300), "{used:?} of CPU time");
 }
 
 /// Generates requests, then panics.
@@ -610,6 +697,173 @@ fn a_test_nobody_waits_for_is_not_started() {
         .expect("the test was started")
         .unwrap_err();
     assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
+}
+
+/// All commands that change the rate without a look at measurements, with the
+/// longest control interval that there is.
+#[test]
+fn commands_that_change_the_rate_do_not_wait_for_the_end_of_a_window() {
+    use serde_json::json;
+    let hold = |rps| Some(WorkerCommand::Hold(HoldCommand::Hold(rps)));
+    let release = || Some(WorkerCommand::Hold(HoldCommand::Release));
+    let adaptive = |initial_rps: f64| {
+        let config = json!({ "Adaptive": {
+            "bounds": { "min_rps": 2.0, "max_rps": 1000.0 },
+            "initial_rps": initial_rps,
+            "constraints": [],
+        }});
+        serde_json::from_value(config).unwrap()
+    };
+    let steps = vec![(Duration::ZERO, 2.0), (Duration::from_secs(3000), 500.0)];
+    // Each command makes a slow rate fast, or a fast one slow.
+    let tests = [
+        (
+            RateConfig::Static { rps: 2.0 },
+            false,
+            vec![
+                ("a hold", hold(500.0), json!({})),
+                ("the end of a hold", release(), json!({})),
+                ("set_rate", None, json!({ "rps": 500.0 })),
+                ("a pause", hold(0.0), json!({})),
+                ("the end of a pause", release(), json!({})),
+                ("set_rate", None, json!({ "rps": 2.0 })),
+            ],
+        ),
+        (
+            RateConfig::Step { steps },
+            false,
+            vec![
+                ("jump_to_step", None, json!({ "step_index": 1 })),
+                ("jump_to_step", None, json!({ "step_index": 0 })),
+                ("set_step_rps", None, json!({ "rps": 500.0 })),
+                ("a pause", hold(0.0), json!({})),
+                ("the end of a pause", release(), json!({})),
+            ],
+        ),
+        (
+            adaptive(2.0),
+            false,
+            vec![
+                ("set_min_rps", None, json!({ "min_rps": 500.0 })),
+                ("a pause", hold(0.0), json!({})),
+                // It goes on from the held rate, but within its bounds.
+                ("the end of a pause", release(), json!({})),
+            ],
+        ),
+        (
+            adaptive(500.0),
+            true,
+            vec![("set_max_rps", None, json!({ "max_rps": 2.0 }))],
+        ),
+    ];
+    for (rate, mut is_fast, commands) in tests {
+        let config = TestConfig {
+            rate,
+            control_interval: Duration::from_secs(60),
+            ..an_hour_at(2.0)
+        };
+        let sent = Arc::new(AtomicU64::new(0));
+        let count = sent.clone();
+        let (tx, rx) = flume::unbounded();
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let user = std::thread::spawn(move || {
+            ready_rx.recv().unwrap();
+            let mut too_late = None;
+            'commands: for (name, command, params) in commands {
+                let given = Instant::now();
+                match command {
+                    Some(command) => tx.send(command).unwrap(),
+                    None => {
+                        let (response_tx, response_rx) = flume::bounded(1);
+                        let command = WorkerCommand::ControllerUpdate {
+                            action: name.into(),
+                            params,
+                            response_tx,
+                        };
+                        tx.send(command).unwrap();
+                        response_rx.recv().unwrap().unwrap();
+                    }
+                }
+                is_fast = !is_fast;
+                loop {
+                    let before = sent.load(Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let new = sent.load(Ordering::Relaxed) - before;
+                    if (new > 50) == is_fast {
+                        break;
+                    }
+                    if given.elapsed() > Duration::from_secs(20) {
+                        too_late = Some(name);
+                        break 'commands;
+                    }
+                }
+            }
+            // Also after a failure, or the test would last for an hour.
+            tx.send(WorkerCommand::Stop).unwrap();
+            too_late
+        });
+        http_test(config, move |_| Counted(count.clone()))
+            .external_commands(rx)
+            .ready_signal(ready_tx)
+            .run()
+            .unwrap();
+        assert_eq!(user.join().unwrap(), None);
+    }
+}
+
+/// Counts what it executes.
+struct Counted(Arc<AtomicU64>);
+
+impl RequestExecutor for Counted {
+    type Spec = HttpRequestSpec;
+    type PacketSource = netanvil_types::NoopPacketSource;
+
+    async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        MockExecutor::instant().execute(spec, context).await
+    }
+}
+
+/// The nice value of the current thread.
+#[cfg(target_os = "linux")]
+fn nice() -> i32 {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+    // The name before the parenthesis can contain anything.
+    let (_, fields) = stat.rsplit_once(") ").unwrap();
+    fields.split(' ').nth(16).unwrap().parse().unwrap()
+}
+
+/// Workers can be busy all the time, and the coordinator has to stop them then.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_coordinator_has_more_priority_than_the_workers() {
+    let before = nice();
+    let of_workers = Arc::new(Mutex::new(HashSet::new()));
+    let of_coordinator = Arc::new(Mutex::new(HashSet::new()));
+    let (workers, coordinator) = (of_workers.clone(), of_coordinator.clone());
+    http_test(one_second_at(100.0), move |_| {
+        workers.lock().unwrap().insert(nice());
+        MockExecutor::instant()
+    })
+    .on_progress(move |_| {
+        coordinator.lock().unwrap().insert(nice());
+    })
+    .run()
+    .unwrap();
+    // The caller gets its thread back as it was.
+    assert_eq!(nice(), before);
+    let only = |set: &Mutex<HashSet<i32>>| {
+        let set = set.lock().unwrap();
+        assert_eq!(set.len(), 1, "{set:?}");
+        *set.iter().next().unwrap()
+    };
+    let (worker, coordinator) = (only(&of_workers), only(&of_coordinator));
+    if worker == before {
+        eprintln!("no right to raise the priority");
+        assert_eq!(coordinator, before);
+    } else {
+        assert!(coordinator < worker, "{coordinator}, {worker}");
+    }
 }
 
 #[test]

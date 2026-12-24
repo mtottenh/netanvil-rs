@@ -72,8 +72,13 @@ impl StepRateController {
         }
     }
 
+    /// How far the schedule is.
+    fn position(&self) -> Duration {
+        self.reference.1 + self.clock.elapsed_since(self.reference.0)
+    }
+
     fn current_step_index(&self) -> usize {
-        let position = self.reference.1 + self.clock.elapsed_since(self.reference.0);
+        let position = self.position();
         self.steps
             .partition_point(|(offset, _)| *offset <= position)
             .saturating_sub(1)
@@ -104,13 +109,12 @@ impl RateController for StepRateController {
         self.current_rps
     }
 
-    fn next_change(&self) -> Option<Instant> {
-        let (since, position) = self.reference;
+    fn until_next_change(&self) -> Option<Duration> {
         if self.was_edited {
-            return Some(since);
+            return Some(Duration::ZERO);
         }
         let (offset, _) = self.steps.get(self.applied + 1)?;
-        since.checked_add(offset.saturating_sub(position))
+        Some(offset.saturating_sub(self.position()))
     }
 
     fn take_change(&mut self) -> Option<f64> {

@@ -5,15 +5,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow_array::{Array, BooleanArray};
 use arrow_ipc::reader::StreamReader;
-use netanvil_core::{TestResult, WorkerCommand};
+use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 #[cfg(feature = "v8")]
 use netanvil_runner::allow_js_plugins;
 use netanvil_runner::{prepare, prepare_on, run, Hooks, Machine};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput, Placement, PluginConfig,
-    PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result, SaturationAssessment,
-    TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, UdpProtocolConfig, ValueDistribution,
+    ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput, NetAnvilError, Placement,
+    PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result,
+    SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig,
+    UdpProtocolConfig, ValueDistribution,
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
@@ -810,6 +811,7 @@ fn an_event_log_is_never_written_over() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let test = prepare(TestConfig {
+        cores: 2,
         event_log: Some(EventLogOutput {
             output_dir: dir.path().to_str().unwrap().into(),
             sample_rate: 1.0,
@@ -817,13 +819,106 @@ fn an_event_log_is_never_written_over() {
         ..config(&[url(&server, "http")], None)
     })
     .unwrap();
-    let log = dir.path().join("events_core_0.arrow");
+    let log = dir.path().join("events_core_1.arrow");
     std::fs::write(&log, "precious").unwrap();
 
-    let error = test.run(Hooks::default()).unwrap_err().to_string();
-    assert!(error.contains("events_core_0.arrow"), "{error}");
+    let error = test.run(Hooks::default()).unwrap_err();
+    assert!(matches!(error, NetAnvilError::Config(_)), "{error}");
+    let error = error.to_string();
+    assert!(error.contains("events_core_1.arrow"), "{error}");
+    assert!(error.contains("use another directory"), "{error}");
     assert_eq!(std::fs::read(&log).unwrap(), b"precious");
+    // The file that it had created for its first core is gone.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     assert!(server.requests().is_empty());
+}
+
+/// The test is ready, and then somebody else decides that it does not begin.
+#[test]
+fn a_test_that_does_not_start_leaves_no_files() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let test = TestConfig {
+        cores: 2,
+        rate: serde_json::from_str(
+            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+        )
+        .unwrap(),
+        control_trace: Some(dir.path().join("trace").to_str().unwrap().into()),
+        event_log: Some(EventLogOutput {
+            output_dir: dir.path().join("events").to_str().unwrap().into(),
+            sample_rate: 1.0,
+        }),
+        ..config(&[url(&server, "http")], None)
+    };
+    let left = || {
+        let logs = std::fs::read_dir(dir.path().join("events"))
+            .unwrap()
+            .count();
+        (logs, dir.path().join("trace").exists())
+    };
+
+    let (gate, closed) = flume::bounded(1);
+    drop(gate);
+    let error = run(test.clone(), Hooks::new().start_gate(closed)).unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(left(), (0, false));
+
+    let (ready, nobody) = flume::bounded(1);
+    drop(nobody);
+    let error = run(test.clone(), Hooks::new().ready(ready)).unwrap_err();
+    assert!(error.to_string().contains("nobody waits"), "{error}");
+    assert_eq!(left(), (0, false));
+
+    // A trace that was there before is not this test's to remove or to change.
+    std::fs::write(dir.path().join("trace"), "old").unwrap();
+    let (gate, closed) = flume::bounded(1);
+    drop(gate);
+    run(test, Hooks::new().start_gate(closed)).unwrap_err();
+    assert_eq!(left(), (0, true));
+    assert_eq!(std::fs::read(dir.path().join("trace")).unwrap(), b"old");
+    assert!(server.requests().is_empty());
+}
+
+/// Also one that has sent nothing. A control trace from before is emptied then.
+#[test]
+fn a_test_that_is_stopped_after_its_start_keeps_its_log() {
+    let _alone = alone();
+    let server = recording::http();
+    for old_trace in [None, Some("left over\n".repeat(1000))] {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("trace");
+        if let Some(old) = &old_trace {
+            std::fs::write(&trace, old).unwrap();
+        }
+        let test = TestConfig {
+            duration: Duration::from_secs(60),
+            rate: serde_json::from_str(
+                r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+            )
+            .unwrap(),
+            control_trace: Some(trace.to_str().unwrap().into()),
+            event_log: Some(EventLogOutput {
+                output_dir: dir.path().to_str().unwrap().into(),
+                sample_rate: 1.0,
+            }),
+            ..config(&[url(&server, "http")], None)
+        };
+        let permit = SendPermit::unlimited();
+        permit.allow_requests(0);
+        // Stopped by its first tick, which shows that it has started.
+        let (commands, received) = flume::unbounded();
+        let hooks = Hooks::new()
+            .send_permit(permit)
+            .commands(received)
+            .on_window(move |_, _| drop(commands.send(WorkerCommand::StopNow)));
+        run(test, hooks).unwrap();
+        assert!(dir.path().join("events_core_0.arrow").is_file());
+        let written = std::fs::read_to_string(&trace).unwrap();
+        assert!(!written.contains("left over"), "{written}");
+        assert!(server.requests().is_empty());
+    }
 }
 
 /// Without the warmup, the log has the requests of the result.

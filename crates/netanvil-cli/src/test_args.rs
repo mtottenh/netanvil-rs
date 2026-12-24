@@ -423,9 +423,9 @@ struct RecordArgs {
     #[arg(long, value_name = "FIELD", requires = "external_metrics_url")]
     external_metrics_field: Option<String>,
 
-    /// Directory for a log of all requests (Arrow IPC, one file per core). For
-    /// a distributed test, the name of a new directory in the --artifact-dir of
-    /// each agent
+    /// Directory for a log of all requests (Arrow IPC, one file per core), which
+    /// must not have one yet. For a distributed test, the name of a new
+    /// directory in the --artifact-dir of each agent
     #[arg(long)]
     event_log_dir: Option<String>,
 

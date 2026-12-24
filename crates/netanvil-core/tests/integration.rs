@@ -337,14 +337,30 @@ fn step_rate_changes_throughput() {
     .unwrap();
 
     let mut gaps = gaps.lock().unwrap().clone();
-    // Everything that was due was sent and recorded once. Each core's first
-    // request has no gap.
+    // Everything that was sent was recorded once. Each core's first request has
+    // no gap.
     let generated = gaps.len() as u64 + 2;
     assert_eq!(result.total_errors, 0);
-    assert_eq!(result.abandoned_requests, 0);
     assert_eq!(result.total_requests, generated);
     assert_eq!(server.request_count(), generated);
     assert_eq!(result.histograms.response_time.len(), generated);
+    // And everything that was due was sent, or there would be a longer gap. Only
+    // the change of the rate makes one of another length on each core. After the
+    // stop, a worker leaves out requests that it would start late.
+    let is_regular = |gap| is_gap_at(gap, 100.0) || is_gap_at(gap, 300.0);
+    let irregular = |gaps: &[(Instant, Duration)]| {
+        let gaps = gaps.iter().filter(|(_, gap)| !is_regular(*gap));
+        gaps.count() as u64
+    };
+    let mut fast = (0..gaps.len()).filter(|&i| is_gap_at(gaps[i].1, 300.0));
+    let stopped = fast.nth(99).expect("the second step never came");
+    assert_eq!(result.saturation.backpressure_drops, 0);
+    assert!(irregular(&gaps[..=stopped]) <= 2, "{gaps:?}");
+    let abandoned = result.abandoned_requests;
+    assert!(
+        irregular(&gaps) <= 2 + abandoned,
+        "{abandoned} abandoned, {gaps:?}"
+    );
     gaps.sort();
     let slow = gaps
         .iter()

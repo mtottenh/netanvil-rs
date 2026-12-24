@@ -100,8 +100,12 @@ pub trait Constraint {
     /// it replaces.
     fn settle(&mut self, before: f64, applied: f64);
 
-    /// After `settle`: whether the rate is at a bound, for another `dt`.
-    fn at_bound(&mut self, bound: Option<Bound>, dt: Duration);
+    /// After `settle`, except during warmup: `rate` applies for another `dt`. That
+    /// was decided by the constraint `by`, or by none, and may be a bound.
+    fn decided(&mut self, rate: f64, by: Option<&str>, bound: Option<Bound>, dt: Duration);
+
+    /// Somebody else decides on the rate from now on, until `on_resume`.
+    fn on_pause(&mut self);
 
     /// Called instead of `evaluate` during warmup, unless the constraint is
     /// catastrophic.

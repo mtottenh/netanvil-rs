@@ -24,6 +24,7 @@ use netanvil_types::{
 };
 use serde_json::json;
 
+use super::attainment::{Attainment, Miss};
 use super::autotune::{fallback_gains, simc_gains, Gains, LoopTiming, Progress, StepTest};
 use super::constraint::{Constraint, ConstraintClass, EvalContext, Evaluation, RateRequest};
 use super::growth::growth_ticks;
@@ -87,13 +88,6 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 const MAX_GAP: Duration = POLICY_TICK.saturating_mul(3);
 /// Backoff when the signal is lost and configured to back off.
 const LOST_SIGNAL_CUT: f64 = 0.5;
-/// Time over which the error is averaged for the result.
-const MEAN_ERROR_SPAN: Duration = POLICY_TICK.saturating_mul(40);
-/// Mean error from which on the target counts as not reached.
-const NOT_REACHED: f64 = 0.1;
-/// The same if the metric has never been better than the target. The latency of a
-/// target without load hardly varies, so one a little lower is out of reach.
-const NEVER_REACHED: f64 = 0.05;
 
 enum Mode {
     /// The gains are final.
@@ -216,13 +210,11 @@ pub struct SetpointConstraint {
     last_severity: f64,
     /// Latest value of the metric as it was read.
     last_value: f64,
-    /// The rate that is applied, and whether it cannot go further.
-    applied: f64,
+    /// The rate that is applied, unless it is held or no window was evaluated yet,
+    /// and whether it cannot go further.
+    applied: Option<f64>,
     bound: Option<Bound>,
-    /// The error over the last minutes: its sum and that of the weights.
-    mean_error: (f64, f64),
-    /// The metric has been better than the target.
-    was_better: bool,
+    attainment: Attainment,
     now: Instant,
 }
 
@@ -259,10 +251,9 @@ impl SetpointConstraint {
             proposal: None,
             last_severity: 0.0,
             last_value: 0.0,
-            applied: 0.0,
+            applied: None,
             bound: None,
-            mean_error: (0.0, 0.0),
-            was_better: false,
+            attainment: Attainment::default(),
             now,
         }
     }
@@ -348,40 +339,45 @@ impl SetpointConstraint {
     }
 
     /// Why the rate at the end of the test need not be the right one.
-    ///
-    /// The rate follows the integral of the error, so the mean error is about zero
-    /// once the rate is right, however much the metric varies.
     fn not_there(&self) -> Option<String> {
-        let (sum, weights) = self.mean_error;
-        let error = if weights > 0.0 { sum / weights } else { 0.0 };
-        let (id, target, rate) = (&self.id, self.target, self.applied);
-        let least = match self.was_better {
-            true => NOT_REACHED,
-            false => NEVER_REACHED,
-        };
-        if error < -least {
+        let rate = self.applied?;
+        let (id, target) = (&self.id, self.target);
+        let miss = self.attainment.miss(id);
+        if let Some(Miss::Worse { error, was_better }) = miss {
+            let hint = match was_better {
+                true => "",
+                false => "; it may be out of reach even without load",
+            };
             return Some(format!(
                 "the setpoint '{id}' was not reached: at the end, at {rate:.0} rps, the metric was \
-                 {:.0}% worse than the target of {target} on average; it may be out of reach even \
-                 without load",
-                -100.0 * error
+                 {:.0}% worse than the target of {target} on average{hint}",
+                100.0 * error
             ));
         }
-        let tuning = matches!(self.mode, Mode::Approach | Mode::Testing(_));
-        if self.bound == Some(Bound::Highest) || !tuning && error < NOT_REACHED {
+        if self.bound == Some(Bound::Highest) {
             return None;
         }
-        Some(match tuning {
-            true => format!(
+        match miss {
+            Some(Miss::Better {
+                error,
+                kept_by: Some(other),
+            }) => Some(format!(
+                "limit '{other}' kept the rate below what the setpoint '{id}' would allow: at the \
+                 end, at {rate:.0} rps, the metric was {:.0}% better than the target of {target} \
+                 on average",
+                100.0 * error
+            )),
+            _ if matches!(self.mode, Mode::Approach | Mode::Testing(_)) => Some(format!(
                 "the gains of the setpoint '{id}' were still being tuned at the end; the rate of \
                  {rate:.0} rps may be far below the right one"
-            ),
-            false => format!(
+            )),
+            Some(Miss::Better { error, .. }) => Some(format!(
                 "the setpoint '{id}' was not reached: at the end, the metric was {:.0}% better than \
                  the target of {target} on average; the rate of {rate:.0} rps may be too low",
                 100.0 * error
-            ),
-        })
+            )),
+            _ => None,
+        }
     }
 
     fn cautious_gains(&self, ctx: &EvalContext, dead_time: Duration) -> Gains {
@@ -816,7 +812,7 @@ impl Constraint for SetpointConstraint {
                 self.smoother.reset();
                 self.reset_history();
                 self.abort_test();
-                self.mean_error = (0.0, 0.0);
+                self.attainment.interrupt();
                 let retreat = self.source.retreat(self.target);
                 return super::lost_signal(behavior, ctx.rate, retreat, LOST_SIGNAL_CUT);
             }
@@ -824,13 +820,7 @@ impl Constraint for SetpointConstraint {
         self.smoother
             .set_interval(self.source.spacing(self.interval));
         let smoothed = self.smoother.smooth(raw);
-        let (sum, weights) = self.mean_error;
-        let keep = (-ctx.dt / MEAN_ERROR_SPAN.as_secs_f64()).exp();
-        self.mean_error = (
-            keep * sum + ctx.dt * self.error(smoothed),
-            keep * weights + ctx.dt,
-        );
-        self.was_better |= self.error(smoothed) > 0.0;
+        self.attainment.observe(self.error(smoothed), ctx.dt);
         self.last_severity = match self.source.direction() {
             SignalDirection::HigherIsWorse => smoothed,
             SignalDirection::LowerIsWorse => 1.0 / smoothed.max(0.1),
@@ -852,7 +842,6 @@ impl Constraint for SetpointConstraint {
     }
 
     fn settle(&mut self, before: f64, applied: f64) {
-        self.applied = applied;
         if (applied / before - 1.0).abs() > 0.001 {
             self.approach.moved = Some(self.now);
         }
@@ -877,9 +866,17 @@ impl Constraint for SetpointConstraint {
         self.q_applied = Some(proposal.q - remembered);
     }
 
-    fn at_bound(&mut self, bound: Option<Bound>, dt: Duration) {
+    fn decided(&mut self, rate: f64, by: Option<&str>, bound: Option<Bound>, dt: Duration) {
         self.source.check_direction(bound, dt, self.target);
         self.bound = bound;
+        self.applied = Some(rate);
+        self.attainment.decided_by(by, dt.as_secs_f64());
+    }
+
+    fn on_pause(&mut self) {
+        self.source.pause();
+        self.attainment.interrupt();
+        self.applied = None;
     }
 
     fn on_resume(&mut self, now: Instant) {
@@ -895,8 +892,8 @@ impl Constraint for SetpointConstraint {
 
     fn warnings(&self) -> Vec<String> {
         let mut warnings = self.source.warnings();
-        // That explains it already.
-        if !self.source.goes_the_wrong_way() {
+        // One about the signal explains it already.
+        if !self.source.explains_a_miss() {
             warnings.extend(self.not_there());
         }
         warnings
@@ -948,8 +945,7 @@ impl Constraint for SetpointConstraint {
                         kd: 0.0,
                     });
                 }
-                self.mean_error = (0.0, 0.0);
-                self.was_better = false;
+                self.attainment = Attainment::default();
                 // The smoother holds values relative to the old target.
                 self.smoother.reset();
                 self.reset_history();

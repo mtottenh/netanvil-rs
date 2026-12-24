@@ -556,18 +556,20 @@ impl Arbiter {
                 self.descent = None;
             }
         }
-        let bound = if warming_up {
-            None
-        } else if rate <= self.bounds.min_rps * 1.001 {
+        let bound = if rate <= self.bounds.min_rps * 1.001 {
             Some(Bound::Lowest)
         } else if rate >= self.bounds.max_rps * 0.999 {
             Some(Bound::Highest)
         } else {
             None
         };
+        let by = binding.and_then(|slot| self.constraints.get(slot));
+        let by = by.map(|c| c.id().to_string());
         for c in &mut self.constraints {
             c.settle(self.rate, rate);
-            c.at_bound(bound, Duration::from_secs_f64(dt));
+            if !warming_up {
+                c.decided(rate, by.as_deref(), bound, Duration::from_secs_f64(dt));
+            }
         }
 
         tracing::debug!(
@@ -673,6 +675,12 @@ impl RateController for Arbiter {
 
     fn current_rate(&self) -> f64 {
         self.rate
+    }
+
+    fn pause(&mut self) {
+        for c in &mut self.constraints {
+            c.on_pause();
+        }
     }
 
     fn resume_from(&mut self, rps: f64) {

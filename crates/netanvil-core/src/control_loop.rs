@@ -59,6 +59,9 @@ impl ControlLoop {
             HoldCommand::Hold(rps) => {
                 tracing::info!(rps, "rate hold engaged");
                 self.hold = HoldState::Held { rps };
+                if let Some(controller) = &mut self.controller {
+                    controller.pause();
+                }
             }
             HoldCommand::Release => {
                 if let HoldState::Held { rps } = self.hold {
@@ -168,6 +171,9 @@ mod tests {
         fn resume_from(&mut self, rps: f64) {
             self.0 = rps;
         }
+        fn pause(&mut self) {
+            self.0 = -1.0;
+        }
         fn finish(&mut self) -> Result<(), String> {
             Err("no space".into())
         }
@@ -189,6 +195,8 @@ mod tests {
         control.hold(HoldCommand::Hold(50.0));
         assert_eq!(control.update(None), 50.0);
         assert_eq!(control.view().unwrap().held_rps, Some(50.0));
+        let rate = control.controller.as_ref().map(|c| c.current_rate());
+        assert_eq!(rate, Some(-1.0), "the controller knows about it");
     }
 
     #[test]

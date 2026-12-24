@@ -20,6 +20,7 @@
 //! updates, so it does not depend on the control interval.
 
 pub(crate) mod arbiter;
+mod attainment;
 pub mod autotune;
 pub mod builder;
 mod ceiling;

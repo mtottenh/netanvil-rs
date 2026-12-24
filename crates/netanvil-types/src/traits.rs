@@ -327,6 +327,10 @@ pub trait RateController {
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision;
     fn current_rate(&self) -> f64;
 
+    /// The coordinator holds the rate from now on. There are no updates until it
+    /// calls `resume_from`.
+    fn pause(&mut self) {}
+
     /// Called when the coordinator stops holding the rate and hands control
     /// back. `rps` is the rate the workers were actually running at.
     /// Feedback controllers must continue from it instead of from the rate they

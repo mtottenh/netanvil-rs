@@ -302,12 +302,21 @@ such a case:
 A target below the value without load cannot be reached at all: the rate goes down
 to _min_rps_.
 
-The result has a note if the gains were still being tuned at the end of the test, or
-if the metric was, on average over the last minutes, better than its target by more
-than 10% although the rate was below its highest value, or worse by as much. The
-last rate is then not an answer to the question which rate the target can take.
+The result has a note if the last rate need not be the answer to the question which
+rate the target can take:
 
-Make the test longer than that, set _cooldown.feedback_delay_ to the known delay
+- if the gains were still being tuned at the end of the test,
+- if the metric was better than its target by more than 10% on average over the last
+  minutes, and nearly all the time, although the rate was below its highest value,
+- if it was worse in the same way, or by 5% if it had never been better,
+- if another constraint kept the rate lower than the setpoint would have. The note
+  names it.
+
+There is no such note if the rate is held at the end. A metric that varies so much
+that it crosses the target now and then can also hide a rate that is too low. That
+was the case with a target of 50ms, 38ms without load and noise of 40%.
+
+Make the test longer than the tuning takes, set _cooldown.feedback_delay_ to the known delay
 to avoid an overshoot, or give the gains explicitly. With gains from a metric
 that varies by 20% from window to window at an interval of 3s, it typically takes
 2 to 3 minutes, and up to 11, to follow a capacity that halves or doubles.
@@ -341,9 +350,10 @@ The rate never rises without evidence that the target is healthy:
   decision to the other constraints: the rate can then grow as if there were no
   limit for this metric. The log and the notes to the result say how long a
   signal was missing.
-- With _Hold_, if the last value of the signal was beyond its limit or target, the
-  rate is first lowered once, by the factor by which the value was too high, but at
-  most by half. There will be no other value that would lower it.
+- With _Hold_, if the signal was beyond its limit or target at last, by the median of
+  its last three values, the rate is first lowered once, by the factor by which that
+  value was too high, but at most by half. There will be no other value that would
+  lower it.
 - A signal may have values less often than there are control intervals. If they
   usually come more than a tick apart, _stale_after_ticks_ counts these
   distances instead. The rate follows such a signal more slowly.
@@ -396,7 +406,10 @@ A signal must be known to rise or to fall when the rate rises. *--limit* tells
 from _<_ or _>_, and *--setpoint* from _,falls_. If that is wrong, the rate goes to
 *--min-rps* or *--max-rps* and stays there. When that happens and the signal has
 moved away from its limit or target, there is a warning in the log and in the notes
-to the result.
+to the result, 30 seconds after the rate has got there. To _--max-rps_ that can take
+half of the test because of the ceiling, and longer with a setpoint that has low
+gains. In a shorter test, a wrong direction goes unnoticed. There is also a note if
+the signal was beyond its limit or target at the end even at the lowest rate.
 
 Signals can also be pushed with *PUT /signal* on the control API. A pushed value
 is used until it is replaced, for at most 9 seconds. A source that stops pushing

@@ -1,5 +1,6 @@
 //! Reading one metric out of a `MetricsSummary`, including its absence.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection};
@@ -16,6 +17,9 @@ const BYTES_PER_MBIT: f64 = 125_000.0;
 const MAJORITY: f64 = 0.5;
 /// Largest step after the loss of a signal, as the part of the rate that is left.
 const LOWEST_RETREAT: f64 = 0.5;
+/// Number of values that decide on it. The very last one may be an outlier, or
+/// what the source says when it breaks.
+const LATEST_VALUES: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reading {
@@ -31,8 +35,8 @@ pub struct MetricSource {
     metric: MetricRef,
     presence: Presence,
     wrong_way: WrongWay,
-    /// Latest value of a signal, and the rate that it reflects.
-    latest: Option<(f64, f64)>,
+    /// Latest values of a signal, and the rates that they reflect.
+    latest: VecDeque<(f64, f64)>,
     failures: Failures,
 }
 
@@ -57,7 +61,7 @@ impl MetricSource {
             metric,
             presence: Presence::new(now),
             wrong_way: WrongWay::default(),
-            latest: None,
+            latest: VecDeque::new(),
             failures: Failures::default(),
         }
     }
@@ -72,8 +76,13 @@ impl MetricSource {
     /// Control was handed back after a break.
     pub fn restart(&mut self, now: Instant) {
         self.presence.restart(now);
-        self.latest = None;
+        self.latest.clear();
         self.failures.clear();
+    }
+
+    /// Somebody else decides on the rate from now on.
+    pub fn pause(&mut self) {
+        self.wrong_way.pause();
     }
 
     /// The rate was reduced: failures counted so far belong to the old rate.
@@ -113,17 +122,22 @@ impl MetricSource {
     /// there is not going to be any news that would lower the rate later. This is
     /// the right one if the signal is in proportion to the rate.
     pub fn retreat(&self, goal: f64) -> Option<f64> {
-        let (value, rate) = self.latest?;
-        let within = match self.direction() {
+        let within = |value: f64| match self.direction() {
             SignalDirection::HigherIsWorse => goal / value.max(0.0),
             SignalDirection::LowerIsWorse => value.max(0.0) / goal,
         };
+        let latest = self.latest.iter();
+        let mut latest: Vec<_> = latest
+            .map(|(value, rate)| (within(*value), *rate))
+            .collect();
+        latest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (within, rate) = *latest.get(latest.len() / 2)?;
         // Also if it is off the scale, this is only one step.
         (within < 1.0).then(|| rate * within.max(LOWEST_RETREAT))
     }
 
-    /// Whether it turned out that the direction of the signal is not as given.
-    pub fn goes_the_wrong_way(&self) -> bool {
+    /// Whether a warning says why the signal is not where it should be.
+    pub fn explains_a_miss(&self) -> bool {
         self.wrong_way.warning().is_some()
     }
 
@@ -158,9 +172,14 @@ impl MetricSource {
                     self.presence.found(signal, ctx.now);
                     self.wrong_way.observe(ctx.rate, value);
                     let cause = ctx.history.rate_before(ctx.now, ctx.delay);
-                    self.latest = Some((value, cause.unwrap_or(ctx.rate)));
+                    self.latest.push_back((value, cause.unwrap_or(ctx.rate)));
+                    if self.latest.len() > LATEST_VALUES {
+                        self.latest.pop_front();
+                    }
                 }
                 None if self.presence.is_lost(signal, ctx.now) => {
+                    // Nobody knows any more on which side of the goal it is.
+                    self.wrong_way.pause();
                     return Reading::Lost(signal.on_missing);
                 }
                 None => {}
@@ -346,6 +365,40 @@ mod tests {
         // ...unless there is little else.
         assert_eq!(p99(5_001, 0, Some(10)), Reading::Value(f64::INFINITY));
         assert_eq!(p99(10_000, 0, None), Reading::Value(f64::INFINITY));
+    }
+
+    #[test]
+    fn a_cut_forgets_all_failures() {
+        let now = Instant::now();
+        let metric = MetricRef::Internal(InternalMetric::LatencyP99);
+        let mut source = MetricSource::new(metric, now);
+        let mut p99 = |cut: bool, at: u64, total_requests, total_errors| {
+            if cut {
+                source.rate_was_cut();
+            }
+            let summary = MetricsSummary {
+                total_requests,
+                total_errors,
+                latency_p99_ns: Some(10_000_000),
+                ..Default::default()
+            };
+            let ctx = EvalContext {
+                summary: &summary,
+                now: now + Duration::from_secs(at),
+                dt: 1.0,
+                rate: 100.0,
+                history: &RateHistory::default(),
+                delay: POLICY_TICK,
+                last_increase: None,
+            };
+            source.read(&ctx, Some(200.0))
+        };
+        // One request per window proves little by itself.
+        for at in 0..10 {
+            p99(false, at, 1, 1);
+        }
+        assert_eq!(p99(false, 10, 1, 1), Reading::Value(f64::INFINITY));
+        assert_eq!(p99(true, 11, 1, 0), Reading::Value(10.0));
     }
 
     #[test]

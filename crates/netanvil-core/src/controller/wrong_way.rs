@@ -16,8 +16,10 @@ const DIFFERENT: f64 = 2.0;
 const PATIENCE: Duration = POLICY_TICK.saturating_mul(10);
 /// Change relative to the goal that is not just noise.
 const NOTABLE: f64 = 0.1;
-/// Number of values at the lowest rates of which the median is taken.
+/// Number of values at the lowest and at the highest rates of which the median is
+/// taken.
 const LOW_VALUES: usize = 9;
+const HIGH_VALUES: usize = 3;
 
 /// The rate cannot go further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,12 +34,23 @@ pub struct WrongWay {
     /// The values at the lowest rates, as pairs of rate and value in the order of
     /// the rates. Of those at the same rate, the latest come first.
     low: Vec<(f64, f64)>,
-    /// The highest rate, and the latest value there.
-    high: Option<(f64, f64)>,
+    /// The same at the highest rates, starting with the highest.
+    high: Vec<(f64, f64)>,
     /// The bound at which the rate has been, with the signal on the wrong side
     /// all the time, and for how long.
     stuck: Option<(Bound, Duration)>,
     warning: Option<String>,
+    /// For how long the signal has been beyond the goal at the lowest rate, in
+    /// spite of that, and what to say about it.
+    beyond: Option<(Duration, String)>,
+}
+
+/// The median rate and the median value.
+fn middle(values: &[(f64, f64)]) -> (f64, f64) {
+    (
+        median(values.iter().map(|(rate, _)| *rate)),
+        median(values.iter().map(|(_, value)| *value)),
+    )
 }
 
 impl WrongWay {
@@ -49,9 +62,17 @@ impl WrongWay {
         // The rate may have grown fast.
         let near = self.low[0].0 * DIFFERENT;
         self.low.retain(|(low, _)| *low <= near);
-        if self.high.is_none_or(|(highest, _)| rate >= highest) {
-            self.high = Some((rate, value));
-        }
+        let at = self.high.partition_point(|(high, _)| *high * 0.999 > rate);
+        self.high.insert(at, (rate, value));
+        self.high.truncate(HIGH_VALUES);
+        let near = self.high[0].0 / DIFFERENT;
+        self.high.retain(|(high, _)| *high >= near);
+    }
+
+    /// What follows does not continue what was before.
+    pub fn pause(&mut self) {
+        self.stuck = None;
+        self.beyond = None;
     }
 
     /// The rate is at a bound for another `dt`, or not. It should bring the
@@ -63,22 +84,35 @@ impl WrongWay {
         (name, direction): (&str, SignalDirection),
         goal: f64,
     ) {
-        let stuck = self.stuck.take();
-        let (Some(bound), Some(high)) = (bound, self.high) else {
+        let (stuck, beyond) = (self.stuck.take(), self.beyond.take());
+        let Some(bound) = bound.filter(|_| !self.low.is_empty()) else {
             return;
         };
-        let low = (
-            median(self.low.iter().map(|(rate, _)| *rate)),
-            median(self.low.iter().map(|(_, value)| *value)),
-        );
-        if self.warning.is_some() || high.0 < DIFFERENT * low.0 {
-            return;
-        }
+        let low = middle(&self.low);
+        let high = match bound {
+            // There will not be another value from there, and one can be an outlier.
+            Bound::Lowest => middle(&self.high),
+            // All of them have to be on the wrong side. Medians would overlap, so
+            // that fewer independent values would be enough.
+            Bound::Highest => self.high[0],
+        };
         // From here on, more is worse.
         let sign = match direction {
             SignalDirection::HigherIsWorse => 1.0,
             SignalDirection::LowerIsWorse => -1.0,
         };
+        if bound == Bound::Lowest && sign * (low.1 - goal) > 0.0 {
+            let time = beyond.map_or(Duration::ZERO, |(time, _)| time) + dt;
+            let what = format!(
+                "the signal '{name}' was beyond {goal} even at the lowest rate: at the end, it was \
+                 {:.4} at {:.0} rps",
+                low.1, low.0
+            );
+            self.beyond = Some((time, what));
+        }
+        if self.warning.is_some() || high.0 < DIFFERENT * low.0 {
+            return;
+        }
         let rise = sign * (high.1 - low.1);
         let wrong = match bound {
             Bound::Lowest => sign * (low.1 - goal) > 0.0 && rise < NOTABLE * goal / 2.0,
@@ -115,8 +149,12 @@ impl WrongWay {
         self.warning = Some(warning);
     }
 
+    /// That the direction is wrong, or else that not even the lowest rate helps.
     pub fn warning(&self) -> Option<String> {
-        self.warning.clone()
+        let beyond = self.beyond.as_ref();
+        let beyond = beyond.filter(|(time, _)| *time >= PATIENCE);
+        let beyond = beyond.map(|(_, what)| what.clone());
+        self.warning.clone().or(beyond)
     }
 }
 
@@ -139,7 +177,8 @@ mod tests {
             let bound = (i >= 3).then_some(bound);
             watch.check(bound, POLICY_TICK, ("s", direction), goal);
         }
-        watch.warning().is_some()
+        let warning = watch.warning();
+        warning.is_some_and(|w| w.contains("other way round"))
     }
 
     #[test]
@@ -161,6 +200,41 @@ mod tests {
         // It has nothing to do with this load, which is fine up to a point.
         assert!(!warned(HigherIsWorse, 50.0, highest, |_| 20.0));
         assert!(warned(HigherIsWorse, 50.0, lowest, |_| 80.0));
+    }
+
+    #[test]
+    fn one_value_at_the_highest_rate_can_be_an_outlier() {
+        // It is higher than it should be, but does rise with the rate.
+        let mut watch = WrongWay::default();
+        for (rate, value) in [(100.0, 60.0), (900.0, 90.0), (900.0, 90.0), (900.0, 10.0)] {
+            watch.observe(rate, value);
+        }
+        for _ in 0..20 {
+            watch.observe(100.0, 60.0);
+            let signal = ("s", HigherIsWorse);
+            watch.check(Some(Bound::Lowest), POLICY_TICK, signal, 50.0);
+        }
+        let warning = watch.warning().unwrap();
+        assert!(warning.contains("even at the lowest"), "{warning}");
+    }
+
+    #[test]
+    fn too_much_at_the_lowest_rate_is_mentioned_as_long_as_it_is_so() {
+        let mut watch = WrongWay::default();
+        let mut step = |bound, value| {
+            watch.observe(10.0, value);
+            watch.check(bound, POLICY_TICK, ("s", HigherIsWorse), 50.0);
+            watch.warning()
+        };
+        for _ in 0..9 {
+            assert_eq!(step(Some(Bound::Lowest), 80.0), None);
+        }
+        let warning = step(Some(Bound::Lowest), 80.0).unwrap();
+        assert!(
+            warning.contains("beyond 50 even at the lowest rate"),
+            "{warning}"
+        );
+        assert_eq!(step(None, 40.0), None);
     }
 
     #[test]

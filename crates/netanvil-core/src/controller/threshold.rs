@@ -284,10 +284,14 @@ impl Constraint for ThresholdConstraint {
         }
     }
 
-    fn at_bound(&mut self, bound: Option<Bound>, dt: Duration) {
+    fn decided(&mut self, _: f64, _: Option<&str>, bound: Option<Bound>, dt: Duration) {
         if let Limit::Known(limit) = self.limit {
             self.source.check_direction(bound, dt, limit);
         }
+    }
+
+    fn on_pause(&mut self) {
+        self.source.pause();
     }
 
     fn on_resume(&mut self, now: Instant) {

@@ -233,6 +233,164 @@ fn a_test_that_ends_far_from_the_target_says_so() {
     assert!(tuning > 0);
 }
 
+/// The error of a queue at the right rate can be large on average.
+#[test]
+fn a_settled_queue_is_not_far_from_the_target() {
+    for (target, noise, dt) in [(1000.0, 0.0, 3.0), (200.0, 0.2, 10.0)] {
+        for seed in 1..=2 {
+            let mut queue = RequestQueue::pool(seed);
+            let mut random = Noise(seed + 9);
+            let mut sim = Loop::new(p99_setpoint(target, json!({})), dt, 3600.0);
+            for end in (60..=1500).step_by(60) {
+                sim.run(60.0, |_, rate, dt| {
+                    let mut m = queue.window(rate, dt);
+                    let noisy = |ns: u64| (ns as f64 * (noise * random.next()).exp()) as u64;
+                    m.latency_p99_ns = m.latency_p99_ns.map(noisy);
+                    m
+                });
+                let case = format!("{target} ms, interval {dt} s, seed {seed}, {end} s");
+                let info = sim.controller.controller_info();
+                if end < 900 || info.params["constraints"][2]["state"]["tuning"] == 1.0 {
+                    continue;
+                }
+                assert_between(&case, sim.rate(), 900.0, 1100.0);
+                assert_eq!(sim.controller.warnings(), Vec::<String>::new(), "{case}");
+            }
+        }
+    }
+}
+
+/// A signal in proportion to the rate, 80 at 1600 rps, and what is said about it.
+fn proportional(sim: &mut Loop, secs: f64) -> String {
+    sim.run(secs, |_, rate, dt| {
+        let mut m = window(rate, dt);
+        m.external_signals.push(("load".into(), rate / 20.0));
+        m
+    });
+    sim.controller.warnings().join("\n")
+}
+
+fn load_setpoint(ki: f64) -> Value {
+    let gains = json!({ "kp": 0.05, "ki": ki });
+    by_default(setpoint(json!({ "name": "load" }), 80.0, gains))
+}
+
+#[test]
+fn what_kept_the_rate_below_a_setpoint_is_named() {
+    let mut config = load_setpoint(0.02);
+    let constraints = config["Adaptive"]["constraints"].as_array_mut().unwrap();
+    constraints.push(threshold("latency", json!("LatencyP99"), 200.0, json!({})));
+    let mut queue = RequestQueue::pool(1);
+    let mut sim = Loop::new(config, 3.0, 1200.0);
+    sim.run(1200.0, |_, rate, dt| {
+        let mut m = queue.window(rate, dt);
+        m.external_signals.push(("load".into(), rate / 20.0));
+        m
+    });
+    let warnings = sim.controller.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let expected = "limit 'latency' kept the rate below what the setpoint 'pid' would allow";
+    assert!(warnings[0].starts_with(expected), "{warnings:?}");
+}
+
+#[test]
+fn only_what_is_known_about_the_end_is_said_about_a_setpoint() {
+    let too_low = |warnings: &str| warnings.contains("may be too low");
+    let set = |sim: &mut Loop, action: &str, params: Value| {
+        sim.controller.apply_update(action, &params).unwrap();
+    };
+    let automatic = by_default(setpoint(json!({ "name": "load" }), 80.0, json!({})));
+    let mut sim = Loop::new(automatic, 3.0, 1200.0);
+    assert_eq!(proportional(&mut sim, 6.0), "", "only the warmup");
+    assert!(proportional(&mut sim, 30.0).contains("still being tuned"));
+    // Somebody else decides on the rate.
+    sim.controller.pause();
+    assert_eq!(sim.controller.warnings(), Vec::<String>::new());
+
+    let slow = || Loop::new(load_setpoint(0.001), 3.0, 1200.0);
+    let mut sim = slow();
+    assert!(too_low(&proportional(&mut sim, 300.0)));
+    sim.controller.pause();
+    assert_eq!(sim.controller.warnings(), Vec::<String>::new());
+    sim.controller.resume_from(1600.0);
+    assert_eq!(proportional(&mut sim, 60.0), "", "right since then");
+
+    // It cannot go any higher.
+    let mut sim = slow();
+    set(&mut sim, "set_max_rps", json!({ "max_rps": 100.0 }));
+    assert_eq!(proportional(&mut sim, 300.0), "");
+
+    // What was measured belongs to another target.
+    let mut sim = slow();
+    assert!(too_low(&proportional(&mut sim, 300.0)));
+    let target = sim.rate() / 20.0;
+    set(
+        &mut sim,
+        "constraint.pid.set_target",
+        json!({ "target": target }),
+    );
+    assert_eq!(proportional(&mut sim, 3.0), "");
+
+    // Nobody knows what became of the signal.
+    let mut sim = slow();
+    assert!(too_low(&proportional(&mut sim, 300.0)));
+    sim.run(300.0, |_, rate, dt| window(rate, dt));
+    let warnings = sim.controller.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("missing"), "{warnings:?}");
+}
+
+#[test]
+fn a_target_may_be_out_of_reach_if_the_metric_was_never_better() {
+    let load = |sim: &mut Loop, secs: f64, load: f64| {
+        sim.run(secs, |_, rate, dt| {
+            let mut m = window(rate, dt);
+            m.external_signals.push(("load".into(), load));
+            m
+        });
+        sim.controller.warnings().join("\n")
+    };
+    let mut sim = Loop::new(load_setpoint(0.001), 3.0, 1200.0);
+    load(&mut sim, 60.0, 70.0);
+    let before = load(&mut sim, 600.0, 96.0);
+    assert!(
+        before.contains("20% worse than the target of 80"),
+        "{before}"
+    );
+    assert!(!before.contains("even without load"), "{before}");
+    sim.controller
+        .apply_update("constraint.pid.set_target", &json!({ "target": 60.0 }))
+        .unwrap();
+    let never = load(&mut sim, 60.0, 96.0);
+    assert!(never.contains("even without load"), "{never}");
+}
+
+#[test]
+fn a_signal_that_is_lost_is_not_known_to_be_too_high_at_the_end() {
+    let limit = threshold("limit", json!({ "name": "load" }), 50.0, json!({}));
+    let mut sim = Loop::new(by_default(limit), 3.0, 600.0);
+    let mut warnings = |lost: bool| {
+        sim.run(300.0, |_, rate, dt| {
+            let mut m = window(rate, dt);
+            if !lost {
+                m.external_signals.push(("load".into(), 60.0 + rate));
+            }
+            m
+        });
+        sim.controller.warnings().join("\n")
+    };
+    let known = warnings(false);
+    assert!(
+        known.contains("beyond 50 even at the lowest rate"),
+        "{known}"
+    );
+    let lost = warnings(true);
+    assert!(
+        lost.contains("missing") && !lost.contains("beyond"),
+        "{lost}"
+    );
+}
+
 /// As recommended in netanvil-rate-control(7).
 #[test]
 fn the_recommended_gains_are_steady_on_queues() {
@@ -401,7 +559,7 @@ fn a_signal_that_was_too_high_when_it_was_lost_lowers_the_rate_once() {
             let result = sim.run(1200.0, |t, rate, dt| {
                 let mut m = window(rate, dt);
                 let load = match t {
-                    t if t < 597.0 => Some(rate / 10.0),
+                    t if t < 594.0 => Some(rate / 10.0),
                     t if t < 600.0 => Some(last),
                     _ => None,
                 };
@@ -424,6 +582,40 @@ fn a_signal_that_was_too_high_when_it_was_lost_lowers_the_rate_once() {
             assert_eq!(peak(late), lowest(late), "{case}");
         }
     }
+}
+
+#[test]
+fn the_rate_goes_down_from_the_one_that_was_too_high_when_the_signal_is_lost() {
+    // The signal is there for 60 s.
+    let run = |hold: Option<f64>, values: fn(f64) -> f64| {
+        let limit = threshold("limit", json!({ "name": "load" }), 50.0, json!({}));
+        let extra = json!({ "cooldown": { "feedback_delay": secs(12.0) } });
+        let config = adaptive(10.0, 5000.0, 100.0, json!([limit]), extra);
+        let mut sim = Loop::new(config, 3.0, 60.0);
+        let result = sim.run(60.0, |t, rate, dt| {
+            let mut m = window(rate, dt);
+            m.external_signals.push(("load".into(), values(t)));
+            m
+        });
+        if let Some(rate) = hold {
+            sim.controller.pause();
+            sim.controller.resume_from(rate);
+        }
+        let before = sim.rate();
+        sim.run(60.0, |_, rate, dt| window(rate, dt));
+        (result, before, sim.rate())
+    };
+    // One outlier, or a source that breaks with a last wrong value.
+    let (_, before, after) = run(None, |t| if t < 57.0 { 10.0 } else { 400.0 });
+    assert_eq!(after, before);
+    // The rate has grown since the one that caused the values.
+    let (result, before, after) = run(None, |t| if t < 54.0 { 10.0 } else { 60.0 });
+    let cause = result[result.len() - 4].1;
+    assert!(cause < 0.95 * before, "{cause} {before}");
+    assert_between("after", after / (cause * 50.0 / 60.0), 0.9, 1.01);
+    // The values from before a hold say nothing about the present rate.
+    let (_, before, after) = run(Some(3000.0), |t| if t < 48.0 { 10.0 } else { 90.0 });
+    assert_eq!((before, after), (3000.0, 3000.0));
 }
 
 #[test]

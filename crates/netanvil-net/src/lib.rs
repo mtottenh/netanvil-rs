@@ -15,6 +15,7 @@
 //! - [`UdpSockets`] -- UDP sockets, and who gives up when there are too few.
 //! - [`Message`] -- what to send, without copying large payloads.
 //! - [`StreamReader`] -- buffered reads for framed protocols.
+//! - [`Metered`] -- counts what is written to and read from a connection.
 //! - [`Attempt`] -- turns one request's progress into an `ExecutionResult`.
 //! - [`classify_connect`] / [`classify_io`] -- one mapping from OS errors to
 //!   `ExecutionError`.
@@ -26,6 +27,7 @@ mod descriptors;
 mod error;
 mod health;
 mod message;
+mod metered;
 mod oneshot;
 mod pool;
 mod ports;
@@ -45,6 +47,7 @@ pub use descriptors::{
 pub use error::{classify_connect, classify_io, invalid_request};
 pub use health::{probe, SocketState};
 pub use message::Message;
+pub use metered::Metered;
 pub use oneshot::{oneshot, Receiver, Sender};
 pub use pool::{Checkout, Closing, Key, Lease, Pool, PoolConfig, Reusable, Vacancy};
 pub use reader::{find, StreamReader};

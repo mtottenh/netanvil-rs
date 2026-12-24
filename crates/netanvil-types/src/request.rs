@@ -86,9 +86,11 @@ pub struct ExecutionResult {
     /// response code, 0 to 2 for Redis. Only for scripts and the event log;
     /// everything else uses the [`outcome`](Self::outcome).
     pub status: Option<u16>,
-    /// Bytes sent to the target (request payload size).
+    /// Bytes sent to the target, also if the request failed. Includes what the
+    /// protocol adds to the payload.
     pub bytes_sent: u64,
-    /// Bytes received from the target (response payload size).
+    /// Bytes received from the target, counted like those sent, except that HTTP
+    /// only counts the body.
     pub response_size: u64,
     pub error: Option<ExecutionError>,
     /// Response headers, populated when capture_headers is enabled on the executor.

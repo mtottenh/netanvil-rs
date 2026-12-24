@@ -12,7 +12,8 @@ use compio::net::TcpStream;
 use futures::future::{select, Either};
 use netanvil_net::{
     classify_connect, classify_io, close_socket, connect, Attempt, BufferCache, ConnectOptions,
-    ExclusiveSocket, Lease, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
+    ExclusiveSocket, Lease, Metered, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS,
+    MAX_DATAGRAM,
 };
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
@@ -221,7 +222,8 @@ impl DnsExecutor {
             socket, waiting, ..
         } = lease.conn();
         let BufResult(result, query) = socket.send(query).await;
-        attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
+        attempt.wrote(result.map_err(|e| classify_io("send", e))? as u64);
+        attempt.sent();
         let sent = self.counter.sent(attempt);
         let mut give_up = self.sockets.reclaimer().sent(waiting);
 
@@ -279,19 +281,18 @@ impl DnsExecutor {
         // Names are limited to 255 bytes, so queries are far below 64 KiB.
         let mut message = (query.len() as u16).to_be_bytes().to_vec();
         message.extend_from_slice(query);
-        let sent = message.len() as u64;
+        let mut stream = Metered::new(&*stream, Some(attempt));
         let BufResult(result, _) = stream.write_all(message).await;
         result.map_err(|e| classify_io("write", e))?;
-        attempt.sent(sent);
+        attempt.sent();
 
         let mut reader = StreamReader::new();
         let response = async {
-            let prefix = reader.take(stream, 2).await?;
+            let prefix = reader.take(&mut stream, 2).await?;
             let len = u16::from_be_bytes([prefix[0], prefix[1]]);
-            reader.take(stream, len.into()).await
+            reader.take(&mut stream, len.into()).await
         };
         let response = response.await.map_err(|e| classify_io("read", e))?;
-        attempt.received(2 + response.len() as u64);
         wire::check_response(query, &response)
     }
 }

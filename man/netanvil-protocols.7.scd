@@ -487,6 +487,27 @@ TCP targets support pluggable framing:
 	so long ones take no memory. The limit finds servers that use another
 	framing: text taken for a 4-byte length is longer than the default.
 
+# BYTES SENT AND RECEIVED
+
+For TCP, Redis, DNS and UDP, the numbers of bytes include everything that was
+written to and read from a connection or socket, also by requests that failed or
+timed out. So they include the framing and its padding, what *--mode* tells the
+server about sizes, the numbers of _sequenced_ datagrams and the whole RESP
+message, but no headers of UDP, TCP or lower layers. For HTTP, headers count as
+sent, but only bodies as received, and TLS adds nothing.
+
+These are missing:
+
+- requests that were still unfinished at the end of the test
+  (_abandoned-requests_)
+- responses that nobody waits for and that arrive after the last request on
+  their connection (*--no-response*, *--mode sink* and *bidir*), or for UDP, all
+  of them
+- the commands that prepare a Redis connection (AUTH and SELECT)
+
+Bytes count as sent when the kernel has taken them. If a request times out while
+it is written, or the connection breaks, the server may have got less.
+
 # SIZE DISTRIBUTIONS
 
 *--request-size* and *--response-size* accept either a bare integer or

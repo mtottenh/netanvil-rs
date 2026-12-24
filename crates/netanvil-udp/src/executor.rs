@@ -406,7 +406,8 @@ impl UdpExecutor {
         message.push(payload);
         let BufResult(result, buf) = message.send_on(socket).await;
         self.send_buffers.give(buf);
-        attempt.sent(result? as u64);
+        attempt.wrote(result? as u64);
+        attempt.sent();
         Ok(())
     }
 }

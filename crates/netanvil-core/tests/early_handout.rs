@@ -188,18 +188,33 @@ fn drops_are_visible_while_the_worker_is_still_stuck() {
     assert!(shown > 5_000, "{shown}");
 }
 
-/// When the test stops is not known exactly, but the worker that is not stuck
-/// shows it. As many are due for the other one.
+/// When the test stops is not known exactly, but the last request of the worker
+/// that is not stuck shows it. As many are due for the other one.
+///
+/// If that worker is late when the test is stopped, it abandons its last requests
+/// and does not show the end. Then only the lower limit is certain, and there is
+/// another run.
 #[test]
 fn a_stop_while_a_worker_is_stuck_loses_nothing() {
-    for block in [None, Some((ms(500), ms(2000)))] {
-        let config = two_workers(4_000.0, 60 * SECOND);
-        let outcome = run(config, block, vec![(ms(1500), WorkerCommand::Stop)]);
-        let of_one = 2_000.0 * outcome.last_of_worker_1.as_secs_f64();
-        let more = all(&outcome.result) as f64 - 2.0 * of_one;
-        // One of each at the start and at the end.
-        let result = &outcome.result;
-        assert!((-3.0..=3.0).contains(&more), "{more} more, {result:?}");
+    // A stuck worker abandons what fits into its channel, and the next request, which
+    // it has already taken out.
+    for (block, abandoned) in [(None, 0), (Some((ms(500), ms(2000))), 1025)] {
+        let mut is_certain = false;
+        for _ in 0..20 {
+            let config = two_workers(4_000.0, 60 * SECOND);
+            let outcome = run(config, block, vec![(ms(1500), WorkerCommand::Stop)]);
+            let of_one = 2_000.0 * outcome.last_of_worker_1.as_secs_f64();
+            let result = &outcome.result;
+            let more = all(result) as f64 - 2.0 * of_one;
+            // One of each at the start and at the end.
+            assert!(more >= -3.0, "{more} more, {result:?}");
+            is_certain = result.abandoned_requests <= abandoned;
+            if is_certain {
+                assert!(more <= 3.0, "{more} more, {result:?}");
+                break;
+            }
+        }
+        assert!(is_certain, "this machine is too busy to tell");
     }
 }
 

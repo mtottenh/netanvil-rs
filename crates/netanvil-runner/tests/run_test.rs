@@ -157,7 +157,7 @@ fn tcp_replies_may_be_large_unless_there_is_a_limit() {
         for plugin in [None, lua("{ payload = string.rep('x', 200000) }")] {
             let run = |options| {
                 let protocol = Some(ProtocolConfig::Tcp(options));
-                let mut config = config(&[target.clone()], protocol);
+                let mut config = config(std::slice::from_ref(&target), protocol);
                 config.plugin = plugin.clone();
                 run(config, Hooks::default()).unwrap()
             };

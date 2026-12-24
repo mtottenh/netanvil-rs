@@ -416,7 +416,7 @@ mod tests {
                 replies.sent(sent);
                 match is_lost(*i) {
                     true => replies.not_answered(),
-                    false => _ = replies.answered(sent, now),
+                    false => replies.answered(sent, now),
                 }
                 replies.selects_sample(MARGIN * 10, now)
             };

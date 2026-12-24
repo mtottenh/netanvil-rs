@@ -151,7 +151,7 @@ pub struct StoredNodeResult {
     pub workers_behind: Option<u64>,
     /// Whether its other workers keep up, so that more CPUs would not help it.
     #[serde(default)]
-    pub only_some_workers_behind: bool,
+    pub only_some_workers_behind: Option<bool>,
     /// Up to three of them, starting with the one that dropped the most.
     #[serde(default)]
     pub worst_workers: Vec<WorkerDrops>,
@@ -259,8 +259,9 @@ impl StoredNodeResult {
             latency_p99_ms: response(0.99),
             saturation: Some(r.saturation.assessment),
             client_signals: r.saturation.client_signals.clone(),
-            workers_behind: Some(r.saturation.workers_behind),
-            only_some_workers_behind: r.saturation.only_some_workers_behind,
+            workers_behind: r.saturation.workers_behind,
+            only_some_workers_behind: (r.saturation.workers_behind)
+                .map(|_| r.saturation.only_some_workers_behind),
             worst_workers: r.saturation.worst_workers.clone(),
             warnings: node.warnings.clone(),
         }
@@ -681,6 +682,14 @@ mod tests {
     #[test]
     fn each_agent_has_its_own_worst_workers() {
         let mut result = distributed();
+        // As from an agent of an older release.
+        let info = &mut result.nodes[0].result.saturation;
+        info.workers_behind = Some(0);
+        let mut old = serde_json::to_value(&*info).unwrap();
+        for new in ["workers_behind", "only_some_workers_behind"] {
+            assert!(old.as_object_mut().unwrap().remove(new).is_some());
+        }
+        *info = serde_json::from_value(old).unwrap();
         let worst = netanvil_types::WorkerDrops {
             worker: 5,
             cpu: None,
@@ -688,14 +697,16 @@ mod tests {
             backpressure_drops: 3,
         };
         let saturation = &mut result.nodes[1].result.saturation;
-        saturation.workers_behind = 1;
+        saturation.workers_behind = Some(1);
         saturation.worst_workers = vec![worst.clone()];
         let stored = StoredTestResult::from_distributed(&result, &[]);
         let nodes = stored.nodes.iter();
         let workers: Vec<_> = nodes
             .map(|n| (n.workers_behind, n.worst_workers.clone()))
             .collect();
-        assert_eq!(workers, [(Some(0), vec![]), (Some(1), vec![worst])]);
+        // Nothing is known about the first.
+        assert_eq!(workers, [(None, vec![]), (Some(1), vec![worst])]);
+        assert_eq!(stored.nodes[0].only_some_workers_behind, None);
     }
 
     #[test]

@@ -243,7 +243,7 @@ mod tests {
             latency_sum_ns: 9.5e10,
             backpressure_drops: 70,
             saturation: SaturationInfo {
-                workers_behind: 2,
+                workers_behind: Some(2),
                 ..Default::default()
             },
             packets: Default::default(),

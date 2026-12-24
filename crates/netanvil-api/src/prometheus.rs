@@ -272,14 +272,15 @@ pub(crate) fn exposition(state: &SharedState) -> String {
         if saturated { 1 } else { 0 }
     ));
 
-    out.push_str(
-        "# HELP netanvil_workers_behind Workers that dropped much more of their requests than the others, in the latest window.\n",
-    );
-    out.push_str("# TYPE netanvil_workers_behind gauge\n");
-    out.push_str(&format!(
-        "netanvil_workers_behind{label} {}\n",
-        s.workers_behind
-    ));
+    if let Some(workers_behind) = s.workers_behind {
+        out.push_str(
+            "# HELP netanvil_workers_behind Workers that dropped much more of their requests than the others, in the latest window.\n",
+        );
+        out.push_str("# TYPE netanvil_workers_behind gauge\n");
+        out.push_str(&format!(
+            "netanvil_workers_behind{label} {workers_behind}\n"
+        ));
+    }
 
     // CPU affinity ratio (only emit when there's data)
     if s.cpu_affinity_ratio > 0.0 {

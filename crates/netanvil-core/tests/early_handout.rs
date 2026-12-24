@@ -188,7 +188,7 @@ fn drops_are_visible_while_the_worker_is_still_stuck() {
     assert!(shown > 5_000, "{shown}");
     // The other one can only drop some if this machine is very busy.
     let saturation = &outcome.result.saturation;
-    assert_eq!(saturation.workers_behind, 1, "{saturation:?}");
+    assert_eq!(saturation.workers_behind, Some(1), "{saturation:?}");
     let worst = &saturation.worst_workers[0];
     assert_eq!(worst.worker, 0);
     assert_eq!(worst.requests_due, 20_000);

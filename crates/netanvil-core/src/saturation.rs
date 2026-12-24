@@ -505,7 +505,7 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         server_signals: server_signals(load, metrics),
         client_signals: Vec::new(),
         // Up to the caller as well.
-        workers_behind: 0,
+        workers_behind: Some(0),
         only_some_workers_behind: false,
         worst_workers: Vec::new(),
     };
@@ -548,7 +548,7 @@ fn name_workers(info: &mut SaturationInfo, per_worker: &[HandoutCounts], cpus: &
         .partition(|(_, counts)| is_behind(counts));
     behind.sort_by_key(|(_, counts)| std::cmp::Reverse(counts.dropped));
     let others: HandoutCounts = others.into_iter().map(|(_, counts)| *counts).sum();
-    info.workers_behind = behind.len() as u64;
+    info.workers_behind = Some(behind.len() as u64);
     info.only_some_workers_behind = !behind.is_empty() && part(&others) <= MAX_DROPPED;
     let worst = behind.into_iter().take(MAX_LISTED);
     info.worst_workers = worst
@@ -893,7 +893,7 @@ mod tests {
             name_workers(&mut info, &handed_out(per_worker), &[]);
             let worst = info.worst_workers;
             (
-                info.workers_behind,
+                info.workers_behind.unwrap_or(0),
                 worst.iter().map(|w| w.worker).collect::<Vec<_>>(),
             )
         };
@@ -933,7 +933,10 @@ mod tests {
         let only_some = |per_worker: &[(u64, u64)]| {
             let mut info = SaturationInfo::default();
             name_workers(&mut info, &handed_out(per_worker), &[]);
-            (info.workers_behind, info.only_some_workers_behind)
+            (
+                info.workers_behind.unwrap_or(0),
+                info.only_some_workers_behind,
+            )
         };
         assert_eq!(only_some(&[(8_049, 3_951), (1_284, 10_716)]), (1, false));
         assert_eq!(only_some(&[(11_900, 100), (1_284, 10_716)]), (1, true));
@@ -976,7 +979,7 @@ mod tests {
         assert_eq!(tick(second, [0, 40]).worst_workers, [drops(1, 6, 100, 40)]);
         assert_eq!(tick(2 * second, [0, 0]).worst_workers, []);
         let end = detector.finish(&empty, &timer, false);
-        assert_eq!(end.workers_behind, 1);
+        assert_eq!(end.workers_behind, Some(1));
         assert_eq!(end.worst_workers, [drops(1, 6, 200, 40)]);
         assert_eq!(end.backpressure_drops, 40);
     }

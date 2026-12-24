@@ -350,7 +350,7 @@ fn saturation(result: &StoredTestResult) -> String {
         signals.any(|signal| signal.is_lack_of_capacity())
     };
     let mut too_busy = result.nodes.iter().filter(lacks_capacity);
-    let only_some_workers = too_busy.all(|node| node.only_some_workers_behind);
+    let only_some_workers = too_busy.all(|node| node.only_some_workers_behind == Some(true));
     let client = || ClientSignal::describe_all(&result.client_signals, only_some_workers);
     match result.saturation {
         None => "unknown".into(),
@@ -371,7 +371,7 @@ mod tests {
             node_id: id.into(),
             client_signals: vec![ClientSignal::Backpressure],
             workers_behind: Some(workers_behind),
-            only_some_workers_behind: workers_behind == 1,
+            only_some_workers_behind: Some(workers_behind == 1),
             worst_workers: (workers_behind > 0)
                 .then_some(WorkerDrops {
                     worker: 5,

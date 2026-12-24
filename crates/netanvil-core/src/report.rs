@@ -298,7 +298,8 @@ impl fmt::Display for ProgressLine<'_> {
         // Even if the drops do not matter for the test as a whole.
         let worst = &u.saturation.worst_workers;
         let worst = &worst[..worst.len().min(1)];
-        if let Some(worst) = WorkerDrops::describe_worst(worst, u.saturation.workers_behind) {
+        let behind = u.saturation.workers_behind.unwrap_or(0);
+        if let Some(worst) = WorkerDrops::describe_worst(worst, behind) {
             write!(f, "  [{worst}]")?;
         }
         Ok(())

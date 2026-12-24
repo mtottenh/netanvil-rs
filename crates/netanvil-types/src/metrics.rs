@@ -302,8 +302,9 @@ pub struct SaturationInfo {
     /// Number of workers that did not take more than 1% of the requests that were
     /// due for them, and more than twice as large a part as the median worker, but
     /// at least 30. 0 if the drops are spread evenly: then no worker is special.
+    /// `null` if it is not known, as with an agent of an older release.
     #[serde(default)]
-    pub workers_behind: u64,
+    pub workers_behind: Option<u64>,
     /// Whether the other workers keep up: together they did not take at most 1% of
     /// their requests. Then more CPUs do not help. False if no worker is behind.
     #[serde(default)]
@@ -427,7 +428,7 @@ impl std::fmt::Display for WorkerDrops {
 impl SaturationInfo {
     /// The workers that are behind in one line, `None` if there are none.
     pub fn describe_workers_behind(&self) -> Option<String> {
-        WorkerDrops::describe_worst(&self.worst_workers, self.workers_behind)
+        WorkerDrops::describe_worst(&self.worst_workers, self.workers_behind.unwrap_or(0))
     }
 
     /// Whether the in-flight limit is all that speaks against the server. It may

@@ -341,7 +341,7 @@ fn saturation_healthy_when_no_signals() {
     let info = SaturationInfo {
         backpressure_drops: 0,
         backpressure_ratio: 0.0,
-        workers_behind: 0,
+        workers_behind: Some(0),
         only_some_workers_behind: false,
         worst_workers: vec![],
         handout_lead_mean_ns: None,
@@ -376,7 +376,7 @@ fn saturation_client_when_backpressure() {
     let info = SaturationInfo {
         backpressure_drops: 50,
         backpressure_ratio: 0.05, // 5% dropped
-        workers_behind: 0,
+        workers_behind: Some(0),
         only_some_workers_behind: false,
         worst_workers: vec![],
         handout_lead_mean_ns: None,
@@ -410,7 +410,7 @@ fn saturation_info_serializes_to_json() {
     let info = SaturationInfo {
         backpressure_drops: 10,
         backpressure_ratio: 0.02,
-        workers_behind: 0,
+        workers_behind: Some(0),
         only_some_workers_behind: false,
         worst_workers: vec![],
         handout_lead_mean_ns: None,

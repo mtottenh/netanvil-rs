@@ -38,7 +38,7 @@ impl Request {
         request.map_err(|e| format!("cannot make a request: {e}"))
     }
 
-    /// The same from a file.
+    /// Like [`Request::from_pem`], from a file.
     pub fn read(path: &Path) -> Result<Self, Error> {
         let pem = files::read_untrusted(path)?;
         Self::from_pem(&pem).map_err(Error::file(path))

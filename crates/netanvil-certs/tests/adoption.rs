@@ -114,8 +114,15 @@ fn a_ca_of_a_company_can_be_used() {
     let usages = "keyUsage=critical,keyCertSign,cRLSign,digitalSignature";
     for (key, name) in [
         (&EC[..], "/C=DE/O=Example GmbH/CN=Example CA"),
+        // Nothing here can check with SHA-512 whether it has signed itself.
         (
-            &["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384"],
+            &[
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-384",
+                "-sha512",
+            ],
             "/CN=Example CA",
         ),
         (&["-newkey", "ed25519"], "/O=Müller/CN=CA"),
@@ -296,29 +303,33 @@ fn a_ca_below_another_one_is_not_taken_over() {
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.use_authority_key_identifier_extension = true;
         (params, KeyPair::generate().unwrap())
     };
     let (root, root_key) = authority("the first");
     let root = root.self_signed(&root_key).unwrap();
-    let (below, key) = authority("below it");
-    let below = below.signed_by(&key, &root, &root_key).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, content: String| fs::write(dir.path().join(name), content).unwrap();
-    write("ca.crt", below.pem());
-    write("ca.key", key.serialize_pem());
-    let mode = fs::Permissions::from_mode(0o600);
-    fs::set_permissions(dir.path().join("ca.key"), mode).unwrap();
-    let error = error(dir.path());
-    assert!(error.contains("another CA has signed this one"), "{error}");
+    // The second can also be the first with a new key.
+    for name in ["below it", "the first"] {
+        let (below, key) = authority(name);
+        let below = below.signed_by(&key, &root, &root_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let write = |name: &str, content: String| fs::write(path(name), content).unwrap();
+        write("ca.crt", below.pem());
+        write("ca.key", key.serialize_pem());
+        let mode = fs::Permissions::from_mode(0o600);
+        fs::set_permissions(path("ca.key"), mode).unwrap();
+        let error = error(dir.path());
+        assert!(error.contains("another CA has signed this one"), "{error}");
 
-    let own = KeyPair::generate().unwrap();
-    let leader = CertificateParams::default().signed_by(&own, &below, &key);
-    let leader = leader.unwrap();
-    assert_eq!(client(below.der(), leader.der(), &[]), Ok(()));
-    write("leader.crt", leader.pem());
-    let path = |name: &str| dir.path().join(name);
-    let refused = openssl_verify(&path("ca.crt"), &path("leader.crt"), &[]).unwrap_err();
-    assert!(refused.contains("issuer certificate"), "{refused}");
+        let own = KeyPair::generate().unwrap();
+        let leader = CertificateParams::default().signed_by(&own, &below, &key);
+        let leader = leader.unwrap();
+        assert_eq!(client(below.der(), leader.der(), &[]), Ok(()));
+        write("leader.crt", leader.pem());
+        let refused = openssl_verify(&path("ca.crt"), &path("leader.crt"), &[]).unwrap_err();
+        assert!(refused.contains("issuer certificate"), "{refused}");
+    }
 }
 
 /// It would be of no use to find out when somebody connects.

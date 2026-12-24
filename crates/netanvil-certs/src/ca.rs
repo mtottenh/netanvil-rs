@@ -17,7 +17,7 @@ use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::RootCertStore;
 use time::OffsetDateTime;
-use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::prelude::{FromDer, X509Certificate, X509Error};
 
 use crate::certificate::{check_addresses, utc, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
@@ -331,7 +331,12 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
     if ca.public_key().raw != key.0.public_key_der() {
         return Err("the certificate and the key of the CA do not belong together".into());
     }
-    if ca.issuer().as_raw() != ca.subject().as_raw() {
+    // With a new key, a CA can keep its name and sign this with the old one.
+    let by_another_key = matches!(
+        ca.verify_signature(None),
+        Err(X509Error::SignatureVerificationError)
+    );
+    if ca.issuer().as_raw() != ca.subject().as_raw() || by_another_key {
         return Err(
             "another CA has signed this one. OpenSSL, and with it curl, only trusts the first CA \
              of such a chain, so make a new one: netanvil-cli certs init --cluster"

@@ -264,11 +264,18 @@ While lost requests hold all sockets, many others can queue up. To send all of
 them once there is room could be more than the server can take, even if the rate
 of the test is not. So if at some time far more requests in a row were lost than
 the server usually loses, only as many of the queue are sent as were answered in
-that time. This does not happen if a server loses requests at random, however many
-it loses. The others fail at once with the same client-side error, as if they had waited too long. That is also so if the
-server could have taken them all, which cannot be known. They count neither as
-errors of the server nor as lost, and if they are many, the test reports that it
-had too few connections.
+that time. The others fail at once with the same client-side error, as if they had
+waited too long. That is also so if the server could have taken them all, which
+cannot be known. They count neither as errors of the server nor as lost, and if
+they are many, the test reports that it had too few connections.
+
+This does not happen if each request is lost at random with the same probability,
+unless that is about 40 % or more: then the start of a test can look like an
+outage, and some requests of the first seconds are refused. But networks often
+lose several datagrams in a row, and each such burst can look like an outage. If
+sockets are scarce, so that requests queue up, that can refuse requests again and
+again and end in "too few connections". With more sockets than wait for a reply at
+any time (*--udp-max-sockets*), nothing queues up, and no request is refused.
 
 After the load generator was held up for a second or more, _raw_ matching and DNS
 may not get back to the full rate, although the server answers. This happens if

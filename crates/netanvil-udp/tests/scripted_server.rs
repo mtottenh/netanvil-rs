@@ -1251,12 +1251,16 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
 }
 
 /// Answers at most `per_second` datagrams, and the same for 50 ms at once.
-/// Counts those that it answers.
-fn capped_server(per_second: f64, answered: Arc<AtomicUsize>) -> Server {
+/// Counts those that it answers. At the start it is `silent` for a while.
+fn capped_server(per_second: f64, silent: Duration, answered: Arc<AtomicUsize>) -> Server {
     let burst = per_second / 20.0;
-    let (mut tokens, mut last) = (burst, Instant::now());
+    let start = Instant::now();
+    let (mut tokens, mut last) = (burst, start);
     serve(move |s, peer, data, _| {
         let now = Instant::now();
+        if now - start < silent {
+            return;
+        }
         tokens = burst.min(tokens + (now - last).as_secs_f64() * per_second);
         last = now;
         if tokens >= 1.0 {
@@ -1269,31 +1273,43 @@ fn capped_server(per_second: f64, answered: Arc<AtomicUsize>) -> Server {
 
 /// This process gets no CPU for a while. The requests that were due meanwhile
 /// are too many at once, but the rate is one that the server can handle.
+#[compio::test]
+async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
+    recovers(1200.0, 600, Duration::ZERO, Duration::from_millis(900)).await;
+}
+
+/// The same if the requests wait because the server is silent, and has never
+/// answered before.
+#[compio::test]
+async fn a_server_near_its_limit_recovers_from_an_outage_at_the_start() {
+    recovers(300.0, 32, Duration::from_millis(2500), Duration::ZERO).await;
+}
+
+/// Whether a server near its limit answers most of `rate` requests per second three seconds after it
+/// was `silent`, or this process had a `pause`.
 ///
 /// The machine may hold this up again. After more than 50 ms, the requests are
 /// again too many at once, and the server loses some. That is no fault of the
 /// client, so wait until this ran without a pause for three seconds.
-#[compio::test]
-async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
-    const RATE: f64 = 1200.0;
+async fn recovers(rate: f64, max_sockets: usize, silent: Duration, pause: Duration) {
     const SECOND: Duration = Duration::from_secs(1);
     let answered = Arc::new(AtomicUsize::new(0));
-    let server = capped_server(1300.0, answered.clone());
+    let server = capped_server(rate * 1.08, silent, answered.clone());
     let executor = Rc::new(UdpExecutor::with_config(UdpConfig {
         request_timeout: Duration::from_secs(60),
-        max_sockets: 600,
+        max_sockets,
         ..Default::default()
     }));
     let spec = Rc::new(spec(server.addr, b"ping"));
     let start = Instant::now();
-    let due = |n: usize| start + Duration::from_secs_f64(n as f64 / RATE);
+    let due = |n: usize| start + Duration::from_secs_f64(n as f64 / rate);
     let mut sent = 0;
     let mut has_stalled = false;
-    let (mut last_run, mut undisturbed_since) = (start, start);
+    let (mut last_run, mut undisturbed_since) = (start, start + silent);
     let mut in_last_second = None;
     loop {
         if !has_stalled && start.elapsed() > SECOND {
-            std::thread::sleep(Duration::from_millis(900));
+            std::thread::sleep(pause);
             has_stalled = true;
         }
         while due(sent) <= Instant::now() {
@@ -1304,16 +1320,16 @@ async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
         compio::time::sleep(Duration::from_millis(1)).await;
         let now = Instant::now();
         if now - last_run > Duration::from_millis(40) {
-            (undisturbed_since, in_last_second) = (now, None);
+            (undisturbed_since, in_last_second) = (now.max(start + silent), None);
         }
         last_run = now;
-        let undisturbed = now - undisturbed_since;
+        let undisturbed = now.saturating_duration_since(undisturbed_since);
         if undisturbed >= 2 * SECOND && has_stalled {
             in_last_second.get_or_insert_with(|| answered.load(SeqCst));
         }
         if let Some(before) = in_last_second.filter(|_| undisturbed >= 3 * SECOND) {
             let answered = answered.load(SeqCst) - before;
-            assert!(answered as f64 >= RATE * 0.7, "{answered} per second");
+            assert!(answered as f64 >= rate * 0.7, "{answered} per second");
             return;
         }
         assert!(start.elapsed() < 60 * SECOND, "this machine is too busy");

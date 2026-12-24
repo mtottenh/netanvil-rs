@@ -369,14 +369,19 @@ fn slow_replies_are_noticed_after_an_outage() {
     }
 }
 
-/// Loss that never changes is no reason to refuse requests, however much it is.
+/// Loss that never changes is no reason to refuse requests. Only if about half of
+/// all or more get lost, the start of a test can look like an outage, and some
+/// requests of the first seconds are refused. The more are lost, the more likely
+/// this is.
 #[test]
-fn steady_loss_turns_no_request_away() {
+fn steady_loss_turns_hardly_any_request_away() {
+    const SECONDS: u64 = 20;
     let sec = Duration::from_secs;
-    // With few sockets, few are lost at a time.
-    for (rate, sockets) in [(65, 8), (300, 16), (1500, 128), (1500, 600)] {
-        for percent in [1, 10, 20, 40, 60] {
-            for seed in 0..3 {
+    for percent in [1, 10, 20, 30, 45, 60] {
+        // With few sockets, few are lost at a time.
+        for (rate, sockets) in [(65, 8), (300, 16), (1500, 128), (1500, 600)] {
+            let mut turned_away = Vec::new();
+            for seed in 0..10 {
                 let case = Case {
                     interval: sec(1) / rate,
                     sockets,
@@ -386,13 +391,17 @@ fn steady_loss_turns_no_request_away() {
                     special_delay: None,
                     changes_at: sec(0),
                     judged_from: sec(0),
-                    end: sec(20),
+                    end: sec(SECONDS),
                     seed,
                     ..CASE
                 };
-                let outcome = simulate(case);
-                assert_eq!(outcome.turned_away, 0, "{case:?}: {outcome:?}");
+                turned_away.push(simulate(case).turned_away);
             }
+            let sum: u64 = turned_away.iter().sum();
+            let sent = u64::from(rate) * SECONDS * turned_away.len() as u64;
+            let accepted = if percent <= 30 { 0 } else { sent / 100 };
+            let case = format!("{percent} %, {rate}/s, {sockets} sockets");
+            assert!(sum <= accepted, "{case}: {turned_away:?} of {sent}");
         }
     }
 }
@@ -403,11 +412,26 @@ fn steady_loss_turns_no_request_away() {
 #[test]
 fn a_server_near_its_limit_recovers_from_an_outage() {
     let ms = Duration::from_millis;
-    // With so few sockets, few are lost.
-    let loads = [(1235, 600, 65.0), (1235, 24, 8.0), (1235, 16, 20.0)];
-    for (rate, sockets, burst) in loads.into_iter().chain([(65, 16, 4.0), (20, 8, 2.0)]) {
-        for outage in [500, 1000] {
-            let end = 20_000 + outage;
+    let many = [(1235, 600, 65.0), (1235, 128, 20.0)];
+    // Then few are lost.
+    let few = [
+        (1235, 24, 8.0),
+        (1235, 16, 20.0),
+        (65, 16, 4.0),
+        (20, 8, 2.0),
+    ];
+    // If it is silent from the start, it is not known how much it usually loses.
+    let outages = [
+        (20_000, 500),
+        (20_000, 1000),
+        (0, 300),
+        (0, 1000),
+        (0, 2000),
+        (0, 3000),
+    ];
+    for (rate, sockets, burst) in many.into_iter().chain(few) {
+        for (start, outage) in outages {
+            let end = start + outage;
             let case = Case {
                 interval: Duration::from_secs(1) / rate,
                 sockets,
@@ -416,7 +440,8 @@ fn a_server_near_its_limit_recovers_from_an_outage() {
                 special: Special::Share(0.0),
                 delay: ms(0),
                 capacity: (f64::from(rate) / 0.95, burst),
-                outage: (ms(20_000), ms(end)),
+                outage: (ms(start), ms(end)),
+                changes_at: ms(0),
                 judged_from: ms(end + 3000),
                 end: ms(end + 6000),
                 ..CASE

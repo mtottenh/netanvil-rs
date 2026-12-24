@@ -73,6 +73,10 @@ const SAMPLED_IN_SILENCE: f64 = 0.25;
 /// this many if there were so many.
 const USUAL_LOSS_OF: f64 = 256.0;
 
+/// So many are assumed to have been answered before a test that starts with an
+/// outage.
+const ASSUMED_ANSWERED: f64 = 128.0;
+
 /// Something else than the usual losses has to be this much more likely as the
 /// cause of a stretch of lost requests: e^11, or 60,000 times. As the stretch
 /// can begin at each lost request, it is that much times their number.
@@ -160,6 +164,31 @@ impl UsualLoss {
         self.sent = self.sent * forget + more(sent, self.until.0);
         self.lost = self.lost * forget + more(lost, self.until.1);
         self.until = (sent, lost);
+    }
+
+    fn is_known(&self) -> bool {
+        self.sent > 0.0
+    }
+
+    /// The first look. Of the first `sent` requests, `lost` got no reply. Later
+    /// ones got none either, with these `numbers`.
+    ///
+    /// If hardly any was answered, that is no usual loss, but an outage at the
+    /// start. Then assume that some were answered before.
+    fn start(&mut self, sent: u64, lost: u64, numbers: impl Iterator<Item = u64>) {
+        self.until = (sent, lost);
+        let mut all = (sent, lost);
+        for number in numbers {
+            all = (number + 1, all.1 + 1);
+        }
+        if all.0 == 0 {
+            return;
+        }
+        let is_outage = all.0 * 4 <= all.1 * 5;
+        (self.sent, self.lost) = match is_outage {
+            true => (ASSUMED_ANSWERED, 0.0),
+            false => (all.0 as f64, all.1 as f64),
+        };
     }
 
     /// Considering how much the share of so few can be off.
@@ -463,13 +492,19 @@ impl Waiting {
             e.since + margin / 2 <= since && now.saturating_duration_since(e.since) >= 2 * usual
         };
         let queue = self.queue.borrow();
-        let mut usual_loss = self.usual_loss.get();
+        let lost = || {
+            let overdue = queue.iter().take_while(is_overdue);
+            let lost = overdue.filter(|e| !e.give_up.is_abandoned());
+            lost.map(|e| e.number)
+        };
         // All before the oldest one have ended.
         let ended = queue.front().map_or(self.sent.get(), |e| e.number);
-        usual_loss.update(ended, self.lost.get());
+        let mut usual_loss = self.usual_loss.get();
+        match usual_loss.is_known() {
+            true => usual_loss.update(ended, self.lost.get()),
+            false => usual_loss.start(ended, self.lost.get(), lost()),
+        }
         self.usual_loss.set(usual_loss);
-        let overdue = queue.iter().take_while(is_overdue);
-        let lost = overdue.filter(|e| !e.give_up.is_abandoned());
         // How much more likely each request is if the target answered only a fifth
         // as many as usual at that time. Find the stretch with the largest sum.
         let loss = usual_loss.at_most();
@@ -479,7 +514,7 @@ impl Waiting {
         let mut previous = None;
         let (mut sum, mut answered) = (0.0, 0);
         let (mut largest, mut may_send) = (0.0, 0);
-        for number in lost.map(|e| e.number) {
+        for number in lost() {
             let between = previous.map_or(0, |previous| number - previous - 1);
             previous = Some(number);
             sum += between as f64 * for_answered;

@@ -855,14 +855,19 @@ fn the_first_window_does_not_include_the_setup_time() {
 }
 
 /// A generator that needs a while keeps the queue full.
-struct SlowGenerator(SimpleGenerator);
+struct SlowGenerator {
+    inner: SimpleGenerator,
+    /// Told about each call, before it takes its time.
+    called: flume::Sender<()>,
+}
 
 impl RequestGenerator for SlowGenerator {
     type Spec = HttpRequestSpec;
 
     fn generate(&mut self, ctx: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        let _ = self.called.send(());
         std::thread::sleep(Duration::from_millis(100));
-        self.0.generate(ctx)
+        self.inner.generate(ctx)
     }
 }
 
@@ -887,7 +892,10 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     warmup.unwrap();
     (0..300).for_each(|_| fire(start));
     (0..200).for_each(|_| fire(measure_from));
+    let (called_tx, called_rx) = flume::unbounded();
     let stopping = std::thread::spawn(move || {
+        // From the first call: the worker may be late.
+        called_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(250));
         control_tx.send(WorkerControl::AbandonLate).unwrap();
         std::thread::sleep(Duration::from_millis(250));
@@ -909,7 +917,10 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
     rt.block_on(io_worker_loop(
         config,
-        SlowGenerator(SimpleGenerator::get(vec!["http://mock.test/".into()])),
+        SlowGenerator {
+            inner: SimpleGenerator::get(vec!["http://mock.test/".into()]),
+            called: called_tx,
+        },
         Rc::new(NoopTransformer),
         Rc::new(MockExecutor::new()),
         metrics,
@@ -929,6 +940,62 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     assert!(finished[0] >= 1, "{finished:?}");
     assert_eq!(finished[1], 0);
     assert_eq!([finished[0] + abandoned[0], abandoned[1]], [300, 207]);
+}
+
+/// On the first flush, a late request arrives together with the stop. The end of
+/// the warmup makes the worker flush between the abandoning of late requests and
+/// the next batch.
+struct ArrivesLate(RefCell<Option<Box<dyn FnOnce()>>>);
+
+impl EventRecorder for ArrivesLate {
+    fn record(&self, _result: &ExecutionResult, _warmup: bool) {}
+    fn flush(&self) {
+        if let Some(arrive) = self.0.borrow_mut().take() {
+            arrive();
+        }
+    }
+}
+
+#[test]
+fn a_late_request_that_arrives_after_the_others_were_abandoned_is_not_started() {
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let start = Instant::now() - Duration::from_secs(1);
+    let begin = WorkerControl::Start {
+        at: start,
+        measure_from: start,
+    };
+    control_tx.send(begin).unwrap();
+    control_tx.send(WorkerControl::AbandonLate).unwrap();
+    let arrive = move || {
+        let due = Instant::now() - HANDOUT_LEAD * 2;
+        let request = ScheduledRequest {
+            intended_time: due,
+            sent_time: due,
+        };
+        fire_tx.send(request).unwrap();
+        let stop = WorkerControl::Stop { at: Instant::now() };
+        control_tx.send(stop).unwrap();
+    };
+
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
+    config.control_rx = control_rx;
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://mock.test/".into()]),
+        Rc::new(NoopTransformer),
+        Rc::new(MockExecutor::new()),
+        WorkerMetrics {
+            measured: Rc::new(HdrMetricsCollector::new(0, vec![], false)),
+            warmup: Some(Rc::new(HdrMetricsCollector::new(0, vec![], false))),
+        },
+        Rc::new(ArrivesLate(RefCell::new(Some(Box::new(arrive))))) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    let snapshots: Vec<_> = metrics_rx.drain().collect();
+    assert_eq!(outcomes(&snapshots), (0, 0, 0, 1));
 }
 
 /// During each of its calls, which take a while, the timer thread ends the test.

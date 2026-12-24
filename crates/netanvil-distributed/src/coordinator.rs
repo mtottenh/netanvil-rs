@@ -16,6 +16,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use netanvil_core::clock::Clock;
 use netanvil_core::control_loop::{override_signals, ControlLoop};
 use netanvil_core::Limits;
+use netanvil_core::TraceFile;
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
     heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
@@ -318,7 +319,17 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let timing = control_timing(&config);
         let new_controller = move |start| {
             let clock = Arc::new(RuntimeClock);
-            netanvil_core::build_rate_controller(&rate, &timing, start, clock, trace.as_deref())
+            let trace_file = TraceFile::open(&rate, trace.as_deref());
+            let controller = netanvil_core::build_rate_controller(
+                &rate,
+                &timing,
+                start,
+                clock,
+                trace.as_deref(),
+            )?;
+            // Built when the agents are ready: the test starts now.
+            trace_file.start();
+            Ok(controller)
         };
         Self {
             client: Rc::new(client),

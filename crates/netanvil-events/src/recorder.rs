@@ -22,7 +22,7 @@ use crate::schema::{ConstantValue, EventSchema};
 use crate::writer::{Disk, EventWriter, FileHandle};
 
 /// The name of the file of a worker's log.
-fn file_name(core_id: usize) -> String {
+pub(crate) fn file_name(core_id: usize) -> String {
     format!("events_core_{core_id}.arrow")
 }
 
@@ -115,22 +115,7 @@ enum ConstantBuilder {
 }
 
 impl ArrowEventRecorder {
-    /// Create a new recorder for the given core, writing to `{output_dir}/events_core_{core_id}.arrow`.
-    /// The file must not exist yet.
-    pub fn new(
-        core_id: usize,
-        schema: &EventSchema,
-        output_dir: &str,
-        anchor: TimeAnchor,
-        writer: &EventWriter,
-    ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(output_dir)?;
-        let path = Path::new(output_dir).join(file_name(core_id));
-        let file = std::fs::File::create_new(&path)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Self::with_disk(core_id, schema, Box::new(file), anchor, writer)
-    }
-
+    /// A recorder for the given core that writes to `disk`.
     pub(crate) fn with_disk(
         core_id: usize,
         schema: &EventSchema,

@@ -202,7 +202,8 @@ fn position(bytes: &[u8], what: &[u8]) -> Option<usize> {
 /// The status of an answer and how its body ends.
 fn read_head(head: &[u8]) -> Result<(u16, Framing), &'static str> {
     const NOT_HTTP: &str = "the answer is not HTTP";
-    let head = std::str::from_utf8(head).map_err(|_| NOT_HTTP)?;
+    // Headers that nobody looks at may contain anything.
+    let head = String::from_utf8_lossy(head);
     let mut lines = head.split("\r\n");
     let mut status_line = lines.next().unwrap_or_default().split_whitespace();
     let version = status_line.next().filter(|v| v.starts_with("HTTP/1."));
@@ -210,7 +211,8 @@ fn read_head(head: &[u8]) -> Result<(u16, Framing), &'static str> {
     let status = status.ok_or(NOT_HTTP)?;
     let mut framing = Framing::UntilClose;
     for (name, value) in lines.filter_map(|line| line.split_once(':')) {
-        let value = value.trim();
+        // Some servers put a space before the colon as well.
+        let (name, value) = (name.trim_end(), value.trim());
         if name.eq_ignore_ascii_case("transfer-encoding") {
             if !value.eq_ignore_ascii_case("chunked") {
                 return Err("the answer has an unknown transfer encoding");
@@ -331,11 +333,18 @@ mod tests {
             (false, format!("HTTP/1.1 200 OK\r\n\r\n{load}")),
             (true, format!("HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n{load}")),
             (true, format!("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{load}")),
+            (true, format!("HTTP/1.1 200 OK\r\nContent-Length : 11\r\n\r\n{load}")),
             (true, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
                     4\r\n{\"lo\r\n007;a=b\r\nad\": 7}\r\n0\r\n\r\n".into()),
         ] {
             assert_eq!(poll(&answer, keeps_open), Ok(7.0), "{answer}");
         }
+    }
+
+    #[test]
+    fn a_header_need_not_be_text() {
+        let head = b"HTTP/1.1 200 OK\r\nX-Place: K\xf6ln\r\nContent-Length: 2";
+        assert_eq!(read_head(head), Ok((200, Framing::Length(2))));
     }
 
     #[test]
@@ -369,6 +378,12 @@ mod tests {
             (
                 "200 OK\r\nTransfer-Encoding: chunked",
                 "3\r\n{\"load\": 7}\r\n",
+                "invalid chunk",
+            ),
+            // Complete, but longer than it says.
+            (
+                "200 OK\r\nTransfer-Encoding: chunked",
+                "b\r\n{\"load\": 7}xx0\r\n\r\n",
                 "invalid chunk",
             ),
             (

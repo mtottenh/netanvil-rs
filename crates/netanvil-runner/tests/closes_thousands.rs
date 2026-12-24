@@ -69,6 +69,12 @@ fn compete(finished: &AtomicBool) {
 
 #[test]
 fn thousands_of_connections_are_closed() {
+    // As the command line does.
+    let files = netanvil_runner::raise_descriptor_limit().unwrap();
+    assert!(
+        files >= 4096,
+        "this test needs 4096 open files, but the hard limit (ulimit -Hn) is {files}"
+    );
     let before = open_sockets();
     let tcp = |expect_response| {
         ProtocolConfig::Tcp(TcpProtocolConfig {

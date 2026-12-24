@@ -437,11 +437,14 @@ where
                         self.transformer.update_metadata(headers)
                     }
                     WorkerControl::AbandonLate => abandon_late = true,
-                    WorkerControl::Stop => {
+                    WorkerControl::Stop { at } => {
                         // The timer thread sends this after its last request, so
                         // what is left to do is already in the channel.
                         inbox.requests_open = false;
-                        drain_deadline.get_or_insert_with(|| drain_until(config.drain_timeout));
+                        // The last ones may not be due yet. They count, so they
+                        // have to be sent, however short the timeout is.
+                        let last_due = Instant::now().max(at + HANDOUT_LEAD);
+                        drain_deadline.get_or_insert(last_due + config.drain_timeout);
                     }
                     WorkerControl::Abort => {
                         drain_deadline = Some(Instant::now());
@@ -526,7 +529,7 @@ where
                 }
             }
             if inbox.is_finished() {
-                drain_deadline.get_or_insert_with(|| drain_until(config.drain_timeout));
+                drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
             }
         }
 
@@ -710,13 +713,6 @@ where
             let _ = tx.send(snapshot);
         }
     }
-}
-
-/// When to give up on what is unfinished, if dispatch stops now. The last
-/// requests that were handed out are not due yet. They count, so they have to be
-/// sent, however short the timeout is.
-fn drain_until(timeout: Duration) -> Instant {
-    Instant::now() + HANDOUT_LEAD + timeout
 }
 
 /// Await a future, returning the payload if it panics.

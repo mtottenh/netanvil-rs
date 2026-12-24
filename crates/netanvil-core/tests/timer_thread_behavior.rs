@@ -319,7 +319,7 @@ fn timer_stop_terminates_thread_and_notifies_workers() {
     for (i, rx) in control_rxs.iter().enumerate() {
         let mut found_stop = false;
         while let Ok(msg) = rx.try_recv() {
-            if matches!(msg, WorkerControl::Stop) {
+            if matches!(msg, WorkerControl::Stop { .. }) {
                 found_stop = true;
             }
         }
@@ -529,7 +529,7 @@ fn timer_reacts_to_commands_between_distant_requests() {
 
     timer.cmd_tx.send(stop_now()).unwrap();
     let message = timer.control_rxs[0].recv_timeout(timeout);
-    assert!(matches!(message, Ok(WorkerControl::Stop)));
+    assert!(matches!(message, Ok(WorkerControl::Stop { .. })));
     timer.thread.join().unwrap();
 }
 

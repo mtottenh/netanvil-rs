@@ -849,7 +849,9 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
         std::thread::sleep(Duration::from_millis(250));
         // The timer thread was not done yet.
         (0..7).for_each(|_| fire(measure_from));
-        control_tx.send(WorkerControl::Stop).unwrap();
+        control_tx
+            .send(WorkerControl::Stop { at: Instant::now() })
+            .unwrap();
     });
 
     let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(100));
@@ -885,6 +887,53 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     assert_eq!([finished[0] + abandoned[0], abandoned[1]], [300, 207]);
 }
 
+/// While its first call lasts, the timer thread ends the test.
+struct StoppedMeanwhile {
+    control_tx: flume::Sender<WorkerControl>,
+    calls: Rc<std::cell::Cell<u32>>,
+}
+
+impl RequestGenerator for StoppedMeanwhile {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, ctx: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        self.calls.set(self.calls.get() + 1);
+        let stop = WorkerControl::Stop { at: Instant::now() };
+        self.control_tx.send(stop).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        SimpleGenerator::get(vec!["http://mock.test/".into()]).generate(ctx)
+    }
+}
+
+/// Another call could take as long as the first one.
+#[test]
+fn a_worker_that_learns_late_of_the_end_starts_nothing_more() {
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let mut config = common::worker_config(queued(5), metrics_tx, 0, Duration::from_secs(60));
+    config.control_rx = control_rx;
+    config.drain_timeout = Duration::ZERO;
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let generator = StoppedMeanwhile {
+        control_tx,
+        calls: calls.clone(),
+    };
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        generator,
+        Rc::new(NoopTransformer),
+        Rc::new(MockExecutor::new()),
+        WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    assert_eq!(calls.get(), 1);
+    let snapshots: Vec<_> = metrics_rx.drain().collect();
+    let (completed, _, _, abandoned) = outcomes(&snapshots);
+    assert_eq!(completed + abandoned, 5);
+}
+
 /// What was handed out early counts, also if the test is stopped then. Not all of
 /// these have to be on time on a busy machine.
 #[test]
@@ -893,7 +942,9 @@ fn a_stop_does_not_abandon_requests_that_are_on_time() {
     let (fire_rx, _) = queued_early(&due_in_ms);
     let (control_tx, control_rx) = flume::unbounded();
     control_tx.send(WorkerControl::AbandonLate).unwrap();
-    control_tx.send(WorkerControl::Stop).unwrap();
+    control_tx
+        .send(WorkerControl::Stop { at: Instant::now() })
+        .unwrap();
     let snapshots = run_worker(
         |config| config.control_rx = control_rx,
         fire_rx,
@@ -927,7 +978,9 @@ fn a_worker_that_comes_late_loses_nothing() {
         };
         fire_tx.send(request).unwrap();
     }
-    control_tx.send(WorkerControl::Stop).unwrap();
+    control_tx
+        .send(WorkerControl::Stop { at: Instant::now() })
+        .unwrap();
 
     let mut config = common::worker_config(fire_rx, metrics_tx, 0, ms(200));
     config.control_rx = control_rx;
@@ -1168,7 +1221,9 @@ fn a_worker_does_not_give_up_requests_before_they_are_due() {
             sent_time,
         };
         fire_tx.send(request).unwrap();
-        control_tx.send(WorkerControl::Stop).unwrap();
+        control_tx
+            .send(WorkerControl::Stop { at: Instant::now() })
+            .unwrap();
         intended_time
     });
     let snapshots = run_worker(

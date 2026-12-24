@@ -323,7 +323,9 @@ pub fn timer_loop_with_permit(
         "timer loop finished, stopping workers"
     );
     timer.broadcast(|| match end {
-        End::ScheduleComplete | End::Stopped | End::Expired => WorkerControl::Stop,
+        End::ScheduleComplete | End::Stopped | End::Expired => {
+            WorkerControl::Stop { at: Instant::now() }
+        }
         End::Aborted => WorkerControl::Abort,
     });
 }

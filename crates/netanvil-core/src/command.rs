@@ -1,6 +1,8 @@
 //! Messages exchanged between the control API, the coordinator, the timer
 //! thread and the I/O workers.
 
+use std::time::Instant;
+
 use netanvil_types::target::Targets;
 use netanvil_types::{ControllerView, HoldCommand};
 
@@ -98,8 +100,9 @@ pub enum WorkerControl {
     /// is behind does not work off its queue. [`Self::Stop`] follows.
     AbandonLate,
     /// No more requests will be dispatched: finish the outstanding ones
-    /// within the drain timeout, then exit.
-    Stop,
+    /// within the drain timeout, then exit. `at` is the current time of the sender.
+    /// A worker may only get to this much later.
+    Stop { at: Instant },
     /// Exit now, abandoning outstanding requests.
     Abort,
 }

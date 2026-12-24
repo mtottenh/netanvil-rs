@@ -85,7 +85,7 @@ impl ControlLoop {
                 tracing::info!(rps, "rate hold engaged");
                 self.hold = HoldState::Held { rps };
                 if let Some(controller) = &mut self.controller {
-                    controller.pause();
+                    controller.pause(rps);
                 }
             }
             HoldCommand::Release => {
@@ -201,7 +201,7 @@ mod tests {
         fn resume_from(&mut self, rps: f64) {
             self.0 = rps;
         }
-        fn pause(&mut self) {
+        fn pause(&mut self, _rps: f64) {
             self.0 = -1.0;
         }
         fn finish(&mut self) -> Result<(), String> {

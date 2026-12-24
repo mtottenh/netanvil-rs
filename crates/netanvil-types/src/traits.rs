@@ -347,9 +347,9 @@ pub trait RateController {
         None
     }
 
-    /// The coordinator holds the rate from now on. There are no updates until it
-    /// calls `resume_from`.
-    fn pause(&mut self) {}
+    /// The coordinator holds the rate at `rps` from now on. There are no updates
+    /// until it calls `resume_from`. Called again if the held rate changes.
+    fn pause(&mut self, _rps: f64) {}
 
     /// Called when the coordinator stops holding the rate and hands control
     /// back. `rps` is the rate the workers were actually running at.

@@ -24,7 +24,7 @@ function on_response(result)
     if result.status and result.status == 200 then
         ok_count = ok_count + 1
         if result.headers then
-            local t = result.headers["X-Session-Token"]
+            local t = result.headers["x-session-token"] -- names are in lower case
             if t then token = t end
         end
     else

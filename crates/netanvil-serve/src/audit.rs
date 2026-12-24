@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -184,8 +184,23 @@ fn open(path: &Path) -> io::Result<File> {
 }
 
 fn append(path: &Path, line: &str) -> io::Result<()> {
-    // In one piece, so that lines are never mixed.
-    open(path)?.write_all(format!("{line}\n").as_bytes())
+    let mut file = open(path)?;
+    // Of the last one, a full disk may have taken only the beginning.
+    let start = if ends_within_a_line(path) { "\n" } else { "" };
+    file.write_all(format!("{start}{line}\n").as_bytes())
+}
+
+/// Not if that is unknown: it is only about how a file looks that may be a device, or
+/// that we may not read.
+fn ends_within_a_line(path: &Path) -> bool {
+    let last = || {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        io::Result::Ok(last)
+    };
+    last().is_ok_and(|last| last != *b"\n")
 }
 
 enum Weight {
@@ -651,6 +666,26 @@ mod tests {
         drop(runtime);
         written.audit = Audit::default();
         assert_eq!(written.left_out(), [3]);
+    }
+
+    /// A full disk can take the beginning of a line.
+    #[tokio::test]
+    async fn each_line_begins_where_a_line_begins() {
+        let ca = Ca::new();
+        let asked = asked(&ca, "netanvil:submitter:ci", Permission::SubmitTest);
+        let written = Written::new();
+        let path = written.dir.path().join("audit");
+        let again = || written.audit.record(&asked, &"ok".into_response());
+        again();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}{{\"time\"")).unwrap();
+        again();
+        again();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines = text.lines().map(serde_json::from_str::<Value>);
+        let good: Vec<_> = lines.map(|line| line.is_ok()).collect();
+        assert_eq!(good, [true, false, true, true], "{text}");
+        assert!(text.ends_with("}\n"));
     }
 
     /// The path and the name come from the client.

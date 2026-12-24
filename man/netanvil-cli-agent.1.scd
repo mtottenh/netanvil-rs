@@ -85,14 +85,15 @@ leader. See *CERTIFICATES*.
 	Most memory that a test may allow each instance of its plugin, of which
 	there is one per core. Tests that ask for more are refused. Default: half
 	of the memory divided by the number of cores, at least _128_ and at most
-	_2048_.
+	_2048_. The limit can be from _16_ to _2048_.
 
 *--max-plugin-load-timeout* _DURATION_
 	Longest time that a test may allow its plugin for loading. Default: _30s_.
+	It can be up to _60s_.
 
 *--max-plugin-call-timeout* _DURATION_
 	Longest time that a test may allow a single call of its plugin. Default:
-	_5s_.
+	_5s_. It can be up to _10s_.
 
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before

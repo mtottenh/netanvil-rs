@@ -107,6 +107,9 @@ to get the old number, which was the number of CPUs minus 2.
   twice to end it at once, also with 1.
 - **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
   used, as the other commands do. It was 1.
+- **`agent` refuses `--max-plugin-memory`, `--max-plugin-load-timeout` and
+  `--max-plugin-call-timeout`** outside of what a test can ask for: 16 to 2048 MiB, 1 ms
+  to 60 s, and 1 ms to 10 s.
 
 ### Names of delays
 

@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -88,16 +89,17 @@ enum Commands {
         #[arg(long)]
         allow_js_plugins: bool,
 
-        #[arg(long, value_name = "MIB", help = help_for_max_plugin_memory())]
+        #[arg(long, value_name = "MIB", value_parser = max_plugin_memory)]
+        #[arg(help = help_for_max_plugin_memory())]
         max_plugin_memory: Option<u32>,
 
         /// Longest --plugin-load-timeout that a test may ask for
-        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        #[arg(long, value_name = "DURATION", value_parser = max_plugin_load_timeout)]
         #[arg(default_value = format_duration(MAX_PLUGIN_LOAD_TIMEOUT))]
         max_plugin_load_timeout: Duration,
 
         /// Longest --plugin-call-timeout that a test may ask for
-        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        #[arg(long, value_name = "DURATION", value_parser = max_plugin_call_timeout)]
         #[arg(default_value = format_duration(MAX_PLUGIN_CALL_TIMEOUT))]
         max_plugin_call_timeout: Duration,
 
@@ -207,6 +209,37 @@ enum Commands {
 
     /// Make the certificates that every service and its clients need
     Certs(commands::certs::Args),
+}
+
+// A limit outside of what a test may ask for would refuse every plugin, or never
+// apply.
+
+fn max_plugin_memory(given: &str) -> Result<u32, String> {
+    let mib = given.parse().map_err(|_| "it takes a number of MiB")?;
+    let (least, most) = PluginLimits::MEMORY_MB.into_inner();
+    match PluginLimits::MEMORY_MB.contains(&mib) {
+        true => Ok(mib),
+        false => Err(format!("a test may ask for {least} to {most}")),
+    }
+}
+
+fn max_plugin_load_timeout(given: &str) -> Result<Duration, String> {
+    max_plugin_time(given, PluginLimits::LOAD_TIMEOUT_MS)
+}
+
+fn max_plugin_call_timeout(given: &str) -> Result<Duration, String> {
+    max_plugin_time(given, PluginLimits::CALL_TIMEOUT_MS)
+}
+
+fn max_plugin_time(given: &str, allowed: RangeInclusive<u64>) -> Result<Duration, String> {
+    let time = parse_duration(given).map_err(|e| e.to_string())?;
+    let (least, most) = allowed.into_inner();
+    let [least, most] = [least, most].map(Duration::from_millis);
+    if !(least..=most).contains(&time) {
+        let [least, most] = [least, most].map(format_duration);
+        return Err(format!("a test may ask for {least} to {most}"));
+    }
+    Ok(time)
 }
 
 fn help_for_max_plugin_memory() -> String {
@@ -665,6 +698,26 @@ mod tests {
         let error = said(&["--nothing-like-it"]);
         assert!(error.contains("'--nothing-like-it'"), "{error}");
     }
+
+    /// Others would refuse every plugin, or never apply.
+    #[test]
+    fn the_limits_of_an_agent_are_among_those_a_test_can_ask_for() {
+        for (option, good, bad) in [
+            ("--max-plugin-memory", ["16", "2048"], ["15", "2049"]),
+            ("--max-plugin-load-timeout", ["1ms", "60s"], ["0s", "61s"]),
+            ("--max-plugin-call-timeout", ["1ms", "10s"], ["0s", "11s"]),
+        ] {
+            for value in good {
+                assert!(parse(&format!("agent {option} {value}")).is_ok(), "{value}");
+            }
+            for value in bad {
+                let error = parse(&format!("agent {option} {value}")).unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("a test may ask for"), "{error}");
+            }
+        }
+    }
+
     /// Whoever upgrades finds out what to do.
     #[test]
     fn options_that_are_gone_say_what_there_is_instead() {

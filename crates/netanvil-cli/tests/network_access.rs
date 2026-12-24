@@ -512,6 +512,7 @@ const LEADER_ROUTES: &Table = &[
     ("GET", "/tests/x", "ReadTests"),
     ("GET", "/tests/x/result", "ReadTests"),
     ("GET", "/tests/x/metrics", "ReadTests"),
+    ("GET", "/tests/x/live", "ReadTests"),
     ("GET", "/tests/x/controller", "ReadTests"),
     ("GET", "/agents", "ReadTests"),
     ("PUT", "/tests/x/signal", "PushSignal"),

@@ -13,16 +13,18 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use netanvil_proto::cluster::RELEASE;
 use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
-use netanvil_serve::{ApiResponse, JsonBody, Permission, Refused, Route, Routes, Service};
+use netanvil_serve::{ApiResponse, Client, JsonBody, Permission, Refused, Route, Routes, Service};
 use netanvil_types::ControllerView;
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
+use crate::live::{self, Question};
 use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
 use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 
@@ -70,6 +72,7 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
         .add(look, Method::GET, "/tests/{id}", get_test)
         .add(look, Method::GET, "/tests/{id}/result", get_result)
         .add(look, Method::GET, "/tests/{id}/metrics", get_metrics)
+        .add(look, Method::GET, "/tests/{id}/live", get_live)
         .add(look, Method::GET, controller, get_controller)
         .add(look, Method::GET, "/agents", list_agents)
         .add(submit, Method::POST, "/tests", create_test)
@@ -102,6 +105,13 @@ fn no_such_test() -> Refused {
 struct ListTestsQuery {
     status: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CancelQuery {
+    /// Whether to wait for the requests in flight, for somebody who knows whether the
+    /// test still sends any.
+    now: Option<bool>,
 }
 
 // --- Handlers ---------------------------------------------------------------
@@ -221,6 +231,23 @@ async fn get_metrics(
     }
 }
 
+/// What is new for somebody who watches the test.
+async fn get_live(
+    State(state): State<Arc<LeaderApiState>>,
+    Path(id): Path<String>,
+    Query(question): Query<Question>,
+    client: Client,
+) -> Answer<live::Answer> {
+    let known = state.queue.look(&TestId(id), &question);
+    let (info, news) = known.ok_or_else(no_such_test)?;
+    Ok(Json(live::Answer {
+        release: RELEASE.into(),
+        info,
+        may_change: client.may(Permission::ControlAnyTest),
+        news,
+    }))
+}
+
 async fn put_rate(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
@@ -290,9 +317,18 @@ async fn put_signal(
     Ok(Json(ApiResponse::success()))
 }
 
-async fn cancel_test(State(state): State<Arc<LeaderApiState>>, Path(id): Path<String>) -> Response {
+async fn cancel_test(
+    State(state): State<Arc<LeaderApiState>>,
+    Path(id): Path<String>,
+    Query(CancelQuery { now }): Query<CancelQuery>,
+) -> Response {
     let action = |action| Json(json!({ "ok": true, "action": action })).into_response();
-    match state.queue.cancel(&TestId(id)) {
+    let id = TestId(id);
+    let cancelled = match now {
+        Some(now) => state.queue.stop(&id, now),
+        None => state.queue.cancel(&id),
+    };
+    match cancelled {
         CancelResult::Cancelled => action("cancelled"),
         CancelResult::NotForGood(why) => {
             let error = format!("cancelled, but that could not be stored: {why}");
@@ -301,8 +337,13 @@ async fn cancel_test(State(state): State<Arc<LeaderApiState>>, Path(id): Path<St
         }
         CancelResult::Stopping => action("stopping"),
         CancelResult::OnlyWaiting => {
-            let message = "the test is over and only waits for its last requests; \
-                           to end that, send this request again";
+            let to_end = match now {
+                Some(_) => "add ?now=true to this request",
+                None => "send this request again",
+            };
+            let message = format!(
+                "the test is over and only waits for its last requests; to end that, {to_end}"
+            );
             Json(json!({ "ok": true, "action": "waiting", "message": message })).into_response()
         }
         CancelResult::AlreadyDone(status) => {

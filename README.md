@@ -147,6 +147,10 @@ and `netanvil-cli certs list` shows when. On the machine that needs the next one
 | `signal` | A program that measures something | Sending signals to a running test |
 | `metrics` | Prometheus | Reading metrics |
 
+Two files show how others use these certificates:
+[examples/prometheus.yml](examples/prometheus.yml) and
+[examples/kubernetes.yaml](examples/kubernetes.yaml).
+
 ### Running agents
 
 Start an agent on each worker machine:

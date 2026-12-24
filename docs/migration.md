@@ -14,6 +14,9 @@ metrics. Without certificates, none of them starts any more. A `test` without
 - *A cluster without certificates*: make a CA with `netanvil-cli certs init --cluster`,
   and a certificate for each agent and leader. The [README](../README.md) has the
   steps, and netanvil-cli-certs(1) the details.
+- *A `leader-server`* needs two certificates: one of the kind `leader` for its agents,
+  and one of the kind `server` for its API. So do `leader` and `leader-server` with
+  `--metrics-port`. A `test` with `--api-port` only needs the one for a `server`.
 - *A cluster with certificates of `scripts/gen-certs.sh`*: `netanvil-cli certs init --ca
   DIR` goes on with its CA. Agents keep their files, and leaders warn about them. Each
   leader needs a new certificate, which says that it is for a leader. The script is
@@ -25,10 +28,13 @@ metrics. Without certificates, none of them starts any more. A `test` without
   one for `signal`.
 - *Prometheus* needs `scheme: https`, and a certificate for `metrics` in its
   `tls_config`. This also goes for `--metrics-port`.
+  [examples/prometheus.yml](../examples/prometheus.yml) is complete.
 - *Direct use of an agent*, without a leader, needs the certificate of a leader.
 - *Probes* of Kubernetes and load balancers, which have no certificate, cannot use
   `/health` of a leader any more. There is a port for them, if you want it:
   `--health-listen 0.0.0.0:8081`, also for agents.
+  [examples/kubernetes.yaml](../examples/kubernetes.yaml) has the probes, and
+  certificates from secrets.
 
 Files that are in `~/.config/netanvil` or `/etc/netanvil` do not need the options
 `--tls-*` any more. If these are used, it has to be all three.

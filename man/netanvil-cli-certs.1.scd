@@ -270,6 +270,11 @@ as any of them.
 Prometheus needs _scheme: https_, and in _tls_config_ the three files _ca_file_,
 _cert_file_ and _key_file_.
 
+In Kubernetes, the files can come from a secret. It needs _defaultMode: 0400_, because
+a key that others can read is refused. For a program that does not run as root, set
+_fsGroup_ in the _securityContext_ of the pod to the group of its user, who can then
+read the files.
+
 A proxy in front of a service has to pass on the connections as they are. If it ends
 TLS itself, the service only sees the certificate of the proxy, so all its users can
 do the same.

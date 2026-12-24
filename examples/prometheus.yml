@@ -1,0 +1,26 @@
+# Metrics of a leader and its agents.
+#
+# They need a certificate that is for metrics and good for nothing else. On the machine
+# with Prometheus:
+#
+#   netanvil-cli certs request --as metrics --certs /etc/prometheus/netanvil
+#
+# This says how to have it signed. In the end, there are three files, which Prometheus
+# reads again for each connection, so it does not have to be restarted for the next
+# certificate. That is 30 days later:
+#
+#   netanvil-cli certs renew metrics --certs /etc/prometheus/netanvil
+#
+# Do this as the user who runs Prometheus, as nobody else can read the key.
+
+scrape_configs:
+  - job_name: netanvil
+    scheme: https
+    metrics_path: /metrics/prometheus
+    tls_config:
+      ca_file: /etc/prometheus/netanvil/ca.crt
+      cert_file: /etc/prometheus/netanvil/metrics.crt
+      key_file: /etc/prometheus/netanvil/metrics.key
+    static_configs:
+      # By names or addresses that are in their certificates.
+      - targets: ["leader1.example.com:8080", "10.0.0.2:9090", "10.0.0.3:9090"]

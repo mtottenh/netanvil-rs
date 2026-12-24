@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use clients::https;
-use netanvil_certs::{Ca, Files, Places, Scope};
+use netanvil_certs::{Ca, Files, Lifetime, Places, Scope};
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 
@@ -826,6 +826,140 @@ fn certificates_of_two_clusters_do_not_go_unnoticed() {
     assert_eq!(code, 0, "{stderr}");
     assert!(!stderr.contains(warning), "{stderr}");
     assert!(!machine.succeed("list --certs certs").contains("no CA in"));
+}
+
+/// The commands in the comments of an example, each in one line.
+fn commands_of_comments(example: &str) -> Vec<String> {
+    let comments = example.lines().filter_map(|line| line.strip_prefix("#   "));
+    let text = comments.map(|line| line.to_owned() + "\n");
+    let text = text.collect::<String>().replace("\\\n", "");
+    text.lines().map(String::from).collect()
+}
+
+/// What an example has for this key, wherever that is.
+fn values<'a>(example: &'a str, key: &str) -> Vec<&'a str> {
+    let lines = example.lines().map(str::trim_start);
+    let values = lines.filter_map(|line| line.strip_prefix(key)?.strip_prefix(": "));
+    values.collect()
+}
+
+/// Everything but Kubernetes itself, and the names that it gives.
+#[test]
+fn the_example_for_kubernetes_works() {
+    let example = include_str!("../../../examples/kubernetes.yaml");
+    let user = User::new();
+    for line in commands_of_comments(example) {
+        let Some(secret) = line.strip_prefix("kubectl create secret generic ") else {
+            let confirmed = line.replace("certs sign", "certs sign --yes");
+            let (code, _, stderr) = finish(&mut user.shell(&confirmed));
+            assert_eq!(code, 0, "{line}: {stderr}");
+            continue;
+        };
+        // A directory with files of these names.
+        let mut words = secret.split_whitespace();
+        let dir = user.path(words.next().unwrap());
+        fs::DirBuilder::new().mode(0o755).create(&dir).unwrap();
+        for file in words.filter(|word| *word != "--from-file") {
+            let to = dir.join(Path::new(file).file_name().unwrap());
+            fs::copy(user.path(file), &to).unwrap();
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+    }
+    assert_eq!(values(example, "defaultMode"), ["0400"; 2]);
+    assert_eq!(
+        values(example, "mountPath"),
+        ["/certs", "/certs", "/results"]
+    );
+
+    let args = example.split("args: ").skip(1);
+    let args = args.map(|args| {
+        let args = args.split_inclusive(']').next().unwrap();
+        serde_json::from_str::<Vec<String>>(args).unwrap().join(" ")
+    });
+    let services = args.zip(values(example, "secretName"));
+    let services = services.map(|(args, secret)| {
+        let args = with(
+            &args,
+            &[("/certs", secret), ("0.0.0.0:8081", "127.0.0.1:0")],
+        );
+        let args = args.replace("/results", "results");
+        let more = match args.starts_with("agent ") {
+            true => "--cores 1",
+            false => "",
+        };
+        let args = format!("{args} --listen 127.0.0.1:0 {more}");
+        (Service::start(user.command(&args)), args)
+    });
+    let services: Vec<_> = services.collect();
+    let [(agent, _), (leader, leader_args)] = &services[..] else {
+        panic!("{} services", services.len());
+    };
+
+    user.succeed("request --as operator --certs me");
+    user.succeed("sign me/operator.csr --as operator --name me --yes --certs cluster");
+    let (_, workers) = leader_args.split_once("--workers ").unwrap();
+    let workers = workers.split(' ').next().unwrap().split(',');
+    let agents = workers.map(|worker| (worker, "/info", "leader/leader", agent));
+    let api = "leader.default.svc.cluster.local:8080";
+    let api = (api, "/tests", "me/operator", leader);
+    let mut asked = 0;
+    for (address, path, client, service) in agents.chain([api]) {
+        let (host, port) = address.split_once(':').unwrap();
+        assert!(values(example, "- port").contains(&port));
+        let mut command = Command::new("curl");
+        command.args(["--silent", "--show-error", "--fail", "--noproxy", "*"]);
+        command.args(["--max-time", "60", "--cacert", "cluster/ca.crt"]);
+        command.args(["--cert", &format!("{client}.crt")]);
+        command.args(["--key", &format!("{client}.key")]);
+        command.args(["--resolve", &format!("{host}:{}:127.0.0.1", service.port)]);
+        command.arg(format!("https://{host}:{}{path}", service.port));
+        let (code, _, stderr) = finish(&mut user.prepare(command));
+        assert_eq!(code, 0, "{address}: {stderr}");
+        asked += 1;
+    }
+    assert_eq!(asked, 3);
+}
+
+#[test]
+fn prometheus_can_read_metrics_as_in_its_example() {
+    let example = include_str!("../../../examples/prometheus.yml");
+    let value = |key| values(example, key)[..].first().copied().unwrap();
+    let there = |text: &str| with(text, &[("/etc/prometheus/netanvil", "certs")]);
+    let lifetime = Lifetime::longest(Kind::Metrics);
+    let until = format!("# certificate. That is {lifetime} later:\n");
+    assert!(example.contains(&until), "{until}");
+    let [admin, user] = [User::new(), User::new()];
+    // The services are on this machine.
+    admin.succeed("init --certs cluster");
+    let commands = commands_of_comments(example);
+    let [request, renew] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    for command in [request, renew] {
+        let (code, said, stderr) = finish(&mut user.shell(&there(command)));
+        assert_eq!(code, 0, "{stderr}");
+        follow(&said, &user, &admin, "cluster", "prometheus");
+    }
+
+    let agent = agent(&admin, "--certs cluster");
+    let args = "leader-server --workers localhost:9 --listen 127.0.0.1:0 --results-dir results";
+    let leader = Service::start(admin.command(&format!("{args} --certs cluster")));
+    let file = |key| user.path(&there(value(key)));
+    let prometheus = https(&Files {
+        trusted: file("ca_file"),
+        certificate: file("cert_file"),
+        key: file("key_file"),
+    });
+    for service in [&agent, &leader] {
+        let (scheme, path) = (value("scheme"), value("metrics_path"));
+        let url = format!("{scheme}://localhost:{}{path}", service.port);
+        let answer = prometheus.get(url).send().unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        // Without it, Prometheus does not take the answer for metrics.
+        let kind = answer.headers()["content-type"].to_str().unwrap();
+        assert!(kind.starts_with("text/plain; version=0.0.4"), "{kind}");
+        assert!(answer.text().unwrap().starts_with("# "));
+    }
 }
 
 /// A section of netanvil-cli-certs(1).

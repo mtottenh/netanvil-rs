@@ -352,7 +352,7 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
 fn a_test_abandoned_while_its_workers_load_is_stopped() {
     let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
     // Time enough for everything that comes before the workers.
-    server.set_start_timeout(Duration::from_secs(15));
+    server.set_start_timeout(Duration::from_secs(10));
     let agent = Agent::serve(server);
     let target = recording::http();
     // The second load is that of the only worker.
@@ -360,8 +360,12 @@ fn a_test_abandoned_while_its_workers_load_is_stopped() {
     let (status, error) = agent.start_test(&plugin.config(&target));
     assert_eq!(status, 500);
     assert!(error.contains("timed out"), "{error}");
-    // Freed without waiting for the worker, which is still loading.
+    // Freed without waiting for the worker, which is still loading. The engine
+    // would give up on it by itself 30 seconds after starting it, at least 20
+    // seconds from now.
+    let failed = Instant::now();
     wait_until("the node is free", || agent.is_idle());
+    assert!(failed.elapsed() < Duration::from_secs(10), "not stopped");
     let result = agent.get("/test/result");
     assert!(result["error"].as_str().unwrap().contains("timed out"));
     assert_eq!(std::fs::read(&plugin.loads).unwrap().len(), 2);

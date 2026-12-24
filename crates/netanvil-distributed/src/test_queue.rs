@@ -305,8 +305,10 @@ impl TestQueue {
     /// What is new about a test for somebody who watches it, and how it is. `None` if
     /// there is no such test.
     pub fn look(&self, id: &TestId, question: &Question) -> Option<(TestInfo, News)> {
+        // Before the news, so that those about a test that is over are the last ones.
+        let info = self.get_info(id)?;
         let news = self.live.as_ref().map(|live| live.look(id, question));
-        Some((self.get_info(id)?, news.unwrap_or_default()))
+        Some((info, news.unwrap_or_default()))
     }
 
     fn send(&self, id: &TestId, command: LeaderCommand) -> Result<(), NotSent> {
@@ -491,10 +493,10 @@ impl TestQueue {
             Err(e) => return self.fail_first(&id, e),
         };
         if let Some(live) = &self.live {
-            live.begin(&id, submitted, &own);
             coordinator.set_live(live.clone());
         }
-        let metrics = own.external_metrics.or(config.external_metrics.clone());
+        let metrics = own.external_metrics.clone();
+        let metrics = metrics.or(config.external_metrics.clone());
         if let Some(source) = metrics {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
@@ -537,8 +539,14 @@ impl TestQueue {
                 was_cancelled: false,
             });
         }
+        if let Some(live) = &self.live {
+            live.begin(&id, submitted, &own);
+        }
         let outcome = coordinator.run().await;
         config.leader_metrics.test_ended();
+        if let Some(live) = &self.live {
+            live.end(outcome.as_ref().map_or(&[], |result| &result.nodes));
+        }
         self.record_outcome(outcome);
     }
 

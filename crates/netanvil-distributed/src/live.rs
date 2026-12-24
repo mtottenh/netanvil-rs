@@ -23,6 +23,7 @@ use netanvil_types::{ControllerView, Counts, MetricsSummary, NodeId, RateConfig,
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use crate::coordinator::NodeOutcome;
 use crate::test_info::{TestId, TestInfo};
 
 /// What somebody who watches a test has already, and what they want.
@@ -287,6 +288,12 @@ impl Live {
         self.with_test(|test, _| test.tell(agents, is_heartbeat));
     }
 
+    /// The test is over, in whatever way, with these results. It can still be looked at
+    /// until the next one begins.
+    pub(crate) fn end(&self, results: &[NodeOutcome]) {
+        self.with_test(|test, _| test.end(results));
+    }
+
     /// What is new about this test. Nothing if it is not the latest one.
     pub(crate) fn look(&self, id: &TestId, question: &Question) -> News {
         let inner = &mut *self.lock();
@@ -368,6 +375,46 @@ impl Test {
         }
     }
 
+    /// Add a last moment, with what is left to say.
+    fn end(&mut self, results: &[NodeOutcome]) {
+        self.phase = Phase::Finished;
+        let last = self.history.back();
+        let number = last.map_or(1, |last| last.number + 1);
+        let mut nodes = last.map_or(Vec::new(), |last| last.nodes.clone());
+        for node in &mut nodes {
+            if !matches!(node.state, State::Lost | State::Failed) {
+                node.state = State::Finished;
+            }
+            node.threads = node.threads.iter().map(at_rest).collect();
+            node.busy.fill(None);
+            node.signals = Signals::default();
+            let result = results.iter().find(|result| result.id.0 == node.name);
+            node.figures = result.map_or(Figures::default(), |node| {
+                let result = &node.result;
+                Figures::of_result(&result.counts, result.saturation.backpressure_drops)
+            });
+        }
+        let parts: Vec<_> = nodes.iter().map(|node| &node.figures).collect();
+        let nothing = Quantiles::default();
+        let figures = Figures::sum(&parts, nothing, nothing);
+        if last.is_some_and(|last| last.phase == Phase::Preparing) {
+            self.history.pop();
+        }
+        let at = self.began.map_or(Duration::ZERO, |began| began.elapsed());
+        let end = Snapshot {
+            number,
+            at: at.as_secs_f64(),
+            phase: self.phase,
+            held: self.held,
+            control: self.control.clone(),
+            figures,
+            nodes,
+            ..Default::default()
+        };
+        self.history.push(end, trouble);
+        self.taken = Instant::now();
+    }
+
     /// An agent without its figures.
     fn node(&self, seen: &Seen<'_>) -> Node {
         let known = self.agents.get(&seen.id.0);
@@ -375,16 +422,7 @@ impl Test {
         let threads = known.map_or(&[][..], |agent| &agent.threads).iter();
         let threads = threads.map(|thread| match is_sending {
             true => thread.clone(),
-            // What it did last is no news.
-            false => Thread {
-                role: thread.role,
-                cpus: thread.cpus.clone(),
-                time: None,
-                others: None,
-                silent: None,
-                figures: Figures::default(),
-                cause: None,
-            },
+            false => at_rest(thread),
         });
         let threads: Vec<_> = threads.collect();
         let workers = threads.iter().filter(|thread| thread.role != Role::Timer);
@@ -505,6 +543,19 @@ impl Test {
     }
 }
 
+/// A thread without what it did last, which is no news.
+fn at_rest(thread: &Thread) -> Thread {
+    Thread {
+        role: thread.role,
+        cpus: thread.cpus.clone(),
+        time: None,
+        others: None,
+        silent: None,
+        figures: Figures::default(),
+        cause: None,
+    }
+}
+
 /// Of several moments of which only one can be kept, it is that with the most trouble.
 fn trouble(snapshot: &Snapshot) -> usize {
     let is_in_trouble = |node: &&Node| {
@@ -588,6 +639,8 @@ fn between(last: &WindowReport, now: &WindowReport) -> Option<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::NodeStatus;
+    use netanvil_proto::cluster::NodeResult;
     use netanvil_proto::live::{Cause, Kind, Time};
     use netanvil_proto::log::Level;
     use netanvil_types::{ClientSignal, SaturationInfo};
@@ -776,6 +829,113 @@ mod tests {
         assert_eq!(live.look(&id(), &Question::default()), News::default());
         let news = live.look(&TestId("t-2".into()), &Question::default());
         assert!(news.about.is_some() && news.snapshots.is_empty());
+    }
+
+    /// Also a day later, and with the numbers of the result.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_comes_after_the_test_sees_how_it_was() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let details = Details {
+            threads: vec![worker(0)],
+            lines: Vec::new(),
+        };
+        live.take(&NodeId("one".into()), details);
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.report(0, 100, 10);
+            agents.report(1, 100, 10);
+            agents.heartbeat(&live);
+        }
+        agents.0[1].1 = State::Lost;
+        agents.0[1].2 = Some("no answer for 5s".into());
+        live.load_ends();
+        agents.tell(&live);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let result = |name: &str, rejected, backpressure_drops| NodeOutcome {
+            id: NodeId(name.into()),
+            addr: String::new(),
+            status: NodeStatus::Completed,
+            error: None,
+            warnings: Vec::new(),
+            target_rps: 0.0,
+            result: NodeResult {
+                counts: Counts {
+                    requests: 900,
+                    rejected,
+                    ..Default::default()
+                },
+                saturation: SaturationInfo {
+                    backpressure_drops,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        live.end(&[result("two", 5, 60), result("one", 7, 0)]);
+
+        tokio::time::advance(Duration::from_secs(86_400)).await;
+        let question = Question {
+            agent: Some("one".into()),
+            ..Default::default()
+        };
+        let news = live.look(&id(), &question);
+        assert!(!news.more && news.about.is_some());
+        let phases: Vec<_> = news.snapshots.iter().map(|s| (s.at, s.phase)).collect();
+        let expected = [
+            (1.0, Phase::Warmup),
+            (2.0, Phase::Running),
+            (3.0, Phase::Running),
+            (3.0, Phase::Draining),
+            (5.0, Phase::Finished),
+        ];
+        assert_eq!(phases, expected);
+        let end = &news.snapshots[4];
+        let [one, two] = &end.nodes[..] else {
+            panic!("{end:?}");
+        };
+        assert_eq!([one.state, two.state], [State::Finished, State::Lost]);
+        assert_eq!(two.error.as_deref(), Some("no answer for 5s"));
+        assert_eq!((one.threads.len(), one.busy.len()), (1, 1));
+        assert_eq!((one.threads[0].time, one.busy[0]), (None, None));
+        let total = |figures: &Figures, kind| {
+            assert_eq!((figures.done, figures.response.p99), (None, None));
+            let failed = figures.failed(kind).unwrap();
+            (failed.per_sec, failed.total)
+        };
+        assert_eq!(total(&one.figures, Kind::Rejected), (0.0, 7));
+        assert_eq!(total(&two.figures, Kind::Dropped), (0.0, 60));
+        assert_eq!(total(&end.figures, Kind::Rejected), (0.0, 12));
+        assert_eq!(new(&live, end.number), []);
+    }
+
+    /// Nobody waits for the beginning of such a test.
+    #[tokio::test(start_paused = true)]
+    async fn a_test_that_never_began_is_over_too() {
+        let live = live();
+        live.end(&[]);
+        let end = |live: &Live| {
+            let mut all = new(live, 0);
+            assert_eq!(all.len(), 1, "{all:?}");
+            all.pop().unwrap()
+        };
+        let nobody = end(&live);
+        assert_eq!((nobody.phase, nobody.nodes.len()), (Phase::Finished, 0));
+
+        // One agent did not like the test.
+        begin(&live, "t-1");
+        let mut agents = Agents::new(State::Preparing);
+        agents.0[0].1 = State::Failed;
+        agents.0[0].2 = Some("no such plugin".into());
+        agents.tell(&live);
+        live.load_ends();
+        live.end(&[]);
+        let end = end(&live);
+        assert_eq!((end.phase, end.at), (Phase::Finished, 0.0));
+        let states: Vec<_> = end.nodes.iter().map(|node| node.state).collect();
+        assert_eq!(states, [State::Failed, State::Finished]);
+        assert_eq!(end.nodes[0].error.as_deref(), Some("no such plugin"));
     }
 
     /// Whoever shows it says so. Before the test, nobody knows when it will begin.

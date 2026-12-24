@@ -647,7 +647,18 @@ impl Figures {
         }
     }
 
-    /// What is left to say about something that sends nothing any more.
+    /// What is left to say about something that sends nothing any more, from its result:
+    /// `dropped` are requests for which a worker was too far behind.
+    pub fn of_result(counts: &Counts, dropped: u64) -> Self {
+        let failed = failures(1.0, counts, dropped, Some((counts, dropped)));
+        let figures = Self {
+            failed: Some(failed),
+            ..Default::default()
+        };
+        figures.only_totals()
+    }
+
+    /// The same without a result.
     pub fn only_totals(&self) -> Self {
         let total = |(kind, failed): &(Kind, Failed)| {
             let per_sec = 0.0;

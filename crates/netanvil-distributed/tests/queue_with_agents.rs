@@ -1075,8 +1075,12 @@ fn whoever_watches_a_test_sees_what_its_agents_do() {
         Phase::Warmup,
         Phase::Running,
         Phase::Draining,
+        Phase::Finished,
     ];
     assert_eq!(phases, expected);
+    let end = snapshots.last().unwrap();
+    assert_eq!(end.nodes[1].state, State::Finished);
+    assert!(end.figures.failed.is_some() && end.figures.done.is_none());
     let measured: Vec<_> = snapshots
         .iter()
         .filter(|now| now.figures.done.is_some())
@@ -1131,6 +1135,25 @@ fn whoever_watches_a_test_sees_what_its_agents_do() {
     };
     assert!(said(Some("two"), "something is odd"), "{lines:?}");
     assert!(!said(Some("one"), "long ago"), "{lines:?}");
+}
+
+/// Otherwise, they would wait for ever.
+#[test]
+fn whoever_watches_a_test_that_cannot_start_gets_to_know_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader = open_queue(dir.path()).for_watchers(Arc::new(Log::new(10)));
+    let test = config(&recording::http(), RateConfig::Static { rps: 1.0 });
+    let id = leader.enqueue_config(test, "test".into()).unwrap();
+    let (info, news) = leader.look(&id, &Question::default()).unwrap();
+    assert_eq!(info.status, TestStatus::Queued);
+    assert!(news.snapshots.is_empty() && news.about.is_none());
+    run_scheduler(&leader, &["127.0.0.1:1"]);
+    wait_for(&leader, &id);
+    let (info, news) = leader.look(&id, &Question::default()).unwrap();
+    assert_eq!(info.status, TestStatus::Failed);
+    assert!(info.error.unwrap().contains("127.0.0.1:1"));
+    let phases: Vec<_> = news.snapshots.iter().map(|now| now.phase).collect();
+    assert_eq!(phases, [Phase::Finished]);
 }
 
 /// Whoever presses a key twice, or whose answer got lost, must not lose requests.

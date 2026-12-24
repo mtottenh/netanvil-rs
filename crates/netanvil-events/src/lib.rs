@@ -27,6 +27,6 @@ pub mod schema;
 pub mod writer;
 
 pub use anchor::TimeAnchor;
-pub use recorder::ArrowEventRecorder;
+pub use recorder::{existing_log, ArrowEventRecorder};
 pub use schema::{EventRecorderFactory, EventSchema, EventSchemaBuilder};
 pub use writer::EventWriter;

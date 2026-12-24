@@ -22,7 +22,7 @@ pub mod spec;
 pub mod transformer;
 
 pub use executor::{TcpConfig, TcpExecutor};
-pub use framing::{encode_frame, read_framed};
+pub use framing::{encode_frame, read_framed, Searched};
 pub use generator::SimpleTcpGenerator;
 pub use netanvil_net::ConnectOptions;
 pub use protocol::{encode_header, MODE_CRR, VERSION_V2};

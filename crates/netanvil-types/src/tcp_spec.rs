@@ -8,6 +8,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::parse::{escape_bytes, unescape_bytes, ParseError};
@@ -106,8 +107,8 @@ impl From<TcpTestMode> for String {
 pub struct TcpRequestSpec {
     /// Target address to connect to.
     pub target: SocketAddr,
-    /// Raw payload bytes to send.
-    pub payload: Vec<u8>,
+    /// Raw payload bytes to send. Requests with the same payload share it.
+    pub payload: Bytes,
     /// Framing strategy for encoding the outgoing payload and decoding the
     /// incoming response.
     pub framing: TcpFraming,

@@ -1,5 +1,7 @@
+use std::iter;
 use std::net::SocketAddr;
 
+use bytes::Bytes;
 use netanvil_sampling::Sampler;
 use netanvil_types::distribution::ValueDistribution;
 use netanvil_types::target::Targets;
@@ -16,7 +18,7 @@ use crate::spec::UdpRequestSpec;
 /// zeros to the sampled size.
 pub struct SimpleUdpGenerator {
     targets: Vec<SocketAddr>,
-    payload: Vec<u8>,
+    payload: Bytes,
     expect_response: bool,
     response_max_bytes: usize,
     payload_size_sampler: Option<Sampler<usize>>,
@@ -25,10 +27,10 @@ pub struct SimpleUdpGenerator {
 }
 
 impl SimpleUdpGenerator {
-    pub fn new(targets: Vec<SocketAddr>, payload: Vec<u8>, expect_response: bool) -> Self {
+    pub fn new(targets: Vec<SocketAddr>, payload: impl Into<Bytes>, expect_response: bool) -> Self {
         Self {
             targets,
-            payload,
+            payload: payload.into(),
             expect_response,
             response_max_bytes: 65536,
             payload_size_sampler: None,
@@ -66,7 +68,13 @@ impl RequestGenerator for SimpleUdpGenerator {
 
         let mut payload = self.payload.clone();
         if let Some(sampler) = &self.payload_size_sampler {
-            payload.resize(sampler.sample(&mut self.rng), 0);
+            let size = sampler.sample(&mut self.rng);
+            if size > self.payload.len() {
+                // Zeros at the end do no harm to shorter payloads.
+                let padding = iter::repeat_n(0, size - self.payload.len());
+                self.payload = self.payload.iter().copied().chain(padding).collect();
+            }
+            payload = self.payload.slice(..size);
         }
 
         Ok(UdpRequestSpec {
@@ -82,5 +90,37 @@ impl RequestGenerator for SimpleUdpGenerator {
             self.targets = targets.addrs().to_vec();
             self.index = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn sampled_payloads_are_cut_or_padded() {
+        let target = "127.0.0.1:1".parse().unwrap();
+        let mut generator = SimpleUdpGenerator::new(vec![target], "abc", true)
+            .with_payload_size_dist(ValueDistribution::Uniform { min: 0, max: 9 });
+        let now = Instant::now();
+        let context = RequestContext {
+            request_id: 0,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            core_id: 0,
+            is_sampled: false,
+            session_id: None,
+        };
+        let mut sizes = [false; 10];
+        for _ in 0..1000 {
+            let payload = generator.generate(&context).unwrap().payload;
+            assert_eq!(payload, &b"abc\0\0\0\0\0\0"[..payload.len()]);
+            sizes[payload.len()] = true;
+        }
+        assert_eq!(sizes, [true; 10]);
     }
 }

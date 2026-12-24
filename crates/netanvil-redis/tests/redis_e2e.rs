@@ -141,11 +141,15 @@ fn context() -> RequestContext {
     }
 }
 
+fn args(command: &[&str]) -> Vec<bytes::Bytes> {
+    command[1..].iter().map(|s| s.to_string().into()).collect()
+}
+
 async fn run(executor: &RedisExecutor, server: &Server, command: &[&str]) -> ExecutionResult {
     let spec = RedisRequestSpec {
         target: server.addr,
         command: command[0].into(),
-        args: command[1..].iter().map(|s| s.to_string()).collect(),
+        args: args(command),
     };
     executor.execute(&spec, &context()).await
 }
@@ -175,12 +179,29 @@ async fn replies_map_to_status_and_error() {
             }
             other => panic!("{command:?}: {other:?}"),
         }
-        let args: Vec<_> = command[1..].iter().map(|s| s.to_string()).collect();
-        let request = encode_command(command[0], &args);
+        let request = encode_command(command[0], &args(command));
         assert_eq!(r.bytes_sent, request.len() as u64);
     }
     // Error replies do not cost the connection.
     assert_eq!(server.connections(), 1);
+}
+
+/// Large arguments take another way to the socket than small ones.
+#[compio::test]
+async fn arguments_of_any_size_arrive_unchanged() {
+    let server = start();
+    let executor = RedisExecutor::new(TIMEOUT);
+    let large: String = ('a'..='z').cycle().take(100_000).collect();
+    let commands: [&[&str]; 4] = [
+        &["SET", "k", &large],
+        &["SET", &large, "v"],
+        &["RPUSH", &large, "", "b", &large, &large[..20_000], "end"],
+        &["PING"],
+    ];
+    for command in commands {
+        run(&executor, &server, command).await;
+    }
+    assert!(server.log.lock().unwrap()[0] == commands);
 }
 
 #[compio::test]

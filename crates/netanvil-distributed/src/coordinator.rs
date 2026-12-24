@@ -42,7 +42,7 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the leader waits for answers while the test runs. Long enough for
 /// agents on a slow link, whatever the control interval. The load of an agent
 /// that does not answer is redistributed later by this much at most, per round.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Limit for requests before and after an agent has a lease.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long agents may take to finish an earlier test of this leader.
@@ -52,11 +52,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the other agents may take to say that they cannot run a test either.
 const MORE_FAILURES: Duration = Duration::from_secs(1);
 /// How long agents may take to confirm that they end a test at once.
-const STOP_NOW_TIMEOUT: Duration = Duration::from_secs(4);
+pub const STOP_NOW_TIMEOUT: Duration = Duration::from_secs(4);
 /// How much later than the leader an agent may consider its time to be up.
 const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// Added to the time that an agent needs to finish.
-const FINISH_MARGIN: Duration = Duration::from_secs(5);
+pub const FINISH_MARGIN: Duration = Duration::from_secs(5);
 /// How fast the limit of an agent that was saturated is raised, per window.
 const LIMIT_GROWTH: f64 = 1.1;
 /// Bytes of an agent's warnings that are kept. It has a few sentences at most,

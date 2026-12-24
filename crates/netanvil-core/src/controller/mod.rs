@@ -41,9 +41,10 @@ pub mod threshold;
 pub mod trace;
 mod wrong_way;
 
-pub use arbiter::Arbiter;
+pub use arbiter::{Arbiter, STALL_PATIENCE};
 pub use static_rate::StaticRateController;
 pub use step_rate::StepRateController;
+pub use wrong_way::PATIENCE as WRONG_WAY_PATIENCE;
 
 /// Read a required numeric parameter of a control action.
 fn number(params: &serde_json::Value, name: &str) -> Result<f64, String> {

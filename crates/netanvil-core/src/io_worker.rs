@@ -342,6 +342,8 @@ struct Request<S, E, M> {
     metrics: Rc<M>,
     /// The count of its phase.
     outstanding: Rc<Cell<u64>>,
+    /// Whether that phase is the warmup.
+    warmup: bool,
     event_recorder: Rc<dyn EventRecorder>,
     response_tx: Option<flume::Sender<ExecutionResult>>,
     /// Its place in the in-flight limit.
@@ -368,7 +370,7 @@ where
             // Unwind safety: a failure here ends the worker.
             catch_unwind(AssertUnwindSafe(|| {
                 self.metrics.record(&result);
-                self.event_recorder.record(&result);
+                self.event_recorder.record(&result, self.warmup);
             }))?;
             self.outstanding.set(self.outstanding.get() - 1);
             if let Some(tx) = &self.response_tx {
@@ -664,6 +666,7 @@ where
             executor: self.executor.clone(),
             metrics,
             outstanding,
+            warmup: is_warmup,
             event_recorder: self.event_recorder.clone(),
             response_tx: self.responses.as_ref().map(|(tx, _)| tx.clone()),
             permit,

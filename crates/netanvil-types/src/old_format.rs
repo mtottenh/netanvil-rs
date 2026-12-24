@@ -196,9 +196,9 @@ pub fn explain_test(old: &Value) -> Option<String> {
         ),
     };
     Some(format!(
-        "this is the format of release 0.1.36 and older{fill_in}. The same test in the current \
-         format{}: {new}",
-        in_brackets(notes)
+        "this is the format of release 0.1.36 and older{fill_in}{}. The same test in the \
+         current format: {new}",
+        appended(notes)
     ))
 }
 
@@ -211,9 +211,9 @@ pub fn explain_rate(old: &Value) -> Option<String> {
     };
     let new = to_json(&rate);
     Some(format!(
-        "this is the format of release 0.1.36 and older. The same rate in the current \
-         format{}: {new}",
-        in_brackets(notes)
+        "this is the format of release 0.1.36 and older{}. The same rate in the current \
+         format: {new}",
+        appended(notes)
     ))
 }
 
@@ -248,11 +248,8 @@ fn only_notes(notes: Vec<&str>) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join("; "))
 }
 
-fn in_brackets(notes: Vec<&str>) -> String {
-    match only_notes(notes) {
-        Some(notes) => format!(", without what cannot be taken over ({notes})"),
-        None => String::new(),
-    }
+fn appended(notes: Vec<&str>) -> String {
+    notes.iter().map(|note| format!("; {note}")).collect()
 }
 
 fn translate_rate(old: &Value) -> Result<Value> {

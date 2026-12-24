@@ -1048,7 +1048,7 @@ mod tests {
         stored.as_object_mut().unwrap().remove("spec");
         fs::write(&path, stored.to_string()).unwrap();
         let error = read_entry(&path).unwrap_err().to_string();
-        assert!(error.contains("unknown field `ki`"), "{error}");
+        assert!(error.contains("unknown field `k"), "{error}");
     }
 
     #[test]

@@ -175,7 +175,7 @@ async fn a_login_that_is_not_recorded_does_not_happen() {
     leader.disk_is_full.store(false, Ordering::Relaxed);
     let certificate = leader.log_in(start("ann", &key)).await;
     let proof = key.proof().subject;
-    let line = format!("operator ann ssh-key {proof} {}", certificate.serial);
+    let line = format!("operator ann ssh-key \"{proof}\" {}", certificate.serial);
     assert_eq!(leader.record(), [line]);
 }
 

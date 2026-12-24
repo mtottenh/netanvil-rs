@@ -136,8 +136,8 @@ fn a_damaged_list_is_an_error() {
         // Whose certificate is it?
         (with("/users/0/name", "bob".into()), "the name bob"),
         (with("/users/0/id", id), "the number of bob"),
-        (with("/users/0/proofs", proofs), "ssh-key b"),
-        (with("/users/1/proofs", twice), "ssh-key b"),
+        (with("/users/0/proofs", proofs), "ssh-key \"b\""),
+        (with("/users/1/proofs", twice), "ssh-key \"b\""),
         (with("/users/0/proofs", json!([])), "nothing to log in with"),
     ] {
         std::fs::write(leader.list(), list.to_string()).unwrap();
@@ -158,12 +158,21 @@ fn a_damaged_list_is_an_error() {
 }
 
 #[test]
+fn a_proof_is_shown_in_one_line() {
+    let proof = Proof {
+        method: "a\nb".into(),
+        subject: "c\nd \"e\"".into(),
+    };
+    assert_eq!(proof.to_string(), r#"a\nb "c\nd \"e\"""#);
+}
+
+#[test]
 fn a_mistake_changes_nothing() {
     let leader = leader();
     let before = std::fs::read(leader.list()).unwrap();
     for (user, reason) in [
         (user("ann", Kind::Viewer, "c"), "the name ann"),
-        (user("carol", Kind::Viewer, "a"), "ssh-key a"),
+        (user("carol", Kind::Viewer, "a"), "ssh-key \"a\""),
         (
             user("carol", Kind::Leader, "c"),
             "metrics, viewer, signal, submitter, operator",

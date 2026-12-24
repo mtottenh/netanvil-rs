@@ -418,3 +418,21 @@ async fn what_counts_is_the_time_after_the_proof() {
         assert!(reason.contains("only log in until"), "{reason}");
     }
 }
+
+/// A subject can be any text, but nobody writes a line of his own into the log.
+#[tokio::test]
+async fn a_subject_stays_in_its_line() {
+    let subject = "248289761001\nann has logged in \"from here\"";
+    let leader = asks([Says::Is(subject), Says::Is(subject)], Duration::ZERO);
+    let shown = r#"asks "248289761001\nann has logged in \"from here\"""#;
+    let failure = leader.refusal(ann()).await;
+    assert_eq!(
+        failure.reason(),
+        format!("nobody is registered with {shown}")
+    );
+
+    leader.change(|users| users[0].proofs[0].subject = subject.into());
+    let certificate = leader.log_in(ann()).await;
+    let line = format!("operator ann {shown} {}", certificate.serial);
+    assert_eq!(leader.record(), [line]);
+}

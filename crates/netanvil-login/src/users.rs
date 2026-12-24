@@ -231,9 +231,10 @@ impl Proof {
     }
 }
 
+/// In one line, whatever a method has found out.
 impl fmt::Display for Proof {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.method, self.subject)
+        write!(f, "{} {:?}", self.method.escape_debug(), self.subject)
     }
 }
 

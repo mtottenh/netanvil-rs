@@ -1,9 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context};
 
 use netanvil_agent::AgentServer;
-use netanvil_core::isolation::{self, CoreLayout};
+use netanvil_core::isolation;
+use netanvil_core::placement::{self, CpuClaim};
 
 use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
+use crate::cpu_args::CpuArgs;
+use crate::output::Failure;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -14,8 +17,9 @@ pub fn run(
     access: AgentAccess,
     metrics_access: MetricsAccess,
     exposure: Exposure,
+    cpus: CpuArgs,
     isolate_cpus: bool,
-) -> Result<()> {
+) -> Result<(), Failure> {
     let artifact_dir = exposure.artifact_dir()?;
     let metrics_token = metrics_access.load()?;
     let has_metrics_token = metrics_token.is_some();
@@ -24,16 +28,31 @@ pub fn run(
     // Before auto-detecting cores: a previous --isolate-cpus run may have
     // confined PID 1, and therefore this process, to one housekeeping core.
     isolation::undo_inherited_shield();
+    let has_layout = cpus.is_given();
+    cpus.apply(cores).map_err(Failure::usage)?;
 
     let cores = if cores == 0 {
-        // Auto-detect: use the I/O worker count (available - 2 reserved for
-        // timer + housekeeping), matching what the engine actually uses.
+        // Auto-detect: use the I/O worker count, matching what the engine
+        // actually uses.
         // This is what gets reported via /info and used by the leader for
         // weight computation and semaphore sizing.
-        isolation::default_worker_count()
+        placement::default_worker_count()
     } else {
         cores
     };
+
+    // What a test with this many workers is going to get. Each claims its own.
+    let cpus = CpuClaim::new(cores).map_err(anyhow::Error::from)?;
+    tracing::info!("{}", cpus.describe());
+    let misc_core = cpus.layout().coordinator;
+    if isolate_cpus && misc_core.is_none() {
+        let problem = "there is no CPU for the coordinator, where everything else would go";
+        if has_layout {
+            let error = anyhow!("--isolate-cpus has no effect with this --cpu-layout: {problem}");
+            return Err(Failure::usage(error));
+        }
+        tracing::warn!("not isolating CPUs: {problem}");
+    }
 
     tracing::info!(
         cores,
@@ -43,7 +62,8 @@ pub fn run(
     );
     let mut server = AgentServer::with_access(&listen, cores, node_id, access.clone())
         .map_err(|e| explain(Kind::Agent, &listen, e))?;
-    announce(Kind::Agent, &listen, server.local_addr()?, &access);
+    let addr = server.local_addr().context("no address for the agent")?;
+    announce(Kind::Agent, &listen, addr, &access);
 
     if let Some(port) = metrics_port {
         let addr = server
@@ -56,24 +76,21 @@ pub fn run(
         server.set_artifact_dir(dir);
     }
 
-    if isolate_cpus {
+    if let Some(misc_core) = misc_core.filter(|_| isolate_cpus) {
         // The engine uses the same layout for its threads.
-        let layout = CoreLayout::new(&isolation::allowed_cpus(), cores);
-        if let Some(misc_core) = layout.coordinator {
-            let hot_cores = layout.hot_cpus();
-            let shield = isolation::shield_hot_cores(&hot_cores, misc_core);
-            tracing::info!(
-                migrated = shield.migrated,
-                skipped = shield.skipped,
-                failed = shield.failed,
-                ?hot_cores,
-                misc_core,
-                "shielded hot cores from system threads"
-            );
-        } else {
-            tracing::debug!("skipping CPU isolation (not enough cores for dedicated housekeeping)");
-        }
+        let hot_cores = cpus.hot_cpus();
+        let shield = isolation::shield_hot_cores(&hot_cores, misc_core);
+        tracing::info!(
+            migrated = shield.migrated,
+            skipped = shield.skipped,
+            failed = shield.failed,
+            %hot_cores,
+            %misc_core,
+            "shielded hot cores from system threads"
+        );
     }
+    drop(cpus);
 
-    server.run().context("the agent cannot continue") // blocks until Ctrl+C
+    // Blocks until Ctrl+C.
+    Ok(server.run().context("the agent cannot continue")?)
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
 use netanvil_core::{Report, WorkerCommand};
+use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
     ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
@@ -422,23 +423,24 @@ fn threads_end_if_the_calling_thread_panics() {
 
 #[test]
 fn the_calling_thread_keeps_its_cpu_affinity() {
-    let before = netanvil_core::isolation::allowed_cpus();
+    let before = affinity(Thread::Current).unwrap();
     let config = TestConfig {
         num_cores: 1,
         ..one_second_at(10.0)
     };
     run_test(config, |_| MockExecutor::instant()).unwrap();
-    assert_eq!(netanvil_core::isolation::allowed_cpus(), before);
+    assert_eq!(affinity(Thread::Current).unwrap(), before);
 }
 
 #[test]
 fn all_threads_stay_on_the_allowed_cpus() {
     // Affinity is per thread; do not disturb the test runner's.
     std::thread::spawn(|| {
-        let cpu = *netanvil_core::isolation::allowed_cpus().last().unwrap();
-        assert!(netanvil_core::isolation::pin_current_thread(cpu));
+        let cpu = affinity(Thread::Current).unwrap().iter().last().unwrap();
+        let only = CpuSet::from_iter([cpu]);
+        set_affinity(Thread::Current, &only).unwrap();
         run_test(one_second_at(10.0), move |_| {
-            assert_eq!(netanvil_core::isolation::allowed_cpus(), [cpu]);
+            assert_eq!(affinity(Thread::Current).unwrap(), only);
             MockExecutor::instant()
         })
         .unwrap();
@@ -1024,7 +1026,7 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
                 let (tx, rx) = flume::unbounded();
                 run_test(one_second_at(10.0), move |_| {
                     all_have_started.wait();
-                    tx.send(netanvil_core::isolation::allowed_cpus()).unwrap();
+                    tx.send(affinity(Thread::Current).unwrap()).unwrap();
                     MockExecutor::instant()
                 })
                 .unwrap();
@@ -1032,14 +1034,15 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
             })
         })
         .collect();
-    if netanvil_core::isolation::allowed_cpus().len() == 1 {
+    if affinity(Thread::Current).unwrap().len() == 1 {
         return;
     }
     let mut pinned = HashSet::new();
     for test in tests {
         // Those without a CPU of their own may use all.
-        if let [cpu] = test.join().unwrap()[..] {
-            assert!(pinned.insert(cpu), "two tests on CPU {cpu}");
+        let cpus = test.join().unwrap();
+        if cpus.len() == 1 {
+            assert!(pinned.insert(cpus.to_string()), "two tests on CPU {cpus}");
         }
     }
 }
@@ -1067,4 +1070,47 @@ fn request_ids_are_unique_across_the_workers_of_a_test() {
     assert_eq!(workers.len(), num_cores, "every worker sends requests");
     let ids: HashSet<u64> = seen.iter().map(|&(_, id)| id).collect();
     assert_eq!(ids.len(), seen.len(), "request IDs were reused");
+}
+
+/// CPU time a thread of this process has used, and whether it has real-time
+/// priority.
+fn timer_thread_usage() -> Option<(Duration, bool)> {
+    std::fs::read_dir("/proc/self/task").ok()?.find_map(|task| {
+        let task = task.ok()?.path();
+        let read = |file| std::fs::read_to_string(task.join(file)).ok();
+        if read("comm")?.trim() != "netanvil-timer" {
+            return None;
+        }
+        // The first field is the time on the CPU in nanoseconds.
+        let used = read("schedstat")?.split(' ').next()?.parse().ok()?;
+        let id = task.file_name()?.to_str()?.parse().ok()?;
+        // SAFETY: only reads the policy of a thread.
+        let policy = unsafe { libc::sched_getscheduler(id) };
+        Some((Duration::from_nanos(used), policy == libc::SCHED_FIFO))
+    })
+}
+
+/// Otherwise the kernel stops it for 50 ms in every second. Runs without other
+/// tests in this process, which have timer threads of the same name.
+#[test]
+#[ignore = "needs CAP_SYS_NICE and a process of its own"]
+fn a_real_time_timer_thread_takes_breaks() {
+    let config = TestConfig {
+        targets: vec!["http://localhost/".into()],
+        duration: Duration::from_secs(3),
+        rate: RateConfig::Static { rps: 50_000.0 },
+        num_cores: 1,
+        ..Default::default()
+    };
+    let test = std::thread::spawn(|| run_test(config, |_| MockExecutor::instant()));
+    std::thread::sleep(Duration::from_secs(1));
+    let start = Instant::now();
+    let (before, is_real_time) = timer_thread_usage().expect("the timer runs");
+    assert!(is_real_time, "no right to use real-time priority");
+    std::thread::sleep(Duration::from_millis(1500));
+    let elapsed = start.elapsed();
+    let (after, _) = timer_thread_usage().expect("the timer still runs");
+    test.join().unwrap().unwrap();
+    let awake = (after - before).as_secs_f64() / elapsed.as_secs_f64();
+    assert!(awake < 0.93, "awake {awake:.3} of the time");
 }

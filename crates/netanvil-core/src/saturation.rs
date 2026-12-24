@@ -103,7 +103,7 @@ pub(crate) struct SaturationDetector {
     stall: StallDetector,
     responsiveness: Responsiveness,
     /// Total rate that the timer thread follows.
-    target: f64,
+    pub target: f64,
     /// Since when, or since the last tick if that is later.
     target_since: Instant,
     /// Requests that were due between the last tick and `target_since`.
@@ -173,6 +173,13 @@ impl SaturationDetector {
     /// Nothing is due from `since` on, until this is called with `None`.
     pub fn pause(&mut self, since: Option<Instant>) {
         self.paused_since = since;
+    }
+
+    /// The test ends now, before the planned end. If it ran out of requests, the
+    /// last one still has the time until the next would have been due.
+    pub fn stop(&mut self, now: Instant) {
+        let at = self.paused_since.map_or(now, |since| since.max(now));
+        self.end = Some(self.end.map_or(at, |end| end.min(at)));
     }
 
     pub fn end_warmup(&mut self) {
@@ -932,6 +939,29 @@ mod tests {
         assert_eq!(end.workers_behind, 1);
         assert_eq!(end.worst_workers, [drops(1, 6, 200, 20)]);
         assert_eq!(end.backpressure_drops, 20);
+    }
+
+    /// There is another assessment while the test waits for answers.
+    #[test]
+    fn nothing_is_due_after_a_test_was_stopped() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let achievement = |used_up_at: Option<Duration>| {
+            let timer = TimerStats::new(1);
+            let mut detector = SaturationDetector::new(1, start, 100 * second, second);
+            detector.start(10.0);
+            let sent = metrics(10, Duration::ZERO, MS, 0);
+            detector.pause(used_up_at.map(|at| start + at));
+            detector.tick(start + second, &sent, &sent, &timer, 10.0);
+            detector.stop(start + second);
+            let none = AggregateMetrics::new();
+            detector.tick(start + 5 * second, &none, &sent, &timer, 10.0);
+            detector.finish(&sent, &timer, false).rate_achievement
+        };
+        assert_eq!(achievement(None), 1.0);
+        // The last request has its time, though the test was stopped before.
+        assert_eq!(achievement(Some(2 * second)), 0.5);
+        assert_eq!(achievement(Some(second / 2)), 2.0);
     }
 
     #[test]

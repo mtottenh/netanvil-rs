@@ -269,7 +269,11 @@ occurred, unless that is large.
 In a test on one node, `Limits` are checked every 100 ms, not once per tick. If
 there are any, each worker sends its counts as often (`Counting`), without
 histograms. They are only used for the limits; everything else comes from the
-snapshots, of which there are two per control interval. A leader checks them when its agents
+snapshots, of which there are two per control interval. Both keep a fixed cadence
+from the start of the schedule, the workers 10 ms before the coordinator, so that it
+never sees counts that are a whole interval old. When a limit ends a test, the
+workers send a snapshot at once, and progress is shown once more 100 ms later: the
+wait for answers can be long. A leader checks them when its agents
 have reported, see [Distributed mode](#distributed-testing). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the

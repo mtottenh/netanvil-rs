@@ -276,6 +276,66 @@ fn commands_do_not_move_the_checks_of_limits() {
     assert!(fastest < ms(340), "{fastest:?}");
 }
 
+/// The wait for answers can be long, and what was sent is known before.
+#[test]
+fn progress_is_complete_while_a_test_that_reached_a_limit_waits() {
+    let mut fake = fake(Duration::from_secs(5));
+    fake.coordinator.set_drain_timeout(Duration::from_secs(5));
+    fake.coordinator.set_limits(Limits {
+        failures: Some(50),
+        ..Default::default()
+    });
+    let errors = 50;
+    fake.counts_tx
+        .send(Counts {
+            requests: errors,
+            errors,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut last = snapshot(errors);
+    last.counts.errors = errors;
+    last.in_flight_count = 1;
+    let (metrics_tx, events_tx) = (fake.metrics_tx.clone(), fake.events_tx.clone());
+    let (draining_tx, draining_rx) = flume::bounded(1);
+    fake.coordinator
+        .on_drain(move || draining_tx.send(()).unwrap());
+    let progress = fake.progress.clone();
+    let seen_at = Rc::new(RefCell::new(None));
+    let first_seen = seen_at.clone();
+    fake.coordinator.on_progress(move |update| {
+        if update.counts.errors == errors {
+            first_seen.borrow_mut().get_or_insert_with(Instant::now);
+        }
+        progress.borrow_mut().push(update.clone());
+    });
+    let threads = std::thread::spawn(move || {
+        draining_rx.recv().unwrap();
+        metrics_tx.send(last).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        let ended = Instant::now();
+        for _ in 0..2 {
+            let exit = ThreadExit {
+                thread: "fake".into(),
+                error: None,
+            };
+            events_tx.send(ThreadEvent::Exited(exit)).unwrap();
+        }
+        ended
+    });
+    let result = fake.coordinator.run().unwrap();
+    let ended = threads.join().unwrap();
+    let progress = fake.progress.borrow();
+    let shown = progress.last().unwrap();
+    assert_eq!(shown.counts.errors, errors, "{shown:?}");
+    assert!(seen_at.borrow().unwrap() < ended);
+    assert_eq!(
+        shown.saturation.assessment,
+        SaturationAssessment::ServerSaturated
+    );
+    assert_eq!(result.total_errors, errors);
+}
+
 /// Whatever arrives in or after which tick.
 #[test]
 fn every_snapshot_is_in_the_total_once() {

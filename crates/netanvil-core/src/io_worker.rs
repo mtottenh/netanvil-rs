@@ -462,6 +462,9 @@ where
                         // The timer thread sends this after its last request, so
                         // what is left to do is already in the channel.
                         inbox.requests_open = false;
+                        // The coordinator shows the state at the end of the
+                        // sending, however long the wait for answers is.
+                        next_report = next_report.min(Instant::now());
                         // The last ones may not be due yet. They count, so they
                         // have to be sent, however short the timeout is.
                         let last_due = Instant::now().max(at + HANDOUT_LEAD);

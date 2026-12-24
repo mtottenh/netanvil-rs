@@ -650,6 +650,42 @@ fn a_worker_that_was_stuck_tells_its_counts_in_the_same_cadence_again() {
     assert!((0..10).any(in_cadence));
 }
 
+/// Otherwise nobody could see what was measured while it waits for answers.
+#[test]
+fn a_worker_reports_when_the_sending_ends() {
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded::<MetricsSnapshot>();
+    // The second one is not answered.
+    (0..2).for_each(|_| fire_tx.send(due_now()).unwrap());
+    let driver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let stop = WorkerControl::Stop { at: Instant::now() };
+        control_tx.send(stop).unwrap();
+        let report = metrics_rx.recv_timeout(Duration::from_secs(5));
+        control_tx.send(WorkerControl::Abort).unwrap();
+        (report, metrics_rx.recv_timeout(Duration::from_secs(5)))
+    });
+    run_worker(
+        |config| {
+            config.control_rx = control_rx;
+            config.metrics_tx = metrics_tx;
+            config.drain_timeout = Duration::from_secs(3600);
+        },
+        fire_rx,
+        None,
+        |_, id| async move {
+            if id == 1 {
+                std::future::pending::<()>().await;
+            }
+        },
+    );
+    let (report, end) = driver.join().unwrap();
+    let report = report.expect("a report before the end");
+    assert_eq!((report.counts.requests, report.in_flight_count), (1, 1));
+    assert_eq!(end.unwrap().abandoned_requests, 1);
+}
+
 #[test]
 fn an_overloaded_worker_still_completes_requests_and_reports() {
     // The fire channel is never empty while the test runs, and every request

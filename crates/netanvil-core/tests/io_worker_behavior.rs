@@ -954,6 +954,9 @@ fn requests_start_when_they_are_due_and_never_before() {
     for (start, due) in starts.iter().zip(&due) {
         assert!(start >= due, "{:?} too early", *due - *start);
     }
+    // The time of a test goes by when requests were sent, not handed out.
+    let last_start = snapshots.iter().filter_map(|s| s.last_start).max().unwrap();
+    assert!((due[4]..=starts[4]).contains(&last_start));
     // The wait is no delay of anybody.
     let sum = |f: fn(&MetricsSnapshot) -> u64| snapshots.iter().map(f).sum::<u64>();
     assert_eq!(sum(|s| s.timer_delay_sum_ns), 0);

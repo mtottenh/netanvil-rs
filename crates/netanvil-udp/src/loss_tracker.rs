@@ -7,9 +7,10 @@
 //! loss does not depend on later datagrams being answered. Whatever is still
 //! unresolved at the end of a test is settled by [`LossTracker::flush`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Once;
 
 use netanvil_types::{PacketCounterDeltas, PacketCounterSource};
 
@@ -167,19 +168,41 @@ impl LossTracker {
 /// Shared between the executor (which reports sends and replies) and the
 /// metrics collector (which reads the counters at each snapshot).
 #[derive(Default)]
-pub struct UdpPacketSource(pub Rc<RefCell<LossTracker>>);
+pub struct UdpPacketSource {
+    pub(crate) tracker: Rc<RefCell<LossTracker>>,
+    /// Counts the replies that belong to no request.
+    pub(crate) surplus_replies: Rc<Cell<u64>>,
+}
+
+fn warn_surplus() {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "got more UDP replies than there were requests; duplicates can be mistaken for the \
+             reply to another request and hide packet loss. --udp-matching sequenced tells them \
+             apart, if the server returns what it was sent"
+        );
+    });
+}
 
 impl PacketCounterSource for UdpPacketSource {
     fn take_packet_deltas(&self) -> PacketCounterDeltas {
-        self.0.borrow_mut().take_deltas()
+        let surplus = self.surplus_replies.take();
+        if surplus > 0 {
+            warn_surplus();
+        }
+        PacketCounterDeltas {
+            surplus,
+            ..self.tracker.borrow_mut().take_deltas()
+        }
     }
 
     fn flush_outstanding(&self) {
-        self.0.borrow_mut().flush();
+        self.tracker.borrow_mut().flush();
     }
 
     fn forget_outstanding(&self) {
-        self.0.borrow_mut().forget();
+        self.tracker.borrow_mut().forget();
     }
 }
 

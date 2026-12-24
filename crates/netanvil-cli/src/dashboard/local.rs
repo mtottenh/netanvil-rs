@@ -7,8 +7,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use netanvil_api::observe::{Interval, Threads};
-use netanvil_core::placement::CoreLayout;
+use netanvil_api::observe::{keep_off, Interval, Threads};
 use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_dashboard::model::THIS_MACHINE;
 use netanvil_dashboard::{App, Command, Source};
@@ -17,7 +16,6 @@ use netanvil_proto::live::{
 };
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
-use netanvil_topology::CpuSet;
 use netanvil_types::{
     ControllerView, Counts, HoldCommand, MetricsSummary, RateConfig, SaturationInfo, TestConfig,
 };
@@ -107,7 +105,7 @@ pub fn show(
         controller: None,
         rate: config.rate.clone(),
         output,
-        threads: Threads::new(move || machine.quota_used_up()).from_the_beginning(),
+        threads: Threads::new(move || machine.quota_used_up()),
         snapshots: Snapshots::new(config.warmup_duration),
     };
     let about = About::new(config, None, false);
@@ -124,7 +122,7 @@ pub fn show(
     };
     let hooks = hooks
         .ready(is_ready)
-        .on_layout(move |layout| keep_off(thread, layout))
+        .on_layout(move |layout| keep_off(Some(thread), layout))
         .watch_workers(onlooker);
     let teller = Teller {
         news: sender,
@@ -181,25 +179,6 @@ impl WorkersObserver for Onlooker {
     }
 }
 
-/// Keep a thread away from the CPUs where every microsecond counts.
-fn keep_off(thread: i32, layout: &CoreLayout) {
-    use netanvil_topology::{affinity, set_affinity, Thread};
-    let thread = Thread::Id(thread);
-    let Ok(allowed) = affinity(thread) else {
-        return;
-    };
-    let busy = layout.workers.iter().copied().chain([layout.timer]);
-    let busy: CpuSet = busy.flatten().collect();
-    let free: CpuSet = match layout.coordinator {
-        Some(cpu) => [cpu].into_iter().collect(),
-        None => allowed.iter().filter(|cpu| !busy.contains(*cpu)).collect(),
-    };
-    // It has the lowest priority in any case.
-    if !free.is_empty() {
-        let _ = set_affinity(thread, &free);
-    }
-}
-
 /// The side of the view.
 struct Local {
     news: Receiver<News>,
@@ -224,6 +203,7 @@ impl Local {
     fn take_news(&mut self, app: &mut App) -> bool {
         let mut is_new = false;
         if self.snapshots.count == 0 && self.ready.try_recv().is_ok() {
+            self.threads.begin();
             app.model.push(self.snapshots.first(), Instant::now());
             self.ask_controller();
             is_new = true;

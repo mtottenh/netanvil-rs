@@ -1438,7 +1438,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `dashboard` | `types`, `proto` |
-| `cli` | `types`, `proto`, `topology`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed`, `dashboard` |
+| `cli` | `types`, `proto`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed`, `dashboard` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used

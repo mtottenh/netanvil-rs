@@ -21,7 +21,6 @@ netanvil-distributed = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-agent = { workspace = true }
-netanvil-topology = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 flume = { workspace = true }
 serde = { workspace = true }
@@ -53,6 +52,7 @@ netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-dashboard = { workspace = true, features = ["testing"] }
 netanvil-plugin = { workspace = true }
 netanvil-test-servers = { workspace = true }
+netanvil-topology = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 ring = "0.17"
 tempfile = "3"

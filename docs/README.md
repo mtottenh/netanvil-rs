@@ -25,6 +25,7 @@ options.
   Covers system architecture, core traits, data types, crate structure,
   extension points, and distributed integration analysis.
 - **[Migration](migration.md)** — What has to be changed when upgrading.
+- **[Roadmap](roadmap.md)** — What is done, being worked on, and open.
 
 ## Archived Documents
 
@@ -32,6 +33,8 @@ Prior design documents are preserved in `archive/` for historical reference.
 These were written during early design exploration and contain ideas that
 informed the current architecture, but the trait signatures, crate structure,
 and runtime choices in them are **superseded** by `architecture.md`.
+
+[Their status](archive/README.md) says for each design whether it was built.
 
 - `archive/design/` — Original per-component design specs (sections 1-5)
 - `archive/implementation/` — Original 20-crate implementation plan

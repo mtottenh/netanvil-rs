@@ -587,10 +587,11 @@ impl App {
                 }
             }
             Key::Char('b') => {
-                if let Some(since) = self.beginning() {
-                    let history = &self.model.history;
+                let history = &self.model.history;
+                let last = history.len().checked_sub(1);
+                if let Some((since, last)) = self.beginning().zip(last) {
                     let at = history.partition_point(|moment| moment.now.at < since);
-                    self.look_at(at, history.len() - 1);
+                    self.look_at(at, last);
                 }
             }
             Key::Char('z') => self.whole_test = !self.whole_test,

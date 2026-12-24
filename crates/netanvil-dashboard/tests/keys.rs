@@ -9,7 +9,7 @@ use netanvil_dashboard::app::{matches, Item, Question, Screen};
 use netanvil_dashboard::model::Place;
 use netanvil_dashboard::{Action, App, Command, Key};
 use netanvil_proto::live::{About, Kind, Phase, Role};
-use netanvil_proto::log::Level;
+use netanvil_proto::log::{Level, Line};
 
 fn app(which: &str) -> App {
     MadeUp::at_its_point(which).1
@@ -52,6 +52,17 @@ fn node(name: &str) -> Place {
 
 fn worker(name: &str, number: u16) -> Place {
     Place::Thread(name.into(), Role::Worker(number))
+}
+
+fn line(text: &str) -> Line {
+    Line {
+        number: 1,
+        age_ms: 0,
+        level: Level::Info,
+        node: None,
+        thread: None,
+        text: text.into(),
+    }
 }
 
 #[test]
@@ -254,6 +265,16 @@ fn going_back_in_time() {
     assert_eq!(number(&other), 260);
     press(&mut app, "space");
     assert_eq!(number(&app), 252);
+}
+
+/// A plugin that takes long to load has something to say before anything is sent.
+#[test]
+fn there_is_nothing_to_go_back_to_before_the_test() {
+    let now = Instant::now();
+    let mut app = App::new(About::default(), now);
+    app.model.write(line("loading"), now);
+    assert_eq!(press(&mut app, "6 up b left right space home end z b"), []);
+    assert_eq!(app.back, None);
 }
 
 #[test]

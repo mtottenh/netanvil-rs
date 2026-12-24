@@ -627,7 +627,8 @@ Each constraint of the adaptive controller watches one metric and returns a
 request: allow growth, slow it down, hold, cut by a factor, or track a rate. The
 arbiter applies the lowest one and owns everything that concerns the rate as a
 whole: growth, cooldown, rate-change limits, the known-good floor, and waiting
-for one feedback delay between cuts. There are two kinds of constraints:
+for one feedback delay between cuts, and after a command that has lowered the rate.
+There are two kinds of constraints:
 
 - **Threshold** — additive or multiplicative increase and multiplicative
   decrease around a limit, which is absolute or a multiple of the latency
@@ -1144,8 +1145,8 @@ cancels the test, waits for the agents and prints the result, or stores it if it
 a daemon. A second signal ends it without waiting, and the agents by their lease. A
 daemon that was killed also stops them when it is back, before its next test.
 
-**Changes of the rate.** A rate controller with a schedule says when its output
-changes next (`RateController::next_change`). Both coordinators wake up at that time and
+**Changes of the rate.** A rate controller with a schedule says in how much time its
+output changes next (`RateController::until_next_change`). Both coordinators wake up at that time and
 only apply the rate; the window of the measurements goes on. On one node, the
 timer thread has the new rate within about a millisecond. In a cluster, agents do
 not know the schedule: each changes its rate when the request of the leader

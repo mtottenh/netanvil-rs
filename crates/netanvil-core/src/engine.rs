@@ -2,7 +2,6 @@
 //! and timer threads, and hands over to the [`Coordinator`].
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -263,11 +262,7 @@ where
         // The controller comes first: if it cannot be built, no thread has to
         // be cleaned up. Its clock stands still until the schedule starts.
         let clock = Arc::new(ScheduleClock::new());
-        new_trace = match (&config.rate, &config.control_trace) {
-            // Only this controller writes one.
-            (RateConfig::Adaptive { .. }, Some(path)) => NewFile::create(Path::new(path)),
-            _ => NewFile(None),
-        };
+        new_trace = crate::TraceFile::open(&config.rate, config.control_trace.as_deref());
         let rate_controller = crate::build_rate_controller(
             &config.rate,
             &crate::ControlTiming {
@@ -368,7 +363,7 @@ where
         })?;
 
         // The test starts: from here on, its files stay, however it ends.
-        new_trace.keep();
+        new_trace.start();
         if let Some(keep) = keep_event_records {
             keep();
         }
@@ -426,35 +421,6 @@ where
             coordinator.set_pushed_signal_source(source);
         }
         coordinator.run()
-    }
-}
-
-/// A file that this test has created, removed again unless it is kept.
-struct NewFile(Option<PathBuf>);
-
-impl NewFile {
-    /// Nothing is owned if the file exists, or cannot be created: whoever writes
-    /// to it says why.
-    fn create(path: &Path) -> Self {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let created = std::fs::File::create_new(path).is_ok();
-        Self(created.then(|| path.into()))
-    }
-
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for NewFile {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            if let Err(e) = std::fs::remove_file(path) {
-                tracing::warn!("cannot remove the unused {}: {e}", path.display());
-            }
-        }
     }
 }
 

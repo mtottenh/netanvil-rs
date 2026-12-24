@@ -739,7 +739,7 @@ meantime, or one cannot be created, the test ends before it sends anything and
 leaves no file behind. The same holds for a test that is ready and then does not
 start, for example because its leader is gone: the engine removes the log files
 and a control trace that it has created. From the start of the schedule on, they
-stay, however the test ends.
+stay, however the test ends. A control trace that existed is emptied only then.
 
 A batch is written as a whole. If that fails, for example because the disk is
 full, the file is cut off after the last complete batch, and nothing more is

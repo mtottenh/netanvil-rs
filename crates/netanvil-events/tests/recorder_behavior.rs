@@ -817,3 +817,22 @@ fn a_request_handed_out_before_it_is_due_is_not_delayed_by_that() {
     let sum = delay("worker_delay_us") + delay("task_delay_us");
     assert!((499..=501).contains(&sum), "{sum}");
 }
+
+#[test]
+fn files_that_took_the_place_of_the_created_ones_are_not_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("new");
+    let schema = EventSchemaBuilder::new("http").build();
+    let path = dir.to_str().unwrap().to_string();
+    let (_factory, files) = schema.into_factory(path, TimeAnchor::now(), 1).unwrap();
+
+    let other = root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("events_core_0.arrow"), "another log").unwrap();
+    std::fs::rename(&dir, root.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &dir).unwrap();
+    drop(files);
+
+    let kept = std::fs::read(other.join("events_core_0.arrow")).unwrap();
+    assert_eq!(kept, b"another log");
+}

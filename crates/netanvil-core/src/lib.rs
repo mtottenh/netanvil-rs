@@ -55,7 +55,7 @@ pub use command::{ScheduledRequest, TimerCommand, WorkerCommand, WorkerControl};
 pub use control_loop::ControlLoop;
 pub use controller::builder::{build_rate_controller, ControlTiming};
 pub use controller::clock::{self, Clock, SystemClock, TestClock};
-pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
+pub use controller::trace::{JsonlTraceRecorder, TraceFile, TraceRecorder};
 pub use controller::{Arbiter, StaticRateController, StepRateController};
 pub use coordinator::{Coordinator, ProgressUpdate};
 pub use engine::{

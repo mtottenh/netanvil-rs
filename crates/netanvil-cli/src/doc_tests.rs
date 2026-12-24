@@ -34,13 +34,14 @@ use netanvil_certs::{Lifetime, Request};
 use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
-use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, STOP_NOW_TIMEOUT};
-use netanvil_proto::cluster::lease_for;
+use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
+use netanvil_proto::cluster::{lease_for, MAX_HEARTBEAT};
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
-    InFlightCap, PluginLimits, PluginType, Protocol, RateConfig, SubmissionPolicy, TestConfig,
-    TestSpec, CONTROL_INTERVALS, MAX_DURATION, SIGNAL_LIFETIME,
+    InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
+    SubmissionPolicy, TestConfig, TestSpec, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK,
+    SIGNAL_LIFETIME,
 };
 
 use super::{Cli, Commands};
@@ -1767,6 +1768,12 @@ fn limits_in_the_documentation_are_those_of_the_program() {
     let default_interval = default_interval.as_secs();
     let (setup, agent_setup) = (SETUP_TIMEOUT.as_secs(), AGENT_START_TIMEOUT.as_secs());
     let signal = SIGNAL_LIFETIME.as_secs();
+    let heartbeat = MAX_HEARTBEAT.as_secs();
+    // Until the leader gives up on an agent.
+    let to_stop = lease_for(*CONTROL_INTERVALS.end()) + FINISH_MARGIN;
+    let to_stop = to_stop.as_secs_f64().ceil();
+    let tick = POLICY_TICK.as_secs();
+    let growth = RateChangeLimitsConfig::default().max_increase_pct * 100.0;
     let confirm = STOP_NOW_TIMEOUT.as_secs();
     let days = MAX_DURATION.as_secs() / (24 * 60 * 60);
 
@@ -1921,6 +1928,34 @@ fn limits_in_the_documentation_are_those_of_the_program() {
             migration,
             row(migration, "A second `DELETE /tests/{id}`"),
             vec![format!("within {confirm} seconds")],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "systemd kills a service"),
+            vec![format!("at least {to_stop} seconds longer")],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "_max_requests_ is the exact number"),
+            vec![format!("at least every {heartbeat} seconds")],
+        ),
+        (
+            rate,
+            entry(&read(rate), "--additive-increase"),
+            vec![
+                format!("Growth per {tick} seconds"),
+                format!("of {growth}% per {tick} seconds"),
+            ],
+        ),
+        (
+            migration,
+            paragraph_with(migration, "**Plugins have limits**"),
+            vec![format!(
+                "{} seconds to load, {} second for each call and {} MiB",
+                default.load_timeout().as_secs(),
+                default.call_timeout().as_secs(),
+                default.memory_mb
+            )],
         ),
         (
             migration,

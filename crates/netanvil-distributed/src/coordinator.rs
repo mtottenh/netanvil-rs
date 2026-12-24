@@ -56,7 +56,7 @@ pub const STOP_NOW_TIMEOUT: Duration = Duration::from_secs(4);
 /// How much later than the leader an agent may consider its time to be up.
 const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// Added to the time that an agent needs to finish.
-const FINISH_MARGIN: Duration = Duration::from_secs(5);
+pub const FINISH_MARGIN: Duration = Duration::from_secs(5);
 /// How fast the limit of an agent that was saturated is raised, per window.
 const LIMIT_GROWTH: f64 = 1.1;
 /// Bytes of an agent's warnings that are kept. It has a few sentences at most,

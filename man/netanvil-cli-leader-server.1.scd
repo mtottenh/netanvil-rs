@@ -67,7 +67,8 @@ is gone.
 
 systemd kills a service that takes longer to stop than _TimeoutStopSec=_, 90 seconds
 by default. The running test then counts as failed, and its result is lost. Make it
-at least 15 seconds longer than the longest drain timeout of your tests.
+at least 16 seconds longer than the longest drain timeout of your tests, and with
+plugins by their time to load and three calls as well.
 
 # CERTIFICATES
 

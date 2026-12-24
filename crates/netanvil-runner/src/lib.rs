@@ -37,7 +37,7 @@ use netanvil_core::{
     AggregateMetrics, EventRecorderFactory, ProgressUpdate, SendPermit, TestResult, WorkerCommand,
 };
 pub use netanvil_net::raise_descriptor_limit;
-use netanvil_types::{Result, TestConfig};
+use netanvil_types::{Placement, Result, TestConfig};
 
 pub use machine::Machine;
 pub use plugin::allow_js_plugins;
@@ -53,7 +53,7 @@ pub struct Hooks {
     commands: Option<flume::Receiver<WorkerCommand>>,
     pushed_signals: Option<netanvil_core::SignalSourceFn>,
     ready: Option<flume::Sender<()>>,
-    start_gate: Option<flume::Receiver<()>>,
+    start_gate: Option<flume::Receiver<Placement>>,
     send_permit: Option<SendPermit>,
     on_window: Option<netanvil_core::WindowCallback>,
     on_drain: Option<Box<dyn FnOnce()>>,
@@ -92,7 +92,7 @@ impl Hooks {
 
     /// Generate no load before a message arrives here, however long that takes.
     /// Closing the channel cancels the test.
-    pub fn start_gate(mut self, rx: flume::Receiver<()>) -> Self {
+    pub fn start_gate(mut self, rx: flume::Receiver<Placement>) -> Self {
         self.start_gate = Some(rx);
         self
     }

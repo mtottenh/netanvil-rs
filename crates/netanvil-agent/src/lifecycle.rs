@@ -13,7 +13,8 @@ use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::{Hooks, Machine};
 use netanvil_types::{
-    NetAnvilError, NodeId, NodeState, PlannedLoad, PluginLimits, SubmissionPolicy, TestConfig,
+    NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
+    TestConfig,
 };
 
 use crate::capacity::{self, LoadingThread};
@@ -63,7 +64,7 @@ pub(crate) struct Test {
     pub workers: usize,
     pub commands: flume::Sender<WorkerCommand>,
     /// Lets the ready test begin. `None` if it begins by itself.
-    gate: Option<flume::Sender<()>>,
+    gate: Option<flume::Sender<Placement>>,
     /// Sequence number of the last rate command.
     pub last_seq: u64,
     pub progress: Progress,
@@ -258,11 +259,12 @@ impl Test {
     }
 
     /// Let the ready test begin. False if it is not waiting for that.
-    pub fn begin(&mut self) -> bool {
+    pub fn begin(&mut self, placement: Placement) -> bool {
         if self.phase != TestPhase::Ready {
             return false;
         }
-        let begun = self.gate.take().is_some_and(|gate| gate.send(()).is_ok());
+        let gate = self.gate.take();
+        let begun = gate.is_some_and(|gate| gate.send(placement).is_ok());
         if begun {
             self.phase = TestPhase::Running;
         }
@@ -450,7 +452,7 @@ impl Agent {
         };
 
         let permit = owner.as_ref().map(|o| o.permit.clone());
-        let (number, shared_state) = {
+        let (number, shared_state, artifacts) = {
             let mut node = self.lock();
             if let Some(test) = node.active_test() {
                 return Err(StartError::Busy(test.describe()));
@@ -470,7 +472,7 @@ impl Agent {
             capacity::check_plugin_limits(&config, &node.max_plugin_limits, node.cores)
                 .map_err(StartError::Rejected)?;
             // Last, so that a refused test leaves nothing behind.
-            self.policy.create_artifacts(&mut config)?;
+            let artifacts = self.policy.create_artifacts(&mut config)?;
             let latest = node.test.as_mut().and_then(|test| test.thread.take());
             node.abandoned.extend(latest);
             node.abandoned.retain(LoadingThread::is_running);
@@ -494,7 +496,7 @@ impl Agent {
                 warnings: Vec::new(),
                 outcome: None,
             });
-            (node.tests_started, node.shared_state.clone())
+            (node.tests_started, node.shared_state.clone(), artifacts)
         };
 
         let load_timeout = config
@@ -541,6 +543,8 @@ impl Agent {
             if let Ok(result) = &result {
                 shared_state.complete(result);
             }
+            // Before anybody knows that they can try again.
+            drop(artifacts);
             if !agent.record_outcome(number, result, &error_tx) {
                 return;
             }

@@ -39,8 +39,8 @@ see *AUTHENTICATION*.
 
 *--node-id* _ID_
 	Human-readable identifier for metrics labels and logging. Must be
-	different for each agent of a leader. Defaults to _<hostname>:<port>_ if
-	not specified.
+	different for each agent of a leader, and have no quotes, backslashes or
+	line breaks. Defaults to _<hostname>:<port>_ if not specified.
 
 *--cores* _N_
 	Number of I/O worker cores. _0_ = one for each available CPU, except for
@@ -101,8 +101,8 @@ see *AUTHENTICATION*.
 *--artifact-dir* _DIR_
 	Directory in which submitted tests may create files, which is created if
 	necessary. The _control_trace_ and _event_log.output_dir_ of a test are
-	then names of new files in it. Without this option, tests that have one
-	are refused.
+	then names of new files in it, which are removed if the test does not
+	start. Without this option, tests that have one are refused.
 
 # AUTHENTICATION
 

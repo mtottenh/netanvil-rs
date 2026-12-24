@@ -654,6 +654,12 @@ fn the_event_log_is_written_by_an_agent() {
         }),
         ..config("http", &server, None)
     };
+    // A test that does not start leaves nothing that is in the way.
+    let broken = TestConfig {
+        plugin: lua("this is not Lua"),
+        ..test.clone()
+    };
+    assert_eq!(agent.start_test(&broken).0, 400);
     assert_eq!(agent.start_test(&test).0, 200);
     agent.finish();
     let log = dir.path().join("events/events_core_0.arrow");

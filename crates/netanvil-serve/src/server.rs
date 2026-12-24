@@ -2,14 +2,13 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::handler::Handler;
-use axum::http::{Method, StatusCode};
+use axum::http::Method;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::Html;
 use axum::routing::{get, on, MethodFilter};
@@ -17,11 +16,11 @@ use axum::Router;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tower::ServiceExt;
 
 use crate::guard::{identify, require, sandbox, Guard, Peer};
-use crate::limits::{Connections, Limits};
+use crate::limits::{Connections, Limits, Slot};
 use crate::{identity, listen_for_metrics, Access, Role, Token};
 
 /// What a service answers to, and which role a client needs for it.
@@ -195,38 +194,52 @@ impl Service {
                     continue;
                 }
             };
-            let Some(slot) = connections.admit(client.ip(), &guard.limits) else {
-                tracing::debug!(%client, "too many connections");
-                continue;
-            };
+            let slot = connections.admit(client.ip(), &guard.limits);
             let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
-                let _slot = slot;
-                if let Err(e) = converse(stream, router, &guard).await {
+                if let Err(e) = converse(stream, router, &guard, &slot).await {
                     tracing::debug!(%client, "connection ended: {e}");
                 }
             });
+            // Those that had to make room are closed by their own tasks. Without
+            // this, new ones could come faster than the descriptors get free.
+            tokio::task::yield_now().await;
         }
     }
 }
 
 type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+/// Enough for the head of a usual request. Limits what a client without
+/// credentials can make the service keep in memory.
+const READ_BUFFER_BYTES: usize = 16 * 1024;
+
 /// Serve one connection.
-async fn converse(stream: tokio::net::TcpStream, router: Router, guard: &Guard) -> Ended {
-    let mut peer = Peer::default();
-    let proven = peer.proven.clone();
+async fn converse(
+    stream: tokio::net::TcpStream,
+    router: Router,
+    guard: &Guard,
+    slot: &Slot,
+) -> Ended {
+    let mut peer = Peer {
+        place: Some(slot.place.clone()),
+        ..Default::default()
+    };
     let requests = async {
         match &guard.access.tls {
             Some(_) if !begins_with_tls(&stream).await? => {
                 // Closing the connection would leave the client guessing.
-                let router = Router::new().fallback(|| async { needs_tls() });
-                answer(stream, router, peer, &guard.limits).await
+                ask_for_tls(stream).await
             }
             Some(config) => {
                 let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
                 let stream = acceptor.accept(stream).await?;
                 peer.sans = Arc::new(identity::sans(stream.get_ref().1));
+                let role = guard.access.role(&peer.sans, None);
+                if role > Role::Nobody {
+                    // If there is no room, the answer to the request says so.
+                    slot.place.prove(role, &guard.limits);
+                }
                 answer(stream, router, peer, &guard.limits).await
             }
             None => answer(stream, router, peer, &guard.limits).await,
@@ -234,13 +247,14 @@ async fn converse(stream: tokio::net::TcpStream, router: Router, guard: &Guard) 
     };
     let patience = async {
         tokio::time::sleep(guard.limits.unproven).await;
-        if proven.load(Ordering::Relaxed) {
+        if slot.place.is_proven() {
             std::future::pending::<()>().await;
         }
     };
     tokio::select! {
         ended = requests => ended,
         _ = patience => Err("not authenticated in time".into()),
+        _ = slot.lost() => Err("closed for a new one, as there are too many".into()),
     }
 }
 
@@ -252,12 +266,26 @@ async fn begins_with_tls(stream: &tokio::net::TcpStream) -> io::Result<bool> {
     Ok(n == 0 || first[0] == 22)
 }
 
-fn needs_tls() -> impl axum::response::IntoResponse {
+/// Tell a client why it gets nothing here, whatever it asks for. Nothing of the
+/// request is kept.
+async fn ask_for_tls(mut stream: tokio::net::TcpStream) -> Ended {
+    const PATIENCE: Duration = Duration::from_secs(5);
     let error = "this service only accepts TLS connections: use https and a client certificate \
                  (a leader needs --tls-ca, --tls-cert and --tls-key)";
-    let close = [(axum::http::header::CONNECTION, "close")];
-    let body = axum::Json(serde_json::json!({"ok": false, "error": error}));
-    (StatusCode::BAD_REQUEST, close, body)
+    let body = serde_json::json!({"ok": false, "error": error}).to_string();
+    let answer = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(answer.as_bytes()).await?;
+    stream.shutdown().await?;
+    // If something was unread when the connection is closed, the client could
+    // lose the answer.
+    let mut unread = vec![0; 1024];
+    let rest = async { while stream.read(&mut unread).await.is_ok_and(|n| n > 0) {} };
+    let _ = tokio::time::timeout(PATIENCE, rest).await;
+    Ok(())
 }
 
 async fn answer(
@@ -274,6 +302,7 @@ async fn answer(
     http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.unproven)
+        .max_buf_size(READ_BUFFER_BYTES)
         .serve_connection(TokioIo::new(stream), service)
         .await?;
     Ok(())

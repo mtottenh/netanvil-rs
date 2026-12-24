@@ -324,7 +324,9 @@ impl Coordinator {
         let measured_time = self.sending_time(stopped_at).saturating_sub(warmup);
         let incomplete = self.what_is_missing();
         let total = &self.total_aggregate;
-        let result = TestResult::new(total, measured_time, saturation, stuck, incomplete);
+        let mut result = TestResult::new(total, measured_time, saturation, stuck, incomplete);
+        let last_sent = total.last_start().unwrap_or(self.measure_from);
+        result.last_sent = last_sent.saturating_duration_since(self.measure_from);
         // A stuck thread has not reported everything.
         if result.generated_nothing() && stuck == 0 {
             return Err(NetAnvilError::Engine(format!(

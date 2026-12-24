@@ -139,16 +139,23 @@ fn wrong_phase(command: &str, test: &Test) -> Refused {
 }
 
 async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
-    let request: RateRequest = parse(&body)?;
+    let StartRequest {
+        rate: request,
+        placement,
+    } = parse(&body)?;
     let mut node = agent.lock();
     let test = accept_rate(&mut node, &request)?;
     if test.phase != TestPhase::Ready {
         return Err(wrong_phase("start", test));
     }
+    if !placement.has_room_for(test.workers) {
+        let message = format!("{placement:?} has no room for {} workers", test.workers);
+        return Err(Refused(RefusalCode::Invalid, message));
+    }
     // Before the go-ahead, so that the first request already has this rate.
     test.allow_requests(request.max_requests);
     let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
-    if test.commands.send(rate).is_err() || !test.begin() {
+    if test.commands.send(rate).is_err() || !test.begin(placement) {
         return Err(wrong_phase("start", test));
     }
     test.last_seq = request.seq;
@@ -214,6 +221,7 @@ async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> 
 fn node_result(r: &TestResult) -> NodeResult {
     NodeResult {
         duration_secs: r.duration.as_secs_f64(),
+        last_sent_secs: r.last_sent.as_secs_f64(),
         counts: r.counts,
         abandoned_requests: r.abandoned_requests,
         packets: r.packets(),

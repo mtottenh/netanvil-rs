@@ -342,6 +342,26 @@ fn cancel_queued_test() {
     // Verify status updated.
     let (_, info) = get(&addr, &format!("/tests/{test_id}"));
     assert_eq!(info["status"], "cancelled");
+    let (status, resp) = delete(&addr, &format!("/tests/{test_id}"));
+    assert_eq!(status, 409);
+    assert_eq!(resp["error"], "test already cancelled");
+}
+
+#[test]
+fn a_client_is_told_if_a_cancelled_test_can_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, _state) = serve_in(dir.path(), None);
+    let (_, body) = post(&addr, "/tests", &valid_spec_json());
+    let id = body["test"]["id"].as_str().unwrap();
+    // Its file can neither be replaced nor removed.
+    let file = dir.path().join(format!("{id}.json"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (status, body) = delete(&addr, &format!("/tests/{id}"));
+    assert_eq!(status, 500, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("started again"));
+    let (_, info) = get(&addr, &format!("/tests/{id}"));
+    assert_eq!(info["status"], "cancelled");
 }
 
 #[test]
@@ -509,6 +529,7 @@ fn a_result_that_cannot_be_stored_is_still_available() {
         let (status, body) = get(&addr, &format!("/tests/{id}/result"));
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["status"], "completed");
+        assert!(body["not_stored"].is_string(), "{body}");
         assert_eq!(
             body["result"]["total_requests"],
             server.requests().len() as u64

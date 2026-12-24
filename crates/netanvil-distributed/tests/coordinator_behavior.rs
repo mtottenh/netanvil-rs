@@ -16,7 +16,7 @@ use netanvil_distributed::{
 use netanvil_proto::cluster::*;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeInfo,
-    NodeState, PacketCounterDeltas, PluginConfig, PluginLimits, PluginType, RateConfig,
+    NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits, PluginType, RateConfig,
     RateController, RateDecision, ResponseSignalConfig, SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
@@ -37,6 +37,8 @@ struct Fake {
     later: Option<(f64, f64)>,
     /// How long it takes to receive the test.
     uploads_for: f64,
+    /// It takes another second from the leader with this ID.
+    far_from: &'static str,
     /// Answers take this long.
     delay: f64,
     /// Gets and answers nothing in this part of the test.
@@ -68,8 +70,14 @@ struct Fake {
     generator_errors: f64,
     /// Requests that are missing in its event log.
     unlogged: u64,
+    /// What it says when it fails.
+    last_words: &'static str,
+    /// Changes what it reports, and the counts of its result.
+    lies: Option<fn(&mut WindowReport)>,
     /// Time until a request completes, for the reports during the test.
     latency: f64,
+    /// From then on, it answers as if it had another test.
+    confused_at: Option<f64>,
     /// What it says about its machine at a time of the test.
     warns: fn(f64) -> Vec<String>,
 
@@ -85,6 +93,7 @@ struct Fake {
     /// The same for the number of requests that it may send.
     allowed: Vec<(Instant, u64)>,
     last_seq: u64,
+    placement: Option<Placement>,
 }
 
 fn agent(id: &str) -> Fake {
@@ -98,6 +107,7 @@ fn agent(id: &str) -> Fake {
         capacity: f64::INFINITY,
         later: None,
         uploads_for: 0.0,
+        far_from: "",
         delay: 0.0,
         silent: 0.0..0.0,
         mute: 0.0..0.0,
@@ -115,7 +125,10 @@ fn agent(id: &str) -> Fake {
         restarts_at: None,
         generator_errors: 0.0,
         unlogged: 0,
+        last_words: "out of memory",
+        lies: None,
         latency: 0.0,
+        confused_at: None,
         warns: |_| Vec::new(),
         config: None,
         prepared: None,
@@ -126,6 +139,7 @@ fn agent(id: &str) -> Fake {
         rates: Vec::new(),
         allowed: Vec::new(),
         last_seq: 0,
+        placement: None,
     }
 }
 
@@ -271,6 +285,9 @@ impl Fake {
         if target_rps > self.capacity_at(Instant::now()) {
             window.saturation.assessment = SaturationAssessment::ClientSaturated;
         }
+        if let Some(lie) = self.lies {
+            lie(&mut window);
+        }
         (seq > 0).then_some(window)
     }
 }
@@ -393,13 +410,17 @@ impl NodeClient for Cluster {
     }
 
     async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
-        let upload = self.0.borrow()[addr].uploads_for;
+        let mut upload = self.0.borrow()[addr].uploads_for;
+        if self.0.borrow()[addr].far_from == request.test.leader_id {
+            upload += 1.0;
+        }
         tokio::time::sleep(secs(upload)).await;
         let answer = self.deliver(addr, |a| {
             if let Some(why) = a.refuses {
                 return Err(refused(RefusalCode::Busy, why));
             }
-            if a.busy_with.is_some() {
+            let other = a.config.as_ref().is_some_and(|c| c.test != request.test);
+            if a.busy_with.is_some() || (other && a.phase() != TestPhase::Finished) {
                 return Err(refused(RefusalCode::Busy, "busy"));
             }
             if a.objects == Some(Objects::AtOnce) {
@@ -416,11 +437,16 @@ impl NodeClient for Cluster {
         answer
     }
 
-    async fn start(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
+    async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
         if self.loses(addr, |a| &mut a.lost_starts) {
             std::future::pending::<()>().await;
         }
-        let answer = self.rate_command(addr, request, TestPhase::Ready).await;
+        let answer = self
+            .rate_command(addr, &request.rate, TestPhase::Ready)
+            .await;
+        if let Some(agent) = self.0.borrow_mut().get_mut(addr) {
+            agent.placement = Some(request.placement);
+        }
         if self.loses(addr, |a| &mut a.lost_start_answers) {
             std::future::pending::<()>().await;
         }
@@ -437,15 +463,24 @@ impl NodeClient for Cluster {
             let phase = a.phase();
             let failed = a.fails_at.is_some() && phase == TestPhase::Finished;
             let objects = a.objects.is_some();
+            let other = TestRef {
+                test_id: "other".into(),
+                leader_id: "x".into(),
+            };
+            let is_confused = a.confused_at.is_some_and(|at| a.elapsed() >= at);
             Ok(TestReport {
-                test: a.confuses.clone().unwrap_or(request.test.clone()),
+                test: match &a.confuses {
+                    _ if is_confused => other,
+                    Some(test) => test.clone(),
+                    None => request.test.clone(),
+                },
                 at_ms: a.prepared.unwrap().elapsed().as_millis() as u64,
                 phase: match a.goes_back {
                     _ if objects => TestPhase::Finished,
                     Some((from, earlier)) if a.elapsed() >= from => earlier,
                     _ => phase,
                 },
-                error: (failed || objects).then(|| "out of memory".into()),
+                error: (failed || objects).then(|| a.last_words.into()),
                 invalid: objects,
                 warnings: (a.warns)(a.elapsed()),
                 workers: a.workers,
@@ -489,9 +524,15 @@ impl NodeClient for Cluster {
                 });
             };
             let sending = a.end().unwrap() - started;
-            let counts = a.counts(sending.as_secs_f64());
+            let mut counts = a.counts(sending.as_secs_f64());
+            if let Some(lie) = a.lies {
+                let mut report = WindowReport::default();
+                lie(&mut report);
+                counts.requests -= report.measured.requests;
+            }
             let mut result = NodeResult {
                 duration_secs: sending.as_secs_f64(),
+                last_sent_secs: sending.as_secs_f64(),
                 counts,
                 abandoned_requests: 1,
                 packets: PacketCounterDeltas {
@@ -506,7 +547,7 @@ impl NodeClient for Cluster {
             let histogram = &mut result.histograms.response_time;
             histogram.record_n(10_000_000, counts.requests).unwrap();
             Ok(TestOutcome {
-                error: a.fails_at.map(|_| "out of memory".into()),
+                error: a.fails_at.map(|_| a.last_words.into()),
                 result: Some(result),
             })
         })
@@ -526,17 +567,25 @@ type Coordinator = DistributedCoordinator<Cluster>;
 
 /// A coordinator that wants 100 requests per second.
 fn coordinator(cluster: &Cluster, config: TestConfig) -> Coordinator {
-    let mut leader = scheduled(cluster, config);
+    coordinator_of("l", cluster, config)
+}
+
+fn coordinator_of(leader_id: &str, cluster: &Cluster, config: TestConfig) -> Coordinator {
+    let mut leader = scheduled_of(leader_id, cluster, config);
     leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
     leader
 }
 
 /// A coordinator with the rate that the configuration says.
 fn scheduled(cluster: &Cluster, config: TestConfig) -> Coordinator {
+    scheduled_of("l", cluster, config)
+}
+
+fn scheduled_of(leader_id: &str, cluster: &Cluster, config: TestConfig) -> Coordinator {
     let addrs = cluster.0.borrow().keys().cloned().collect();
     let test = TestRef {
         test_id: "t".into(),
-        leader_id: "l".into(),
+        leader_id: leader_id.into(),
     };
     DistributedCoordinator::new(cluster.clone(), addrs, config, test)
 }
@@ -731,6 +780,16 @@ async fn the_result_has_what_happened_after_the_last_report() {
 
 #[tokio::test(start_paused = true)]
 async fn without_every_agent_nothing_starts() {
+    let nameless = Fake {
+        id: "a\nb".into(),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[nameless]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("line breaks") && error.contains("--node-id"));
+
     let gone = coordinator(&Cluster::default(), config(10));
     let error = run(&Cluster::default(), gone).await.error();
     assert!(error.contains("no agents"), "{error}");
@@ -765,6 +824,22 @@ async fn without_every_agent_nothing_starts() {
         "{error}"
     );
     assert_eq!(cluster.get("a").phase(), TestPhase::Finished);
+}
+
+/// Each reaches another agent first.
+#[tokio::test(start_paused = true)]
+async fn of_two_leaders_that_want_the_same_agents_one_gets_them() {
+    let agents = [("a", "right"), ("b", "left")];
+    let agents = agents.map(|(id, far_from)| Fake {
+        far_from,
+        ..agent(id)
+    });
+    let cluster = Cluster::of(&agents);
+    let leader = |id| run(&cluster, coordinator_of(id, &cluster, config(10)));
+    let (left, right) = tokio::join!(leader("left"), leader("right"));
+    assert_eq!(left.result().error, None);
+    assert_eq!(left.result().counts.requests, 1000);
+    assert!(right.error().contains("a (a:1): busy"), "{}", right.error());
 }
 
 /// Whoever asked for the test has to know whether another attempt can help.
@@ -896,6 +971,21 @@ async fn the_others_take_over_from_a_lost_agent() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn agents_know_their_place_among_all_workers() {
+    let mut agents = [agent("a"), agent("b"), agent("c")];
+    (agents[1].workers, agents[2].workers) = (3, 2);
+    // It is told twice.
+    agents[1].lost_starts = 1;
+    let cluster = Cluster::of(&agents);
+    run(&cluster, coordinator(&cluster, config(5))).await;
+    let place = |id| {
+        let place = cluster.get(id).placement.unwrap();
+        (place.first_worker, place.total_workers)
+    };
+    assert_eq!(["a", "b", "c"].map(place), [(0, 6), (1, 6), (4, 6)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_result_of_a_lost_agent_that_is_back_at_the_end_is_fetched() {
     let absent = Fake {
         silent: 4.0..40.0,
@@ -905,11 +995,110 @@ async fn the_result_of_a_lost_agent_that_is_back_at_the_end_is_fetched() {
     let seen = run(&cluster, coordinator(&cluster, config(60))).await;
     let lost = &seen.result().nodes[1];
     assert_eq!(lost.status, NodeStatus::Lost);
+    // For the others had to do its part in the meantime.
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(
+        error.contains("1 of 2") && error.contains("b (b:1)"),
+        "{error}"
+    );
     // Its last report that was confirmed is that after 3 seconds. It went on
     // for the length of the lease, which is 10.5 seconds.
     assert_eq!(lost.result.duration_secs, 13.5);
     assert_eq!(lost.result.counts.requests, 675);
     assert_eq!(cluster.get("b").stops, 1);
+}
+
+/// It would control the terminal of whoever reads them, or forge log lines.
+#[tokio::test(start_paused = true)]
+async fn the_words_of_an_agent_are_only_text() {
+    let rude = Fake {
+        fails_at: Some(2.0),
+        last_words: "gone\x1b[2J\nPASSED",
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), rude]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let result = seen.result();
+    for error in [&result.error, &result.nodes[1].error] {
+        let error = error.as_ref().unwrap();
+        assert!(error.contains("gone\\u{1b}[2J\\nPASSED"), "{error:?}");
+    }
+    let warning = Fake {
+        warns: |_| vec!["slow\x1b[1m\nmachine\u{202e}".into()],
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[warning]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(
+        seen.result().nodes[0].warnings,
+        ["slow\\u{1b}[1m\\nmachine\\u{202e}"]
+    );
+    let refusing = Fake {
+        refuses: Some("go\naway"),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[refusing]);
+    let error = run(&cluster, coordinator(&cluster, config(10)))
+        .await
+        .error();
+    assert!(error.contains("go\\naway"), "{error:?}");
+}
+
+/// It has the test of somebody else, or answers for another agent.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_only_answers_about_another_test_is_given_up() {
+    let confused = Fake {
+        confused_at: Some(2.0),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), confused]);
+    let began = Instant::now();
+    let seen = run(&cluster, coordinator(&cluster, config(4))).await;
+    assert_eq!(seen.result().nodes[1].status, NodeStatus::Lost);
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(error.contains("about test other of leader x"), "{error}");
+    assert!(began.elapsed() < secs(20.0), "{:?}", began.elapsed());
+}
+
+/// Its last usable report counts, and the others do its part.
+#[tokio::test(start_paused = true)]
+async fn an_agent_whose_numbers_are_impossible_is_given_up() {
+    let lies: [fn(&mut WindowReport); 5] = [
+        |w| w.elapsed_secs = -1.0,
+        |w| w.elapsed_secs = f64::INFINITY,
+        |w| w.target_rps = -5.0,
+        |w| w.current_rps = f64::NAN,
+        |w| w.saturation.rate_achievement = -0.1,
+    ];
+    for lie in lies {
+        let liar = Fake {
+            lies: Some(lie),
+            ..agent("b")
+        };
+        let cluster = Cluster::of(&[agent("a"), liar]);
+        let seen = run(&cluster, coordinator(&cluster, config(60))).await;
+        let error = seen.result().error.as_ref().unwrap();
+        assert!(error.contains("unusable report"), "{error}");
+        assert_eq!(seen.result().nodes[1].status, NodeStatus::Lost);
+        assert_eq!(cluster.get("a").rates.last().unwrap().1, 100.0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_is_not_less_than_what_was_reported() {
+    let forgets = Fake {
+        lies: Some(|w| w.measured.requests += 200),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), forgets]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let error = seen.result().error.as_ref().unwrap();
+    assert!(
+        error.contains("result is missing") && error.contains("less than"),
+        "{error}"
+    );
+    let known = seen.result().nodes[1].result.counts.requests;
+    assert!(known > 500, "{known}");
 }
 
 #[tokio::test(start_paused = true)]

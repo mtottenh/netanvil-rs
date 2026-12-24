@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
 use netanvil_distributed::{
-    LeaderMetricsState, QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestSpec, TestStatus,
+    CancelResult, LeaderMetricsState, QueueConfig, ResultStore, TestId, TestInfo, TestQueue,
+    TestSpec, TestStatus,
 };
 use netanvil_serve::Token;
 use netanvil_test_servers::recording::{self, Recording};
@@ -363,19 +364,34 @@ fn loading_a_plugin_does_not_take_time_from_the_test() {
 #[test]
 fn a_few_requests_have_the_rate_that_was_asked_for() {
     let _alone = alone();
-    let server = recording::http();
-    let (a, b) = (start_agent(1), start_agent(1));
-    let leader = start_leader(&[&a, &b]);
-    let test = TestConfig {
-        max_requests: Some(3),
-        ..config(&server, RateConfig::Static { rps: 2.0 })
-    };
-    let id = leader.enqueue_config(test, "few".into()).unwrap();
-    let info = wait_for(&leader, &id);
-    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
-    let result = leader.get_result(&id).unwrap();
-    assert_eq!(result.total_requests, 3);
-    assert!((1.4..1.7).contains(&result.duration_secs), "{result:?}");
+    // Workers of one agent have their turns one after the other.
+    for cores in [&[1, 1][..], &[1, 2, 3]] {
+        let server = recording::http();
+        let agents: Vec<_> = cores.iter().map(|&n| start_agent(n)).collect();
+        let addrs: Vec<&str> = agents.iter().map(|a| a.as_str()).collect();
+        let leader = start_leader(&addrs);
+        let test = TestConfig {
+            max_requests: Some(3),
+            // As many as each agent has.
+            num_cores: 0,
+            ..config(&server, RateConfig::Static { rps: 2.0 })
+        };
+        let id = leader.enqueue_config(test, "few".into()).unwrap();
+        let info = wait_for(&leader, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let result = leader.get_result(&id).unwrap();
+        assert_eq!(result.total_requests, 3);
+        // Until a fourth one would have been due, or longer if the last one was
+        // late. This is judged by what the target has seen.
+        let times = server.times();
+        let seen = (times[2] - times[0]).as_secs_f64();
+        let reported = result.duration_secs;
+        assert!(reported > 1.49, "{cores:?}: {result:?}");
+        assert!(
+            (reported - seen.max(1.5)).abs() < 0.2,
+            "{cores:?}: {seen} {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -672,6 +688,88 @@ fn a_test_that_cannot_be_stored_is_not_accepted() {
     let error = leader.enqueue(spec(&recording::http())).unwrap_err();
     assert!(error.to_string().contains("cannot store"), "{error}");
     assert!(leader.list().is_empty());
+}
+
+/// From now on, nothing can be stored about this test, as on a full disk.
+fn fill_disk(dir: &Path, id: &TestId) {
+    std::fs::create_dir(dir.join(format!("{id}.tmp"))).unwrap();
+}
+
+fn ids(queue: &TestQueue) -> Vec<TestId> {
+    queue.list().into_iter().map(|i| i.id).collect()
+}
+
+/// Otherwise the next leader would run it again.
+#[test]
+fn a_test_whose_start_cannot_be_stored_is_not_started() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let leader = open_queue(dir.path());
+    let first = leader.enqueue(spec(&server)).unwrap();
+    let second = leader.enqueue(spec(&server)).unwrap();
+    fill_disk(dir.path(), &first);
+    run_scheduler(&leader, &[&start_agent(1)]);
+    let info = wait_for(&leader, &first);
+    assert_eq!(info.status, TestStatus::Failed);
+    assert!(info.error.unwrap().contains("not started"));
+    assert!(info.not_stored.is_some());
+    assert!(leader.get_entry(&first).unwrap().spec.duration == "1s");
+    // The others do not have to suffer from that.
+    let info = wait_for(&leader, &second);
+    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+    let sent = leader.get_result(&second).unwrap().total_requests;
+    assert_eq!(server.requests().len() as u64, sent);
+
+    let after = open_queue(dir.path());
+    assert_eq!(ids(&after), [second]);
+}
+
+#[test]
+fn a_cancelled_test_does_not_run_later_whether_that_can_be_stored_or_not() {
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let leader = open_queue(dir.path());
+    let id = leader.enqueue(spec(&server)).unwrap();
+    fill_disk(dir.path(), &id);
+    assert_eq!(leader.cancel(&id), CancelResult::Cancelled);
+    let info = leader.get_info(&id).unwrap();
+    assert_eq!(info.status, TestStatus::Cancelled);
+    assert!(info.not_stored.is_some());
+    assert_eq!(
+        leader.cancel(&id),
+        CancelResult::AlreadyDone(TestStatus::Cancelled)
+    );
+    assert!(ids(&open_queue(dir.path())).is_empty());
+
+    // Its file can neither be replaced nor removed.
+    let id = leader.enqueue(spec(&server)).unwrap();
+    let file = dir.path().join(format!("{id}.json"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let CancelResult::NotForGood(why) = leader.cancel(&id) else {
+        panic!("the client is not told");
+    };
+    assert!(why.contains("started again"), "{why}");
+    let info = leader.get_info(&id).unwrap();
+    assert_eq!(info.status, TestStatus::Cancelled);
+    assert_eq!(info.not_stored, Some(why));
+}
+
+/// It must not look as if it was still running.
+#[test]
+fn an_interrupted_test_has_failed_even_if_that_cannot_be_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = open_queue(dir.path());
+    let id = before.enqueue(spec(&recording::http())).unwrap();
+    drop(before);
+    let path = dir.path().join(format!("{id}.json"));
+    let entry = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, entry.replace("\"queued\"", "\"running\"")).unwrap();
+    fill_disk(dir.path(), &id);
+    let info = open_queue(dir.path()).get_info(&id).unwrap();
+    assert_eq!(info.status, TestStatus::Failed);
+    assert!(info.not_stored.is_some());
 }
 
 /// Serves `{"load": value}` and `x-load: value`, and counts the requests.

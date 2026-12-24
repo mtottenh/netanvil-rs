@@ -900,7 +900,7 @@ fn spawn_timer(
     permit: Option<SendPermit>,
 ) -> Result<(TimerThreadHandle, flume::Sender<Schedulers>)> {
     let (command_tx, command_rx) = flume::unbounded();
-    let stats = TimerStats::new();
+    let stats = TimerStats::new(links.len());
     let thread_stats = stats.clone();
     let (start_tx, start_rx) = flume::bounded::<Schedulers>(1);
     let ready_tx = events_tx.clone();

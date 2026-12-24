@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
@@ -325,7 +324,7 @@ impl Coordinator {
         let stats = &self.timer_handle.stats;
         // Threads that are stuck do not report what they abandon. After an immediate
         // stop, a worker can also end before the timer thread sends its last requests.
-        let dispatched = stats.dispatched.load(Ordering::Relaxed);
+        let dispatched = stats.total().dispatched;
         let unreported = dispatched.saturating_sub(self.reported_requests);
         self.total_aggregate.add_abandoned(unreported);
         let total = &self.total_aggregate;

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
@@ -11,6 +11,7 @@ use netanvil_types::SubmissionPolicy;
 use crate::access::{
     announce, explain, AgentCredentials, ApiAccess, Exposure, Kind, MetricsAccess,
 };
+use crate::commands::signals::Signals;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -94,23 +95,31 @@ pub fn run(
         .context("failed to create tokio runtime")?;
 
     rt.block_on(async move {
+        let mut signals = Signals::new()?;
+        // Ends when it is shut down.
         let scheduler = queue.run_scheduler(queue_config);
         let api = netanvil_distributed::leader_api::serve(api, state);
-
-        if let Some(service) = metrics {
-            let metrics = LeaderServer::new(leader_metrics).serve(service);
-            tokio::select! {
-                _ = scheduler => {},
-                result = api => { result.context("leader API server failed")?; },
-                result = metrics => { result.context("metrics server failed")?; },
+        let metrics = async {
+            match metrics {
+                Some(service) => LeaderServer::new(leader_metrics).serve(service).await,
+                None => std::future::pending().await,
             }
-        } else {
-            tokio::select! {
-                _ = scheduler => {},
-                result = api => { result.context("leader API server failed")?; },
-            }
+        };
+        let interrupted = async {
+            signals.next().await;
+            tracing::warn!(
+                "ending; a running test is cancelled and its result stored. To leave at once, \
+                 interrupt this again: the agents then stop when they notice that this leader \
+                 is gone"
+            );
+            queue.shut_down();
+            signals.next().await;
+        };
+        tokio::select! {
+            _ = scheduler => Ok(()),
+            result = api => result.context("leader API server failed"),
+            result = metrics => result.context("metrics server failed"),
+            _ = interrupted => Err(anyhow!("interrupted; the agents may still be busy for a while")),
         }
-
-        Ok(())
     })
 }

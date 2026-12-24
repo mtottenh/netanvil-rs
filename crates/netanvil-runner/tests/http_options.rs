@@ -136,6 +136,7 @@ fn plugins_receive_the_whole_response() {
         plugin: Some(PluginConfig {
             plugin_type: PluginType::Lua,
             source: script.into(),
+            limits: Default::default(),
         }),
         ..config("")
     };

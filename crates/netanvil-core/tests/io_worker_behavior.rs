@@ -18,8 +18,8 @@ use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::target::Targets;
 use netanvil_types::{
     EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec, MetricsCollector,
-    MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestTransformer,
-    TimingBreakdown,
+    MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestGenerator,
+    RequestTransformer, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -807,6 +807,81 @@ fn the_first_window_does_not_include_the_setup_time() {
     let start = driver.join().unwrap();
     assert_eq!(outcomes(&snapshots).0, 1);
     assert!(snapshots[0].window_start >= start);
+}
+
+/// A generator that needs a while keeps the queue full.
+struct SlowGenerator(SimpleGenerator);
+
+impl RequestGenerator for SlowGenerator {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, ctx: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        std::thread::sleep(Duration::from_millis(100));
+        self.0.generate(ctx)
+    }
+}
+
+#[test]
+fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
+    let (fire_tx, fire_rx) = flume::bounded(1000);
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let start = Instant::now();
+    let measure_from = start + Duration::from_secs(1);
+    let fire = move |due| {
+        let request = ScheduledRequest {
+            intended_time: due,
+            sent_time: due,
+        };
+        fire_tx.send(request).unwrap();
+    };
+    let warmup = control_tx.send(WorkerControl::Start {
+        at: start,
+        measure_from,
+    });
+    warmup.unwrap();
+    (0..300).for_each(|_| fire(start));
+    (0..200).for_each(|_| fire(measure_from));
+    let stopping = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        control_tx.send(WorkerControl::AbandonQueued).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        // The timer thread was not done yet.
+        (0..7).for_each(|_| fire(measure_from));
+        control_tx.send(WorkerControl::Stop).unwrap();
+    });
+
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_millis(100));
+    config.control_rx = control_rx;
+    config.drain_timeout = Duration::from_secs(60);
+    let collector = || Rc::new(HdrMetricsCollector::new(0, vec![], false));
+    let metrics = WorkerMetrics {
+        measured: collector(),
+        warmup: Some(collector()),
+    };
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SlowGenerator(SimpleGenerator::get(vec!["http://mock.test/".into()])),
+        Rc::new(NoopTransformer),
+        Rc::new(MockExecutor::new()),
+        metrics,
+        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    stopping.join().unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+
+    let (mut finished, mut abandoned) = ([0, 0], [0, 0]);
+    for report in metrics_rx.drain() {
+        let phase = usize::from(!report.warmup);
+        finished[phase] += report.counts.requests;
+        abandoned[phase] += report.abandoned_requests;
+    }
+    assert!(finished[0] >= 1, "{finished:?}");
+    assert_eq!(finished[1], 0);
+    assert_eq!([finished[0] + abandoned[0], abandoned[1]], [300, 207]);
 }
 
 /// The whole test has passed by the time the worker gets its first turn.

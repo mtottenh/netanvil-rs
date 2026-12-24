@@ -85,6 +85,9 @@ pub enum WorkerControl {
     UpdateTargets(Targets),
     /// Replace the header list.
     UpdateMetadata(Vec<(String, String)>),
+    /// Somebody wants the test to end now: abandon all requests that have not
+    /// been started, including those that still arrive. [`Self::Stop`] follows.
+    AbandonQueued,
     /// No more requests will be dispatched: finish the outstanding ones
     /// within the drain timeout, then exit.
     Stop,

@@ -654,6 +654,144 @@ fn a_second_signal_ends_the_leader_at_once() {
     assert!(start.elapsed() < std::time::Duration::from_secs(9));
 }
 
+/// Whoever ends the daemon wants the agents to be free and nothing to be lost.
+#[test]
+fn a_leader_daemon_that_is_ended_cancels_and_stores_its_test() {
+    let _alone = alone();
+    let server = recording::http();
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let dir = tempfile::tempdir().unwrap();
+        let (ended, agent) = end_daemon(server.addr, dir.path(), 1, signal);
+        assert_eq!(ended.code, 0, "{}", ended.stderr);
+        assert_eq!(state_of(&agent), "Idle");
+        let mut tests = stored_tests(dir.path());
+        tests.sort_by_key(|test| test["number"].as_u64());
+        let [running, queued] = &tests[..] else {
+            panic!("{tests:?}");
+        };
+        assert_eq!(running["info"]["status"], "cancelled", "{running}");
+        assert_eq!(running["info"]["error"], "the leader was ended");
+        assert!(running["result"]["total_requests"].as_u64().unwrap() > 0);
+        // It runs when the daemon is started again.
+        assert_eq!(queued["info"]["status"], "queued", "{queued}");
+    }
+}
+
+#[test]
+fn a_second_signal_ends_the_leader_daemon_at_once() {
+    let _alone = alone();
+    let start = std::time::Instant::now();
+    let server = server_that_stops_answering(10);
+    let dir = tempfile::tempdir().unwrap();
+    let (ended, agent) = end_daemon(server, dir.path(), 2, libc::SIGTERM);
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    assert!(ended.stderr.contains("agents may still be busy"));
+    assert_eq!(state_of(&agent), "Running");
+    // The wait at the end is 10 seconds.
+    assert!(start.elapsed() < std::time::Duration::from_secs(9));
+}
+
+fn stored_tests(dir: &std::path::Path) -> Vec<Value> {
+    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+    files
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+        .collect()
+}
+
+/// A test that fails must not leave a daemon behind.
+struct KilledOnPanic(std::process::Child);
+
+impl Drop for KilledOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Submits two tests to a leader daemon and sends it `signals` while the first
+/// one runs. Returns how it ended and the address of its agent.
+fn end_daemon(
+    target: SocketAddr,
+    dir: &std::path::Path,
+    signals: usize,
+    signal: libc::c_int,
+) -> (Ended, String) {
+    use std::io::{BufRead, BufReader, Read};
+    let agent = start_agent(None);
+    let mut child = cli(&format!(
+        "leader-server --workers {agent} --listen 127.0.0.1:0 --results-dir {}",
+        dir.display()
+    ))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .map(KilledOnPanic)
+    .unwrap();
+    let mut log = BufReader::new(child.0.stderr.take().unwrap()).lines();
+    let mut seen = String::new();
+    let mut find = |expected: &str| {
+        let line = log.find(|line| line.as_ref().unwrap().contains(expected));
+        let line = line.expect("the daemon ended too early").unwrap();
+        seen += &line;
+        line
+    };
+    let line = find("leader API listening");
+    let addr = line
+        .split("addr=")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{line}"));
+    let addr = addr.split_whitespace().next().unwrap().to_owned();
+    let client = reqwest::blocking::Client::builder().no_proxy().build();
+    let client = client.unwrap();
+    let test = serde_json::json!({
+        "targets": [format!("http://{target}/")],
+        "rate": { "type": "Static", "rps": 50.0 },
+        "duration": "1m",
+        "num_cores": 1,
+    });
+    let submit = || -> Value {
+        let answer = client.post(format!("http://{addr}/tests")).json(&test);
+        answer.send().unwrap().json().unwrap()
+    };
+    let (first, _second) = (submit(), submit());
+    let id = first["test"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{first}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let answer = client.get(format!("http://{addr}/tests/{id}")).send();
+        let info: Value = answer.unwrap().json().unwrap();
+        if info["progress"]["total_requests"].as_u64() > Some(0) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{info}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for i in 0..signals {
+        if i > 0 {
+            find("is cancelled and its result stored");
+        }
+        let pid = child.0.id().try_into().unwrap();
+        // SAFETY: it is a child that nobody has waited for yet.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
+    let mut stdout = String::new();
+    let mut pipe = child.0.stdout.take().unwrap();
+    pipe.read_to_string(&mut stdout).unwrap();
+    let output = std::process::Output {
+        status: child.0.wait().unwrap(),
+        stdout: stdout.into(),
+        stderr: Vec::new(),
+    };
+    let mut ended = Ended::new(output);
+    ended.stderr = seen + rest.join().unwrap().as_str();
+    (ended, agent)
+}
+
 /// A reader that has stopped reading, such as a pager, must not keep the leader
 /// alive.
 #[test]
@@ -801,6 +939,72 @@ fn a_control_trace_that_cannot_be_written_is_an_error() {
         assert!(error.contains("control trace '/dev/full'"), "{error}");
         assert_eq!(result["verdict"]["passed"], false);
     }
+}
+
+/// Requests that a plugin does not deliver are failures like others.
+#[test]
+fn requests_that_a_plugin_does_not_generate_count_as_failed() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let server = recording::http();
+    let script = |failure: &str| {
+        format!(
+            "local target, calls = nil, 0
+            function init(targets) target = targets[1] end
+            function generate(ctx)
+                calls = calls + 1
+                if calls % 5 == 0 then {failure} end
+                return {{ url = target }}
+            end"
+        )
+    };
+    let fails = dir.path().join("fails.lua");
+    std::fs::write(&fails, script("error('no idea')")).unwrap();
+    let hangs = dir.path().join("hangs.lua");
+    std::fs::write(&hangs, script("while true do end")).unwrap();
+    for plugin in [fails, hangs] {
+        let options = format!(
+            "--output json --plugin-call-timeout 20ms --plugin {}",
+            plugin.display()
+        );
+        for args in both_ways(&server, &options) {
+            for (criterion, code) in [
+                (None, 0),
+                (Some("error-rate < 1"), 3),
+                (Some("generator-errors <= 0"), 3),
+            ] {
+                let mut command = cli(&args);
+                command.args(criterion.iter().flat_map(|c| ["--require", c]));
+                let ended = Ended::new(command.output().unwrap());
+                assert_eq!(ended.code, code, "{args} {criterion:?}: {}", ended.stderr);
+                let result = ended.json();
+                assert!(result["generator_errors"].as_u64() > Some(0), "{result}");
+                assert!(result["error"].is_null(), "{result}");
+                let notes = result["verdict"].to_string();
+                assert!(notes.contains("could not be generated"), "{notes}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_plugin_that_does_not_finish_loading_is_a_wrong_argument() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("endless.lua");
+    std::fs::write(&plugin, "while true do end").unwrap();
+    let server = recording::http();
+    let options = format!(
+        "--output json --plugin-load-timeout 200ms --plugin {}",
+        plugin.display()
+    );
+    for args in both_ways(&server, &options) {
+        let ended = run(&args);
+        assert_eq!(ended.code, 2, "{args}: {}", ended.stderr);
+        let error = ended.json()["error"].to_string();
+        assert!(error.contains("longer than the limit of 200ms"), "{error}");
+    }
+    assert!(server.requests().is_empty());
 }
 
 /// The result is not that of the test that was asked for.

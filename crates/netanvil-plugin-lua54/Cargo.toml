@@ -8,7 +8,8 @@ license.workspace = true
 description = "Lua 5.4 plugin runtime for netanvil-rs"
 
 [dependencies]
+# The runtime and its sandbox, with the other interpreter.
+netanvil-plugin-luajit = { path = "../netanvil-plugin-luajit", default-features = false, features = ["lua54"] }
+
+[dev-dependencies]
 netanvil-types = { workspace = true }
-netanvil-plugin = { workspace = true }
-http = { workspace = true }
-mlua = { version = "0.10", features = ["lua54", "vendored", "send"] }

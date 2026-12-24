@@ -10,6 +10,7 @@ pub mod handle;
 pub mod in_flight;
 pub mod io_worker;
 pub mod isolation;
+mod leftover;
 pub mod limits;
 #[cfg(target_os = "linux")]
 mod open_files;
@@ -58,6 +59,7 @@ pub use coordinator::{Coordinator, ProgressUpdate};
 pub use engine::{GenericTestBuilder, LayoutCallback, TestOptions};
 pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
+pub use leftover::{leftover_threads, THREAD_EXIT_TIMEOUT};
 pub use limits::Limits;
 pub use netanvil_metrics::{AggregateMetrics, HealthCounters, LatencyHistograms};
 pub use report::{ProgressLine, Report};

@@ -51,7 +51,7 @@ fn a_test_is_not_ready_without_its_timer_thread() {
         ..Default::default()
     };
     let (ready_tx, ready_rx) = flume::bounded(1);
-    let (gate_tx, gate_rx) = flume::bounded::<()>(1);
+    let (gate_tx, gate_rx) = flume::bounded(1);
     let test = std::thread::spawn(move || {
         let test = http_test(config, |_| Unused);
         test.ready_signal(ready_tx).start_gate(gate_rx).run()

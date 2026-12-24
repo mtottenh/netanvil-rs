@@ -3,9 +3,10 @@
 //! These tests start a real load test with the API server, then make
 //! HTTP requests to verify control and metrics endpoints.
 
+use netanvil_test_servers::recording;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
@@ -139,6 +140,8 @@ fn with_api_test(
         ..Default::default()
     };
 
+    // As the CLI does.
+    shared_state.set_test(&config);
     let progress_state = shared_state.clone();
     let _ = http_test(config)
         .on_progress(move |update| progress_state.update_from_progress(update))
@@ -199,24 +202,40 @@ fn get_metrics_returns_latency_data() {
 #[test]
 fn put_rate_changes_target_rps() {
     let target = start_target_server();
-    with_api_test(target, Duration::from_secs(8), 50.0, |api_addr| {
+    // Ends by POST /stop, as soon as the new rate is seen.
+    with_api_test(target, Duration::from_secs(300), 50.0, |api_addr| {
         // Update rate
         let (status, body) = http_put(api_addr, "/rate", r#"{"rps": 200.0}"#);
         assert_eq!(status, 200);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["ok"], true);
 
-        // Wait for the rate change to propagate through the coordinator
-        std::thread::sleep(Duration::from_millis(500));
-
-        // The rate controller's baseline should now be 200 (set_rate updates it)
-        let (_, body) = http_get(api_addr, "/status");
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let new_target = json["target_rps"].as_f64().unwrap();
-        assert!(
-            new_target > 100.0,
-            "target RPS should reflect the API rate change, got {new_target}"
-        );
+        // The coordinator takes up the change at its next control interval and
+        // publishes it with that interval's status. A busy machine delays the
+        // interval, but the change does not need more of them: one status may
+        // still have been in the making.
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let mut outdated = std::collections::BTreeSet::new();
+        loop {
+            let (_, body) = http_get(api_addr, "/status");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let target_rps = json["target_rps"].as_f64().unwrap();
+            if target_rps > 100.0 {
+                break;
+            }
+            // Each status has a time of its own.
+            outdated.insert(json["elapsed_secs"].as_f64().unwrap().to_bits());
+            // The first may be from before the request.
+            if outdated.len() > 2 || Instant::now() > deadline {
+                http_post(api_addr, "/stop");
+                panic!(
+                    "target RPS is still {target_rps} after {} status updates",
+                    outdated.len()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        http_post(api_addr, "/stop");
     });
 }
 
@@ -315,6 +334,65 @@ fn put_headers_accepted() {
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["ok"], true);
     });
+}
+
+/// Headers that a test could not have started with are refused, and the running
+/// test keeps the ones it had.
+#[test]
+fn put_headers_refuses_invalid_ones() {
+    let target = recording::http_with_headers();
+    let seen = target.clone();
+    with_api_test(
+        target.addr,
+        Duration::from_secs(120),
+        50.0,
+        move |api_addr| {
+            let put = |headers: serde_json::Value| {
+                let body = serde_json::json!({ "headers": headers }).to_string();
+                http_put(api_addr, "/headers", &body)
+            };
+            let text = |request: &Vec<u8>| String::from_utf8_lossy(request).into_owned();
+            let wait_for = |what: &str, done: &dyn Fn(Vec<Vec<u8>>) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !done(seen.requests()) {
+                    assert!(Instant::now() < deadline, "no {what}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            let wait_for_header = |header: &str| {
+                wait_for(header, &|requests| {
+                    requests.last().is_some_and(|r| text(r).contains(header))
+                })
+            };
+
+            assert_eq!(put(serde_json::json!([["x-old", "1"]])).0, 200);
+            wait_for_header("x-old: 1");
+
+            let refused = [
+                ("bad name", "1"),
+                ("x-bad-value", "a\nb"),
+                ("host", "a b"),
+                // The requests of this test have no body.
+                ("content-length", "5"),
+            ];
+            for (name, value) in refused {
+                let (status, body) = put(serde_json::json!([["x-fine", "1"], [name, value]]));
+                assert_eq!(status, 400, "{body}");
+                assert!(body.contains(name), "{body}");
+            }
+            let before = seen.requests().len();
+            wait_for("further requests", &|requests| requests.len() > before + 20);
+            for request in &seen.requests()[before..] {
+                let request = text(request);
+                assert!(request.contains("x-old: 1"), "{request}");
+                assert!(!request.contains("x-fine"), "{request}");
+            }
+
+            assert_eq!(put(serde_json::json!([["x-new", "2"]])).0, 200);
+            wait_for_header("x-new: 2");
+            http_post(api_addr, "/stop");
+        },
+    );
 }
 
 #[test]

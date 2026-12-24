@@ -3,12 +3,13 @@
 use std::future::Future;
 
 use netanvil_proto::cluster::{
-    NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest, TestOutcome,
-    TestReport, TestRequest,
+    NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
+    StartRequest, TestOutcome, TestReport, TestRequest,
 };
-use netanvil_serve::Token;
+use netanvil_serve::{Token, MAX_BODY_BYTES};
+use netanvil_types::text::printable;
 use netanvil_types::TlsConfig;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -16,14 +17,14 @@ use serde::{Deserialize, Serialize};
 /// 100 KB.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
-/// Why a request to an agent had no success.
+/// Why a request to an agent had no success. Often in the agent's own words.
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     /// It is unknown whether the agent carried the request out.
-    #[error("{0}")]
+    #[error("{}", printable(.0))]
     NoAnswer(String),
     /// The agent did not carry the request out.
-    #[error("{message}")]
+    #[error("{}", printable(message))]
     Refused { code: RefusalCode, message: String },
 }
 
@@ -41,7 +42,7 @@ pub trait NodeClient {
     fn start(
         &self,
         addr: &str,
-        request: &RateRequest,
+        request: &StartRequest,
     ) -> impl Future<Output = Result<(), NodeError>>;
     fn set_rate(
         &self,
@@ -188,10 +189,28 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
-        self.order(addr, "prepare", request).await
+        let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
+        if body.len() > MAX_BODY_BYTES {
+            // The agent would close the connection before it is sent.
+            return Err(NodeError::Refused {
+                code: RefusalCode::Invalid,
+                message: format!(
+                    "the test has {} bytes, but agents accept no more than {MAX_BODY_BYTES}: \
+                     use a smaller plugin or body",
+                    body.len()
+                ),
+            });
+        }
+        let url = format!("{}://{addr}/cluster/prepare", self.scheme);
+        let request = self
+            .client
+            .post(url)
+            .header(CONTENT_TYPE, "application/json");
+        let _: serde_json::Value = answer(request.body(body)).await?;
+        Ok(())
     }
 
-    async fn start(&self, addr: &str, request: &RateRequest) -> Result<(), NodeError> {
+    async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
         self.order(addr, "start", request).await
     }
 
@@ -209,5 +228,38 @@ impl NodeClient for HttpNodeClient {
 
     async fn result(&self, addr: &str, request: &TestRequest) -> Result<TestOutcome, NodeError> {
         self.command(addr, "result", request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netanvil_proto::cluster::{TestRef, PROTOCOL_VERSION};
+    use netanvil_types::TestConfig;
+
+    /// It would only see that the connection breaks.
+    #[tokio::test]
+    async fn a_test_that_no_agent_accepts_is_not_sent() {
+        let request = PrepareRequest {
+            protocol_version: PROTOCOL_VERSION,
+            release: "1.2.3".into(),
+            test: TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            },
+            lease_ms: 1000,
+            planned_load: TestConfig::default().planned_load(),
+            config: TestConfig {
+                targets: vec!["x".repeat(MAX_BODY_BYTES)],
+                ..Default::default()
+            },
+        };
+        let client = HttpNodeClient::new(None, None).unwrap();
+        let refused = client.prepare("127.0.0.1:1", &request).await.unwrap_err();
+        let NodeError::Refused { code, message } = refused else {
+            panic!("{refused}");
+        };
+        assert_eq!(code, RefusalCode::Invalid);
+        assert!(message.contains("no more than 67108864"), "{message}");
     }
 }

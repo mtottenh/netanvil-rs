@@ -446,7 +446,11 @@ fn a_lack_of_local_ports_is_an_error_of_the_client() {
             let _udp = UdpSocket::bind(addr).unwrap();
             let _tcp = TcpListener::bind(addr).unwrap();
             let name = format!("{protocol:?}");
-            let result = result_of(with_timeout(config(&[addr], protocol)));
+            let mut config = with_timeout(config(&[addr], protocol));
+            // All that end after one and a half times this are the fault of the
+            // target, as it never answered. Before, there have to be enough others.
+            config.connections.request_timeout = Some(Duration::from_millis(400));
+            let result = result_of(config);
             assert_eq!(result.total_errors, 100, "{name}");
             assert_eq!(result.not_connected, 0, "{name}");
             let (timeouts, limited) = (result.timeouts, result.client_errors);

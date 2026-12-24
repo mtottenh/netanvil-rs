@@ -926,6 +926,11 @@ async fn waiting_for_a_socket_is_not_packet_loss() {
         ..Default::default()
     });
     let spec = spec(server.addr, b"ping");
+    // It is known then how long replies take. Without that, all would be sent.
+    for _ in 0..2 {
+        run_ok(&executor, &spec).await;
+    }
+    counts(&executor);
     let tasks = join_all((0..150).map(|i| {
         let (executor, spec) = (&executor, &spec);
         async move {

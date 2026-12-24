@@ -2,16 +2,18 @@
 //!
 //! `cargo run -p netanvil-dashboard --example made_up -- worker`
 //!
-//! With a size, it prints the screen as text and ends. Keys come after it:
-//! `... -- worker 80x24 enter l`
+//! With a size, it prints the screen as text and ends. Keys can follow, and seconds
+//! that pass: `... -- worker 80x24 enter l +3`
 
 #[path = "../tests/made_up/mod.rs"]
 mod made_up;
 
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
+use made_up::live::{Event, Live};
 use made_up::{MadeUp, TESTS};
-use netanvil_dashboard::{view, Action, Key, Look};
+use netanvil_dashboard::{view, Action, CtrlC, Dashboard, Key, Look, Setup};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -58,12 +60,39 @@ fn print(which: &str, size: &str, keys: &[String]) -> Option<()> {
     Some(())
 }
 
+fn show(which: &str) -> Result<(), String> {
+    let (events, happens) = channel();
+    let test = Live::new(which, events);
+    let setup = Setup {
+        about: test.test.about(),
+        look: Look::detect(),
+        ctrl_c: CtrlC::Count,
+        ends: Vec::new(),
+        on_panic: Box::new(|_| {}),
+    };
+    let view = Dashboard::start(setup, test)?;
+    for event in happens {
+        let is_over = matches!(event, Event::Over | Event::Left);
+        if is_over || event == (Event::Interrupted { again: true }) {
+            break;
+        }
+    }
+    view.end();
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_known = |which: &str| TESTS.iter().any(|(name, ..)| *name == which);
     let shown = match &args[..] {
-        [which, size, keys @ ..] if TESTS.iter().any(|(name, ..)| name == which) => {
-            print(which, size, keys)
+        [which] if is_known(which) => {
+            if let Err(why) = show(which) {
+                eprintln!("The view cannot be shown here: {why}.");
+                std::process::exit(1);
+            }
+            Some(())
         }
+        [which, size, keys @ ..] if is_known(which) => print(which, size, keys),
         _ => None,
     };
     if shown.is_none() {

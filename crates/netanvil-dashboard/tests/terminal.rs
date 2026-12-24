@@ -1,0 +1,481 @@
+//! The view in a real terminal: a program is started in one, somebody types, and the
+//! terminal has to be in order afterwards, whatever has happened.
+
+#![cfg(target_os = "linux")]
+
+mod made_up;
+
+use std::fs::File;
+use std::io::{IsTerminal, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::process::Command;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use made_up::live::{Event, Live};
+use netanvil_dashboard::testing::{Screen, Terminal};
+use netanvil_dashboard::{is_shown, App, CtrlC, Dashboard, Look, Setup, Source};
+
+const PLAN: &str = "NETANVIL_TEST_OF_THE_VIEW";
+
+/// No test, but the program that the others run: this file once more, with a plan of
+/// what it does when somebody pauses the rate.
+#[test]
+fn the_program() {
+    let Ok(plan) = std::env::var(PLAN) else {
+        return;
+    };
+    let note = |text: &str| {
+        let _ = std::io::stderr().write_all(format!("{text}\n").as_bytes());
+    };
+    let (events, happens) = channel();
+    // What would be printed at once without the view.
+    let log = Arc::new(Mutex::new(String::from("a line of the log\n")));
+    let test = Live::new("worker", events);
+    let setup = Setup {
+        about: test.test.about(),
+        look: Look::detect(),
+        ctrl_c: match &plan[..] {
+            "leave" => CtrlC::Leave,
+            _ => CtrlC::Count,
+        },
+        ends: vec![libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT],
+        on_panic: {
+            let log = log.clone();
+            Box::new(move |panic| log.lock().unwrap().push_str(&format!("{panic}\n")))
+        },
+    };
+    let source = Program {
+        test,
+        log: log.clone(),
+        breaks: plan == "break the view",
+        is_broken: false,
+    };
+    let view = match Dashboard::start(setup, source) {
+        Ok(view) => view,
+        Err(why) => return note(&format!("no view: {why}")),
+    };
+    let is_seen = std::io::stderr().is_terminal();
+    for event in happens {
+        let text = format!("event: {event:?}");
+        match is_shown() && is_seen {
+            true => log.lock().unwrap().push_str(&format!("{text}\n")),
+            false => note(&text),
+        }
+        match event {
+            Event::Told(netanvil_dashboard::Command::Hold(_)) => match &plan[..] {
+                "panic" => panic!("everything is lost"),
+                "panic elsewhere" => {
+                    let thread = std::thread::spawn(|| panic!("a part is lost"));
+                    assert!(thread.join().is_err());
+                }
+                "abort" => std::process::abort(),
+                _ => {}
+            },
+            Event::Told(netanvil_dashboard::Command::StopNow) => break,
+            Event::Interrupted { again: true } if plan != "never end" => break,
+            _ => {}
+        }
+    }
+    let kept = view.end();
+    std::io::stderr().write_all(&kept).unwrap();
+    note("the report");
+}
+
+struct Program {
+    test: Live,
+    log: Arc<Mutex<String>>,
+    breaks: bool,
+    is_broken: bool,
+}
+
+impl Source for Program {
+    fn update(&mut self, app: &mut App) -> bool {
+        if self.is_broken {
+            self.is_broken = false;
+            panic!("the view is lost");
+        }
+        self.test.update(app)
+    }
+
+    fn tell(&mut self, command: netanvil_dashboard::Command) {
+        self.is_broken = self.breaks;
+        self.test.tell(command);
+    }
+
+    fn interrupted(&mut self, again: bool) {
+        self.test.interrupted(again);
+    }
+
+    fn left(&mut self) {
+        self.test.left();
+    }
+
+    fn stood_still(&mut self, time: Duration) {
+        self.test.stood_still(time);
+    }
+
+    fn kept(&mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.log.lock().unwrap()).into_bytes()
+    }
+}
+
+/// How to start the program, with more in front of it.
+fn command(plan: &str, wrapper: &[&str]) -> Command {
+    let this = std::env::current_exe().unwrap();
+    let mut parts = wrapper.iter().map(std::ffi::OsString::from);
+    let mut command = match parts.next() {
+        Some(first) => Command::new(first),
+        None => Command::new(&this),
+    };
+    command.args(parts);
+    if !wrapper.is_empty() {
+        command.arg(&this);
+    }
+    command.args(["the_program", "--exact", "--nocapture"]);
+    command.env(PLAN, plan).env("TERM", "xterm-256color");
+    command.env("LC_ALL", "C.UTF-8").env_remove("NO_COLOR");
+    command
+}
+
+fn start(plan: &str) -> Terminal {
+    let mut terminal = Terminal::run(&mut command(plan, &[]), (80, 24), None, None);
+    terminal.wait_for_text("checkout-soak");
+    terminal
+}
+
+/// Answer a question, which wants to be read first.
+fn answer(terminal: &mut Terminal, key: &str, question: &str) {
+    terminal.send(key);
+    terminal.wait_for_text(question);
+    std::thread::sleep(Duration::from_millis(400));
+    terminal.send("y");
+}
+
+fn pause(terminal: &mut Terminal) {
+    answer(terminal, "p", "Pause");
+}
+
+/// Everything after the end is on the normal screen, below what was there before.
+fn assert_in_order(terminal: &Terminal, expected: &[&str]) {
+    let text = terminal.screen.normal();
+    assert!(terminal.is_restored(), "{text}");
+    assert!(terminal.screen.unknown.is_empty(), "{:?}", terminal.screen);
+    let mut rest = &text[..];
+    for part in expected {
+        let at = rest.find(part);
+        rest = &rest[at.unwrap_or_else(|| panic!("no {part:?} in\n{text}"))..];
+    }
+    let is_of_view = |c: char| ('\u{2500}'..='\u{25ff}').contains(&c);
+    assert!(!text.contains(is_of_view), "{text}");
+}
+
+fn wait_for_text_in(file: &tempfile::NamedTempFile, expected: &str) {
+    let begin = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        if text.contains(expected) {
+            return;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(60), "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn it_shows_the_test_and_obeys_keys() {
+    let mut terminal = start("run");
+    assert!(terminal.screen.is_other());
+    assert!(!terminal.is_restored());
+    // The keys of a menu, an arrow, and a key with a longer code.
+    terminal.wait_for_text("↑↓ choose");
+    terminal.send("2");
+    terminal.wait_for_text("lg-07");
+    terminal.send("\x1b[B\x1b[B\r");
+    terminal.wait_for_text("checkout-soak › ");
+    terminal.send("\x1b");
+    let is_back = |screen: &Screen| !screen.text().contains("checkout-soak › ");
+    terminal.wait_for("way back", is_back);
+    // Time passes without any key.
+    let time = |screen: &Screen| screen.text().lines().next().unwrap().to_owned();
+    let before = time(&terminal.screen);
+    terminal.wait_for("progress", |screen| time(screen) != before);
+    // Leave it. The test goes on, and Ctrl-C still belongs to it.
+    terminal.send("q");
+    terminal.wait_for_text("event: Left");
+    assert_in_order(&terminal, &["a line of the log", "event: Left"]);
+    terminal.send("\x03");
+    terminal.wait_for_text("event: Interrupted { again: false }");
+    terminal.send("\x03");
+    assert!(terminal.end().success());
+    let expected = ["again: false", "again: true", "the report"];
+    assert_in_order(&terminal, &expected);
+}
+
+#[test]
+fn it_follows_the_size_of_the_terminal() {
+    let mut terminal = start("run");
+    for (width, height) in [(140, 45), (60, 16), (1, 1), (100, 30)] {
+        terminal.resize(width, height);
+        let is_drawn = |screen: &Screen| {
+            let text = screen.text();
+            // Its last line is that of the keys, which begins at the left.
+            let keys = text.lines().nth(height - 1).unwrap_or_default();
+            height == 1 || keys.starts_with(" ↑↓") && !text.contains("┃\n\n")
+        };
+        terminal.wait_for(&format!("picture of {width}x{height}"), is_drawn);
+    }
+    terminal.send("\x03");
+    terminal.wait_for_text("Stopping");
+    std::thread::sleep(Duration::from_millis(400));
+    terminal.send("\x03");
+    assert!(terminal.end().success());
+    assert_in_order(&terminal, &["a line of the log", "the report"]);
+}
+
+#[test]
+fn ctrl_l_repairs_what_others_have_written() {
+    let mut terminal = start("run");
+    terminal.wait_for_text("↑↓ choose");
+    // Somebody writes to the terminal, as `wall` does.
+    terminal
+        .screen
+        .feed(b"\x1b[1;1HBroadcast message\x1b[5;1Hfrom root");
+    assert!(terminal.screen.text().contains("from root"));
+    terminal.send("\x0c");
+    let is_repaired = |screen: &Screen| {
+        let text = screen.text();
+        !text.contains("Broadcast") && !text.contains("root") && text.contains("checkout-soak")
+    };
+    terminal.wait_for("repaired picture", is_repaired);
+    terminal.signal(libc::SIGTERM);
+    terminal.end();
+}
+
+#[test]
+fn the_third_interrupt_ends_the_program_whatever_it_does() {
+    let mut terminal = start("never end");
+    for expected in ["waiting for the last requests", "Ctrl-C again ends without"] {
+        terminal.send("\x03");
+        terminal.wait_for_text(expected);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    terminal.send("\x03");
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
+    assert!(terminal.is_restored());
+}
+
+#[test]
+fn the_terminal_is_restored_when_a_signal_ends_the_program() {
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGABRT] {
+        let mut terminal = start("run");
+        match signal {
+            // This is a key.
+            libc::SIGQUIT => terminal.send("\x1c"),
+            signal => terminal.signal(signal),
+        }
+        assert_eq!(terminal.end().signal(), Some(signal));
+        let log: &[&str] = match signal {
+            // Nobody can say anything any more.
+            libc::SIGABRT => &[],
+            _ => &["a line of the log"],
+        };
+        assert_in_order(&terminal, log);
+        assert!(!terminal.screen.normal().contains("report"));
+    }
+}
+
+#[test]
+fn the_terminal_is_restored_after_a_panic() {
+    let mut terminal = start("panic");
+    pause(&mut terminal);
+    assert!(!terminal.end().success());
+    assert_in_order(&terminal, &["a line of the log", "everything is lost"]);
+}
+
+#[test]
+fn a_panic_elsewhere_is_reported_but_not_on_the_view() {
+    let mut terminal = start("panic elsewhere");
+    pause(&mut terminal);
+    terminal.wait_for_text("PAUSED");
+    assert!(!terminal.screen.text().contains("a part is lost"));
+    terminal.send("\x03");
+    terminal.wait_for_text("Stopping");
+    std::thread::sleep(Duration::from_millis(400));
+    terminal.send("\x03");
+    assert!(terminal.end().success());
+    let expected = ["a line of the log", "a part is lost", "the report"];
+    assert_in_order(&terminal, &expected);
+}
+
+#[test]
+fn if_the_view_breaks_the_test_goes_on() {
+    let mut terminal = start("break the view");
+    pause(&mut terminal);
+    terminal.wait_for_text("event: Left");
+    let expected = ["the view is lost", "a line of the log", "event: Left"];
+    assert_in_order(&terminal, &expected);
+    terminal.send("\x03");
+    terminal.wait_for_text("again: false");
+    terminal.send("\x03");
+    assert!(terminal.end().success());
+    assert_in_order(&terminal, &["again: true", "the report"]);
+}
+
+#[test]
+fn abort_leaves_the_terminal_in_order() {
+    let mut terminal = start("abort");
+    pause(&mut terminal);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGABRT));
+    assert!(terminal.is_restored());
+}
+
+/// A shell with job control, which goes on when the program is stopped.
+const SHELL: [&str; 3] = [
+    "sh",
+    "-c",
+    r#"set -m; "$0" "$@"; echo "stopped with $?"; read line; fg > /dev/null; echo "ended with $?""#,
+];
+
+#[test]
+fn ctrl_z_gives_the_terminal_to_the_shell_and_fg_brings_the_view_back() {
+    for by_key in [true, false] {
+        let mut command = command("run", &SHELL);
+        let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
+        terminal.wait_for_text("checkout-soak");
+        match by_key {
+            true => terminal.send("\x1a"),
+            false => terminal.signal(libc::SIGTSTP),
+        }
+        // The shell reads a line, with the settings that it knows.
+        terminal.wait_for_text("stopped with 148");
+        assert_in_order(&terminal, &["a line of the log", "stopped with 148"]);
+        std::thread::sleep(Duration::from_millis(1_500));
+        terminal.send("\n");
+        terminal.wait_for("view after fg", |screen| {
+            screen.is_other() && screen.text().contains("checkout-soak")
+        });
+        terminal.send("q");
+        terminal.wait_for_text("event: Left");
+        // It was told how long that took.
+        let text = terminal.screen.normal();
+        let still = text.split("event: StoodStill(").nth(1).unwrap_or_default();
+        let still = still.split('s').next().unwrap_or_default();
+        assert!(still.parse::<f64>().is_ok_and(|s| s >= 1.0), "{text}");
+        terminal.signal(libc::SIGINT);
+        terminal.wait_for_text("again: false");
+        terminal.signal(libc::SIGINT);
+        terminal.end();
+        assert_in_order(&terminal, &["again: true", "the report", "ended with 0"]);
+    }
+}
+
+#[test]
+fn nobody_waits_for_a_terminal_that_takes_nothing() {
+    // What the program itself has to say goes to a file. It would wait else, as it
+    // does without a view.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let errors = || File::options().append(true).open(file.path()).ok();
+    let mut command = command("run", &[]);
+    let mut terminal = Terminal::run(&mut command, (80, 24), errors(), errors());
+    terminal.wait_for_text("checkout-soak");
+    // Its buffer is full after a few pictures.
+    terminal.is_stalled = true;
+    for _ in 0..40 {
+        terminal.send("\x0c");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It still obeys, and ends, although nobody reads what it writes.
+    terminal.send("\x03");
+    wait_for_text_in(&file, "again: false");
+    std::thread::sleep(Duration::from_millis(400));
+    terminal.send("\x03");
+    assert!(terminal.end().success());
+    wait_for_text_in(&file, "the report");
+}
+
+#[test]
+fn a_terminal_that_takes_more_again_gets_the_latest_picture() {
+    let mut terminal = start("run");
+    terminal.is_stalled = true;
+    for _ in 0..40 {
+        terminal.send("\x0c");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    terminal.send("2");
+    std::thread::sleep(Duration::from_millis(100));
+    terminal.is_stalled = false;
+    let is_complete = |screen: &Screen| {
+        let text = screen.text();
+        text.contains("Agents 12") && text.lines().count() == 24 && text.contains("? help")
+    };
+    terminal.wait_for("complete picture", is_complete);
+    assert!(terminal.screen.unknown.is_empty(), "{:?}", terminal.screen);
+    terminal.signal(libc::SIGTERM);
+    terminal.end();
+}
+
+#[test]
+fn the_test_goes_on_when_the_terminal_is_gone() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let errors = || File::options().append(true).open(file.path()).ok();
+    // As with `nohup`. Otherwise, the program would end like any other.
+    let ignores = r#"trap "" HUP; exec "$0" "$@""#;
+    let mut command = command("run", &["sh", "-c", ignores]);
+    let mut terminal = Terminal::run(&mut command, (80, 24), errors(), errors());
+    terminal.wait_for_text("checkout-soak");
+    terminal.hang_up();
+    wait_for_text_in(&file, "event: Left");
+    terminal.signal(libc::SIGTERM);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
+}
+
+#[test]
+fn it_says_why_there_is_no_view() {
+    let run = |command: &mut Command| {
+        let mut terminal = Terminal::run(command, (80, 24), None, None);
+        assert!(terminal.end().success());
+        assert!(terminal.is_restored());
+        terminal.screen.normal()
+    };
+    let mut dumb = command("run", &[]);
+    let text = run(dumb.env("TERM", "dumb"));
+    assert!(
+        text.contains("no view: this terminal cannot show it"),
+        "{text}"
+    );
+    let text = run(command("run", &[]).env_remove("TERM"));
+    assert!(text.contains("no view: TERM is not set"), "{text}");
+    // Nobody could see it, and touching the terminal would stop the program.
+    let background = r#"set -m; "$0" "$@" & wait; true"#;
+    let text = run(&mut command("run", &["sh", "-c", background]));
+    assert!(
+        text.contains("no view: this runs in the background"),
+        "{text}"
+    );
+    // A program without any terminal, as in a script that somebody else runs.
+    let text = run(&mut command("run", &["setsid", "--wait"]));
+    assert!(text.contains("no view: there is no terminal"), "{text}");
+}
+
+#[test]
+fn colours_and_signs_are_those_that_the_terminal_has() {
+    let colours = |screen: &Screen| screen.styles.iter().any(|n| (30..50).contains(n));
+    for (name, value, has_colours, has_signs) in [
+        ("LC_ALL", "C.UTF-8", true, true),
+        ("NO_COLOR", "1", false, true),
+        ("LC_ALL", "C", true, false),
+        ("TERM", "linux", true, false),
+    ] {
+        let mut command = command("run", &[]);
+        let mut terminal = Terminal::run(command.env(name, value), (80, 24), None, None);
+        terminal.wait_for_text("? help");
+        let screen = &terminal.screen;
+        assert_eq!(colours(screen), has_colours, "{name}={value}");
+        let text = screen.text();
+        assert_eq!(!text.is_ascii(), has_signs, "{name}={value}\n{text}");
+        terminal.signal(libc::SIGTERM);
+        terminal.end();
+    }
+}

@@ -2624,9 +2624,11 @@ name = "netanvil-dashboard"
 version = "0.1.36"
 dependencies = [
  "libc",
+ "netanvil-dashboard",
  "netanvil-proto",
  "netanvil-types",
  "ratatui",
+ "tempfile",
 ]
 
 [[package]]

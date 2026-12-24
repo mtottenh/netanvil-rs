@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod live;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -538,7 +540,9 @@ impl MadeUp {
         sends: bool,
     ) -> Thread {
         let since = trouble.map(|(_, from)| f64::from(self.tick - from));
-        let trouble = trouble.map(|(what, _)| what);
+        // Who has nothing to do is not late.
+        let is_busy = |what: &Trouble| load.asked > 0.0 || *what == Trouble::Silent;
+        let trouble = trouble.map(|(what, _)| what).filter(is_busy);
         let thread = Thread {
             role: Role::Worker(w),
             cpus: Some((w + 2).to_string()),

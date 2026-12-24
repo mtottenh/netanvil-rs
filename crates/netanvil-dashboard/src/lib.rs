@@ -7,8 +7,17 @@
 pub mod app;
 mod findings;
 mod fmt;
+mod keys;
 pub mod model;
+mod paint;
+mod run;
+mod signals;
+mod terminal;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod view;
 
 pub use app::{Action, App, Command, Key};
+pub use run::{CtrlC, Dashboard, Setup, Source};
+pub use terminal::is_shown;
 pub use view::Look;

@@ -114,6 +114,8 @@ struct Target<K: Key, C: Reusable> {
     waiters: RefCell<VecDeque<Waiter<K, C>>>,
     /// Times the request at the head of the queue was passed over.
     bypassed: Cell<usize>,
+    /// The next request to serve is the last in line, not the first.
+    newest_next: Cell<bool>,
     /// Do not keep idle connections.
     retired: Cell<bool>,
 }
@@ -209,16 +211,6 @@ impl<K: Key, C: Reusable> Pool<K, C> {
     /// for a slot if a limit is reached. The wait is unbounded; callers apply
     /// their request timeout.
     pub async fn acquire(&self, key: &K) -> Checkout<K, C> {
-        self.wait_in_line(key, false).await
-    }
-
-    /// Like [`acquire`](Self::acquire), but served before all requests to the
-    /// same target that already wait.
-    pub async fn acquire_first(&self, key: &K) -> Checkout<K, C> {
-        self.wait_in_line(key, true).await
-    }
-
-    async fn wait_in_line(&self, key: &K, first: bool) -> Checkout<K, C> {
         let target = self.target(key);
         if let Some(checkout) = self.take_or_open(&target, key) {
             return checkout.ready().await;
@@ -228,18 +220,11 @@ impl<K: Key, C: Reusable> Pool<K, C> {
         let arrival = pool.arrivals.get();
         pool.arrivals.set(arrival + 1);
         pool.waiting.set(pool.waiting.get() + 1);
-        let mut waiter = Waiter {
+        target.waiters.borrow_mut().push_back(Waiter {
             key: key.clone(),
             arrival,
             grant,
-        };
-        if first {
-            // The target does not have to line up again behind others.
-            waiter.arrival = target.longest_waiting().unwrap_or(arrival);
-            target.waiters.borrow_mut().push_front(waiter);
-        } else {
-            target.waiters.borrow_mut().push_back(waiter);
-        }
+        });
         drop(target);
         let granted = Granted {
             checkout: granted,
@@ -257,6 +242,12 @@ impl<K: Key, C: Reusable> Pool<K, C> {
             }
             checkout => checkout.ready().await,
         }
+    }
+
+    /// Of all requests to the target of `key` that wait when it gets the next
+    /// slot, serve the one that has waited for the shortest time.
+    pub fn serve_newest_next(&self, key: &K) {
+        self.target(key).newest_next.set(true);
     }
 
     /// Like [`acquire`](Self::acquire), but `None` instead of waiting for a
@@ -472,6 +463,7 @@ impl<K: Key, C: Reusable> Default for Target<K, C> {
             open: Cell::new(0),
             waiters: RefCell::default(),
             bypassed: Cell::new(0),
+            newest_next: Cell::new(false),
             retired: Cell::new(false),
         }
     }
@@ -497,6 +489,13 @@ impl<K: Key, C: Reusable> Target<K, C> {
     /// Next request in line that is still interested.
     fn next_waiter(&self) -> Option<Waiter<K, C>> {
         self.longest_waiting()?;
+        if self.newest_next.replace(false) {
+            let mut waiters = self.waiters.borrow_mut();
+            while waiters.back()?.grant.is_abandoned() {
+                waiters.pop_back();
+            }
+            return waiters.pop_back();
+        }
         self.bypassed.set(0);
         self.waiters.borrow_mut().pop_front()
     }
@@ -988,24 +987,23 @@ mod tests {
     }
 
     #[test]
-    fn a_request_can_be_served_before_others_to_its_target() {
-        let (pool, shared) = pool_with_total(0, 3);
-        let [_a, _b, c] = ["a", "b", "c"].map(|key| open(&pool, key, Conn::new(1, &shared)));
-        let mut earlier = pin!(pool.acquire(&"a"));
-        assert!(poll(earlier.as_mut()).is_pending());
-        let mut other = pin!(pool.acquire(&"b"));
-        assert!(poll(other.as_mut()).is_pending());
-        let mut first = pin!(pool.acquire_first(&"a"));
-        assert!(poll(first.as_mut()).is_pending());
-        // Both targets have one connection, but `a` has waited for longer.
-        drop(c);
-        assert!(poll(other.as_mut()).is_pending());
-        assert!(poll(earlier.as_mut()).is_pending());
-        let Poll::Ready(served) = poll(first.as_mut()) else {
-            panic!("not served");
-        };
-        drop(served);
-        assert!(poll(earlier.as_mut()).is_ready());
+    fn the_newest_request_can_be_served_next() {
+        let (pool, shared) = pool(1);
+        let lease = open(&pool, "a", Conn::new(1, &shared));
+        let mut waiting: Vec<_> = (0..4).map(|_| Box::pin(pool.acquire(&"a"))).collect();
+        assert!(waiting.iter_mut().all(|w| poll(w.as_mut()).is_pending()));
+        drop(waiting.pop());
+        pool.serve_newest_next(&"a");
+        lease.release();
+        // Only once, then it is the turn of the others.
+        for i in [2, 0, 0] {
+            let mut served = waiting.remove(i);
+            let Poll::Ready(Checkout::Reused(lease)) = poll(served.as_mut()) else {
+                panic!("not served");
+            };
+            assert!(waiting.iter_mut().all(|w| poll(w.as_mut()).is_pending()));
+            lease.release();
+        }
     }
 
     #[test]

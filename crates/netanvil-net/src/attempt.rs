@@ -102,12 +102,7 @@ impl Attempt {
     pub(crate) fn can_be_answered(&self, target: &Rc<Waiting>) -> bool {
         self.replies.replace(Some(target.clone()));
         let timeout = self.timeout.get();
-        let needed = target.longest_wait().map_or(timeout / 2, |longest| {
-            // Some may take a little longer. But never ask for all of the
-            // timeout, or nothing would be sent to a target that is that slow.
-            longest + (longest / 4).min(timeout.saturating_sub(longest) / 2)
-        });
-        self.start.elapsed() + needed <= timeout
+        self.start.elapsed() + target.time_to_reply(timeout) <= timeout
     }
 
     /// Whether the client itself may be to blame if no reply arrived until now:

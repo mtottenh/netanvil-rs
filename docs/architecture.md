@@ -380,17 +380,21 @@ than some replies take, those replies would never be seen. The estimate would th
 forget them, and they would look like losses.
 
 For the same reason, the estimate cannot notice by itself that a target suddenly
-needs much longer. So while a target answers nothing, one request at a time gets
-its socket before all others, and has nearly all of its timeout left
-(`Waiting::gets_more_time()`). Until that is answered or has failed, requests
-without a reply are not counted as lost.
+needs much longer. So while a target answers nothing, one request at a time does
+not have to wait in line: the newest one gets the next socket, and has nearly all
+of its timeout left (`Waiting::selects_sample()`). Until that is answered or has
+failed, requests without a reply are not counted as lost.
 
 A target can also become slower for some requests only. Then others are answered,
-but the slow replies never arrive in time, and look like losses. So after every few
-requests without a reply, the next one that has to queue gets more time as well,
-and once such a reply is slow, many do for a while. A request only counts as lost
-if it had as much time as the slowest of the latest replies took. As long as every
-request is answered, none of this has an effect.
+but the slow replies never arrive in time, and look like losses. So if requests get
+no reply, some others get more time as well, one for four on average, and once such
+a reply is slow, half of all do for a while. They are selected at random, each time
+that a socket is handed over. A fixed rule could fall into step with the target: if
+one of five servers behind an address is slow and four unanswered requests led to
+one with more time, all of these might get to the same fast server. The simulation
+in `reclaim_simulation.rs` tests this with many intervals and timings. A request
+only counts as lost if it had as much time as the slowest of the latest replies
+took. As long as every request is answered, none of this has an effect.
 
 ## Request pipeline
 

@@ -569,7 +569,11 @@ impl App {
             Key::Char('[') => self.beside(-1),
             Key::Char(']') => self.beside(1),
             Key::Char('l') => match self.current() {
-                Some(Item::Problem(Topic { place, .. }) | Item::Member(place)) => {
+                Some(Item::Problem(Topic { place, .. })) => self.go(place, Screen::Log),
+                // The first one is not meant if nobody has chosen it and it is fine.
+                Some(Item::Member(place))
+                    if self.chosen.is_some() || self.trouble_of(&place).is_some() =>
+                {
                     self.go(place, Screen::Log);
                 }
                 _ => self.show(Screen::Log),

@@ -55,6 +55,23 @@ fn worker(name: &str, number: u16) -> Place {
 }
 
 #[test]
+fn the_log_is_that_of_what_is_chosen_or_in_trouble() {
+    // Nothing is wrong, and nobody has chosen the first agent.
+    let mut fine = app("fine");
+    press(&mut fine, "l");
+    assert_eq!((fine.screen, &fine.place), (Screen::Log, &Place::Test));
+    press(&mut fine, "esc down l");
+    assert_eq!((fine.screen, &fine.place), (Screen::Log, &node("lg-02")));
+    // The first agent in the list is the one in trouble.
+    let mut worker = app("worker");
+    press(&mut worker, "2 l");
+    assert_eq!(
+        (worker.screen, &worker.place),
+        (Screen::Log, &node("lg-07"))
+    );
+}
+
+#[test]
 fn enter_goes_to_the_trouble_and_escape_comes_back() {
     let mut app = app("worker");
     assert_eq!(press(&mut app, "enter"), []);

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use compio::buf::BufResult;
 use compio::net::UdpSocket;
 use compio::runtime::JoinHandle;
-use netanvil_net::{oneshot, Receiver, Sender};
+use netanvil_net::{oneshot, Receiver, Sender, MAX_DATAGRAM};
 
 use crate::loss_tracker::{LossTracker, Receipt};
 
@@ -18,9 +18,6 @@ use crate::loss_tracker::{LossTracker, Receipt};
 /// Big-endian, so that the first byte on the wire stays 0: the test server
 /// takes a first byte of 0xF0 and up for one of its protocol headers.
 pub(crate) const SEQ_LEN: usize = 8;
-
-/// Largest datagram UDP can carry.
-pub(crate) const MAX_DATAGRAM: usize = 65535;
 
 /// Datagrams to take from the socket without going back to the event loop.
 const BURST: usize = 64;

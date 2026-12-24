@@ -442,8 +442,8 @@ are part of its reports.
 
 Each worker limits its concurrent requests. Requests beyond the limit are
 dropped and counted, which bounds memory when a target stops answering. The
-default allows for rate × request timeout / workers, but at least 1,024 and at
-most 4,096 per worker. A stalled HTTP request takes about 40 KB, so that is up
+default allows for rate × request timeout / workers, but between 1024 and 4096 per
+worker. A stalled HTTP request takes about 40 KB, so that is up
 to 170 MB per worker. If the rate can be changed from outside, the upper bound
 applies. `unlimited` turns the limit off.
 
@@ -670,8 +670,11 @@ implementations (generator, transformer, executor) in its own crate:
 | DNS | `netanvil-dns` | UDP with TCP retry, wire-format encoding/decoding |
 | Redis | `netanvil-redis` | TCP-based RESP protocol |
 
-The protocol is selected by the URL scheme (`http://`, `tcp://`, `udp://`,
-`dns://`, `redis://`). `netanvil-runner` is the only place that chooses the
+The protocol is selected by the URL scheme, and a target with an unknown scheme is
+refused. The schemes, the default timeout and whether there are connections are the
+facts of a protocol, `Protocol::facts()` in `netanvil_types::kinds`. The parser,
+validation, help and error messages all use them. `PluginType::facts()` does the
+same for the languages of plugins. `netanvil-runner` is the only place that chooses the
 generator, transformer and executor for a `TestConfig`. The CLI's `test`
 command and the agent both call it, so a configuration runs the same way in
 either. Before the test counts as started it validates the configuration,
@@ -987,7 +990,7 @@ which does not compile if one is added without a decision.
 | `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Only a name; the agents create it |
 | `control_trace` | Name of a new file in `--artifact-dir`, likewise. Removed at the end if the test made no decision, as one that is shorter than the control interval | The same |
 | `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
-| `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
+| `external_metrics` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |
 | `targets`, `method`, `headers`, `body`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
@@ -1001,8 +1004,8 @@ because most tests with such a header would otherwise not run in a private
 network. Without TLS, whoever can listen there can read them. A token does not
 change that.
 
-**Secrets on the disk of the leader.** Redis passwords, private keys and an
-`external_metrics_url` with a password are only in the memory of the daemon. The
+**Secrets on the disk of the leader.** Redis passwords, private keys and a URL of
+external metrics with a password are only in the memory of the daemon. The
 stored test, which the API also returns, has `[not stored]` in their place.
 Headers and bodies are stored, since they usually are what makes a test
 understandable later. The files are only readable for the user of the daemon.
@@ -1013,7 +1016,7 @@ in one step. So a test cannot leave the directory or replace anything. The
 command line can still name any path, since that is the user's own.
 
 **Requests on behalf of a submitter.** An agent sends requests to any target, so
-`external_metrics_url` adds nothing there. The leader may be in a network that the
+`external_metrics` adds nothing there. The leader may be in a network that the
 agents cannot reach. Whoever submits a test can make it send `GET` requests there.
 They cannot choose the method, headers or body, redirects are not followed, at
 most 1 MB is read, and all they learn is one number from a JSON object. This is
@@ -1064,7 +1067,7 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | `start` | the same as `rate`, and which of all workers are the agent's | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
 | `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
-| `stop` | | Stop sending, then wait for outstanding requests. Can be repeated |
+| `stop` | whether to wait for outstanding requests | Stop sending, and end after that wait or at once. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 
 **Identity.** Every request names the test and the leader that owns it. An agent
@@ -1228,9 +1231,13 @@ If an agent fails or is lost later, the others go on and take over its load, but
 the test counts as failed: `completed` means that every agent ran the test to its
 end. The result is kept and shows what became of each agent. For a lost agent it
 contains the totals of its last report, or its final result if it can be reached
-again by the end. When no agent is left the test ends at once.
+again by the end. The error says whose totals are only those of the last report.
+When no agent is left the test ends at once.
 
-A cancelled test is `cancelled`, also with the result so far. A test in which the
+A cancelled test is `cancelled`, also with the result so far. Whoever cancels it when
+the load has already ended by itself cannot know that, and there is nothing to cut
+off. So the first `DELETE /tests/{id}` or signal then has no effect, as with `POST
+/stop`, and only the second one ends the wait for the last requests. A test in which the
 generator failed every time and nothing was sent has failed.
 
 The leader stores each change of a test's status before acting on it. After a
@@ -1260,8 +1267,8 @@ which may be long, and so does one whose leader is gone. The second `POST /stop`
 the test at once; the requests count as abandoned. A thread in a plugin call that
 does not return gets another 5 seconds and the time limits of the plugin; then the test
 ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
-test` does the same. A leader only repeats a stop because it got no answer, so that
-never shortens the wait.
+test` does the same. A leader may repeat a stop only because it got no answer, so it
+has to say if the agent is not to wait.
 
 ## Test options
 
@@ -1291,6 +1298,9 @@ JSON of POST /tests   ───────────────►    │   
 Tests enforce what the compiler cannot. They go through all arguments and all
 fields, and fail for an argument that changes nothing, and for a field that no
 argument reaches and that is not on a short list of exceptions with the reason.
+The defaults of the arguments have to be those of the configuration, and the
+manual pages have to give the same ones. Limits are constants next to the type that
+they are for, and the help is built from them.
 
 **Options without effect are errors.** An option that does not apply to the
 protocol, the rate mode or the connection policy of the test is refused, since
@@ -1465,9 +1475,12 @@ Every feature is a trait implementation, a decorator, or a new coordinator
 layer:
 
 - New rate control strategy → `impl RateController`
-- New protocol → generator + transformer + executor in a new crate, a
-  `ProtocolConfig` variant, and an arm in `netanvil-runner`
-- New plugin runtime → `impl RequestGenerator` for every `PluginSpec` in a new crate
+- New protocol → generator + transformer + executor in a new crate, a variant of
+  `Protocol` with its facts, and one of `ProtocolConfig`. The compiler points to
+  every place that treats protocols differently, and tests to the lists in the
+  documentation and to the options that need a decision
+- New plugin runtime → `impl RequestGenerator` for every `PluginSpec` in a new crate,
+  and a variant of `PluginType` with its facts, which works in the same way
 - New scheduling discipline → `impl RequestScheduler`
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`

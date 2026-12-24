@@ -36,7 +36,7 @@ compile_error!("one of the features `luajit` and `lua54` is needed");
 use netanvil_core::{
     AggregateMetrics, EventRecorderFactory, ProgressUpdate, SendPermit, TestResult, WorkerCommand,
 };
-pub use netanvil_net::raise_descriptor_limit;
+pub use netanvil_net::{raise_descriptor_limit, MAX_SOCKETS};
 use netanvil_types::{Placement, Result, TestConfig};
 
 pub use machine::Machine;

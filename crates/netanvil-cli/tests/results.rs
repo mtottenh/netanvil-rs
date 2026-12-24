@@ -659,7 +659,7 @@ fn a_stop_just_after_the_end_does_not_change_the_result() {
 /// address of its agent.
 fn interrupt_leader(target: SocketAddr, signals: usize, signal: libc::c_int) -> (Ended, String) {
     let moments = [" RPS target | ", "stopping the agents"];
-    interrupt_leader_at(moments, 0, target, signals, signal)
+    interrupt_leader_at(moments, 0, target, signals, signal, "1m")
 }
 
 /// The signals are sent `millis` after `moments` appear in the log.
@@ -669,12 +669,13 @@ fn interrupt_leader_at(
     target: SocketAddr,
     signals: usize,
     signal: libc::c_int,
+    duration: &str,
 ) -> (Ended, String) {
     use std::io::{BufRead, BufReader};
     let agent = start_agent(None);
     let mut child = cli(&format!(
-        "leader --workers {agent} --url http://{target}/ --rps 50 --duration 1m --cores 1 \
-         --output json"
+        "leader --workers {agent} --url http://{target}/ --rps 50 --duration {duration} \
+         --cores 1 --output json"
     ))
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -719,6 +720,27 @@ fn a_leader_that_is_interrupted_stops_its_agents_and_has_a_result() {
     }
 }
 
+/// The first signal then cuts nothing off, and the second does not wait.
+#[test]
+fn a_signal_after_the_end_of_the_load_does_not_change_the_result() {
+    let _alone = alone();
+    let server = recording::http_after(std::time::Duration::from_secs(3));
+    let moments = ["the load has ended", "the test is over"];
+    let interrupt =
+        |signals| interrupt_leader_at(moments, 0, server.addr, signals, libc::SIGINT, "2s");
+    let (ended, _) = interrupt(1);
+    assert_eq!(ended.code, 0, "{}", ended.stderr);
+    let result = ended.json();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["abandoned_requests"], 0);
+    assert_eq!(result["total_requests"], server.requests().len());
+
+    let (ended, _) = interrupt(2);
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    let error = ended.json()["error"].to_string();
+    assert!(error.contains("interrupted"), "{error}");
+}
+
 /// The agents then say that the test was stopped, which the leader has done.
 #[test]
 fn stopping_a_test_before_it_starts_is_not_a_failure_of_the_agents() {
@@ -727,7 +749,8 @@ fn stopping_a_test_before_it_starts_is_not_a_failure_of_the_agents() {
     // Different stages of the preparation.
     for millis in [0, 5, 10, 20, 40] {
         let moments = ["found agent at", ""];
-        let (ended, agent) = interrupt_leader_at(moments, millis, server.addr, 1, libc::SIGINT);
+        let (ended, agent) =
+            interrupt_leader_at(moments, millis, server.addr, 1, libc::SIGINT, "1m");
         assert_eq!(ended.code, 1, "{}", ended.stderr);
         assert_eq!(ended.json()["error"], "the test was stopped by a signal");
         assert_eq!(state_of(&agent), "Idle");
@@ -757,7 +780,7 @@ fn a_leader_daemon_that_is_ended_cancels_and_stores_its_test() {
     let server = recording::http();
     for signal in [libc::SIGINT, libc::SIGTERM] {
         let dir = tempfile::tempdir().unwrap();
-        let (ended, agent) = end_daemon(server.addr, dir.path(), 1, signal);
+        let (ended, agent) = end_daemon(server.addr, dir.path(), 1, signal, None);
         assert_eq!(ended.code, 0, "{}", ended.stderr);
         assert_eq!(state_of(&agent), "Idle");
         let mut tests = stored_tests(dir.path());
@@ -773,13 +796,30 @@ fn a_leader_daemon_that_is_ended_cancels_and_stores_its_test() {
     }
 }
 
+/// Nothing is missing in the result, so there is nothing to cancel.
+#[test]
+fn a_leader_daemon_that_is_ended_completes_a_test_that_only_waits() {
+    let _alone = alone();
+    let server = recording::http_after(std::time::Duration::from_secs(3));
+    let dir = tempfile::tempdir().unwrap();
+    let (ended, _) = end_daemon(server.addr, dir.path(), 1, libc::SIGTERM, Some("2s"));
+    assert_eq!(ended.code, 0, "{}", ended.stderr);
+    let mut tests = stored_tests(dir.path());
+    tests.sort_by_key(|test| test["number"].as_u64());
+    let (first, second) = (&tests[0], &tests[1]);
+    assert_eq!(first["info"]["status"], "completed", "{first}");
+    assert!(first["info"]["error"].is_null(), "{first}");
+    assert_eq!(first["result"]["abandoned_requests"], 0, "{first}");
+    assert_eq!(second["info"]["status"], "queued", "{second}");
+}
+
 #[test]
 fn a_second_signal_ends_the_leader_daemon_at_once() {
     let _alone = alone();
     let start = std::time::Instant::now();
     let server = server_that_stops_answering(10);
     let dir = tempfile::tempdir().unwrap();
-    let (ended, agent) = end_daemon(server, dir.path(), 2, libc::SIGTERM);
+    let (ended, agent) = end_daemon(server, dir.path(), 2, libc::SIGTERM, None);
     assert_eq!(ended.code, 1, "{}", ended.stderr);
     assert!(ended.stderr.contains("agents may still be busy"));
     assert_eq!(state_of(&agent), "Running");
@@ -808,12 +848,14 @@ impl Drop for KilledOnPanic {
 }
 
 /// Submits two tests to a leader daemon and sends it `signals` while the first
-/// one runs. Returns how it ended and the address of its agent.
+/// one runs, or after the load of one of this `duration` has ended. Returns how it
+/// ended and the address of its agent.
 fn end_daemon(
     target: SocketAddr,
     dir: &std::path::Path,
     signals: usize,
     signal: libc::c_int,
+    duration: Option<&str>,
 ) -> (Ended, String) {
     use std::io::{BufRead, BufReader, Read};
     let agent = start_agent(None);
@@ -845,7 +887,7 @@ fn end_daemon(
     let test = serde_json::json!({
         "targets": [format!("http://{target}/")],
         "rate": { "type": "Static", "rps": 50.0 },
-        "duration": "1m",
+        "duration": duration.unwrap_or("1m"),
         "num_cores": 1,
     });
     let submit = || -> Value {
@@ -857,18 +899,22 @@ fn end_daemon(
         .as_str()
         .unwrap_or_else(|| panic!("{first}"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let answer = client.get(format!("http://{addr}/tests/{id}")).send();
-        let info: Value = answer.unwrap().json().unwrap();
-        if info["progress"]["total_requests"].as_u64() > Some(0) {
-            break;
+    if duration.is_some() {
+        find("the load has ended");
+    } else {
+        loop {
+            let answer = client.get(format!("http://{addr}/tests/{id}")).send();
+            let info: Value = answer.unwrap().json().unwrap();
+            if info["progress"]["total_requests"].as_u64() > Some(0) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{info}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert!(std::time::Instant::now() < deadline, "{info}");
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     for i in 0..signals {
         if i > 0 {
-            find("is cancelled and its result stored");
+            find("ending; a running test");
         }
         let pid = child.0.id().try_into().unwrap();
         // SAFETY: it is a child that nobody has waited for yet.

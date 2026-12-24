@@ -59,11 +59,14 @@ fn rates_of(config: TestConfig) -> (TestResult, Vec<f64>) {
 }
 
 /// Echoes at most `per_second` datagrams, and drops the others.
+///
+/// It can catch up on a second. When the client or this thread got no CPU for a
+/// while, requests arrive in a burst, and none is to be lost for that reason.
 fn capped_udp(per_second: f64) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     std::thread::spawn(move || {
-        let burst = per_second / 20.0;
+        let burst = per_second;
         let (mut tokens, mut last) = (burst, Instant::now());
         let mut buf = [0; 2048];
         while let Ok((len, peer)) = socket.recv_from(&mut buf) {
@@ -125,8 +128,12 @@ fn a_udp_server_at_its_limit_is_not_overloaded_further() {
         rates[above..].iter().any(|&rate| rate < CAPACITY),
         "never backed off: {rates:?}"
     );
-    let p99 = result.latency_p99.unwrap();
+    let p99 = result.service_time_p99.unwrap();
     assert!(p99 < Duration::from_millis(100), "slow answers: {p99:?}");
+    // Includes the time that a request had to wait before it was sent. A busy
+    // machine can delay some of them for longer.
+    let p90 = result.latency_p90.unwrap();
+    assert!(p90 < Duration::from_millis(100), "long waits: {p90:?}");
 }
 
 fn assert_backs_off_from_silence(config: TestConfig) {

@@ -64,9 +64,7 @@ enum Action {
     /// The request has to be signed where the CA is. The key stays here. If there is a
     /// certificate of this kind already, that stays in use until install replaces it.
     Request {
-        /// Names and IP addresses by which others reach this agent or server,
-        /// without a port. Not for clients
-        #[arg(value_name = "ADDRESS")]
+        #[arg(value_name = "ADDRESS", help = help_on_addresses())]
         addresses: Vec<Address>,
 
         /// Whom the certificate is for. server is for the APIs and metrics of
@@ -138,6 +136,14 @@ enum Action {
 fn kind() -> impl TypedValueParser<Value = Kind> {
     PossibleValuesParser::new(KINDS.map(Kind::as_str))
         .map(|word| word.parse().expect("one of KINDS"))
+}
+
+fn help_on_addresses() -> String {
+    format!(
+        "Names and IP addresses by which others reach this agent or server, without a port. At \
+         most {}. Not for clients",
+        Request::MAX_ADDRESSES
+    )
 }
 
 fn help_on_lifetimes() -> String {
@@ -841,8 +847,6 @@ mod tests {
         let places = Places::new(Some("certs".into())).unwrap();
         let dir = places.for_new_files().unwrap();
         for kind in KINDS {
-            let longest = Lifetime::longest(kind);
-            has(format!("- *{kind}*: at most {longest}, "));
             let (key, certificate) = (name(dir.key(kind)), name(dir.certificate(kind)));
             has(format!("_{key}_, _{certificate}_"));
             has(format!("_{}_", name(dir.request(kind))));
@@ -855,17 +859,11 @@ mod tests {
             has(format!(" _{}_ ", name(file)));
         }
         has(format!(" _{}/_ The CA itself", name(dir.of_ca())));
-        has(format!("are valid for {}", Lifetime::CA));
         has(format!("in the variable _{}_", Places::VARIABLE));
         has(format!(
             "exists: _~/{}_ and _{}_.",
             Places::OF_THE_USER,
             Places::OF_THE_MACHINE
         ));
-
-        let readme = include_str!("../../../../README.md");
-        let longest = Lifetime::longest(Kind::Leader);
-        let longest = format!("that of a leader after {longest},\n");
-        assert!(readme.contains(&longest), "README.md lacks {longest:?}");
     }
 }

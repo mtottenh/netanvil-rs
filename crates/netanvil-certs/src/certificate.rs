@@ -11,7 +11,7 @@ use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
 use crate::files::quoted;
 use crate::keys::one;
-use crate::{Address, Fingerprint, Login};
+use crate::{Address, Fingerprint, Login, Request};
 
 /// What a certificate says about its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,11 +133,9 @@ fn option(dir: Option<&Path>) -> String {
     dir.map_or_else(String::new, |dir| format!(" --certs {}", quoted(dir)))
 }
 
-/// More of them could not be checked by the person who signs them.
-pub(crate) const MAX_ADDRESSES: usize = 100;
-
 pub(crate) fn too_many_addresses() -> String {
-    format!("these are more than {MAX_ADDRESSES} addresses, which nobody could check")
+    let most = Request::MAX_ADDRESSES;
+    format!("these are more than {most} addresses, which nobody could check")
 }
 
 /// Servers are at an address, clients are not.
@@ -158,7 +156,7 @@ pub(crate) fn check_addresses(kind: Kind, addresses: &[Address]) -> Result<(), S
         }
         _ => {}
     }
-    if addresses.len() > MAX_ADDRESSES {
+    if addresses.len() > Request::MAX_ADDRESSES {
         return Err(too_many_addresses());
     }
     match addresses.iter().find(|one| one.is_only_for_listening()) {

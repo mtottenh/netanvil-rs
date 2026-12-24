@@ -12,9 +12,6 @@ use x509_parser::prelude::*;
 /// Whatever is a URI with this scheme is meant to be a mark.
 const SCHEME: &str = "netanvil";
 
-/// How long a name can be.
-const MAX_NAME: usize = 64;
-
 macro_rules! kinds {
     ($($(#[$meaning:meta])* $kind:ident = $word:literal,)*) => {
         /// What the owner of a certificate is.
@@ -101,6 +98,9 @@ impl FromStr for Kind {
 pub struct Name(String);
 
 impl Name {
+    /// In characters.
+    pub const MAX_LENGTH: usize = 64;
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -113,15 +113,16 @@ impl FromStr for Name {
     /// read.
     fn from_str(name: &str) -> Result<Self, String> {
         let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        let good = name.len() <= MAX_NAME
+        let good = name.len() <= Self::MAX_LENGTH
             && name.bytes().next().is_some_and(plain)
             && name.bytes().all(|b| plain(b) || b"._-".contains(&b));
         match good {
             true => Ok(Self(name.into())),
             false => Err(format!(
-                "{} is not a name: it needs 1 to {MAX_NAME} characters out of a-z, 0-9, '.', \
-                 '_' and '-', the first of them a letter or a digit",
-                quoted(name)
+                "{} is not a name: it needs 1 to {} characters out of a-z, 0-9, '.', '_' and '-', \
+                 the first of them a letter or a digit",
+                quoted(name),
+                Self::MAX_LENGTH
             )),
         }
     }
@@ -246,7 +247,7 @@ fn parse(certificate: &[u8]) -> Result<X509Certificate<'_>, String> {
 
 /// Text that somebody else has chosen, for an error message.
 fn quoted(text: &str) -> String {
-    let start: String = text.chars().take(MAX_NAME * 2).collect();
+    let start: String = text.chars().take(Name::MAX_LENGTH * 2).collect();
     match start.len() < text.len() {
         true => format!("{start:?}..."),
         false => format!("{text:?}"),

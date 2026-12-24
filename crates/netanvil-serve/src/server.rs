@@ -178,7 +178,30 @@ pub struct Service {
     pub(crate) guard: Guard,
 }
 
+/// The documentation gives all of these limits, and is tested with them.
 impl Service {
+    /// Connections of clients that have proven who they are.
+    pub const MAX_CONNECTIONS: usize = 256;
+
+    /// Those from one address. Does not apply to loopback, where a reverse proxy may
+    /// be.
+    pub const MAX_CONNECTIONS_PER_CLIENT: usize = 64;
+
+    /// Connections of all others, if the process may open enough files. They do not
+    /// take places from those who have proven it.
+    pub const MAX_UNPROVEN_CONNECTIONS: usize = 4096;
+
+    /// How long a connection lasts without a certificate that counts here, and how
+    /// long the head of a request may take in any case.
+    pub const PROOF_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// How long the body of a request may take.
+    pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Enough for the head of a usual request. Limits what a client can make the
+    /// service keep in memory.
+    pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+
     /// Listen on an address, given as `port` or `address:port`. A port alone means
     /// all interfaces.
     pub fn bind(port: Port, address: &str, access: Access) -> io::Result<Self> {
@@ -246,10 +269,6 @@ impl Service {
 }
 
 type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
-
-/// Enough for the head of a usual request. Limits what a client can make the
-/// service keep in memory.
-const READ_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Serve one connection.
 async fn converse(
@@ -343,7 +362,7 @@ async fn answer(
     http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.unproven)
-        .max_buf_size(READ_BUFFER_BYTES)
+        .max_buf_size(Service::MAX_HEAD_BYTES)
         .serve_connection(TokioIo::new(stream), service)
         .await?;
     Ok(())

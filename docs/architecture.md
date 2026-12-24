@@ -926,7 +926,7 @@ one without TLS and only exists if somebody asks for it. `HealthPort` in
 `netanvil-serve` gets nothing but a function that says yes or no, so nobody can add
 anything to it: it answers `GET /health` with 200 or 503, and everything else with
 404. It has limits of its own: 16 connections, of which a random one is closed for a
-new one, with 2 seconds and 4 KB each. The answer is no if only a restart would help.
+new one, with 2 seconds and 4 KiB each. The answer is no if only a restart would help.
 That is the case for an agent with threads of earlier tests that do not end, as it
 takes no other test. It is not the case for an agent that is busy, nor for a leader
 as long as that can answer.
@@ -958,9 +958,9 @@ the service only sees its certificate, and all its users can do the same.
 |------|-------|
 | Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, whoever controls everything there, which is a leader at an agent and an operator at a leader or test, takes the place of somebody who does not. Any other client gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
-| Head of a request | 16 KB |
+| Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
-| Body | Not read before authentication; then 64 MB within 60 seconds. Never read from clients that can only read something |
+| Body | Not read before authentication; then 64 MiB within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per

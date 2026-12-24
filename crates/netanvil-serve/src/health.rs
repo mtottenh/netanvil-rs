@@ -11,14 +11,6 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::limits::{Connections, Limits};
 use crate::server::hang_up;
 
-/// How long somebody may take to ask and to get the answer.
-const PATIENCE: Duration = Duration::from_secs(2);
-
-/// Longest head of a request.
-const MAX_HEAD_BYTES: u64 = 4096;
-
-const CONNECTIONS: usize = 16;
-
 /// Tells everybody whether a restart of the service would help, and nothing else:
 /// Kubernetes and load balancers have no certificate. The answer to `GET /health`
 /// is `ok`, or `failed` with status 503. To all else it is an empty 404.
@@ -27,7 +19,16 @@ const CONNECTIONS: usize = 16;
 /// can end up here.
 pub struct HealthPort(std::net::TcpListener);
 
+/// The documentation gives all of these limits, and is tested with them.
 impl HealthPort {
+    pub const MAX_CONNECTIONS: usize = 16;
+
+    /// How long somebody may take to ask and to get the answer.
+    pub const TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Longest head of a request.
+    pub const MAX_HEAD_BYTES: u64 = 4096;
+
     /// Everybody who can reach the address can use this.
     pub fn bind(address: SocketAddr) -> io::Result<Self> {
         let listener = std::net::TcpListener::bind(address)?;
@@ -50,7 +51,7 @@ impl HealthPort {
         // These do not count towards those of the service.
         let connections = Connections::default();
         let limits = Limits {
-            unproven_connections: CONNECTIONS,
+            unproven_connections: Self::MAX_CONNECTIONS,
             ..Limits::default()
         };
         loop {
@@ -67,7 +68,7 @@ impl HealthPort {
             tokio::spawn(async move {
                 let answered = answer(stream, &*is_healthy);
                 tokio::select! {
-                    _ = tokio::time::timeout(PATIENCE, answered) => {}
+                    _ = tokio::time::timeout(Self::TIMEOUT, answered) => {}
                     _ = slot.lost() => {}
                 }
             });
@@ -79,7 +80,7 @@ impl HealthPort {
 
 /// Answer one request. Only its first line counts.
 async fn answer(mut stream: TcpStream, is_healthy: impl Fn() -> bool) -> io::Result<()> {
-    let mut lines = BufReader::new((&mut stream).take(MAX_HEAD_BYTES));
+    let mut lines = BufReader::new((&mut stream).take(HealthPort::MAX_HEAD_BYTES));
     let mut request = Vec::new();
     lines.read_until(b'\n', &mut request).await?;
     let mut line = Vec::new();

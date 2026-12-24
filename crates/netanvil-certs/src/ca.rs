@@ -22,10 +22,6 @@ use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
 use crate::tls::{believe, TrustedCa, Validity};
 use crate::{Address, Error, Fingerprint, Lifetime, Login, UserCa};
 
-/// Certificates are valid from a little earlier on, for machines whose clock is
-/// slow.
-const EARLIER: Duration = Duration::from_secs(5 * 60);
-
 /// By when there should be a new list of revoked certificates.
 const LIST_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
@@ -241,7 +237,7 @@ impl Ca {
     /// The first list of revoked certificates, in PEM form. It is empty.
     pub(crate) fn empty_list(&self, now: SystemTime) -> Result<String, Error> {
         let list = CertificateRevocationListParams {
-            this_update: date(now - EARLIER),
+            this_update: date(now - Lifetime::HEAD_START.as_duration()),
             next_update: date(now + LIST_LIFETIME),
             crl_number: SerialNumber::from(1),
             issuing_distribution_point: None,
@@ -364,7 +360,7 @@ fn params(name: &str, from: SystemTime, until: SystemTime) -> Result<Certificate
     // Otherwise it would be made from the key, and be the same in the next
     // certificate for that key.
     params.serial_number = Some(random::<16>()?.to_vec().into());
-    params.not_before = date(from - EARLIER);
+    params.not_before = date(from - Lifetime::HEAD_START.as_duration());
     params.not_after = date(until);
     Ok(params)
 }

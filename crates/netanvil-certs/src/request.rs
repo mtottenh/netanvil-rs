@@ -11,7 +11,7 @@ use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry;
 use x509_parser::prelude::FromDer;
 
-use crate::certificate::{check_addresses, too_many_addresses, MAX_ADDRESSES};
+use crate::certificate::{check_addresses, too_many_addresses};
 use crate::keys::{one, PrivateKey, PublicKey};
 use crate::{files, Address, Error};
 
@@ -25,6 +25,9 @@ pub struct Request {
 }
 
 impl Request {
+    /// More of them could not be checked by the person who signs them.
+    pub const MAX_ADDRESSES: usize = 100;
+
     /// A request for the certificate of this key, in PEM form.
     pub(crate) fn create(key: &PrivateKey, addresses: &[Address]) -> Result<String, String> {
         let mut params = CertificateParams::default();
@@ -97,7 +100,7 @@ impl Request {
                                 continue;
                             }
                             // Now, as it takes long to compare very many.
-                            if addresses.len() == MAX_ADDRESSES {
+                            if addresses.len() == Self::MAX_ADDRESSES {
                                 return Err(too_many_addresses());
                             }
                             addresses.push(address);

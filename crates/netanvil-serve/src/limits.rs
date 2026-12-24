@@ -8,18 +8,14 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::is_loopback;
+use crate::{is_loopback, Service};
 
+/// The usual ones are at [`Service`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
-    /// For clients that have proven who they are.
     pub connections: usize,
-    /// Does not apply to loopback, where a reverse proxy may be.
     pub connections_per_client: usize,
-    /// For all others. They do not take places from those who have proven it.
     pub unproven_connections: usize,
-    /// How long a connection lasts without a certificate that counts here, and how
-    /// long the head of a request may take in any case.
     pub unproven: Duration,
     pub body: Duration,
 }
@@ -27,11 +23,11 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            connections: 256,
-            connections_per_client: 64,
+            connections: Service::MAX_CONNECTIONS,
+            connections_per_client: Service::MAX_CONNECTIONS_PER_CLIENT,
             unproven_connections: unproven_connections(descriptor_limit()),
-            unproven: Duration::from_secs(30),
-            body: Duration::from_secs(60),
+            unproven: Service::PROOF_TIMEOUT,
+            body: Service::BODY_TIMEOUT,
         }
     }
 }
@@ -46,7 +42,7 @@ impl Limits {
 /// The more there are, the longer each one lasts while somebody opens new ones.
 /// But the descriptors are also needed for the connections to the target.
 fn unproven_connections(descriptors: u64) -> usize {
-    (descriptors / 4).clamp(1, 4096) as usize
+    (descriptors / 4).clamp(1, Service::MAX_UNPROVEN_CONNECTIONS as u64) as usize
 }
 
 fn descriptor_limit() -> u64 {

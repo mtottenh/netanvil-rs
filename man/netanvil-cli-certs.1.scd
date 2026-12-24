@@ -66,8 +66,8 @@ another service can pose as this service at its address, but cannot use any othe
 *request* [_ADDRESS_...]
 	Make a key for this machine, and a request for its certificate. An agent
 	or a server needs all names and IP addresses by which others reach it,
-	without a port. A name can begin with _\*._ for all names with one more
-	part. Clients have no address.
+	without a port, and at most 100 of them. A name can begin with _\*._ for all
+	names with one more part. Clients have no address.
 	If there is a key or a certificate of this kind already, they stay in use
 	until *install* replaces them. So an agent can get a certificate with other
 	addresses while it runs. A second request of the same kind is refused as long
@@ -165,8 +165,8 @@ there before. No other command changes a file that exists.
 - *metrics*: at most 30 days, which is also the default
 
 A certificate never outlives its CA. Those made with *init* are valid for 1825
-days (5 years). Certificates begin five minutes in the past, for machines whose
-clocks are a little slow.
+days (5 years). Certificates begin 5 minutes in the past, for machines whose clocks
+are a little slow.
 
 There is no way to take a certificate back before it ends. The CA has a list for
 that, _crl.pem_, but it is empty, and no service reads it. Use *--for* to give

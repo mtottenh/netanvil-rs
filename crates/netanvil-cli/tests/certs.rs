@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use clients::https;
-use netanvil_certs::{Ca, Files, Lifetime, Places, Scope};
+use netanvil_certs::{Ca, Files, Places, Scope};
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 
@@ -925,9 +925,6 @@ fn prometheus_can_read_metrics_as_in_its_example() {
     let example = include_str!("../../../examples/prometheus.yml");
     let value = |key| values(example, key)[..].first().copied().unwrap();
     let there = |text: &str| with(text, &[("/etc/prometheus/netanvil", "certs")]);
-    let lifetime = Lifetime::longest(Kind::Metrics);
-    let until = format!("# certificate. That is {lifetime} later:\n");
-    assert!(example.contains(&until), "{until}");
     let [admin, user] = [User::new(), User::new()];
     // The services are on this machine.
     admin.succeed("init --certs cluster");

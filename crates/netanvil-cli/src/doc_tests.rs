@@ -30,8 +30,9 @@ use std::path::{Path, PathBuf};
 use clap::{CommandFactory, FromArgMatches};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_certs::testing::Machine;
+use netanvil_certs::{Lifetime, Request};
 use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
-use netanvil_serve::{Kind, Permission, Port};
+use netanvil_serve::{HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateConfig, SubmissionPolicy, TestConfig,
     TestSpec, CONTROL_INTERVALS, MAX_DURATION,
@@ -39,6 +40,7 @@ use netanvil_types::{
 
 use super::{Cli, Commands};
 use crate::access::Certificates;
+use crate::commands::certs::KINDS;
 
 /// Examples that are expected to fail: those that are wrong on purpose, for
 /// instance to show an error, and those that are ahead of the program. Each has
@@ -1622,6 +1624,112 @@ fn row(file: &str, cell: &str) -> String {
         .into()
 }
 
+/// A file, a part of it, and what that has to say.
+type Place = (&'static str, String, Vec<String>);
+
+fn limits_of_services() -> Vec<Place> {
+    let architecture = "docs/architecture.md";
+    let (connections, of_one) = (
+        Service::MAX_CONNECTIONS,
+        Service::MAX_CONNECTIONS_PER_CLIENT,
+    );
+    let unproven = Service::MAX_UNPROVEN_CONNECTIONS;
+    let (head, body) = (Service::MAX_HEAD_BYTES / 1024, MAX_BODY_BYTES / 1024 / 1024);
+    let (proof, for_body) = (
+        Service::PROOF_TIMEOUT.as_secs(),
+        Service::BODY_TIMEOUT.as_secs(),
+    );
+    let mut places: Vec<Place> = [
+        (
+            "| Connections of clients that have proven",
+            format!("| {connections}, and {of_one} from one address "),
+        ),
+        ("| Other connections |", format!("but at most {unproven}, ")),
+        ("| Head of a request |", format!("| {head} KiB |")),
+        (
+            "| Time for a TLS handshake",
+            format!("| {proof} seconds in total |"),
+        ),
+        (
+            "| Body |",
+            format!("then {body} MiB within {for_body} seconds."),
+        ),
+    ]
+    .map(|(cell, limit)| (architecture, row(architecture, cell), vec![limit]))
+    .into();
+    let probes = format!(
+        "{} connections, of which a random one is closed for a new one, with {} seconds and {} KiB \
+         each.",
+        HealthPort::MAX_CONNECTIONS,
+        HealthPort::TIMEOUT.as_secs(),
+        HealthPort::MAX_HEAD_BYTES / 1024
+    );
+    places.extend(
+        [
+            ("**Health.**", probes),
+            (
+                "So connections that somebody opens",
+                format!("With {unproven} places"),
+            ),
+            (
+                "The endpoints of a leader daemon",
+                format!("A body above {body} MiB is refused"),
+            ),
+        ]
+        .map(|(start, limit)| (architecture, paragraph(architecture, start), vec![limit])),
+    );
+
+    // The manual page has the settings for probes that are in the example.
+    let example = read("examples/kubernetes.yaml");
+    let settings = example.lines().map(str::trim).filter(|line| {
+        let names = ["timeoutSeconds:", "periodSeconds:", "failureThreshold:"];
+        names.iter().any(|name| line.starts_with(name))
+    });
+    let settings: Vec<_> = settings.map(|setting| format!("_{setting}_")).collect();
+    assert_eq!(settings.len(), 6, "{settings:?}");
+    let agent = "man/netanvil-cli-agent.1.scd";
+    places.push((agent, section(agent, "# HEALTH OPTIONS"), settings));
+    places
+}
+
+fn limits_of_certificates() -> Vec<Place> {
+    let page = "man/netanvil-cli-certs.1.scd";
+    let longest = Lifetime::longest;
+    let mut lifetimes: Vec<_> = KINDS
+        .map(|kind| format!("- *{kind}*: at most {}, ", longest(kind)))
+        .into();
+    lifetimes.extend([
+        format!("are valid for {} ", Lifetime::CA),
+        format!("begin {} in the past", Lifetime::HEAD_START),
+    ]);
+    // A sentence goes on in the next line of a comment.
+    let comments = |file: &str| read(file).replace("\n# ", " ");
+    let (prometheus, readme) = ("examples/prometheus.yml", "README.md");
+    vec![
+        (page, section(page, "# LIFETIMES"), lifetimes),
+        (
+            page,
+            entry(&read(page), "request"),
+            vec![format!("at most {} of them", Request::MAX_ADDRESSES)],
+        ),
+        (
+            page,
+            entry(&read(page), "--name"),
+            vec![format!("in up to {} characters", Name::MAX_LENGTH)],
+        ),
+        (
+            readme,
+            paragraph(readme, "The output of each command says how to go on"),
+            vec![format!("that of a leader after {},", longest(Kind::Leader))],
+        ),
+        (
+            prometheus,
+            comments(prometheus),
+            vec![format!("That is {} later:", longest(Kind::Metrics))],
+        ),
+    ]
+}
+
 /// Where the documentation gives a limit in words, it is that of the program.
 #[test]
 fn limits_in_the_documentation_are_those_of_the_program() {
@@ -1716,6 +1824,8 @@ fn limits_in_the_documentation_are_those_of_the_program() {
             vec![format!("_{agent_load}s_, _{agent_call}s_")],
         ),
     ];
+    places.extend(limits_of_services());
+    places.extend(limits_of_certificates());
     for page in [
         "man/netanvil-cli-test.1.scd",
         "man/netanvil-cli-leader.1.scd",

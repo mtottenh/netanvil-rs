@@ -89,8 +89,7 @@ impl RequestGenerator for ResponseCapturingGenerator {
         Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: self.targets.first().cloned().unwrap_or_default(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         })
     }
 
@@ -122,8 +121,7 @@ impl RequestGenerator for NoResponseGenerator {
         Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://localhost".into(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         })
     }
 
@@ -178,8 +176,7 @@ fn response_callbacks_receive_statuses() {
             Ok(HttpRequestSpec {
                 method: http::Method::GET,
                 url: "http://localhost".into(),
-                headers: vec![],
-                body: None,
+                ..Default::default()
             })
         }
 

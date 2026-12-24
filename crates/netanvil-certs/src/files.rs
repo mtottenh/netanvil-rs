@@ -1,14 +1,14 @@
 //! Reading and writing the files that decide who can do what.
 //!
-//! A file is there completely or not at all, and only [`replace`] touches one that
-//! exists. What others could have read or changed is not used.
+//! A file is there completely or not at all, and only [`replace`] and `change` touch
+//! one that exists. What others could have read or changed is not used.
 
 use std::ffi::CString;
 use std::fs::{DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::Error;
@@ -16,7 +16,13 @@ use crate::Error;
 /// None of these files is nearly as large.
 const MAX_BYTES: u64 = 1024 * 1024;
 
+/// How many symbolic links are followed one after the other. As many as by Linux.
+const MAX_LINKS: usize = 40;
+
 const FOR_ITS_OWNER: u32 = 0o600;
+/// For what is no secret. A service can get its key by way of a group, and needs its
+/// certificate as well.
+const PUBLIC: u32 = 0o644;
 const DIR_FOR_ITS_OWNER: u32 = 0o700;
 
 /// Begins the names of what is not complete yet.
@@ -97,7 +103,11 @@ impl Rule {
 }
 
 /// The content of a key, or of something that says whom we trust.
+///
+/// It can be behind symbolic links. [`check_dir`] is for the directory of the first
+/// name, which also matters if the file is missing.
 pub fn read(path: &Path, rule: Rule) -> Result<Vec<u8>, Error> {
+    check_links(path)?;
     let file = OpenOptions::new()
         .read(true)
         // A pipe would let us wait for somebody who writes into it.
@@ -124,6 +134,25 @@ fn read_all(file: File, path: &Path) -> Result<Vec<u8>, Error> {
         true => Err(Error::file(path)("it is too large".into())),
         false => Ok(content),
     }
+}
+
+/// Whether nobody else decides where a symbolic link leads in the end. Whoever can
+/// replace its target can also put another link there, so the directory of each one
+/// counts.
+fn check_links(path: &Path) -> Result<(), Error> {
+    let mut place = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let target = match place.read_link() {
+            Ok(target) => target,
+            // It is something else.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(()),
+            Err(e) => return Err(Error::io(path)(e)),
+        };
+        place = above(&place).join(target);
+        check_dir(above(&place))
+            .map_err(|e| Error::file(path)(format!("this is a link to another directory. {e}")))?;
+    }
+    Err(Error::io(path)(io::Error::from_raw_os_error(libc::ELOOP)))
 }
 
 /// Whether nobody else decides which files are in a directory.
@@ -165,7 +194,33 @@ pub(crate) fn is_missing(error: &io::Error) -> bool {
 
 /// Write a new file for this user only, whatever the umask is.
 pub(crate) fn create(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error> {
-    let file = unfinished_file(path, content.as_ref())?;
+    let file = unfinished_file(path, content.as_ref(), FOR_ITS_OWNER)?;
+    publish_new(file, path)
+}
+
+/// Write a new key for this user only, or for the same group as the one in `old` if
+/// that is allowed: see [`Rule::Secret`].
+pub(crate) fn create_key_like(
+    old: &Path,
+    path: &Path,
+    content: impl AsRef<[u8]>,
+) -> Result<(), Error> {
+    let old = old.metadata().map_err(Error::io(old))?;
+    let file = unfinished_file(path, content.as_ref(), FOR_ITS_OWNER)?;
+    let new = file.as_file().metadata().map_err(Error::io(path))?;
+    let is_for_a_group = old.mode() & 0o040 != 0;
+    if is_for_a_group && old.uid() == new.uid() && Rule::Secret.check_metadata(&old).is_ok() {
+        fchown(file.as_file(), None, Some(old.gid()))
+            .and_then(|()| {
+                let mode = Permissions::from_mode(old.mode() & 0o777);
+                file.as_file().set_permissions(mode)
+            })
+            .map_err(Error::io(path))?;
+    }
+    publish_new(file, path)
+}
+
+fn publish_new(file: tempfile::NamedTempFile, path: &Path) -> Result<(), Error> {
     let created = file.persist_noclobber(path);
     created.map_err(|e| Error::io(path)(e.error))?;
     sync_dir(above(path))
@@ -174,9 +229,42 @@ pub(crate) fn create(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error
 /// Write a file for this user only, whether it exists already or not. Whoever
 /// reads it at the same time gets all of the old content or all of the new one.
 pub fn replace(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error> {
-    let file = unfinished_file(path, content.as_ref())?;
+    let file = unfinished_file(path, content.as_ref(), FOR_ITS_OWNER)?;
     file.persist(path).map_err(|e| Error::io(path)(e.error))?;
     sync_dir(above(path))
+}
+
+/// One step of a change that concerns several files.
+pub(crate) enum Step {
+    /// Write a file, whether it exists already or not. Everybody can read it.
+    Public(PathBuf, Vec<u8>),
+    /// The same for this user only.
+    Secret(PathBuf, Vec<u8>),
+    /// Give a file another name. What had it before is gone.
+    Rename { from: PathBuf, to: PathBuf },
+}
+
+/// Do all of this, one after the other. The first step only begins when everything is
+/// written. But if this process is killed, only some of them may be done.
+pub(crate) fn change(steps: &[Step]) -> Result<(), Error> {
+    let ready = steps.iter().map(|step| {
+        Ok(match step {
+            Step::Public(path, content) => (path, Ok(unfinished_file(path, content, PUBLIC)?)),
+            Step::Secret(path, content) => {
+                (path, Ok(unfinished_file(path, content, FOR_ITS_OWNER)?))
+            }
+            Step::Rename { from, to } => (to, Err(from)),
+        })
+    });
+    for (path, new) in ready.collect::<Result<Vec<_>, Error>>()? {
+        match new {
+            Ok(file) => file.persist(path).map(drop).map_err(|e| e.error),
+            Err(from) => std::fs::rename(from, path),
+        }
+        .map_err(Error::io(path))?;
+        sync_dir(above(path))?;
+    }
+    Ok(())
 }
 
 /// Wait until nobody else changes a file, and let others wait until the result is
@@ -191,13 +279,22 @@ pub fn lock(path: &Path) -> Result<File, Error> {
         .truncate(false)
         .mode(FOR_ITS_OWNER)
         .open(&path)
+        // The umask can have taken something from that.
+        .and_then(|lock| {
+            lock.set_permissions(Permissions::from_mode(FOR_ITS_OWNER))?;
+            Ok(lock)
+        })
         .map_err(Error::io(&path))?;
     lock.lock().map_err(Error::io(&path))?;
     Ok(lock)
 }
 
 /// A file that is deleted again unless it gets the name for which it was made.
-fn unfinished_file(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
+fn unfinished_file(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+) -> Result<tempfile::NamedTempFile, Error> {
     if content.len() as u64 > MAX_BYTES {
         // Nobody could read it again.
         return Err(Error::file(path)("it would be too large".into()));
@@ -208,7 +305,7 @@ fn unfinished_file(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFil
         .tempfile_in(above(path))
         .map_err(&error)?;
     file.as_file()
-        .set_permissions(Permissions::from_mode(FOR_ITS_OWNER))
+        .set_permissions(Permissions::from_mode(mode))
         .and_then(|()| file.write_all(content))
         .and_then(|()| file.as_file().sync_all())
         .map_err(&error)?;
@@ -288,6 +385,23 @@ pub(crate) fn remove(path: &Path) {
 pub(crate) fn sync_dir(path: &Path) -> Result<(), Error> {
     let synced = File::open(path).and_then(|dir| dir.sync_all());
     synced.map_err(Error::io(path))
+}
+
+/// A path as a shell understands it.
+pub fn quoted(path: &Path) -> String {
+    let path = path.display().to_string();
+    let is_plain = |c: char| c.is_alphanumeric() || "/._-+:,@%".contains(c);
+    match !path.is_empty() && path.chars().all(is_plain) {
+        true => path,
+        false => format!("'{}'", path.replace('\'', r"'\''")),
+    }
+}
+
+/// Where the last content of a file is kept.
+pub(crate) fn old(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    name.into()
 }
 
 /// The directory in which something is.
@@ -546,6 +660,85 @@ mod tests {
         publish_all(&new, &wanted).unwrap();
         for path in [&wanted[0].join("inside"), &wanted[1], &wanted[2]] {
             assert_eq!(std::fs::read(path).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn a_shell_gets_the_same_path_back() {
+        for (path, expected) in [
+            ("/etc/netanvil/ca.crt", "/etc/netanvil/ca.crt"),
+            ("certs", "certs"),
+            ("my certs", "'my certs'"),
+            ("~/certs", "'~/certs'"),
+            ("$HOME", "'$HOME'"),
+            ("it's", r"'it'\''s'"),
+        ] {
+            assert_eq!(quoted(Path::new(path)), expected);
+        }
+    }
+
+    #[test]
+    fn a_change_begins_when_all_of_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["public", "secret", "from", "to"] {
+            create(&path(name), format!("old {name}")).unwrap();
+        }
+        let steps = |last: usize| {
+            [
+                Step::Public(path("public"), b"new public".into()),
+                Step::Rename {
+                    from: path("from"),
+                    to: path("to"),
+                },
+                Step::Secret(path("secret"), vec![b'x'; last]),
+            ]
+        };
+        let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
+        change(&steps(MAX_BYTES as usize + 1)).unwrap_err();
+        for name in ["public", "secret", "from", "to"] {
+            assert_eq!(read(name), format!("old {name}"));
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+
+        change(&steps(1)).unwrap();
+        let found = ["public", "secret", "to"].map(read);
+        assert_eq!(found, ["new public", "x", "old from"]);
+        assert!(!path("from").exists());
+        let mode = |name| path(name).metadata().unwrap().mode() & 0o7777;
+        assert_eq!((mode("public"), mode("secret")), (PUBLIC, FOR_ITS_OWNER));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// Only root can give a key to a group.
+    #[test]
+    fn a_key_is_for_the_same_group_as_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let [old, new] = ["old", "new"].map(|name| dir.path().join(name));
+        create(&old, "old").unwrap();
+        let is_root = old.metadata().unwrap().uid() == 0;
+        let group = is_root.then_some(12345);
+        std::os::unix::fs::chown(&old, None, group).unwrap();
+        for (mode, for_the_group) in [
+            (0o640, true),
+            (0o440, true),
+            (0o600, false),
+            (0o400, false),
+            // Others could read these.
+            (0o644, false),
+            (0o660, false),
+        ] {
+            std::fs::set_permissions(&old, Permissions::from_mode(mode)).unwrap();
+            create_key_like(&old, &new, "new").unwrap();
+            let found = new.metadata().unwrap();
+            let expected = match for_the_group && is_root {
+                true => (mode, 12345),
+                false => (FOR_ITS_OWNER, found.gid()),
+            };
+            assert_eq!((found.mode() & 0o7777, found.gid()), expected, "{mode:o}");
+            assert_eq!(found.gid() == 12345, for_the_group && is_root, "{mode:o}");
+            assert_eq!(read(&new, Rule::Secret).unwrap(), b"new");
+            std::fs::remove_file(&new).unwrap();
         }
     }
 

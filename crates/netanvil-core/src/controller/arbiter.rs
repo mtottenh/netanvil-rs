@@ -47,6 +47,9 @@ const ESCALATING: f64 = 2.0;
 const ESCALATING_WINDOWS: u32 = 2;
 /// Part of the requests of a window that must have completed for the rate to grow.
 const MIN_COMPLETED: f64 = 0.5;
+/// By which factor an earlier rate has to exceed the present one for its metrics
+/// to say nothing about it.
+const CLEARLY_HIGHER: f64 = 1.05;
 
 pub struct ArbiterConfig {
     pub constraints: Vec<Box<dyn Constraint>>,
@@ -81,6 +84,8 @@ struct Backoff {
     escalated: bool,
     /// The known-good floor reduced this cut.
     floored: bool,
+    /// Somebody lowered the rate; no constraint asked for it.
+    commanded: bool,
 }
 
 /// A cut that rate-of-change limits spread over several ticks.
@@ -106,6 +111,8 @@ pub struct Arbiter {
     last_tick: Instant,
     last_increase: Option<Instant>,
     history: RateHistory,
+    /// The rate that is applied instead of `rate` during a hold.
+    held: Option<f64>,
     /// Latest measured p99, as an estimate of how long requests take.
     latency: Duration,
     cooldown_until: Instant,
@@ -167,6 +174,7 @@ impl Arbiter {
             last_tick: now,
             last_increase: None,
             history: RateHistory::default(),
+            held: None,
             latency: Duration::ZERO,
             cooldown_until: now,
             backoff: None,
@@ -267,6 +275,45 @@ impl Arbiter {
         true
     }
 
+    /// Whether the metrics may still show the rate before it was lowered by a
+    /// command.
+    fn awaits_command(&self, slot: usize, now: Instant) -> bool {
+        self.backoff.as_ref().is_some_and(|b| {
+            b.commanded && now.duration_since(b.waiting_since[slot]) < self.delay_for(slot)
+        })
+    }
+
+    /// Wait for the effect of a command that has lowered the rate, as after a
+    /// cut. Otherwise the new rate gets a cut for what the old one has caused.
+    ///
+    /// The wait starts when a clearly higher rate was last applied. So commands
+    /// that hardly change the rate do not put off a cut again and again.
+    fn wait_for_command(&mut self) {
+        let Some(since) = self.history.last_above(self.rate * CLEARLY_HIGHER) else {
+            return;
+        };
+        let slots = self.constraints.len() + 1;
+        let mut waiting_since = vec![since; slots];
+        if let Some(backoff) = &self.backoff {
+            if backoff.waiting_since.iter().all(|at| *at >= since) {
+                return;
+            }
+            for (at, old) in waiting_since.iter_mut().zip(&backoff.waiting_since) {
+                *at = since.max(*old);
+            }
+        }
+        self.backoff = Some(Backoff {
+            waiting_since,
+            peak: vec![0.0; slots],
+            level: EXTREME_SEVERITY,
+            worse: vec![0; slots],
+            // How bad it gets meanwhile says nothing about the new rate.
+            escalated: true,
+            floored: false,
+            commanded: true,
+        });
+    }
+
     /// Where a cut by `slot` leads, after the known-good floor.
     fn cut_target(&mut self, slot: usize, factor: f64, severity: f64) -> (f64, bool) {
         let target = self.rate * factor;
@@ -321,6 +368,7 @@ impl Arbiter {
             worse: vec![0; severities.len()],
             escalated,
             floored,
+            commanded: false,
         });
         self.backoff_count += 1;
         if self.episode.is_none() {
@@ -396,6 +444,12 @@ impl Arbiter {
                 }
             })
             .collect();
+
+        for slot in 0..self.constraints.len() {
+            if self.awaits_command(slot, now) {
+                self.constraints[slot].disregard();
+            }
+        }
 
         let stalled = self.is_stalled(summary);
         if !stalled {
@@ -508,6 +562,11 @@ impl Arbiter {
                 RateRequest::Hold => self.rate,
                 RateRequest::Cut(factor) => consider_cut(self, slot, factor),
                 RateRequest::Track(target) if target >= grown => continue,
+                RateRequest::Track(target)
+                    if target < self.rate && self.awaits_command(slot, now) =>
+                {
+                    self.rate
+                }
                 RateRequest::Track(target) => target,
             };
             desired[slot] = Some(wanted);
@@ -659,16 +718,23 @@ impl Arbiter {
         }
         let now = self.clock.now();
         tracing::info!(previous = self.rate, rate, "rate moved into the new bounds");
-        self.history.record(now, self.rate);
+        self.history.record(now, self.held.unwrap_or(self.rate));
         // The present window says little about either of the rates.
         self.known_good.restart_streak();
         for c in &mut self.constraints {
             c.settle(self.rate, rate);
         }
-        if rate > self.rate {
+        let lowered = rate < self.rate;
+        self.rate = rate;
+        if lowered {
+            // A cut that is still under way may lead further down.
+            if self.descent.as_ref().is_some_and(|d| d.target >= rate) {
+                self.descent = None;
+            }
+            self.wait_for_command();
+        } else {
             self.last_increase = Some(now);
         }
-        self.rate = rate;
     }
 
     fn cooldown_remaining(&self, now: Instant) -> f64 {
@@ -698,7 +764,9 @@ impl RateController for Arbiter {
         self.rate
     }
 
-    fn pause(&mut self) {
+    fn pause(&mut self, rps: f64) {
+        let applied = self.held.replace(rps).unwrap_or(self.rate);
+        self.history.record(self.clock.now(), applied);
         for c in &mut self.constraints {
             c.on_pause();
         }
@@ -714,6 +782,11 @@ impl RateController for Arbiter {
         self.episode = None;
         self.stalled_since = None;
         self.culprit = None;
+        if let Some(held) = self.held.take() {
+            // The rate may have been held for less than a window.
+            self.history.record(now, held);
+            self.wait_for_command();
+        }
         self.history.clear();
         self.cooldown_until = now;
         self.cut_severity.fill(0.0);

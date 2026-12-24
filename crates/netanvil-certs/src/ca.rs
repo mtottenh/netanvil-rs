@@ -2,8 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use netanvil_serve::{Kind, Mark, Usage};
 use rcgen::{
@@ -11,22 +10,17 @@ use rcgen::{
     DistinguishedName, DnType, DnValue, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
     KeyUsagePurpose, NameConstraints, SanType, SerialNumber,
 };
-use rustls::client::danger::ServerCertVerifier;
-use rustls::client::WebPkiServerVerifier;
-use rustls::pki_types::{CertificateDer, UnixTime};
-use rustls::server::WebPkiClientVerifier;
-use rustls::RootCertStore;
+use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use x509_parser::der_parser::oid;
-use x509_parser::prelude::{AlgorithmIdentifier, FromDer, X509Certificate, X509Error};
+use x509_parser::prelude::{
+    AlgorithmIdentifier, FromDer, ParsedExtension, X509Certificate, X509Error,
+};
 
-use crate::certificate::{check_addresses, utc, Details, Draft};
+use crate::certificate::{check_addresses, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
-use crate::{Address, Error, Lifetime, Login, UserCa};
-
-/// Certificates are valid from a little earlier on, for machines whose clock is
-/// slow.
-const EARLIER: Duration = Duration::from_secs(5 * 60);
+use crate::tls::{believe, TrustedCa, Validity};
+use crate::{Address, Error, Fingerprint, Lifetime, Login, UserCa};
 
 /// By when there should be a new list of revoked certificates.
 const LIST_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -121,6 +115,11 @@ impl Ca {
         &self.certificate
     }
 
+    /// Of its certificate. Whoever is to trust the CA can compare it.
+    pub fn fingerprint(&self) -> Fingerprint {
+        Fingerprint::of(&self.certificate)
+    }
+
     pub(crate) fn certificate_pem(&self) -> String {
         to_pem("CERTIFICATE", &self.certificate)
     }
@@ -187,15 +186,14 @@ impl Ca {
             until,
         } = wanted;
         // `webpki` does not look at the dates of a CA that it trusts.
-        let from: SystemTime = self.issuer.params().not_before.into();
-        if now < from || self.until() <= now {
-            return Err(Error::Refused(format!(
-                "the CA is valid from {} until {}, but here it is {}",
-                utc(from),
-                utc(self.until()),
-                utc(now)
-            )));
-        }
+        let remedy = match self.is_for_this_machine() {
+            true => "make a new one in another directory: netanvil-cli certs init --certs DIR",
+            false => {
+                "make a new one in another directory, and with it certificates for all machines: \
+                 netanvil-cli certs init --cluster --certs DIR"
+            }
+        };
+        Validity::of(&self.certificate)?.check("the CA", now, remedy)?;
         // It would be of no use afterwards.
         let until = self.until().min(until);
 
@@ -226,60 +224,20 @@ impl Ca {
         if says != (&mark, &login, addresses) {
             return Err(Error::Refused("the certificate says something else".into()));
         }
-        self.verify(certificate.der(), &details, now)?;
+        // As those who trust this CA will do it.
+        let cas = [TrustedCa::read(self.certificate.clone())?];
+        believe(&cas, &[certificate.der().clone()], &details, now)
+            .map_err(|e| format!("the CA cannot sign this certificate: {e}"))?;
         Ok(Draft {
             pem: certificate.pem(),
             details,
         })
     }
 
-    /// Whether those who trust this CA accept a certificate, as they will do it.
-    fn verify(
-        &self,
-        certificate: &CertificateDer,
-        details: &Details,
-        now: SystemTime,
-    ) -> Result<(), String> {
-        let refused = |e: rustls::Error| format!("the CA cannot sign this certificate: {e}");
-        let now = now
-            .duration_since(UNIX_EPOCH)
-            .map(UnixTime::since_unix_epoch)
-            .map_err(|_| "the clock of this machine is wrong")?;
-        let mut roots = RootCertStore::empty();
-        roots.add(self.certificate.clone()).map_err(refused)?;
-        let roots = Arc::new(roots);
-        #[allow(
-            deprecated,
-            reason = "it lacks a way to exchange keys, which is not done here"
-        )]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        match details.mark.kind.usage() {
-            Usage::Server => {
-                let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider)
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                for address in &details.addresses {
-                    let name = address.as_server_name();
-                    verifier
-                        .verify_server_cert(certificate, &[], &name, &[], now)
-                        .map_err(refused)?;
-                }
-            }
-            Usage::Client => {
-                WebPkiClientVerifier::builder_with_provider(roots, provider)
-                    .build()
-                    .map_err(|e| e.to_string())?
-                    .verify_client_cert(certificate, &[], now)
-                    .map_err(refused)?;
-            }
-        }
-        Ok(())
-    }
-
     /// The first list of revoked certificates, in PEM form. It is empty.
     pub(crate) fn empty_list(&self, now: SystemTime) -> Result<String, Error> {
         let list = CertificateRevocationListParams {
-            this_update: date(now - EARLIER),
+            this_update: date(now - Lifetime::HEAD_START.as_duration()),
             next_update: date(now + LIST_LIFETIME),
             crl_number: SerialNumber::from(1),
             issuing_distribution_point: None,
@@ -336,11 +294,12 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
     let by_another_key = match ca.verify_signature(None) {
         Ok(()) => false,
         Err(X509Error::SignatureVerificationError) => true,
-        // It cannot be checked here. But a key only makes signatures of its type.
+        // It cannot be checked here. But a key only makes signatures of its type, and
+        // the certificate can say which key it was.
         Err(_) => {
             let used = type_of_key(&ca.signature_algorithm);
             let own = type_of_key(&ca.public_key().algorithm);
-            used.zip(own).is_some_and(|(used, own)| used != own)
+            used.zip(own).is_some_and(|(used, own)| used != own) || names_another_key(&ca)
         }
     };
     if ca.issuer().as_raw() != ca.subject().as_raw() || by_another_key {
@@ -367,6 +326,19 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
     Ok(())
 }
 
+/// Whether a certificate says that it was signed with another key than its own.
+fn names_another_key(ca: &X509Certificate) -> bool {
+    let (mut own, mut used) = (None, None);
+    for extension in ca.extensions() {
+        match extension.parsed_extension() {
+            ParsedExtension::SubjectKeyIdentifier(id) => own = Some(id),
+            ParsedExtension::AuthorityKeyIdentifier(id) => used = id.key_identifier.as_ref(),
+            _ => {}
+        }
+    }
+    used.is_some() && used != own
+}
+
 /// RSA, an elliptic curve or Ed25519, whatever is done with such a key. The numbers
 /// of the algorithms begin with that of the type.
 fn type_of_key(algorithm: &AlgorithmIdentifier) -> Option<usize> {
@@ -388,7 +360,7 @@ fn params(name: &str, from: SystemTime, until: SystemTime) -> Result<Certificate
     // Otherwise it would be made from the key, and be the same in the next
     // certificate for that key.
     params.serial_number = Some(random::<16>()?.to_vec().into());
-    params.not_before = date(from - EARLIER);
+    params.not_before = date(from - Lifetime::HEAD_START.as_duration());
     params.not_after = date(until);
     Ok(params)
 }

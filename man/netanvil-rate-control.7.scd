@@ -229,6 +229,9 @@ react more slowly. Only if a metric is twice as bad as what the first cut was ma
 for, for two windows in a row, the second cut comes earlier. That is also the case
 if smoothing still hid at the first cut how bad the metric was.
 
+If somebody lowers the rate with a lower maximum, or with a hold that is released
+soon after, the controller waits as long before it judges the new rate.
+
 A limit given as _threshold_from_baseline_ needs a warmup and a latency metric.
 If the warmup yields too few samples, the rate is held until there are enough.
 Only latencies measured at the warmup rate count.

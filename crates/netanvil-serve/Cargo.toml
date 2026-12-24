@@ -8,14 +8,12 @@ description = "How the network services of netanvil-rs listen, authenticate and 
 
 [dependencies]
 axum = { workspace = true }
-hostname = "0.4"
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-subtle = "2.6"
 tokio = { workspace = true, features = ["io-util"] }
 tokio-rustls = "0.26"
 tower = { version = "0.5", features = ["util"] }
@@ -25,4 +23,4 @@ x509-parser = "0.16"
 
 [dev-dependencies]
 rcgen = "0.13"
-tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

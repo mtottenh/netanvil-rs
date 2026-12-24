@@ -6,8 +6,13 @@
 //!   [`Mark`](netanvil_serve::Mark). The CA decides about both. From the
 //!   [`Request`] come only the public key and the addresses.
 //! - A [`Lifetime`] can be shortened, but not extended.
-//! - A [`Dir`] has all files of a machine. Nothing in it is ever replaced, and
-//!   what others could have changed is not used.
+//! - A [`Dir`] has all files of a machine. What others could have changed is not used.
+//! - An [`Unsigned`] request needs a certificate. Until that comes, the present one
+//!   stays in use.
+//! - A [`Delivery`] brings a certificate back to its key, and says whom the machine
+//!   is to trust. Only this replaces something, and keeps the old one.
+//! - [`Files`] are what one side of a connection needs. Each side only talks to
+//!   the other if a CA that it trusts has signed that one's certificate.
 //! - A [`UserCa`] signs for those who log in at a leader. It has nothing to do
 //!   with the CA of the cluster.
 //!
@@ -18,9 +23,14 @@ mod ca;
 mod certificate;
 mod dir;
 pub mod files;
+mod install;
 mod keys;
 mod lifetime;
+mod renewal;
 mod request;
+#[cfg(feature = "testing")]
+pub mod testing;
+mod tls;
 mod user_ca;
 
 use std::path::PathBuf;
@@ -29,9 +39,12 @@ pub use address::Address;
 pub use ca::{Ca, Scope};
 pub use certificate::{utc, Details, Draft};
 pub use dir::{Dir, Places};
+pub use install::Delivery;
 pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
+pub use renewal::Unsigned;
 pub use request::Request;
+pub use tls::Files;
 pub use user_ca::{Login, UserCa};
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +57,9 @@ pub enum Error {
     /// Nothing is replaced.
     #[error("{} exists already, so nothing was changed", .0.display())]
     Exists(PathBuf),
+    /// Somebody has begun with this before.
+    #[error("{} still waits for its certificate, so nothing was changed", .0.request.display())]
+    Waiting(Box<Unsigned>),
     /// It is not what it has to be, or others have access to it.
     #[error("{}: {problem}", .path.display())]
     File { path: PathBuf, problem: String },

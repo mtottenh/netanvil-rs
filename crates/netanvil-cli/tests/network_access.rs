@@ -1,36 +1,43 @@
-//! Runs the real binary: where its services listen, and whom they let in.
+//! Runs the real binary: whom its services let in, and what those can make it do.
 
+mod clients;
 mod common;
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use clients::https;
 use common::OutputInTime;
+use netanvil_certs::testing::{machine, Machine};
+use netanvil_certs::Files;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
-use netanvil_serve::Kind;
+use netanvil_serve::{Kind, Usage};
 use netanvil_test_servers::recording;
 use netanvil_types::config::TlsClientConfig;
-use netanvil_types::{EventLogOutput, TestConfig, TlsConfig};
+use netanvil_types::{EventLogOutput, TestConfig};
+use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
-const EXAMPLE: &str = "example-for-control-only";
-const METRICS: &str = "example-for-metrics-only";
-
+/// With the certificates of the running test.
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"));
     command
         .args(args)
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "debug,wasmtime=off,cranelift=off")
-        .env_remove("NETANVIL_AGENT_TOKEN")
-        .env_remove("NETANVIL_API_TOKEN")
-        .env_remove("NETANVIL_METRICS_TOKEN");
+        .env("NETANVIL_CERTS", machine().dir().path());
     command
+}
+
+/// Somebody of this kind, with the certificate of the running test.
+fn client(kind: Kind) -> Client {
+    https(&machine().dir().files(kind))
 }
 
 /// A process that is stopped at the end of the test.
@@ -86,53 +93,26 @@ impl Running {
 }
 
 /// Run a command that has to fail, and return what it says.
-fn failure(args: &[&str]) -> String {
-    let mut process = command(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The log goes there as well, and would fill the pipe.
-    let mut stderr = process.stderr.take().unwrap();
-    let said = std::thread::spawn(move || {
-        let mut said = String::new();
-        stderr.read_to_string(&mut said).unwrap();
-        said
-    });
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = process.try_wait().unwrap() {
-            break status;
-        }
-        if started.elapsed() > Duration::from_secs(30) {
-            process.kill().unwrap();
-            panic!("{args:?} keeps running");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(!status.success(), "{args:?} succeeded");
-    said.join().unwrap()
+fn failure(command: &mut Command) -> String {
+    let output = command.output_in_time().unwrap();
+    assert!(!output.status.success(), "{command:?} succeeded");
+    String::from_utf8(output.stderr).unwrap()
 }
 
-fn client() -> reqwest::blocking::Client {
-    let builder = reqwest::blocking::Client::builder().no_proxy();
-    builder.timeout(Duration::from_secs(30)).build().unwrap()
-}
-
-/// The status of a GET, by way of loopback.
-fn get(addr: &str, path: &str, token: Option<&str>) -> u16 {
+/// By way of loopback.
+fn url(addr: &str, path: &str) -> String {
     let port = addr.rsplit(':').next().unwrap();
-    let mut request = client().get(format!("http://127.0.0.1:{port}{path}"));
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    request.send().unwrap().status().as_u16()
+    format!("https://127.0.0.1:{port}{path}")
 }
 
-fn post(addr: &str, path: &str, token: &str, body: &impl serde::Serialize) -> (u16, Value) {
-    let url = format!("http://{}{path}", addr.replace("0.0.0.0", "127.0.0.1"));
-    let request = client().post(url).bearer_auth(token).json(body);
-    let answer = request.send().unwrap();
+/// The status of a GET.
+fn get(client: &Client, addr: &str, path: &str) -> u16 {
+    let answer = client.get(url(addr, path)).send().unwrap();
+    answer.status().as_u16()
+}
+
+fn post(client: &Client, addr: &str, path: &str, body: &impl serde::Serialize) -> (u16, Value) {
+    let answer = client.post(url(addr, path)).json(body).send().unwrap();
     (answer.status().as_u16(), answer.json().unwrap())
 }
 
@@ -150,6 +130,28 @@ fn daemon<'a>(results: &'a str, listen: &'a str, more: &[&'a str]) -> Vec<&'a st
     args
 }
 
+const AGENT: [&str; 5] = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+
+/// A test of a target that does not answer.
+const LONG_TEST: [&str; 9] = [
+    "test",
+    "--url",
+    "http://127.0.0.1:1/",
+    "--rps",
+    "1",
+    "--duration",
+    "300s",
+    "--cores",
+    "1",
+];
+
+/// The same by way of this agent.
+fn long_test_on(agent: &str) -> Vec<&str> {
+    let mut args = vec!["leader", "--workers", agent];
+    args.extend(&LONG_TEST[1..]);
+    args
+}
+
 fn submission() -> Value {
     json!({
         "targets": ["http://127.0.0.1:1/"],
@@ -158,43 +160,59 @@ fn submission() -> Value {
     })
 }
 
+/// Everything that offers something, for somebody who has not made certificates.
 #[test]
-fn services_without_credentials_are_only_for_this_machine() {
-    let dir = tempfile::tempdir().unwrap();
-    let results = dir.path().to_str().unwrap();
-    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
-    let leader = Running::start(&mut command(&daemon(results, "0", &[])));
-    let target = recording::http();
-    let url = format!("http://{}/", target.addr);
-    let args = [
-        "test",
-        "--url",
-        &url,
-        "--duration",
-        "60s",
-        "--rps",
-        "1",
-        "--cores",
-        "1",
-    ];
-    let test = Running::start(command(&args).args(["--api-port", "0"]));
-    for (service, name, path) in [
-        (&agent, "agent", "/info"),
-        (&leader, "leader API", "/tests"),
-        (&test, "control API", "/status"),
+fn nothing_starts_without_certificates() {
+    let home = tempfile::tempdir().unwrap();
+    let results = home.path().join("results");
+    let agent = AGENT.as_slice();
+    let daemon = daemon(results.to_str().unwrap(), "127.0.0.1:0", &[]);
+    let test = LONG_TEST.as_slice();
+    let leader = long_test_on("127.0.0.1:1");
+    let metrics = ["--metrics-port", "0"].as_slice();
+    for (args, who, request) in [
+        (agent.to_vec(), "the agent", "certs request <name"),
+        (
+            [agent, metrics].concat(),
+            "the agent",
+            "certs request <name",
+        ),
+        (
+            daemon.clone(),
+            "the API of the leader",
+            "certs request --as server <name",
+        ),
+        (
+            [&daemon, metrics].concat(),
+            "the API of the leader",
+            "certs request --as server <name",
+        ),
+        (
+            [test, &["--api-port", "0"]].concat(),
+            "the control API (--api-port)",
+            "certs request --as server <name",
+        ),
+        (leader.clone(), "the leader", "certs request --as leader\n"),
+        (
+            [&leader, metrics].concat(),
+            "the leader",
+            "certs request --as leader\n",
+        ),
     ] {
-        let addr = service.addr(name);
-        assert!(addr.starts_with("127.0.0.1:"), "{name}: {addr}");
-        assert_eq!(get(&addr, path, None), 200, "{name}");
+        let mut command = command(&args);
+        command
+            .env_remove("NETANVIL_CERTS")
+            .env("HOME", home.path());
+        let error = failure(&mut command);
+        let expected = format!(
+            "{who} needs certificates; there are none in {}/.config/netanvil or /etc/netanvil\n",
+            home.path().display()
+        );
+        assert!(error.contains(&expected), "{args:?}: {error}");
+        assert!(error.contains("netanvil-cli certs init\n"), "{error}");
+        assert!(error.contains(request), "{error}");
     }
-    // Those who expected more are told.
-    for (service, flag) in [
-        (&agent, "--agent-token-file"),
-        (&leader, "--api-token-file"),
-    ] {
-        let log = service.log();
-        assert!(log.contains("WARN") && log.contains(flag), "{log}");
-    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
 
 /// The nice values of the threads of a process, by their names.
@@ -225,23 +243,11 @@ fn threads_that_control_a_test_have_more_priority_than_workers() {
 
     let dir = tempfile::tempdir().unwrap();
     let results = dir.path().to_str().unwrap();
-    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
-    let daemon = Running::start(&mut command(&daemon(results, "0", &[])));
-    let target = recording::http();
-    let url = format!("http://{}/", target.addr);
-    let load = [
-        "--url",
-        &url,
-        "--duration",
-        "60s",
-        "--rps",
-        "1",
-        "--cores",
-        "1",
-    ];
-    let test = Running::start(command(&["test"]).args(load).args(["--api-port", "0"]));
+    let agent = Running::start(&mut command(&AGENT));
+    let daemon = Running::start(&mut command(&daemon(results, "127.0.0.1:0", &[])));
+    let test = Running::start(command(&LONG_TEST).args(["--api-port", "0"]));
     let workers = agent.addr("agent");
-    let leader = Running::start(command(&["leader", "--workers", &workers]).args(load));
+    let leader = Running::start(&mut command(&long_test_on(&workers)));
 
     let main = "netanvil-cli";
     for (process, controlling) in [
@@ -265,9 +271,63 @@ fn threads_that_control_a_test_have_more_priority_than_workers() {
     }
 }
 
-/// The defaults are ports without an address, whose meaning is tested above.
+/// It offers nothing to anybody.
 #[test]
-fn the_default_addresses_are_ports() {
+fn a_test_on_this_machine_needs_no_certificates() {
+    let home = tempfile::tempdir().unwrap();
+    let target = recording::http();
+    let url = format!("http://{}/", target.addr);
+    let test = ["test", "--url", &url, "--rps", "50", "--cores", "1"];
+    let mut command = command(&test);
+    command
+        .args(["--duration", "1s"])
+        .env_remove("NETANVIL_CERTS")
+        .env("HOME", home.path());
+    let output = command.output_in_time().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!target.requests().is_empty());
+}
+
+/// Each says so before it does anything.
+#[test]
+fn tokens_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let daemon = daemon(results.to_str().unwrap(), "127.0.0.1:0", &[]);
+    let leader = long_test_on("127.0.0.1:1");
+    let test = [LONG_TEST.as_slice(), &["--api-port", "0"]].concat();
+    for (args, variables) in [
+        (AGENT.as_slice(), &["AGENT", "METRICS"][..]),
+        (&leader, &["AGENT", "METRICS"]),
+        (&daemon, &["AGENT", "API", "METRICS"]),
+        (&test, &["API"]),
+    ] {
+        for name in variables {
+            let variable = format!("NETANVIL_{name}_TOKEN");
+            let error = failure(command(args).env(&variable, "example"));
+            let expected = format!("{variable} is set, but there are no tokens any more");
+            assert!(error.contains(&expected), "{args:?}: {error}");
+            assert!(error.contains("netanvil-cli certs --help"), "{error}");
+        }
+    }
+    for (args, option) in [
+        (AGENT.as_slice(), "--agent-token-file"),
+        (&leader, "--agent-token-file"),
+        (&daemon, "--api-token-file"),
+        (&test, "--api-token-file"),
+    ] {
+        let error = failure(command(args).args([option, "example"]));
+        let expected = format!("{option} does not exist any more: there are no tokens any more");
+        assert!(error.contains(&expected), "{args:?}: {error}");
+        assert!(error.contains("netanvil-cli certs --help"), "{error}");
+    }
+    assert!(!results.exists());
+}
+
+/// The defaults are ports without an address, which are for everybody with a
+/// certificate.
+#[test]
+fn services_can_be_reached_from_other_machines() {
     for (service, port) in [("agent", "9090"), ("leader-server", "8080")] {
         let help = command(&[service, "--help"])
             .output_in_time()
@@ -276,229 +336,87 @@ fn the_default_addresses_are_ports() {
         let help = String::from_utf8(help).unwrap();
         assert!(help.contains(&format!("[default: {port}]")), "{help}");
     }
-}
-
-#[test]
-fn other_addresses_need_credentials() {
     let dir = tempfile::tempdir().unwrap();
-    let results = dir.path().join("results");
-    let results = results.to_str().unwrap();
-    let everywhere = "0.0.0.0:0";
-    for (args, flag) in [
-        (vec!["agent", "--listen", everywhere], "--agent-token-file"),
-        (daemon(results, everywhere, &[]), "--api-token-file"),
+    let results = dir.path().to_str().unwrap();
+    let agent = ["agent", "--listen", "0", "--cores", "1"];
+    let test = [LONG_TEST.as_slice(), &["--api-port", "0"]].concat();
+    let metrics = ["--metrics-port", "0"];
+    for (args, names) in [
+        ([&agent[..], &metrics].concat(), &["agent", "metrics"][..]),
+        (daemon(results, "0", &metrics), &["leader API", "metrics"]),
+        (test, &["control API"]),
     ] {
-        let error = failure(&args);
-        for needed in [
-            flag,
-            "openssl rand",
-            "gen-certs.sh",
-            "--allow-unauthenticated-remote-control",
-        ] {
-            assert!(error.contains(needed), "{needed} not in {error}");
-        }
-        // One for metrics does not protect anything else.
-        let secret = file(dir.path(), "metrics", METRICS);
-        let mut args = args.clone();
-        args.extend(["--metrics-token-file", &secret]);
-        assert!(failure(&args).contains(flag));
-        args.push("--allow-unauthenticated-remote-control");
-        let forced = Running::start(&mut command(&args));
-        let name = match flag {
-            "--agent-token-file" => "agent",
-            _ => "leader API",
-        };
-        assert!(forced.addr(name).starts_with("0.0.0.0:"));
-        let warned = || forced.log().contains("ANYBODY");
-        let started = Instant::now();
-        while !warned() && started.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(warned(), "{}", forced.log());
-    }
-}
-
-#[test]
-fn a_token_opens_a_service_to_those_who_know_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let results = dir.path().join("results");
-    let results = results.to_str().unwrap();
-    let secret = file(dir.path(), "token", &format!("{EXAMPLE}\n"));
-    let metrics = file(dir.path(), "metrics", METRICS);
-    let metrics = ["--metrics-token-file", metrics.as_str()];
-
-    let agent = Running::start(
-        command(&[
-            "agent",
-            "--listen",
-            "0",
-            "--cores",
-            "1",
-            "--agent-token-file",
-            &secret,
-        ])
-        .args(metrics),
-    );
-    let leader = Running::start(
-        command(&daemon(results, "0", &["--api-token-file", &secret])).args(metrics),
-    );
-    let from_env = Running::start(
-        command(&["agent", "--listen", "0", "--cores", "1"])
-            .args(metrics)
-            .env("NETANVIL_AGENT_TOKEN", EXAMPLE),
-    );
-    for (service, name, path) in [
-        (&agent, "agent", "/info"),
-        (&leader, "leader API", "/tests"),
-        (&from_env, "agent", "/info"),
-    ] {
-        let addr = service.addr(name);
-        assert!(addr.starts_with("0.0.0.0:"), "{addr}");
-        for (token, control, prometheus) in [
-            (None, 401, 401),
-            (Some("example-for-nothing"), 401, 401),
-            (Some(METRICS), 403, 200),
-            (Some(EXAMPLE), 200, 200),
-        ] {
-            assert_eq!(get(&addr, path, token), control, "{name} {token:?}");
-            assert_eq!(get(&addr, "/metrics/prometheus", token), prometheus);
-        }
-        let log = service.log();
-        assert!(log.contains("WITHOUT ENCRYPTION"), "{log}");
-        assert!(!log.contains(EXAMPLE) && !log.contains(METRICS), "{log}");
-    }
-}
-
-#[test]
-fn the_api_of_a_test_can_have_a_token() {
-    let target = recording::http();
-    let url = format!("http://{}/", target.addr);
-    let args = [
-        "test",
-        "--url",
-        &url,
-        "--duration",
-        "60s",
-        "--rps",
-        "1",
-        "--cores",
-        "1",
-    ];
-    let test = Running::start(
-        command(&args)
-            .args(["--api-port", "0"])
-            .env("NETANVIL_API_TOKEN", EXAMPLE),
-    );
-    let addr = test.addr("control API");
-    assert!(addr.starts_with("0.0.0.0:"), "{addr}");
-    assert_eq!(get(&addr, "/status", None), 401);
-    assert_eq!(get(&addr, "/status", Some(EXAMPLE)), 200);
-}
-
-#[test]
-fn unusable_tokens_are_errors() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("missing");
-    let empty = file(dir.path(), "empty", "\n");
-    let short = file(dir.path(), "short", "example");
-    for path in [missing.to_str().unwrap(), &empty, &short] {
-        let error = failure(&["agent", "--listen", "0", "--agent-token-file", path]);
-        assert!(error.contains(path) && error.contains("token"), "{error}");
-    }
-}
-
-#[test]
-fn a_part_of_the_certificates_is_an_error() {
-    let leader = [
-        "leader",
-        "--workers",
-        "127.0.0.1:1",
-        "--url",
-        "http://127.0.0.1:1/",
-        "--duration",
-        "1s",
-    ];
-    let dir = tempfile::tempdir().unwrap();
-    let daemon = daemon(dir.path().to_str().unwrap(), "0", &[]);
-    let agent = ["agent", "--listen", "0"];
-    let tls = ["--tls-ca", "--tls-cert", "--tls-key"];
-    let api = ["--api-tls-ca", "--api-tls-cert", "--api-tls-key"];
-    for (args, flags) in [
-        (agent.as_slice(), tls),
-        (&leader, tls),
-        (&daemon, tls),
-        (&daemon, api),
-    ] {
-        for missing in flags {
-            let mut args = args.to_vec();
-            for flag in flags.iter().filter(|f| **f != missing) {
-                args.extend([*flag, "x.pem"]);
-            }
-            let error = failure(&args);
-            let expected = format!("Missing: {missing}\n");
-            assert!(error.contains(&expected), "{args:?}: {error}");
+        let service = Running::start(&mut command(&args));
+        for name in names {
+            let addr = service.addr(name);
+            assert!(addr.starts_with("0.0.0.0:"), "{name}: {addr}");
         }
     }
-    let error = failure(&["agent", "--listen", "0", "--trusted-san", "leader"]);
-    assert!(error.contains("--tls-ca"), "{error}");
-    let mut nobody = daemon.clone();
-    for flag in api {
-        nobody.extend([flag, "x.pem"]);
-    }
-    assert!(failure(&nobody).contains("--api-trusted-san"));
 }
 
+/// Each side has to be what the other one expects, and of the same cluster.
 #[test]
-fn a_leader_needs_the_token_of_its_agents() {
-    let dir = tempfile::tempdir().unwrap();
-    let secret = file(dir.path(), "token", EXAMPLE);
-    let wrong = file(dir.path(), "wrong", "example-for-nothing");
-    let agent = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
-    let agent = Running::start(command(&agent).args(["--agent-token-file", &secret]));
+fn a_leader_and_an_agent_need_their_own_certificates() {
+    let agent = Running::start(&mut command(&AGENT));
     let addr = agent.addr("agent");
     let target = recording::http();
     let url = format!("http://{}/", target.addr);
-    let leader = [
-        "leader",
-        "--workers",
-        &addr,
-        "--url",
-        &url,
-        "--rps",
-        "50",
-        "--duration",
-        "1s",
-    ];
-    for token in [None, Some(&wrong)] {
-        let mut args = leader.to_vec();
-        if let Some(path) = token {
-            args.extend(["--agent-token-file", path]);
-        }
-        let error = failure(&args);
-        assert!(error.contains("a valid token is required"), "{error}");
+    let leader = ["leader", "--workers", &addr, "--url", &url, "--rps", "50"];
+    let leader = [&leader[..], &["--duration", "1s"]].concat();
+    let options = |files: &Files| {
+        [
+            ("--tls-ca", &files.trusted),
+            ("--tls-cert", &files.certificate),
+            ("--tls-key", &files.key),
+        ]
+        .into_iter()
+        .flat_map(|(option, path)| [option.into(), path.as_os_str().to_owned()])
+        .collect::<Vec<_>>()
+    };
+    let machine = machine();
+    let own = |kind| machine.dir().files(kind);
+    let other = Machine::new();
+    let elsewhere = other.dir().files(Kind::Leader);
+    let half = Files {
+        trusted: machine.dir().trusted(),
+        ..elsewhere.clone()
+    };
+    for (args, files, reason) in [
+        (
+            &leader[..],
+            own(Kind::Operator),
+            "this certificate is of kind operator (localhost), but has to be one of kind leader",
+        ),
+        (
+            &leader,
+            own(Kind::Agent),
+            "this certificate is of kind agent (localhost), but has to be one of kind leader",
+        ),
+        (
+            &AGENT,
+            own(Kind::Leader),
+            "this certificate is of kind leader (localhost), but has to be one of kind agent",
+        ),
+        (
+            &leader,
+            elsewhere,
+            "this leader does not trust the CA of its certificate",
+        ),
+        (
+            &leader,
+            half,
+            "it does not trust the CA of the certificate of this leader",
+        ),
+    ] {
+        let error = failure(command(args).args(options(&files)));
+        assert!(error.contains(reason), "{error}");
     }
     assert!(target.requests().is_empty());
-    let output = command(&leader)
-        .args(["--agent-token-file", &secret])
-        .output_in_time()
-        .unwrap();
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{said}");
+    let mut leader = command(&leader);
+    let output = leader.args(options(&own(Kind::Leader))).output_in_time();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
     assert!(!target.requests().is_empty());
-    assert!(!said.contains(EXAMPLE), "{said}");
-}
-
-#[test]
-fn a_metrics_port_only_has_metrics() {
-    let dir = tempfile::tempdir().unwrap();
-    let secret = file(dir.path(), "metrics", METRICS);
-    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
-    let metrics = ["--metrics-port", "0", "--metrics-token-file", &secret];
-    let agent = Running::start(command(&args).args(metrics));
-    let addr = agent.addr("metrics");
-    assert_eq!(get(&addr, "/metrics/prometheus", None), 401);
-    assert_eq!(get(&addr, "/metrics/prometheus", Some(METRICS)), 200);
-    assert_eq!(get(&addr, "/info", Some(METRICS)), 404);
 }
 
 /// The others have no decisions to record in a control trace.
@@ -534,13 +452,14 @@ fn a_test_cannot_choose_files_of_an_agent() {
     };
     let outside = dir.path().join("outside");
     let outside = outside.to_str().unwrap();
-    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+    let leader = client(Kind::Leader);
+    let start = |addr: &str, config: &TestConfig| post(&leader, addr, "/test/start", config);
 
-    let agent = Running::start(&mut command(&args));
+    let agent = Running::start(&mut command(&AGENT));
     let addr = agent.addr("agent");
     for name in [outside, "name"] {
         for config in [config(Some(name), None), config(None, Some(name))] {
-            let (status, answer) = post(&addr, "/test/start", EXAMPLE, &config);
+            let (status, answer) = start(&addr, &config);
             assert_eq!(status, 400, "{answer}");
             assert!(answer["error"].as_str().unwrap().contains("--artifact-dir"));
         }
@@ -551,7 +470,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
         ca_cert: Some(file(dir.path(), "ca.pem", "x")),
         ..Default::default()
     });
-    let (status, answer) = post(&addr, "/test/start", EXAMPLE, &key);
+    let (status, answer) = start(&addr, &key);
     assert_eq!(status, 400);
     assert!(
         answer["error"].as_str().unwrap().contains("ca_cert"),
@@ -559,19 +478,19 @@ fn a_test_cannot_choose_files_of_an_agent() {
     );
 
     let agent =
-        Running::start(command(&args).args(["--artifact-dir", artifacts.to_str().unwrap()]));
+        Running::start(command(&AGENT).args(["--artifact-dir", artifacts.to_str().unwrap()]));
     let addr = agent.addr("agent");
     for name in [outside, "../outside"] {
-        let (status, _) = post(&addr, "/test/start", EXAMPLE, &config(Some(name), None));
+        let (status, _) = start(&addr, &config(Some(name), None));
         assert_eq!(status, 400);
     }
     assert!(!Path::new(outside).exists() && target.requests().is_empty());
 
     let both = config(Some("events"), Some("trace.jsonl"));
-    let (status, answer) = post(&addr, "/test/start", EXAMPLE, &both);
+    let (status, answer) = start(&addr, &both);
     assert_eq!(status, 200, "{answer}");
     let started = Instant::now();
-    while get(&addr, "/test/result", None) != 200 {
+    while get(&leader, &addr, "/test/result") != 200 {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "{}",
@@ -583,7 +502,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
     assert!(size("events/events_core_0.arrow") > 0);
     assert!(size("trace.jsonl") > 0);
     // Not a second time.
-    let (status, answer) = post(&addr, "/test/start", EXAMPLE, &both);
+    let (status, answer) = start(&addr, &both);
     assert_eq!(status, 400, "{answer}");
 }
 
@@ -595,6 +514,7 @@ fn a_test_cannot_choose_files_of_a_leader() {
     let artifacts = dir.path().join("artifacts");
     let outside = dir.path().join("outside");
     let outside = outside.to_str().unwrap();
+    let operator = client(Kind::Operator);
     let traced = |name: &str| {
         let mut spec = submission();
         // A submission has the same fields, but the type is one of them.
@@ -604,7 +524,7 @@ fn a_test_cannot_choose_files_of_a_leader() {
         spec
     };
     let refused = |addr: &str, spec: &Value| {
-        let (status, answer) = post(addr, "/tests", EXAMPLE, spec);
+        let (status, answer) = post(&operator, addr, "/tests", spec);
         if status == 200 {
             return false;
         }
@@ -616,7 +536,7 @@ fn a_test_cannot_choose_files_of_a_leader() {
         assert!(!error.contains("no effect"), "{error}");
         true
     };
-    let leader = Running::start(&mut command(&daemon(results, "0", &[])));
+    let leader = Running::start(&mut command(&daemon(results, "127.0.0.1:0", &[])));
     let addr = leader.addr("leader API");
     assert!(refused(&addr, &traced(outside)));
     assert!(refused(&addr, &traced("name")));
@@ -632,9 +552,9 @@ fn a_test_cannot_choose_files_of_a_leader() {
         "--no-submitted-metrics-url",
     ];
     // Only a test that runs leaves a trace.
-    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
-    let worker = agent.addr("agent").replace("0.0.0.0", "127.0.0.1");
-    let mut args = daemon(results, "0", &more);
+    let agent = Running::start(&mut command(&AGENT));
+    let worker = agent.addr("agent");
+    let mut args = daemon(results, "127.0.0.1:0", &more);
     args[2] = &worker;
     let leader = Running::start(&mut command(&args));
     let addr = leader.addr("leader API");
@@ -646,7 +566,7 @@ fn a_test_cannot_choose_files_of_a_leader() {
     let mut named = traced("trace.jsonl");
     named["targets"] = json!([format!("http://{}/", target.addr)]);
     named["duration"] = "8s".into();
-    let (status, answer) = post(&addr, "/tests", EXAMPLE, &named);
+    let (status, answer) = post(&operator, &addr, "/tests", &named);
     assert_eq!(status, 200, "{answer}");
     let started = Instant::now();
     let trace = artifacts.join("trace.jsonl");
@@ -661,19 +581,8 @@ fn a_test_cannot_choose_files_of_a_leader() {
     assert!(!Path::new(outside).exists());
 }
 
-#[test]
-fn everybody_can_ask_whether_a_leader_is_there() {
-    let dir = tempfile::tempdir().unwrap();
-    let results = dir.path().to_str().unwrap();
-    let args = daemon(results, "127.0.0.1:0", &[]);
-    let leader = Running::start(command(&args).env("NETANVIL_API_TOKEN", EXAMPLE));
-    let addr = leader.addr("leader API");
-    assert_eq!(get(&addr, "/health", None), 200);
-    assert_eq!(get(&addr, "/agents", None), 401);
-}
-
-/// Everything the services answer to, with the permission that a client needs, or
-/// `-` if it is for everybody. `x` stands for the ID of a test.
+/// Everything the services answer to, with the permission that a client needs. `x`
+/// stands for the ID of a test.
 ///
 /// Written by hand: a route that is missing here, or needs something else than it
 /// says here, is an error.
@@ -704,8 +613,8 @@ const AGENT_ROUTES: &Table = &[
 ];
 
 const LEADER_ROUTES: &Table = &[
-    ("GET", "/health", "-"),
-    ("GET", "/docs", "-"),
+    ("GET", "/health", "ReadMetrics"),
+    ("GET", "/docs", "ReadTests"),
     ("GET", "/metrics/prometheus", "ReadMetrics"),
     ("GET", "/tests", "ReadTests"),
     ("GET", "/tests/x", "ReadTests"),
@@ -724,7 +633,7 @@ const LEADER_ROUTES: &Table = &[
 
 /// Of a single test.
 const TEST_ROUTES: &Table = &[
-    ("GET", "/docs", "-"),
+    ("GET", "/docs", "ReadTests"),
     ("GET", "/metrics", "ReadMetrics"),
     ("GET", "/metrics/prometheus", "ReadMetrics"),
     ("GET", "/status", "ReadTests"),
@@ -740,46 +649,80 @@ const TEST_ROUTES: &Table = &[
     ("POST", "/stop", "ControlAnyTest"),
 ];
 
-/// Who has which permission.
-const PERMISSIONS: &[(&str, &[&str])] = &[
+/// Of each port that has nothing else.
+const METRICS_ROUTES: &Table = &[
+    ("GET", "/metrics", "ReadMetrics"),
+    ("GET", "/metrics/prometheus", "ReadMetrics"),
+];
+
+/// Who has which permission, where such a certificate counts, and with which words all
+/// others are refused.
+const PERMISSIONS: &[(&str, &[&str], &str)] = &[
     (
         "ReadMetrics",
         &["metrics", "viewer", "submitter", "operator"],
+        "to read metrics you need",
     ),
-    ("ReadTests", &["viewer", "submitter", "operator"]),
-    ("PushSignal", &["signal", "operator"]),
-    ("SubmitTest", &["submitter", "operator"]),
-    ("ControlAnyTest", &["operator"]),
-    ("DriveAgent", &["leader"]),
+    (
+        "ReadTests",
+        &["viewer", "submitter", "operator"],
+        "to see all tests and everything in them you need",
+    ),
+    (
+        "PushSignal",
+        &["signal", "operator"],
+        "to send signals that change the rate of a test you need",
+    ),
+    (
+        "SubmitTest",
+        &["submitter", "operator"],
+        "to submit tests and plugins you need",
+    ),
+    (
+        "ControlAnyTest",
+        &["operator"],
+        "to change and stop all tests you need",
+    ),
+    ("DriveAgent", &["leader"], "to control every agent you need"),
 ];
 
-/// Whether somebody who is all of `kinds` may do what needs this.
-fn may(kinds: &[&str], needed: &str) -> bool {
-    let who = PERMISSIONS.iter().find(|(p, _)| *p == needed);
-    needed == "-" || kinds.iter().any(|kind| who.unwrap().1.contains(kind))
+/// Whose certificates count at an agent, at a test, and at a leader with an API.
+/// All others may do nothing there, whatever the table above says.
+const AT_AN_AGENT: &[&str] = &["leader", "metrics"];
+const AT_A_TEST: &[&str] = &["metrics", "signal", "operator"];
+const AT_A_LEADER: &[&str] = &["metrics", "signal", "operator"];
+
+fn has(kind: &str, permission: &str) -> bool {
+    let entry = PERMISSIONS.iter().find(|(p, _, _)| *p == permission);
+    entry.unwrap().1.contains(&kind)
+}
+
+fn refusal(permission: &str) -> &'static str {
+    let entry = PERMISSIONS.iter().find(|(p, _, _)| *p == permission);
+    entry.unwrap().2
 }
 
 #[test]
 fn every_kind_of_client_has_its_permissions() {
     for kind in Kind::ALL {
-        let mut has: Vec<_> = kind
+        let mut known: Vec<_> = kind
             .permissions()
             .iter()
             .map(|p| format!("{p:?}"))
             .collect();
         let mut expected: Vec<_> = PERMISSIONS
             .iter()
-            .filter(|(_, kinds)| kinds.contains(&kind.as_str()))
-            .map(|(permission, _)| permission.to_string())
+            .filter(|(permission, _, _)| has(kind.as_str(), permission))
+            .map(|(permission, _, _)| permission.to_string())
             .collect();
-        has.sort();
+        known.sort();
         expected.sort();
-        assert_eq!(has, expected, "{kind}");
+        assert_eq!(known, expected, "{kind}");
     }
 }
 
 #[test]
-fn every_route_needs_its_permission() {
+fn every_route_is_in_a_table() {
     for (table, routes) in [
         (AGENT_ROUTES, netanvil_agent::route_list()),
         (
@@ -795,114 +738,299 @@ fn every_route_needs_its_permission() {
         let mut added: Vec<_> = routes
             .iter()
             .map(|route| {
-                let needed = route.permission.map(|p| format!("{p:?}"));
-                let needed = needed.unwrap_or("-".into());
                 let path = route.path.replace("{id}", "x");
-                format!("{} {path} {needed}", route.method)
+                format!("{} {path} {:?}", route.method, route.permission)
             })
             .collect();
         known.sort();
         added.sort();
         assert_eq!(added, known);
     }
+}
 
+/// A port of a running service.
+struct Port {
+    name: &'static str,
+    addr: String,
+    routes: &'static Table,
+    /// The kinds of certificates that count here.
+    counted: &'static [&'static str],
+}
+
+/// Every port that there is, and what keeps them open.
+fn all_ports() -> (Vec<Port>, impl Sized) {
     let dir = tempfile::tempdir().unwrap();
-    let control = file(dir.path(), "control", EXAMPLE);
-    let metrics = file(dir.path(), "metrics", METRICS);
-    let results = dir.path().join("results");
-    let metrics = ["--metrics-token-file", &metrics, "--metrics-port", "0"];
-    let agent = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
-    let agent = Running::start(
-        command(&agent)
-            .args(["--agent-token-file", &control])
-            .args(metrics),
-    );
-    let leader = daemon(results.to_str().unwrap(), "127.0.0.1:0", &metrics);
-    let leader = Running::start(command(&leader).args(["--api-token-file", &control]));
-    let test = ["test", "--url", "http://127.0.0.1:1/", "--rps", "1"];
-    let test = Running::start(
-        command(&test)
-            .args(["--duration", "300s", "--cores", "1", "--api-port", "0"])
-            .args(["--api-token-file", &control]),
-    );
-    // For whom the two tokens stand. Nobody has given the one for metrics to a
-    // single test.
-    let (leads, operates, reads) = (
-        &["leader", "metrics"][..],
-        &["operator"][..],
-        &["metrics"][..],
-    );
-    for (service, name, routes, control, metrics) in [
-        (&agent, "agent", AGENT_ROUTES, leads, reads),
-        (&leader, "leader API", LEADER_ROUTES, operates, reads),
-        (&test, "control API", TEST_ROUTES, operates, &[]),
-    ] {
-        let addr = service.addr(name);
-        for (kinds, token) in [
-            (&[][..], None),
-            (metrics, Some(METRICS)),
-            (control, Some(EXAMPLE)),
-        ] {
-            let ask = |method, path| ask(&addr, method, path, token);
-            let is_somebody = !kinds.is_empty();
+    let metrics = ["--metrics-port", "0"].as_slice();
+    let agent = Running::start(command(&AGENT).args(metrics));
+    let daemon = daemon(dir.path().to_str().unwrap(), "127.0.0.1:0", metrics);
+    let daemon = Running::start(&mut command(&daemon));
+    let test = Running::start(command(&LONG_TEST).args(["--api-port", "0"]));
+    // It needs an agent for as long as it runs.
+    let other = Running::start(&mut command(&AGENT));
+    let other_addr = other.addr("agent");
+    let leader = long_test_on(&other_addr);
+    let leader = Running::start(command(&leader).args(metrics));
+    let port = |name, process: &Running, service, routes, counted| Port {
+        name,
+        addr: process.addr(service),
+        routes,
+        counted,
+    };
+    for process in [&agent, &daemon, &test, &leader] {
+        // Only for those who ask for it.
+        assert!(!process.log().contains("health listening"));
+    }
+    let ports = vec![
+        port("agent", &agent, "agent", AGENT_ROUTES, AT_AN_AGENT),
+        port(
+            "metrics of an agent",
+            &agent,
+            "metrics",
+            METRICS_ROUTES,
+            AT_AN_AGENT,
+        ),
+        port(
+            "leader-server",
+            &daemon,
+            "leader API",
+            LEADER_ROUTES,
+            AT_A_LEADER,
+        ),
+        port(
+            "metrics of leader-server",
+            &daemon,
+            "metrics",
+            METRICS_ROUTES,
+            AT_A_LEADER,
+        ),
+        port("test", &test, "control API", TEST_ROUTES, AT_A_TEST),
+        port(
+            "metrics of leader",
+            &leader,
+            "metrics",
+            METRICS_ROUTES,
+            AT_A_TEST,
+        ),
+    ];
+    (ports, (dir, agent, daemon, test, other, leader))
+}
+
+/// The status and the text of the answer to an empty object, or to nothing.
+fn ask(client: &Client, addr: &str, method: &str, path: &str) -> (u16, String) {
+    let has_body = !["GET", "HEAD", "DELETE"].contains(&method);
+    let mut request = client.request(method.parse().unwrap(), url(addr, path));
+    if has_body {
+        request = request.json(&json!({}));
+    }
+    let answer = request.send().unwrap();
+    (answer.status().as_u16(), answer.text().unwrap())
+}
+
+#[test]
+fn every_route_needs_its_permission() {
+    let mut kinds: Vec<_> = Kind::ALL
+        .iter()
+        .filter(|kind| kind.usage() == Usage::Client)
+        .map(|kind| (kind.as_str(), client(*kind)))
+        .collect();
+    // This one can stop everything.
+    kinds.sort_by_key(|(kind, _)| *kind == "operator");
+    let (ports, _running) = all_ports();
+    for port in &ports {
+        for (kind, client) in &kinds {
+            let counts = port.counted.contains(kind);
+            let may = |needed: &str| counts && has(kind, needed);
+            let is_somebody = port.routes.iter().any(|(_, _, needed)| may(needed));
+            let ask = |method, path| ask(client, &port.addr, method, path);
             // Whoever may do nothing is refused, whatever there is.
-            let absent = [("PATCH", "/metrics/prometheus", 405), ("GET", "/no", 404)];
+            let absent = [
+                ("PATCH", "/metrics/prometheus", 405),
+                ("GET", "/no", 404),
+                ("POST", "/no", 404),
+            ];
             for (method, path, status) in absent {
-                let expected = if is_somebody { status } else { 401 };
-                let what = format!("{name}: {method} {path} with {token:?}");
-                assert_eq!(ask(method, path), expected, "{what}");
+                let expected = if is_somebody { status } else { 403 };
+                let what = format!("{}: {method} {path} as {kind}", port.name);
+                assert_eq!(ask(method, path).0, expected, "{what}");
             }
-            for &(method, path, needed) in routes {
-                let status = ask(method, path);
-                let what = format!("{name}: {method} {path} with {token:?}: {status}");
-                match may(kinds, needed) {
+            for &(method, path, needed) in port.routes {
+                let (status, text) = ask(method, path);
+                let what = format!("{}: {method} {path} as {kind}: {status} {text}", port.name);
+                if method == "GET" {
+                    assert_eq!(ask("HEAD", path), (status, String::new()), "HEAD, {what}");
+                }
+                match may(needed) {
                     // The route itself has answered.
                     true => {
                         let has_no_test = path.contains("/x") || path == "/test/result";
                         assert!(!matches!(status, 401 | 403 | 405), "{what}");
                         assert!(status != 404 || has_no_test, "{what}");
                     }
-                    false if is_somebody => assert_eq!(status, 403, "{what}"),
-                    false => assert_eq!(status, 401, "{what}"),
+                    false => {
+                        assert_eq!(status, 403, "{what}");
+                        assert!(text.contains(refusal(needed)), "{what}");
+                    }
+                }
+            }
+            // Nor does a port for metrics have anything else.
+            if port.routes == METRICS_ROUTES && is_somebody {
+                let all = [AGENT_ROUTES, LEADER_ROUTES, TEST_ROUTES].concat();
+                for (method, path, _) in all {
+                    if !path.starts_with("/metrics") {
+                        let (status, _) = ask(method, path);
+                        assert_eq!(status, 404, "{}: {method} {path}", port.name);
+                    }
                 }
             }
         }
     }
-    for service in [&agent, &leader] {
-        let addr = service.addr("metrics");
-        for path in ["/metrics", "/metrics/prometheus"] {
-            assert_eq!(ask(&addr, "GET", path, None), 401);
-            assert_eq!(ask(&addr, "GET", path, Some(EXAMPLE)), 401);
-            assert_eq!(ask(&addr, "GET", path, Some(METRICS)), 200);
-            assert_eq!(ask(&addr, "POST", path, Some(METRICS)), 405);
-        }
-        for (method, path, _) in AGENT_ROUTES.iter().chain(LEADER_ROUTES) {
-            if !path.starts_with("/metrics") {
-                let status = ask(&addr, method, path, Some(METRICS));
-                assert!(matches!(status, 404 | 405), "{method} {path}: {status}");
+}
+
+/// The CA that every port trusts has signed them, but nobody knows what for.
+#[test]
+fn a_certificate_that_is_not_clear_opens_nothing() {
+    let machine = machine();
+    let both = ["netanvil:operator:x", "netanvil:leader:x"];
+    let odd = [
+        // Agents had such ones before there were marks.
+        (&[][..], None, "does not say who has it"),
+        (&[], Some(Usage::Client), "does not say who has it"),
+        (&both[..1], None, "does not say that it is for a client"),
+        (&both, Some(Usage::Client), "more than one mark"),
+        (&["netanvil:king:x"], Some(Usage::Client), "is not a mark"),
+        (
+            &["netanvil:operator:"],
+            Some(Usage::Client),
+            "is not a mark",
+        ),
+    ];
+    let odd = odd.into_iter().enumerate().map(|(i, (marks, usage, why))| {
+        let files = machine.odd(&format!("odd-{i}"), marks, usage);
+        (https(&files), why)
+    });
+    let odd: Vec<_> = odd.collect();
+    let (ports, _running) = all_ports();
+    for port in &ports {
+        for (client, why) in &odd {
+            let what = [("GET", "/metrics/prometheus"), ("POST", "/no")];
+            // The last one does the most.
+            let (method, path, _) = port.routes.last().unwrap();
+            for (method, path) in what.into_iter().chain([(*method, *path)]) {
+                let request = client.request(method.parse().unwrap(), url(&port.addr, path));
+                let answer = request.send().unwrap();
+                assert_eq!(answer.status().as_u16(), 403, "{}: {why}", port.name);
+                let answer = answer.text().unwrap();
+                assert!(answer.contains(why), "{}: {answer}", port.name);
             }
         }
     }
 }
 
-/// The status of the answer to an empty object, or to nothing.
-fn ask(addr: &str, method: &str, path: &str, token: Option<&str>) -> u16 {
-    let method: reqwest::Method = method.parse().unwrap();
-    let has_body = method != "GET" && method != "DELETE";
-    let mut request = client().request(method, format!("http://{addr}{path}"));
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
+/// These do not even get an answer.
+#[test]
+fn nobody_else_can_talk_to_any_port() {
+    let machine = machine();
+    let own = machine.dir();
+    // It believes the services, but they do not know its CA.
+    let stranger = Machine::new();
+    let stranger = Files {
+        trusted: own.trusted(),
+        ..stranger.dir().files(Kind::Operator)
+    };
+    let ca = std::fs::read(own.trusted()).unwrap();
+    let ca = reqwest::Certificate::from_pem(&ca).unwrap();
+    let nobody = Client::builder().no_proxy().add_root_certificate(ca);
+    let refused = [
+        (nobody.build().unwrap(), "CertificateRequired"),
+        (https(&stranger), "UnknownCA"),
+        (client(Kind::Agent), "UnsupportedCertificate"),
+        (client(Kind::Server), "UnsupportedCertificate"),
+    ];
+    let (ports, _running) = all_ports();
+    for port in &ports {
+        for (client, alert) in &refused {
+            let answer = client.get(url(&port.addr, "/metrics/prometheus")).send();
+            let error = format!("{:?}", answer.unwrap_err());
+            assert!(error.contains(alert), "{}: {error}", port.name);
+        }
+        let plain = url(&port.addr, "/metrics/prometheus").replace("https", "http");
+        let answer = client(Kind::Operator).get(plain).send().unwrap();
+        assert_eq!(answer.status().as_u16(), 400, "{}", port.name);
     }
-    if has_body {
-        request = request.json(&json!({}));
+}
+
+/// Everybody can ask it, so there must not be anything else.
+#[test]
+fn a_health_port_only_says_whether_a_service_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let health = ["--health-listen", "127.0.0.1:0"];
+    let agent = Running::start(command(&AGENT).args(health));
+    let addr = agent.addr("agent");
+    let results = dir.path().to_str().unwrap();
+    let mut daemon = vec!["leader-server", "--workers", &addr];
+    daemon.extend(["--results-dir", results, "--listen", "127.0.0.1:0"]);
+    let daemon = Running::start(command(&daemon).args(health));
+
+    // One test keeps the agent busy, and another one waits for its end.
+    let (operator, api) = (client(Kind::Operator), daemon.addr("leader API"));
+    for _ in 0..2 {
+        let mut test = submission();
+        test["duration"] = "300s".into();
+        assert_eq!(post(&operator, &api, "/tests", &test).0, 200);
     }
-    request.send().unwrap().status().as_u16()
+    let leader = client(Kind::Leader);
+    let started = Instant::now();
+    while !agent.log().contains("test started") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{}",
+            agent.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let anybody = Client::builder().no_proxy().build().unwrap();
+    for service in [&agent, &daemon] {
+        let addr = service.addr("health");
+        let ask = |method: &str, path: &str| {
+            let request = anybody.request(method.parse().unwrap(), format!("http://{addr}{path}"));
+            let answer = request.send().unwrap();
+            let mut headers: Vec<_> = answer.headers().keys().map(|h| h.to_string()).collect();
+            headers.sort();
+            assert_eq!(headers, ["connection", "content-length"]);
+            (answer.status().as_u16(), answer.text().unwrap())
+        };
+        assert_eq!(ask("GET", "/health"), (200, "ok".into()));
+        for (method, path, _) in [AGENT_ROUTES, LEADER_ROUTES, TEST_ROUTES].concat() {
+            if (method, path) != ("GET", "/health") {
+                assert_eq!(ask(method, path), (404, String::new()), "{method} {path}");
+            }
+        }
+        // Nor does a certificate change that.
+        let answer = leader.get(format!("https://{addr}/health")).send();
+        assert!(answer.unwrap_err().is_connect());
+    }
+    let state = leader
+        .get(url(&agent.addr("agent"), "/info"))
+        .send()
+        .unwrap();
+    assert_eq!(state.json::<Value>().unwrap()["state"], "Running");
+    let waiting = operator.get(url(&api, "/tests?status=queued")).send();
+    let waiting = waiting.unwrap().json::<Value>().unwrap();
+    assert_eq!(waiting["tests"].as_array().unwrap().len(), 1, "{waiting}");
+
+    let taken = agent.addr("health");
+    let error = failure(command(&AGENT).args(["--health-listen", &taken]));
+    let expected = format!("cannot listen on --health-listen {taken}");
+    assert!(error.contains(&expected), "{error}");
 }
 
 #[test]
 fn a_leader_cannot_choose_files_of_an_agent() {
-    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
+    let agent = Running::start(&mut command(&AGENT));
     let addr = agent.addr("agent");
+    let leader = client(Kind::Leader);
+    let prepare = |request: &PrepareRequest| post(&leader, &addr, "/cluster/prepare", request);
     let config = TestConfig {
         targets: vec!["https://127.0.0.1:1/".into()],
         control_trace: Some("trace.jsonl".into()),
@@ -920,7 +1048,7 @@ fn a_leader_cannot_choose_files_of_an_agent() {
         planned_load: config.planned_load(),
         config,
     };
-    let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
+    let (status, answer) = prepare(&request);
     assert_eq!(status, 400, "{answer}");
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("control_trace"), "{error}");
@@ -931,126 +1059,26 @@ fn a_leader_cannot_choose_files_of_an_agent() {
         ca_cert: Some(file(dir.path(), "ca.pem", "x")),
         ..Default::default()
     });
-    let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
+    let (status, answer) = prepare(&request);
     assert_eq!(status, 400, "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("ca_cert"));
     request.config.tls_client = None;
-    let (status, answer) = post(&addr, "/cluster/prepare", EXAMPLE, &request);
+    let (status, answer) = prepare(&request);
     assert_eq!(status, 200, "{answer}");
-}
-
-#[test]
-fn a_token_for_metrics_cannot_control_anything() {
-    let dir = tempfile::tempdir().unwrap();
-    let results = dir.path().join("results");
-    let same = file(dir.path(), "token", EXAMPLE);
-    let metrics = ["--metrics-token-file", &same, "--metrics-port", "0"];
-    let agent = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
-    let leader = [
-        "leader",
-        "--workers",
-        "127.0.0.1:1",
-        "--url",
-        "http://127.0.0.1:1/",
-    ];
-    let daemon = daemon(results.to_str().unwrap(), "127.0.0.1:0", &[]);
-    for (command, control) in [
-        (&agent[..], "--agent-token-file"),
-        (&leader[..], "--agent-token-file"),
-        (&daemon[..], "--agent-token-file"),
-        (&daemon[..], "--api-token-file"),
-    ] {
-        let error = failure(&[command, &metrics[..], &[control, &same]].concat());
-        assert!(error.contains("must not be the same"), "{error}");
-    }
-}
-
-#[test]
-fn services_say_what_others_can_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let secret = file(dir.path(), "token", EXAMPLE);
-    let results = dir.path().join("results");
-    let results = results.to_str().unwrap();
-    let log = |args: &[&str], secret_as: &str, service: &str| {
-        let running = Running::start(command(args).args([secret_as, &secret]));
-        let addr = running.addr(service);
-        // The process goes on after the line with the address.
-        let started = Instant::now();
-        let warned = || running.log().contains("WITHOUT ENCRYPTION");
-        while !warned() && started.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        (addr, running.log())
-    };
-    let agent = |listen| ["agent", "--cores", "1", "--listen", listen];
-    let (_, said) = log(&agent("127.0.0.1:0"), "--agent-token-file", "agent");
-    assert!(!said.contains("WITHOUT ENCRYPTION"), "{said}");
-    let (_, said) = log(&agent("0"), "--agent-token-file", "agent");
-    assert!(
-        said.contains("WITHOUT ENCRYPTION") && said.contains("--tls-ca"),
-        "{said}"
-    );
-    let (_, said) = log(&daemon(results, "0", &[]), "--api-token-file", "leader API");
-    assert!(
-        said.contains("WITHOUT ENCRYPTION") && said.contains("--api-tls-ca"),
-        "{said}"
-    );
-    let test = [
-        "test",
-        "--url",
-        "http://127.0.0.1:1/",
-        "--rps",
-        "1",
-        "--cores",
-        "1",
-    ];
-    let test = [&test[..], &["--duration", "60s", "--api-port", "0"]].concat();
-    let (addr, said) = log(&test, "--api-token-file", "control API");
-    let line = said
-        .lines()
-        .find(|l| l.contains("WITHOUT ENCRYPTION"))
-        .unwrap();
-    assert!(line.contains(&addr) && !line.contains("--tls-ca"), "{line}");
-
-    // The token of the agents leaves this machine.
-    for (worker, expected) in [("127.0.0.1:1", false), ("192.0.2.1:1", true)] {
-        let results = ["--results-dir", results, "--listen", "127.0.0.1:0"];
-        let args = [&["leader-server", "--workers", worker], &results[..]].concat();
-        let (_, said) = log(&args, "--agent-token-file", "leader API");
-        assert_eq!(said.contains("WITHOUT ENCRYPTION"), expected, "{said}");
-    }
-
-    // Metrics are open unless there is a token. The addresses are real ones.
-    let open = Running::start(command(&agent("0")).args(["--metrics-port", "0"]));
-    let (port, metrics) = (open.addr("agent"), open.addr("metrics"));
-    let started = Instant::now();
-    while !open.log().contains("can read the metrics") {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "{}",
-            open.log()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let said = open.log();
-    assert!(said.contains(&format!("reach {metrics}")) && said.contains("host names"));
-    let port = port.rsplit(':').next().unwrap();
-    assert!(said.contains(&format!("<this machine>:{port}")), "{said}");
 }
 
 /// An HTTPS server that only answers clients with a certificate of its CA.
 /// Returns its address and the number of answers.
-fn https_server(files: &TlsConfig) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
-    let config = netanvil_proto::build_server_config(files).unwrap();
+fn https_server(tls: Arc<rustls::ServerConfig>) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let answers = Arc::new(AtomicUsize::new(0));
     let count = answers.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (config, count) = (config.clone(), count.clone());
+            let (tls, count) = (tls.clone(), count.clone());
             std::thread::spawn(move || {
-                let connection = rustls::ServerConnection::new(config).unwrap();
+                let connection = rustls::ServerConnection::new(tls).unwrap();
                 let mut stream = rustls::StreamOwned::new(connection, stream);
                 let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
                 while stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {
@@ -1065,26 +1093,27 @@ fn https_server(files: &TlsConfig) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     (addr, answers)
 }
 
+/// The middle of a key, which is the same however it is quoted.
+fn part_of(key: &str) -> &str {
+    &key.lines().nth(1).unwrap()[..24]
+}
+
 /// The CA, certificate and key for a target are part of the test, so an agent
-/// needs no files. Nobody finds them in its log.
+/// needs no files. Nobody finds them in its log, nor its own key.
 #[test]
 fn an_agent_uses_the_certificates_in_a_test() {
-    let dir = tempfile::tempdir().unwrap();
-    let made = Command::new(GEN_CERTS)
-        .arg(dir.path())
-        .output_in_time()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
-    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-    let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
-    let (target, answers) = https_server(&TlsConfig {
-        ca_cert: path("ca.crt"),
-        cert: path("agent-localhost.crt"),
-        key: path("agent-localhost.key"),
-    });
-    let key = read("leader.key");
-    // The middle of the key, which is the same however it is quoted.
-    let secret = &key.lines().nth(2).unwrap()[..24];
+    // The target has a CA of its own.
+    let of_target = Machine::new();
+    let (target, answers) = https_server(of_target.access(Kind::Server).tls);
+    let Files {
+        trusted,
+        certificate,
+        key: key_file,
+    } = of_target.dir().files(Kind::Operator);
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    let key = read(&key_file);
+    let secret = part_of(&key);
+    let own_key = read(&machine().dir().key(Kind::Agent));
     let config = |tls: TlsClientConfig| TestConfig {
         targets: vec![format!("https://localhost:{}/", target.port())],
         duration: Duration::from_secs(1),
@@ -1094,17 +1123,17 @@ fn an_agent_uses_the_certificates_in_a_test() {
         ..Default::default()
     };
     let good = TlsClientConfig {
-        ca_cert: Some(read("ca.crt")),
-        client_cert: Some(read("leader.crt")),
+        ca_cert: Some(read(&trusted)),
+        client_cert: Some(read(&certificate)),
         client_key: Some(key.clone()),
         ..Default::default()
     };
-    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
-    let agent = Running::start(command(&args).env("RUST_LOG", "trace,wasmtime=off,cranelift=off"));
+    let agent = Running::start(command(&AGENT).env("RUST_LOG", "trace,wasmtime=off,cranelift=off"));
     let addr = agent.addr("agent");
+    let leader = client(Kind::Leader);
 
     let start = |config: &Value| {
-        let (status, answer) = post(&addr, "/test/start", EXAMPLE, config);
+        let (status, answer) = post(&leader, &addr, "/test/start", config);
         assert!(!answer.to_string().contains(secret), "{answer}");
         status
     };
@@ -1133,31 +1162,34 @@ fn an_agent_uses_the_certificates_in_a_test() {
 
     assert_eq!(start(&good), 200);
     let started = Instant::now();
-    while get(&addr, "/test/result", None) != 200 {
+    while get(&leader, &addr, "/test/result") != 200 {
         assert!(started.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(50));
     }
-    let result = client().get(format!("http://{addr}/test/result")).send();
+    let result = leader.get(url(&addr, "/test/result")).send();
     let result: Value = result.unwrap().json().unwrap();
     assert_eq!(result["total_errors"], 0, "{result}");
     assert!(result["total_requests"].as_u64().unwrap() > 30, "{result}");
     assert!(answers.load(Ordering::SeqCst) > 30);
-    assert!(!agent.log().contains(secret), "the log contains the key");
+    let keeps_secrets = || {
+        let log = agent.log();
+        !log.contains(secret) && !log.contains(part_of(&own_key))
+    };
+    assert!(keeps_secrets(), "the log contains a key");
 
     // The same by way of a leader, which reads the files.
     let before = answers.load(Ordering::SeqCst);
-    let url = format!("https://localhost:{}/", target.port());
-    let output = command(&["leader", "--workers", &addr, "--url", &url, "--rps", "50"])
-        .args(["--duration", "1s", "--target-ca", &path("ca.crt")])
-        .args(["--target-cert", &path("leader.crt")])
-        .args(["--target-key", &path("leader.key")])
-        .arg("--allow-unencrypted-target-key")
+    let target = format!("https://localhost:{}/", target.port());
+    let output = command(&["leader", "--workers", &addr, "--url", &target])
+        .args(["--rps", "50", "--duration", "1s", "--target-ca"])
+        .args([&trusted, Path::new("--target-cert"), &certificate])
+        .args([Path::new("--target-key"), &key_file])
         .output_in_time()
         .unwrap();
     let said = [output.stdout, output.stderr].concat();
     let said = String::from_utf8_lossy(&said);
     assert!(output.status.success(), "{said}");
-    assert!(!said.contains(secret) && !agent.log().contains(secret));
+    assert!(!said.contains(secret) && keeps_secrets());
     assert!(answers.load(Ordering::SeqCst) > before + 30, "{said}");
 }
 
@@ -1165,33 +1197,19 @@ fn an_agent_uses_the_certificates_in_a_test() {
 #[test]
 fn a_submitted_test_can_have_certificates_for_its_target() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(gen_certs(dir.path(), &[], &[]).status.success());
-    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-    let read = |name: &str| std::fs::read_to_string(path(name)).unwrap();
-    let files = |who: &str| {
-        let (cert, key) = (path(&format!("{who}.crt")), path(&format!("{who}.key")));
-        let ca = path("ca.crt");
-        ["--tls-ca", &ca, "--tls-cert", &cert, "--tls-key", &key].map(str::to_owned)
-    };
-    let (target, answers) = https_server(&TlsConfig {
-        ca_cert: path("ca.crt"),
-        cert: path("agent-localhost.crt"),
-        key: path("agent-localhost.key"),
-    });
-    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
-    let agent = Running::start(command(&args).args(files("agent-localhost")));
-    let worker = agent.addr("agent").replace("127.0.0.1", "localhost");
-
-    let results = path("results");
-    let leader = |tls: &[String]| {
-        let args = ["leader-server", "--workers", &worker, "--results-dir"];
-        let more = [&results, "--listen", "127.0.0.1:0"];
-        let leader = Running::start(command(&args).args(more).args(tls));
-        let addr = leader.addr("leader API");
-        (leader, addr)
-    };
-    let key = read("leader.key");
-    let secret = &key.lines().nth(2).unwrap()[..24];
+    let results = dir.path().join("results");
+    let of_target = Machine::new();
+    let (target, answers) = https_server(of_target.access(Kind::Server).tls);
+    let files = of_target.dir().files(Kind::Operator);
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    let key = read(&files.key);
+    let secret = part_of(&key);
+    let agent = Running::start(&mut command(&AGENT));
+    let worker = agent.addr("agent");
+    let mut args = daemon(results.to_str().unwrap(), "127.0.0.1:0", &[]);
+    args[2] = &worker;
+    let daemon = Running::start(&mut command(&args));
+    let addr = daemon.addr("leader API");
     let test = json!({
         "targets": [format!("https://localhost:{}/", target.port())],
         "duration": "1s",
@@ -1200,52 +1218,37 @@ fn a_submitted_test_can_have_certificates_for_its_target() {
         "tracked_response_headers": ["X-Cache"],
         "md5_check_enabled": true,
         "tls_client": {
-            "ca_cert": read("ca.crt"),
-            "client_cert": read("leader.crt"),
+            "ca_cert": read(&files.trusted),
+            "client_cert": read(&files.certificate),
             "client_key": key,
         },
     });
-    let run = |addr: &str| {
-        let (status, answer) = post(addr, "/tests", EXAMPLE, &test);
-        assert_eq!(status, 200, "{answer}");
-        let id = answer["test"]["id"].as_str().unwrap().to_owned();
-        let started = Instant::now();
-        loop {
-            let info = client().get(format!("http://{addr}/tests/{id}")).send();
-            let info = info.unwrap().text().unwrap();
-            assert!(!info.contains(secret), "{info}");
-            let info: Value = serde_json::from_str(&info).unwrap();
-            if ["completed", "failed"].contains(&info["status"].as_str().unwrap()) {
-                break info;
-            }
-            assert!(started.elapsed() < Duration::from_secs(30), "{info}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    let operator = client(Kind::Operator);
+    let (status, answer) = post(&operator, &addr, "/tests", &test);
+    assert_eq!(status, 200, "{answer}");
+    let id = answer["test"]["id"].as_str().unwrap().to_owned();
+    let see = |path: &str| {
+        let answer = operator.get(url(&addr, path)).send().unwrap();
+        let answer = answer.text().unwrap();
+        assert!(!answer.contains(secret), "{answer}");
+        serde_json::from_str::<Value>(&answer).unwrap()
     };
-
-    let (daemon, addr) = leader(&files("leader"));
-    let info = run(&addr);
+    let started = Instant::now();
+    let info = loop {
+        let info = see(&format!("/tests/{id}"));
+        if ["completed", "failed"].contains(&info["status"].as_str().unwrap()) {
+            break info;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{info}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(info["status"], "completed", "{info}");
-    let url = format!(
-        "http://{addr}/tests/{}/result",
-        info["id"].as_str().unwrap()
-    );
-    let answer: Value = client().get(url).send().unwrap().json().unwrap();
+    let answer = see(&format!("/tests/{id}/result"));
     let result = &answer["result"];
     assert_eq!(result["total_errors"], 0, "{answer}");
     assert_eq!(result["verdict"]["passed"], true, "{result}");
-    let answered = answers.load(Ordering::SeqCst);
-    assert!(answered > 30);
+    assert!(answers.load(Ordering::SeqCst) > 30);
     assert!(!daemon.log().contains(secret) && !agent.log().contains(secret));
-    drop(daemon);
-
-    // Not without encryption.
-    let (daemon, addr) = leader(&[]);
-    let info = run(&addr);
-    assert_eq!(info["status"], "failed", "{info}");
-    let error = info["error"].as_str().unwrap();
-    assert!(error.contains("unencrypted"), "{error}");
-    assert_eq!(answers.load(Ordering::SeqCst), answered);
     drop(daemon);
 
     let mut stored = 0;
@@ -1254,200 +1257,14 @@ fn a_submitted_test_can_have_certificates_for_its_target() {
         assert!(!text.contains(secret), "{text}");
         stored += usize::from(text.contains("[not stored]"));
     }
-    assert_eq!(stored, 2);
-}
-
-const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
-
-/// Run it for a directory.
-fn gen_certs(dir: &Path, options: &[&str], names: &[&str]) -> Output {
-    let mut script = Command::new(GEN_CERTS);
-    script
-        .args(options)
-        .arg(dir)
-        .args(names)
-        .output_in_time()
-        .unwrap()
-}
-
-/// The files in a directory and what is in them.
-fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
-    let name = |e: &std::fs::DirEntry| e.file_name().into_string().unwrap();
-    entries
-        .map(|e| (name(&e), std::fs::read(e.path()).unwrap_or_default()))
-        .collect()
-}
-
-#[test]
-fn generated_keys_are_private_and_certificates_complete() {
-    use std::os::unix::fs::PermissionsExt;
-    let outer = tempfile::tempdir().unwrap();
-    let dir = outer.path().join("certs");
-    let run = |names: &[&str]| gen_certs(&dir, &[], names);
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    for bad in ["999.1.1.1", "agent:9090", "a,DNS:b", ""] {
-        let made = run(&["agent.example", bad]);
-        let said = String::from_utf8_lossy(&made.stderr);
-        assert!(
-            !made.status.success() && said.contains(&format!("'{bad}'")),
-            "{said}"
-        );
-    }
-    assert!(!dir.exists());
-
-    let names = ["agent.example", "192.0.2.1", "2001:db8::1"];
-    assert!(run(&names).status.success());
-    assert_eq!(mode(&dir), 0o700);
-    let keys = ["ca.key", "agent-agent.example.key", "leader.key"].map(|name| dir.join(name));
-    for key in &keys {
-        assert_eq!(mode(key), 0o600);
-        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    assert!(run(&names).status.success());
-    for key in &keys {
-        assert_eq!(mode(key), 0o600, "{key:?}");
-    }
-    // What Python checks as well.
-    let ca = dir.join("ca.crt");
-    let verified = Command::new("openssl")
-        .args(["verify", "-x509_strict", "-CAfile"])
-        .args([&ca, &ca])
-        .args([dir.join("agent-agent.example.crt"), dir.join("leader.crt")])
-        .output_in_time()
-        .unwrap();
-    assert!(verified.status.success(), "{verified:?}");
-}
-
-/// Whoever has an agent already does not have to touch it for another one.
-#[test]
-fn agents_can_be_added_later() {
-    let outer = tempfile::tempdir().unwrap();
-    let dir = outer.path().join("certs");
-    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
-    let agent = |name: &str| {
-        let args = [
-            "agent",
-            "--listen",
-            "127.0.0.1:0",
-            "--cores",
-            "1",
-            "--trusted-san",
-            "leader",
-        ];
-        let (cert, key) = (path(&format!("{name}.crt")), path(&format!("{name}.key")));
-        let files = [
-            "--tls-ca",
-            &path("ca.crt"),
-            "--tls-cert",
-            &cert,
-            "--tls-key",
-            &key,
-        ];
-        let agent = Running::start(command(&args).args(files));
-        let addr = agent.addr("agent");
-        (agent, addr.replace("127.0.0.1", "localhost"))
-    };
-    let target = recording::http();
-    let url = format!("http://{}/", target.addr);
-    let run = |workers: &str| {
-        let files = [
-            "--tls-ca",
-            &path("ca.crt"),
-            "--tls-cert",
-            &path("leader.crt"),
-        ];
-        command(&["leader", "--workers", workers, "--url", &url, "--rps", "50"])
-            .args(["--duration", "1s", "--tls-key", &path("leader.key")])
-            .args(files)
-            .output_in_time()
-            .unwrap()
-    };
-    assert!(gen_certs(&dir, &[], &["one.example"]).status.success());
-    let first = contents(&dir);
-    let (_one, one) = agent("agent-one.example");
-    assert!(gen_certs(&dir, &[], &["two.example"]).status.success());
-    let second = contents(&dir);
-    assert_eq!(second.len(), first.len() + 2);
-    assert!(first.iter().all(|(name, content)| second[name] == *content));
-    let (_two, two) = agent("agent-two.example");
-    let output = run(&format!("{one},{two}"));
-    assert!(output.status.success(), "{output:?}");
-
-    // Whatever fails, nothing is lost.
-    let bin = outer.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let real = std::env::var("PATH").unwrap();
-    let fake = "#!/bin/sh\ncase \"$1\" in \"$FAIL\") echo example failure >&2; exit 1;; esac\n\
-                PATH=${PATH#*:}; exec openssl \"$@\"\n";
-    let fake_path = bin.join("openssl");
-    std::fs::write(&fake_path, fake).unwrap();
-    std::fs::set_permissions(
-        &fake_path,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
-    let broken = format!("{}:{real}", bin.display());
-    for step in ["req", "x509"] {
-        for options in [&[][..], &["--new-ca"]] {
-            let made = Command::new(GEN_CERTS)
-                .args(options)
-                .arg(&dir)
-                .arg("one.example")
-                .env("PATH", &broken)
-                .env("FAIL", step)
-                .output_in_time()
-                .unwrap();
-            let said = String::from_utf8_lossy(&made.stderr);
-            assert!(
-                !made.status.success() && said.contains("example failure"),
-                "{said}"
-            );
-            assert_eq!(contents(&dir), second, "{step} {options:?}");
-        }
-    }
-
-    // Half a CA is no reason to make another one, nor is none.
-    let away = outer.path().join("away");
-    for files in [&["ca.key"][..], &["ca.crt"], &["ca.key", "ca.crt"]] {
-        std::fs::create_dir_all(&away).unwrap();
-        for file in files {
-            std::fs::rename(dir.join(file), away.join(file)).unwrap();
-        }
-        let before = contents(&dir);
-        let made = gen_certs(&dir, &[], &["three.example"]);
-        assert!(!made.status.success(), "{files:?}: {made:?}");
-        assert_eq!(contents(&dir), before);
-        for file in files {
-            std::fs::rename(away.join(file), dir.join(file)).unwrap();
-        }
-    }
-
-    // Only on request, and the old files are kept.
-    let made = gen_certs(&dir, &["--new-ca"], &["one.example"]);
-    let said = String::from_utf8_lossy(&made.stdout);
-    assert!(
-        made.status.success() && said.contains("EVERY node"),
-        "{made:?}"
-    );
-    let third = contents(&dir);
-    let is_backup = |name: &&String| name.starts_with("old-");
-    let backup = third.keys().find(is_backup).unwrap();
-    assert_eq!(contents(&dir.join(backup)), second);
-    for name in ["ca.crt", "ca.key", "leader.crt", "agent-one.example.crt"] {
-        assert_ne!(third[name], second[name], "{name}");
-    }
-    assert!(
-        !third.contains_key("agent-two.example.crt"),
-        "of no use any more"
-    );
-    assert!(!run(&one).status.success(), "this agent has the old files");
+    assert_eq!(stored, 1);
 }
 
 #[test]
 fn unknown_options_of_a_test_are_errors() {
-    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
+    let agent = Running::start(&mut command(&AGENT));
     let addr = agent.addr("agent");
+    let leader = client(Kind::Leader);
     let good = serde_json::to_value(TestConfig {
         targets: vec!["https://127.0.0.1:1/".into()],
         duration: Duration::from_secs(1),
@@ -1462,7 +1279,7 @@ fn unknown_options_of_a_test_are_errors() {
     ] {
         let mut bad = good.clone();
         bad.pointer_mut(object).unwrap()[field] = "example".into();
-        let (status, answer) = post(&addr, "/test/start", EXAMPLE, &bad);
+        let (status, answer) = post(&leader, &addr, "/test/start", &bad);
         let error = answer["error"].as_str().unwrap_or_default();
         assert_eq!(status, 400, "{answer}");
         assert!(
@@ -1470,82 +1287,5 @@ fn unknown_options_of_a_test_are_errors() {
             "{error}"
         );
     }
-    assert_eq!(post(&addr, "/test/start", EXAMPLE, &good).0, 200);
-}
-
-/// The certificates of `scripts/gen-certs.sh`, which needs openssl.
-#[test]
-fn certificates_say_who_may_control_whom() {
-    let dir = tempfile::tempdir().unwrap();
-    let made = Command::new(GEN_CERTS)
-        .arg(dir.path())
-        .args(["agent.example", "192.0.2.1"])
-        .output_in_time()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
-    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-    let file_of = |who: &str| match who {
-        "agent" => "agent-agent.example".to_string(),
-        who => who.to_string(),
-    };
-    let (ca, results) = (path("ca.crt"), path("results"));
-    let files = |prefix: &str, who: &str| {
-        [
-            ("ca", ca.clone()),
-            ("cert", path(&format!("{}.crt", file_of(who)))),
-            ("key", path(&format!("{}.key", file_of(who)))),
-        ]
-        .into_iter()
-        .flat_map(|(what, path)| [format!("--{prefix}-{what}"), path])
-        .collect::<Vec<_>>()
-    };
-
-    // To an agent that lets every certificate of the CA in.
-    let agent = Running::start(
-        command(&["agent", "--listen", "0", "--cores", "1"]).args(files("tls", "agent")),
-    );
-    let addr = agent.addr("agent");
-    assert!(addr.starts_with("0.0.0.0:"));
-    let worker = format!("localhost:{}", addr.rsplit(':').next().unwrap());
-    let target = recording::http();
-    let url = format!("http://{}/", target.addr);
-    let run = |who: &str| {
-        command(&["leader", "--workers", &worker, "--url", &url, "--rps", "50"])
-            .args(["--duration", "1s"])
-            .args(files("tls", who))
-            .output_in_time()
-            .unwrap()
-    };
-    assert!(!run("agent").status.success(), "one agent controls another");
-    assert!(target.requests().is_empty());
-    let output = run("leader");
-    assert!(output.status.success(), "{output:?}");
-
-    // To the API of a leader.
-    let mut args = daemon(&results, "0", &["--api-trusted-san", "leader"]);
-    let api = files("api-tls", "agent");
-    args.extend(api.iter().map(String::as_str));
-    let leader = Running::start(&mut command(&args));
-    let addr = leader.addr("leader API");
-    let port = addr.rsplit(':').next().unwrap();
-    let read = |name: &str| std::fs::read(path(name)).unwrap();
-    let see = |identity: Option<&str>| {
-        let ca = reqwest::Certificate::from_pem(&read("ca.crt")).unwrap();
-        let mut builder = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .add_root_certificate(ca);
-        if let Some(who) = identity {
-            let pem = [read(&format!("{who}.crt")), read(&format!("{who}.key"))].concat();
-            builder = builder.identity(reqwest::Identity::from_pem(&pem).unwrap());
-        }
-        let url = format!("https://localhost:{port}/tests");
-        builder
-            .build()
-            .unwrap()
-            .get(url)
-            .send()
-            .map(|a| a.status().as_u16())
-    };
-    assert_eq!(see(Some("leader")).unwrap(), 200);
-    assert!(see(None).is_err());
+    assert_eq!(post(&leader, &addr, "/test/start", &good).0, 200);
 }

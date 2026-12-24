@@ -438,6 +438,40 @@ fn worker_setup_time_is_not_measured_as_latency() {
     );
 }
 
+/// CPU time that the calling thread has used.
+fn cpu_time() -> Duration {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: the pointer is valid, and a successful call has written to it.
+    let time = unsafe {
+        let clock = libc::CLOCK_THREAD_CPUTIME_ID;
+        assert_eq!(libc::clock_gettime(clock, time.as_mut_ptr()), 0);
+        time.assume_init()
+    };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// It must not take the changes of the rate for overdue because the setup took
+/// time.
+#[test]
+fn the_coordinator_sleeps_between_steps_after_a_slow_setup() {
+    let millis = Duration::from_millis;
+    let config = TestConfig {
+        duration: millis(1500),
+        rate: RateConfig::Step {
+            steps: (0..5).map(|i| (millis(300) * i, 10.0)).collect(),
+        },
+        ..one_second_at(1.0)
+    };
+    let before = cpu_time();
+    run_test(config, move |_| {
+        std::thread::sleep(millis(1000));
+        MockExecutor::instant()
+    })
+    .unwrap();
+    let used = cpu_time() - before;
+    assert!(used < millis(300), "{used:?} of CPU time");
+}
+
 /// Generates requests, then panics.
 struct PanickingGenerator(u32);
 

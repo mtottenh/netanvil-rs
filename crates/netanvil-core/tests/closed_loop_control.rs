@@ -952,6 +952,155 @@ fn release_during_exploration_keeps_the_held_rate() {
     assert_between("final rate", sim.rate(), 950.0, 1050.0);
 }
 
+const PARTS: [f64; 3] = [0.1, 0.5, 0.9];
+const INTERVALS: [f64; 3] = [1.0, 3.0, 30.0];
+
+/// A limit of 100 ms on p99, or p99 kept at 100 ms, from 1000 rps on.
+fn limited(kind: &str) -> Value {
+    let c = match kind {
+        "threshold" => threshold("latency", json!("LatencyP99"), 100.0, json!({})),
+        _ => setpoint(json!("LatencyP99"), 100.0, json!({ "kp": 0.3, "ki": 0.05 })),
+    };
+    adaptive(10.0, 5000.0, 1000.0, json!([c]), json!({}))
+}
+
+fn set_max(sim: &mut Loop, max: f64) -> f64 {
+    let params = json!({ "max_rps": max });
+    sim.controller.apply_update("set_max_rps", &params).unwrap();
+    sim.rate()
+}
+
+fn hold_and_release(sim: &mut Loop, rate: f64) -> f64 {
+    sim.controller.pause(rate);
+    sim.controller.resume_from(rate);
+    sim.rate()
+}
+
+type Command = fn(&mut Loop, f64) -> f64;
+const COMMANDS: [(&str, Command); 2] = [("max", set_max), ("hold", hold_and_release)];
+
+#[test]
+fn a_rate_lowered_by_command_is_not_judged_by_the_requests_before() {
+    for kind in ["threshold", "setpoint"] {
+        for (name, command) in COMMANDS {
+            for (dt, part) in INTERVALS.iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
+                let case = format!("{kind}, {name}, {part} of {dt} s");
+                let mut sim = Loop::new(limited(kind), dt, 100.0 * dt);
+                let mut queue = Queue::new(5.0);
+                sim.run_with_command(part, &mut queue, 500.0, |sim| command(sim, 200.0));
+                assert_eq!(sim.rate(), 200.0, "{case}");
+                let run = sim.run(8.0 * dt, |_, rate, dt| queue.step(rate, 500.0, dt));
+                assert_eq!(lowest(&run), 200.0, "{case}: {run:?}");
+            }
+        }
+    }
+}
+
+/// Everything above 50 rps takes `ms`.
+fn overloaded(rate: f64, dt: f64, ms: f64) -> MetricsSummary {
+    with_p99(window(rate, dt), if rate > 50.0 { ms } else { 10.0 })
+}
+
+/// For how many windows the rate stays where it is.
+fn windows_until_lower(sim: &mut Loop, ms: f64) -> usize {
+    let rate = sim.rate();
+    let dt = sim.dt;
+    for windows in 1..=20 {
+        sim.run(dt, |_, rate, dt| overloaded(rate, dt, ms));
+        if sim.rate() < rate {
+            return windows;
+        }
+    }
+    panic!("still at {rate:.0}");
+}
+
+#[test]
+fn an_overload_that_goes_on_after_a_command_is_cut_as_soon_as_after_a_cut() {
+    for (dt, ms) in INTERVALS
+        .iter()
+        .flat_map(|dt| [(*dt, 150.0), (*dt, 1000.0)])
+    {
+        let mut sim = Loop::new(limited("threshold"), dt, 100.0 * dt);
+        windows_until_lower(&mut sim, ms);
+        // A cut can take several windows. The wait starts with the last one.
+        let mut after_a_cut = 1;
+        while after_a_cut == 1 {
+            after_a_cut = windows_until_lower(&mut sim, ms);
+        }
+        for kind in ["threshold", "setpoint"] {
+            for (name, command) in COMMANDS {
+                for part in PARTS {
+                    let case = format!("{kind}, {name}, {ms} ms, {part} of {dt} s");
+                    let mut sim = Loop::new(limited(kind), dt, 100.0 * dt);
+                    let before = Duration::from_secs_f64(part * dt);
+                    sim.clock.advance(before);
+                    let rate = command(&mut sim, 200.0);
+                    sim.clock.advance(Duration::from_secs_f64(dt) - before);
+                    sim.controller.update(&overloaded(rate, dt, ms));
+                    assert_eq!(sim.rate(), 200.0, "{case}: too early");
+                    let windows = windows_until_lower(&mut sim, ms);
+                    // The rest of the window with the command may count or not.
+                    assert!(
+                        (after_a_cut - 1..=after_a_cut).contains(&windows),
+                        "{case}: {windows} windows, {after_a_cut} after a cut"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn commands_that_hardly_change_the_rate_do_not_put_off_a_cut() {
+    for kind in ["threshold", "setpoint"] {
+        let mut sim = Loop::new(limited(kind), 3.0, 300.0);
+        for i in 1..=5 {
+            sim.clock.advance(Duration::from_secs(1));
+            set_max(&mut sim, 1000.0 * 0.99_f64.powi(i));
+            sim.clock.advance(Duration::from_secs(2));
+            let rate = sim.rate();
+            sim.controller.update(&overloaded(rate, 3.0, 150.0));
+        }
+        assert!(sim.rate() < 900.0, "{kind}: {:.1}", sim.rate());
+    }
+    // Many small steps are a large one.
+    let mut sim = Loop::new(limited("threshold"), 3.0, 300.0);
+    let mut queue = Queue::new(5.0);
+    sim.run_with_command(0.5, &mut queue, 500.0, |sim| {
+        (0..40).for_each(|i| {
+            set_max(sim, 1000.0 - 20.0 * f64::from(i + 1));
+        });
+        sim.rate()
+    });
+    assert_eq!(sim.rate(), 200.0);
+}
+
+#[test]
+fn an_overload_during_a_long_hold_is_cut_right_after_the_release() {
+    let mut sim = Loop::new(limited("threshold"), 3.0, 300.0);
+    sim.controller.pause(200.0);
+    sim.clock.advance(Duration::from_secs(60));
+    sim.controller.resume_from(200.0);
+    sim.run(3.0, |_, rate, dt| overloaded(rate, dt, 150.0));
+    assert!(sim.rate() < 200.0, "{:.1}", sim.rate());
+}
+
+#[test]
+fn a_lower_maximum_does_not_end_a_cut_that_leads_further_down() {
+    let extra = json!({ "rate_change_limits": { "max_decrease_pct": 0.1 } });
+    let c = threshold("latency", json!("LatencyP99"), 100.0, json!({}));
+    let mut sim = Loop::new(
+        adaptive(10.0, 5000.0, 1000.0, json!([c]), extra),
+        3.0,
+        300.0,
+    );
+    sim.run(3.0, |_, rate, dt| overloaded(rate, dt, 1000.0));
+    assert_between("on the way", sim.rate(), 890.0, 910.0);
+    set_max(&mut sim, 800.0);
+    sim.run(3.0, |_, rate, dt| overloaded(rate, dt, 1000.0));
+    assert_between("further down", sim.rate(), 710.0, 730.0);
+}
+
 #[test]
 fn control_actions_are_validated_and_take_effect() {
     let c = json!([

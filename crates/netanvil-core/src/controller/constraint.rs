@@ -96,6 +96,10 @@ pub trait Constraint {
 
     fn evaluate(&mut self, ctx: &EvalContext) -> Evaluation;
 
+    /// What `evaluate` has just read may still describe a higher rate that
+    /// somebody has replaced: do not let it influence later evaluations.
+    fn disregard(&mut self) {}
+
     /// Learn what rate will be applied next, whoever decided it, and which one
     /// it replaces.
     fn settle(&mut self, before: f64, applied: f64);

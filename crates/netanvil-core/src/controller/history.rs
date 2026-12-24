@@ -33,6 +33,12 @@ impl RateHistory {
             .map(|(_, rate)| *rate)
     }
 
+    /// When a rate above `limit` was last applied.
+    pub fn last_above(&self, limit: f64) -> Option<Instant> {
+        let last = self.windows.iter().rfind(|(_, rate)| *rate > limit);
+        last.map(|(end, _)| *end)
+    }
+
     pub fn clear(&mut self) {
         self.windows.clear();
     }
@@ -58,5 +64,10 @@ mod tests {
         assert_eq!(history.rate_before(now, secs(9)), Some(3.0));
         assert_eq!(history.rate_before(now, secs(10)), Some(2.0));
         assert_eq!(history.rate_before(now, secs(100)), Some(1.0));
+
+        history.record(start + secs(18), 2.0);
+        assert_eq!(history.last_above(5.0), None);
+        assert_eq!(history.last_above(4.5), Some(start + secs(15)));
+        assert_eq!(history.last_above(1.5), Some(start + secs(18)));
     }
 }

@@ -4,8 +4,10 @@
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_runner::Hooks;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
@@ -16,6 +18,10 @@ use netanvil_types::{
 };
 use serde_json::{json, Value};
 
+fn new_server(cores: usize) -> AgentServer {
+    AgentServer::new("127.0.0.1:0", cores, None, testing::access(Kind::Agent)).unwrap()
+}
+
 struct Agent {
     url: String,
     client: reqwest::blocking::Client,
@@ -23,13 +29,23 @@ struct Agent {
 
 impl Agent {
     fn start() -> Self {
-        Self::serve(AgentServer::new("127.0.0.1:0", 1, None).unwrap())
+        Self::serve(new_server(1))
     }
 
     fn serve(server: AgentServer) -> Self {
-        let url = format!("http://{}", server.local_addr().unwrap());
-        std::thread::spawn(move || server.run());
+        Self::serve_after(|| (), server)
+    }
+
+    /// Call `first` on the thread of the agent.
+    fn serve_after(first: impl FnOnce() + Send + 'static, server: AgentServer) -> Self {
+        let url = format!("https://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            first();
+            server.run()
+        });
+        let certificate = testing::client(Kind::Leader, Kind::Agent);
         let client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls((*certificate.tls).clone())
             .no_proxy()
             .timeout(Duration::from_secs(60))
             .build()
@@ -248,7 +264,7 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
 
 #[test]
 fn the_operator_limits_what_plugins_may_use() {
-    let mut server = AgentServer::new("127.0.0.1:0", 2, None).unwrap();
+    let mut server = new_server(2);
     let default = server.max_plugin_limits();
     assert!((128..=2048).contains(&default.memory_mb), "{default:?}");
     assert_eq!(default.load_timeout_ms, 30_000);
@@ -372,7 +388,7 @@ fn the_submission_policy_applies_to_every_plugin_type() {
 #[test]
 fn a_test_refused_for_its_plugin_leaves_no_files() {
     let dir = tempfile::tempdir().unwrap();
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut server = new_server(1);
     server.set_artifact_dir(dir.path().into());
     let max = server.max_plugin_limits();
     let agent = Agent::serve(server);
@@ -464,7 +480,7 @@ fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
 
 #[test]
 fn a_test_that_takes_too_long_to_start_is_abandoned() {
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut server = new_server(1);
     // Also the limit for the second test, which needs a fraction of a second on
     // an idle machine. The first one takes far longer to load.
     server.set_start_timeout(Duration::from_secs(15));
@@ -499,22 +515,12 @@ fn the_agent_has_more_priority_than_a_plugin_that_loads() {
         stat.rsplit_once(") ")?.1.split(' ').nth(16)?.parse().ok()
     };
     let ordinary = nice("/proc/thread-self/stat".as_ref()).unwrap();
-    let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    let url = format!("http://{}", server.local_addr().unwrap());
     let (task_tx, task_rx) = flume::bounded(1);
-    std::thread::spawn(move || {
+    let tell_task = move || {
         let task = std::fs::read_link("/proc/thread-self").unwrap();
         task_tx.send(task).unwrap();
-        server.run()
-    });
-    let agent = Agent {
-        url,
-        client: reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap(),
     };
+    let agent = Agent::serve_after(tell_task, new_server(1));
     let target = recording::http();
     std::thread::scope(|scope| {
         scope.spawn(|| agent.start_test(&slow_to_load(&target, 4)));
@@ -801,7 +807,7 @@ fn pushed_signals_reach_the_rate_controller() {
 #[test]
 fn the_event_log_is_written_by_an_agent() {
     let dir = tempfile::tempdir().unwrap();
-    let mut agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut agent = new_server(1);
     agent.set_artifact_dir(dir.path().into());
     let agent = Agent::serve(agent);
     let server = recording::http();

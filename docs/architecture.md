@@ -809,7 +809,7 @@ build without it.
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
 | Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
 | Somebody who may submit tests (`submitter`) | Generate any load | Trusted with that. But they can neither submit a plugin nor control the tests of others. A test cannot name files on the leader or an agent, and agents only obey leaders |
-| Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that |
+| Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that. The leader records what they do |
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
 | An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody |
 | Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
@@ -847,7 +847,7 @@ knows some of them, and refuses the others even if the same CA has signed them:
 | `leader-server` | `server.crt` | `operator`, `submitter`, `viewer`, `signal`, `metrics` |
 | `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `viewer`, `signal`, `metrics` |
 
-So an operator can only use agents through a leader, and the
+So an operator cannot use agents directly, where nothing would record it, and the
 certificate of a leader is no use at the API of a leader. `Kind::permissions` in
 `netanvil-serve` has the only list of who may do what, and no other code asks who a
 client is. Each service can list its routes. Tests compare all this with
@@ -880,6 +880,41 @@ stays hidden until somebody adds it to the list of those that are open, in
 `netanvil_types::spec`. The errors of a test with a plugin are hidden, too, because they
 can quote its code. For all others there is `plugin_sha256`, which only says whether two
 tests have the same one.
+
+**Audit log.** `Audit` in `netanvil-serve` writes one line of JSON for each change, with
+the certificate of the client, and for clients that are refused. That happens in the
+layer that also checks permissions, so a new route needs nothing for it, and where
+connections are accepted. All services write these lines to their log after `audit:`. A
+leader daemon also has a file for them (`--audit-log`), which only its own user can read,
+and does not start without it.
+
+| Field | Content |
+|-------|---------|
+| `time` | When the answer was ready, in UTC |
+| `name`, `kind` | What the certificate says about the client, or `null` if it has no clear mark |
+| `serial` | The serial number of the certificate, as in `certs list` |
+| `address` | Where the connection comes from |
+| `permission` | What was needed, such as `submit_plugin`. For a path that does not exist, `null` |
+| `method`, `path` | The request |
+| `test` | The ID of the test that it is about, or `null` |
+| `status`, `error` | The answer, and what was wrong if it is not a success |
+| `left_out` | How many of the same were not written down since the last line about them |
+
+A successful change always has a line, also if the client hangs up before it gets the
+answer. The same refusal of the same certificate has at most one line per minute, and so
+have the signals of one program, as both can come in any number. Reads, and requests that
+are not possible, are only in the log, at the level `debug`. So are those of a leader
+to an agent, which writes down instead whose test it prepares.
+
+A client whose certificate has ended, comes from another CA or is not there at all gets
+no connection. Such a line only has `time`, `address`, `error` and `left_out`, because
+the request is not read, and what such a certificate says proves nothing. All that are
+refused for the same reason share one line per minute. Other connections that fail are
+only in the log, at the level `debug`.
+
+A test also keeps who has cancelled it, and its first 100 changes, for as long as it is
+stored. All this is a record and not proof: it says whose key was used, and whoever can
+write to the files of the daemon can change it.
 
 **Both directions.** A leader only sends a test to an address if the certificate there
 is valid for this address and has the mark of an agent, so nobody can pose as an agent

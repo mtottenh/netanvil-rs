@@ -46,6 +46,11 @@ workload) where an external scheduler or UI drives test execution.
 	Maximum number of completed results to retain. Older results are
 	pruned when the cap is exceeded. Default: _100_.
 
+*--audit-log* _FILE_
+	File to which the daemon adds a line for each change that a client makes, and
+	for clients that it refuses, see *AUDIT LOG*. Default: _audit.jsonl_ in
+	*--results-dir*.
+
 *--artifact-dir* _DIR_
 	Directory in which submitted tests may create files, which is created if
 	necessary. The _control_trace_ of a test is then the name of a new file
@@ -120,6 +125,31 @@ at the start. Restart the daemon for new ones.
 A proxy in front of the API has to pass on the connections as they are. If it ends
 TLS itself, the API only sees the certificate of the proxy, so all its users can do
 the same.
+
+# AUDIT LOG
+
+The daemon writes down who changes something. For each change, one line of JSON is
+added to the file of *--audit-log*, which only the user of the daemon can read. The
+same line is in the log of the daemon after _audit:_. This cannot be turned off, and
+without the file the daemon does not start. If it cannot be written to later, the log
+says so.
+
+A line has the _time_ in UTC, _name_, _kind_ and _serial_ number of the certificate
+that the client has shown, its _address_, the _permission_ that it needed, _method_
+and _path_ of the request, the ID of the _test_, and the _status_ of the answer with
+its _error_. *netanvil-cli certs list* shows the same serial numbers.
+
+There are also lines for clients that are refused, with the status 403. Somebody who
+does not even get a connection, because a certificate has ended or comes from another
+CA, is there with _address_ and _error_ only. Of what repeats itself, and of the
+signals of the same program, there is at most one line per minute, and _left\_out_
+says how many there were since the one before. Requests that only read something, or
+that were not possible, are not in the file. They are in the log with
+*RUST_LOG*=_debug_.
+
+The file grows with each change. It can be moved away at any time: the daemon then
+begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a
+test, and shows the first 100 changes.
 
 # METRICS OPTIONS
 

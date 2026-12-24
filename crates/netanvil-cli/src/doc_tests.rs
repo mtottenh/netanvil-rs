@@ -32,7 +32,8 @@ use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_certs::testing::Machine;
 use netanvil_certs::{Lifetime, Request};
 use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
-use netanvil_serve::{HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
+use netanvil_distributed::TestInfo;
+use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateConfig, SubmissionPolicy, TestConfig,
     TestSpec, CONTROL_INTERVALS, MAX_DURATION,
@@ -726,6 +727,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             workers: _,
             results_dir: _,
             max_results: _,
+            audit_log: _,
             metrics_port: _,
             no_submitted_metrics_url: _,
             external_metrics_url: _,
@@ -1691,6 +1693,47 @@ fn limits_of_services() -> Vec<Place> {
     places
 }
 
+fn limits_of_records() -> Vec<Place> {
+    let (architecture, daemon) = (
+        "docs/architecture.md",
+        "man/netanvil-cli-leader-server.1.scd",
+    );
+    let certs = "man/netanvil-cli-certs.1.scd";
+    let pause = match Audit::PAUSE.as_secs() {
+        60 => "minute".into(),
+        seconds => format!("{seconds} seconds"),
+    };
+    let at_most_one = format!("at most one line per {pause}");
+    let changes = format!("first {} changes", TestInfo::KEPT_CHANGES);
+    vec![
+        (
+            architecture,
+            paragraph(architecture, "A successful change always has a line"),
+            vec![at_most_one.clone()],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "A client whose certificate has ended"),
+            vec![format!("share one line per {pause}")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "A test also keeps who has cancelled it"),
+            vec![changes.clone()],
+        ),
+        (
+            daemon,
+            section(daemon, "# AUDIT LOG"),
+            vec![at_most_one, changes],
+        ),
+        (
+            certs,
+            paragraph(certs, "The log of the service says whom it has refused"),
+            vec![format!("at most one per {pause}")],
+        ),
+    ]
+}
+
 fn limits_of_certificates() -> Vec<Place> {
     let page = "man/netanvil-cli-certs.1.scd";
     let longest = Lifetime::longest;
@@ -1833,6 +1876,7 @@ fn limits_in_the_documentation_are_those_of_the_program() {
         ),
     ];
     places.extend(limits_of_services());
+    places.extend(limits_of_records());
     places.extend(limits_of_certificates());
     for page in [
         "man/netanvil-cli-test.1.scd",

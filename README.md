@@ -191,7 +191,8 @@ netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 --results-dir r
 
 Its API needs a certificate, too: `netanvil-cli certs request --as server ADDRESS...`.
 Whoever submits tests gets one with `netanvil-cli certs request --as submitter`, or
-`--as operator` for plugins and for the tests of others.
+`--as operator` for plugins and for the tests of others. The server writes down who has
+done what in `results/audit.jsonl`.
 
 Submit tests via the HTTP API:
 

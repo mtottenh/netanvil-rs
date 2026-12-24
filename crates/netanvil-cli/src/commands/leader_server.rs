@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
-use netanvil_serve::{HealthPort, Port, Service};
+use netanvil_serve::{Audit, HealthPort, Port, Service};
 use netanvil_types::{MetricsSource, SubmissionPolicy};
 
 use crate::access::{self, ApiFiles, Certificates, ClusterFiles, Exposure};
@@ -18,6 +18,7 @@ pub fn run(
     workers: Vec<String>,
     results_dir: String,
     max_results: usize,
+    audit_log: Option<PathBuf>,
     metrics_port: Option<u16>,
     certs: Option<PathBuf>,
     files: ClusterFiles,
@@ -47,9 +48,9 @@ pub fn run(
     );
 
     // Nothing else is touched if another one is running already.
-    let api = Service::bind(Port::LeaderServer, &listen, access.clone())
+    let mut api = Service::bind(Port::LeaderServer, &listen, access.clone())
         .with_context(|| format!("cannot listen on {listen}"))?;
-    let metrics = metrics_port
+    let mut metrics = metrics_port
         .map(|port| super::listen_for_metrics(Port::LeaderServer, port, access))
         .transpose()?;
     let health = health_listen
@@ -69,6 +70,14 @@ pub fn run(
 
     let loaded = store.list();
     tracing::info!(stored_tests = loaded.len(), "loaded test history from disk");
+
+    // Without a record of who does what, there is no leader for several people.
+    let audit_log = audit_log.unwrap_or_else(|| Path::new(&results_dir).join("audit.jsonl"));
+    let audit = Audit::to(audit_log.clone())
+        .with_context(|| format!("cannot write the audit log {}", audit_log.display()))?;
+    for service in [&mut api].into_iter().chain(&mut metrics) {
+        service.set_audit(audit.clone());
+    }
 
     // Create test queue.
     let policy = SubmissionPolicy::for_leader(artifact_dir, !no_submitted_metrics_url);

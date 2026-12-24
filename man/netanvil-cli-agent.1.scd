@@ -118,9 +118,10 @@ certificate is signed by the CA in _ca.crt_ and says that they are
 - a _leader_, which can do everything here except reading metrics, or
 - for _metrics_, which can do only that.
 
-Everybody else is refused, also with a certificate of the same CA. So the key of
-one agent is of no use at another, and people need the API of a leader. The
-certificates are read at the start. Restart the agent for new ones.
+Everybody else is refused, also with a certificate of the same CA, and the log says
+so. So the key of one agent is of no use at another, and people need the API of a
+leader, which writes down what they change. The certificates are read at the start.
+Restart the agent for new ones.
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable

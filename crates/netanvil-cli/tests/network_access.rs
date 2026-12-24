@@ -4,6 +4,7 @@ mod clients;
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -920,6 +921,42 @@ fn nobody_else_can_talk_to_any_port() {
         let answer = client(Kind::Operator).get(plain).send().unwrap();
         assert_eq!(answer.status().as_u16(), 400, "{}", port.name);
     }
+}
+
+/// Nobody can switch that off.
+#[test]
+fn a_daemon_writes_down_who_wants_to_change_something() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let in_results = results.join("audit.jsonl");
+    let elsewhere = dir.path().join("elsewhere");
+    let results = results.to_str().unwrap();
+    let option = ["--audit-log", elsewhere.to_str().unwrap()];
+    for (more, path) in [(&[][..], &in_results), (&option, &elsewhere)] {
+        let daemon = Running::start(&mut command(&daemon(results, "127.0.0.1:0", more)));
+        let addr = daemon.addr("leader API");
+        for (kind, status) in [(Kind::Submitter, 200), (Kind::Viewer, 403)] {
+            let (answer, body) = post(&client(kind), &addr, "/tests", &submission());
+            assert_eq!(answer, status, "{body}");
+            // The answer comes after the line.
+            let lines = std::fs::read_to_string(path).unwrap();
+            let last = lines.lines().last().unwrap();
+            let line: Value = serde_json::from_str(last).unwrap();
+            assert_eq!(line["kind"], kind.as_str());
+            assert_eq!(line["status"], status);
+            daemon.says(&format!("audit: {last}"));
+        }
+        let file = std::fs::metadata(path).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        let lines = std::fs::read_to_string(path).unwrap();
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+    }
+
+    // A directory is not a file.
+    let args = daemon(results, "127.0.0.1:0", &["--audit-log", results]);
+    let error = failure(&mut command(&args));
+    let expected = format!("cannot write the audit log {results}");
+    assert!(error.contains(&expected), "{error}");
 }
 
 /// With or without the certificate of somebody who is known elsewhere.

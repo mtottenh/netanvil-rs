@@ -333,8 +333,11 @@ _no alternative certificate subject name matches_
 	a certificate for this one as well.
 
 Otherwise there is an answer that says more. Its status is 400 without _https_, and
-403 if the certificate is good, but not for this. With *RUST_LOG*=_debug_, a service
-also logs why a connection has ended.
+403 if the certificate is good, but not for this.
+
+The log of the service says whom it has refused, and why, in the lines with _audit:_.
+There is at most one per minute for the same reason. With *RUST_LOG*=_debug_, it has
+every connection that failed.
 
 # CERTIFICATES OF OTHER PROGRAMS
 

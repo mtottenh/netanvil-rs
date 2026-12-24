@@ -173,6 +173,11 @@ enum Commands {
         #[arg(long, default_value = "100")]
         max_results: usize,
 
+        /// File that gets one line of JSON for each change that a client makes, and
+        /// for clients that are refused [default: audit.jsonl in --results-dir]
+        #[arg(long, value_name = "FILE")]
+        audit_log: Option<PathBuf>,
+
         /// Port for the dedicated Prometheus metrics endpoint, on all interfaces.
         /// Exposes the same aggregated metrics as one-shot mode,
         /// so Prometheus config is identical regardless of leader mode.
@@ -397,6 +402,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             workers,
             results_dir,
             max_results,
+            audit_log,
             metrics_port,
             certs,
             files,
@@ -414,6 +420,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 workers,
                 results_dir,
                 max_results,
+                audit_log,
                 metrics_port,
                 certs,
                 files,

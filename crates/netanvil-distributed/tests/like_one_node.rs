@@ -151,7 +151,7 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
         if let Some(progress) = queue.get_progress(&id) {
             load.saw_rate(progress.target_rps);
             if push {
-                queue.send_signal(&id, "load".into(), load.now());
+                let _ = queue.send_signal(&id, "load".into(), load.now());
             }
             rates.push((progress.elapsed, progress.target_rps));
         }

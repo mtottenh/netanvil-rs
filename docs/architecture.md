@@ -681,7 +681,7 @@ same in both:
 
 The endpoints of a leader daemon are about one of many tests and have an ID in their
 path, so they have handlers of their own: 404 if there is no such test, 409 if it is
-not running. The bodies are the same, and so is the form of a refusal in all services:
+not running or generates no more load. The bodies are the same, and so is the form of a refusal in all services:
 `{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
 with 413, if possible after the client has sent it, because many clients only look at
 the answer then.

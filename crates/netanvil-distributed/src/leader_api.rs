@@ -24,7 +24,7 @@ use utoipa_scalar::Scalar;
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
 use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
-use crate::test_queue::{CancelResult, EnqueueError, TestQueue};
+use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
 pub struct LeaderApiState {
@@ -93,10 +93,11 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
 type Answer<T> = Result<Json<T>, Refused>;
 
 /// Why the queue has not passed something on to this test.
-fn not_running(state: &LeaderApiState, id: &TestId) -> Refused {
-    match state.queue.get_info(id) {
-        Some(_) => Refused::conflict("test not running"),
-        None => no_such_test(),
+fn not_sent(state: &LeaderApiState, id: &TestId, why: NotSent) -> Refused {
+    match why {
+        _ if state.queue.get_info(id).is_none() => no_such_test(),
+        NotSent::NotRunning => Refused::conflict("test not running"),
+        NotSent::Ending => Refused::conflict("the test is ending and sends no more requests"),
     }
 }
 
@@ -241,10 +242,9 @@ async fn put_rate(
     let rps = request.checked().map_err(Refused::invalid)?;
     let id = TestId(id);
     tracing::warn!(test_id = %id, rps, "PUT /rate is deprecated, use PUT /hold instead");
-    match state.queue.send_hold(&id, rps) {
-        true => Ok(Json(ApiResponse::success())),
-        false => Err(not_running(&state, &id)),
-    }
+    let sent = state.queue.send_hold(&id, rps);
+    sent.map_err(|e| not_sent(&state, &id, e))?;
+    Ok(Json(ApiResponse::success()))
 }
 
 async fn put_hold(
@@ -254,10 +254,9 @@ async fn put_hold(
 ) -> Answer<HoldResponse> {
     let rps = request.checked().map_err(Refused::invalid)?;
     let id = TestId(id);
-    match state.queue.send_hold(&id, rps) {
-        true => Ok(Json(HoldResponse::held_at(rps))),
-        false => Err(not_running(&state, &id)),
-    }
+    let sent = state.queue.send_hold(&id, rps);
+    sent.map_err(|e| not_sent(&state, &id, e))?;
+    Ok(Json(HoldResponse::held_at(rps)))
 }
 
 async fn delete_hold(
@@ -265,10 +264,9 @@ async fn delete_hold(
     Path(id): Path<String>,
 ) -> Answer<ReleaseResponse> {
     let id = TestId(id);
-    match state.queue.send_release(&id) {
-        true => Ok(Json(ReleaseResponse::resumed())),
-        false => Err(not_running(&state, &id)),
-    }
+    let sent = state.queue.send_release(&id);
+    sent.map_err(|e| not_sent(&state, &id, e))?;
+    Ok(Json(ReleaseResponse::resumed()))
 }
 
 async fn get_controller(
@@ -277,7 +275,7 @@ async fn get_controller(
 ) -> Answer<ControllerView> {
     let id = TestId(id);
     let answer = state.queue.get_controller_info(&id).await;
-    let view = answer.ok_or_else(|| not_running(&state, &id))?;
+    let view = answer.map_err(|e| not_sent(&state, &id, e))?;
     view.map(Json).map_err(Refused::conflict)
 }
 
@@ -290,7 +288,7 @@ async fn put_controller(
     let update = state
         .queue
         .send_controller_update(&id, request.action, params);
-    let answer = update.await.ok_or_else(|| not_running(&state, &id))?;
+    let answer = update.await.map_err(|e| not_sent(&state, &id, e))?;
     answer.map(Json).map_err(Refused::invalid)
 }
 
@@ -300,10 +298,9 @@ async fn put_signal(
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
 ) -> Answer<ApiResponse> {
     let id = TestId(id);
-    match state.queue.send_signal(&id, name, value) {
-        true => Ok(Json(ApiResponse::success())),
-        false => Err(not_running(&state, &id)),
-    }
+    let sent = state.queue.send_signal(&id, name, value);
+    sent.map_err(|e| not_sent(&state, &id, e))?;
+    Ok(Json(ApiResponse::success()))
 }
 
 async fn cancel_test(State(state): State<Arc<LeaderApiState>>, Path(id): Path<String>) -> Response {

@@ -205,6 +205,7 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | The first `POST /stop` to an agent during that time | Ended the test at once, without waiting | No effect, only a second one ends the test at once. That is also so with `test --api-port` |
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
+| The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
 
 A script that waits for the end of a test with `GET /status` should go on waiting

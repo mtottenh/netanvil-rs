@@ -150,6 +150,15 @@ Workers never have real-time priority. They give up one that the process was sta
 with (`chrt`) and use nice -10 instead: a worker that is busy all the time would be
 stopped by the kernel as well, and it could not take breaks without delaying requests.
 
+**Threads that control a test** use nice -15 (`priority.rs`): the coordinator, the API
+servers of a local test and of an agent, and the leader. They need little time, but on
+a machine with too much to do, they would get it late. Then a stop or a new rate would
+wait, and a leader could take an agent for lost. Loading a plugin is ordinary work and
+has no such priority. Like all negative nice values, these need `CAP_SYS_NICE` or a
+limit that allows them (`ulimit -e`); without, all threads keep the priority of the
+process. Nice values only count among the threads of a control group (and of a session,
+if the kernel groups by session). Between groups, their CPU weights decide.
+
 **Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
 request by its own clock, never before it is due. To sleep until exactly then would
 make it late by the time that waking up takes, 10 to 50 us. So it wakes up

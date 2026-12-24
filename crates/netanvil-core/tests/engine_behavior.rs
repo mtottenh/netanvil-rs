@@ -10,7 +10,7 @@ use common::{http_test, run_test};
 use netanvil_core::{Report, WorkerCommand};
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
-    ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
+    ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
     TimingBreakdown,
 };
@@ -297,7 +297,12 @@ fn commands_do_not_wait_for_the_end_of_a_window() {
                 .unwrap();
             std::thread::sleep(Duration::from_millis(millis));
         }
+        let (response_tx, response_rx) = flume::bounded(1);
+        tx.send(WorkerCommand::ControllerInfo { response_tx })
+            .unwrap();
+        let answer = response_rx.recv_timeout(Duration::from_secs(20));
         tx.send(WorkerCommand::Stop).unwrap();
+        answer.expect("nobody has answered");
     });
     let start = std::time::Instant::now();
     let result = http_test(config, |_| MockExecutor::instant())
@@ -610,6 +615,48 @@ fn a_test_nobody_waits_for_is_not_started() {
         .expect("the test was started")
         .unwrap_err();
     assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
+}
+
+/// The nice value of the current thread.
+#[cfg(target_os = "linux")]
+fn nice() -> i32 {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+    // The name before the parenthesis can contain anything.
+    let (_, fields) = stat.rsplit_once(") ").unwrap();
+    fields.split(' ').nth(16).unwrap().parse().unwrap()
+}
+
+/// Workers can be busy all the time, and the coordinator has to stop them then.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_coordinator_has_more_priority_than_the_workers() {
+    let before = nice();
+    let of_workers = Arc::new(Mutex::new(HashSet::new()));
+    let of_coordinator = Arc::new(Mutex::new(HashSet::new()));
+    let (workers, coordinator) = (of_workers.clone(), of_coordinator.clone());
+    http_test(one_second_at(100.0), move |_| {
+        workers.lock().unwrap().insert(nice());
+        MockExecutor::instant()
+    })
+    .on_progress(move |_| {
+        coordinator.lock().unwrap().insert(nice());
+    })
+    .run()
+    .unwrap();
+    // The caller gets its thread back as it was.
+    assert_eq!(nice(), before);
+    let only = |set: &Mutex<HashSet<i32>>| {
+        let set = set.lock().unwrap();
+        assert_eq!(set.len(), 1, "{set:?}");
+        *set.iter().next().unwrap()
+    };
+    let (worker, coordinator) = (only(&of_workers), only(&of_coordinator));
+    if worker == before {
+        eprintln!("no right to raise the priority");
+        assert_eq!(coordinator, before);
+    } else {
+        assert!(coordinator < worker, "{coordinator}, {worker}");
+    }
 }
 
 #[test]

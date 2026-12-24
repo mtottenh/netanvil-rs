@@ -77,6 +77,7 @@ impl ControlServer {
     }
 
     fn run(self) {
+        let _responsive = netanvil_core::priority::stay_responsive();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

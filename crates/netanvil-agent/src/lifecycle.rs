@@ -505,6 +505,8 @@ impl Agent {
             .map_or(Duration::ZERO, |plugin| plugin.limits.load_timeout());
         let agent = self.clone();
         let run = move || {
+            // Loading a plugin can take long. The engine sees to the test itself.
+            netanvil_core::priority::be_ordinary();
             let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
             let (windows, updates) = (recorder.clone(), shared_state.clone());
             let draining = agent.clone();

@@ -16,6 +16,7 @@ pub mod limits;
 mod open_files;
 pub mod placement;
 mod poller;
+pub mod priority;
 pub mod progress;
 pub mod report;
 mod request_tasks;

@@ -489,6 +489,63 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     assert!(target.requests().is_empty());
 }
 
+/// The agent has to answer its leader whatever the plugins do.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_agent_has_more_priority_than_a_plugin_that_loads() {
+    // The nice value of a thread of this process.
+    let nice = |stat: &std::path::Path| -> Option<i32> {
+        let stat = std::fs::read_to_string(stat).ok()?;
+        stat.rsplit_once(") ")?.1.split(' ').nth(16)?.parse().ok()
+    };
+    let ordinary = nice("/proc/thread-self/stat".as_ref()).unwrap();
+    let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let (task_tx, task_rx) = flume::bounded(1);
+    std::thread::spawn(move || {
+        let task = std::fs::read_link("/proc/thread-self").unwrap();
+        task_tx.send(task).unwrap();
+        server.run()
+    });
+    let agent = Agent {
+        url,
+        client: reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap(),
+    };
+    let target = recording::http();
+    std::thread::scope(|scope| {
+        scope.spawn(|| agent.start_test(&slow_to_load(&target, 4)));
+        wait_until("the test is loading", || !agent.is_idle());
+        // Several tests of this process may load a plugin at the same time.
+        let mut loading = Vec::new();
+        wait_until("the plugin is loading", || {
+            loading.clear();
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let name = std::fs::read_to_string(task.path().join("comm"));
+                if name.is_ok_and(|name| "netanvil-agent-test".starts_with(name.trim())) {
+                    loading.extend(nice(&task.path().join("stat")));
+                }
+            }
+            loading.contains(&ordinary)
+        });
+        let task = std::path::Path::new("/proc").join(task_rx.recv().unwrap());
+        let of_agent = nice(&task.join("stat")).unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let rights = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+        let rights = u64::from_str_radix(rights.unwrap().trim(), 16).unwrap();
+        const CAP_SYS_NICE: u64 = 1 << 23;
+        if rights & CAP_SYS_NICE != 0 {
+            assert!(of_agent < ordinary, "{of_agent}, {ordinary}");
+        } else {
+            eprintln!("no right to raise the priority");
+        }
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    });
+}
+
 /// One thread that is still loading for an abandoned test is tolerated. With
 /// two, the next test of a leader waits until one has ended.
 #[test]

@@ -197,6 +197,74 @@ fn services_without_credentials_are_only_for_this_machine() {
     }
 }
 
+/// The nice values of the threads of a process, by their names.
+#[cfg(target_os = "linux")]
+fn nice_values(process: &Running) -> BTreeMap<String, i32> {
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", process.process.id())).unwrap();
+    let stats =
+        tasks.filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("stat")).ok());
+    let values = stats.map(|stat| {
+        let (name, fields) = stat.rsplit_once(") ").unwrap();
+        let name = name.split_once('(').unwrap().1.to_string();
+        (name, fields.split(' ').nth(16).unwrap().parse().unwrap())
+    });
+    values.collect()
+}
+
+/// They have to answer and to stop a test however busy the machine is.
+#[test]
+#[cfg(target_os = "linux")]
+fn threads_that_control_a_test_have_more_priority_than_workers() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let rights = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+    const CAP_SYS_NICE: u64 = 1 << 23;
+    if u64::from_str_radix(rights.unwrap().trim(), 16).unwrap() & CAP_SYS_NICE == 0 {
+        eprintln!("no right to raise the priority, not tested");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().to_str().unwrap();
+    let agent = Running::start(&mut command(&["agent", "--listen", "0", "--cores", "1"]));
+    let daemon = Running::start(&mut command(&daemon(results, "0", &[])));
+    let target = recording::http();
+    let url = format!("http://{}/", target.addr);
+    let load = [
+        "--url",
+        &url,
+        "--duration",
+        "60s",
+        "--rps",
+        "1",
+        "--cores",
+        "1",
+    ];
+    let test = Running::start(command(&["test"]).args(load).args(["--api-port", "0"]));
+    let workers = agent.addr("agent");
+    let leader = Running::start(command(&["leader", "--workers", &workers]).args(load));
+
+    let main = "netanvil-cli";
+    for (process, controlling) in [
+        (&daemon, vec![main]),
+        (&leader, vec![main]),
+        (&test, vec![main, "netanvil-api"]),
+        // The kernel only keeps 15 characters.
+        (&agent, vec![main, "netanvil-agent-"]),
+    ] {
+        let started = Instant::now();
+        loop {
+            let nice = nice_values(process);
+            let is_done = |name: &&str| nice.get(*name).is_some_and(|&nice| nice < -10);
+            let runs_test = controlling.len() < 2 || nice.get("netanvil-io-0") == Some(&-10);
+            if runs_test && controlling.iter().all(is_done) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{nice:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// The defaults are ports without an address, whose meaning is tested above.
 #[test]
 fn the_default_addresses_are_ports() {

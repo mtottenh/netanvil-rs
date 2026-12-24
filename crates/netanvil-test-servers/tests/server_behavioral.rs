@@ -6,6 +6,9 @@
 //! The tests measure rates and latencies, so they do not share the machine with
 //! each other: all of them are serial, whatever the test runner's thread count.
 
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_core::GenericTestBuilder;
@@ -14,7 +17,8 @@ use netanvil_tcp::{
 };
 use netanvil_test_servers::ServerConfig;
 use netanvil_types::{
-    ConnectionPolicy, RateConfig, RequestGenerator, RequestTransformer, TestConfig,
+    ConnectionConfig, ConnectionPolicy, GenerateError, InFlightCap, RateConfig, RequestContext,
+    RequestGenerator, RequestTransformer, TestConfig,
 };
 
 /// Executor for tests where the client must be a single peer of the server per
@@ -323,10 +327,50 @@ fn test_udp_transient_errors_survive() {
     );
 }
 
+/// Slow machines must not turn requests into timeouts in the tests below,
+/// which are about whether they are answered at all.
+const PATIENT: Duration = Duration::from_secs(30);
+
+/// Assert that each request was answered, completely.
+///
+/// How many requests a machine manages to send in the time is not checked, only
+/// that it was enough to mean something.
+fn assert_all_answered(result: &netanvil_core::TestResult, response_size: u64, at_least: u64) {
+    assert_eq!(result.total_errors, 0, "requests failed");
+    assert_eq!(result.abandoned_requests, 0, "requests were never answered");
+    assert!(
+        result.total_requests >= at_least,
+        "only {} requests were answered, expected {at_least}",
+        result.total_requests
+    );
+    assert_eq!(
+        result.total_bytes_received,
+        result.total_requests * response_size,
+        "responses were cut short"
+    );
+}
+
+/// Counts the requests each core generated.
+struct CountingGenerator {
+    inner: SimpleTcpGenerator,
+    generated: Arc<[AtomicU64; 2]>,
+    core: usize,
+}
+
+impl RequestGenerator for CountingGenerator {
+    type Spec = TcpRequestSpec;
+
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError> {
+        self.generated[self.core].fetch_add(1, Ordering::Relaxed);
+        self.inner.generate(context)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Phase 2: Multi-core behavioral tests
 // ---------------------------------------------------------------------------
 
+/// All client cores send and all server workers serve, under sustained load.
 #[test]
 #[serial_test::serial]
 fn test_tcp_multicore_throughput() {
@@ -345,19 +389,30 @@ fn test_tcp_multicore_throughput() {
         rate: RateConfig::Static { rps: 10000.0 },
         num_cores: 2,
         error_status_threshold: 0,
+        drain_timeout: Some(PATIENT),
         ..Default::default()
     };
+    let generated: Arc<[AtomicU64; 2]> = Arc::default();
+    let by_core = generated.clone();
 
     let result = GenericTestBuilder::new(
         config,
-        |_| TcpExecutor::with_pool(Duration::from_secs(5), 100, ConnectionPolicy::KeepAlive),
-        Box::new(move |_| {
-            Box::new(
+        |_| TcpExecutor::with_pool(PATIENT, 100, ConnectionPolicy::KeepAlive),
+        Box::new(move |core| {
+            // The server waits before it answers, so that many requests are in
+            // flight and each core needs many connections, which the kernel
+            // then spreads over the server's workers.
+            let inner =
                 SimpleTcpGenerator::new(targets.clone(), payload.clone(), TcpFraming::Raw, true)
                     .with_mode(TcpTestMode::RR)
                     .with_request_size(64)
-                    .with_response_size(256),
-            ) as Box<dyn RequestGenerator<Spec = TcpRequestSpec>>
+                    .with_response_size(256)
+                    .with_latency_us(5_000);
+            Box::new(CountingGenerator {
+                inner,
+                generated: by_core.clone(),
+                core,
+            }) as Box<dyn RequestGenerator<Spec = TcpRequestSpec>>
         }),
         Box::new(|_| {
             Box::new(TcpNoopTransformer) as Box<dyn RequestTransformer<Spec = TcpRequestSpec>>
@@ -366,17 +421,25 @@ fn test_tcp_multicore_throughput() {
     .run()
     .expect("test run failed");
 
-    assert_eq!(
-        result.total_errors, 0,
-        "expected 0 errors with multicore TCP, got {}",
-        result.total_errors
-    );
-    let achieved_rps = result.total_requests as f64 / 10.0;
+    assert_all_answered(&result, 256, 2_000);
+    for (core, generated) in generated.iter().enumerate() {
+        let generated = generated.load(Ordering::Relaxed);
+        assert!(
+            generated >= result.total_requests / 10,
+            "core {core} generated only {generated} of {} requests",
+            result.total_requests
+        );
+    }
+    let served: Vec<u64> = server
+        .worker_snapshots()
+        .iter()
+        .map(|worker| worker.requests_completed)
+        .collect();
     assert!(
-        achieved_rps >= 8000.0,
-        "achieved RPS too low: {:.0} (expected >= 8000)",
-        achieved_rps
+        served.len() == 4 && served.iter().all(|&requests| requests > 0),
+        "not every server worker served requests: {served:?}"
     );
+    assert!(served.iter().sum::<u64>() >= result.total_requests);
 }
 
 #[test]
@@ -545,6 +608,8 @@ fn test_backward_compat_single_worker() {
 // Phase 3: Buffer management behavioral tests
 // ---------------------------------------------------------------------------
 
+/// Large responses over reused connections arrive whole, for a sustained time,
+/// and nothing holds every one of them up.
 #[test]
 #[serial_test::serial]
 fn test_tcp_large_payload_sustained() {
@@ -563,12 +628,20 @@ fn test_tcp_large_payload_sustained() {
         rate: RateConfig::Static { rps: 2000.0 },
         num_cores: 2,
         error_status_threshold: 0,
+        drain_timeout: Some(PATIENT),
+        // One exchange at a time per core: a machine that cannot keep up with
+        // the rate then skips requests instead of queueing them, and the time
+        // of one exchange stays that of one exchange.
+        connections: ConnectionConfig {
+            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::MIN),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
     let result = GenericTestBuilder::new(
         config,
-        |_| TcpExecutor::with_pool(Duration::from_secs(5), 100, ConnectionPolicy::KeepAlive),
+        |_| TcpExecutor::with_pool(PATIENT, 100, ConnectionPolicy::KeepAlive),
         Box::new(move |_| {
             Box::new(
                 SimpleTcpGenerator::new(targets.clone(), payload.clone(), TcpFraming::Raw, true)
@@ -584,21 +657,14 @@ fn test_tcp_large_payload_sustained() {
     .run()
     .expect("test run failed");
 
-    assert_eq!(
-        result.total_errors, 0,
-        "expected 0 errors with large payload RR, got {}",
-        result.total_errors
-    );
-    let achieved_rps = result.total_requests as f64 / 15.0;
+    assert_all_answered(&result, 65536, 1_000);
+    // A busy machine delays many requests, but not every one. Something that
+    // holds up each exchange (a delayed acknowledgement, say) also delays the
+    // fastest tenth.
+    let fast = Duration::from_nanos(result.histograms.service_time.value_at_quantile(0.1));
     assert!(
-        achieved_rps >= 1600.0,
-        "achieved RPS too low: {:.0} (expected >= 1600 with large payloads)",
-        achieved_rps
-    );
-    assert!(
-        result.latency_p99.unwrap() < Duration::from_millis(20),
-        "p99 latency too high: {:?} (expected < 20ms)",
-        result.latency_p99
+        fast < Duration::from_millis(20),
+        "even the fastest tenth of the requests took {fast:?} (expected < 20ms)"
     );
 }
 

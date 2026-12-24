@@ -354,6 +354,42 @@ fn unfinished_requests_are_reported_as_abandoned() {
     assert_eq!(result.abandoned_requests, 100);
 }
 
+/// When requests were started and when they were due, for each core.
+type Starts = Vec<(usize, Instant, Instant)>;
+
+/// Records the requests that are started, whatever becomes of them.
+struct StartRecorder {
+    inner: MockExecutor,
+    starts: Arc<Mutex<Starts>>,
+}
+
+impl RequestExecutor for StartRecorder {
+    type Spec = HttpRequestSpec;
+    type PacketSource = netanvil_types::NoopPacketSource;
+
+    async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
+        let start = (context.core_id, Instant::now(), context.intended_time);
+        self.starts.lock().unwrap().push(start);
+        self.inner.execute(spec, context).await
+    }
+}
+
+/// How many requests were left out before a stop after `duration`, at 100 per
+/// second on two cores. Each core starts them in the order in which they are due.
+fn missing_before_the_stop(starts: &Starts, duration: Duration) -> usize {
+    let first = starts.iter().map(|(_, _, due)| *due).min().unwrap();
+    let before = starts.iter().filter(|(_, at, _)| *at < first + duration);
+    let before: Vec<_> = before.collect();
+    let missing = (0..2).map(|core| {
+        let of_core = before.iter().filter(|(id, _, _)| *id == core);
+        let due: Vec<Instant> = of_core.map(|(_, _, due)| *due).collect();
+        let gaps = due.windows(2).map(|pair| (pair[1] - pair[0]).as_secs_f64());
+        gaps.map(|gap| (gap / 0.02).round() as usize - 1)
+            .sum::<usize>()
+    });
+    missing.sum()
+}
+
 #[test]
 fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
     for (commands, latency, waits) in [
@@ -380,9 +416,12 @@ fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
                 tx.send(command).unwrap();
             }
         });
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = starts.clone();
         let start = Instant::now();
-        let result = http_test(config, move |_| {
-            MockExecutor::with_latency(Duration::from_secs(latency))
+        let result = http_test(config, move |_| StartRecorder {
+            inner: MockExecutor::with_latency(Duration::from_secs(latency)),
+            starts: recorded.clone(),
         })
         .external_commands(rx)
         .ready_signal(ready_tx)
@@ -392,7 +431,15 @@ fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
         assert!(start.elapsed() < Duration::from_secs(20));
         assert!(result.incomplete.is_some());
         let (finished, abandoned) = (result.total_requests, result.abandoned_requests);
-        assert_eq!((finished > 0, abandoned > 0), (waits, !waits), "{result:?}");
+        let starts = std::mem::take(&mut *starts.lock().unwrap());
+        assert!(!starts.is_empty());
+        assert_eq!(result.saturation.backpressure_drops, 0);
+        assert_eq!(missing_before_the_stop(&starts, result.duration), 0);
+        // Those that a worker would have started late after the stop are abandoned
+        // in any case. That happens on a busy machine.
+        assert_eq!(finished, if waits { starts.len() as u64 } else { 0 });
+        let due = (result.duration.as_secs_f64() * 100.0) as u64;
+        assert!(finished + abandoned >= due, "{due} due, {result:?}");
     }
 }
 

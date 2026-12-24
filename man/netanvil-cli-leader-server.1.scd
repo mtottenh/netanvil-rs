@@ -167,11 +167,11 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
-  waits for its requests in flight. A second one ends that wait. Agents
-  that do not confirm it within 4 seconds count as lost. If the load has already ended by itself, or the test has
-  failed, the first one has no effect, and the _action_ in the answer is
-  _waiting_. An error means that a cancelled test may run when the daemon
-  is started again.
+  waits for its requests in flight. A second one ends that wait. Agents that do
+  not confirm it within 4 seconds count as lost. If the load has already ended by
+  itself, or the test has failed, the first one has no effect, and the _action_
+  in the answer is _waiting_. An error means that a cancelled test may run when
+  the daemon is started again.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
   with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in

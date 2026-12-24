@@ -150,9 +150,6 @@ impl Connector {
     /// Connect to the first address that accepts.
     async fn connect_any(&self, addrs: &[SocketAddr]) -> Result<TcpStream, ExecutionError> {
         let options = ConnectOptions {
-            // With Nagle's algorithm, the end of a request body could wait up to
-            // 40 ms for the server to acknowledge the part before it.
-            nodelay: Some(true),
             max_segment: self.config.bandwidth_bps.map(|_| throttle::MAX_SEGMENT),
             ..Default::default()
         };

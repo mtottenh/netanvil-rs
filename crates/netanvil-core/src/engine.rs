@@ -24,7 +24,7 @@ use crate::command::{ScheduledRequest, WorkerCommand, WorkerControl};
 use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::in_flight::InFlightLimit;
-use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
+use crate::io_worker::{io_worker_loop, panic_message, Counting, IoWorkerConfig, WorkerMetrics};
 use crate::isolation::AffinityGuard;
 use crate::limits::Limits;
 use crate::placement::{self, CoreLayout, CpuClaim};
@@ -395,6 +395,8 @@ struct Plan {
     /// At most half the control interval, so that every coordinator tick sees
     /// fresh data from every worker.
     metrics_interval: Duration,
+    /// Whether the workers have to say more often what they have counted.
+    has_limits: bool,
     drain_timeout: Duration,
     /// Requests due during this time are not part of the results.
     warmup: Duration,
@@ -429,10 +431,8 @@ impl Plan {
         Ok(Self {
             cpus,
             control_interval,
-            metrics_interval: match Limits::from_config(config).is_empty() {
-                true => control_interval / 2,
-                false => LIMIT_CHECK_INTERVAL.min(control_interval / 2),
-            },
+            metrics_interval: control_interval / 2,
+            has_limits: !Limits::from_config(config).is_empty(),
             drain_timeout: config.effective_drain_timeout(),
             warmup: planned_warmup(config)?,
             in_flight_limit,
@@ -611,10 +611,16 @@ where
         let (control_tx, control_rx) = flume::unbounded();
         let (metrics_tx, metrics_rx) = flume::unbounded();
         let (recycle_tx, recycle_rx) = flume::unbounded::<MetricsSnapshot>();
+        let (counts_tx, counts_rx) = flume::unbounded();
+        let counting = plan.has_limits.then_some(Counting {
+            tx: counts_tx,
+            interval: LIMIT_CHECK_INTERVAL.min(plan.metrics_interval),
+        });
         let worker = IoWorkerConfig {
             fire_rx,
             control_rx,
             metrics_tx,
+            counting,
             recycle_rx,
             core_id,
             num_workers: plan.num_workers(),
@@ -641,6 +647,7 @@ where
         ?;
         handles.push(IoWorkerHandle {
             metrics_rx,
+            counts_rx,
             recycle_tx,
             control_tx: control_tx.clone(),
             thread: Some(thread),

@@ -263,8 +263,10 @@ is the same as merging the snapshots themselves, and so does the rate controller
 together with that of the warmup. Merging reads only the range of values that
 occurred, unless that is large.
 
-In a test on one node, `Limits` are checked every 100 ms, not once per tick, and
-workers report as often if there are any. A leader checks them when its agents
+In a test on one node, `Limits` are checked every 100 ms, not once per tick. If
+there are any, each worker sends its counts as often (`Counting`), without
+histograms. They are only used for the limits; everything else comes from the
+snapshots, of which there are two per control interval. A leader checks them when its agents
 have reported, see [Distributed mode](#distributed-testing). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the

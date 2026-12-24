@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
 use netanvil_core::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
-use netanvil_core::{TimerCommand, WorkerCommand, WorkerControl};
+use netanvil_core::{Limits, TimerCommand, WorkerCommand, WorkerControl};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
@@ -35,6 +35,7 @@ impl RateController for JumpingRate {
 struct Fake {
     coordinator: Coordinator,
     metrics_tx: flume::Sender<MetricsSnapshot>,
+    counts_tx: flume::Sender<Counts>,
     recycle_rx: flume::Receiver<MetricsSnapshot>,
     control_rx: flume::Receiver<WorkerControl>,
     command_rx: flume::Receiver<TimerCommand>,
@@ -45,6 +46,7 @@ struct Fake {
 
 fn fake(duration: Duration) -> Fake {
     let (metrics_tx, metrics_rx) = flume::unbounded();
+    let (counts_tx, counts_rx) = flume::unbounded();
     let (recycle_tx, recycle_rx) = flume::unbounded();
     let (control_tx, control_rx) = flume::unbounded();
     let (command_tx, command_rx) = flume::unbounded();
@@ -54,6 +56,7 @@ fn fake(duration: Duration) -> Fake {
         Box::new(JumpingRate(100.0)),
         vec![IoWorkerHandle {
             metrics_rx,
+            counts_rx,
             recycle_tx,
             control_tx,
             thread: None,
@@ -75,6 +78,7 @@ fn fake(duration: Duration) -> Fake {
     Fake {
         coordinator,
         metrics_tx,
+        counts_tx,
         recycle_rx,
         control_rx,
         command_rx,
@@ -193,6 +197,37 @@ fn warmup_reaches_the_controller_but_not_the_results() {
     assert_eq!(result.total_requests, 5);
     assert_eq!(result.duration, Duration::from_millis(50));
     assert_eq!(result.request_rate, 100.0);
+}
+
+/// Snapshots are merged in the ticks, which can be far apart.
+#[test]
+fn limits_do_not_have_to_wait_for_a_snapshot() {
+    let mut fake = fake(Duration::from_secs(3600));
+    fake.coordinator.set_limits(Limits {
+        requests: Some(10),
+        ..Default::default()
+    });
+    let counted = |requests| Counts {
+        requests,
+        ..Default::default()
+    };
+    // Each includes the one before.
+    fake.counts_tx.send(counted(4)).unwrap();
+    fake.counts_tx.send(counted(9)).unwrap();
+    let counts_tx = fake.counts_tx.clone();
+    let metrics_tx = fake.metrics_tx.clone();
+    let start = Instant::now();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(450));
+        counts_tx.send(counted(10)).unwrap();
+        metrics_tx.send(snapshot(10)).unwrap();
+    });
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    worker.join().unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(450));
+    assert_eq!(result.total_requests, 10);
 }
 
 /// Whatever arrives in or after which tick.

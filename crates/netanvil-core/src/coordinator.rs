@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    HoldCommand, MetricsSnapshot, NetAnvilError, RateController, RateDecision, Result,
+    Counts, HoldCommand, MetricsSnapshot, NetAnvilError, RateController, RateDecision, Result,
 };
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
@@ -18,8 +18,8 @@ use crate::scheduler::is_valid_rate;
 use crate::threads::Threads;
 use crate::timer_thread::{SendPermit, TimerThreadHandle};
 
-/// How often to compare the results with the limits, if there are any. Workers
-/// report as often.
+/// How often to compare the counts with the limits, if there are any. Workers tell
+/// them as often.
 pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A test takes longer than planned if its last request was sent late by more
@@ -52,6 +52,8 @@ pub struct Coordinator {
     tick_aggregate: AggregateMetrics,
     /// The same for the warmup, which only the rate controller gets.
     tick_warmup: AggregateMetrics,
+    /// What each worker has counted since the end of the warmup, for the limits.
+    worker_counts: Vec<Counts>,
     /// Whether a worker has reported since the last tick.
     reported: bool,
     /// Everything since the end of the warmup, for the results.
@@ -124,6 +126,7 @@ impl Coordinator {
             drain_timeout: Duration::ZERO,
             tick_aggregate: AggregateMetrics::new(),
             tick_warmup: AggregateMetrics::new(),
+            worker_counts: vec![Counts::default(); num_workers],
             reported: false,
             total_aggregate: AggregateMetrics::new(),
             reported_requests: 0,
@@ -434,9 +437,9 @@ impl Coordinator {
     }
 
     fn limits_reached(&self) -> bool {
-        let mut counts = self.total_aggregate.counts();
-        counts += self.tick_aggregate.counts();
-        self.limits.reached(&counts)
+        let mut sum = Counts::default();
+        self.worker_counts.iter().for_each(|counts| sum += *counts);
+        self.limits.reached(&sum)
     }
 
     /// Take what the workers have reported.
@@ -451,6 +454,9 @@ impl Coordinator {
                 self.reported_requests += outcomes(&snapshot);
                 self.reported = true;
                 recycle(worker, snapshot);
+            }
+            if let Some(counts) = worker.counts_rx.try_iter().last() {
+                self.worker_counts[i] = counts;
             }
         }
         self.saturation.pause(self.used_up_since());

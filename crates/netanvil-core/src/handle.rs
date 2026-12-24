@@ -1,6 +1,6 @@
 use crate::command::WorkerControl;
 use crate::leftover::leave_behind;
-use netanvil_types::MetricsSnapshot;
+use netanvil_types::{Counts, MetricsSnapshot};
 
 /// Coordinator's view of an I/O worker in the timer thread architecture.
 ///
@@ -11,6 +11,9 @@ use netanvil_types::MetricsSnapshot;
 /// A thread that still runs when its handle is dropped counts as left behind.
 pub struct IoWorkerHandle {
     pub metrics_rx: flume::Receiver<MetricsSnapshot>,
+    /// If the test has limits: what the worker has counted since the end of the
+    /// warmup. Each message replaces the one before.
+    pub counts_rx: flume::Receiver<Counts>,
     /// Returns consumed snapshots, so that the worker can reuse their buffers.
     pub recycle_tx: flume::Sender<MetricsSnapshot>,
     pub control_tx: flume::Sender<WorkerControl>,

@@ -156,8 +156,25 @@ they are, and `get` is not `GET` for a server.
 - Queued tests that contain a password or a private key fail if the leader daemon
   is restarted, as those are no longer stored.
 - Leader and agents have to be of the same release.
-- In Rust, `TestSpec` and the types for its rate are in `netanvil_types::spec`,
-  and `generator_factory` of `netanvil-http` takes the body as another argument.
-  How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
+
+### Programs that use the Rust crates
+
+**Configured headers are no longer in `HttpRequestSpec::headers`.** This compiles
+without a change and then ignores them: `HeaderTransformer` puts the headers of the
+configuration and of `PUT /headers` into the new field `shared_headers`. An executor
+or transformer of your own that only reads `headers` does not see them.
+`HttpRequestSpec::all_headers()` yields those of both fields. Names in
+`shared_headers` are in lower case.
+
+These no longer compile:
+
+- `HttpRequestSpec::body` is an `Option<Bytes>` instead of an `Option<Vec<u8>>`. Add
+  `.into()` to the vector. `SimpleGenerator::with_body` takes the same, and so does
+  `generator_factory`, which has the body as a third argument.
+- A `HttpRequestSpec { .. }` without `shared_headers` needs `..Default::default()`.
+- `HttpRequestSpec` is not `Send` any more. Send what you need of it to another
+  thread, not the whole.
+- `TestSpec` and the types for its rate are in `netanvil_types::spec`.
+- How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.

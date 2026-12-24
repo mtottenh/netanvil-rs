@@ -1357,7 +1357,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let (addr, test) = (node.addr.clone(), self.test.clone());
             let heard_ms = node.reported_at_ms;
             Box::pin(async move {
-                let request = ReportRequest { test, heard_ms };
+                let request = ReportRequest {
+                    test,
+                    heard_ms,
+                    details: None,
+                };
                 client.report(&addr, &request).await
             })
         })

@@ -1,11 +1,11 @@
 //! Running totals of a test, for reports to its leader.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate};
-use netanvil_proto::cluster::{Counts, SignalReport, WindowReport};
+use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate, WorkersUpdate};
+use netanvil_proto::cluster::{Counts, Load, SignalReport, WindowReport};
 use netanvil_types::{HeaderCounts, PacketCounterDeltas, SignalValues};
 
 /// Written on the test's thread, read by the server.
@@ -23,15 +23,18 @@ impl Progress {
         Recorder {
             published: self.clone(),
             window: RefCell::default(),
+            due: Cell::default(),
         }
     }
 }
 
-/// Puts together what the engine tells about a window in two callbacks, so that
+/// Puts together what the engine tells about a window in several callbacks, so that
 /// a report never shows half a window.
 pub(crate) struct Recorder {
     published: Progress,
     window: RefCell<Window>,
+    /// Requests that were due until the end of the latest window.
+    due: Cell<f64>,
 }
 
 #[derive(Default)]
@@ -39,8 +42,12 @@ struct Window {
     counts: Counts,
     histograms: LatencyHistograms,
     signals: Vec<(String, SignalValues<Instant>)>,
+    /// When the last worker has reported.
     ended: Option<Instant>,
     measured: Measured,
+    length: Duration,
+    /// What is added to those of the windows before.
+    load: Load,
 }
 
 /// Everything since the end of the warmup.
@@ -66,11 +73,29 @@ impl Recorder {
                 header_counts: measured.header_counts().clone(),
                 packets: measured.packet_counters(),
             },
+            load: Load {
+                delayed: metrics.total_delay_count_over_1ms(),
+                timer_delay_ns: metrics.timer_delay_sum_ns(),
+                worker_delay_ns: metrics.worker_delay_sum_ns(),
+                task_delay_ns: metrics.task_delay_sum_ns(),
+                longest_delays_ns: vec![metrics.total_delay_max_ns()],
+                ..Default::default()
+            },
+            length: Duration::ZERO,
         };
+    }
+
+    /// Called after `on_window`.
+    pub fn on_workers(&self, update: &WorkersUpdate) {
+        let window = &mut *self.window.borrow_mut();
+        window.length = update.length;
+        window.load.due = update.due;
+        window.load.dropped = update.dropped;
     }
 
     pub fn on_progress(&self, update: &ProgressUpdate) {
         let window = self.window.take();
+        let behind = window.behind();
         let measured = window.measured;
         let mut report = self.published.0.lock().unwrap();
         report.seq += 1;
@@ -105,12 +130,50 @@ impl Recorder {
         report.current_rps = update.current_rps;
         report.in_flight = update.saturation.in_flight_count;
         report.saturation = update.saturation.clone();
+        self.due.set(self.due.get() + window.load.due);
+        let part = behind.as_secs_f64() / window.length.as_secs_f64().max(1e-3);
+        let due = self.due.get() - window.load.due * part;
+        let load = report.load.get_or_insert_default();
+        add_load(load, window.load);
+        load.due = due;
+        load.secs = update.elapsed.saturating_sub(behind).as_secs_f64();
+        load.dropped_measured = update.backpressure_drops;
     }
 }
+
+impl Window {
+    /// How long before its end the workers have reported. If none of them has, what they
+    /// have not done is about all of it.
+    fn behind(&self) -> Duration {
+        let since = |ended: Instant| ended.elapsed().min(self.length);
+        self.ended.map_or(Duration::ZERO, since)
+    }
+}
+
+/// Add what happened in another window.
+fn add_load(sum: &mut Load, window: Load) {
+    sum.dropped += window.dropped;
+    sum.delayed += window.delayed;
+    for (sum, new) in [
+        (&mut sum.timer_delay_ns, window.timer_delay_ns),
+        (&mut sum.worker_delay_ns, window.worker_delay_ns),
+        (&mut sum.task_delay_ns, window.task_delay_ns),
+    ] {
+        *sum = sum.saturating_add(new);
+    }
+    let longest = &mut sum.longest_delays_ns;
+    longest.splice(..0, window.longest_delays_ns);
+    longest.truncate(LATEST);
+}
+
+/// So many windows can pass until the leader gets the next report, if it has to ask
+/// again.
+const LATEST: usize = 8;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_core::WorkerWindow;
     use netanvil_metrics::HdrMetricsCollector;
     use netanvil_types::{ExecutionResult, MetricsCollector, MetricsSummary, ResponseSignalConfig};
     use std::time::Duration;
@@ -149,7 +212,11 @@ mod tests {
         secs: u64,
     ) {
         recorder.on_window(metrics, measured);
-        recorder.on_progress(&ProgressUpdate {
+        recorder.on_progress(&update(secs));
+    }
+
+    fn update(secs: u64) -> ProgressUpdate {
+        ProgressUpdate {
             elapsed: Duration::from_secs(secs),
             remaining: Duration::ZERO,
             current_rps: 1.0,
@@ -161,7 +228,7 @@ mod tests {
             backpressure_drops: 0,
             saturation: Default::default(),
             packets: Default::default(),
-        });
+        }
     }
 
     /// The leader's rate controller has to see the warmup, like a local one.
@@ -176,6 +243,56 @@ mod tests {
         assert_eq!((report.seq, report.elapsed_secs), (2, 2.0));
         assert_eq!(report.totals.requests, 15);
         assert_eq!(report.measured.requests, 0);
+    }
+
+    /// The leader takes the difference between any two reports.
+    #[test]
+    fn the_load_is_about_the_time_that_the_workers_tell_of() {
+        let progress = Progress::default();
+        let recorder = progress.recorder();
+        // What a worker has not reported yet is not missing. `None`: it does not answer.
+        let window = |secs, behind: Option<u64>, late: u64| {
+            let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
+            snapshot.counts.requests = 100;
+            snapshot.total_delay_count_over_1ms = late;
+            snapshot.worker_delay_sum_ns = late * 2_000_000;
+            snapshot.total_delay_max_ns = late * 1_000_000;
+            let mut metrics = AggregateMetrics::new();
+            if let Some(behind) = behind {
+                snapshot.window_end = Instant::now() - Duration::from_millis(behind);
+                metrics.merge(&snapshot);
+            }
+            recorder.on_window(&metrics, &AggregateMetrics::new());
+            recorder.on_workers(&WorkersUpdate {
+                is_first: secs == 1,
+                length: Duration::from_secs(1),
+                due: 100.0,
+                handed_out: 100 - late,
+                dropped: late,
+                workers: &[] as &[WorkerWindow],
+                silent: &[],
+            });
+            recorder.on_progress(&update(secs));
+            progress.latest().unwrap().load.unwrap()
+        };
+        // It may take a moment until the time is taken.
+        let is_within = |load: &Load, times: std::ops::RangeInclusive<f64>| {
+            assert!(times.contains(&load.secs), "{load:?}");
+            assert!((load.due - 100.0 * load.secs).abs() < 1e-6, "{load:?}");
+        };
+        is_within(&window(1, Some(300), 0), 0.0..=0.7);
+        let second = window(2, Some(0), 3);
+        is_within(&second, 1.0..=2.0);
+        assert_eq!((second.dropped, second.delayed), (3, 3));
+        is_within(&window(3, None, 0), 3.0..=3.0);
+        // Longer ago than the window began.
+        let load = window(4, Some(5_000), 1);
+        is_within(&load, 3.0..=3.0);
+        assert_eq!(load.worker_delay_ns, 8_000_000);
+        assert_eq!(load.longest_delays_ns, [1_000_000, 0, 3_000_000, 0]);
+        (5..20).for_each(|secs| drop(window(secs, Some(0), secs)));
+        let longest = window(20, Some(0), 20).longest_delays_ns;
+        assert_eq!((longest.len(), longest[0]), (LATEST, 20_000_000));
     }
 
     /// Sum and count add up; the maximum and the last value are those of the

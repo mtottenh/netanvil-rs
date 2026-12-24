@@ -489,6 +489,7 @@ impl NodeClient for Cluster {
                 warnings: (a.warns)(a.elapsed()),
                 workers: a.workers,
                 window: a.window(),
+                details: None,
             })
         })
         .await

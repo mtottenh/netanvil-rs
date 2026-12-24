@@ -14,6 +14,7 @@ use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+use crate::details::Insight;
 use crate::lifecycle::{Agent, Node, StartError, Test};
 
 /// Longest lease that is granted. Far beyond three control intervals.
@@ -180,11 +181,20 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
 
 async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
     let request: ReportRequest = parse(&body)?;
+    let details = request.details.clone();
+    let (mut report, insight) = write_report(&agent, request)?;
+    if let Some(details) = details {
+        report.details = Some(insight.answer(&details).await);
+    }
+    Ok(Json(report))
+}
+
+fn write_report(agent: &Agent, request: ReportRequest) -> Result<(TestReport, Insight), Refused> {
     let mut node = agent.lock();
     let test = addressed(&mut node, &request.test)?;
     test.renew_lease(Duration::from_millis(request.heard_ms));
     let accepted = test.owner.as_ref().map(|o| o.accepted);
-    Ok(Json(TestReport {
+    let report = TestReport {
         test: request.test,
         at_ms: accepted.map_or(0, |t| t.elapsed().as_millis() as u64),
         phase: match test.lease_has_ended() {
@@ -197,7 +207,9 @@ async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
         warnings: test.warnings.clone(),
         workers: test.workers,
         window: test.progress.latest(),
-    }))
+        details: None,
+    };
+    Ok((report, test.insight.clone()))
 }
 
 async fn stop(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {

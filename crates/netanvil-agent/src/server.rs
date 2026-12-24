@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -22,6 +23,7 @@ use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfi
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
 use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
+use netanvil_proto::log::Log;
 use netanvil_proto::*;
 use netanvil_serve::{
     Access, ApiResponse, HealthPort, JsonBody, Permission, Port, Refused, Route, Routes, Service,
@@ -92,6 +94,12 @@ impl AgentServer {
         let addr = port.local_addr()?;
         self.health = Some(port);
         Ok(addr)
+    }
+
+    /// What this process says, for leaders whose users want to see that. It has
+    /// everything that is written to `log`, not only what is about a test.
+    pub fn set_log(&mut self, log: Arc<Log>) {
+        self.agent.log = Some(log);
     }
 
     /// Let tests create files in this directory.

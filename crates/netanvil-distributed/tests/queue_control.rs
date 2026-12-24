@@ -166,6 +166,7 @@ impl NodeClient for Cluster {
             invalid: false,
             workers: 1,
             window: agent.window.clone(),
+            details: None,
         })
     }
 

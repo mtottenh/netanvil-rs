@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
+use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
@@ -18,6 +19,7 @@ use netanvil_types::{
 };
 
 use crate::capacity::{self, LoadingThread};
+use crate::details::Insight;
 use crate::progress::Progress;
 
 /// How long metrics stay visible after a test, for the last scrapes.
@@ -31,6 +33,8 @@ pub(crate) struct Agent {
     pub start_timeout: Duration,
     /// What tests may do on this machine.
     pub policy: SubmissionPolicy,
+    /// What this process has said, if somebody may see that.
+    pub log: Option<Arc<Log>>,
     machine: Machine,
 }
 
@@ -68,6 +72,8 @@ pub(crate) struct Test {
     /// Sequence number of the last rate command.
     pub last_seq: u64,
     pub progress: Progress,
+    /// For those who look at the test.
+    pub insight: Insight,
     /// Why this node ended the test, if it did so on its own account.
     abandoned_because: Option<String>,
     /// The engine was told to stop.
@@ -341,6 +347,7 @@ impl Agent {
             })),
             start_timeout,
             policy: SubmissionPolicy::for_agent(None),
+            log: None,
             machine: Machine::this(),
         }
     }
@@ -464,6 +471,7 @@ impl Agent {
         let (ready_tx, ready_rx) = flume::bounded(1);
         let (error_tx, error_rx) = flume::bounded(1);
         let progress = Progress::default();
+        let insight = Insight::new(self.machine.clone(), self.log.clone());
         let (gate_tx, gate_rx) = match &owner {
             Some(_) => {
                 let (tx, rx) = flume::bounded(1);
@@ -512,6 +520,7 @@ impl Agent {
                 gate: gate_tx,
                 last_seq: 0,
                 progress: progress.clone(),
+                insight: insight.clone(),
                 abandoned_because: None,
                 stopping: false,
                 asked_to_stop: false,
@@ -528,10 +537,13 @@ impl Agent {
         let agent = self.clone();
         let run = move || {
             let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
+            let onlooker = insight.onlooker(recorder.clone());
             let (windows, updates) = (recorder.clone(), shared_state.clone());
             let draining = agent.clone();
             let mut hooks = Hooks::new()
+                .on_layout(move |layout| insight.set_layout(layout))
                 .on_window(move |window, measured| windows.on_window(window, measured))
+                .watch_workers(onlooker)
                 .on_progress(move |update| {
                     updates.update_from_progress(update);
                     recorder.on_progress(update);

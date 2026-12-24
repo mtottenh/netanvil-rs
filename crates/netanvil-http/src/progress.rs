@@ -20,7 +20,7 @@ pub(crate) struct Progress {
     /// Bytes written to the connections that this request is done with.
     bytes_sent: Cell<u64>,
     /// Bytes written to the current connection and not credited to anyone.
-    written: RefCell<Rc<Cell<u64>>>,
+    written: RefCell<Option<Rc<Cell<u64>>>>,
     body_received: Cell<u64>,
     headers: RefCell<Option<Vec<(String, String)>>>,
     body: RefCell<Option<Bytes>>,
@@ -89,12 +89,12 @@ impl Progress {
     /// bytes, but every byte counts for exactly one of them.
     pub(crate) fn sending(&self, written: Rc<Cell<u64>>) {
         self.credit_written();
-        self.written.replace(written);
+        self.written.replace(Some(written));
         self.sent_at.set(Some(Instant::now()));
     }
 
     fn credit_written(&self) {
-        let written = self.written.borrow().take();
+        let written = self.written.borrow().as_ref().map_or(0, |w| w.take());
         self.bytes_sent.set(self.bytes_sent.get() + written);
     }
 

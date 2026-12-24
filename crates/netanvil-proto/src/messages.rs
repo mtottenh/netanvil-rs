@@ -76,6 +76,10 @@ pub struct MetricsView {
     /// tell whether they are lost (cumulative).
     #[serde(default)]
     pub packets_given_up: u64,
+    /// Protocol-level responses more than there were messages (cumulative). A
+    /// sign that others may have been taken for the response to a lost message.
+    #[serde(default)]
+    pub packets_surplus: u64,
     /// Requests that completed due to timeout (cumulative). This and the next
     /// four add up to `total_errors`. None of them has a latency.
     #[serde(default)]
@@ -118,6 +122,7 @@ impl MetricsView {
         self.packets_received = packets.received;
         self.packets_lost = packets.lost;
         self.packets_given_up = packets.given_up;
+        self.packets_surplus = packets.surplus;
     }
 }
 

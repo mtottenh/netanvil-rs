@@ -260,7 +260,7 @@ fn header_transformer_appends_headers() {
         method: http::Method::GET,
         url: "http://example.com".into(),
         headers: vec![("Accept".into(), "text/html".into())],
-        body: None,
+        ..Default::default()
     };
 
     // Noop should not change anything
@@ -274,9 +274,11 @@ fn header_transformer_appends_headers() {
         ("Authorization".into(), "Bearer token".into()),
     ]);
     let result = transformer.transform(spec, &ctx);
-    assert_eq!(result.headers.len(), 3);
-    assert_eq!(result.headers[1].0, "X-Custom");
-    assert_eq!(result.headers[2].0, "Authorization");
+    assert_eq!(result.headers, [("Accept".into(), "text/html".into())]);
+    let added = result.shared_headers.unwrap();
+    assert_eq!(added.len(), 2);
+    assert_eq!(added["x-custom"], "value");
+    assert_eq!(added["authorization"], "Bearer token");
 }
 
 // ---------------------------------------------------------------------------

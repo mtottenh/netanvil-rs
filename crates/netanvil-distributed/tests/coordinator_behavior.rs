@@ -540,6 +540,7 @@ impl NodeClient for Cluster {
                     received: 5,
                     lost: 1,
                     given_up: 4,
+                    surplus: 0,
                 },
                 ..Default::default()
             };

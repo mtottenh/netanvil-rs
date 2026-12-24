@@ -112,7 +112,10 @@ fn requests_wait_for_streams_across_connections() {
         tokio::time::sleep(Duration::from_millis(2)).await;
         ok(reply).await
     };
-    for (method, body) in [(Method::GET, None), (Method::POST, Some(vec![1; 5000]))] {
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::POST, Some(vec![1; 5000].into())),
+    ] {
         let server = Server::new(10, 50, answer);
         block_on(async {
             let executor = executor(20_000);

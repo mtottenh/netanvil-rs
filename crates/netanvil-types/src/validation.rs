@@ -390,20 +390,20 @@ impl TestConfig {
                     return fail("udp: max_sockets must be at least 1");
                 }
                 check_duration("udp: loss_timeout", udp.loss_timeout)?;
-                // Both are about sockets that wait for a reply of their own.
-                let reason = match udp.matching {
-                    _ if !udp.expect_response => "without expect_response",
-                    UdpMatching::Sequenced => "with sequenced matching",
-                    UdpMatching::Raw => return Ok(()),
-                };
-                let default = UdpProtocolConfig::default();
-                let ignored = [
-                    ("max_sockets", udp.max_sockets.is_some()),
-                    ("loss_timeout", udp.loss_timeout != default.loss_timeout),
-                ];
-                match ignored.iter().find(|(_, is_set)| *is_set) {
-                    Some((name, _)) => fail(format!("udp: {name} has no effect {reason}")),
-                    None => Ok(()),
+                // Both are about waiting for replies, and the first is about
+                // sockets that wait for a reply of their own.
+                let has_limit = udp.max_sockets.is_some();
+                let has_timeout = udp.loss_timeout != UdpProtocolConfig::default().loss_timeout;
+                let no_effect = |name, reason| fail(format!("udp: {name} has no effect {reason}"));
+                match (udp.expect_response, udp.matching) {
+                    (false, _) if has_limit => no_effect("max_sockets", "without expect_response"),
+                    (false, _) if has_timeout => {
+                        no_effect("loss_timeout", "without expect_response")
+                    }
+                    (true, UdpMatching::Sequenced) if has_limit => {
+                        no_effect("max_sockets", "with sequenced matching")
+                    }
+                    _ => Ok(()),
                 }
             }
             ProtocolConfig::Dns(dns) => {
@@ -1082,6 +1082,11 @@ mod tests {
                 (UdpMatching::Raw, false, "without expect_response"),
                 (UdpMatching::Sequenced, false, "without expect_response"),
             ] {
+                if expect_response && name == "loss_timeout" {
+                    // Too many can wait for replies on a single socket as well.
+                    udp(edit, matching, expect_response).unwrap();
+                    continue;
+                }
                 let expected = format!("udp: {name} has no effect {reason}");
                 rejects(udp(edit, matching, expect_response), &expected);
                 // As if it had not been given.

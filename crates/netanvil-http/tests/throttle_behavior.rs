@@ -245,8 +245,7 @@ fn bandwidth_limited_request_succeeds() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/payload-small", addr),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -268,8 +267,7 @@ fn slow_connections_get_the_bandwidth_they_are_allowed() {
             let spec = HttpRequestSpec {
                 method: http::Method::GET,
                 url: format!("http://{}/payload-large", addr),
-                headers: vec![],
-                body: None,
+                ..Default::default()
             };
             let start = Instant::now();
             let mut bits = 0;
@@ -305,8 +303,7 @@ fn bandwidth_limited_transfer_is_slower_than_unlimited() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/payload-large", addr),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         // Unlimited baseline

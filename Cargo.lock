@@ -2638,6 +2638,7 @@ dependencies = [
 name = "netanvil-plugin"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "criterion",
  "http",
  "libc",
@@ -2708,6 +2709,7 @@ dependencies = [
 name = "netanvil-redis"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "futures",
  "netanvil-net",
@@ -2782,6 +2784,7 @@ dependencies = [
 name = "netanvil-tcp"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "futures",
  "libc",
@@ -2847,6 +2850,7 @@ dependencies = [
 name = "netanvil-udp"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "futures",
  "libc",

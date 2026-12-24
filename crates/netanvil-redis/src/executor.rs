@@ -4,12 +4,12 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use compio::buf::BufResult;
-use compio::io::AsyncWriteExt;
 use compio::net::TcpStream;
 use netanvil_net::{
     classify_connect, classify_io, close_socket, connect, probe, Attempt, BufferCache, Checkout,
-    Closing, ConnectOptions, Lease, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
+    Closing, ConnectOptions, Lease, Message, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
     StreamReader, Uses,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
@@ -210,11 +210,11 @@ impl RedisExecutor {
         &self,
         conn: &mut Conn,
         command: &str,
-        arg: String,
+        arg: impl Into<Bytes>,
     ) -> Result<(), ExecutionError> {
         let failed = |why: String| ExecutionError::Connect(format!("{command}: {why}"));
         let reply = self
-            .exchange(conn, command, &[arg], None)
+            .exchange(conn, command, &[arg.into()], None)
             .await
             .map_err(|e| match e.is_timeout() {
                 true => e,
@@ -231,13 +231,13 @@ impl RedisExecutor {
         &self,
         conn: &mut Conn,
         command: &str,
-        args: &[String],
+        args: &[Bytes],
         attempt: Option<&Attempt>,
     ) -> Result<RespValue, ExecutionError> {
-        let mut buf = self.write_buffers.take();
-        resp::append_command(&mut buf, command, args);
-        let len = buf.len();
-        let BufResult(result, buf) = conn.stream.write_all(buf).await;
+        let mut message = Message::new(self.write_buffers.take());
+        resp::append_command(&mut message, command, args);
+        let len = message.len();
+        let BufResult(result, buf) = message.write_to(&mut conn.stream).await;
         self.write_buffers.give(buf);
         result.map_err(|e| classify_io("write", e))?;
         if let Some(attempt) = attempt {
@@ -253,7 +253,7 @@ impl RedisExecutor {
             if let Some(attempt) = attempt {
                 attempt.first_byte();
             }
-            resp::read_response(stream, reader, max).await
+            resp::read_outcome(stream, reader, max).await
         };
         let (reply, len) = read.await.map_err(|e| classify_io("read", e))?;
         if let Some(attempt) = attempt {

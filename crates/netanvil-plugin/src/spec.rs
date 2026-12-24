@@ -14,6 +14,7 @@ use std::str::FromStr;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use netanvil_sampling::Sampler;
 use netanvil_types::{
     target::{check_target, resolve_target, Targets},
@@ -549,6 +550,8 @@ impl PayloadOutput {
 pub struct TcpDefaults {
     targets: TargetPicker,
     config: TcpProtocolConfig,
+    /// `config.payload`, shared by the requests that use it.
+    payload: Bytes,
     /// `None` when the config leaves the size at zero, meaning "whatever the
     /// plugin's payload is".
     request_size: Option<Sampler<u16>>,
@@ -569,6 +572,7 @@ impl PluginSpec for TcpRequestSpec {
             request_size: (config.request_size != ValueDistribution::Fixed(0))
                 .then(|| Sampler::new(&config.request_size).expect(valid)),
             response_size: Sampler::new(&config.response_size).expect(valid),
+            payload: Bytes::from(config.payload.clone()),
             config,
             rng: SmallRng::from_entropy(),
         }
@@ -588,7 +592,9 @@ impl PluginSpec for TcpRequestSpec {
 
     fn build(output: PayloadOutput, defaults: &mut TcpDefaults) -> Result<Self> {
         let config = &defaults.config;
-        let payload = output.payload.unwrap_or_else(|| config.payload.clone());
+        let payload = output
+            .payload
+            .map_or_else(|| defaults.payload.clone(), Bytes::from);
         let request_size = match &defaults.request_size {
             Some(sampler) => sampler.sample(&mut defaults.rng),
             // The size only travels in the header of the framed test modes;
@@ -618,18 +624,29 @@ impl PluginSpec for TcpRequestSpec {
     }
 }
 
+/// Per-core state behind [`UdpRequestSpec`] defaults.
+pub struct UdpDefaults {
+    targets: TargetPicker,
+    expect_response: bool,
+    payload: Bytes,
+}
+
 impl PluginSpec for UdpRequestSpec {
     const PROTOCOL: Protocol = Protocol::Udp;
     type Config = UdpProtocolConfig;
     type Output = PayloadOutput;
-    type Defaults = (TargetPicker, UdpProtocolConfig);
+    type Defaults = UdpDefaults;
 
-    fn defaults(config: UdpProtocolConfig, targets: TargetPicker) -> Self::Defaults {
-        (targets, config)
+    fn defaults(config: UdpProtocolConfig, targets: TargetPicker) -> UdpDefaults {
+        UdpDefaults {
+            targets,
+            expect_response: config.expect_response,
+            payload: config.payload.into(),
+        }
     }
 
-    fn replace_targets((picker, _): &mut Self::Defaults, targets: Vec<SocketAddr>) {
-        picker.replace(targets);
+    fn replace_targets(defaults: &mut UdpDefaults, targets: Vec<SocketAddr>) {
+        defaults.targets.replace(targets);
     }
 
     fn read(fields: &mut impl OutputFields) -> Result<PayloadOutput> {
@@ -640,11 +657,13 @@ impl PluginSpec for UdpRequestSpec {
         PayloadOutput::decode(fields)
     }
 
-    fn build(output: PayloadOutput, (picker, config): &mut Self::Defaults) -> Result<Self> {
+    fn build(output: PayloadOutput, defaults: &mut UdpDefaults) -> Result<Self> {
         Ok(UdpRequestSpec {
-            target: picker.pick(output.target)?,
-            payload: output.payload.unwrap_or_else(|| config.payload.clone()),
-            expect_response: config.expect_response,
+            target: defaults.targets.pick(output.target)?,
+            payload: output
+                .payload
+                .map_or_else(|| defaults.payload.clone(), Bytes::from),
+            expect_response: defaults.expect_response,
             response_max_bytes: RESPONSE_MAX_BYTES,
         })
     }
@@ -753,7 +772,7 @@ impl PluginSpec for RedisRequestSpec {
         Ok(RedisRequestSpec {
             target: picker.pick(output.target)?,
             command: output.command,
-            args: output.args,
+            args: output.args.into_iter().map(Bytes::from).collect(),
         })
     }
 }
@@ -807,7 +826,7 @@ mod tests {
     fn postcard_payload_as_string_or_bytes() {
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
         let spec = b.postcard(&encode(&udp(b"", Some("HELLO")))).unwrap();
-        assert_eq!(spec.payload, b"HELLO");
+        assert_eq!(spec.payload, &b"HELLO"[..]);
         assert!(spec.expect_response);
         let spec = b.postcard(&encode(&udp(&[0xCA, 0xFE], None))).unwrap();
         assert_eq!(spec.payload, vec![0xCA, 0xFE]);
@@ -956,7 +975,7 @@ mod tests {
         let mut udp = builder::<UdpRequestSpec>(t, Default::default());
         assert_eq!(
             udp.postcard(&encode(&b"xy".to_vec())).unwrap().payload,
-            b"xy"
+            &b"xy"[..]
         );
         let mut redis = builder::<RedisRequestSpec>(t, Default::default());
         assert!(redis.postcard(&encode(&"PING")).unwrap().args.is_empty());

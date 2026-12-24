@@ -54,7 +54,7 @@ async fn socket_limit_holds_while_requests_time_out() {
     });
     let spec = UdpRequestSpec {
         target: server.local_addr().unwrap(),
-        payload: b"ping".to_vec(),
+        payload: "ping".into(),
         expect_response: true,
         response_max_bytes: 65536,
     };

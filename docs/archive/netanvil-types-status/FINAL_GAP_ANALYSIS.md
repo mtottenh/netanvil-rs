@@ -1,5 +1,8 @@
 # Final Gap Analysis: netanvil-types vs Design Documents
 
+> **Outdated.** This describes a code base that has been replaced as a whole. It is not a
+> list of open work; see [the status of the designs](../README.md).
+
 ## 🔴 Critical Gaps Found
 
 ### 1. ProfilingCapability Inheritance NOT Implemented

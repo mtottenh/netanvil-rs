@@ -73,8 +73,13 @@ const SAMPLED_IN_SILENCE: f64 = 0.25;
 /// this many if there were so many.
 const USUAL_LOSS_OF: f64 = 256.0;
 
-/// So many are assumed to have been answered before a test that starts with an
-/// outage.
+/// So many requests are assumed to have been answered before the first lost ones.
+/// With half as many, it takes 8 lost requests in a row to notice an outage, and
+/// with 8 sockets there may be fewer. With more, a target that loses 20 % of all
+/// requests at random seems to have an outage.
+///
+/// With fewer than 20 sockets and any of these values, a target near its limit may
+/// not recover from an outage of two seconds or more.
 const ASSUMED_ANSWERED: f64 = 128.0;
 
 /// Something else than the usual losses has to be this much more likely as the
@@ -166,30 +171,15 @@ impl UsualLoss {
         self.until = (sent, lost);
     }
 
-    fn is_known(&self) -> bool {
-        self.sent > 0.0
-    }
-
-    /// The first look. Of the first `sent` requests, `lost` got no reply. Later
-    /// ones got none either, with these `numbers`.
-    ///
-    /// If hardly any was answered, that is no usual loss, but an outage at the
-    /// start. Then assume that some were answered before. Otherwise, the later
-    /// ones may be lost because of an outage, so they do not count as usual.
-    fn start(&mut self, sent: u64, lost: u64, numbers: impl Iterator<Item = u64>) {
-        self.until = (sent, lost);
-        let mut all = (sent, lost);
-        for number in numbers {
-            all = (number + 1, all.1 + 1);
+    /// At the first look, `sent` requests have ended, `lost` of them without a
+    /// reply. That can be the beginning of a test or of an outage, so nothing can
+    /// be learned from them. Assume that some were answered before.
+    fn unknown(sent: u64, lost: u64) -> Self {
+        Self {
+            until: (sent, lost),
+            sent: ASSUMED_ANSWERED,
+            lost: 0.0,
         }
-        if all.0 == 0 {
-            return;
-        }
-        let is_outage = all.0 * 4 <= all.1 * 5;
-        (self.sent, self.lost) = match is_outage {
-            true => (ASSUMED_ANSWERED, 0.0),
-            false => (sent as f64, lost as f64),
-        };
     }
 
     /// Considering how much the share of so few can be off.
@@ -493,19 +483,17 @@ impl Waiting {
             e.since + margin / 2 <= since && now.saturating_duration_since(e.since) >= 2 * usual
         };
         let queue = self.queue.borrow();
-        let lost = || {
-            let overdue = queue.iter().take_while(is_overdue);
-            let lost = overdue.filter(|e| !e.give_up.is_abandoned());
-            lost.map(|e| e.number)
-        };
         // All before the oldest one have ended.
         let ended = queue.front().map_or(self.sent.get(), |e| e.number);
         let mut usual_loss = self.usual_loss.get();
-        match usual_loss.is_known() {
-            true => usual_loss.update(ended, self.lost.get()),
-            false => usual_loss.start(ended, self.lost.get(), lost()),
+        if usual_loss.sent > 0.0 {
+            usual_loss.update(ended, self.lost.get());
+        } else {
+            usual_loss = UsualLoss::unknown(ended, self.lost.get());
         }
         self.usual_loss.set(usual_loss);
+        let overdue = queue.iter().take_while(is_overdue);
+        let lost = overdue.filter(|e| !e.give_up.is_abandoned());
         // How much more likely each request is if the target answered only a fifth
         // as many as usual at that time. Find the stretch with the largest sum.
         let loss = usual_loss.at_most();
@@ -515,7 +503,7 @@ impl Waiting {
         let mut previous = None;
         let (mut sum, mut answered) = (0.0, 0);
         let (mut largest, mut may_send) = (0.0, 0);
-        for number in lost() {
+        for number in lost.map(|e| e.number) {
             let between = previous.map_or(0, |previous| number - previous - 1);
             previous = Some(number);
             sum += between as f64 * for_answered;

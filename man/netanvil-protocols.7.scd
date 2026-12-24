@@ -270,12 +270,16 @@ cannot be known. They count neither as errors of the server nor as lost, and if
 they are many, the test reports that it had too few connections.
 
 This does not happen if each request is lost at random with the same probability,
-unless that is about 40 % or more: then the start of a test can look like an
+unless that is about 30 % or more: then the start of a test can look like an
 outage, and some requests of the first seconds are refused. But networks often
 lose several datagrams in a row, and each such burst can look like an outage. If
 sockets are scarce, so that requests queue up, that can refuse requests again and
 again and end in "too few connections". With more sockets than wait for a reply at
 any time (*--udp-max-sockets*), nothing queues up, and no request is refused.
+
+With fewer than 20 sockets, a test near the limit of the server may not get back
+to its rate after an outage of two seconds or more, and with about 4 not even
+after a shorter one. More sockets help.
 
 After the load generator was held up for a second or more, _raw_ matching and DNS
 may not get back to the full rate, although the server answers. This happens if

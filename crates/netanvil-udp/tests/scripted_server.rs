@@ -1289,7 +1289,11 @@ async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
 /// answered before.
 #[compio::test]
 async fn a_server_near_its_limit_recovers_from_an_outage_at_the_start() {
-    recovers(300.0, 32, Duration::from_millis(2500), Duration::ZERO).await;
+    // With few sockets, few requests are lost.
+    let silent = Duration::from_millis(2500);
+    let many = recovers(300.0, 32, silent, Duration::ZERO);
+    let few = recovers(65.0, 8, silent, Duration::ZERO);
+    futures::future::join(many, few).await;
 }
 
 /// Whether a server near its limit answers most of `rate` requests per second three seconds after it

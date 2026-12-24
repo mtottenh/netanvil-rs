@@ -369,15 +369,14 @@ fn slow_replies_are_noticed_after_an_outage() {
     }
 }
 
-/// Loss that never changes is no reason to refuse requests. Only if about half of
-/// all or more get lost, the start of a test can look like an outage, and some
-/// requests of the first seconds are refused. The more are lost, the more likely
-/// this is.
+/// Loss that never changes is no reason to refuse requests. Only if about 30 % or
+/// more get lost, the start of a test can look like an outage, and some requests
+/// of the first seconds are refused.
 #[test]
-fn steady_loss_turns_hardly_any_request_away() {
+fn steady_loss_turns_few_requests_away() {
     const SECONDS: u64 = 20;
     let sec = Duration::from_secs;
-    for percent in [1, 10, 30, 45, 60] {
+    for percent in [1, 10, 20, 30, 45, 60] {
         // With few sockets, few are lost at a time.
         for (rate, sockets) in [(65, 8), (300, 16), (1500, 128), (1500, 600)] {
             let mut turned_away = Vec::new();
@@ -399,7 +398,11 @@ fn steady_loss_turns_hardly_any_request_away() {
             }
             let sum: u64 = turned_away.iter().sum();
             let sent = u64::from(rate) * SECONDS * turned_away.len() as u64;
-            let accepted = if percent <= 30 { 0 } else { sent / 40 };
+            let accepted = match percent {
+                ..=20 => 0,
+                ..=30 => sent * 2 / 100,
+                _ => sent * 8 / 100,
+            };
             let case = format!("{percent} %, {rate}/s, {sockets} sockets");
             assert!(sum <= accepted, "{case}: {turned_away:?} of {sent}");
         }
@@ -419,6 +422,7 @@ fn a_server_near_its_limit_recovers_from_an_outage() {
         (1235, 16, 20.0),
         (300, 32, 8.0),
         (65, 16, 4.0),
+        (65, 8, 4.0),
         (20, 8, 2.0),
     ];
     // If it is silent from the start, it is not known how much it usually loses.
@@ -431,6 +435,7 @@ fn a_server_near_its_limit_recovers_from_an_outage() {
         (0, 3000),
         // The same if only a few were answered before.
         (50, 1000),
+        (200, 1000),
     ];
     for (rate, sockets, burst) in many.into_iter().chain(few) {
         for (start, outage) in outages {

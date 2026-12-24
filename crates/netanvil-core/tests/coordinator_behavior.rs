@@ -195,6 +195,32 @@ fn warmup_reaches_the_controller_but_not_the_results() {
     assert_eq!(result.request_rate, 100.0);
 }
 
+/// Whatever arrives in or after which tick.
+#[test]
+fn every_snapshot_is_in_the_total_once() {
+    let mut fake = fake(Duration::from_millis(100));
+    for sizes in [[1, 2], [4, 8], [16, 32]] {
+        for size in sizes {
+            fake.metrics_tx.send(snapshot(size)).unwrap();
+            let mut warmup = snapshot(100);
+            warmup.warmup = true;
+            fake.metrics_tx.send(warmup).unwrap();
+        }
+        fake.coordinator.tick();
+    }
+    let windows: Vec<_> = fake.progress.borrow_mut().drain(..).collect();
+    let in_windows: Vec<_> = windows.iter().map(|w| w.window.total_requests).collect();
+    assert_eq!(in_windows, [203, 212, 248]);
+    let totals: Vec<_> = windows.iter().map(|w| w.counts.requests).collect();
+    assert_eq!(totals, [3, 15, 63]);
+    fake.metrics_tx.send(snapshot(64)).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!(result.total_requests, 127);
+    assert_eq!(result.histograms.response_time.len(), 127);
+}
+
 #[test]
 fn consumed_histograms_go_back_to_the_worker_empty() {
     let mut fake = fake(Duration::from_secs(1));

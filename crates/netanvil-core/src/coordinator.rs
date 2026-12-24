@@ -47,8 +47,11 @@ pub struct Coordinator {
     timer_handle: TimerThreadHandle,
     /// How long workers wait for outstanding requests after the test.
     drain_timeout: Duration,
-    /// Everything since the last tick, for the rate controller.
+    /// Everything measured since the last tick. The total and the rate controller
+    /// get it with the tick, because merging histograms takes long.
     tick_aggregate: AggregateMetrics,
+    /// The same for the warmup, which only the rate controller gets.
+    tick_warmup: AggregateMetrics,
     /// Whether a worker has reported since the last tick.
     reported: bool,
     /// Everything since the end of the warmup, for the results.
@@ -120,6 +123,7 @@ impl Coordinator {
             timer_handle,
             drain_timeout: Duration::ZERO,
             tick_aggregate: AggregateMetrics::new(),
+            tick_warmup: AggregateMetrics::new(),
             reported: false,
             total_aggregate: AggregateMetrics::new(),
             reported_requests: 0,
@@ -203,8 +207,7 @@ impl Coordinator {
         &mut self,
         configs: Vec<netanvil_types::config::ResponseSignalConfig>,
     ) {
-        self.tick_aggregate.set_signal_configs(configs.clone());
-        self.total_aggregate.set_signal_configs(configs);
+        self.tick_aggregate.set_signal_configs(configs);
     }
 
     /// Set a pushed signal source, read each tick.
@@ -267,7 +270,7 @@ impl Coordinator {
 
             if limit_reached
                 || self.start_time.elapsed() >= self.test_duration
-                || self.limits.reached(&self.total_aggregate.counts())
+                || self.limits_reached()
             {
                 // Too late to have cut anything off.
                 self.stopped = None;
@@ -315,6 +318,7 @@ impl Coordinator {
             abort(&self.timer_handle, &self.io_workers);
         }
         self.collect();
+        self.total_aggregate.merge_aggregate(&self.tick_aggregate);
         let stats = &self.timer_handle.stats;
         // Threads that are stuck do not report what they abandon. After an immediate
         // stop, a worker can also end before the timer thread sends its last requests.
@@ -419,7 +423,7 @@ impl Coordinator {
                 return Ok(false);
             }
             self.collect();
-            if self.limits.reached(&self.total_aggregate.counts()) {
+            if self.limits_reached() {
                 return Ok(true);
             }
         }
@@ -429,13 +433,19 @@ impl Coordinator {
         self.permit.as_ref().and_then(SendPermit::used_up_since)
     }
 
+    fn limits_reached(&self) -> bool {
+        let mut counts = self.total_aggregate.counts();
+        counts += self.tick_aggregate.counts();
+        self.limits.reached(&counts)
+    }
+
     /// Take what the workers have reported.
     fn collect(&mut self) {
         for (i, worker) in self.io_workers.iter().enumerate() {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
-                self.tick_aggregate.merge(&snapshot);
-                if !snapshot.warmup {
-                    self.total_aggregate.merge(&snapshot);
+                match snapshot.warmup {
+                    true => self.tick_warmup.merge(&snapshot),
+                    false => self.tick_aggregate.merge(&snapshot),
                 }
                 self.saturation.observe(i, &snapshot);
                 self.reported_requests += outcomes(&snapshot);
@@ -457,6 +467,9 @@ impl Coordinator {
         }
 
         self.collect();
+        self.total_aggregate.merge_aggregate(&self.tick_aggregate);
+        self.tick_aggregate.merge_aggregate(&self.tick_warmup);
+        self.tick_warmup.reset();
         let mut summary = self.tick_aggregate.to_summary();
         let reported = std::mem::take(&mut self.reported);
         summary.in_flight = reported.then(|| self.saturation.in_flight());

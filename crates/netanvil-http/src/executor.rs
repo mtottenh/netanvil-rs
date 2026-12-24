@@ -524,4 +524,16 @@ mod tests {
         let executor = HttpExecutor::with_timeout(timeout);
         assert_eq!(executor.deadlines.duration(), timeout);
     }
+
+    /// One answer with very many headers must not cost memory until the end.
+    #[test]
+    fn only_a_few_small_header_maps_are_kept() {
+        let executor = HttpExecutor::new();
+        executor.keep_header_map(HeaderMap::with_capacity(10 * MAX_KEPT_HEADERS));
+        assert!(executor.header_maps.borrow().is_empty());
+        for _ in 0..2 * MAX_KEPT_MAPS {
+            executor.keep_header_map(HeaderMap::with_capacity(MIN_HEADERS));
+        }
+        assert_eq!(executor.header_maps.borrow().len(), MAX_KEPT_MAPS);
+    }
 }

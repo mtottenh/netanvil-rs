@@ -48,13 +48,28 @@ pub struct RequestContext {
 pub struct HttpRequestSpec {
     pub method: http::Method,
     pub url: String,
-    /// Headers of this request alone.
+    /// Headers of this request alone. See [`all_headers`](Self::all_headers).
     pub headers: Vec<(String, String)>,
     /// Headers that many requests have in common, sent after `headers`. They
-    /// are parsed once instead of for every request.
+    /// are parsed once instead of for every request. The configured headers are
+    /// here, so anything that needs to know all headers must look at both.
     pub shared_headers: Option<Rc<http::HeaderMap>>,
     /// Requests with the same body share it.
     pub body: Option<Bytes>,
+}
+
+impl HttpRequestSpec {
+    /// Names and values of `headers`, then of `shared_headers`. Of a name that
+    /// is there more than once, the client sends all values where the first is.
+    pub fn all_headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let own = self.headers.iter();
+        let shared = self
+            .shared_headers
+            .iter()
+            .flat_map(|headers| headers.iter());
+        own.map(|(name, value)| (name.as_str(), value.as_bytes()))
+            .chain(shared.map(|(name, value)| (name.as_str(), value.as_bytes())))
+    }
 }
 
 /// What happened. Produced by RequestExecutor, consumed by MetricsCollector.

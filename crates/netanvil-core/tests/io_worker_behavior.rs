@@ -337,7 +337,7 @@ fn io_worker_exits_on_channel_disconnect() {
     );
 }
 
-/// The URL and the names of the configured headers.
+/// The URL and the names of the headers.
 type SentSpec = (String, Vec<String>);
 
 /// Execute 20 requests, send `update`, execute 20 more. Returns the specs of
@@ -365,8 +365,8 @@ fn specs_around_update(update: WorkerControl) -> (Vec<SentSpec>, Vec<SentSpec>) 
         fire_rx,
         None,
         move |spec, _| {
-            let headers = spec.shared_headers.iter().flat_map(|h| h.keys());
-            let names = headers.map(|name| name.to_string()).collect();
+            let names = spec.all_headers().map(|(name, _)| name.to_string());
+            let names = names.collect();
             spec_tx.send((spec.url, names)).unwrap();
             std::future::ready(())
         },

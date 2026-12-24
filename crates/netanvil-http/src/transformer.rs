@@ -19,7 +19,8 @@ impl RequestTransformer for NoopTransformer {
     }
 }
 
-/// Transformer that adds configured headers to every request.
+/// Transformer that adds configured headers to every request, after those that it
+/// already has. They become part of [`HttpRequestSpec::shared_headers`].
 ///
 /// Uses `RefCell` for interior mutability so headers can be updated
 /// mid-test via `update_metadata(&self, ...)` while the transformer
@@ -58,7 +59,16 @@ impl RequestTransformer for HeaderTransformer {
 
     fn transform(&self, mut spec: HttpRequestSpec, _context: &RequestContext) -> HttpRequestSpec {
         match &*self.headers.borrow() {
-            Headers::Parsed(headers) => spec.shared_headers = Some(headers.clone()),
+            Headers::Parsed(headers) => match &mut spec.shared_headers {
+                None => spec.shared_headers = Some(headers.clone()),
+                Some(others) if !headers.is_empty() => {
+                    let others = Rc::make_mut(others);
+                    for (name, value) in &**headers {
+                        others.append(name, value.clone());
+                    }
+                }
+                Some(_) => {}
+            },
             Headers::Invalid(headers) => spec.headers.extend(headers.iter().cloned()),
         }
         spec
@@ -77,4 +87,49 @@ pub type HttpTransformerFactory =
 pub fn transformer_factory(headers: Vec<(String, String)>) -> HttpTransformerFactory {
     // Also without headers, because they can be set while the test runs.
     Box::new(move |_core_id| Box::new(HeaderTransformer::new(headers.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn shared_headers_of_the_generator_are_kept() {
+        let headers = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            let owned = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+            list.iter().map(owned).collect()
+        };
+        let Headers::Parsed(generated) = headers(&[("x-a", "2"), ("x-b", "3")]).into() else {
+            unreachable!()
+        };
+        let spec = HttpRequestSpec {
+            headers: headers(&[("x-a", "1")]),
+            shared_headers: Some(generated.clone()),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let context = RequestContext {
+            request_id: 0,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            core_id: 0,
+            is_sampled: false,
+            session_id: None,
+        };
+        let transformer = HeaderTransformer::new(headers(&[("x-c", "4")]));
+        // Twice, as nothing may be added to what requests share.
+        for _ in 0..2 {
+            let spec = transformer.transform(spec.clone(), &context);
+            let all: Vec<_> = spec.all_headers().collect();
+            let expected: [(&str, &[u8]); 4] =
+                [("x-a", b"1"), ("x-a", b"2"), ("x-b", b"3"), ("x-c", b"4")];
+            assert_eq!(all, expected);
+        }
+        transformer.update_metadata(vec![]);
+        let spec = transformer.transform(spec.clone(), &context);
+        assert!(Rc::ptr_eq(&spec.shared_headers.unwrap(), &generated));
+    }
 }

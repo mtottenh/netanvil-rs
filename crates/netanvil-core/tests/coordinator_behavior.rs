@@ -204,8 +204,9 @@ fn warmup_reaches_the_controller_but_not_the_results() {
 
 /// Snapshots are merged in the ticks, which can be far apart.
 #[test]
-fn limits_do_not_have_to_wait_for_a_snapshot() {
-    let mut fake = fake(Duration::from_secs(3600));
+fn limits_wait_neither_for_a_snapshot_nor_for_a_tick() {
+    let planned = Duration::from_secs(20);
+    let mut fake = fake_with(planned, planned);
     fake.coordinator.set_limits(Limits {
         requests: Some(10),
         ..Default::default()
@@ -229,7 +230,9 @@ fn limits_do_not_have_to_wait_for_a_snapshot() {
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
     worker.join().unwrap();
-    assert!(start.elapsed() >= Duration::from_millis(450));
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
+    assert!(elapsed < planned / 2, "{elapsed:?}");
     assert_eq!(result.total_requests, 10);
 }
 

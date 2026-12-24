@@ -289,25 +289,20 @@ where
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
         // With the workers, so that a timer that comes late delays the start
         // instead of the first requests.
-        let (timer_handle, start_timer) = {
-            let cpus = plan.cpus.clone();
-            let prepare = move || prepare_timer_thread(cpus.layout().timer);
-            spawn_timer(links, prepare, events_tx, permit.clone())
-        }
-        .inspect_err(|_| abort_workers(&io_workers))?;
-        let setup = await_threads(
-            io_workers.len() + 1,
-            &events_rx,
+        let timer = plan.cpus.layout().timer;
+        let setup = complete_setup(
+            links,
+            move || prepare_timer_thread(timer),
+            (events_tx, &events_rx),
             external_commands.as_ref(),
-            Instant::now() + SETUP_TIMEOUT,
+            permit.clone(),
         )
-        .and_then(|early_commands| match ready_tx.map(|tx| tx.send(())) {
-            Some(Err(_)) => Err(NetAnvilError::Engine(
-                "nobody waits for the test any more, not starting it".into(),
-            )),
-            _ => Ok(early_commands),
-        })
-        .and_then(|mut early_commands| {
+        .and_then(|(timer_handle, start_timer, mut early_commands)| {
+            if let Some(Err(_)) = ready_tx.map(|tx| tx.send(())) {
+                return Err(NetAnvilError::Engine(
+                    "nobody waits for the test any more, not starting it".into(),
+                ));
+            }
             let placement = match start_gate {
                 Some(gate) => await_start(
                     &gate,
@@ -317,9 +312,10 @@ where
                 )?,
                 None => Placement::alone(plan.num_workers()),
             };
-            Ok((early_commands, placement))
+            Ok((timer_handle, start_timer, early_commands, placement))
         });
-        let (early_commands, placement) = setup.inspect_err(|_| abort_workers(&io_workers))?;
+        let (timer_handle, start_timer, early_commands, placement) =
+            setup.inspect_err(|_| abort_workers(&io_workers))?;
 
         let signals = signals.map(|poller| make_signal_source(poller, plan.control_interval));
         let signals = signals.transpose().map_err(|e| {
@@ -882,6 +878,26 @@ fn await_threads(
     }
 }
 
+/// Start the timer thread for these workers, and wait until it and the workers
+/// are ready. Returns the commands that have arrived meanwhile.
+fn complete_setup(
+    links: Vec<WorkerLink>,
+    prepare_timer: impl FnOnce() -> Breaks + Send + 'static,
+    (events_tx, events_rx): (flume::Sender<ThreadEvent>, &flume::Receiver<ThreadEvent>),
+    commands_rx: Option<&flume::Receiver<WorkerCommand>>,
+    permit: Option<SendPermit>,
+) -> Result<(
+    TimerThreadHandle,
+    flume::Sender<Schedulers>,
+    Vec<WorkerCommand>,
+)> {
+    let num_threads = links.len() + 1;
+    let (timer, start_timer) = spawn_timer(links, prepare_timer, events_tx, permit)?;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let early_commands = await_threads(num_threads, events_rx, commands_rx, deadline)?;
+    Ok((timer, start_timer, early_commands))
+}
+
 fn abort_workers(workers: &[IoWorkerHandle]) {
     for worker in workers {
         let _ = worker.control_tx.send(WorkerControl::Abort);
@@ -1161,6 +1177,27 @@ mod tests {
         for (i, a) in times.iter().enumerate() {
             assert!(!times[i + 1..].contains(a), "{times:?}");
         }
+    }
+
+    /// Or a late one would send the first requests late.
+    #[test]
+    fn the_start_waits_for_the_timer_thread() {
+        let is_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = is_ready.clone();
+        let prepare = move || {
+            std::thread::sleep(Duration::from_millis(300));
+            ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            Breaks::none()
+        };
+        let (events_tx, events_rx) = flume::unbounded();
+        // As if one worker was ready already.
+        let link = WorkerLink {
+            fire_tx: flume::bounded(1).0,
+            control_tx: flume::unbounded().0,
+        };
+        events_tx.send(ThreadEvent::Ready).unwrap();
+        complete_setup(vec![link], prepare, (events_tx, &events_rx), None, None).unwrap();
+        assert!(is_ready.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

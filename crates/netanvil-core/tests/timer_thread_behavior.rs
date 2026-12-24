@@ -1068,11 +1068,18 @@ fn requests_after_the_end_of_the_schedule_are_not_counted_as_dropped() {
 #[test]
 fn queued_rate_changes_do_not_delay_the_stop() {
     let start = Instant::now();
-    let mut commands: Vec<_> = (1..=200).map(|i| rate_now(1e9 - i as f64)).collect();
+    let from = start - Duration::from_secs(100);
+    // Half a second apart, so there is always something to catch up on.
+    let mut commands: Vec<_> = (1..=200)
+        .map(|i| TimerCommand::UpdateRate {
+            rps: 1e9 - f64::from(i),
+            at: from + Duration::from_millis(500) * i,
+        })
+        .collect();
     commands.push(TimerCommand::Abort);
-    let scheduler = ConstantRateScheduler::new(1e9, start - Duration::from_secs(100), None);
+    let scheduler = ConstantRateScheduler::new(1e9, from, None);
     run_scheduler(scheduler, commands, 10);
-    // Each one alone may take 10 ms to catch up.
+    // Each one alone takes 10 ms to catch up, which is 2 s for all.
     let elapsed = start.elapsed();
     assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
 }

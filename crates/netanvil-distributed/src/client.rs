@@ -236,7 +236,7 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
     use rustls::Error::{AlertReceived, InvalidCertificate, InvalidMessage, Other};
     const SAME_CA: &str = "Both need the same ca.crt: compare what 'netanvil-cli certs list' \
                            says about it on the two machines";
-    const SIGN_AGAIN: &str = "have its request signed again where the CA is";
+    const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
     let utc = |time: UnixTime| format_timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     Some(match error {
         InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
@@ -251,7 +251,7 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         }
         InvalidCertificate(CertificateError::ExpiredContext { time, not_after }) => format!(
             "its certificate was valid until {}, and here it is {}. If this clock is right, \
-             {SIGN_AGAIN}",
+             {RENEW} agent",
             utc(*not_after),
             utc(*time)
         ),
@@ -263,7 +263,7 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         ),
         // Whatever is wrong with the dates.
         AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
-            "the certificate of this leader was valid until {}: {SIGN_AGAIN}",
+            "the certificate of this leader was valid until {}: {RENEW} leader",
             format_timestamp(until)
         ),
         AlertReceived(AlertDescription::CertificateExpired) => format!(
@@ -517,7 +517,7 @@ mod tests {
                 &[
                     "its certificate was valid until 2025-12-31T23:00:00Z",
                     "here it is 2026-01-01T00:00:00Z",
-                    "signed again",
+                    "netanvil-cli certs renew agent",
                 ],
             ),
             (
@@ -544,7 +544,7 @@ mod tests {
                 NOW,
                 &[
                     "the certificate of this leader was valid until 2026-01-01T00:00:00Z",
-                    "signed again",
+                    "netanvil-cli certs renew leader",
                 ],
             ),
         ] {

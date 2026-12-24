@@ -134,8 +134,10 @@ them in their places. This shows the fingerprint of the CA, which is the one tha
 netanvil-cli certs install 10.0.0.2.crt ca.crt
 ```
 
-The output of each command says how to go on. netanvil-cli-certs(1) has the details,
-for example on how to renew certificates.
+The output of each command says how to go on, and netanvil-cli-certs(1) has the
+details. A certificate ends after a while, for example that of a leader after 90 days,
+and `netanvil-cli certs list` shows when. On the machine that needs the next one,
+`netanvil-cli certs renew leader` begins with the same steps again.
 
 | Kind | Who has it | What it is good for |
 |---|---|---|

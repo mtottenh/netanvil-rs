@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
-use netanvil_certs::{Error, Fingerprint, Scope};
+use netanvil_certs::{files, Delivery, Error, Fingerprint, Scope};
 use netanvil_serve::Kind;
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 
@@ -74,10 +74,14 @@ fn a_new_machine_gets_its_certificate_and_a_ca() {
     files.reverse();
     look(&files).install().unwrap();
 
-    assert_eq!(
-        names(&machine),
-        ["agent.crt", "agent.csr", "agent.key", "ca.crt"]
-    );
+    let expected = [
+        "agent.crt",
+        "agent.csr",
+        "agent.key",
+        "ca.crt",
+        "certs.lock",
+    ];
+    assert_eq!(names(&machine), expected);
     assert_eq!(machine.own(Kind::Agent), certificate(&files[1]));
     assert_eq!(machine.trusted(), cluster.trusted());
     let service = machine.dir.files(Kind::Agent).server(Kind::Agent, now());
@@ -105,6 +109,7 @@ fn the_next_certificate_replaces_the_last_one() {
         "agent.csr",
         "agent.key",
         "ca.crt",
+        "certs.lock",
     ];
     assert_eq!(names(&machine), expected);
     // Nor does it lose the old one if somebody does it twice.
@@ -215,11 +220,7 @@ fn what_does_not_fit_changes_nothing() {
         (vec![&without_mark], time, "has no mark"),
         (vec![&nowhere], time, "needs the names or IP addresses"),
         (vec![&of_a_client], time, "key usage for server"),
-        (
-            vec![&own],
-            time + 366 * DAY,
-            "have its request signed again",
-        ),
+        (vec![&own], time + 366 * DAY, "certs renew agent"),
         (vec![&own], time - DAY, "check the clock of this machine"),
         (vec![&own], time + 6 * 365 * DAY, "certs init"),
     ] {
@@ -301,9 +302,9 @@ fn only_certificates_are_written_and_all_can_read_them() {
     }
 }
 
-/// The new CA and the new certificate belong together.
+/// The first of these files could still be written.
 #[test]
-fn both_are_replaced_or_none() {
+fn what_cannot_be_kept_is_not_replaced() {
     let (_, machine) = agent_of_a_cluster();
     let other = Machine::new(Scope::Cluster, &[]);
     let files = [
@@ -324,21 +325,60 @@ fn both_are_replaced_or_none() {
     assert!(names(&machine).iter().all(|name| !name.contains("new")));
 }
 
+/// Whoever has agreed to a change has seen what is there now.
+#[test]
+fn a_change_by_somebody_else_is_not_undone() {
+    let (cluster, machine) = agent_of_a_cluster();
+    let other = Machine::new(Scope::Cluster, &[]);
+    let dir = &machine.dir;
+    let next = [signed(&cluster, &machine, Kind::Agent, "next")];
+    let refused = |delivery: Delivery| {
+        let error = delivery.install().unwrap_err().to_string();
+        assert!(error.contains("somebody else has just changed"), "{error}");
+    };
+    let own = [dir.trusted(), dir.key(Kind::Agent)];
+    for (path, content) in [
+        (&own[0], fs::read(other.dir.trusted()).unwrap()),
+        (&own[1], b"another key".to_vec()),
+    ] {
+        let delivery = dir.delivery(&next, now()).unwrap();
+        let own = fs::read(path).unwrap();
+        fs::write(path, content).unwrap();
+        let before = contents(dir.path());
+        refused(delivery);
+        assert_eq!(contents(dir.path()), before);
+        fs::write(path, own).unwrap();
+    }
+
+    // Nor at the same time.
+    let delivery = dir.delivery(&next, now()).unwrap();
+    let busy = files::lock(&dir.path().join("certs")).unwrap();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| refused(delivery));
+        // Long enough for somebody who does not wait.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished());
+        fs::copy(other.dir.trusted(), dir.trusted()).unwrap();
+        drop(busy);
+    });
+}
+
 /// What `certs list` shows.
 #[test]
 fn a_directory_says_who_the_machine_is() {
     let (cluster, machine) = agent_of_a_cluster();
     machine.dir.new_request(Kind::Leader, &[]).unwrap();
+    machine.dir.renew(Kind::Agent).unwrap();
     let own = machine.dir.own().unwrap();
-    let [Ok(agent), Err(leader)] = &own[..] else {
+    let [Ok(agent), Err(next), Err(leader)] = &own[..] else {
         panic!("{own:?}");
     };
     assert_eq!(agent.mark.to_string(), "netanvil:agent:first");
-    let leader = leader.to_string();
-    assert!(
-        leader.contains("leader.key: there is no certificate"),
-        "{leader}"
-    );
+    for (error, name) in [(next, "agent.new.key"), (leader, "leader.key")] {
+        let expected = format!("{name}: there is no certificate for it yet");
+        let error = error.to_string();
+        assert!(error.ends_with(&expected), "{error}");
+    }
     let [(ca, until)] = machine.dir.trusted_cas().unwrap()[..] else {
         panic!("one CA");
     };

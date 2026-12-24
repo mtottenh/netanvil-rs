@@ -8,12 +8,13 @@ use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
+use netanvil_certs::files::{self, quoted};
 use netanvil_certs::{
-    files, utc, Address, Ca, Delivery, Details, Dir, Error, Lifetime, Places, Request, Scope,
+    utc, Address, Ca, Delivery, Details, Dir, Error, Lifetime, Places, Request, Scope, Unsigned,
 };
 use netanvil_serve::{Kind, Mark, Name, Usage};
 
-use crate::access::{help_on_places, quoted};
+use crate::access::help_on_places;
 use crate::output::{note, print, Failure};
 
 /// Whom certificates are made for. No service would accept those of others.
@@ -60,7 +61,8 @@ enum Action {
 
     /// Make a key for this machine, and a request for a certificate
     ///
-    /// The request has to be signed where the CA is. The key stays here.
+    /// The request has to be signed where the CA is. The key stays here. If there is a
+    /// certificate of this kind already, that stays in use until install replaces it.
     Request {
         /// Names and IP addresses by which others reach this agent or server,
         /// without a port. Not for clients
@@ -116,6 +118,19 @@ enum Action {
         yes: bool,
     },
 
+    /// Get the next certificate before the present one ends
+    ///
+    /// The same as request, for the addresses that the present certificate has. If the
+    /// CA is on this machine, it signs at once, and nothing is left to do.
+    Renew {
+        /// The certificates of this machine to renew
+        #[arg(value_name = "KIND", required = true, value_parser = kind())]
+        kinds: Vec<Kind>,
+
+        #[arg(long = "for", value_name = "LIFETIME", help = help_on_lifetimes())]
+        lifetime: Option<Lifetime>,
+    },
+
     /// List the certificates of this machine, and those that its CA has signed
     List,
 }
@@ -165,7 +180,10 @@ impl Args {
                 init(&dir, ca.as_deref(), now, &directory)
             }
             Action::Request { addresses, kind } => {
-                request(&places.for_new_files()?, kind, &addresses, &directory)
+                let dir = places.for_new_files()?;
+                let unsigned = dir.new_request(kind, &addresses);
+                let unsigned = unsigned.map_err(|e| or_go_on(e, &dir, now, &directory))?;
+                Ok(describe_request(&unsigned, now, &directory))
             }
             Action::Sign {
                 file,
@@ -195,17 +213,20 @@ impl Args {
                 let dir = places.for_new_files()?;
                 install(&dir, &files, yes, now, &directory)
             }
-            Action::List => {
-                let dir = places.existing()?.with_context(|| {
-                    format!(
-                        "there are no certificates in {places}. Use --certs if they are in \
-                         another directory"
-                    )
-                })?;
-                list(&dir, now)
+            Action::Renew { kinds, lifetime } => {
+                renew(&existing(&places)?, &kinds, lifetime, now, &directory)
             }
+            Action::List => list(&existing(&places)?, now, &directory),
         }
     }
+}
+
+fn existing(places: &Places) -> Result<Dir> {
+    places.existing()?.with_context(|| {
+        format!(
+            "there are no certificates in {places}. Use --certs if they are in another directory"
+        )
+    })
 }
 
 pub fn run(args: Args) -> Result<ExitCode, Failure> {
@@ -214,17 +235,35 @@ pub fn run(args: Args) -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn fill(dir: &Dir, ca: &Ca, kinds: &[Kind], now: SystemTime) -> Result<()> {
-    dir.init(ca, kinds, now).map_err(|error| match error {
-        Error::Exists(_) => anyhow!("{error}. For another CA, use --certs with another directory"),
-        _ => error.into(),
-    })
+fn fill(dir: &Dir, ca: &Ca, kinds: &[Kind], now: SystemTime, directory: &str) -> Result<()> {
+    let Err(error) = dir.init(ca, kinds, now) else {
+        return Ok(());
+    };
+    let Error::Exists(path) = &error else {
+        return Err(error.into());
+    };
+    let mut said = format!("{error}. For another CA, use --certs with another directory");
+    // Those of the first time may have ended.
+    let has = |kind: &Kind| files::exists(&dir.certificate(*kind)).unwrap_or(false);
+    let own: Vec<_> = KINDS
+        .iter()
+        .copied()
+        .filter(has)
+        .map(Kind::as_str)
+        .collect();
+    if *path == dir.of_ca() && !own.is_empty() {
+        let own = own.join(" ");
+        said += &format!(
+            ". For new certificates from this one: netanvil-cli certs renew {own}{directory}"
+        );
+    }
+    Err(anyhow!(said))
 }
 
 /// Everything for a test on this machine. `directory` is the option that says where.
 fn try_out(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
     let ca = Ca::new(Scope::ThisMachine, now)?;
-    fill(dir, &ca, &FOR_A_TRY_OUT, now)?;
+    fill(dir, &ca, &FOR_A_TRY_OUT, now, directory)?;
     const LOAD: &str = "--url http://localhost:8080 --rps 100 --duration 10s";
     Ok(format!(
         "The certificates in {} are only good for servers on this machine.\n\n\
@@ -246,7 +285,7 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
         Some(old) => Ca::take_over(old)?,
         None => Ca::new(Scope::Cluster, now)?,
     };
-    fill(dir, &ca, &[], now)?;
+    fill(dir, &ca, &[], now, directory)?;
     let fingerprint = ca.fingerprint();
     let mut said = format!(
         "The CA is in {}, and valid until {}. Its fingerprint:\n  {fingerprint}\n\
@@ -276,7 +315,8 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
              For each person who uses these APIs:\n  netanvil-cli certs request --as operator\n\
              Here, with a copy of the file that this makes, named after its owner:\n";
     for kind in FOR_A_TRY_OUT {
-        writeln!(said, "  {}{directory}", command_to_sign(kind, None))?;
+        let command = command_to_sign(kind, "NAME", Some("NAME"));
+        writeln!(said, "  {command}{directory}")?;
     }
     writeln!(
         said,
@@ -288,29 +328,114 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
     Ok(said)
 }
 
-/// `name` is that of the copy of the request.
-fn command_to_install(name: &str, directory: &str) -> String {
-    format!("netanvil-cli certs install {name}.crt ca.crt{directory}")
+/// `copy` is the name of the copy of the request.
+fn command_to_install(copy: &str, directory: &str) -> String {
+    format!("netanvil-cli certs install {copy}.crt ca.crt{directory}")
 }
 
-fn request(dir: &Dir, kind: Kind, addresses: &[Address], directory: &str) -> Result<String> {
-    let fingerprint = dir.new_request(kind, addresses)?;
-    let name = name_after(addresses).ok();
-    let (stem, copy) = match &name {
-        Some(name) => (name.as_str(), format!("{name}.csr")),
-        None => ("NAME", format!("NAME.csr, with a name for this {kind},")),
+/// A new key, and how to get its certificate. `directory` is the option that says where
+/// all of this is.
+fn describe_request(unsigned: &Unsigned, now: SystemTime, directory: &str) -> String {
+    let key = unsigned.key.display();
+    let about_the_present = match unsigned.is_next {
+        true => " What is there now stays in use until the certificate for it is in its place.",
+        false => "",
     };
-    Ok(format!(
-        "The key is {}. It has to stay on this machine.\n\n\
-         Copy {} to the machine with the CA as {copy} and sign it there:\n  {}\n\
-         This has to show the same key:\n  {fingerprint}\n\n\
+    let steps = next_steps(unsigned, now, directory);
+    format!("The key is {key}. It has to stay on this machine.{about_the_present}\n\n{steps}")
+}
+
+/// How to get the certificate for a request.
+fn next_steps(unsigned: &Unsigned, now: SystemTime, directory: &str) -> String {
+    let kind = unsigned.kind;
+    // It gets this name if none is given.
+    let usual = name_after(&unsigned.addresses).ok();
+    let owner = unsigned.owner.as_ref().map(|owner| &owner.name);
+    let name = owner.or(usual.as_ref()).map(Name::as_str);
+    let (word, hint) = match name {
+        Some(name) => (name, String::new()),
+        None => ("NAME", format!(", with a name for this {kind},")),
+    };
+    let is_usual = name.is_some() && name == usual.as_ref().map(Name::as_str);
+    let mut copy = word.to_owned();
+    if unsigned.is_next {
+        // That machine can still have the files of the last time.
+        copy += &format!("-{}", utc(now).split(' ').next().unwrap_or_default());
+    }
+    format!(
+        "Copy {} to the machine with the CA as {copy}.csr{hint} and sign it there:\n  {}\n\
+         This has to show the same key:\n  {}\n\n\
          Then copy the result and ca.crt from there to this machine, and put them in their \
          places:\n  {}\n",
-        dir.key(kind).display(),
-        dir.request(kind).display(),
-        command_to_sign(kind, name.as_ref()),
-        command_to_install(stem, directory),
-    ))
+        unsigned.request.display(),
+        command_to_sign(kind, &copy, (!is_usual).then_some(word)),
+        unsigned.fingerprint,
+        command_to_install(&copy, directory),
+    )
+}
+
+/// Whoever asks for a certificate twice may not know how to go on with the first request.
+fn or_go_on(error: Error, dir: &Dir, now: SystemTime, directory: &str) -> anyhow::Error {
+    let Error::Waiting(unsigned) = &error else {
+        return error.into();
+    };
+    // Somebody else may have made it, for a service that uses the key.
+    let elsewhere = match unsigned.is_next {
+        true => String::new(),
+        false => format!(
+            " If that is here and has another name, change it to {}. Otherwise:",
+            dir.certificate(unsigned.kind).display()
+        ),
+    };
+    anyhow!(
+        "{error}.{elsewhere}\n\n{}\nTo begin again, remove {} and {} first",
+        next_steps(unsigned, now, directory),
+        unsigned.request.display(),
+        unsigned.key.display()
+    )
+}
+
+/// Services read their certificates when they start.
+const START_AGAIN: &str = "What runs with an old certificate has to be started again.\n";
+
+/// The next certificates of this machine.
+fn renew(
+    dir: &Dir,
+    kinds: &[Kind],
+    lifetime: Option<Lifetime>,
+    now: SystemTime,
+    directory: &str,
+) -> Result<String> {
+    // What the CA of this machine has signed, and what is left to do for others.
+    let (mut signed, mut requests) = (String::new(), Vec::new());
+    let mut one = |kind| -> Result<()> {
+        if let Some(ca) = dir.ca_of(kind)? {
+            let details = dir.renew_here(&ca, kind, lifetime, now);
+            let details = details.map_err(|e| or_go_on(e, dir, now, directory))?;
+            signed += &summary(&details, when_the_ca_ends(&details, &ca));
+            return Ok(());
+        }
+        ensure!(
+            lifetime.is_none(),
+            "--for belongs to the command that signs the request, as the CA is not here"
+        );
+        let unsigned = dir.renew(kind);
+        let unsigned = unsigned.map_err(|e| or_go_on(e, dir, now, directory))?;
+        requests.push(describe_request(&unsigned, now, directory));
+        Ok(())
+    };
+    let mut kinds = KINDS.into_iter().filter(|kind| kinds.contains(kind));
+    let result = kinds.try_for_each(&mut one);
+    if !signed.is_empty() {
+        requests.insert(0, signed + START_AGAIN);
+    }
+    let said = requests.join("\n");
+    if let Err(error) = result {
+        // Others were renewed all the same.
+        print(&said)?;
+        return Err(error);
+    }
+    Ok(said)
 }
 
 /// What a certificate of this kind is good for, once it is in its place.
@@ -330,14 +455,11 @@ fn how_to_use(dir: &Dir, kind: Kind, directory: &str) -> String {
     format!("Use it like this:\n  netanvil-cli {command}{directory}")
 }
 
-/// For a copy of the request with a name of its own, as the requests of all
-/// agents are called the same.
-fn command_to_sign(kind: Kind, name: Option<&Name>) -> String {
-    match name {
-        // It gets this name anyway, see `name_after`.
-        Some(name) => format!("netanvil-cli certs sign {name}.csr --as {kind}"),
-        None => format!("netanvil-cli certs sign NAME.csr --as {kind} --name NAME"),
-    }
+/// For a `copy` of the request with a name of its own, as the requests of all agents are
+/// called the same.
+fn command_to_sign(kind: Kind, copy: &str, name: Option<&str>) -> String {
+    let name = name.map_or_else(String::new, |name| format!(" --name {name}"));
+    format!("netanvil-cli certs sign {copy}.csr --as {kind}{name}")
 }
 
 /// How other programs are told who they are.
@@ -366,6 +488,14 @@ fn sign(
     yes: bool,
     now: SystemTime,
 ) -> Result<String> {
+    let to = file.with_extension("crt");
+    // Before anybody has to answer.
+    ensure!(
+        !files::exists(&to)?,
+        "{} exists already, so nothing was changed. The certificate gets the name of the \
+         request, so give a copy of that another name",
+        to.display()
+    );
     let ca = dir.ca()?;
     let others = others(dir, &mark, now)?;
     // Nobody has it before it was confirmed. So what is shown is what it says,
@@ -378,7 +508,6 @@ fn sign(
     if !yes {
         ensure!(confirm("Sign it?")?, "not signed");
     }
-    let to = file.with_extension("crt");
     dir.issue(certificate, &to)?;
     Ok(format!(
         "The certificate is {}. Copy it to the machine with the key, together with {}, and put \
@@ -405,11 +534,16 @@ fn install(
     if !changes.is_empty() && !yes {
         ensure!(confirm("Is this the right CA?")?, "nothing was changed");
     }
+    let certificate = dir.certificate(kind);
+    let is_first = !files::exists(&certificate)?;
     delivery.install()?;
+    let next = match is_first {
+        true => format!("{}\n", how_to_use(dir, kind, directory)),
+        false => START_AGAIN.into(),
+    };
     Ok(format!(
-        "The certificate is {}. {}\n",
-        dir.certificate(kind).display(),
-        how_to_use(dir, kind, directory)
+        "The certificate is {}. {next}",
+        certificate.display()
     ))
 }
 
@@ -450,13 +584,18 @@ fn summary(details: &Details, remark: &str) -> String {
     said
 }
 
+/// A remark for a certificate that is not valid for as long as it could be.
+fn when_the_ca_ends(details: &Details, ca: &Ca) -> &'static str {
+    match details.until == ca.until() {
+        true => ", when the CA ends",
+        false => "",
+    }
+}
+
 /// What somebody has to look at before signing.
 fn describe(details: &Details, ca: &Ca, left_out: &[&str], others: &[Details]) -> String {
     let Mark { kind, name } = &details.mark;
-    let mut said = match details.until == ca.until() {
-        true => summary(details, ", when the CA ends"),
-        false => summary(details, ""),
-    };
+    let mut said = summary(details, when_the_ca_ends(details, ca));
     let rights = rights(*kind);
     if !rights.is_empty() {
         said += &format!("  Wherever this CA is trusted, whoever has this key can {rights}.\n");
@@ -504,7 +643,7 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()))
 }
 
-fn list(dir: &Dir, now: SystemTime) -> Result<String> {
+fn list(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
     let mut said = String::new();
     let (mut own, mut problems) = (Vec::new(), Vec::new());
     for one in dir.own()? {
@@ -516,6 +655,15 @@ fn list(dir: &Dir, now: SystemTime) -> Result<String> {
     let path = dir.path().display();
     if !own.is_empty() {
         said += &format!("Certificates in {path}:\n{}", table(&own, now));
+    }
+    let ended = own.iter().filter(|details| details.until <= now);
+    let ended: Vec<_> = ended.map(|details| details.mark.kind.as_str()).collect();
+    if !ended.is_empty() {
+        let ended = ended.join(" ");
+        writeln!(
+            said,
+            "For new ones: netanvil-cli certs renew {ended}{directory}"
+        )?;
     }
     for problem in problems {
         writeln!(said, "{problem}")?;
@@ -652,7 +800,7 @@ mod tests {
         let (said, _) = sign(ann, &[], &first_key, last_days);
         assert!(!said.contains("already has"), "{said}");
         assert!(said.contains("when the CA ends"), "{said}");
-        let said = list(&dir, last_days).unwrap();
+        let said = list(&dir, last_days, "").unwrap();
         let count = |state| said.lines().filter(|line| line.contains(state)).count();
         assert_eq!((count("  ended "), count("  until ")), (5, 1), "{said}");
     }
@@ -690,5 +838,10 @@ mod tests {
             Places::OF_THE_USER,
             Places::OF_THE_MACHINE
         ));
+
+        let readme = include_str!("../../../../README.md");
+        let longest = Lifetime::longest(Kind::Leader);
+        let longest = format!("that of a leader after {longest},\n");
+        assert!(readme.contains(&longest), "README.md lacks {longest:?}");
     }
 }

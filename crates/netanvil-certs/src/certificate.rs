@@ -1,5 +1,6 @@
 //! What is in a certificate.
 
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_serve::{Kind, Mark, Serial, Usage};
@@ -8,6 +9,7 @@ use time::OffsetDateTime;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
+use crate::files::quoted;
 use crate::keys::one;
 use crate::{Address, Fingerprint, Login};
 
@@ -109,12 +111,35 @@ impl Draft {
     }
 }
 
+/// The command that asks for a certificate of this kind, for the usual directory or
+/// this one.
+pub(crate) fn how_to_request(kind: Kind, dir: Option<&Path>) -> String {
+    let addresses = match kind.usage() {
+        Usage::Server => " ADDRESS...",
+        Usage::Client => "",
+    };
+    format!(
+        "netanvil-cli certs request{addresses} --as {kind}{}",
+        option(dir)
+    )
+}
+
+/// The command that gets the next certificate of this kind.
+pub(crate) fn how_to_renew(kind: Kind, dir: Option<&Path>) -> String {
+    format!("netanvil-cli certs renew {kind}{}", option(dir))
+}
+
+fn option(dir: Option<&Path>) -> String {
+    dir.map_or_else(String::new, |dir| format!(" --certs {}", quoted(dir)))
+}
+
 /// Servers are at an address, clients are not.
 pub(crate) fn check_addresses(kind: Kind, addresses: &[Address]) -> Result<(), String> {
     match (kind.usage(), addresses.is_empty()) {
         (Usage::Server, true) => Err(format!(
             "a certificate of kind {kind} needs the names or IP addresses by which clients reach \
-             that machine: netanvil-cli certs request ADDRESS... --as {kind}"
+             that machine: {}",
+            how_to_request(kind, None)
         )),
         (Usage::Client, false) => Err(format!(
             "a certificate of kind {kind} has no address, but this would be for {}",

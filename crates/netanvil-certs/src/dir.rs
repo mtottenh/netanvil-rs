@@ -5,13 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use netanvil_serve::{Kind, Mark, Usage};
-use rustls::pki_types::CertificateDer;
 
-use crate::certificate::{check_addresses, Details, Draft};
+use crate::certificate::{Details, Draft};
 use crate::files::{self, Rule};
 use crate::keys::PrivateKey;
 use crate::tls::{certificates, TrustedCa};
-use crate::{Address, Ca, Error, Files, Fingerprint, Request};
+use crate::{Address, Ca, Error, Files, Fingerprint};
 
 /// Where the directory can be. The first one that exists is used, never several
 /// of them together.
@@ -146,12 +145,17 @@ impl Dir {
         files::check_dir(&self.0)?;
         let mut own = Vec::new();
         for kind in Kind::ALL {
-            let (certificate, key) = (self.certificate(*kind), self.key(*kind));
-            if files::exists(&certificate)? {
-                own.push(Self::read_own(&certificate));
-            } else if files::exists(&key)? {
-                let missing = "there is no certificate for it yet";
-                own.push(Err(Error::file(&key)(missing.into())));
+            let certificate = self.certificate(*kind);
+            let mut waiting = vec![self.next_key(*kind)];
+            match files::exists(&certificate)? {
+                true => own.push(Self::read_own(&certificate)),
+                false => waiting.insert(0, self.key(*kind)),
+            }
+            for key in waiting {
+                if files::exists(&key)? {
+                    let missing = "there is no certificate for it yet";
+                    own.push(Err(Error::file(&key)(missing.into())));
+                }
             }
         }
         Ok(own)
@@ -165,16 +169,18 @@ impl Dir {
 
     /// The CAs that this machine trusts, and when each of them ends.
     pub fn trusted_cas(&self) -> Result<Vec<(Fingerprint, SystemTime)>, Error> {
+        let cas = self.cas()?;
+        let about = |ca: &TrustedCa| (Fingerprint::of(&ca.der), ca.until());
+        Ok(cas.iter().map(about).collect())
+    }
+
+    pub(crate) fn cas(&self) -> Result<Vec<TrustedCa>, Error> {
         let path = self.trusted();
         if !files::exists(&path)? {
             return Ok(Vec::new());
         }
         let cas = certificates(&files::read(&path, Rule::Trusted)?);
-        let read = |der: CertificateDer<'static>| {
-            let fingerprint = Fingerprint::of(&der);
-            Ok((fingerprint, TrustedCa::read(der)?.until()))
-        };
-        cas.and_then(|cas| cas.into_iter().map(read).collect())
+        cas.and_then(|cas| cas.into_iter().map(TrustedCa::read).collect())
             .map_err(Error::file(&path))
     }
 
@@ -189,6 +195,15 @@ impl Dir {
 
     pub fn request(&self, kind: Kind) -> PathBuf {
         self.0.join(format!("{kind}.csr"))
+    }
+
+    /// The key for the next certificate of this kind, until that is there.
+    pub fn next_key(&self, kind: Kind) -> PathBuf {
+        self.0.join(format!("{kind}.new.key"))
+    }
+
+    pub fn next_request(&self, kind: Kind) -> PathBuf {
+        self.0.join(format!("{kind}.new.csr"))
     }
 
     /// The directory of the CA, which is on one machine only.
@@ -270,25 +285,6 @@ impl Dir {
         Ok(())
     }
 
-    /// Make a key, and a request for a certificate for it. The key stays here.
-    pub fn new_request(&self, kind: Kind, addresses: &[Address]) -> Result<Fingerprint, Error> {
-        check_addresses(kind, addresses)?;
-        let (key, request) = (self.key(kind), self.request(kind));
-        files::create_dir_all(&self.0)?;
-        files::check_dir(&self.0)?;
-        for path in [&self.certificate(kind), &key, &request] {
-            if files::exists(path)? {
-                return Err(Error::Exists(path.clone()));
-            }
-        }
-        let new = PrivateKey::new()?;
-        let fingerprint = new.public()?.fingerprint();
-        let text = Request::create(&new, addresses)?;
-        files::create(&key, new.pem())?;
-        files::create(&request, text).inspect_err(|_| files::remove(&key))?;
-        Ok(fingerprint)
-    }
-
     /// Give a certificate of the CA in this directory to its owner. The CA keeps
     /// a copy, which is written first: what is not recorded could not be
     /// revoked.
@@ -301,6 +297,11 @@ impl Dir {
         let copy = format!("{}.crt", certificate.details().serial);
         files::create(&copies.join(copy), &certificate.pem)?;
         files::create(to, &certificate.pem)
+    }
+
+    /// Nobody else replaces a certificate in this directory until the result is dropped.
+    pub(crate) fn lock(&self) -> Result<std::fs::File, Error> {
+        files::lock(&self.0.join("certs"))
     }
 
     /// The certificates that the CA in this directory has signed, the oldest

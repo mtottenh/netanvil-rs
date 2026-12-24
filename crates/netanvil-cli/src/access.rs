@@ -2,12 +2,13 @@
 //! clients.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use netanvil_certs::{files, Files, Places};
+use netanvil_certs::files::{self, quoted};
+use netanvil_certs::{Files, Places};
 use netanvil_serve::{Access, Credentials, Kind, Usage};
 
 pub fn help_on_places() -> String {
@@ -148,17 +149,21 @@ impl Certificates {
             return Ok(dir.files(kind));
         }
         let missing = certificate.display();
-        if files::exists(&dir.key(kind))? {
-            let request = dir.request(kind);
+        if let Some(waiting) = dir.waiting(kind)? {
             bail!(
-                "{what} needs certificates; there is a key, but no {missing} yet. Have {} signed \
-                 where the CA is, and put the result in its place with 'netanvil-cli certs \
-                 install'",
-                request.display()
+                "{what} needs certificates; there is no {missing} yet. Have {} signed where the \
+                 CA is, and put the result in its place with 'netanvil-cli certs install'",
+                waiting.request.display()
             );
         }
+        let hint = match files::exists(&dir.key(kind))? {
+            true => {
+                ", but a key. If its certificate has another name, give it this one. Otherwise:"
+            }
+            false => "",
+        };
         Err(anyhow!(
-            "{what} needs certificates; there is no {missing}\n{}",
+            "{what} needs certificates; there is no {missing}{hint}\n{}",
             self.how_to_request(kind)
         ))
     }
@@ -179,16 +184,6 @@ impl Certificates {
 }
 
 const UNUSABLE: &str = "cannot use the certificates";
-
-/// A path as a shell understands it.
-pub fn quoted(path: &Path) -> String {
-    let path = path.display().to_string();
-    let is_plain = |c: char| c.is_alphanumeric() || "/._-+:,@%".contains(c);
-    match !path.is_empty() && path.chars().all(is_plain) {
-        true => path,
-        false => format!("'{}'", path.replace('\'', r"'\''")),
-    }
-}
 
 /// What the services that others can control have in common.
 #[derive(clap::Args, Default)]
@@ -287,21 +282,9 @@ pub fn refuse_tokens(variables: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use netanvil_certs::Address;
 
-    #[test]
-    fn a_shell_gets_the_same_path_back() {
-        for (path, expected) in [
-            ("/etc/netanvil/ca.crt", "/etc/netanvil/ca.crt"),
-            ("certs", "certs"),
-            ("my certs", "'my certs'"),
-            ("~/certs", "'~/certs'"),
-            ("$HOME", "'$HOME'"),
-            ("it's", r"'it'\''s'"),
-        ] {
-            assert_eq!(quoted(Path::new(path)), expected);
-        }
-    }
+    use super::*;
 
     /// Nobody opens a port for everybody without saying so, and where.
     #[test]
@@ -357,8 +340,23 @@ mod tests {
             assert!(said.contains(&request), "{said}");
             assert!(!said.contains("certs init"), "{said}");
 
-            // Nor would another request do.
-            std::fs::write(path.join(format!("{kind}.key")), "").unwrap();
+            // The key of somebody else, who gives other names to certificates.
+            let key = path.join(format!("{kind}.key"));
+            std::fs::write(&key, "").unwrap();
+            let said = advice(&certificates, kind);
+            assert!(said.contains(&format!("/{kind}.crt, but a key")), "{said}");
+            assert!(said.contains(&request), "{said}");
+            assert!(!said.contains(".csr"), "{said}");
+            std::fs::remove_file(&key).unwrap();
+
+            // Another request would not help.
+            let dir = Places::new(Some(path.clone())).unwrap();
+            let addresses = match kind.usage() {
+                Usage::Server => Address::this_machine(),
+                Usage::Client => Vec::new(),
+            };
+            let dir = dir.for_new_files().unwrap();
+            dir.new_request(kind, &addresses).unwrap();
             let said = advice(&certificates, kind);
             assert!(said.contains(&format!("/{kind}.csr signed")), "{said}");
             assert!(!said.contains("certs request"), "{said}");

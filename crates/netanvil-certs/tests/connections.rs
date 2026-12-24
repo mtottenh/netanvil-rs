@@ -203,11 +203,14 @@ fn a_leader_and_an_agent_know_each_other() {
         let seen = connected.client.peer_certificates().map(<[_]>::to_vec);
         assert_eq!(seen, of(Kind::Agent));
     }
+    let request = "netanvil-cli certs request localhost 127.0.0.1 ::1";
     for address in ["agent.example", "10.0.0.2"] {
         let error = connect(&leader, &agent, address).err().unwrap();
         assert!(error.starts_with("client: "), "{error}");
         let expected = format!("is for localhost, 127.0.0.1, ::1, and not for {address}. Reach it");
         assert!(error.contains(&expected), "{error}");
+        let remedy = format!("{request} {address} --as agent");
+        assert!(error.ends_with(&remedy), "{error}");
     }
     // One without any, as it was usual once.
     let mut old = params(&[], &[ServerAuth]);
@@ -500,7 +503,8 @@ fn what_cannot_work_is_said_at_the_start() {
         (show(&missing), "missing", "No such file"),
         (show(&empty), "empty", "no certificate in it"),
         (show(&nonsense), "nonsense", "is damaged"),
-        (ended, "ended.crt", "this certificate is valid from"),
+        // No command would replace a file with such a name.
+        (ended, "ended.crt", ": replace it by the next one"),
         (
             own(Kind::Leader),
             "leader.crt",

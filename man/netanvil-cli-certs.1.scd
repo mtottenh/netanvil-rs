@@ -11,6 +11,7 @@ netanvil-cli-certs - make certificates for netanvil services and their clients
 *netanvil-cli* *certs* *request* *--as* _KIND_ [_ADDRESS_...]++
 *netanvil-cli* *certs* *sign* _FILE_ *--as* _KIND_ [*--name* _NAME_] [*--for* _LIFETIME_] [*--yes*]++
 *netanvil-cli* *certs* *install* _FILE_... [*--yes*]++
+*netanvil-cli* *certs* *renew* _KIND_... [*--for* _LIFETIME_]++
 *netanvil-cli* *certs* *list*
 
 # DESCRIPTION
@@ -67,6 +68,10 @@ another service can pose as this service at its address, but cannot use any othe
 	or a server needs all names and IP addresses by which others reach it,
 	without a port. A name can begin with _\*._ for all names with one more
 	part. Clients have no address.
+	If there is a key or a certificate of this kind already, they stay in use
+	until *install* replaces them. So an agent can get a certificate with other
+	addresses while it runs. A second request of the same kind is refused as long
+	as the first one waits for its certificate, and the message says how to go on.
 
 *sign* _FILE_
 	Sign a request with the CA of this machine. Shows what the certificate will
@@ -88,16 +93,24 @@ another service can pose as this service at its address, but cannot use any othe
 	_ca.crt_ decides who controls this machine. So if the one that comes along is
 	another than before, or the first, this shows its fingerprint and asks. The
 	machine with the CA shows the same one with *init*, *sign* and *list*.
-	What was there before gets the ending _.old_.
+	What was there before gets the ending _.old_. If this is interrupted, do it
+	again.
+
+*renew* _KIND_...
+	Ask for the next certificate before the present one ends. This is the same as
+	*request* with the addresses of the present certificate. If the CA is on this
+	machine, as in a try-out, it signs at once, and the result is put in its place.
+	See *RENEWAL*.
 
 *list*
 	Show the certificates of this machine, and the fingerprints of the CAs that it
 	trusts. If a CA of its own is there, also show what this has signed with *sign*
 	and *init*. For each certificate, there are the kind, name, last day, serial
-	number, and addresses.
+	number, and addresses. If one has ended, *list* names the command for the next
+	one.
 
-Only *install* replaces something. If a file exists already, all other commands
-fail and change nothing.
+Only *install*, and *renew* where the CA is, replace something, and they keep what was
+there before. No other command changes a file that exists.
 
 # OPTIONS
 
@@ -132,8 +145,9 @@ fail and change nothing.
 	server: its first address. All others need one.
 
 *--for* _LIFETIME_
-	With *sign*: how long the certificate is valid, as a number of days, hours
-	or minutes, for example _30d_, _12h_ or _90m_. See *LIFETIMES*.
+	With *sign*, and with *renew* where the CA is: how long the certificate is
+	valid, as a number of days, hours or minutes, for example _30d_, _12h_ or
+	_90m_. See *LIFETIMES*.
 
 *--yes*
 	With *sign* and *install*: do not ask. Needed if this is not run in a
@@ -162,23 +176,27 @@ hands, make a new CA and new certificates for all machines.
 # RENEWAL
 
 A certificate that has ended is refused, so get the next one before that. *list*
-shows when each of them ends. The key can stay the same, and so can the request.
-On the machine with the CA, sign a copy of it that has another name, because the
-certificate gets the name of the request and nothing is replaced:
+shows when each of them ends. On the machine that needs it:
 
-	cp leader1.csr leader1-2.csr
+	netanvil-cli certs renew leader
 
-	netanvil-cli certs sign leader1-2.csr --as leader --name leader1
+There is then a new key and a request for it beside the present ones, which stay in
+use. As for the first certificate, copy the request to the machine with the CA, and
+the result back. The command shows how, for example:
 
-Then put it in its place on the machine with the key, where it replaces the old one:
+	netanvil-cli certs sign leader1-2027-03-01.csr --as leader --name leader1
 
-	netanvil-cli certs install leader1-2.crt
+	netanvil-cli certs install leader1-2027-03-01.crt ca.crt
+
+After a try-out with *init* alone, the CA is on the same machine. Then this is all:
+
+	netanvil-cli certs renew agent server leader operator
 
 Services read their certificates when they start, so restart them. That includes
 *netanvil-cli-leader-server*(1) if it is about the certificate for its agents.
 
-For a new key, move the old key, its request and its certificate away and begin
-with *request*.
+If an agent or a server gets another address, use *request* with all of its addresses
+instead of *renew*. The rest is the same.
 
 # FILES
 
@@ -203,8 +221,12 @@ _operator.key_, _operator.crt_, _signal.key_, _signal.crt_, _metrics.key_, _metr
 	*curl*(1).
 
 _agent.csr_, _server.csr_, _leader.csr_, _operator.csr_, _signal.csr_, _metrics.csr_
-	Requests made with *request*. Keep them for the next certificate, see
-	*RENEWAL*. They are not secret.
+	Requests made with *request*. They are not secret, and not needed any more
+	when the certificate is there.
+
+_agent.new.key_, _agent.new.csr_ and so on
+	The key for the next certificate and the request for it, until *install* puts
+	both in their places.
 
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its
@@ -215,8 +237,11 @@ _ca/_
 _crl.pem_
 	The list of the CA, see *LIFETIMES*.
 
-_ca.crt.old_, _agent.crt.old_ and so on
-	What *install* has replaced last. Nothing uses it any more.
+_ca.crt.old_, _agent.crt.old_, _agent.key.old_ and so on
+	What *install* or *renew* has replaced last. Nothing uses it any more.
+
+_certs.lock_
+	Is empty. While one command replaces something, others wait.
 
 _.netanvil-new-\*_
 	What is not finished yet. It can be left over if a command was killed: here,
@@ -226,8 +251,9 @@ _.netanvil-new-\*_
 New files belong to the user who runs the command, so do this as the user of the
 service or the client. A service does not start if others can read its key, or change
 its certificate, that of the CA, or the directory. A key that belongs to root may be
-readable for a group, so that it can be shared with the user of a service. All can read
-the certificates that *install* writes, as they are not secret.
+readable for a group, so that it can be shared with the user of a service, and then the
+next one is for the same group. All can read the certificates that *install* writes, as
+they are not secret.
 
 # USE WITH OTHER PROGRAMS
 

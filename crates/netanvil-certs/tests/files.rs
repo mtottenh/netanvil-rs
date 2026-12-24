@@ -161,7 +161,11 @@ fn keys_stay_where_they_are_made() {
     let addresses: Vec<Address> = vec!["agent.example".parse().unwrap()];
     // Also in directories that are not there yet.
     let dir = dir(&agent.tmp.path().join("a/b/certs"));
-    let fingerprint = dir.new_request(Kind::Agent, &addresses).unwrap();
+    let made = dir.new_request(Kind::Agent, &addresses).unwrap();
+    assert_eq!(made.key, dir.key(Kind::Agent));
+    assert_eq!(made.request, dir.request(Kind::Agent));
+    assert_eq!(made.addresses, addresses);
+    let fingerprint = made.fingerprint;
     for (path, (mode, content)) in contents(&agent.tmp.path().join("a")) {
         let expected = if path.is_dir() { 0o700 } else { 0o600 };
         assert_eq!(mode, expected, "{path:?}");
@@ -187,20 +191,22 @@ fn a_new_request_does_not_replace_anything() {
     let request = || machine.dir.new_request(Kind::Leader, &[]);
     request().unwrap();
     let before = contents(machine.tmp.path());
-    assert!(matches!(request(), Err(Error::Exists(_))));
+    assert!(matches!(request(), Err(Error::Waiting(_))));
     assert_eq!(contents(machine.tmp.path()), before);
 
     // One of them is enough: it may belong to something else.
     for name in ["leader.key", "leader.csr", "leader.crt"] {
         let machine = Machine::empty();
-        fs::create_dir(machine.dir.path()).unwrap();
-        fs::write(machine.dir.path().join(name), "mine").unwrap();
-        let before = contents(machine.tmp.path());
-        let error = machine.dir.new_request(Kind::Leader, &[]).unwrap_err();
-        assert!(error.to_string().contains(name), "{error}");
-        assert_eq!(contents(machine.tmp.path()), before);
+        let dir = machine.dir.path();
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join(name), "mine").unwrap();
+        machine.dir.new_request(Kind::Leader, &[]).unwrap();
+        let mut expected = [name, "leader.new.csr", "leader.new.key"];
+        expected.sort();
+        assert_eq!(names(dir), expected);
+        assert_eq!(fs::read(dir.join(name)).unwrap(), b"mine");
     }
-    // Nor for a client with addresses, or a server without.
+    // None for a client with addresses, or a server without.
     let machine = Machine::empty();
     machine.dir.new_request(Kind::Agent, &[]).unwrap_err();
     let addresses = Address::this_machine();

@@ -7,6 +7,8 @@
 //!   [`Request`] come only the public key and the addresses.
 //! - A [`Lifetime`] can be shortened, but not extended.
 //! - A [`Dir`] has all files of a machine. What others could have changed is not used.
+//! - An [`Unsigned`] request needs a certificate. Until that comes, the present one
+//!   stays in use.
 //! - A [`Delivery`] brings a certificate back to its key, and says whom the machine
 //!   is to trust. Only this replaces something, and keeps the old one.
 //! - [`Files`] are what one side of a connection needs. Each side only talks to
@@ -24,6 +26,7 @@ pub mod files;
 mod install;
 mod keys;
 mod lifetime;
+mod renewal;
 mod request;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -39,6 +42,7 @@ pub use dir::{Dir, Places};
 pub use install::Delivery;
 pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
+pub use renewal::Unsigned;
 pub use request::Request;
 pub use tls::Files;
 pub use user_ca::{Login, UserCa};
@@ -53,6 +57,9 @@ pub enum Error {
     /// Nothing is replaced.
     #[error("{} exists already, so nothing was changed", .0.display())]
     Exists(PathBuf),
+    /// Somebody has begun with this before.
+    #[error("{} still waits for its certificate, so nothing was changed", .0.request.display())]
+    Waiting(Box<Unsigned>),
     /// It is not what it has to be, or others have access to it.
     #[error("{}: {problem}", .path.display())]
     File { path: PathBuf, problem: String },

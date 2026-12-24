@@ -876,8 +876,8 @@ follows from the kind, which has to be given then, and so does the time for whic
 certificate is valid. It can be shortened but not extended, because a certificate
 cannot be taken back. The CA of a try-out can only vouch for servers on its own
 machine: its certificate has name constraints, and as they are critical, a client
-that does not know them has to refuse it. New files are for their owner only and
-never replace others. The key of a CA is refused if others can read it.
+that does not know them has to refuse it. New files are for their owner only. The key
+of a CA is refused if others can read it.
 
 `init --ca` goes on with a CA from elsewhere. What that has signed before is of no use
 to a client, as it has no mark. `init --ca` refuses a CA that `init` has made, because
@@ -889,6 +889,14 @@ that file in place unseen. `certs install` shows the fingerprint of a CA that is
 there, and asks. It takes certificate and CA together, and only if they fit the key
 of the machine and each other: a certificate for another key, of another CA, or that
 has ended changes nothing.
+
+The next certificate comes with a new key. `certs renew` and `certs request` put the
+key and its request beside the present files, for example as `leader.new.key`, so a
+service can start at any time. Only `certs install` replaces something, and `certs
+renew` where the CA is. It writes everything first, and then gives one file after the
+other its name. If it is interrupted between two of them, they may not fit together,
+and the same command repairs that. Others wait for a lock in the meantime. If somebody
+has changed the key or the CAs since this was confirmed, nothing is done.
 
 **Login.** With the crate `netanvil-login`, people and programs prove who they are
 and get a certificate for a short time. No service uses it yet. A `Method` only

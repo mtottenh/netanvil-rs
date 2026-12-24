@@ -5,21 +5,34 @@ use std::time::SystemTime;
 
 use rustls::pki_types::CertificateDer;
 
-use crate::files::{self, Rule};
-use crate::keys::to_pem;
-use crate::tls::{believe, certificates, is_ca, Content};
-use crate::{Details, Dir, Error, Files, Fingerprint};
+use crate::certificate::how_to_request;
+use crate::files::{self, Rule, Step};
+use crate::keys::{to_pem, PrivateKey};
+use crate::tls::{believe, certificates, is_ca, Content, TrustedCa};
+use crate::{Details, Dir, Error, Files, Fingerprint, Request};
 
 /// A certificate for a key of this machine, and the CA that has signed it. All of it
 /// has been checked, but nothing has changed yet.
 pub struct Delivery {
     dir: Dir,
     details: Details,
-    /// Those that belong into each file.
+    /// With those between it and the CA.
     certificate: Vec<CertificateDer<'static>>,
-    trusted: Vec<CertificateDer<'static>>,
-    /// Whom this machine has trusted so far.
+    /// Whom this machine would trust, and whom it has trusted so far.
+    trusted: Vec<TrustedCa>,
     trusted_before: Vec<CertificateDer<'static>>,
+    before: Before,
+}
+
+/// What a machine has before a certificate is installed.
+#[derive(PartialEq, Eq)]
+struct Before {
+    /// The CAs that it trusts.
+    trusted: Option<Vec<u8>>,
+    /// The key for the certificate, and where it is: that of the present certificate,
+    /// or the one that [`Dir::new_request`] has made for the next.
+    key: Vec<u8>,
+    key_is_in: PathBuf,
 }
 
 impl Dir {
@@ -52,61 +65,83 @@ impl Dir {
         };
         let details = Details::read(&chain[0]).map_err(Error::file(path))?;
         let kind = details.mark.kind;
-        let key = self.key(kind);
-        if !files::exists(&key)? {
+        let Some(before) = self.before(&details)? else {
             return Err(Error::file(path)(format!(
                 "this is for the {kind} {}, but there is no {}. If this is the right machine, name \
-                 the directory of the key with --certs. To make a key and a request: netanvil-cli \
-                 certs request --as {kind}",
+                 the directory of the key with --certs. To make a key and a request: {}",
                 details.mark.name,
-                key.display()
+                self.key(kind).display(),
+                how_to_request(kind, Some(self.path()))
             )));
-        }
-
-        let before = self.trusted_now()?;
-        let (trusted, from) = match cas {
-            Some((path, pem, _)) => (pem, path.clone()),
-            None if before.is_none() => {
+        };
+        let (trusted, from) = match (cas, &before.trusted) {
+            (Some((path, pem, _)), _) => (pem, path.clone()),
+            (None, Some(pem)) => (pem.clone(), self.trusted()),
+            (None, None) => {
                 return Err(Error::Refused(format!(
                     "this machine trusts no CA yet. Copy {} from the machine with the CA as well, \
                      and name both files",
                     self.trusted().file_name().unwrap_or_default().display()
                 )))
             }
-            None => (before.clone().unwrap_or_default(), self.trusted()),
         };
         let content = Content {
             trusted,
             certificate,
-            key: files::read(&key, Rule::Secret)?,
+            key: before.key.clone(),
         };
         let files = Files {
             trusted: from,
             certificate: path.clone(),
-            key,
+            key: before.key_is_in.clone(),
         };
-        let usable = files.check(content, kind, now)?;
+        let usable = files.check(content, kind, Some(self.path()), now)?;
         believe(&usable.cas, &chain, &details, now).map_err(Error::file(path))?;
         Ok(Delivery {
             dir: self.clone(),
             details,
             certificate: chain,
-            trusted: usable.cas.into_iter().map(|ca| ca.der).collect(),
-            trusted_before: match before {
-                Some(pem) => certificates(&pem).map_err(Error::file(&self.trusted()))?,
+            trusted: usable.cas,
+            trusted_before: match &before.trusted {
+                Some(pem) => certificates(pem).map_err(Error::file(&self.trusted()))?,
                 None => Vec::new(),
             },
+            before,
         })
     }
 
-    /// What says whom this machine trusts, if there is something.
-    fn trusted_now(&self) -> Result<Option<Vec<u8>>, Error> {
+    /// What there is for this certificate. `None` without any key of its kind.
+    fn before(&self, details: &Details) -> Result<Option<Before>, Error> {
+        if !files::exists(self.path())? {
+            return Ok(None);
+        }
         files::check_dir(self.path())?;
         let trusted = self.trusted();
-        match files::exists(&trusted)? {
-            true => files::read(&trusted, Rule::Trusted).map(Some),
-            false => Ok(None),
+        let trusted = match files::exists(&trusted)? {
+            true => Some(files::read(&trusted, Rule::Trusted)?),
+            false => None,
+        };
+        let kind = details.mark.kind;
+        let mut found = None;
+        // If the next one fits, it does not matter what may be wrong with the present
+        // one. If none of them fits, this will show that the present one does not.
+        for path in [self.next_key(kind), self.key(kind)] {
+            if !files::exists(&path)? {
+                continue;
+            }
+            let key = files::read(&path, Rule::Secret)?;
+            let public = PrivateKey::from_pem(&key).and_then(|key| key.public());
+            let fits = public.is_ok_and(|public| public.fingerprint() == details.key);
+            found = Some((key, path));
+            if fits {
+                break;
+            }
         }
+        Ok(found.map(|(key, key_is_in)| Before {
+            trusted,
+            key,
+            key_is_in,
+        }))
     }
 }
 
@@ -117,36 +152,76 @@ impl Delivery {
 
     /// The CAs that this machine would trust from now on.
     pub fn new_cas(&self) -> Vec<Fingerprint> {
-        missing(&self.trusted, &self.trusted_before)
+        missing(&self.cas(), &self.trusted_before)
     }
 
     /// The CAs that it would not trust any more.
     pub fn lost_cas(&self) -> Vec<Fingerprint> {
-        missing(&self.trusted_before, &self.trusted)
+        missing(&self.trusted_before, &self.cas())
+    }
+
+    fn cas(&self) -> Vec<CertificateDer<'static>> {
+        self.trusted.iter().map(|ca| ca.der.clone()).collect()
     }
 
     /// Put everything in its place. What was there before is kept, with the ending
     /// `.old`.
+    ///
+    /// If this process is killed on the way, only a part of that may be done. The same
+    /// once more then does the rest.
     pub fn install(self) -> Result<(), Error> {
-        let certificate = self.dir.certificate(self.details.mark.kind);
-        let (mut old, mut new) = (Vec::new(), Vec::new());
-        for (path, certificates) in [
-            (self.dir.trusted(), &self.trusted),
-            (certificate, &self.certificate),
-        ] {
+        let _lock = self.dir.lock()?;
+        // Somebody may have agreed to a change of what was there then.
+        if self.dir.before(&self.details)?.as_ref() != Some(&self.before) {
+            return Err(Error::Refused(format!(
+                "somebody else has just changed the files in {}, so nothing was changed now. Try \
+                 it again",
+                self.dir.path().display()
+            )));
+        }
+        files::change(&self.steps()?)
+    }
+
+    fn steps(&self) -> Result<Vec<Step>, Error> {
+        let (dir, kind) = (&self.dir, self.details.mark.kind);
+        let mut steps = Vec::new();
+        let mut replace = |path: PathBuf, certificates: &[CertificateDer]| {
             // Nothing else that was in the file, such as a key.
             let pem = certificates.iter().map(|one| to_pem("CERTIFICATE", one));
             let pem = pem.collect::<String>().into_bytes();
             if files::exists(&path)? {
                 let before = files::read(&path, Rule::Trusted)?;
                 if before == pem {
-                    continue;
+                    return Ok(None);
                 }
-                old.push((with_ending(&path, ".old"), before));
+                steps.push(Step::Public(with_ending(&path, ".old"), before));
             }
-            new.push((path, pem));
+            Ok::<_, Error>(Some(Step::Public(path, pem)))
+        };
+        let trusted = replace(dir.trusted(), &self.cas())?;
+        let certificate = replace(dir.certificate(kind), &self.certificate)?;
+
+        let (from, to) = (self.before.key_is_in.clone(), dir.key(kind));
+        let key = (from != to).then(|| Step::Rename {
+            from,
+            to: to.clone(),
+        });
+        if key.is_some() && files::exists(&to)? {
+            // Maybe it is replaced because others could read it.
+            let before = files::read_untrusted(&to)?;
+            steps.push(Step::Secret(with_ending(&to, ".old"), before));
         }
-        files::replace_public(&[old, new].concat())
+        // It may be what is left when this was interrupted before.
+        let (from, to) = (dir.next_request(kind), dir.request(kind));
+        let is_done = Request::read(&from).is_ok_and(|request| {
+            let key = request.key.fingerprint();
+            key == self.details.key
+        });
+        let request = is_done.then_some(Step::Rename { from, to });
+
+        // The key and its certificate at once, as nothing can start between them.
+        steps.extend([trusted, key, certificate, request].into_iter().flatten());
+        Ok(steps)
     }
 }
 
@@ -159,4 +234,69 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(ending);
     name.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use netanvil_serve::Kind;
+
+    use super::*;
+    use crate::{Ca, Places, Scope, Unsigned};
+
+    fn dir(path: PathBuf) -> Dir {
+        Places::new(Some(path)).unwrap().for_new_files().unwrap()
+    }
+
+    /// Whatever was done by the time somebody was interrupted.
+    #[test]
+    fn whoever_was_interrupted_does_the_same_again() {
+        let now = SystemTime::now();
+        // How many steps are done. There are three old files, and four new ones.
+        for done in 0..=7 {
+            let tmp = tempfile::tempdir().unwrap();
+            let [first, second] = ["first", "second"].map(|name| {
+                let cluster = dir(tmp.path().join(name));
+                let ca = Ca::new(Scope::Cluster, now).unwrap();
+                cluster.init(&ca, &[], now).unwrap();
+                cluster
+            });
+            let sign = |cluster: &Dir, unsigned: &Unsigned| {
+                let request = Request::read(&unsigned.request).unwrap();
+                let mark = "netanvil:leader:a".parse().unwrap();
+                let ca = cluster.ca().unwrap();
+                let certificate = ca.sign(mark, &[], &request.key, None, now).unwrap();
+                let to = cluster.path().join("leader.crt");
+                cluster.issue(certificate, &to).unwrap();
+                [to, cluster.trusted()]
+            };
+            let machine = dir(tmp.path().join("machine"));
+            let unsigned = machine.new_request(Kind::Leader, &[]).unwrap();
+            let files = sign(&first, &unsigned);
+            machine.delivery(&files, now).unwrap().install().unwrap();
+            let present = [
+                machine.key(Kind::Leader),
+                machine.certificate(Kind::Leader),
+                machine.trusted(),
+            ];
+            let read = |path: &Path| std::fs::read(path).unwrap();
+            let old = present.each_ref().map(|path| read(path));
+
+            // Another key, and another CA.
+            let next = machine.renew(Kind::Leader).unwrap();
+            let files = sign(&second, &next);
+            let new = [read(&next.key), read(&files[0]), read(&files[1])];
+            let steps = machine.delivery(&files, now).unwrap().steps().unwrap();
+            assert_eq!(steps.len(), 7);
+            files::change(&steps[..done]).unwrap();
+
+            machine.delivery(&files, now).unwrap().install().unwrap();
+            assert_eq!(present.each_ref().map(|path| read(path)), new, "{done}");
+            let kept = present.each_ref().map(|path| with_ending(path, ".old"));
+            assert_eq!(kept.map(|path| read(&path)), old, "{done}");
+            let request = Request::read(&machine.request(Kind::Leader)).unwrap();
+            assert_eq!(request.key.fingerprint(), next.fingerprint, "{done}");
+            assert!(!next.key.exists() && !next.request.exists(), "{done}");
+            machine.renew(Kind::Leader).unwrap();
+        }
+    }
 }

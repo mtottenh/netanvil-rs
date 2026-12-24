@@ -100,8 +100,9 @@ of each. It works in rounds, at most one every 250 us: in each, it hands out all
 requests that are due within the next millisecond, as `ScheduledRequest`s through
 a bounded channel per worker, and then sleeps on its command channel. So it can
 wake up late without making requests late, and rarely needs much CPU time. All
-commands that are waiting are taken together, and of several rates only the last
-one counts.
+commands that are waiting are carried out before the next round, in their order.
+Each new rate comes with the time at which it was decided. So if several are
+waiting, each applies to its part of the schedule.
 
 A request that was handed out counts, and is not taken back. A new rate therefore
 applies from the last request that was handed out, up to a millisecond later than
@@ -136,8 +137,8 @@ request by its own clock, never before it is due. To sleep until exactly then wo
 make it late by the time that waking up takes, 10 to 50 us. So it wakes up
 earlier, by as much as nearly all of its recent wake-ups took, between 5 and
 100 us, and polls for the rest of the time. Responses are handled meanwhile. It only
-does this when there is nothing else to do, and only with CPU time that nobody
-else wants:
+does this when there is nothing else to do, and tries not to take CPU time that is
+needed elsewhere:
 
 - not if the worker has no CPU of its own, or if a CPU quota is not enough for all
   workers and the timer thread, because the kernel would stop them all;
@@ -147,6 +148,21 @@ else wants:
   next 0.1 s, and for up to 10 s if it is still like that afterwards. Without this
   count, workers never poll;
 - not with `--no-spin` (`spin` in the configuration).
+
+A worker only notices when it has to wait itself, not when it makes others wait. With
+its nice value of -10 it gets more CPU time than a target on the same CPU, and may
+take some from it unnoticed. It does not know either that polling slows down the
+other hyperthread of its core, or uses power that other cores need to run faster.
+`--no-spin` is the right choice in these cases.
+
+**One timer thread for all workers** hands requests out through `flume` channels, which
+use a mutex. A lock-free ring per worker could be faster, but the channel is not what
+sets the limit at usual sizes. Handing out to 64 workers at 40,000 requests/s each was
+measured to take 0.31 of a CPU, or 123 ns per request. With 256 workers and 10 million
+requests/s in total it would take 1.81 CPUs, so a single timer thread is not enough
+for that. One per group of 16 workers is, with the same channel. Not measured so far:
+the cost of waking workers that are really asleep, and of the traffic between chiplets
+and between sockets.
 
 **Delays.** What makes a request late is reported in parts that add up to
 `scheduling_delay`, for each request and for the means, but not for the maxima:

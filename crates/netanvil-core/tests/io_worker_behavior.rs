@@ -990,6 +990,68 @@ fn completions_are_handled_while_the_next_request_waits_for_its_time() {
     assert!(ends.borrow()[0] < due[1]);
 }
 
+/// The time from the last step of another task to each due time, and how long the
+/// worker polled. That task only makes steps while the worker gives way.
+#[cfg(target_os = "linux")]
+fn steps_while_polling(due_in_ms: &[u64]) -> (Vec<Duration>, Duration) {
+    use compio::driver::op::{Interest, PollOnce};
+
+    let mut all = vec![0];
+    all.extend(due_in_ms);
+    let (fire_rx, due) = queued_early(&all);
+    let end = *due.last().unwrap();
+    let steps = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = steps.clone();
+    // Always writable, so that each step takes one turn of the runtime and no more.
+    let socket = Rc::new(std::os::unix::net::UnixDatagram::unbound().unwrap());
+    let snapshots = run_worker(
+        |config| config.spin = true,
+        fire_rx,
+        None,
+        move |_, id| {
+            let (log, socket) = (log.clone(), socket.clone());
+            async move {
+                while id == 0 && Instant::now() < end {
+                    let step = PollOnce::new(socket.clone(), Interest::Writable);
+                    compio::runtime::submit(step).await.0.unwrap();
+                    log.borrow_mut().push(Instant::now());
+                }
+            }
+        },
+    );
+    let steps = steps.borrow();
+    let last_before = |due: &Instant| steps.iter().rev().find(|step| *step < due).copied();
+    let waits = due[1..]
+        .iter()
+        .map(|due| last_before(due).map_or(Duration::MAX, |step| *due - step))
+        .collect();
+    let polled = snapshots.iter().map(|s| s.spin_ns).sum();
+    (waits, Duration::from_nanos(polled))
+}
+
+/// A worker polls for the last 50 us before a request is due, at first. That must
+/// not keep responses waiting. A run in which it did not poll for long enough says
+/// nothing, so there is another one.
+#[test]
+#[cfg(target_os = "linux")]
+fn completions_are_handled_while_the_worker_polls_for_a_due_time() {
+    // So soon that no shortage of CPUs can have stopped it from polling.
+    let due_in_ms = [2, 3, 4, 5, 6, 7, 8];
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        let (mut waits, polled) = steps_while_polling(&due_in_ms);
+        waits.sort();
+        let typical = waits[waits.len() / 2];
+        // If the worker had blocked for all this time, most waits would be longer.
+        let share = polled / due_in_ms.len() as u32;
+        if share > Duration::from_micros(35) && typical < Duration::from_micros(15) {
+            return;
+        }
+        seen.push((share, typical));
+    }
+    panic!("other tasks waited, or this machine is too busy to tell: {seen:?}");
+}
+
 #[test]
 fn a_worker_does_not_give_up_requests_before_they_are_due() {
     let (fire_tx, fire_rx) = flume::unbounded();

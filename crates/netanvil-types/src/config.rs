@@ -93,8 +93,9 @@ pub struct TestConfig {
     #[serde(default)]
     pub drain_timeout: Option<Duration>,
     /// Whether workers poll for a few microseconds before a request is due, so
-    /// that it does not start late because they were asleep. They only do so with
-    /// CPU time that nobody else wants. Default: true.
+    /// that it does not start late because they were asleep. They stop when
+    /// they have to wait for a CPU themselves, but do not notice when others wait
+    /// because of them. Default: true.
     #[serde(default = "default_true")]
     pub spin: bool,
     /// Optional plugin configuration for custom request generation.

@@ -90,8 +90,9 @@ results and reports, in the metrics for Prometheus, and in the event log.
 | `timer_lag_us`, `channel_transit_us`, `dispatch_gap_us` (event log) | `timer_delay_us`, `worker_delay_us`, `task_delay_us` | the same |
 
 A new rate and the end of the test take effect up to a millisecond later than
-before. Workers now poll shortly before a request is due if there is CPU time to
-spare. `--no-spin` turns that off.
+before. Workers now poll shortly before a request is due unless they are short
+of CPU time. `--no-spin` turns that off, which is better if the target runs on the
+same CPUs.
 
 `scheduling_delay` has its old name and meaning. For each request, it is the sum of
 these three, and so are the means, but not the maxima.

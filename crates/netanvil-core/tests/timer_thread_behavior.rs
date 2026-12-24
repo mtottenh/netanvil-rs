@@ -851,24 +851,35 @@ fn requests_are_handed_out_shortly_before_they_are_due() {
 
 /// What a worker cannot take is counted when it is due, not before: until then,
 /// the worker may still make room.
+/// Whether a request is given up before it is due can only be seen before that. A
+/// run in which this thread was too late says nothing, so there is another one.
 #[test]
 fn a_full_channel_has_time_until_the_request_is_due() {
-    let ms = Duration::from_millis;
-    let start = Instant::now() + ms(50);
-    // All 20 are handed out in the same round, but only one fits.
-    let scheduler = ConstantRateScheduler::new(40_000.0, start, Some(Duration::from_micros(500)));
-    let timer = spawn_timer(vec![Box::new(scheduler)], 1);
-    let first = timer.fire_rxs[0].recv().unwrap();
-    assert_eq!(first.intended_time, start);
+    let us = Duration::from_micros;
     let count =
         |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
-    let (dropped, now) = (count(&timer.stats.dropped), Instant::now());
-    assert!(dropped == 0 || now >= start);
-    timer.thread.join().unwrap();
-    // Nobody took more than the first and the one that was left in the channel.
-    let received = 1 + timer.fire_rxs[0].drain().count() as u64;
-    assert_eq!(received, count(&timer.stats.dispatched));
-    assert_eq!(received + count(&timer.stats.dropped), 20);
+    let mut was_in_time = false;
+    for _ in 0..500 {
+        let start = Instant::now() + Duration::from_millis(10);
+        // 20 at once for a worker that is stuck. Only one fits.
+        let many = ConstantRateScheduler::new(1e6, start, Some(us(20)));
+        // The timer gets to this one when it has tried all others.
+        let last = ConstantRateScheduler::new(1.0, start + us(30), Some(us(1)));
+        let timer = spawn_timer(vec![Box::new(many), Box::new(last)], 1);
+        timer.fire_rxs[1].recv().unwrap();
+        let dropped = count(&timer.stats.dropped);
+        // Before the first one that does not fit is due.
+        was_in_time = Instant::now() <= start;
+        timer.thread.join().unwrap();
+        assert_eq!(timer.fire_rxs[0].len(), 1);
+        assert_eq!(count(&timer.stats.dispatched), 2);
+        assert_eq!(count(&timer.stats.dropped), 19);
+        if was_in_time {
+            assert_eq!(dropped, 0, "given up too early");
+            break;
+        }
+    }
+    assert!(was_in_time, "this machine is too busy to tell");
 }
 
 /// The others have got their requests for the next millisecond already when the

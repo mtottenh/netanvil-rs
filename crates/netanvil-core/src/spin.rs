@@ -9,7 +9,8 @@
 //! If threads wait for a CPU, polling makes requests later instead of more
 //! punctual, and costs the target its CPU time if it is on the same machine. The
 //! kernel counts how long a thread was ready to run but did not get a CPU. If
-//! that is more than a little, the worker does not poll for a while.
+//! that is more than a little, the worker does not poll for a while. It cannot see
+//! whether others wait because of it, so polling can be turned off.
 
 use std::fs::File;
 use std::time::{Duration, Instant};

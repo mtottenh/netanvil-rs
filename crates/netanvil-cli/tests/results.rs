@@ -1680,6 +1680,19 @@ fn missing_certificates_are_a_wrong_configuration() {
     }
 }
 
+#[test]
+fn steps_that_never_happen_are_pointed_out() {
+    let _alone = alone();
+    let server = recording::http();
+    for args in both_ways(&server, "--rate-mode step --steps 0s:20,1s:30,5s:40") {
+        // The rate is in the steps.
+        let ended = run(&args.replace("--rps 50 ", ""));
+        assert_eq!(ended.code, 0, "{args}: {}", ended.stderr);
+        let expected = "the test ends after 1s, so these steps never happen: 1s, 5s";
+        assert!(ended.stderr.contains(expected), "{}", ended.stderr);
+    }
+}
+
 /// The URLs of a hybrid plugin are in its script.
 #[test]
 fn new_targets_without_an_effect_are_refused_by_a_test_on_this_machine() {

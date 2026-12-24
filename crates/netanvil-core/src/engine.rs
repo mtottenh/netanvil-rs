@@ -14,8 +14,9 @@ use netanvil_metrics::{
 };
 use netanvil_topology::{pin_current_thread, CpuId};
 use netanvil_types::{
-    EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, Placement, RateConfig,
-    RequestExecutor, RequestScheduler, Result, SchedulerConfig, TestConfig,
+    ConstraintConfig, EventRecorder, GainsConfig, MetricsSnapshot, NetAnvilError,
+    NoopEventRecorder, Placement, RateConfig, RequestExecutor, RequestScheduler, Result,
+    SchedulerConfig, TestConfig,
 };
 
 use crate::breaks::{self, Breaks};
@@ -488,25 +489,41 @@ fn planned_warmup(config: &TestConfig) -> Result<Duration> {
     Ok(warmup)
 }
 
-/// Slow-start consumes about half the test. Autotuning looks at the starting
-/// point and at the response for 12 s each, or for at least 5 ticks.
 fn warn_if_too_short_for_adaptive(config: &TestConfig) {
-    if !matches!(config.rate, RateConfig::Adaptive { .. }) {
-        return;
+    if let Some(steady_state) = too_little_steady_state(config) {
+        tracing::warn!(
+            duration_secs = config.duration.as_secs_f64(),
+            control_interval_secs = config.control_interval.as_secs_f64(),
+            steady_state_secs = steady_state,
+            "the test may be too short: the gains of its setpoints are tuned first, and then \
+             the rate has to settle; consider a longer duration, a shorter control interval \
+             (minimum 1s), or gains of your own"
+        );
+    }
+}
+
+/// How many seconds of the test are left when a setpoint has been reached, if
+/// that is less than a quarter of them.
+///
+/// Slow-start consumes about half the test. Autotuning looks at the starting
+/// point and at the response for 12 s each, or for at least 5 ticks. Limits need
+/// no tuning, and hold from the first tick on.
+fn too_little_steady_state(config: &TestConfig) -> Option<f64> {
+    let RateConfig::Adaptive { constraints, .. } = &config.rate else {
+        return None;
+    };
+    let is_tuned = |constraint: &ConstraintConfig| match constraint {
+        ConstraintConfig::Setpoint(setpoint) => matches!(setpoint.gains, GainsConfig::Auto { .. }),
+        ConstraintConfig::Threshold(_) => false,
+    };
+    if !constraints.iter().any(is_tuned) {
+        return None;
     }
     let duration = config.duration.as_secs_f64();
     let control_interval = config.control_interval.as_secs_f64();
     let exploration = (10.0 * control_interval).max(24.0);
     let steady_state = duration / 2.0 - exploration;
-    if steady_state < duration * 0.25 {
-        tracing::warn!(
-            duration_secs = duration,
-            control_interval_secs = control_interval,
-            steady_state_secs = steady_state.max(0.0),
-            "test may be too short for PID to reach steady state; \
-             consider increasing duration or reducing control_interval (minimum 1s)"
-        );
-    }
+    (steady_state < duration * 0.25).then_some(steady_state.max(0.0))
 }
 
 /// The schedulers of `num_workers` workers with a rate of `rps` altogether.
@@ -978,6 +995,43 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing is tuned for limits.
+    #[test]
+    fn only_setpoints_with_tuned_gains_need_a_long_test() {
+        let setpoint = |gains: &str| {
+            format!(
+                r#"{{ "type": "Setpoint", "id": "a", "metric": "LatencyP99",
+                     "target": 50.0, "gains": {gains} }}"#
+            )
+        };
+        let limit = r#"{ "type": "Threshold", "id": "b", "metric": "LatencyP99",
+                         "threshold": 50.0 }"#;
+        let tuned = setpoint(
+            r#"{ "autotune_duration": { "secs": 3, "nanos": 0 },
+                 "smoothing": 0.3 }"#,
+        );
+        let manual = setpoint(r#"{ "kp": 0.1, "ki": 0.01, "kd": 0.0 }"#);
+        for (constraints, secs, is_short) in [
+            (limit.to_string(), 30, false),
+            (manual, 30, false),
+            (tuned.clone(), 30, true),
+            (format!("{limit}, {tuned}"), 30, true),
+            (tuned, 600, false),
+        ] {
+            let rate = format!(
+                r#"{{ "Adaptive": {{ "bounds": {{ "min_rps": 1.0, "max_rps": 100.0 }},
+                     "constraints": [{constraints}] }} }}"#
+            );
+            let config = TestConfig {
+                rate: serde_json::from_str(&rate).unwrap_or_else(|e| panic!("{e}: {rate}")),
+                duration: Duration::from_secs(secs),
+                ..Default::default()
+            };
+            let found = too_little_steady_state(&config);
+            assert_eq!(found.is_some(), is_short, "{secs} s: {rate}");
+        }
+    }
 
     /// Without them, the kernel stops the thread for 50 ms at a time.
     #[test]

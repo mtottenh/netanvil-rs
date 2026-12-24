@@ -228,12 +228,23 @@ fn has_scheme(protocol: Protocol, given: &str) -> bool {
     schemes.any(|scheme| scheme.name.eq_ignore_ascii_case(given))
 }
 
+/// What to add if the target would be fine in another test.
+fn if_of_another(target: &str) -> &'static str {
+    match Protocol::from_target(target) {
+        Ok(_) => "; all targets of a test need the same protocol",
+        Err(_) => "",
+    }
+}
+
 /// Strip an optional `scheme://` prefix and check that `host:port` remains.
 fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
     let addr = match target.split_once("://") {
         Some((scheme, rest)) if has_scheme(protocol, scheme) => rest,
         Some(_) => {
-            let why = format!("wrong scheme, expected '{protocol}'");
+            let why = format!(
+                "wrong scheme, expected '{protocol}'{}",
+                if_of_another(target)
+            );
             return Err(invalid(target, protocol, why));
         }
         None => target,
@@ -283,7 +294,8 @@ fn check_url(target: &str, protocol: Protocol) -> Result<()> {
         Err(e) => return bad(e.to_string()),
     };
     if !has_scheme(protocol, url.scheme()) {
-        return bad(format!("expected a URL with {}", schemes()));
+        let another = if_of_another(target);
+        return bad(format!("expected a URL with {}{another}", schemes()));
     }
     if rest.starts_with(['/', '\\', '?', '#']) || rest.is_empty() {
         return bad("missing host".into());
@@ -327,6 +339,21 @@ mod tests {
         assert_eq!(targets.addrs().len(), 2);
         assert_eq!(targets.addrs()[1].to_string(), "127.0.0.1:7");
         assert!(Targets::resolve(names, Protocol::Http).is_err());
+    }
+
+    #[test]
+    fn a_target_for_another_protocol_is_said_to_be_one() {
+        for (target, protocol, is_known) in [
+            ("tcp://a:1", Protocol::Http, true),
+            ("http://a:1", Protocol::Tcp, true),
+            ("redis://a:1", Protocol::Udp, true),
+            ("ftp://a:1", Protocol::Http, false),
+            ("ftp://a:1", Protocol::Tcp, false),
+        ] {
+            let error = check_target(target, protocol).unwrap_err().to_string();
+            let says_so = error.contains("all targets of a test need the same protocol");
+            assert_eq!(says_so, is_known, "{error}");
+        }
     }
 
     /// A password that is not sent is no reason to print it.

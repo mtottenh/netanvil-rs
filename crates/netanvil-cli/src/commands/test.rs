@@ -101,6 +101,7 @@ pub(crate) fn check(
             .map_err(|e| Failure::usage(anyhow::anyhow!("--external-metrics-url: {e}")))?;
     }
     config.validate().map_err(Failure::usage)?;
+    super::warn_about_schedule(&config);
     super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
     let api = |port| {
         access::refuse_tokens(&[access::API_TOKEN])?;

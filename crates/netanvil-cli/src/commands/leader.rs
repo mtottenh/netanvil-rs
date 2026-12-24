@@ -207,6 +207,7 @@ pub(crate) fn check(
 ) -> Result<Checked, Failure> {
     let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
+    super::warn_about_schedule(&config);
     super::check_signals(&config, false).map_err(Failure::usage)?;
 
     let certificates = || {

@@ -531,6 +531,47 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 409);
 }
 
+/// A script starts a test, waits until `/status` has another state, and gets the
+/// result.
+#[test]
+fn whoever_waits_for_the_end_finds_the_result() {
+    let _alone = alone();
+    let agent = start_agent();
+    let get = |path| agent.send("GET", path, &json!({}));
+    let state = || {
+        let state = get("/status").1["state"].clone();
+        state.as_str().unwrap().to_string()
+    };
+    assert_eq!(state(), "");
+    let server = recording::http_after(Duration::from_secs(1));
+    let test = config(&server, 1);
+    assert_eq!(agent.send("POST", "/test/start", &test).0, 200);
+    let mut seen = vec![state()];
+    while ["starting", "running", "draining"].contains(&seen.last().unwrap().as_str()) {
+        assert!(seen.len() < 1000, "{seen:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        seen.push(state());
+    }
+    let (status, result) = get("/test/result");
+    assert_eq!(status, 200, "{result}");
+    assert!(result["total_requests"].as_u64().unwrap() > 0, "{result}");
+    seen.dedup();
+    assert_eq!(seen, ["running", "draining", "completed"]);
+
+    // A test of a leader, from which there is no result to get before the end.
+    assert_eq!(agent.prepare("t", LONG, &config(&server, 60)), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(state(), "starting");
+    assert_eq!(get("/test/result").0, 404);
+    assert_eq!(agent.rate("start", "t", 1, 20.0), None);
+    assert_eq!(state(), "running");
+    // The agent is free for the next one.
+    for _ in 0..2 {
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    }
+    agent.result("t");
+}
+
 /// Whoever sends it cannot know whether the test has ended yet.
 #[test]
 fn a_stop_just_after_the_end_does_not_change_the_result() {

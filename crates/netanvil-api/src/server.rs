@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 
 use netanvil_core::WorkerCommand;
+use netanvil_proto::TestStatus;
 use netanvil_serve::{Access, Refused, Route, Routes, Service};
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
@@ -29,6 +30,16 @@ impl Controls for ControlState {
 
     fn shown(&self) -> SharedState {
         self.0.shown.clone()
+    }
+
+    fn status(&self) -> TestStatus {
+        let mut status = self.0.shown.get_status();
+        if status.state.is_empty() {
+            // The server exists only while the test runs, or is about to. There
+            // are no numbers until the first control interval is over.
+            status.state = "running".into();
+        }
+        status
     }
 
     fn stop(&self) -> Result<(), Refused> {

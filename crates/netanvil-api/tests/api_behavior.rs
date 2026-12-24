@@ -298,6 +298,9 @@ fn server_alone() -> (String, SharedState, flume::Receiver<WorkerCommand>) {
 #[test]
 fn a_test_that_is_ending_takes_no_more_commands() {
     let (addr, state, commands) = server_alone();
+    // Without waiting for the first numbers.
+    let (status, answer) = request(&addr, "GET", "/status", "");
+    assert_eq!((status, &answer["state"]), (200, &"running".into()));
     state.set_ending();
     for (method, path, body) in FOR_RUNNING_TESTS {
         let (status, answer) = request(&addr, method, path, body);

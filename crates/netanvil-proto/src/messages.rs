@@ -7,9 +7,11 @@ use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct TestStatus {
-    /// `running`, `draining` while the test waits for its last requests and
-    /// takes no more changes, or `completed`. Empty before there is anything to
-    /// tell, `stuck` if threads of an earlier test keep an agent from working.
+    /// `running`, also before there are any numbers, `draining` while the test
+    /// waits for its last requests and takes no more changes, and `completed`.
+    /// An agent also has `starting` while it prepares a test or waits for the
+    /// leader to start it, `stuck` if threads of an earlier test keep it from
+    /// working, and nothing here if there is no test.
     pub state: String,
     pub elapsed_secs: f64,
     pub remaining_secs: f64,

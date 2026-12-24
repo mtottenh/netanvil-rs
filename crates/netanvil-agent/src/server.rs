@@ -20,7 +20,7 @@ use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfi
 
 use netanvil_api::control::{self, Controls, Purpose, RunningTest};
 use netanvil_api::SharedState;
-use netanvil_proto::cluster::{NodeDescription, PROTOCOL_VERSION, RELEASE};
+use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{Access, ApiResponse, JsonBody, Refused, Role, Route, Routes, Service, Token};
 
@@ -178,12 +178,16 @@ impl Controls for Agent {
     fn status(&self) -> TestStatus {
         let node = self.lock();
         let mut status = node.shared_state.get_status();
-        if node.is_blocked() {
-            status.state = "stuck".into();
+        status.state = match node.active_test() {
+            Some(test) if test.is_ending() => "draining",
+            Some(test) if test.phase < TestPhase::Running => "starting",
+            Some(_) => "running",
+            None if node.is_blocked() => "stuck",
+            None if status.state == "completed" => "completed",
+            // Also after a test that has failed.
+            None => "",
         }
-        if node.active_test().is_some_and(|test| test.is_ending()) {
-            status.state = "draining".into();
-        }
+        .into();
         status
     }
 

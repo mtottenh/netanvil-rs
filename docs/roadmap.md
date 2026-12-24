@@ -30,7 +30,7 @@ in the [archive](archive/README.md).
   - [ ] One form of a test for the command line, the leader and agents, with HTTP options in a section of their own
   - [ ] API documentation from the routes
 - [ ] One format of results for `test` and `leader`, in JSON and Prometheus
-- [ ] Bodies of requests that are shared, not copied: done for TCP, UDP and Redis, open for HTTP
+- [x] Bodies of requests that are shared, not copied
 
 ## Open
 

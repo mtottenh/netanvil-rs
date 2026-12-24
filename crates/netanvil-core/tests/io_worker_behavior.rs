@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -1139,6 +1139,7 @@ fn a_worker_that_comes_late_loses_nothing() {
     let mut config = common::worker_config(fire_rx, metrics_tx, 0, ms(200));
     config.control_rx = control_rx;
     let collector = || Rc::new(HdrMetricsCollector::new(0, vec![], false));
+    let logged = Rc::new(RefCell::new(Vec::new()));
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
     rt.block_on(io_worker_loop(
         config,
@@ -1149,12 +1150,29 @@ fn a_worker_that_comes_late_loses_nothing() {
             measured: collector(),
             warmup: Some(collector()),
         },
-        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(PhaseRecorder(logged.clone())),
         Rc::new(InFlightLimit::new(None)),
     ));
     let (warmup, measured): (Vec<_>, Vec<_>) = metrics_rx.drain().partition(|s| s.warmup);
     assert_eq!(outcomes(&warmup), (30, 0, 0, 0));
     assert_eq!(outcomes(&measured), (70, 0, 0, 0));
+    // The recorder is told the same about each request, also about the one
+    // that is due just when the warmup ends.
+    let logged = logged.borrow();
+    assert_eq!(logged.len(), 100);
+    for (intended, warmup) in logged.iter() {
+        assert_eq!(*warmup, *intended < measure_from, "{:?}", *intended - start);
+    }
+}
+
+/// Keeps when each request was due, and whether it is part of the warmup.
+struct PhaseRecorder(Rc<RefCell<Vec<(Instant, bool)>>>);
+
+impl EventRecorder for PhaseRecorder {
+    fn record(&self, result: &ExecutionResult, warmup: bool) {
+        self.0.borrow_mut().push((result.intended_time, warmup));
+    }
+    fn flush(&self) {}
 }
 
 /// Sends an update of the targets whenever a request was made.

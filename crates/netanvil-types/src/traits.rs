@@ -253,8 +253,8 @@ impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
 }
 
 impl EventRecorder for Box<dyn EventRecorder> {
-    fn record(&self, result: &ExecutionResult) {
-        (**self).record(result)
+    fn record(&self, result: &ExecutionResult, warmup: bool) {
+        (**self).record(result, warmup)
     }
     fn flush(&self) {
         (**self).flush()
@@ -289,8 +289,9 @@ impl<T: RequestTransformer + ?Sized> RequestTransformer for Box<T> {
 ///
 /// Implementations: `NoopEventRecorder` (netanvil-types), `ArrowEventRecorder` (netanvil-events)
 pub trait EventRecorder {
-    /// Record a completed request event.
-    fn record(&self, result: &ExecutionResult);
+    /// Record a completed request event. `warmup`: the request belongs to the
+    /// warmup, which the results leave out.
+    fn record(&self, result: &ExecutionResult, warmup: bool);
     /// Pass buffered records on to the underlying sink. Must not block.
     fn flush(&self);
     /// Called once, after the last record. Returns when the output is complete.
@@ -308,7 +309,7 @@ pub struct NoopEventRecorder;
 
 impl EventRecorder for NoopEventRecorder {
     #[inline(always)]
-    fn record(&self, _result: &ExecutionResult) {}
+    fn record(&self, _result: &ExecutionResult, _warmup: bool) {}
     #[inline(always)]
     fn flush(&self) {}
 }

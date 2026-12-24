@@ -1,7 +1,7 @@
 //! What an agent accepts, and that it runs a configuration the same way as
 //! the runner does when the CLI calls it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
@@ -253,20 +253,65 @@ fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
     }
 }
 
-/// A test whose plugin does not finish loading until `release` exists. It
-/// creates `loaded` when it does.
-fn stuck_plugin(server: &Recording, release: &Path, loaded: &Path) -> TestConfig {
-    let script = format!(
-        "repeat local file = io.open('{}') until file
-        io.open('{}', 'w'):close()
-        function generate(ctx) return {{{{ url = 'http://{}/' }}}} end",
-        release.display(),
-        loaded.display(),
-        server.addr
-    );
-    TestConfig {
-        plugin: lua(&script),
-        ..config("http", server, None)
+/// A test with a plugin that gets stuck the `stuck`th time that it is loaded,
+/// until the file `release` exists.
+struct StuckPlugin {
+    stuck: usize,
+    /// Gets a byte each time the plugin is loaded.
+    loads: PathBuf,
+    release: PathBuf,
+    /// Created when the stuck load is over.
+    loaded: PathBuf,
+}
+
+impl StuckPlugin {
+    fn new(test: &str, stuck: usize) -> Self {
+        let file = |name| {
+            let name = format!("{test}-{}-{name}", std::process::id());
+            let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            let _ = std::fs::remove_file(&path);
+            path
+        };
+        Self {
+            stuck,
+            loads: file("loads"),
+            release: file("release"),
+            loaded: file("loaded"),
+        }
+    }
+
+    fn config(&self, server: &Recording) -> TestConfig {
+        let script = format!(
+            "local file = io.open('{loads}', 'a'); file:write('x'); file:close()
+            file = io.open('{loads}'); local load = #file:read('*a'); file:close()
+            if load == {stuck} then
+                repeat file = io.open('{release}') until file
+                file:close()
+                io.open('{loaded}', 'w'):close()
+            end
+            function generate(ctx) return {{ url = 'http://{addr}/' }} end",
+            loads = self.loads.display(),
+            stuck = self.stuck,
+            release = self.release.display(),
+            loaded = self.loaded.display(),
+            addr = server.addr
+        );
+        TestConfig {
+            plugin: lua(&script),
+            ..config("http", server, None)
+        }
+    }
+
+    /// Let the stuck load end, and wait for that.
+    fn release(&self) {
+        std::fs::write(&self.release, "").unwrap();
+        wait_until("the abandoned plugin is loaded", || self.loaded.exists());
+    }
+
+    fn remove_files(self) {
+        for file in [self.loads, self.release, self.loaded] {
+            std::fs::remove_file(file).unwrap();
+        }
     }
 }
 
@@ -278,16 +323,10 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     server.set_start_timeout(Duration::from_secs(15));
     let agent = Agent::serve(server);
     let target = recording::http();
-    let marker = |name| {
-        let name = format!("abandoned-start-{}-{name}", std::process::id());
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_file(&path);
-        path
-    };
-    let (release, loaded) = (marker("release"), marker("loaded"));
+    let plugin = StuckPlugin::new("abandoned-start", 1);
 
     let started = Instant::now();
-    let (status, error) = agent.start_test(&stuck_plugin(&target, &release, &loaded));
+    let (status, error) = agent.start_test(&plugin.config(&target));
     // The timeout that was set, not the longer one an agent has by default.
     assert!(started.elapsed() < AGENT_START_TIMEOUT, "timeout ignored");
     assert_eq!(status, 500);
@@ -300,34 +339,38 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     // Neither the end of the loading nor the next test revives it.
     let next = recording::http();
     assert_eq!(agent.start_test(&config("http", &next, None)).0, 200);
-    std::fs::write(&release, "").unwrap();
-    wait_until("the abandoned plugin is loaded", || loaded.exists());
+    plugin.release();
     std::thread::sleep(Duration::from_secs(1));
     agent.finish();
     assert!(!next.requests().is_empty());
     assert!(target.requests().is_empty());
-    std::fs::remove_file(release).unwrap();
-    std::fs::remove_file(loaded).unwrap();
+    plugin.remove_files();
 }
 
 /// The configuration has been loaded once, and now each I/O worker loads it.
 #[test]
 fn a_test_abandoned_while_its_workers_load_is_stopped() {
     let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    server.set_start_timeout(Duration::from_millis(2300));
+    // Time enough for everything that comes before the workers.
+    server.set_start_timeout(Duration::from_secs(15));
     let agent = Agent::serve(server);
     let target = recording::http();
-    let (status, error) = agent.start_test(&slow_plugin(&target, 2.0));
+    // The second load is that of the only worker.
+    let plugin = StuckPlugin::new("abandoned-workers", 2);
+    let (status, error) = agent.start_test(&plugin.config(&target));
     assert_eq!(status, 500);
     assert!(error.contains("timed out"), "{error}");
-    // The worker needs almost two seconds more.
-    let failed = Instant::now();
+    // Freed without waiting for the worker, which is still loading.
     wait_until("the node is free", || agent.is_idle());
-    assert!(failed.elapsed() < Duration::from_secs(1), "not stopped");
     let result = agent.get("/test/result");
     assert!(result["error"].as_str().unwrap().contains("timed out"));
+    assert_eq!(std::fs::read(&plugin.loads).unwrap().len(), 2);
+    assert!(!plugin.loaded.exists());
+    plugin.release();
     std::thread::sleep(Duration::from_secs(3));
+    assert!(agent.is_idle());
     assert!(target.requests().is_empty());
+    plugin.remove_files();
 }
 
 #[test]

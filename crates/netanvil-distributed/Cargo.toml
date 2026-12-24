@@ -18,6 +18,7 @@ axum = { workspace = true }
 tokio = { workspace = true }
 utoipa = { workspace = true }
 utoipa-scalar = { workspace = true }
+hyper = { workspace = true, features = ["client"] }
 reqwest = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 futures = { workspace = true }
@@ -33,6 +34,7 @@ netanvil-dns = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-test-servers = { workspace = true }
+hyper-util = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 axum = { workspace = true }
 tracing-subscriber = { workspace = true }

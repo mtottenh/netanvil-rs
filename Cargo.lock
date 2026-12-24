@@ -2500,6 +2500,8 @@ dependencies = [
  "axum",
  "flume 0.11.1",
  "futures",
+ "hyper",
+ "hyper-util",
  "netanvil-agent",
  "netanvil-certs",
  "netanvil-core",

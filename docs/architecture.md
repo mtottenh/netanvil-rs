@@ -1394,7 +1394,7 @@ by a single crate: a second one that wants it has to add a row.
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
 | `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
-| `hyper` | `http`, `serve` |
+| `hyper` | `http`, `serve`, `distributed` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
 | `rustls` | `http`, `serve`, `certs`, `distributed`, `cli` |

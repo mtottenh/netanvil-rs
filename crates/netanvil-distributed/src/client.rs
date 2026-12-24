@@ -23,6 +23,9 @@ use crate::test_info::format_timestamp;
 /// 100 KB.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
+/// How many connections are tried for a request, if they end before it is sent.
+const MAX_CONNECTIONS: usize = 5;
+
 /// Why a request to an agent had no success. Often in the agent's own words.
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -127,7 +130,11 @@ impl HttpNodeClient {
 
     /// The body of a successful answer.
     async fn body(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, NodeError> {
-        let mut response = request.send().await.map_err(|e| self.no_answer(&e))?;
+        let send = async || {
+            let request = request.try_clone().expect("its body is not a stream");
+            request.send().await
+        };
+        let mut response = until_sent(send).await.map_err(|e| self.no_answer(&e))?;
         let status = response.status();
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| self.no_answer(&e))? {
@@ -169,6 +176,28 @@ impl HttpNodeClient {
             None => chain(error),
         })
     }
+}
+
+/// Send a request, over another connection if one ends before it has taken the request.
+///
+/// An agent looks at the certificate of the leader last, so it can refuse a connection
+/// that is ready for the leader. A request on its way gets to know why, but one that
+/// comes just too late only hears that it was not sent. Then the next one can tell, and
+/// no agent carries out anything twice.
+async fn until_sent<T, E: Error + 'static>(send: impl AsyncFn() -> Result<T, E>) -> Result<T, E> {
+    for _ in 1..MAX_CONNECTIONS {
+        match send().await {
+            Err(e) if is_too_late(&e) => {}
+            result => return result,
+        }
+    }
+    send().await
+}
+
+/// Whether a request was not sent, and nobody says why.
+fn is_too_late(error: &(dyn Error + 'static)) -> bool {
+    let was_sent = !causes(error).any(hyper::Error::is_canceled);
+    !was_sent && causes::<rustls::Error>(error).next().is_none()
 }
 
 /// An error that is not about a command.
@@ -299,7 +328,12 @@ impl NodeClient for HttpNodeClient {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use super::*;
+    use hyper::client::conn::http1::handshake;
     use netanvil_certs::testing;
     use netanvil_proto::cluster::{TestRef, PROTOCOL_VERSION};
     use netanvil_serve::Kind;
@@ -329,6 +363,112 @@ mod tests {
         };
         assert_eq!(code, RefusalCode::Invalid);
         assert!(message.contains("no more than 67108864"), "{message}");
+    }
+
+    /// A connection that an agent has refused.
+    struct Refused;
+
+    impl hyper::rt::Read for Refused {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context,
+            _: hyper::rt::ReadBufCursor,
+        ) -> Poll<io::Result<()>> {
+            let why = rustls::Error::AlertReceived(AlertDescription::CertificateExpired);
+            Poll::Ready(Err(io::Error::other(why)))
+        }
+    }
+
+    impl hyper::rt::Write for Refused {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context,
+            sent: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(sent.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// When an agent closes a connection.
+    #[derive(Debug, Clone, Copy)]
+    enum Closed {
+        /// The request comes too late to get to know why.
+        Before,
+        /// The request is still waiting, and gets to know it.
+        Meanwhile,
+        /// The agent has got the request.
+        Afterwards,
+    }
+
+    /// What a request gets to know then.
+    async fn closed(when: Closed) -> hyper::Error {
+        let request = hyper::Request::new(String::new());
+        if let Closed::Meanwhile = when {
+            let (mut leader, connection) = handshake(Refused).await.unwrap();
+            let answer = leader.send_request(request);
+            return tokio::join!(connection, answer).1.unwrap_err();
+        }
+        let (stream, mut agent) = tokio::io::duplex(4096);
+        let stream = hyper_util::rt::TokioIo::new(stream);
+        let (mut leader, connection) = handshake(stream).await.unwrap();
+        let connection = tokio::spawn(connection);
+        leader.ready().await.unwrap();
+        if let Closed::Before = when {
+            drop(agent);
+            connection.await.unwrap().unwrap_err();
+            return leader.send_request(request).await.unwrap_err();
+        }
+        let answer = tokio::spawn(leader.send_request(request));
+        let mut head = [0; 4];
+        let read = tokio::io::AsyncReadExt::read_exact(&mut agent, &mut head);
+        read.await.unwrap();
+        drop(agent);
+        answer.await.unwrap().unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_request_that_was_not_sent_gets_another_connection() {
+        let attempts = Cell::new(0);
+        // As a client for the web says it.
+        let error = |when| async move {
+            let e = closed(when).await;
+            io::Error::other(io::Error::other(e))
+        };
+        // The last one has an answer.
+        let result = until_sent(async || {
+            attempts.set(attempts.get() + 1);
+            match attempts.get() < MAX_CONNECTIONS {
+                true => Err(error(Closed::Before).await),
+                false => Ok("answer"),
+            }
+        });
+        assert_eq!(result.await.unwrap(), "answer");
+        assert_eq!(attempts.get(), MAX_CONNECTIONS);
+
+        for (when, expected) in [
+            // Nobody waits for ever.
+            (Closed::Before, MAX_CONNECTIONS),
+            // There is nothing more to learn.
+            (Closed::Meanwhile, 1),
+            // It may have been carried out.
+            (Closed::Afterwards, 1),
+        ] {
+            attempts.set(0);
+            let result: Result<(), _> = until_sent(async || {
+                attempts.set(attempts.get() + 1);
+                Err(error(when).await)
+            })
+            .await;
+            assert_eq!(attempts.get(), expected, "{when:?}: {result:?}");
+        }
     }
 
     /// Each says what somebody can do about it. That these errors come from such

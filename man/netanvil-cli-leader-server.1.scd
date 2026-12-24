@@ -38,8 +38,8 @@ workload) where an external scheduler or UI drives test execution.
 	Directory where tests and their results are stored, each as one JSON
 	file, which only the user who runs the daemon can read, as tests can
 	contain credentials. After a restart, the daemon runs the tests that were still queued
-	and marks one that was running as failed. The file _leader-id_ lets it
-	recognize and end that test on the agents, so two daemons must not share
+	and marks one that was running as failed. The files _leader-id_ and
+	_unwanted_ let it recognize and end earlier tests on the agents, so two daemons must not share
 	a directory. If a test cannot be stored, for example because the disk is
 	full, it is not accepted or not started. The result of one that was
 	already running is only kept until the daemon ends, and _not_stored_ in

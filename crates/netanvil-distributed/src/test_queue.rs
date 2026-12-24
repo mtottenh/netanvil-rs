@@ -18,7 +18,7 @@ use netanvil_types::{
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
     AgentStatus, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
-    LeaderCommand,
+    LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{ResultStore, StoredTestEntry, StoredTestResult};
@@ -45,9 +45,6 @@ struct QueueInner {
     unstored: Vec<Finished>,
     store: ResultStore,
     next_number: u64,
-    /// Tests that somebody has cancelled twice. An agent that could not be told
-    /// may still be waiting for the last requests of one.
-    unwanted: Vec<String>,
     /// No more tests are started.
     closing: bool,
 }
@@ -180,7 +177,6 @@ impl TestQueue {
                 running: None,
                 unstored,
                 next_number: store.next_number(),
-                unwanted: Vec::new(),
                 closing: false,
                 store,
             })),
@@ -372,8 +368,9 @@ impl TestQueue {
         let running = inner.running.as_mut();
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
-            if is_second && !inner.unwanted.contains(&id.0) {
-                inner.unwanted.push(id.0.clone());
+            if is_second && !inner.store.unwanted().contains(&id.0) {
+                let ids = [inner.store.unwanted(), &[id.0.clone()]].concat();
+                inner.store.set_unwanted(ids);
             }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
             let _ = running.commands.send(match is_second {
@@ -468,7 +465,7 @@ impl TestQueue {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
         coordinator.set_agents(config.agents.clone());
-        coordinator.set_unwanted(self.inner.lock().unwrap().unwanted.clone());
+        coordinator.set_unwanted(self.inner.lock().unwrap().store.unwanted().to_vec());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
         coordinator.on_progress(move |update| {
@@ -517,6 +514,10 @@ impl TestQueue {
         let Some(mut running) = inner.running.take() else {
             return;
         };
+        if let Ok(result) = &outcome {
+            let unwanted = still_unwanted(inner.store.unwanted(), &running.entry.info.id, result);
+            inner.store.set_unwanted(unwanted);
+        }
         let criteria = &running.entry.config.criteria;
         let (status, result, error) = match outcome {
             Ok(r) => {
@@ -550,6 +551,22 @@ impl TestQueue {
         };
         let _ = inner.finish(running.entry, status, result, error);
     }
+}
+
+/// The unwanted tests with which an agent can still be busy after this one.
+fn still_unwanted(
+    unwanted: &[String],
+    latest: &TestId,
+    result: &DistributedTestResult,
+) -> Vec<String> {
+    // It has then ended the earlier ones on every agent.
+    let has_begun = !result.cancelled || result.counts.requests > 0;
+    let has_lost = result.nodes.iter().any(|n| n.status == NodeStatus::Lost);
+    let is_left = |id: &&String| match **id == latest.0 {
+        true => has_lost,
+        false => !has_begun,
+    };
+    unwanted.iter().filter(is_left).cloned().collect()
 }
 
 impl QueueInner {

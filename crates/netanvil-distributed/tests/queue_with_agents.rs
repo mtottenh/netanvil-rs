@@ -355,9 +355,19 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
     type IsBroken = fn(usize, Duration) -> bool;
     let once: IsBroken = |closed, _| closed == 0;
     let longer_than_the_leader_waits: IsBroken = |_, since| since < Duration::from_secs(5);
-    for (is_broken, is_lost) in [(once, false), (longer_than_the_leader_waits, true)] {
+    for (is_broken, is_lost, restarts) in [
+        (once, false, false),
+        (longer_than_the_leader_waits, true, false),
+        (longer_than_the_leader_waits, true, true),
+    ] {
         let (agent, closed) = proxy(&start_agent(1), is_broken);
-        let leader = start_leader(&[&agent]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut leader = open_queue(dir.path());
+        let (kill, thread) = run_until_killed(&leader, &[&agent]);
+        let unwanted = || {
+            let store = ResultStore::open(dir.path(), 10).unwrap();
+            store.unwanted().to_vec()
+        };
         let server = recording::http();
         let next = config(&server, RateConfig::Static { rps: 20.0 });
         let first = TestConfig {
@@ -371,7 +381,8 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             ..next.clone()
         };
         let first = leader.enqueue_config(first, "first".into()).unwrap();
-        let next = leader.enqueue_config(next, "next".into()).unwrap();
+        let later = next.clone();
+        let mut next = leader.enqueue_config(next, "next".into()).unwrap();
         let has_sent = |id| {
             let progress = leader.get_progress(id);
             progress.is_some_and(|p| p.counts.requests + p.window.in_flight.unwrap_or(0) > 0)
@@ -381,7 +392,9 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             std::thread::sleep(Duration::from_millis(50));
         }
         leader.cancel(&first);
+        assert!(unwanted().is_empty());
         leader.cancel(&first);
+        assert_eq!(unwanted(), std::slice::from_ref(&first.0));
         let cancelled = Instant::now();
 
         let info = wait_for(&leader, &first);
@@ -395,8 +408,20 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             assert!(result.abandoned_requests.unwrap() > 0, "{result:?}");
         }
 
+        assert_eq!(!unwanted().is_empty(), is_lost);
+
+        let mut kill = Some(kill);
+        if restarts {
+            kill.take().unwrap().send(()).unwrap();
+            thread.join().unwrap();
+            leader = open_queue(dir.path());
+            kill = Some(run_until_killed(&leader, &[&agent]).0);
+            next = leader.enqueue_config(later, "next".into()).unwrap();
+        }
         let info = wait_for(&leader, &next);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        assert!(unwanted().is_empty());
+        drop(kill);
         // It is 5 seconds long.
         let took = cancelled.elapsed();
         assert!(took < Duration::from_secs(30), "{took:?}");

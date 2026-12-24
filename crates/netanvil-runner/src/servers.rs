@@ -269,6 +269,7 @@ mod tests {
         config.plugin = Some(PluginConfig {
             plugin_type: PluginType::Lua,
             source: Vec::new(),
+            limits: Default::default(),
         });
         assert!(Destinations::of(&config).is_none());
     }

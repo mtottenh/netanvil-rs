@@ -105,7 +105,9 @@ multiple of what was measured during warmup.
 
 *--setpoint* _METRIC=VALUE_
 	Setpoint (PID) constraint: keep a metric at this value. The metrics are the
-	same.
+	same. An external signal is expected to rise with the rate. If it falls,
+	such as idle time or free memory, append _,falls_:
+	_external:idle=20,falls_.
 
 *--latency-setpoint* _MS_
 	The same as *--setpoint* _latency-p99=MS_.
@@ -209,13 +211,20 @@ or more. Use 3s or less if that matters.
 A threshold is a limit, enforced at exactly the configured value. Growth slows
 down from 70% of the limit and stops at 95%. When the limit is reached for
 _persistence_ ticks, the rate is cut: by 10%, by 25% or by 50% depending on the
-severity (_backoff_). A value of more than three times the limit is acted on at
-once.
+severity (_backoff_). A smoothed value of more than three times the limit is
+acted on at once, and so are two windows above the limit in a row, the second of
+them with more than three times the limit. A single window above the limit, before
+smoothing, only stops the growth.
+
+The rate does not grow after a window in which fewer than half of the requests that
+were due have completed, whatever their latency.
 
 After a cut, the next one has to wait until the metrics can show the effect of
 the first. This feedback delay is the control interval plus the p99 latency plus
 the lag of the smoother; _cooldown.feedback_delay_ overrides it for targets that
-react more slowly.
+react more slowly. Only if a metric is twice as bad as what the first cut was made
+for, for two windows in a row, the second cut comes earlier. That is also the case
+if smoothing still hid at the first cut how bad the metric was.
 
 A limit given as _threshold_from_baseline_ needs a warmup and a latency metric.
 If the warmup yields too few samples, the rate is held until there are enough.
@@ -246,36 +255,78 @@ _e = (target - value) / target_:
 
 Gains therefore depend neither on the unit of the metric nor on the rate:
 
-- _kp_ has no unit. With 0.3, a metric that moves away from the target by 10% of
-  the target changes the rate by 3%.
-- _ki_ is per second. With 0.02, a metric 10% below the target raises the rate by
-  0.2% every second. It must not be zero.
+- _kp_ has no unit. With 0.05, a metric that moves away from the target by 10% of
+  the target changes the rate by 0.5%.
+- _ki_ is per second. With 0.005, a metric 10% below the target raises the rate by
+  0.05% every second. It must not be zero.
 - _kd_ is in seconds. 0 is a good choice for most metrics, which are noisy.
 
-Reasonable values for a target that responds within one interval of 3s are
-_kp_ = 0.2 and _ki_ = 0.05. Halve both if the rate oscillates.
+Without better knowledge, use _kp_ = 0.05 and _ki_ = 0.005. They are steady for
+the latency of an overloaded queue, which is hard to control: at its capacity, a
+few percent more load can multiply the latency. That was simulated with one server
+and with 20, for limits from 50 to 500ms, for intervals from 1 to 3s, and with a
+leader. Higher gains such as 0.2 and 0.05 are for metrics that follow the rate
+about in proportion and within one interval, such as CPU load. On queues, the
+rate then swings between a quarter and 1.25 times the right one.
+
+Low gains take their time. Far below the target, the rate grows by the factor _e_
+(2.7) in 1 / _ki_ seconds, so it needs about 8 minutes for 10 times the rate with
+_ki_ = 0.005. Automatic tuning is faster.
 
 Without explicit gains, the controller first approaches the target. If the metric
 overshoots, it learns from that how slowly the target reacts, returns to just
 below the rate that was too high, and continues more slowly. Then it holds the
 rate for about 12s, or longer if the metric is noisy, lowers it by 14 to 33
 percent, and derives gains from the size and the delay of the response. If the
-metric does not respond or does not settle, it logs a warning and uses cautious
-gains. If it is noisy, the response is averaged for longer, and what remains
-uncertain makes the gains lower.
+target is so close to the usual value that the metric does not respond yet, it
+continues at a higher rate. If the metric does not respond or does not settle, or
+if it goes past the target so suddenly that there is nothing to measure, it logs a
+warning and uses cautious gains. It tries at most three times. If the metric is
+noisy, the response is averaged for longer, and what remains uncertain makes the
+gains lower.
 
 Tuning takes about 1.5 to 3 minutes if the metric follows the rate within a few
-seconds. It takes longer the slower the target is. In simulations it took:
+seconds, also for the latency of queues. After an outage during the tuning, it can
+take 5 to 10 minutes. It takes longer the slower the target is. In simulations it
+took:
 
-- up to 5 minutes with a dead time of 15s and a lag of 5s
-- up to 7 minutes (430s) with a dead time of 15s and a lag of 10s
-- up to 8.5 minutes (500s) with a dead time of 5s and a lag of 20s
-- up to 10 minutes with a dead time of 30s and a lag of 5s
+- up to 5.5 minutes with a dead time of 15s and a lag of 5s
+- up to 7.5 minutes with a dead time of 15s and a lag of 10s
+- up to 14 minutes with a dead time of 5s and a lag of 20s, if the metric depends
+  only weakly on the rate
+- up to 12 minutes with a dead time of 30s and a lag of 5s
 
-Make the test longer than that, set _cooldown.feedback_delay_ to the known delay
+The worst case is a noisy metric with a target close to the value without load.
+With a p99 of 75ms without load, a target of 110ms, noise of 30% and an interval of
+3s, the rate needed between 6 and 38 minutes to get near the right one. Noise alone
+then reaches the target again and again, so little can be learned at low rates. In
+such a case:
+
+- keep more distance between the target and the value without load,
+- use a longer interval or more smoothing,
+- or give the gains explicitly.
+
+A target below the value without load cannot be reached at all: the rate goes down
+to _min_rps_.
+
+The result has a note if the last rate need not be the answer to the question which
+rate the target can take:
+
+- if the gains were still being tuned at the end of the test,
+- if the metric was better than its target by more than 10% on average over the last
+  minutes, and nearly all the time, although the rate was below its highest value,
+- if it was worse in the same way, or by 5% if it had never been better,
+- if another constraint kept the rate lower than the setpoint would have. The note
+  names it.
+
+There is no such note if the rate is held at the end. A metric that varies so much
+that it crosses the target now and then can also hide a rate that is too low. That
+was the case with a target of 50ms, 38ms without load and noise of 40%.
+
+Make the test longer than the tuning takes, set _cooldown.feedback_delay_ to the known delay
 to avoid an overshoot, or give the gains explicitly. With gains from a metric
 that varies by 20% from window to window at an interval of 3s, it typically takes
-2 minutes, and up to 7, to follow a capacity that halves or doubles.
+2 to 3 minutes, and up to 11, to follow a capacity that halves or doubles.
 
 ## Policies
 
@@ -301,9 +352,18 @@ The rate never rises without evidence that the target is healthy:
   two feedback delays if that is longer, and then halved repeatedly. Until the
   first request completes, the request timeout is waited for instead.
 - If a metric is missing for less than _stale_after_ticks_ (default 3), the rate
-  is held. After that, _on_missing_ decides: _Ignore_ (default) leaves the
-  decision to the other constraints, _Hold_ prevents increases, and _Backoff_
-  cuts the rate repeatedly.
+  is held. After that, _on_missing_ decides: _Hold_ (default) prevents
+  increases, _Backoff_ cuts the rate repeatedly, and _Ignore_ leaves the
+  decision to the other constraints: the rate can then grow as if there were no
+  limit for this metric. The log and the notes to the result say how long a
+  signal was missing.
+- With _Hold_, if the signal was beyond its limit or target at last, by the median of
+  its last three values, the rate is first lowered once, by the factor by which that
+  value was too high, but at most by half. There will be no other value that would
+  lower it.
+- A signal may have values less often than there are control intervals. If they
+  usually come more than a tick apart, _stale_after_ticks_ counts these
+  distances instead. The rate follows such a signal more slowly.
 - During warmup, only timeouts and dropped requests can lower the rate.
 
 ## Holding the rate
@@ -339,12 +399,25 @@ error. With *--api-port*, it is only a warning, as the signal can be pushed.
 	_last_. *--limit* and *--setpoint* use it as _external:X-Load_. A
 	constraint in *--rate-config* uses it as
 	_"metric": { "name": "X-Load" }_, with
-	_"direction": "LowerIsWorse"_ if low values are the bad ones.
+	_"direction": "LowerIsWorse"_ if low values are the bad ones. So does a
+	test that is submitted to a leader.
 
 *--external-metrics-url* _URL_, *--external-metrics-field* _FIELD_
 	Poll a JSON object and use this field of it, as _external:FIELD_. For
 	*netanvil-cli test*(1), the URL has to be http://. A leader also accepts
-	https://.
+	https://. Proxy settings such as _http_proxy_ are not used, and redirects
+	are not followed. Only a complete answer with a status from 200 to 299 counts.
+	Otherwise the signal is missing.
+
+A signal must be known to rise or to fall when the rate rises. *--limit* tells
+from _<_ or _>_, and *--setpoint* from _,falls_. If that is wrong, the rate goes to
+*--min-rps* or *--max-rps* and stays there. When that happens and the signal has
+moved away from its limit or target, or at the lowest rate has hardly moved, there
+is a warning in the log and in the notes to the result, 30 seconds after the rate
+has got there. To _--max-rps_ that can take
+half of the test because of the ceiling, and longer with a setpoint that has low
+gains. In a shorter test, a wrong direction goes unnoticed. There is also a note if
+the signal was beyond its limit or target at the end even at the lowest rate.
 
 Signals can also be pushed with *PUT /signal* on the control API. A pushed value
 is used until it is replaced, for at most 9 seconds. A source that stops pushing
@@ -382,6 +455,10 @@ Adaptive with latency ceiling and error cap:
 Keep the queue of the target at 50 entries, as it reports in a header:
 
 	netanvil-cli test --rate-mode adaptive --response-signal X-Queue --setpoint external:X-Queue=50 [...]
+
+Keep the target idle for 20% of the time:
+
+	netanvil-cli test --rate-mode adaptive --response-signal X-Idle --setpoint external:X-Idle=20,falls [...]
 
 Full adaptive config from JSON:
 

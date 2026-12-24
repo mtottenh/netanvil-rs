@@ -143,21 +143,25 @@ impl SubmissionPolicy {
     /// paths in its configuration.
     ///
     /// Each has to be new. The test then opens what was created here, so it
-    /// cannot replace a file or follow a link.
-    pub fn create_artifacts(&self, config: &mut TestConfig) -> Result<()> {
+    /// cannot replace a file or follow a link. Keep what is returned until the
+    /// test has ended.
+    pub fn create_artifacts(&self, config: &mut TestConfig) -> Result<Artifacts> {
+        let mut artifacts = Artifacts::default();
         if let Some(name) = &mut config.control_trace {
             let path = self.artifact("control_trace", name)?;
             let mut new = std::fs::OpenOptions::new();
             let created = new.write(true).create_new(true).open(&path).map(drop);
+            artifacts.file = created.is_ok().then(|| path.clone());
             *name = created_path("control_trace", name, &path, created)?;
         }
         if let Some(log) = config.event_log.as_mut().filter(|_| self.logs_events) {
             let name = &mut log.output_dir;
             let path = self.artifact("event_log.output_dir", name)?;
             let created = std::fs::create_dir(&path);
+            artifacts.dir = created.is_ok().then(|| path.clone());
             *name = created_path("event_log.output_dir", name, &path, created)?;
         }
-        Ok(())
+        Ok(artifacts)
     }
 
     /// Where a test may write under this name.
@@ -184,6 +188,30 @@ impl SubmissionPolicy {
                 schemes.join(":// or ")
             )),
             Err(e) => refuse(format!("external_metrics_url: {e}")),
+        }
+    }
+}
+
+/// What was created for a test. If nothing was written to it by the time this is
+/// dropped, the test has not started, and nothing is left that would be in the
+/// way of another attempt.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct Artifacts {
+    file: Option<PathBuf>,
+    dir: Option<PathBuf>,
+}
+
+impl Drop for Artifacts {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            if std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        if let Some(dir) = &self.dir {
+            // Fails if there is something in it.
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -309,11 +337,35 @@ mod tests {
             event_log: event_log("events").event_log,
             ..trace("trace")
         };
-        policy.create_artifacts(&mut config).unwrap();
+        let _artifacts = policy.create_artifacts(&mut config).unwrap();
         assert_eq!(config.control_trace.as_deref(), dir.join("trace").to_str());
         let log = config.event_log.unwrap().output_dir;
         assert!(dir.join("trace").is_file() && Path::new(&log).is_dir());
         assert!(policy.create_artifacts(&mut trace("trace")).is_err());
+    }
+
+    #[test]
+    fn what_a_test_did_not_use_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SubmissionPolicy::for_agent(Some(dir.path().into()));
+        let test = || TestConfig {
+            event_log: event_log("events").event_log,
+            ..trace("trace")
+        };
+        let exist = || ["trace", "events"].map(|name| dir.path().join(name).exists());
+        drop(policy.create_artifacts(&mut test()).unwrap());
+        assert_eq!(exist(), [false, false]);
+        // Neither remains if only one can be created.
+        std::fs::create_dir(dir.path().join("events")).unwrap();
+        assert!(policy.create_artifacts(&mut test()).is_err());
+        assert_eq!(exist(), [false, true]);
+        std::fs::remove_dir(dir.path().join("events")).unwrap();
+
+        let used = policy.create_artifacts(&mut test()).unwrap();
+        std::fs::write(dir.path().join("trace"), "x").unwrap();
+        std::fs::write(dir.path().join("events/1"), "x").unwrap();
+        drop(used);
+        assert_eq!(exist(), [true, true]);
     }
 
     /// The agents create it, each in its own directory.
@@ -325,7 +377,7 @@ mod tests {
             assert!(leader.check(&event_log("../up")).is_err());
             let mut config = event_log("events");
             leader.check(&config).unwrap();
-            leader.create_artifacts(&mut config).unwrap();
+            let _artifacts = leader.create_artifacts(&mut config).unwrap();
             assert_eq!(config.event_log.unwrap().output_dir, "events");
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);

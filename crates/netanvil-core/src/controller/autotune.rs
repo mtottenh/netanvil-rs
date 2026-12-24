@@ -42,8 +42,9 @@ const MAX_EXTENSION: u32 = 4;
 const ACCURACY: f64 = 0.15;
 /// Limit of the change in ln(rate) that is derived from the fitted model alone.
 const MAX_CORRECTION: f64 = 0.2;
-/// Metric relative to target outside of which a test would not tell anything
-/// about the behaviour near the target, or would be unsafe to continue.
+/// How bad the metric may be, with 1 at the target. Outside of this range, a test
+/// would not tell anything about the behaviour near the target, or would be
+/// unsafe to continue.
 const USEFUL_RANGE: std::ops::Range<f64> = 0.4..2.0;
 
 /// PID gains; see [`netanvil_types::GainsConfig`] for the law and units.
@@ -90,15 +91,31 @@ pub fn simc_gains(model: &ProcessModel, timing: &LoopTiming) -> Gains {
     Gains { kp, ki, kd: 0.0 }
 }
 
-/// Gains to use when nothing is known but the `dead_time` of the target: they
-/// assume that it reacts strongly.
-pub fn fallback_gains(dead_time: Duration, timing: &LoopTiming) -> Gains {
-    let model = ProcessModel {
-        gain: 5.0,
-        time_constant: 0.0,
-        dead_time: dead_time.as_secs_f64(),
+/// Gains assumed when the response cannot be measured. That is mostly the case
+/// for queues near their capacity, where a few percent more load can multiply the
+/// latency from one window to the next, though without extra delay.
+const STEEP_GAIN: f64 = 30.0;
+/// Otherwise it is because the metric is late.
+const LATE_GAIN: f64 = 5.0;
+
+/// Gains to use when the response is not known: safe for a queue that shows in
+/// the metrics after `known`, and for a metric that reacts moderately but only
+/// after `suspected`.
+pub fn fallback_gains(known: Duration, suspected: Duration, timing: &LoopTiming) -> Gains {
+    let gains = |gain, dead_time: Duration| {
+        let model = ProcessModel {
+            gain,
+            time_constant: 0.0,
+            dead_time: dead_time.as_secs_f64(),
+        };
+        simc_gains(&model, timing)
     };
-    simc_gains(&model, timing)
+    let (steep, late) = (gains(STEEP_GAIN, known), gains(LATE_GAIN, suspected));
+    Gains {
+        kp: steep.kp.min(late.kp),
+        ki: steep.ki.min(late.ki),
+        kd: 0.0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,6 +127,8 @@ pub enum Progress {
     Done(ProcessModel),
     /// Something else changed the rate or the data stopped. Worth a retry.
     Interrupted(&'static str),
+    /// The metric does not depend on the rate here.
+    Flat,
     /// The target cannot be identified this way.
     Failed(&'static str),
 }
@@ -185,6 +204,16 @@ impl StepTest {
         self.base_rate
     }
 
+    /// The metric relative to its target after the step, according to `model`.
+    pub fn after_step(&self, model: &ProcessModel) -> f64 {
+        self.base - self.sign * model.gain * self.step
+    }
+
+    /// The metric relative to its target before the step.
+    pub fn before_step(&self) -> f64 {
+        self.base
+    }
+
     /// The rate that meets the target according to `model`. The metric was close
     /// to the target at the start, so this is a small correction.
     pub fn target_rate(&self, model: &ProcessModel) -> f64 {
@@ -204,8 +233,9 @@ impl StepTest {
     /// Process one window: `rate` was applied during it and `value` is the raw
     /// metric relative to its target, if it was measured.
     pub fn observe(&mut self, now: Instant, rate: f64, value: Option<f64>) -> Progress {
-        if value.is_some_and(|v| v >= USEFUL_RANGE.end) {
-            return Progress::Interrupted("the metric rose far above the target");
+        let severity = |v: f64| if self.sign > 0.0 { v } else { 1.0 / v };
+        if value.is_some_and(|v| severity(v) >= USEFUL_RANGE.end) {
+            return Progress::Interrupted("the metric went far past the target");
         }
         let at = |wanted: f64| (rate / wanted - 1.0).abs() < 0.01;
 
@@ -233,8 +263,10 @@ impl StepTest {
                 }
                 // Not a single noisy window, but several.
                 let latest = &values[values.len().saturating_sub(3)..];
-                if latest.len() == 3 && median(latest.iter().copied()) < USEFUL_RANGE.start {
-                    return Progress::Interrupted("the metric fell far below the target");
+                if latest.len() == 3
+                    && severity(median(latest.iter().copied())) < USEFUL_RANGE.start
+                {
+                    return Progress::Interrupted("the metric went far away from the target");
                 }
                 let span = BASELINE_SPAN.as_secs_f64() / self.interval.as_secs_f64();
                 let wanted = BASELINE_SAMPLES.max(span.ceil() as usize);
@@ -326,11 +358,11 @@ impl StepTest {
             return last_chance
                 .then_some(Progress::Failed("the response of the metric is too slow"));
         }
-        out_of_time.then_some(Progress::Failed(if end < -visible {
-            "the metric moves against the expected direction"
+        out_of_time.then_some(if end < -visible {
+            Progress::Failed("the metric moves against the expected direction")
         } else {
-            "the metric does not respond to the rate"
-        }))
+            Progress::Flat
+        })
     }
 
     /// Fit by the area method (Astrom and Hagglund), which averages over all
@@ -458,10 +490,7 @@ mod tests {
 
     #[test]
     fn unidentifiable_targets_are_reported() {
-        assert!(matches!(
-            identify(1e-6, 0.0, 0, |_| 0.0),
-            Progress::Failed(_)
-        ));
+        assert_eq!(identify(1e-6, 0.0, 0, |_| 0.0), Progress::Flat);
         // Expected to rise with the rate, but falls.
         let mut now = Instant::now();
         let mut rate = 1000.0;
@@ -538,10 +567,14 @@ mod tests {
             filter_time_constant: 0.0,
             filter_dead_time: 0.0,
         };
-        let g = fallback_gains(Duration::from_secs(9), &timing);
+        let secs = Duration::from_secs;
         // Integral control of a gain of 5 behind 10 s of delay.
+        let g = fallback_gains(secs(0), secs(9), &timing);
         assert_eq!(g.kp, 0.0);
         assert!((g.ki * 5.0 * 10.0 - 0.5).abs() < 1e-9, "{g:?}");
+        // Of 30 behind 3 s.
+        let g = fallback_gains(secs(2), secs(2), &timing);
+        assert!((g.ki * 30.0 * 3.0 - 0.5).abs() < 1e-9, "{g:?}");
     }
 
     #[test]
@@ -579,6 +612,31 @@ mod tests {
             let end = test.observe(now + DT, rate, Some(2.5));
             assert!(matches!(end, Progress::Interrupted(_)), "{end:?}");
         }
+    }
+
+    #[test]
+    fn the_useful_range_is_about_how_bad_a_falling_metric_is() {
+        // Free memory: three times the target is far away, a third is far past.
+        let ends_with = |value: f64| {
+            let mut now = Instant::now();
+            let mut test = StepTest::new(1000.0, false, now, DT, DT, DT * 60);
+            let mut windows = 0;
+            loop {
+                now += DT;
+                windows += 1;
+                match test.observe(now, 1000.0, Some(value)) {
+                    Progress::Interrupted(reason) => return (reason, windows),
+                    Progress::Running { .. } if windows < 5 => {}
+                    _ => return ("", windows),
+                }
+            }
+        };
+        assert_eq!(
+            ends_with(3.0),
+            ("the metric went far away from the target", 4)
+        );
+        assert_eq!(ends_with(0.3), ("the metric went far past the target", 1));
+        assert_eq!(ends_with(2.2), ("", 5));
     }
 
     #[test]

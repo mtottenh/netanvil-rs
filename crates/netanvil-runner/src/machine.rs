@@ -7,6 +7,7 @@
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
@@ -122,19 +123,26 @@ impl Machine {
     /// The inodes of sockets that stay open: those that wait for connections, and
     /// Unix sockets, as the runtime of an agent has some to be told of signals.
     fn lasting_sockets(&self) -> HashSet<String> {
-        const LISTEN: &str = "0A";
         let mut inodes = HashSet::new();
-        let mut add = |table: &str, inode: usize, lasts: fn(&[&str]) -> bool| {
-            for line in self.read(table).unwrap_or_default().lines().skip(1) {
+        // The kernel lists the sockets that listen before all others, and only
+        // produces as much of a table as is read. Stopping there costs nothing
+        // for the connections, of which there can be any number.
+        for table in ["proc/net/tcp", "proc/net/tcp6"] {
+            let Ok(file) = fs::File::open(self.root.join(table)) else {
+                continue;
+            };
+            for line in BufReader::new(file).lines().skip(1) {
+                let Ok(line) = line else { break };
                 let fields: Vec<_> = line.split_whitespace().collect();
-                if let Some(inode) = fields.get(inode).filter(|_| lasts(&fields)) {
-                    inodes.insert(inode.to_string());
+                if fields.get(3) != Some(&"0A") {
+                    break;
                 }
+                inodes.extend(fields.get(9).map(|inode| inode.to_string()));
             }
-        };
-        add("proc/net/tcp", 9, |fields| fields[3] == LISTEN);
-        add("proc/net/tcp6", 9, |fields| fields[3] == LISTEN);
-        add("proc/net/unix", 6, |_| true);
+        }
+        let unix = self.read("proc/net/unix").unwrap_or_default();
+        let unix = unix.lines().skip(1);
+        inodes.extend(unix.filter_map(|line| line.split_whitespace().nth(6).map(String::from)));
         inodes
     }
 
@@ -555,6 +563,27 @@ mod tests {
                      0000000000000000: 00000003 00000000 00000000 0001 03 18\n";
         fixture.write("proc/net/unix", table);
         assert_eq!(open(20), Some((5, 20)));
+    }
+
+    /// Relies on the order of the tables of this kernel.
+    #[test]
+    fn a_listener_opened_after_connections_is_found() {
+        use std::os::fd::AsRawFd;
+        let inode = |socket: &dyn AsRawFd| {
+            let link = fs::read_link(format!("/proc/self/fd/{}", socket.as_raw_fd()));
+            let link = link.unwrap().to_string_lossy().into_owned();
+            link.trim_start_matches("socket:[")
+                .trim_end_matches(']')
+                .to_string()
+        };
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection = std::net::TcpStream::connect(first.local_addr().unwrap()).unwrap();
+        let listeners = [first, std::net::TcpListener::bind("127.0.0.1:0").unwrap()];
+        let lasting = Machine::this().lasting_sockets();
+        for listener in &listeners {
+            assert!(lasting.contains(&inode(listener)), "{listener:?}");
+        }
+        assert!(!lasting.contains(&inode(&connection)));
     }
 
     #[test]

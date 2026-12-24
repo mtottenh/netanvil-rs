@@ -2,6 +2,8 @@
 //! agent that gets the same test as a configuration, and how it reports a
 //! distributed test.
 
+mod common;
+
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::process::{Command, Output};
@@ -9,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use common::OutputInTime;
 use netanvil_agent::AgentServer;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
@@ -38,7 +41,7 @@ fn cli(args: &[&str]) -> Output {
         .args(args)
         .env_remove("RUST_LOG")
         .env_remove("NETANVIL_REDIS_PASSWORD")
-        .output()
+        .output_in_time()
         .unwrap()
 }
 
@@ -97,7 +100,7 @@ fn the_scheduler_argument_reaches_the_test() {
             .args(["--scheduler", scheduler])
             .env("RUST_LOG", "netanvil_runner=debug")
             .env("NO_COLOR", "1")
-            .output()
+            .output_in_time()
             .unwrap();
         assert!(output.status.success());
         let log = String::from_utf8_lossy(&output.stderr);
@@ -299,7 +302,7 @@ fn cli_with_limit(ulimit: &str, args: &[&str]) {
         .arg(env!("CARGO_BIN_EXE_netanvil-cli"))
         .args(args)
         .env("RUST_LOG", "off")
-        .output()
+        .output_in_time()
         .unwrap();
     assert_eq!(output.status.code(), NOT_PASSED, "{output:?}");
 }
@@ -471,7 +474,7 @@ fn the_leader_does_not_look_for_agents_behind_a_proxy() {
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env_remove("no_proxy")
         .env_remove("NO_PROXY")
-        .output()
+        .output_in_time()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -489,6 +492,137 @@ fn a_distributed_test_that_agents_reject_fails_the_command() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("2 of 2 agents"), "{stderr}");
     assert!(stderr.contains("no-such-host.invalid"), "{stderr}");
+}
+
+/// The same options work for all kinds of plugins, here and on agents.
+#[test]
+fn plugin_limits_come_from_the_command_line() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, script: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, script).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let endless = file("endless.lua", "while true do end");
+    let memory = file("memory.lua", "s = string.rep('x', 20 * 2^20)");
+    let rhai = file("endless.rhai", "fn generate(ctx) {} loop {}");
+    let url = format!("http://{}/", server.addr);
+    let agent = start_agent();
+
+    let fails = |args: &[&str], expected: &str| {
+        let output = cli(args);
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    let limit = ["--plugin-load-timeout", "150ms"];
+    let on_agent = ["leader", "--workers", &agent, "--url", &url];
+    let base = ["test", "--url", &url, "--cores", "1"];
+    fails(
+        &[&base[..], &limit, &["--plugin", &endless]].concat(),
+        "150ms",
+    );
+    let hybrid = ["--plugin", &endless, "--plugin-type", "hybrid"];
+    fails(&[&base[..], &limit, &hybrid].concat(), "150ms");
+    fails(
+        &[&on_agent[..], &limit, &["--plugin", &endless]].concat(),
+        "150ms",
+    );
+    // Recognized by the name.
+    fails(&[&base[..], &limit, &["--plugin", &rhai]].concat(), "150ms");
+    fails(
+        &[&on_agent[..], &limit, &["--plugin", &rhai]].concat(),
+        "150ms",
+    );
+    let small = ["--plugin", &memory, "--plugin-memory", "16"];
+    fails(&[&base[..], &small].concat(), "not enough memory");
+    let invalid = ["--plugin", &memory, "--plugin-memory", "1"];
+    fails(&[&base[..], &invalid].concat(), "memory_mb");
+
+    // Without --url, the plugin has to know where to send its requests.
+    let script = format!(
+        "local s, n = string.rep('x', 20 * 2^20), 0
+        function generate()
+            n = n + 1
+            while n % 2 == 0 do end
+            return {{ method = 'GET', url = '{url}' }}
+        end"
+    );
+    let generator = file("generator.lua", &script);
+    let mut args = vec!["test", "--plugin", &generator, "--plugin-call-timeout"];
+    args.extend(["20ms", "--rps", "10", "--duration", "1s", "--cores", "1"]);
+    args.extend(["--output", "json"]);
+    let output = cli(&args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let count = |name: &str| result[name].as_u64().unwrap();
+    assert!(count("generator_errors") >= 3, "{result}");
+    assert_eq!(count("total_requests"), server.requests().len() as u64);
+    assert!(count("total_requests") >= 3, "{result}");
+}
+
+/// Kills the process when the test is over, however it ends.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn the_agent_command_sets_the_largest_limits_for_plugins() {
+    let _alone = alone();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let agent = port.local_addr().unwrap().to_string();
+    drop(port);
+    let command = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
+        .args(["agent", "--listen", &agent, "--cores", "1"])
+        .args(["--max-plugin-memory", "50"])
+        .args(["--max-plugin-load-timeout", "3s"])
+        .args(["--max-plugin-call-timeout", "300ms"])
+        .env("RUST_LOG", "off")
+        .spawn();
+    let _child = Child(command.unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::net::TcpStream::connect(&agent).is_err() {
+        assert!(Instant::now() < deadline, "the agent does not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugin.lua");
+    let server = netanvil_test_servers::recording::http();
+    let url = format!("http://{}/", server.addr);
+    let script = format!("function generate() return {{ url = '{url}' }} end");
+    std::fs::write(&path, script).unwrap();
+    let plugin = ["--plugin", path.to_str().unwrap()];
+    let base = ["leader", "--workers", &agent, "--url", &url];
+    let within = [
+        ["--plugin-memory", "50"],
+        ["--plugin-load-timeout", "3s"],
+        ["--plugin-call-timeout", "300ms"],
+    ];
+    for (changed, value, expected) in [
+        (0, "51", "50 MiB"),
+        (1, "4s", "3000 ms"),
+        (2, "301ms", "300 ms"),
+    ] {
+        let mut limits = within;
+        limits[changed][1] = value;
+        let output = cli(&[&base[..], &plugin, limits.as_flattened()].concat());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    let short = ["--duration", "1s"];
+    let output = cli(&[&base[..], &plugin, within.as_flattened(), &short].concat());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
 }
 
 /// Nothing arrives at the target, but the agents know why.

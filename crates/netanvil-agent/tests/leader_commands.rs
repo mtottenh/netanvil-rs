@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_proto::cluster::*;
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{RateConfig, TestConfig};
+use netanvil_types::{Placement, RateConfig, TestConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -91,14 +91,25 @@ impl Agent {
         rps: f64,
         max_requests: Option<u64>,
     ) -> Option<RefusalCode> {
-        let request = RateRequest {
+        let rate = self.rate_request(id, seq, rps, max_requests);
+        match command {
+            "start" => self.start(rate, Placement::alone(1)),
+            _ => self.command(command, &rate),
+        }
+    }
+
+    fn rate_request(&self, id: &str, seq: u64, rps: f64, max_requests: Option<u64>) -> RateRequest {
+        RateRequest {
             test: test_ref(id),
             seq,
             rps,
             max_requests,
             heard_ms: self.heard.get(),
-        };
-        self.command(command, &request)
+        }
+    }
+
+    fn start(&self, rate: RateRequest, placement: Placement) -> Option<RefusalCode> {
+        self.command("start", &StartRequest { rate, placement })
     }
 
     fn about(&self, command: &str, id: &str) -> Option<RefusalCode> {
@@ -172,6 +183,31 @@ fn config(server: &Recording, seconds: u64) -> TestConfig {
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
+}
+
+#[test]
+fn an_agent_sends_when_it_is_its_turn() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    assert_eq!(agent.prepare("t", LONG, &config(&server, 2)), None);
+    agent.await_phase("t", TestPhase::Ready);
+    let start = |id, seq, first_worker| {
+        let place = Placement {
+            first_worker,
+            total_workers: 5,
+        };
+        agent.start(agent.rate_request(id, seq, 0.2, None), place)
+    };
+    assert_eq!(start("t", 1, 5), Some(RefusalCode::Invalid));
+    // The fourth of five workers, and one request per second altogether.
+    assert_eq!(start("t", 2, 3), None);
+    assert_eq!(agent.result("t").result.unwrap().counts.requests, 0);
+
+    assert_eq!(agent.prepare("u", LONG, &config(&server, 5)), None);
+    agent.await_phase("u", TestPhase::Ready);
+    assert_eq!(start("u", 1, 3), None);
+    let sent = agent.result("u").result.unwrap().counts.requests;
+    assert_eq!((sent, server.requests().len()), (1, 1));
 }
 
 #[test]
@@ -356,10 +392,20 @@ fn late_rate_commands_are_refused() {
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(agent.report("t").window.unwrap().target_rps, 30.0);
     // Somebody without a leader's authority cannot interfere, except to stop.
-    for (method, path) in [("PUT", "/rate"), ("PUT", "/hold"), ("DELETE", "/hold")] {
-        let (status, body) = agent.send(method, path, &json!({ "rps": 900.0 }));
+    let other = recording::http();
+    let targets = json!({ "targets": [format!("http://{}/", other.addr)] });
+    for (method, path, body) in [
+        ("PUT", "/rate", json!({ "rps": 900.0 })),
+        ("PUT", "/hold", json!({ "rps": 900.0 })),
+        ("DELETE", "/hold", json!({})),
+        ("PUT", "/targets", targets),
+        ("PUT", "/headers", json!({ "headers": [["x-load", "1"]] })),
+    ] {
+        let (status, body) = agent.send(method, path, &body);
         assert_eq!(status, 409, "{method} {path}: {body}");
     }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(other.requests().is_empty());
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
     let outcome = agent.result("t");
     assert!(outcome.error.unwrap().contains("own API"));
@@ -507,6 +553,7 @@ fn a_large_plugin_can_be_sent() {
         plugin: Some(netanvil_types::PluginConfig {
             plugin_type: netanvil_types::PluginType::Lua,
             source,
+            limits: Default::default(),
         }),
         ..config(&server, 1)
     };
@@ -606,6 +653,7 @@ fn stopping_a_test_before_it_is_ready_is_not_a_failure() {
         source: b"local s = os.clock() while os.clock() - s < 1 do end
             function generate(ctx) error('unused') end"
             .to_vec(),
+        limits: Default::default(),
     });
     assert_eq!(agent.prepare("t", LONG, &test), None);
     assert_eq!(agent.about("stop", "t"), None);

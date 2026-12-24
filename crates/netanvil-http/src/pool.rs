@@ -30,7 +30,7 @@ use crate::connect::Endpoint;
 use crate::error::{self, Declined};
 use crate::lifetime::{Lifetime, CLOSE_TIMEOUT};
 use crate::progress::Progress;
-use crate::stream::HttpStream;
+use crate::stream::{HttpStream, Peer};
 use crate::tasks::Tasks;
 
 pub(crate) type HttpRequest = Request<Full<Bytes>>;
@@ -85,6 +85,7 @@ impl Allowance {
 struct Shared {
     allowance: Rc<Allowance>,
     written: Rc<Cell<u64>>,
+    peer: Peer,
     /// Why the connection ended, if no request was told.
     failure: RefCell<Option<ExecutionError>>,
     lifetime: Rc<Lifetime>,
@@ -112,6 +113,9 @@ pub(crate) struct Conn {
     is_last: bool,
     /// A request was sent and its response has not arrived completely.
     is_busy: Cell<bool>,
+    /// When it was opened or its last response had arrived. Only kept up to date
+    /// for HTTP/1.
+    idle_since: Cell<Instant>,
 }
 
 impl Drop for Conn {
@@ -159,6 +163,7 @@ impl Conn {
         let shared = Rc::new(Shared {
             allowance,
             written: stream.written(),
+            peer: stream.peer(),
             failure: RefCell::default(),
             lifetime: Rc::default(),
             is_leaving: Cell::default(),
@@ -199,6 +204,7 @@ impl Conn {
             users: Rc::new(Users(shared)),
             is_last: false,
             is_busy: Cell::new(false),
+            idle_since: Cell::new(Instant::now()),
         })
     }
 
@@ -228,6 +234,25 @@ impl Conn {
         }
     }
 
+    /// Whether a connection that was not in use can take a request.
+    ///
+    /// The kernel is asked whether the server has closed it, however short a
+    /// time ago the last response was processed: the connection task knows only
+    /// what the runtime has collected, and a busy worker processes a response
+    /// long after it arrived.
+    fn is_reusable(&self) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        match &self.sender {
+            Sender::H1(_) if self.idle_since.get().elapsed() >= IDLE_TIMEOUT => return false,
+            // Others use it, so its end is about to be noticed anyway.
+            Sender::H2(_) if Rc::strong_count(&self.users) > 1 => return true,
+            _ => {}
+        }
+        !self.users.0.peer.has_closed()
+    }
+
     /// Another handle to the same connection, which only HTTP/2 allows.
     fn share(&self) -> Option<Self> {
         match &self.sender {
@@ -237,6 +262,7 @@ impl Conn {
                 users: self.users.clone(),
                 is_last: false,
                 is_busy: Cell::new(false),
+                idle_since: self.idle_since.clone(),
             }),
         }
     }
@@ -289,6 +315,7 @@ impl Conn {
     /// The response has arrived completely.
     fn complete(&self) {
         self.is_busy.set(false);
+        self.idle_since.set(Instant::now());
     }
 
     /// Counts the bytes of HTTP written to this connection.
@@ -345,7 +372,7 @@ pub(crate) struct Origin {
     /// Connections that exist or are being opened.
     open: Cell<usize>,
     /// Most recently used last.
-    idle: RefCell<Vec<Idle>>,
+    idle: RefCell<Vec<Conn>>,
     /// Requests waiting because of the limit.
     queue: Waiters,
     /// The target is known to speak HTTP/2.
@@ -365,11 +392,6 @@ struct Opening {
     allowance: Rc<Allowance>,
     /// Requests that have a place on it.
     waiters: Waiters,
-}
-
-struct Idle {
-    conn: Conn,
-    since: Instant,
 }
 
 impl Origin {
@@ -484,9 +506,10 @@ impl Origin {
             let grant = self.wait(&self.queue).await;
             progress.dequeued();
             match grant {
-                // It was idle for no time at all, but may have closed before
-                // this request got to run.
-                Grant::Conn(conn) if conn.is_ready() => return Ok(self.reuse(conn, asks_to_close)),
+                // It may have closed before this request got to run.
+                Grant::Conn(conn) if conn.is_reusable() => {
+                    return Ok(self.reuse(conn, asks_to_close))
+                }
                 Grant::Slot(slot) => return Ok(self.permit(slot, asks_to_close)),
                 Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => continue,
             }
@@ -526,8 +549,8 @@ impl Origin {
 
     fn take_idle(&self) -> Option<Conn> {
         let mut idle = self.idle.borrow_mut();
-        while let Some(Idle { conn, since }) = idle.pop() {
-            if conn.is_ready() && since.elapsed() < IDLE_TIMEOUT {
+        while let Some(conn) = idle.pop() {
+            if conn.is_reusable() {
                 return Some(conn);
             }
         }
@@ -536,7 +559,7 @@ impl Origin {
 
     fn shared_h2(&self) -> Option<Conn> {
         let mut h2 = self.h2.borrow_mut();
-        if !h2.as_ref()?.is_ready() {
+        if !h2.as_ref()?.is_reusable() {
             *h2 = None;
         }
         h2.as_ref()?.share()
@@ -609,10 +632,7 @@ impl Origin {
         if let Some(waiter) = self.queue.next() {
             waiter.give(Grant::Conn(conn));
         } else {
-            self.idle.borrow_mut().push(Idle {
-                conn,
-                since: Instant::now(),
-            });
+            self.idle.borrow_mut().push(conn);
         }
     }
 
@@ -930,7 +950,7 @@ mod tests {
 
         pool.put_back(conn).await;
         let long_ago = Instant::now().checked_sub(IDLE_TIMEOUT).unwrap();
-        pool.origin.idle.borrow_mut()[0].since = long_ago;
+        pool.origin.idle.borrow_mut()[0].idle_since.set(long_ago);
         let (conn, is_reused) = pool.acquire().await;
         assert!(!is_reused, "it was idle for too long");
 
@@ -939,6 +959,44 @@ mod tests {
         turn(50).await;
         assert_eq!(pool.origin.idle.borrow().len(), 1);
         assert!(pool.origin.take_idle().is_none(), "the server closed it");
+    }
+
+    /// The end of a connection is not collected while the thread is held up.
+    #[compio::test]
+    async fn a_connection_closed_meanwhile_is_not_reused() {
+        let server = server();
+        let pool = Pool::new(server.port, 0);
+        let (idle, _) = pool.acquire().await;
+        let (released, _) = pool.acquire().await;
+        let idle_peer = idle.users.0.peer.clone();
+        pool.put_back(idle).await;
+        let peer = released.users.0.peer.clone();
+        assert!(!peer.has_closed());
+        let fds = [&idle_peer, &peer].map(|peer| peer.0.get().unwrap());
+        let sockets = fds.map(|fd| std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap());
+
+        // The response arrives, and the thread is held up before the
+        // connection is back in the pool.
+        released.complete();
+        server.hang_up.send(()).unwrap();
+        while !peer.has_closed() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        pool.origin.release(released);
+        assert_eq!(pool.origin.idle.borrow().len(), 2);
+        assert!(pool.origin.idle.borrow().iter().all(Conn::is_ready));
+        assert!(pool.origin.take_idle().is_none());
+
+        turn(50).await;
+        assert_eq!(pool.origin.open.get(), 0);
+        assert!(peer.0.get().is_none(), "the stream is gone");
+        // So is everything that owned a part of the sockets, such as the
+        // futures for reading and writing.
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let open = std::fs::read_link(entry.unwrap().path());
+            assert!(!open.is_ok_and(|open| sockets.contains(&open)));
+        }
     }
 
     /// A request can outlive the interest in its connection.

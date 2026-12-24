@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::StoredTestResult;
+use netanvil_types::text::printable;
 use netanvil_types::{ClientSignal, SaturationAssessment, Verdict};
 
 /// The arguments or the configuration are wrong. The same as clap's.
@@ -293,7 +294,7 @@ impl Printable for StoredTestResult {
         }
         writeln!(out, "  Saturation:     {}", saturation(result))?;
         for (header, counts) in &result.response_header_values {
-            writeln!(out, "  Values of {header}:")?;
+            writeln!(out, "  Values of {}:", printable(header))?;
             for (value, count) in counts.most_common(10) {
                 writeln!(out, "    {count:>10} {value}")?;
             }
@@ -309,16 +310,16 @@ impl Printable for StoredTestResult {
             writeln!(
                 out,
                 "    {}: {} reqs, {:.1} RPS, p99={}",
-                node.node_id,
+                printable(&node.node_id),
                 node.total_requests,
                 node.current_rps,
                 latency(node.latency_p99_ms),
             )?;
             if let Some(error) = &node.error {
-                writeln!(out, "      {}: {error}", node.status)?;
+                writeln!(out, "      {}: {}", node.status, printable(error))?;
             }
             for warning in &node.warnings {
-                writeln!(out, "      warning: {warning}")?;
+                writeln!(out, "      warning: {}", printable(warning))?;
             }
         }
         writeln!(out, "────────────────────────────────")?;
@@ -353,6 +354,34 @@ fn saturation(result: &StoredTestResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_distributed::result_store::StoredNodeResult;
+
+    #[test]
+    fn a_report_shows_control_characters_without_obeying_them() {
+        let hostile = "x\x1b[2J\ny\u{9b}1m";
+        let values = netanvil_types::HeaderValues {
+            values: [(hostile.into(), 1)].into(),
+            other: 0,
+        };
+        let headers = [(hostile.into(), values)].into();
+        let result = StoredTestResult {
+            nodes: vec![StoredNodeResult {
+                node_id: hostile.into(),
+                error: Some(hostile.into()),
+                warnings: vec![hostile.into()],
+                ..Default::default()
+            }],
+            response_header_values: headers,
+            ..Default::default()
+        };
+        let report = result.report().unwrap();
+        let is_control = |c: char| c.is_control() && c != '\n';
+        assert!(!report.contains(is_control), "{report:?}");
+        assert!(!report.lines().any(|line| line.starts_with('y')));
+        assert_eq!(report.matches("x\\u{1b}[2J\\ny\\u{9b}1m").count(), 5);
+        // Exact for programs.
+        assert_eq!(result.json().unwrap()["nodes"][0]["node_id"], hostile);
+    }
 
     #[test]
     fn the_format_is_known_even_if_other_arguments_are_wrong() {

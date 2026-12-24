@@ -10,9 +10,9 @@ use netanvil_distributed::{
 };
 use netanvil_serve::Token;
 use netanvil_types::{TestConfig, TestSpec, TlsConfig};
-use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::access::{AgentCredentials, MetricsAccess};
+use crate::commands::signals::Signals;
 use crate::output::{self, Failure, OutputArgs, Progress};
 
 pub fn run(
@@ -237,37 +237,6 @@ pub(crate) fn check(
         token,
         metrics_token,
     })
-}
-
-/// What asks this program to end: Ctrl-C and `kill`.
-struct Signals([Signal; 2]);
-
-impl Signals {
-    fn new() -> anyhow::Result<Self> {
-        let of = |kind| signal(kind).context("cannot wait for signals");
-        Ok(Self([
-            of(SignalKind::interrupt())?,
-            of(SignalKind::terminate())?,
-        ]))
-    }
-
-    async fn next(&mut self) {
-        let [interrupt, terminate] = &mut self.0;
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
-        }
-    }
-
-    /// Lets signals end this program again. Tokio keeps its handlers for good,
-    /// so without this, nobody could interrupt a write that blocks.
-    fn stop(self) {
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: the default action runs no code of this program. Tokio
-            // does not need its handler, as nothing waits for signals any more.
-            unsafe { libc::signal(signal, libc::SIG_DFL) };
-        }
-    }
 }
 
 /// `is_open` is whether the agents were contacted without any credentials.

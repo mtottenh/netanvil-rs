@@ -56,7 +56,7 @@ fn make_result(request_id: u64, with_headers: bool) -> ExecutionResult {
             Some(vec![
                 ("Content-Type".to_string(), "application/json".to_string()),
                 (
-                    "X-Session-Token".to_string(),
+                    "x-session-token".to_string(),
                     "tok-abc123def456".to_string(),
                 ),
                 ("X-Request-ID".to_string(), format!("{request_id}")),

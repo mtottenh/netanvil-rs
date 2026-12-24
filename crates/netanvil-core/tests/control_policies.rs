@@ -129,6 +129,145 @@ fn one_cut_ahead_of_the_feedback_if_it_gets_much_worse() {
 }
 
 #[test]
+fn after_a_severe_first_cut_it_can_still_get_much_worse() {
+    let cuts = |loads: [f64; 4]| {
+        let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+        let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
+        let run = sim.run(27.0, |t, rate, dt| {
+            with_load(rate, dt, loads[((t / 3.0) as usize).min(3)])
+        });
+        number_of_cuts(&run)
+    };
+    assert_eq!(cuts([600.0, 1500.0, 3000.0, 3000.0]), 2, "much worse");
+    assert_eq!(
+        cuts([600.0, 700.0, 900.0, 1100.0]),
+        1,
+        "wait for the effect"
+    );
+    assert_eq!(cuts([600.0, 700.0, 3000.0, 700.0]), 1, "one bad window");
+}
+
+#[test]
+fn one_event_that_shows_in_several_metrics_leads_to_one_cut() {
+    for bad_windows in [1, 2] {
+        let mut sim = Loop::new(latency_limit(100.0, 10_000.0, json!({})), 3.0, 60.0);
+        let healthy = |rate, dt| with_p99(window(rate, dt), 20.0);
+        sim.run(60.0, |_, rate, dt| healthy(rate, dt));
+        let mut windows = 0;
+        let run = sim.run(60.0, |_, rate, dt| {
+            windows += 1;
+            let mut m = healthy(rate, dt);
+            if windows <= bad_windows {
+                m.timeout_count = m.total_requests * 3 / 10;
+                m.unanswered_count = m.timeout_count;
+                m.total_errors = m.timeout_count;
+                m.error_rate = Some(0.3);
+            }
+            m
+        });
+        assert_eq!(number_of_cuts(&run), 1, "{bad_windows} bad windows");
+    }
+}
+
+/// The number of cuts if `load` has these values and then the last one for good.
+fn cuts_with_loads(limit: Value, extra: Value, loads: &[f64]) -> usize {
+    let mut sim = controller(load_limit(limit), 1000.0, extra, 3.0);
+    let run = sim.run(60.0, |t, rate, dt| {
+        let window = (t / 3.0) as usize;
+        with_load(rate, dt, loads[window.min(loads.len() - 1)])
+    });
+    number_of_cuts(&run)
+}
+
+#[test]
+fn a_very_bad_window_counts_at_once_only_after_another_bad_one() {
+    let limit = json!({ "persistence": 5, "smoother": { "type": "Median", "size": 3 } });
+    let cuts = |loads: &[f64]| cuts_with_loads(limit.clone(), json!({ "floor": null }), loads);
+    assert_eq!(cuts(&[120.0, 90.0, 500.0, 50.0]), 0);
+    assert_eq!(cuts(&[50.0, 50.0, 120.0, 500.0, 50.0]), 1);
+}
+
+#[test]
+fn a_jump_that_smoothing_hides_at_first_is_answered_with_a_hard_cut_soon() {
+    let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.3 } });
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    let mut sim = controller(load_limit(limit), 1000.0, extra, 1.0);
+    let run = sim.run(20.0, |t, rate, dt| {
+        with_load(rate, dt, if t < 10.0 { 98.0 } else { 1000.0 })
+    });
+    // One cut may take several windows.
+    assert_eq!(state(&sim, "netanvil_arbiter_backoff_count"), Some(2.0));
+    assert!(sim.rate() < 500.0, "{run:?}");
+}
+
+#[test]
+fn a_window_with_few_of_the_requests_that_were_due_does_not_allow_growth() {
+    for (part, grows) in [(0.03, false), (0.4, false), (0.6, true)] {
+        let mut sim = controller(load_limit(json!({})), 1000.0, json!({}), 3.0);
+        sim.run(30.0, |_, rate, dt| with_load(rate, dt, 10.0));
+        let before = sim.rate();
+        sim.run(3.0, |_, rate, dt| {
+            let mut m = with_load(rate, dt, 10.0);
+            m.total_requests = (m.total_requests as f64 * part) as u64;
+            m
+        });
+        assert_eq!(sim.rate() > before, grows, "{part} of the requests");
+    }
+}
+
+#[test]
+fn the_same_event_does_not_lead_to_a_third_cut() {
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    let loads = [150.0, 400.0, 400.0, 1500.0, 1500.0, 9000.0];
+    let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
+    sim.run(27.0, |t, rate, dt| {
+        let window = (t / 3.0) as usize;
+        with_load(rate, dt, loads[window.min(loads.len() - 1)])
+    });
+    let backoffs = state(&sim, "netanvil_arbiter_backoff_count");
+    assert_eq!(backoffs, Some(2.0));
+}
+
+#[test]
+fn a_hard_cut_is_for_all_of_the_trouble_even_if_smoothing_hides_a_part() {
+    // Smoothed, 1000 is 369 at first.
+    let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.3 } });
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    let mut sim = controller(load_limit(limit), 1000.0, extra, 3.0);
+    sim.run(45.0, |t, rate, dt| {
+        with_load(rate, dt, if t < 27.0 { 98.0 } else { 1000.0 })
+    });
+    let backoffs = state(&sim, "netanvil_arbiter_backoff_count");
+    assert_eq!(backoffs, Some(1.0));
+}
+
+#[test]
+fn there_is_no_other_cut_when_only_the_smoothing_remembers_the_trouble() {
+    let limit = json!({ "smoother": { "type": "Ema", "alpha": 0.1 } });
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(3.0) } });
+    assert_eq!(cuts_with_loads(limit, extra, &[900.0, 50.0]), 1);
+}
+
+#[test]
+fn a_metric_that_was_bad_at_the_last_cut_did_not_get_worse_since() {
+    let limit = |name: &str| {
+        let smoother = json!({ "smoother": { "type": "None" } });
+        threshold(name, json!({ "name": name }), 100.0, smoother)
+    };
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    for names in [["load", "other"], ["other", "load"]] {
+        let limits = json!([limit(names[0]), limit(names[1])]);
+        let mut sim = controller(limits, 1000.0, extra.clone(), 3.0);
+        let run = sim.run(27.0, |_, rate, dt| {
+            let mut m = with_load(rate, dt, 400.0);
+            m.external_signals.push(("other".into(), 900.0));
+            m
+        });
+        assert_eq!(number_of_cuts(&run), 1, "{names:?}");
+    }
+}
+
+#[test]
 fn failures_before_a_cut_do_not_cause_another() {
     let mut c = threshold("x", json!("TimeoutFraction"), 0.01, json!({}));
     c["smoother"] = json!({ "type": "None" });
@@ -322,8 +461,12 @@ fn a_baseline_is_not_taken_from_the_first_windows_after_a_hold() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn measured_gains_follow_the_target_and_given_ones_do_not() {
-    let set_target = json!({ "target": 50.0 });
+fn measured_gains_never_rise_with_the_target_and_given_ones_stay() {
+    let set_target = |sim: &mut Loop, target: f64| {
+        sim.controller
+            .apply_update("constraint.pid.set_target", &json!({ "target": target }))
+            .unwrap();
+    };
     let gains = |sim: &Loop| {
         (
             constraint_state(sim, "kp").unwrap(),
@@ -337,15 +480,18 @@ fn measured_gains_follow_the_target_and_given_ones_do_not() {
         with_p99(window(rate, dt), target.step(rate, dt))
     });
     let (kp, ki) = gains(&sim);
-    sim.controller
-        .apply_update("constraint.pid.set_target", &set_target)
-        .unwrap();
+    // Closer to its capacity, a queue reacts more strongly to the rate.
+    set_target(&mut sim, 400.0);
+    assert_eq!(gains(&sim), (kp / 4.0, ki / 4.0));
+    set_target(&mut sim, 200.0);
     assert_eq!(gains(&sim), (kp / 2.0, ki / 2.0));
+    for lower in [100.0, 50.0] {
+        set_target(&mut sim, lower);
+        assert_eq!(gains(&sim), (kp, ki));
+    }
 
     let mut sim = controller(load_target(0.3, 0.02), 700.0, json!({}), 1.0);
-    sim.controller
-        .apply_update("constraint.pid.set_target", &set_target)
-        .unwrap();
+    set_target(&mut sim, 200.0);
     assert_eq!(gains(&sim), (0.3, 0.02));
 }
 
@@ -571,6 +717,7 @@ fn a_target_that_did_not_respond_in_time_is_assumed_to_be_slow() {
     let mut c = setpoint(json!({ "name": "load" }), 100.0, json!({}));
     c["smoother"] = json!({ "type": "None" });
     let mut sim = controller(json!([c]), 1000.0, json!({}), 3.0);
+    sim.run(15.0, |_, rate, dt| with_load(rate, dt, 40.0));
     sim.run(200.0, |_, rate, dt| with_load(rate, dt, 95.0));
     assert_eq!(constraint_state(&sim, "tuning"), Some(0.0));
     // Integral gain for a dead time of half the 36 s that it was given, plus

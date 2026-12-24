@@ -182,6 +182,9 @@ impl Drop for TimerThreadHandle {
     /// them, for example because a progress callback panicked.
     fn drop(&mut self) {
         let _ = self.command_tx.send(TimerCommand::Abort);
+        if let Some(thread) = self.thread.take() {
+            crate::leftover::leave_behind(thread);
+        }
     }
 }
 

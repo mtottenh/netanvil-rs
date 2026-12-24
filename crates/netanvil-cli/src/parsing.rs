@@ -10,8 +10,8 @@ use anyhow::{Context, Result};
 pub use netanvil_types::parse::parse_duration;
 use netanvil_types::parse::{parse_distribution, ParseError};
 use netanvil_types::{
-    HttpVersion, PluginConfig, PluginType, ResponseSignalConfig, SchedulerConfig,
-    SignalAggregation, ValueDistribution,
+    HttpVersion, PluginType, ResponseSignalConfig, SchedulerConfig, SignalAggregation,
+    ValueDistribution,
 };
 
 /// Check a duration, but keep it as it was written.
@@ -157,16 +157,17 @@ pub fn parse_http_version(s: &str) -> Result<HttpVersion> {
 }
 
 /// Detect plugin type from file extension or explicit --plugin-type flag.
-fn detect_plugin_type(path: &str, explicit: &str) -> Result<PluginType> {
+pub fn detect_plugin_type(path: &str, explicit: &str) -> Result<PluginType> {
     if explicit != "auto" {
         return match explicit.to_lowercase().as_str() {
             "hybrid" => Ok(PluginType::Hybrid),
             "lua" | "luajit" => Ok(PluginType::Lua),
             "wasm" => Ok(PluginType::Wasm),
+            "rhai" => Ok(PluginType::Rhai),
             "js" | "v8" | "javascript" => Ok(PluginType::Js),
             other => {
                 anyhow::bail!(
-                    "unknown --plugin-type: {other} (use 'hybrid', 'lua', 'wasm', or 'js')"
+                    "unknown --plugin-type: {other} (use 'hybrid', 'lua', 'wasm', 'rhai', or 'js')"
                 )
             }
         };
@@ -176,22 +177,13 @@ fn detect_plugin_type(path: &str, explicit: &str) -> Result<PluginType> {
         Ok(PluginType::Wasm)
     } else if path.ends_with(".lua") {
         Ok(PluginType::Lua)
+    } else if path.ends_with(".rhai") {
+        Ok(PluginType::Rhai)
     } else if path.ends_with(".js") {
         Ok(PluginType::Js)
     } else {
         anyhow::bail!("cannot auto-detect plugin type for '{path}'. Use --plugin-type to specify.")
     }
-}
-
-/// Read a plugin file into the form that is embedded in the configuration.
-pub fn load_plugin(path: &str, explicit_type: &str) -> Result<PluginConfig> {
-    let plugin_type = detect_plugin_type(path, explicit_type)?;
-    let source = std::fs::read(path).context(format!("failed to read plugin: {path}"))?;
-    tracing::info!(plugin = %path, ?plugin_type, size = source.len(), "loaded plugin");
-    Ok(PluginConfig {
-        plugin_type,
-        source,
-    })
 }
 
 /// "Header-Name" or "Header-Name:aggregation", where aggregation is "mean"
@@ -219,6 +211,24 @@ pub fn parse_response_signal(s: &str) -> Result<ResponseSignalConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_types() {
+        for (path, explicit, expected) in [
+            ("a.lua", "auto", PluginType::Lua),
+            ("a.lua", "hybrid", PluginType::Hybrid),
+            ("a.wasm", "auto", PluginType::Wasm),
+            ("a.rhai", "auto", PluginType::Rhai),
+            ("a.txt", "rhai", PluginType::Rhai),
+            ("a.js", "auto", PluginType::Js),
+            ("a.txt", "JS", PluginType::Js),
+        ] {
+            let detected = detect_plugin_type(path, explicit).unwrap();
+            assert_eq!(detected, expected, "{path} {explicit}");
+        }
+        assert!(detect_plugin_type("a.txt", "auto").is_err());
+        assert!(detect_plugin_type("a.lua", "ruby").is_err());
+    }
 
     #[test]
     fn parse_header_valid() {

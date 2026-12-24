@@ -25,7 +25,7 @@ netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
 
 [dev-dependencies]
-netanvil-agent = { workspace = true }
+netanvil-agent = { workspace = true, features = ["luajit"] }
 netanvil-http = { workspace = true }
 netanvil-dns = { workspace = true }
 netanvil-runner = { workspace = true }

@@ -1,5 +1,6 @@
 //! Semantic checks for rate-control configuration.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::config::{
@@ -140,6 +141,7 @@ impl RateConfig {
                     in_bounds("initial_rps", *rps)?;
                 }
 
+                let mut ids = HashSet::new();
                 for (i, c) in constraints.iter().enumerate() {
                     let (id, result) = match c {
                         ConstraintConfig::Threshold(t) => (&t.id, t.check(warmup.is_some())),
@@ -148,10 +150,9 @@ impl RateConfig {
                     ensure(!id.is_empty(), || {
                         format!("constraints[{i}] has an empty id")
                     })?;
-                    ensure(
-                        !constraints[..i].iter().any(|other| other.id() == id),
-                        || format!("constraint id '{id}' is used more than once"),
-                    )?;
+                    ensure(ids.insert(id), || {
+                        format!("constraint id '{id}' is used more than once")
+                    })?;
                     result.map_err(|e| format!("constraint '{id}': {e}"))?;
                 }
 
